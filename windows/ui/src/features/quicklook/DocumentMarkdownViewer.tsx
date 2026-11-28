@@ -8,10 +8,11 @@ import {
   sanitizeMarkdownHtml,
 } from '../../design-system';
 import { useCoordinatorStore } from '../../stores';
-import type { AssetRecord } from '../../types/domain';
+import type { AssetRecord, QuickLookPreviewMode } from '../../types/domain';
 
 export interface DocumentMarkdownViewerProps {
   asset: AssetRecord;
+  previewMode?: QuickLookPreviewMode;
 }
 
 function extensionBadge(fileName: string): string {
@@ -25,7 +26,10 @@ function extensionBadge(fileName: string): string {
  * - File extension mono badge + rendered / raw source toggle for Markdown + Copy All
  * - Intercepts anchor clicks to open externally rather than navigating the app webview
  */
-export const DocumentMarkdownViewer: React.FC<DocumentMarkdownViewerProps> = ({ asset }) => {
+export const DocumentMarkdownViewer: React.FC<DocumentMarkdownViewerProps> = ({
+  asset,
+  previewMode = 'fillLeft',
+}) => {
   const pushToast = useCoordinatorStore((s) => s.pushToast);
   const [rawText, setRawText] = useState<string>(asset.richMetadata?.textExcerpt ?? '');
   const [showRawSource, setShowRawSource] = useState(false);
@@ -74,7 +78,10 @@ export const DocumentMarkdownViewer: React.FC<DocumentMarkdownViewerProps> = ({ 
     <div
       data-testid="quicklook-document-viewer"
       onClick={(e) => e.stopPropagation()}
-      className="w-full max-w-[740px] max-h-[78vh] mx-auto rounded-[var(--win-radius-dialog)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-flyout)] shadow-[0_24px_60px_rgba(0,0,0,0.40)] flex flex-col overflow-hidden"
+      className={[
+        'w-full max-h-full mx-auto rounded-[var(--win-radius-dialog)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-flyout)] shadow-[0_24px_60px_rgba(0,0,0,0.40)] flex flex-col overflow-hidden',
+        previewMode === 'cinema' ? 'max-w-[1320px]' : 'max-w-[1080px]',
+      ].join(' ')}
     >
       <div className="px-6 py-4 border-b border-[var(--win-stroke-divider)] flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">

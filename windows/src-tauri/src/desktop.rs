@@ -415,6 +415,12 @@ pub fn configure_main_window(app: &AppHandle, main_win: &tauri::WebviewWindow) {
                 enter_minimal_mode_session(&app_for_close);
             } else {
                 state.explicit_quit.store(true, Ordering::SeqCst);
+                let handle = app_for_close.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(st) = handle.try_state::<AppState>() {
+                        st.video_auth.destroy_all_windows();
+                    }
+                });
             }
         }
     });

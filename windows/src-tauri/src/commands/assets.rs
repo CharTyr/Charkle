@@ -6,11 +6,12 @@ use charkle_core::engine::BatchLinkMediaExtractionReport;
 use charkle_core::media::{
     DeduplicationCleanupResult, DeduplicationResolutionPlan, DeduplicationScanReport,
     DeduplicationScanScope, DeduplicationSensitivity, DuplicateDisposalMode,
-    MaterialPackageImportResult, PureRefExportReport, PureRefImportResult, VideoStreamPlaybackPlan,
+    MaterialPackageImportResult, PureRefExportReport, PureRefImportResult, VideoDownloadPreference,
+    VideoStreamPlaybackPlan,
 };
 use charkle_core::models::core::{
     AssetBatchPatch, AssetRecord, FilterCriteria, FolderSuggestion, MediaKind, ScoredAsset,
-    SocialMediaAttachmentKind,
+    SocialMediaAttachmentKind, VideoClipAnnotationInput,
 };
 use charkle_core::models::media::CaptureInput;
 use tauri::State;
@@ -330,11 +331,18 @@ pub async fn extract_link_media_attachment(
     attachment_url: String,
     attachment_kind: SocialMediaAttachmentKind,
     attachment_index: Option<usize>,
+    video_preference: Option<VideoDownloadPreference>,
 ) -> IpcResult<AssetRecord> {
     let uuid = parse_uuid(&asset_id)?;
     state
         .engine
-        .extract_link_media_attachment(uuid, attachment_url, attachment_kind, attachment_index)
+        .extract_link_media_attachment_with_options(
+            uuid,
+            attachment_url,
+            attachment_kind,
+            attachment_index,
+            video_preference,
+        )
         .await
         .map_err(Into::into)
 }
@@ -410,4 +418,79 @@ pub async fn capture_webview_region_jpeg(
             message,
         })?;
     Ok(BASE64_STD.encode(jpeg))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_video_clip_annotation(
+    state: State<'_, AppState>,
+    asset_id: String,
+    clip_id: Option<String>,
+    start_seconds: f64,
+    end_seconds: f64,
+    title: Option<String>,
+    note: String,
+    color_hex: Option<String>,
+    thumbnail_base64: Option<String>,
+    remove_thumbnail: Option<bool>,
+) -> IpcResult<AssetRecord> {
+    let uuid = parse_uuid(&asset_id)?;
+    let thumbnail_bytes = match thumbnail_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let clean = raw.split_once(',').map(|(_, b64)| b64).unwrap_or(raw);
+            if clean.len() > 6 * 1024 * 1024 {
+                return Err(IpcError {
+                    code: "PAYLOAD_TOO_LARGE",
+                    message: "片段缩略图体积过大（上限 4 MB）".to_string(),
+                });
+            }
+            let data = BASE64_STD.decode(clean.trim()).map_err(|e| IpcError {
+                code: "INVALID_BASE64",
+                message: format!("片段缩略图编码无效: {e}"),
+            })?;
+            Some(data)
+        }
+        None => None,
+    };
+    let input = VideoClipAnnotationInput {
+        id: clip_id,
+        start_seconds,
+        end_seconds,
+        title,
+        note,
+        color_hex,
+        remove_thumbnail: remove_thumbnail.unwrap_or(false),
+    };
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        engine.upsert_video_clip_annotation(uuid, input, thumbnail_bytes.as_deref())
+    })
+    .await
+    .map_err(|e| IpcError {
+        code: "VIDEO_CLIP_SAVE_FAILED",
+        message: format!("保存视频片段标注任务失败: {e}"),
+    })?
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn delete_video_clip_annotation(
+    state: State<'_, AppState>,
+    asset_id: String,
+    clip_id: String,
+) -> IpcResult<AssetRecord> {
+    let asset_uuid = parse_uuid(&asset_id)?;
+    let clip_uuid = parse_uuid(&clip_id)?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.delete_video_clip_annotation(asset_uuid, clip_uuid))
+        .await
+        .map_err(|e| IpcError {
+            code: "VIDEO_CLIP_DELETE_FAILED",
+            message: format!("删除视频片段标注任务失败: {e}"),
+        })?
+        .map_err(Into::into)
 }

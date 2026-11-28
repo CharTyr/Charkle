@@ -1,6 +1,6 @@
 use std::io::Read;
 
-use charkle_core::models::media::CacheStats;
+use charkle_core::models::media::{CacheStats, DownloadedVideoCacheItem, ReleaseLocalVideoReport};
 use tauri::State;
 use url::Url;
 
@@ -22,6 +22,57 @@ pub fn set_cache_budget_bytes(state: State<'_, AppState>, bytes: i64) -> IpcResu
 #[tauri::command]
 pub fn evict_cache_now(state: State<'_, AppState>) -> IpcResult<CacheStats> {
     state.engine.evict_cache_now().map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_downloaded_video_cache(
+    state: State<'_, AppState>,
+) -> IpcResult<Vec<DownloadedVideoCacheItem>> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.list_downloaded_video_cache())
+        .await
+        .map_err(|e| IpcError {
+            code: "CACHE_LIST_FAILED",
+            message: format!("读取已下载视频缓存失败：{e}"),
+        })?
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn release_bookmark_local_videos(
+    state: State<'_, AppState>,
+    asset_ids: Vec<String>,
+    allow_pinned: Option<bool>,
+) -> IpcResult<ReleaseLocalVideoReport> {
+    let mut uuids = Vec::with_capacity(asset_ids.len());
+    for raw in asset_ids {
+        uuids.push(parse_uuid(&raw)?);
+    }
+    let allow = allow_pinned.unwrap_or(true);
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.release_bookmark_local_videos(&uuids, allow))
+        .await
+        .map_err(|e| IpcError {
+            code: "VIDEO_RELEASE_FAILED",
+            message: format!("释放本地视频空间失败：{e}"),
+        })?
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn release_all_downloaded_video_cache(
+    state: State<'_, AppState>,
+    include_pinned: Option<bool>,
+) -> IpcResult<ReleaseLocalVideoReport> {
+    let include = include_pinned.unwrap_or(false);
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.release_all_downloaded_video_cache(include))
+        .await
+        .map_err(|e| IpcError {
+            code: "VIDEO_RELEASE_ALL_FAILED",
+            message: format!("批量释放视频缓存失败：{e}"),
+        })?
+        .map_err(Into::into)
 }
 
 /// Reads up to 512 KiB of UTF-8 text/Markdown/code content for Quick Look document preview.

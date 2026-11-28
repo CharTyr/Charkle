@@ -33,12 +33,13 @@ import {
   useResolvedIsDark,
 } from '../../design-system';
 import {
+  isPlainWebBookmark,
   moveAssetsToFolderWithUndo,
   useCoordinatorStore,
   useLibraryStore,
   useMoodboardStore,
 } from '../../stores';
-import type { AssetRecord } from '../../types/domain';
+import { hasPlayableBoundVideo, type AssetRecord } from '../../types/domain';
 import { beginPointerDrag, wasRecentPointerDrag } from '../dnd/PointerDragContext';
 import { AudioStudioViewer } from '../quicklook/AudioStudioViewer';
 import { DocumentMarkdownViewer } from '../quicklook/DocumentMarkdownViewer';
@@ -128,13 +129,18 @@ const FilmstripStageVideo: React.FC<{
   assetHex?: string;
   assetColors?: string;
 }> = ({ src, poster, assetHex, assetColors }) => {
+  const autoPlayVideo = useCoordinatorStore((s) => s.quickLookPreviewPrefs.autoPlayVideo);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
     const v = videoRef.current;
     return () => {
       if (v) {
-        v.pause();
+        try {
+          v.pause();
+        } catch {
+          // Ignore in jsdom
+        }
         v.removeAttribute('src');
         try {
           v.load();
@@ -151,7 +157,8 @@ const FilmstripStageVideo: React.FC<{
       src={src}
       poster={poster}
       controls
-      autoPlay
+      preload="metadata"
+      autoPlay={autoPlayVideo}
       playsInline
       data-asset-hex={assetHex}
       data-asset-colors={assetColors}
@@ -161,11 +168,7 @@ const FilmstripStageVideo: React.FC<{
 };
 
 function isPlainWebBookmarkAsset(item: AssetRecord): boolean {
-  return (
-    item.mediaKind === 'webBookmark' &&
-    !item.richMetadata?.githubRepo &&
-    !item.richMetadata?.socialPost
-  );
+  return isPlainWebBookmark(item);
 }
 
 function cacheBustedUrl(url: string, updatedAt: string | number | null | undefined): string {
@@ -724,6 +727,42 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
           webThumbRev > 0
             ? `${String(activeAsset.updatedAt ?? 0)}-${webThumbRev}`
             : activeAsset.updatedAt;
+        if (hasPlayableBoundVideo(activeAsset)) {
+          return (
+            <div className="w-full h-full flex flex-col items-center justify-center gap-3 py-1">
+              <div className="relative flex-1 min-h-0 max-w-full flex items-center justify-center">
+                <FilmstripStageVideo
+                  key={`${activeAsset.id}:bound-video`}
+                  src={transport.originalUrl(activeAsset.id)}
+                  poster={cacheBustedUrl(
+                    transport.thumbnailUrl(activeAsset.id, 'preview1400'),
+                    webThumbVer,
+                  )}
+                  assetHex={stageAssetHex}
+                  assetColors={stageAssetColors}
+                />
+              </div>
+              {activeAsset.sourceURL && (
+                <button
+                  type="button"
+                  onClick={() => openExternalBookmark(activeAsset)}
+                  className="charkle-pressable win-acrylic shrink-0 max-w-[min(560px,90%)] rounded-[var(--win-radius-overlay)] px-3.5 py-1.5 inline-flex items-center gap-2 text-[12px] text-[var(--text-primary)] cursor-pointer"
+                >
+                  <span
+                    className="h-2 w-2 rounded-full shrink-0"
+                    style={{ backgroundColor: accentHex }}
+                  />
+                  <span className="font-semibold charkle-mono truncate">{domain}</span>
+                  <span className="h-3 w-px bg-[var(--win-stroke-divider)] shrink-0" />
+                  <span className="inline-flex items-center gap-1 font-medium text-[var(--accent)] shrink-0">
+                    <Open16Regular className="w-3.5 h-3.5" />
+                    在默认浏览器中打开
+                  </span>
+                </button>
+              )}
+            </div>
+          );
+        }
         if (!fallbackThumb) {
           return (
             <div className="w-full h-full flex flex-col items-center justify-center gap-3 py-1">

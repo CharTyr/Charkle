@@ -10,6 +10,7 @@ pub mod query;
 pub mod settings;
 pub mod sync;
 pub mod updater;
+pub mod video;
 pub mod window;
 
 use std::path::PathBuf;
@@ -29,12 +30,14 @@ use uuid::Uuid;
 use crate::commands::updater::UpdaterRuntimeState;
 use crate::desktop::{CaptureFrameStore, HotkeyConfig, ShelfSettings};
 use crate::pinterest_bridge::PinterestSessionBridge;
+use crate::video_auth_bridge::VideoPlatformAuthBridge;
 
 pub struct AppState {
     pub engine: Arc<LiveCharkleEngine>,
     pub extension_bridge: Arc<LocalExtensionBridgeServer>,
     pub updater: Arc<UpdaterRuntimeState>,
     pub pinterest: Arc<PinterestSessionBridge>,
+    pub video_auth: Arc<VideoPlatformAuthBridge>,
     pub pinterest_board_import_cancel: Arc<AtomicBool>,
     pub data_dir: PathBuf,
     pub usage_store: Arc<CloudAIUsageStore>,

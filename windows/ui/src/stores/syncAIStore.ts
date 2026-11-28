@@ -9,6 +9,7 @@ import {
   type BackendTestResultDto,
   type CacheStats,
   type CloudAIUsageCategory,
+  type DownloadedVideoCacheItem,
   type DriveSyncConfig,
   type ExternalAgentAccessLevel,
   type ExternalAgentConfig,
@@ -44,6 +45,8 @@ export interface SyncAIState {
   lastSyncReport: SyncReport | null;
   lastMigrationReport: StorageMigrationReport | null;
   cacheStats: CacheStats | null;
+  downloadedVideoCache: DownloadedVideoCacheItem[];
+  loadingVideoCache: boolean;
   syncing: boolean;
   syncingBackendId: string | null;
   migrating: boolean;
@@ -111,6 +114,8 @@ export interface SyncAIState {
   syncNow: () => Promise<SyncReport | null>;
   setCacheBudgetBytes: (bytes: number) => Promise<void>;
   evictCacheNow: () => Promise<void>;
+  refreshDownloadedVideoCache: () => Promise<void>;
+  applyCacheStatsSnapshot: (stats: CacheStats, videoItems?: DownloadedVideoCacheItem[]) => void;
 
   saveAiConfig: (
     config: AIProviderConfig,
@@ -151,6 +156,8 @@ export const useSyncAIStore = create<SyncAIState>((set, get) => ({
   lastSyncReport: null,
   lastMigrationReport: null,
   cacheStats: null,
+  downloadedVideoCache: [],
+  loadingVideoCache: false,
   syncing: false,
   syncingBackendId: null,
   migrating: false,
@@ -193,11 +200,12 @@ export const useSyncAIStore = create<SyncAIState>((set, get) => ({
 
   async refreshSyncAndCache() {
     const transport = getTransport();
-    const [syncConfigRes, syncStatusRes, cacheStatsRes, authStateRes, icloudRes] =
+    const [syncConfigRes, syncStatusRes, cacheStatsRes, videoCacheRes, authStateRes, icloudRes] =
       await Promise.allSettled([
         transport.syncConfig(),
         transport.syncStatus(),
         transport.cacheStats(),
+        transport.listDownloadedVideoCache(),
         transport.getSyncAuthState(),
         transport.probeICloudDriveAvailability(),
       ]);
@@ -205,6 +213,8 @@ export const useSyncAIStore = create<SyncAIState>((set, get) => ({
       syncConfig: syncConfigRes.status === 'fulfilled' ? syncConfigRes.value : s.syncConfig,
       syncStatus: syncStatusRes.status === 'fulfilled' ? syncStatusRes.value : s.syncStatus,
       cacheStats: cacheStatsRes.status === 'fulfilled' ? cacheStatsRes.value : s.cacheStats,
+      downloadedVideoCache:
+        videoCacheRes.status === 'fulfilled' ? videoCacheRes.value : s.downloadedVideoCache,
       iCloudAvailability:
         icloudRes.status === 'fulfilled' ? icloudRes.value : s.iCloudAvailability,
       hasGoogleOAuthClient:
@@ -224,6 +234,7 @@ export const useSyncAIStore = create<SyncAIState>((set, get) => ({
       syncConfigRes,
       syncStatusRes,
       cacheStatsRes,
+      videoCacheRes,
       aiStateRes,
       typesafeStateRes,
       agentStateRes,
@@ -234,6 +245,7 @@ export const useSyncAIStore = create<SyncAIState>((set, get) => ({
       transport.syncConfig(),
       transport.syncStatus(),
       transport.cacheStats(),
+      transport.listDownloadedVideoCache(),
       transport.getAiProviderState(),
       transport.getTypesafeState(),
       transport.getExternalAgentState(),
@@ -245,6 +257,8 @@ export const useSyncAIStore = create<SyncAIState>((set, get) => ({
       syncConfig: syncConfigRes.status === 'fulfilled' ? syncConfigRes.value : s.syncConfig,
       syncStatus: syncStatusRes.status === 'fulfilled' ? syncStatusRes.value : s.syncStatus,
       cacheStats: cacheStatsRes.status === 'fulfilled' ? cacheStatsRes.value : s.cacheStats,
+      downloadedVideoCache:
+        videoCacheRes.status === 'fulfilled' ? videoCacheRes.value : s.downloadedVideoCache,
       iCloudAvailability:
         icloudRes.status === 'fulfilled' ? icloudRes.value : s.iCloudAvailability,
       aiState: aiStateRes.status === 'fulfilled' ? aiStateRes.value : s.aiState,
@@ -685,9 +699,11 @@ export const useSyncAIStore = create<SyncAIState>((set, get) => ({
   async evictCacheNow() {
     set({ errorMessage: null });
     try {
-      const cacheStats = await getTransport().evictCacheNow();
+      const transport = getTransport();
+      const cacheStats = await transport.evictCacheNow();
+      const downloadedVideoCache = await transport.listDownloadedVideoCache().catch(() => []);
       const msg = '已释放临时本地缓存（已保留在本地的内容未受影响）';
-      set({ cacheStats, statusMessage: msg });
+      set({ cacheStats, downloadedVideoCache, statusMessage: msg });
       useCoordinatorStore.getState().pushToast({
         message: msg,
         tone: 'info',
@@ -700,6 +716,31 @@ export const useSyncAIStore = create<SyncAIState>((set, get) => ({
         tone: 'error',
       });
     }
+  },
+
+  async refreshDownloadedVideoCache() {
+    set({ loadingVideoCache: true });
+    try {
+      const transport = getTransport();
+      const [statsRes, listRes] = await Promise.allSettled([
+        transport.cacheStats(),
+        transport.listDownloadedVideoCache(),
+      ]);
+      set((s) => ({
+        cacheStats: statsRes.status === 'fulfilled' ? statsRes.value : s.cacheStats,
+        downloadedVideoCache:
+          listRes.status === 'fulfilled' ? listRes.value : s.downloadedVideoCache,
+      }));
+    } finally {
+      set({ loadingVideoCache: false });
+    }
+  },
+
+  applyCacheStatsSnapshot(stats, videoItems) {
+    set((s) => ({
+      cacheStats: stats,
+      downloadedVideoCache: videoItems ?? s.downloadedVideoCache,
+    }));
   },
 
   async saveAiConfig(config, opts) {

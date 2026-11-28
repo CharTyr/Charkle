@@ -431,6 +431,25 @@ impl LibraryDatabase {
                 }
             }
 
+            if !rich.video_clip_annotations.is_empty() {
+                let mut clip_lines = Vec::new();
+                for clip in &rich.video_clip_annotations {
+                    if let Some(ref t) = clip.title {
+                        let clean = t.trim();
+                        if !clean.is_empty() {
+                            clip_lines.push(clean);
+                        }
+                    }
+                    let clean_note = clip.note.trim();
+                    if !clean_note.is_empty() {
+                        clip_lines.push(clean_note);
+                    }
+                }
+                if !clip_lines.is_empty() {
+                    append_block(&mut extra_ocr, clip_lines.join("\n"));
+                }
+            }
+
             if let Some(ref exif) = rich.photo_exif {
                 let cam = exif.camera_display_name().unwrap_or_default();
                 let exp = exif.exposure_summary().unwrap_or_default();
@@ -2638,6 +2657,44 @@ impl LibraryDatabase {
                                     .clone()
                                     .unwrap_or_else(AssetRichMetadata::default);
                                 rich.ai_generation = Some(dup_ai.clone());
+                                keeper.rich_metadata = Some(rich);
+                                did_mutate_keeper = true;
+                            }
+                        }
+                        if let Some(dup_clips) = dup
+                            .rich_metadata
+                            .as_ref()
+                            .map(|r| &r.video_clip_annotations)
+                            .filter(|clips| !clips.is_empty())
+                        {
+                            let mut rich = keeper
+                                .rich_metadata
+                                .clone()
+                                .unwrap_or_else(AssetRichMetadata::default);
+                            let mut merged_any = false;
+                            for clip in dup_clips {
+                                let already_exists = rich.video_clip_annotations.iter().any(|k| {
+                                    k.id.eq_ignore_ascii_case(&clip.id)
+                                        || ((k.start_seconds - clip.start_seconds).abs() < 0.05
+                                            && (k.end_seconds - clip.end_seconds).abs() < 0.05
+                                            && k.note.trim().eq_ignore_ascii_case(clip.note.trim()))
+                                });
+                                if !already_exists {
+                                    let mut cloned = clip.clone();
+                                    // Local clip thumbnails live under the source asset's folder, so
+                                    // merged clips fall back cleanly without broken image requests.
+                                    cloned.has_thumbnail = false;
+                                    rich.video_clip_annotations.push(cloned);
+                                    merged_any = true;
+                                }
+                            }
+                            if merged_any {
+                                rich.video_clip_annotations.sort_by(|a, b| {
+                                    a.start_seconds
+                                        .total_cmp(&b.start_seconds)
+                                        .then_with(|| a.end_seconds.total_cmp(&b.end_seconds))
+                                        .then_with(|| a.created_at.cmp(&b.created_at))
+                                });
                                 keeper.rich_metadata = Some(rich);
                                 did_mutate_keeper = true;
                             }

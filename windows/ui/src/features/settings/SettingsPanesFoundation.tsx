@@ -22,6 +22,7 @@ import {
   PersonCircle16Regular,
   Sparkle16Regular,
   Star16Regular,
+  VideoClip16Regular,
   WeatherMoon16Regular,
   WeatherSunny16Regular,
 } from '@fluentui/react-icons';
@@ -37,23 +38,28 @@ import {
   useResolvedIsDark,
   type ThemeMode,
 } from '../../design-system';
-import { useCoordinatorStore, useSyncAIStore } from '../../stores';
+import { useCoordinatorStore, useLibraryStore, useSyncAIStore } from '../../stores';
 import {
+  QUICKLOOK_ASSET_FORMAT_META,
   backendLocationSummary,
   backendModeLabel,
   createDefaultBackendProfile,
   enabledBackends,
   enabledCloudBackends,
+  formatVideoDurationText,
   isDirectGoogleDriveAccount,
   resolveBackends,
   synchronizePrimaryFields,
   type DriveSyncConfig,
   type DriveTransportMode,
   type GalleryLayoutMode,
+  type QuickLookFormatModeSetting,
+  type QuickLookPreviewMode,
   type StorageMigrationReport,
   type SyncBackendProfile,
   type SyncBackendStatus,
   type SyncStatus,
+  type VideoDownloadStoragePolicy,
 } from '../../types/domain';
 import {
   activeStorageLocationSummary,
@@ -1154,12 +1160,25 @@ export const GeneralSettingsPane: React.FC = () => {
   const setLayoutMode = useCoordinatorStore((s) => s.setLayoutMode);
   const sidebarCollapsed = useCoordinatorStore((s) => s.sidebarCollapsed);
   const setSidebarCollapsed = useCoordinatorStore((s) => s.setSidebarCollapsed);
+  const quickLookPreviewPrefs = useCoordinatorStore((s) => s.quickLookPreviewPrefs);
+  const setQuickLookGlobalMode = useCoordinatorStore((s) => s.setQuickLookGlobalMode);
+  const setQuickLookFormatMode = useCoordinatorStore((s) => s.setQuickLookFormatMode);
+  const setQuickLookAutoPlayVideo = useCoordinatorStore((s) => s.setQuickLookAutoPlayVideo);
+  const resetQuickLookPreviewPrefs = useCoordinatorStore((s) => s.resetQuickLookPreviewPrefs);
   const openOnboarding = useCoordinatorStore((s) => s.openOnboarding);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
   const setStatusFeedback = useSyncAIStore((s) => s.setStatusFeedback);
   const isDark = useResolvedIsDark(themeMode);
 
   const [autostart, setAutostart] = useState(false);
+
+  const customPreviewFormatCount = QUICKLOOK_ASSET_FORMAT_META.filter(
+    (item) => quickLookPreviewPrefs.formatModes[item.key] !== 'global',
+  ).length;
+  const hasCustomQuickLookPrefs =
+    quickLookPreviewPrefs.globalMode !== 'fillLeft' ||
+    quickLookPreviewPrefs.autoPlayVideo ||
+    customPreviewFormatCount > 0;
 
   const followWindowsAccent = accentSource === 'windows';
   const defaultStudioHex = isDark ? '#5B8DEF' : '#2A60E0';
@@ -1295,6 +1314,119 @@ export const GeneralSettingsPane: React.FC = () => {
         </SettingsRow>
       </SettingsSection>
 
+      <SettingsSection
+        title="快速预览与影院模式"
+        caption="可按不同收藏格式分别设定，默认跟随全局"
+        data-testid="settings-quicklook-preview-modes"
+        action={
+          hasCustomQuickLookPrefs ? (
+            <SettingsButton
+              variant="subtle"
+              size="xs"
+              data-testid="settings-quicklook-modes-reset"
+              onClick={() => {
+                resetQuickLookPreviewPrefs();
+                setStatusFeedback('已恢复默认快速预览模式设置', null);
+              }}
+            >
+              恢复默认
+            </SettingsButton>
+          ) : undefined
+        }
+      >
+        <SettingsRow
+          title="全局默认预览模式"
+          subtitle="预览右侧配有可折叠「隐藏栏」：不隐藏时详情占满左侧预览；隐藏后自动启用沉浸影院模式"
+        >
+          <SegmentedControl<QuickLookPreviewMode>
+            value={quickLookPreviewPrefs.globalMode}
+            onChange={(next) => {
+              setQuickLookGlobalMode(next);
+              setStatusFeedback(
+                next === 'cinema'
+                  ? '全局快速预览默认模式已设为「影院模式」'
+                  : '全局快速预览默认模式已设为「占满左侧」',
+                null,
+              );
+            }}
+            ariaLabel="全局默认快速预览模式"
+            options={[
+              { value: 'fillLeft', label: '占满左侧' },
+              { value: 'cinema', label: '影院模式' },
+            ]}
+          />
+        </SettingsRow>
+
+        <SettingsCardDivider />
+
+        <SettingsRow
+          title="打开视频时自动播放"
+          subtitle="默认关闭（打开视频保持暂停）；开启后在快速预览与胶片视图打开视频将自动播放"
+          data-testid="settings-quicklook-autoplay-video-row"
+        >
+          <SettingsSwitch
+            checked={quickLookPreviewPrefs.autoPlayVideo}
+            ariaLabel="打开视频时自动播放"
+            onChange={(checked) => {
+              setQuickLookAutoPlayVideo(checked);
+              setStatusFeedback(
+                checked ? '已开启打开视频时自动播放' : '已设为打开视频默认不自动播放',
+                null,
+              );
+            }}
+          />
+        </SettingsRow>
+
+        <SettingsCardDivider />
+
+        <div className="px-4 py-3 flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px] font-semibold text-[var(--text-secondary)]">
+              按收藏格式单独设置
+            </span>
+            <span className="text-[11px] text-[var(--text-tertiary)] charkle-tabular">
+              {customPreviewFormatCount > 0
+                ? `已自定义 ${customPreviewFormatCount} 项，其余跟随全局（${quickLookPreviewPrefs.globalMode === 'cinema' ? '影院模式' : '占满左侧'}）`
+                : `当前全部跟随全局（${quickLookPreviewPrefs.globalMode === 'cinema' ? '影院模式' : '占满左侧'}）`}
+            </span>
+          </div>
+
+          <div className="flex flex-col divide-y divide-[var(--win-stroke-divider)] rounded-[var(--win-radius-control)] border border-[var(--win-stroke-card)] bg-[var(--settings-subtle)]/55 overflow-hidden">
+            {QUICKLOOK_ASSET_FORMAT_META.map((fmt) => {
+              const currentValue = quickLookPreviewPrefs.formatModes[fmt.key] ?? 'global';
+              return (
+                <div
+                  key={fmt.key}
+                  data-testid={`settings-preview-format-row-${fmt.key}`}
+                  className="px-3 py-2 flex items-center justify-between gap-3 flex-wrap"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[12.5px] font-medium text-[var(--text-primary)] truncate">
+                      {fmt.label}
+                    </div>
+                    <div className="text-[11px] text-[var(--text-tertiary)] truncate">
+                      {fmt.description}
+                    </div>
+                  </div>
+                  <SegmentedControl<QuickLookFormatModeSetting>
+                    value={currentValue}
+                    onChange={(next) => {
+                      setQuickLookFormatMode(fmt.key, next);
+                    }}
+                    ariaLabel={`${fmt.label}预览模式`}
+                    options={[
+                      { value: 'global', label: '全局' },
+                      { value: 'fillLeft', label: '占满左侧' },
+                      { value: 'cinema', label: '影院模式' },
+                    ]}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </SettingsSection>
+
       <SettingsSection title="强调色" data-testid="settings-accent-controls">
         <SettingsRow
           icon={<Color20Regular className="w-[18px] h-[18px]" />}
@@ -1380,17 +1512,25 @@ export const GeneralSettingsPane: React.FC = () => {
 export const LibrarySettingsPane: React.FC = () => {
   const setSettingsTab = useCoordinatorStore((s) => s.setSettingsTab);
   const closeSettings = useCoordinatorStore((s) => s.closeSettings);
+  const openQuickLook = useCoordinatorStore((s) => s.openQuickLook);
   const openDeduplication = useCoordinatorStore((s) => s.openDeduplication);
+  const videoDownloadStoragePolicy = useCoordinatorStore((s) => s.videoDownloadStoragePolicy);
+  const setVideoDownloadStoragePolicy = useCoordinatorStore((s) => s.setVideoDownloadStoragePolicy);
   const syncConfig = useSyncAIStore((s) => s.syncConfig);
   const cacheStats = useSyncAIStore((s) => s.cacheStats);
+  const downloadedVideoCache = useSyncAIStore((s) => s.downloadedVideoCache);
+  const loadingVideoCache = useSyncAIStore((s) => s.loadingVideoCache);
   const diagnostics = useSyncAIStore((s) => s.diagnostics);
   const syncing = useSyncAIStore((s) => s.syncing);
   const migrating = useSyncAIStore((s) => s.migrating);
   const lastMigrationReport = useSyncAIStore((s) => s.lastMigrationReport);
   const setCacheBudgetBytes = useSyncAIStore((s) => s.setCacheBudgetBytes);
   const evictCacheNow = useSyncAIStore((s) => s.evictCacheNow);
+  const refreshDownloadedVideoCache = useSyncAIStore((s) => s.refreshDownloadedVideoCache);
   const syncNow = useSyncAIStore((s) => s.syncNow);
   const openDirectoryInExplorer = useSyncAIStore((s) => s.openDirectoryInExplorer);
+  const releaseBookmarkLocalVideos = useLibraryStore((s) => s.releaseBookmarkLocalVideos);
+  const releaseAllDownloadedVideoCache = useLibraryStore((s) => s.releaseAllDownloadedVideoCache);
 
   const cfg = syncConfig ?? DEFAULT_SYNC_CONFIG;
   const budgetGb = Math.max(
@@ -1400,10 +1540,29 @@ export const LibrarySettingsPane: React.FC = () => {
   const [sliderGb, setSliderGb] = useState(budgetGb);
   const [showWizard, setShowWizard] = useState(false);
   const [evicting, setEvicting] = useState(false);
+  const [releasingAllVideos, setReleasingAllVideos] = useState(false);
+  const [releasingVideoAssetId, setReleasingVideoAssetId] = useState<string | null>(null);
 
   useEffect(() => {
     setSliderGb(budgetGb);
   }, [budgetGb]);
+
+  useEffect(() => {
+    void refreshDownloadedVideoCache();
+  }, [refreshDownloadedVideoCache]);
+
+  const downloadedVideoBytes =
+    cacheStats?.downloadedVideoBytes ??
+    downloadedVideoCache.reduce((sum, item) => sum + Math.max(0, item.fileSizeBytes), 0);
+  const downloadedVideoCount = cacheStats?.downloadedVideoCount ?? downloadedVideoCache.length;
+  const reclaimableVideoCount =
+    cacheStats?.reclaimableVideoCount ??
+    downloadedVideoCache.filter((item) => !item.pinnedOffline).length;
+  const reclaimableVideoBytes =
+    cacheStats?.reclaimableVideoBytes ??
+    downloadedVideoCache
+      .filter((item) => !item.pinnedOffline)
+      .reduce((sum, item) => sum + Math.max(0, item.fileSizeBytes), 0);
 
   const thumbBytes = cacheStats?.thumbnailBytes ?? 0;
   const origBytes = cacheStats?.originalCacheBytes ?? 0;
@@ -1661,7 +1820,7 @@ export const LibrarySettingsPane: React.FC = () => {
 
         <SettingsRow
           title="清理临时原件缓存"
-          subtitle="立即释放未设为「始终保留在本地」的临时原件，云端与本地原件安全保留"
+          subtitle="立即释放未设为「始终保留在本地」的临时原件与未固定视频缓存，云端与本地原件安全保留"
         >
           <SettingsButton
             variant="standard"
@@ -1679,6 +1838,175 @@ export const LibrarySettingsPane: React.FC = () => {
             {evicting ? '清理中…' : '立即清理'}
           </SettingsButton>
         </SettingsRow>
+      </SettingsSection>
+
+      <SettingsSection
+        title="已下载视频缓存"
+        caption={
+          downloadedVideoCount > 0
+            ? `${downloadedVideoCount} 个视频 · ${formatBytes(downloadedVideoBytes)}`
+            : '零本地占用'
+        }
+        data-testid="settings-video-cache-section"
+      >
+        <SettingsRow
+          icon={<VideoClip16Regular className="w-[18px] h-[18px]" />}
+          title="视频下载默认方式"
+          subtitle="默认按需下载为本地临时缓存，随时可一键释放磁盘空间并完整保留书签、封面、笔记与片段标注"
+        >
+          <SegmentedControl<VideoDownloadStoragePolicy>
+            value={videoDownloadStoragePolicy}
+            onChange={setVideoDownloadStoragePolicy}
+            ariaLabel="视频下载默认本地存储方式"
+            options={[
+              { value: 'temporaryCache', label: '临时缓存（推荐）' },
+              { value: 'pinnedOffline', label: '常驻本地' },
+            ]}
+          />
+        </SettingsRow>
+
+        <SettingsCardDivider />
+
+        <SettingsRow
+          title="已下载本地视频空间"
+          subtitle={
+            downloadedVideoCount > 0
+              ? `当前共缓存 ${downloadedVideoCount} 个视频（${formatBytes(downloadedVideoBytes)}），其中可一键释放的临时视频 ${reclaimableVideoCount} 个（${formatBytes(reclaimableVideoBytes)}）`
+              : '暂无已下载的本地视频缓存；所有 Bilibili / YouTube / 抖音 / 网页视频均保持在线流式零占用'
+          }
+        >
+          <SettingsButton
+            variant="standard"
+            size="xs"
+            disabled={loadingVideoCache || releasingAllVideos}
+            data-testid="settings-refresh-video-cache-btn"
+            onClick={() => void refreshDownloadedVideoCache()}
+          >
+            <ArrowSync16Regular
+              className={`w-3.5 h-3.5 shrink-0 ${loadingVideoCache ? 'animate-spin motion-reduce:animate-none' : ''}`}
+            />
+            刷新
+          </SettingsButton>
+          <SettingsButton
+            variant="accent"
+            size="xs"
+            loading={releasingAllVideos}
+            disabled={reclaimableVideoCount === 0 || releasingAllVideos || syncing || migrating}
+            data-testid="settings-release-temp-video-cache-btn"
+            onClick={async () => {
+              setReleasingAllVideos(true);
+              try {
+                await releaseAllDownloadedVideoCache(false);
+              } finally {
+                setReleasingAllVideos(false);
+              }
+            }}
+          >
+            <Cloud16Regular className="w-3.5 h-3.5 shrink-0" />
+            {releasingAllVideos ? '释放中…' : '一键释放临时视频'}
+          </SettingsButton>
+        </SettingsRow>
+
+        {downloadedVideoCache.length > 0 && (
+          <>
+            <SettingsCardDivider />
+            <div
+              data-testid="settings-video-cache-list"
+              className="px-4 py-3 flex flex-col gap-2"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)]">
+                <span>已下载视频明细（按占用空间排序）</span>
+                {downloadedVideoCount > reclaimableVideoCount && (
+                  <button
+                    type="button"
+                    data-testid="settings-release-all-including-pinned-btn"
+                    disabled={releasingAllVideos || syncing || migrating}
+                    onClick={async () => {
+                      setReleasingAllVideos(true);
+                      try {
+                        await releaseAllDownloadedVideoCache(true);
+                      } finally {
+                        setReleasingAllVideos(false);
+                      }
+                    }}
+                    className="text-[11.5px] font-medium text-[var(--accent)] hover:underline disabled:opacity-50 cursor-pointer"
+                  >
+                    含常驻项全部释放（{downloadedVideoCount}）
+                  </button>
+                )}
+              </div>
+
+              <div className="max-h-[220px] overflow-y-auto charkle-scroll flex flex-col divide-y divide-[var(--win-stroke-divider)] rounded-[var(--win-radius-control)] border border-[var(--win-stroke-card)] bg-[var(--settings-subtle)]/55">
+                {downloadedVideoCache.map((item) => {
+                  const durText = formatVideoDurationText(item.durationSeconds);
+                  const isBusy = releasingVideoAssetId === item.assetId || releasingAllVideos;
+                  return (
+                    <div
+                      key={item.assetId}
+                      data-testid={`settings-video-cache-row-${item.assetId}`}
+                      className="px-3 py-2 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-[12.5px] font-medium text-[var(--text-primary)] truncate">
+                            {item.title}
+                          </span>
+                          <span className="px-1.5 py-[0.5px] rounded-[var(--win-radius-control)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-card)] text-[10px] font-medium text-[var(--text-secondary)] shrink-0">
+                            {item.platformLabel}
+                          </span>
+                          {item.pinnedOffline && (
+                            <span className="px-1.5 py-[0.5px] rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-semibold shrink-0">
+                              常驻本地
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 text-[11px] text-[var(--text-tertiary)] charkle-tabular">
+                          <span className="font-medium text-[var(--text-secondary)]">
+                            {formatBytes(item.fileSizeBytes)}
+                          </span>
+                          {durText && <span>· {durText}</span>}
+                          {item.clipCount > 0 && <span>· {item.clipCount} 个片段标注（安全保留）</span>}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <SettingsButton
+                          variant="subtle"
+                          size="xs"
+                          onClick={() => {
+                            closeSettings();
+                            openQuickLook(item.assetId, null);
+                          }}
+                        >
+                          预览
+                        </SettingsButton>
+                        <SettingsButton
+                          variant="standard"
+                          size="xs"
+                          loading={releasingVideoAssetId === item.assetId}
+                          disabled={isBusy}
+                          data-testid={`settings-release-video-item-${item.assetId}`}
+                          onClick={async () => {
+                            setReleasingVideoAssetId(item.assetId);
+                            try {
+                              await releaseBookmarkLocalVideos([item.assetId], undefined, {
+                                allowPinned: true,
+                              });
+                            } finally {
+                              setReleasingVideoAssetId(null);
+                            }
+                          }}
+                        >
+                          释放
+                        </SettingsButton>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </>
+        )}
       </SettingsSection>
 
       <StorageLocationWizardModal open={showWizard} onClose={() => setShowWizard(false)} />

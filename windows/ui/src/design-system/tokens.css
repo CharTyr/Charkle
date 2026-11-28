@@ -157,6 +157,10 @@
   --win-slider-track: rgba(0, 0, 0, 0.22);
   --win-slider-thumb-outer: #FFFFFF;
 
+  /* Video Clip Trimmer Surfaces */
+  --win-clip-scrim: rgba(0, 0, 0, 0.14);
+  --win-clip-tick: rgba(0, 0, 0, 0.12);
+
   color-scheme: light;
 }
 
@@ -251,6 +255,9 @@
   --win-switch-thumb-off: rgba(255, 255, 255, 0.78);
   --win-slider-track: rgba(255, 255, 255, 0.28);
   --win-slider-thumb-outer: #3A3D45;
+
+  --win-clip-scrim: rgba(0, 0, 0, 0.46);
+  --win-clip-tick: rgba(255, 255, 255, 0.12);
 
   color-scheme: dark;
 }
@@ -1154,6 +1161,100 @@ textarea {
   animation: charkle-shockwave 680ms var(--win-ease-out) both;
 }
 
+/* Video Clip Trimmer: tactile handle guidance (finite one-shot, 0% idle CPU) */
+.win-clip-track {
+  transition:
+    height 200ms var(--win-ease-out),
+    border-color var(--win-duration-fast) var(--win-ease-out),
+    box-shadow var(--win-duration-fast) var(--win-ease-out);
+}
+
+.win-clip-handle {
+  touch-action: none;
+  transition:
+    transform var(--win-duration-faster) var(--win-ease-out),
+    filter var(--win-duration-faster) var(--win-ease-out),
+    box-shadow var(--win-duration-fast) var(--win-ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .win-clip-handle:hover {
+    filter: brightness(1.08);
+    transform: scaleX(1.08);
+  }
+}
+
+.win-clip-handle[data-dragging="true"] {
+  filter: brightness(1.14);
+  transform: scaleX(1.12);
+}
+
+@keyframes win-clip-handle-intro-left {
+  0% {
+    opacity: 0;
+    transform: translateX(-8px) scaleY(0.84);
+  }
+  46% {
+    opacity: 1;
+    transform: translateX(-3px) scaleY(1.04);
+  }
+  74% {
+    opacity: 1;
+    transform: translateX(1px) scaleY(1);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scaleY(1);
+  }
+}
+
+@keyframes win-clip-handle-intro-right {
+  0% {
+    opacity: 0;
+    transform: translateX(8px) scaleY(0.84);
+  }
+  46% {
+    opacity: 1;
+    transform: translateX(3px) scaleY(1.04);
+  }
+  74% {
+    opacity: 1;
+    transform: translateX(-1px) scaleY(1);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scaleY(1);
+  }
+}
+
+@keyframes win-clip-handle-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.72), 0 0 0 0 var(--accent-ring);
+  }
+  45% {
+    box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.56), 0 0 0 6px var(--accent-soft);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent, 0 0 0 10px transparent;
+  }
+}
+
+.win-clip-handle-intro-left {
+  animation:
+    win-clip-handle-intro-left 480ms var(--win-ease-out) 1 both,
+    win-clip-handle-pulse 640ms var(--win-ease-out) 1 110ms both;
+}
+
+.win-clip-handle-intro-right {
+  animation:
+    win-clip-handle-intro-right 480ms var(--win-ease-out) 1 both,
+    win-clip-handle-pulse 640ms var(--win-ease-out) 1 110ms both;
+}
+
+.win-clip-handle-flash {
+  animation: win-clip-handle-pulse 420ms var(--win-ease-out) 1 both;
+}
+
 /* Hardware Notch Shelf fluid morph */
 .charkle-shelf-shell {
   transform-origin: top center;
@@ -1255,8 +1356,22 @@ textarea {
   .charkle-step-fwd,
   .charkle-step-back,
   .charkle-spotlight-pulse,
-  .charkle-shockwave {
+  .charkle-shockwave,
+  .win-clip-handle-intro-left,
+  .win-clip-handle-intro-right,
+  .win-clip-handle-flash {
     animation: none;
+  }
+
+  .win-clip-track {
+    transition: opacity 150ms linear;
+  }
+
+  .win-clip-handle,
+  .win-clip-handle:hover,
+  .win-clip-handle[data-dragging="true"] {
+    transform: none !important;
+    transition: none !important;
   }
 }
 
@@ -1293,8 +1408,22 @@ textarea {
 :root[data-animations="disabled"] .charkle-step-fwd,
 :root[data-animations="disabled"] .charkle-step-back,
 :root[data-animations="disabled"] .charkle-spotlight-pulse,
-:root[data-animations="disabled"] .charkle-shockwave {
+:root[data-animations="disabled"] .charkle-shockwave,
+:root[data-animations="disabled"] .win-clip-handle-intro-left,
+:root[data-animations="disabled"] .win-clip-handle-intro-right,
+:root[data-animations="disabled"] .win-clip-handle-flash {
   animation: none;
+}
+
+:root[data-animations="disabled"] .win-clip-track {
+  transition: opacity 150ms linear;
+}
+
+:root[data-animations="disabled"] .win-clip-handle,
+:root[data-animations="disabled"] .win-clip-handle:hover,
+:root[data-animations="disabled"] .win-clip-handle[data-dragging="true"] {
+  transform: none !important;
+  transition: none !important;
 }
 
 :root[data-animations="disabled"] .charkle-pressable:active:not(:disabled),

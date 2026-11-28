@@ -6,17 +6,21 @@ import {
 } from '@fluentui/react-icons';
 import { getTransport } from '../../api/transport';
 import { Button } from '../../design-system';
-import type { AssetRecord } from '../../types/domain';
+import type { AssetRecord, QuickLookPreviewMode } from '../../types/domain';
 
 export interface Model3DViewerProps {
   asset: AssetRecord;
+  previewMode?: QuickLookPreviewMode;
 }
 
 /**
  * Interactive 3D model Quick Look viewer supporting GLB/GLTF/OBJ/STL
  * with top-right format badge & camera reset (1:1 macOS `QuickLookModel3DViewer`).
  */
-export const Model3DViewer: React.FC<Model3DViewerProps> = ({ asset }) => {
+export const Model3DViewer: React.FC<Model3DViewerProps> = ({
+  asset,
+  previewMode = 'fillLeft',
+}) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const resetFnRef = useRef<(() => void) | null>(null);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -282,7 +286,10 @@ export const Model3DViewer: React.FC<Model3DViewerProps> = ({ asset }) => {
   return (
     <div
       onClick={(e) => e.stopPropagation()}
-      className="relative w-full h-full max-w-[960px] max-h-[78vh] mx-auto rounded-[var(--win-radius-dialog)] overflow-hidden bg-[#181A20] border border-white/10 shadow-[0_24px_60px_rgba(0,0,0,0.48)]"
+      className={[
+        'relative w-full h-full max-h-full mx-auto rounded-[var(--win-radius-dialog)] overflow-hidden bg-[#181A20] border border-white/10 shadow-[0_24px_60px_rgba(0,0,0,0.48)]',
+        previewMode === 'cinema' ? 'max-w-none' : 'max-w-[1360px]',
+      ].join(' ')}
     >
       <div ref={mountRef} className="w-full h-full min-h-[420px]" />
 

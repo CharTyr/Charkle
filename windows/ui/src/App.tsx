@@ -1320,7 +1320,12 @@ export const App: React.FC = () => {
       </div>
 
       <SmartDeduplicationModal />
-      <ErrorBoundary fullScreen={false} title="快速预览遇到意外中断">
+      <ErrorBoundary
+        fullScreen={false}
+        overlay
+        title="快速预览遇到意外中断"
+        onReset={() => useCoordinatorStore.getState().closeQuickLook()}
+      >
         <QuickLookOverlay />
       </ErrorBoundary>
       <JumpAnywhereModal />

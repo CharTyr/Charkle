@@ -150,6 +150,9 @@ describe('Charkle Windows v1.5.0 parity (unified search, video bookmarks, univer
       '/proxy-social?url=',
     );
 
+    mock.seedAssets([biliAsset]);
+    useLibraryStore.setState({ assets: [biliAsset], allAssets: [biliAsset] });
+
     const { container } = render(<SocialPostViewer asset={biliAsset} />);
     expect(screen.getByTestId('video-bookmark-stage')).toBeTruthy();
     expect(screen.getByTestId('video-bookmark-summary-card')).toBeTruthy();
@@ -161,6 +164,11 @@ describe('Charkle Windows v1.5.0 parity (unified search, video bookmarks, univer
     expect(container.querySelector('video')).toBeNull();
 
     fireEvent.click(screen.getByTestId('video-bookmark-save-asset'));
+    const confirmBtn = await screen.findByTestId('video-download-confirm-btn');
+    await waitFor(() => {
+      expect(confirmBtn).not.toBeDisabled();
+    });
+    fireEvent.click(confirmBtn);
     await waitFor(() => {
       expect(mock.mockExtractedAttachments.length).toBe(1);
     });
@@ -168,6 +176,12 @@ describe('Charkle Windows v1.5.0 parity (unified search, video bookmarks, univer
       'https://www.bilibili.com/video/BV1GJ411x7h7',
     );
     expect(mock.mockExtractedAttachments[0].attachmentKind).toBe('video');
+    await waitFor(() => {
+      expect(useLibraryStore.getState().assets).toHaveLength(1);
+      expect(useLibraryStore.getState().assets[0].mimeType).toBe('video/mp4');
+    });
+    expect(useLibraryStore.getState().assets[0].id).toBe(biliAsset.id);
+    expect(useLibraryStore.getState().assets[0].mediaKind).toBe('webBookmark');
   });
 
   it('treats rich webpages with summary/attachments as Quick Look inspectable and extracts discovered media', async () => {

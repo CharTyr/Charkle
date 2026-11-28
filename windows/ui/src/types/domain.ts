@@ -90,6 +90,47 @@ export function isZeroDownloadVideoBookmark(
   return isVideoSocialPlatform(post.platform) || (post.platform === 'douyin' && Boolean(post.hasVideo));
 }
 
+const ATTACHED_VIDEO_EXT_RE = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
+
+/**
+ * True when an asset's bound original file is a video file (e.g. a `.mp4`/`.webm`/`.mov`
+ * downloaded and merged directly onto a source website / social `webBookmark` asset).
+ */
+export function hasAttachedVideoFile(
+  asset: Pick<AssetRecord, 'fileName' | 'mimeType'> | null | undefined,
+): boolean {
+  if (!asset) return false;
+  if (typeof asset.mimeType === 'string' && asset.mimeType.toLowerCase().startsWith('video/')) {
+    return true;
+  }
+  return typeof asset.fileName === 'string' && ATTACHED_VIDEO_EXT_RE.test(asset.fileName);
+}
+
+/** True when the asset has a locally cached video file on disk as its bound original. */
+export function hasLocalVideoOriginal(
+  asset: Pick<AssetRecord, 'fileName' | 'mimeType' | 'isLocalOriginalCached'> | null | undefined,
+): boolean {
+  return Boolean(asset?.isLocalOriginalCached) && hasAttachedVideoFile(asset);
+}
+
+/**
+ * True when a `webBookmark` asset has a bound video original that can be played directly
+ * through `charkle-media://localhost/original/<id>` (cached locally or on-demand from cloud).
+ */
+export function hasPlayableBoundVideo(
+  asset:
+    | Pick<
+        AssetRecord,
+        'mediaKind' | 'fileName' | 'mimeType' | 'isLocalOriginalCached' | 'driveFileID'
+      >
+    | null
+    | undefined,
+): boolean {
+  if (!asset || asset.mediaKind !== 'webBookmark') return false;
+  if (!hasAttachedVideoFile(asset)) return false;
+  return Boolean(asset.isLocalOriginalCached || asset.driveFileID);
+}
+
 export function formatVideoDurationText(seconds: number | null | undefined): string | null {
   if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return null;
   const total = Math.round(seconds);
@@ -385,6 +426,34 @@ export function extractableLinkAttachments(
   if (web && Array.isArray(web.attachments) && web.attachments.length > 0) {
     return web.attachments;
   }
+  if (web?.hasVideo) {
+    const url = web.canonicalURL?.trim() || asset.sourceURL?.trim();
+    if (url) {
+      return [
+        {
+          id: 'web-video-0',
+          kind: 'video',
+          url,
+          thumbnailURL: null,
+        },
+      ];
+    }
+  }
+  if (
+    asset.mediaKind === 'webBookmark' &&
+    !asset.richMetadata?.githubRepo &&
+    asset.sourceURL?.trim() &&
+    isStreamableVideoUrl(asset.sourceURL)
+  ) {
+    return [
+      {
+        id: 'web-video-0',
+        kind: 'video',
+        url: asset.sourceURL.trim(),
+        thumbnailURL: null,
+      },
+    ];
+  }
   return [];
 }
 
@@ -432,6 +501,29 @@ export interface AIGenerationMetadata {
   rawParameters?: string | null;
 }
 
+export interface VideoClipAnnotation {
+  id: string;
+  startSeconds: number;
+  endSeconds: number;
+  title?: string | null;
+  note: string;
+  colorHex?: string | null;
+  hasThumbnail?: boolean;
+  createdAt: WireDate;
+  updatedAt: WireDate;
+}
+
+export interface VideoClipAnnotationDraftInput {
+  clipId?: string | null;
+  startSeconds: number;
+  endSeconds: number;
+  title?: string | null;
+  note: string;
+  colorHex?: string | null;
+  thumbnailBase64?: string | null;
+  removeThumbnail?: boolean;
+}
+
 export interface AssetRichMetadata {
   githubRepo?: GitHubRepoMetadata | null;
   socialPost?: SocialPostMetadata | null;
@@ -441,6 +533,7 @@ export interface AssetRichMetadata {
   textExcerpt?: string | null;
   isMarkdown?: boolean;
   model3DFormat?: string | null;
+  videoClipAnnotations?: VideoClipAnnotation[];
 }
 
 export interface AssetRecord {
@@ -1117,6 +1210,30 @@ export interface CacheStats {
   budgetBytes: number;
   cachedOriginalCount: number;
   pinnedAssetCount: number;
+  downloadedVideoBytes?: number;
+  downloadedVideoCount?: number;
+  reclaimableVideoBytes?: number;
+  reclaimableVideoCount?: number;
+}
+
+export interface DownloadedVideoCacheItem {
+  assetId: string;
+  title: string;
+  platformLabel: string;
+  fileName: string;
+  fileSizeBytes: number;
+  durationSeconds?: number | null;
+  pinnedOffline: boolean;
+  clipCount: number;
+  sourceUrl?: string | null;
+}
+
+export interface ReleaseLocalVideoReport {
+  releasedAssetIds: string[];
+  freedBytes: number;
+  skippedPinnedCount: number;
+  skippedUnsupportedCount: number;
+  cacheStats: CacheStats;
 }
 
 export type BackdropKind = 'mica' | 'solidFallback';
@@ -1329,6 +1446,7 @@ export function matchesSmartFolderRule(asset: AssetRecord, rule: SmartFolderRule
       asset.richMetadata?.githubRepo?.fullName ?? '',
       asset.richMetadata?.githubRepo?.description ?? '',
       asset.richMetadata?.socialPost?.bodyText ?? '',
+      ...(asset.richMetadata?.videoClipAnnotations ?? []).map((c) => `${c.title ?? ''} ${c.note}`),
     ]
       .join('\n')
       .toLowerCase();
@@ -1963,6 +2081,61 @@ export function formatVideoTimestamp(seconds: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+/**
+ * Parses a user-entered timestamp (`SS`, `MM:SS`, or `H:MM:SS`, optionally with fractional seconds)
+ * into non-negative seconds. Returns `null` for invalid strings.
+ */
+export function parseVideoTimestamp(raw: string): number | null {
+  const cleaned = raw.trim().replace(/：/g, ':');
+  if (!cleaned) return null;
+  const parts = cleaned.split(':');
+  if (parts.length > 3) return null;
+  if (parts.length === 1) {
+    if (!/^\d+(\.\d+)?$/.test(parts[0])) return null;
+    const sec = Number(parts[0]);
+    return Number.isFinite(sec) && sec >= 0 ? sec : null;
+  }
+  const lastPart = parts[parts.length - 1];
+  if (!/^\d{1,2}(\.\d+)?$/.test(lastPart)) return null;
+  const sec = Number(lastPart);
+  if (!Number.isFinite(sec) || sec < 0 || sec >= 60) return null;
+  if (parts.length === 2) {
+    if (!/^\d+$/.test(parts[0])) return null;
+    const min = Number(parts[0]);
+    if (!Number.isFinite(min) || min < 0) return null;
+    return min * 60 + sec;
+  }
+  if (!/^\d+$/.test(parts[0]) || !/^\d{1,2}$/.test(parts[1])) return null;
+  const hr = Number(parts[0]);
+  const min = Number(parts[1]);
+  if (!Number.isFinite(hr) || !Number.isFinite(min) || hr < 0 || min < 0 || min >= 60) return null;
+  return hr * 3600 + min * 60 + sec;
+}
+
+/** Formats a video clip's `[start, end]` range into compact `MM:SS – MM:SS` text. */
+export function formatVideoClipRange(startSeconds: number, endSeconds: number): string {
+  const start = Math.max(0, Number.isFinite(startSeconds) ? startSeconds : 0);
+  const end = Math.max(start, Number.isFinite(endSeconds) ? endSeconds : start);
+  if (Math.abs(end - start) < 0.05) {
+    return formatVideoTimestamp(start);
+  }
+  return `${formatVideoTimestamp(start)} – ${formatVideoTimestamp(end)}`;
+}
+
+/** Returns all saved video clip annotations for an asset sorted chronologically. */
+export function getVideoClipAnnotations(
+  asset: Pick<AssetRecord, 'richMetadata'> | null | undefined,
+): VideoClipAnnotation[] {
+  const raw = asset?.richMetadata?.videoClipAnnotations;
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  return [...raw].sort(
+    (a, b) =>
+      a.startSeconds - b.startSeconds ||
+      a.endSeconds - b.endSeconds ||
+      wireDateToMs(a.createdAt) - wireDateToMs(b.createdAt),
+  );
+}
+
 /** Returns `true` when a webpage URL points to a recognized video platform or direct video stream. */
 export function isStreamableVideoUrl(rawUrl?: string | null): boolean {
   const trimmed = rawUrl?.trim();
@@ -2013,4 +2186,344 @@ export function isStreamableVideoUrl(rawUrl?: string | null): boolean {
     return true;
   }
   return /\.(mp4|m4v|mov|m3u8|webm)(\?|$)/i.test(trimmed);
+}
+
+// =========================================================================
+// High-Resolution Video Resolution Picker, Managed Toolchain & Platform Auth
+// =========================================================================
+
+export type VideoAuthPlatform = 'bilibili' | 'youtube' | 'douyin';
+
+export type VideoPreferredResolutionPreset = 'highest' | '2160' | '1440' | '1080' | '720';
+
+export const VIDEO_PREFERRED_RESOLUTION_KEY = 'charkle.win.videoPreferredResolution.v1';
+
+export function loadPreferredVideoResolution(): VideoPreferredResolutionPreset {
+  if (typeof window === 'undefined') return 'highest';
+  try {
+    const raw = window.localStorage.getItem(VIDEO_PREFERRED_RESOLUTION_KEY);
+    if (raw === 'highest' || raw === '2160' || raw === '1440' || raw === '1080' || raw === '720') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+  return 'highest';
+}
+
+export function savePreferredVideoResolution(preset: VideoPreferredResolutionPreset): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(VIDEO_PREFERRED_RESOLUTION_KEY, preset);
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export interface VideoPlatformAccountStatus {
+  platform: VideoAuthPlatform;
+  signedIn: boolean;
+  displayName?: string | null;
+  handle?: string | null;
+  avatarUrl?: string | null;
+  isVip: boolean;
+  vipLabel?: string | null;
+  cookieCount: number;
+  updatedAt?: string | null;
+}
+
+export interface VideoDownloadToolchainStatus {
+  ytDlpInstalled: boolean;
+  ytDlpPath?: string | null;
+  ytDlpVersion?: string | null;
+  ffmpegInstalled: boolean;
+  ffmpegPath?: string | null;
+  ffmpegVersion?: string | null;
+  jsRuntime?: string | null;
+  readyForHighRes: boolean;
+  installDir: string;
+}
+
+export interface VideoToolInstallProgress {
+  tool: string;
+  phase: string;
+  message: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  fraction: number;
+}
+
+export interface VideoToolsInstallResult {
+  toolchain: VideoDownloadToolchainStatus;
+  ytDlpVersion?: string | null;
+  ffmpegVersion?: string | null;
+}
+
+export interface VideoQualityOption {
+  id: string;
+  label: string;
+  height: number;
+  width?: number | null;
+  fps?: number | null;
+  codec?: string | null;
+  fileSizeBytes?: number | null;
+  formatSelector?: string | null;
+  bilibiliQn?: number | null;
+  requiresLogin: boolean;
+  requiresVip: boolean;
+  requiresFfmpeg: boolean;
+  requiresYtDlp: boolean;
+  isProgressive: boolean;
+  badge?: string | null;
+}
+
+export interface VideoDownloadProbeResult {
+  platform?: VideoAuthPlatform | null;
+  platformLabel: string;
+  title: string;
+  durationSeconds?: number | null;
+  account?: VideoPlatformAccountStatus | null;
+  toolchain: VideoDownloadToolchainStatus;
+  options: VideoQualityOption[];
+  recommendedOptionId?: string | null;
+  loginGuidance?: string | null;
+  engineGuidance?: string | null;
+}
+
+export interface VideoDownloadPreference {
+  qualityId?: string | null;
+  maxHeight?: number | null;
+  formatSelector?: string | null;
+  bilibiliQn?: number | null;
+  pinOffline?: boolean | null;
+}
+
+export type VideoDownloadStoragePolicy = 'temporaryCache' | 'pinnedOffline';
+
+export const VIDEO_DOWNLOAD_STORAGE_POLICY_KEY = 'charkle.win.videoDownloadStoragePolicy.v1';
+
+export function loadVideoDownloadStoragePolicy(): VideoDownloadStoragePolicy {
+  if (typeof window === 'undefined') return 'temporaryCache';
+  try {
+    const raw = window.localStorage.getItem(VIDEO_DOWNLOAD_STORAGE_POLICY_KEY);
+    if (raw === 'pinnedOffline' || raw === 'temporaryCache') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+  return 'temporaryCache';
+}
+
+export function saveVideoDownloadStoragePolicy(policy: VideoDownloadStoragePolicy): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(VIDEO_DOWNLOAD_STORAGE_POLICY_KEY, policy);
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export interface VideoAuthChangedEvent {
+  platform: VideoAuthPlatform;
+  status: VideoPlatformAccountStatus;
+  autoClosed: boolean;
+}
+
+// =========================================================================
+// Quick Look Layout Modes (Fill-Left vs. Cinema Mode) & Per-Format Overrides
+// =========================================================================
+
+export type QuickLookPreviewMode = 'fillLeft' | 'cinema';
+
+export type QuickLookFormatModeSetting = 'global' | QuickLookPreviewMode;
+
+export type QuickLookAssetFormatKey =
+  | 'videoBookmark'
+  | 'localVideo'
+  | 'image'
+  | 'socialPost'
+  | 'webBookmark'
+  | 'document'
+  | 'audio'
+  | 'model3D';
+
+export interface QuickLookPreviewPreferences {
+  globalMode: QuickLookPreviewMode;
+  formatModes: Record<QuickLookAssetFormatKey, QuickLookFormatModeSetting>;
+  /** Whether opening a video in Quick Look or Filmstrip automatically starts playback (default: false). */
+  autoPlayVideo: boolean;
+}
+
+export const QUICKLOOK_PREVIEW_PREFS_KEY = 'charkle.win.quickLookPreviewPrefs.v1';
+
+export const QUICKLOOK_ASSET_FORMAT_META: ReadonlyArray<{
+  key: QuickLookAssetFormatKey;
+  label: string;
+  description: string;
+}> = [
+  {
+    key: 'videoBookmark',
+    label: '在线视频书签',
+    description: 'Bilibili、YouTube、抖音视频及含视频网页',
+  },
+  {
+    key: 'localVideo',
+    label: '本地视频',
+    description: '导入的 MP4、MOV、WebM 等视频文件',
+  },
+  {
+    key: 'image',
+    label: '图片与动图',
+    description: '静态图片、GIF/WebP 动图与设计原稿',
+  },
+  {
+    key: 'socialPost',
+    label: '社交图文',
+    description: '小红书、X、抖音图文、Pixiv、Instagram 等',
+  },
+  {
+    key: 'webBookmark',
+    label: '网页与仓库',
+    description: '常规网页书签与 GitHub 仓库详情',
+  },
+  {
+    key: 'document',
+    label: '文档',
+    description: 'PDF、Markdown 与纯文本文档',
+  },
+  {
+    key: 'audio',
+    label: '音频',
+    description: '音乐、音效与录音文件',
+  },
+  {
+    key: 'model3D',
+    label: '3D 模型',
+    description: 'GLB、OBJ、STL 等三维模型',
+  },
+];
+
+export function createDefaultQuickLookPreviewPreferences(): QuickLookPreviewPreferences {
+  return {
+    globalMode: 'fillLeft',
+    formatModes: {
+      videoBookmark: 'global',
+      localVideo: 'global',
+      image: 'global',
+      socialPost: 'global',
+      webBookmark: 'global',
+      document: 'global',
+      audio: 'global',
+      model3D: 'global',
+    },
+    autoPlayVideo: false,
+  };
+}
+
+export function normalizeQuickLookPreviewPreferences(raw: unknown): QuickLookPreviewPreferences {
+  const base = createDefaultQuickLookPreviewPreferences();
+  if (!raw || typeof raw !== 'object') return base;
+  const obj = raw as Record<string, unknown>;
+  if (obj.globalMode === 'fillLeft' || obj.globalMode === 'cinema') {
+    base.globalMode = obj.globalMode;
+  }
+  const fm = obj.formatModes;
+  if (fm && typeof fm === 'object') {
+    const rec = fm as Record<string, unknown>;
+    for (const item of QUICKLOOK_ASSET_FORMAT_META) {
+      const val = rec[item.key];
+      if (val === 'global' || val === 'fillLeft' || val === 'cinema') {
+        base.formatModes[item.key] = val;
+      }
+    }
+  }
+  if (typeof obj.autoPlayVideo === 'boolean') {
+    base.autoPlayVideo = obj.autoPlayVideo;
+  }
+  return base;
+}
+
+export function loadQuickLookPreviewPreferences(): QuickLookPreviewPreferences {
+  if (typeof window === 'undefined') return createDefaultQuickLookPreviewPreferences();
+  try {
+    const raw = window.localStorage.getItem(QUICKLOOK_PREVIEW_PREFS_KEY);
+    if (!raw) return createDefaultQuickLookPreviewPreferences();
+    return normalizeQuickLookPreviewPreferences(JSON.parse(raw));
+  } catch {
+    return createDefaultQuickLookPreviewPreferences();
+  }
+}
+
+export function saveQuickLookPreviewPreferences(prefs: QuickLookPreviewPreferences): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(QUICKLOOK_PREVIEW_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+/** Classifies an asset into its Quick Look preview format bucket for per-format mode rules. */
+export function classifyQuickLookAssetFormat(asset: AssetRecord): QuickLookAssetFormatKey {
+  if (asset.mediaKind === 'video') {
+    return 'localVideo';
+  }
+  const socialPost = asset.richMetadata?.socialPost;
+  if (socialPost) {
+    const hasSocialVideo =
+      isZeroDownloadVideoBookmark(socialPost) ||
+      hasPlayableBoundVideo(asset) ||
+      Boolean(socialPost.hasVideo) ||
+      (socialPost.attachments ?? []).some((att) => att.kind === 'video');
+    return hasSocialVideo ? 'videoBookmark' : 'socialPost';
+  }
+  if (asset.richMetadata?.githubRepo) {
+    return 'webBookmark';
+  }
+  if (asset.mediaKind === 'webBookmark') {
+    const web = asset.richMetadata?.webPage;
+    const hasWebVideo =
+      hasPlayableBoundVideo(asset) ||
+      Boolean(web?.hasVideo) ||
+      (web?.attachments ?? []).some((att) => att.kind === 'video') ||
+      isStreamableVideoUrl(asset.sourceURL);
+    return hasWebVideo ? 'videoBookmark' : 'webBookmark';
+  }
+  if (asset.mediaKind === 'document') {
+    return 'document';
+  }
+  if (asset.mediaKind === 'audio') {
+    return 'audio';
+  }
+  if (asset.mediaKind === 'model3D') {
+    return 'model3D';
+  }
+  return 'image';
+}
+
+/** Resolves the configured Quick Look preview mode (`fillLeft` or `cinema`) for an asset. */
+export function resolveQuickLookPreviewMode(
+  asset: AssetRecord,
+  prefs: QuickLookPreviewPreferences,
+): QuickLookPreviewMode {
+  const key = classifyQuickLookAssetFormat(asset);
+  const override = prefs.formatModes[key];
+  if (override && override !== 'global') {
+    return override;
+  }
+  return prefs.globalMode;
+}
+
+/**
+ * Returns `true` when either the global default is non-default (`cinema`) or this asset's
+ * specific format has an explicit per-format override (`fillLeft` / `cinema`).
+ */
+export function hasExplicitQuickLookModePreference(
+  asset: AssetRecord,
+  prefs: QuickLookPreviewPreferences,
+): boolean {
+  const key = classifyQuickLookAssetFormat(asset);
+  const override = prefs.formatModes[key];
+  return prefs.globalMode !== 'fillLeft' || (override != null && override !== 'global');
 }

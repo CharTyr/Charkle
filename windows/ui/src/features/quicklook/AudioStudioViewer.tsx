@@ -9,10 +9,11 @@ import {
 } from '@fluentui/react-icons';
 import { getTransport } from '../../api/transport';
 import { Button, formatDuration, isLightHex } from '../../design-system';
-import type { AssetRecord } from '../../types/domain';
+import type { AssetRecord, QuickLookPreviewMode } from '../../types/domain';
 
 export interface AudioStudioViewerProps {
   asset: AssetRecord;
+  previewMode?: QuickLookPreviewMode;
 }
 
 function safeFiniteDuration(value: number | null | undefined): number {
@@ -24,7 +25,10 @@ function safeFiniteDuration(value: number | null | undefined): number {
  * with click & pointer-capture drag scrubbing, keyboard seek, error fallback,
  * and guaranteed audio pause/release on asset switch and unmount.
  */
-export const AudioStudioViewer: React.FC<AudioStudioViewerProps> = ({ asset }) => {
+export const AudioStudioViewer: React.FC<AudioStudioViewerProps> = ({
+  asset,
+  previewMode = 'fillLeft',
+}) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const waveRef = useRef<HTMLDivElement | null>(null);
   const scrubbingRef = useRef<number | null>(null);
@@ -146,7 +150,10 @@ export const AudioStudioViewer: React.FC<AudioStudioViewerProps> = ({ asset }) =
   return (
     <div
       onClick={(e) => e.stopPropagation()}
-      className="w-full max-w-[580px] mx-auto p-6 rounded-[var(--win-radius-dialog)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-flyout)] shadow-[0_24px_60px_rgba(0,0,0,0.40)] flex flex-col gap-5"
+      className={[
+        'w-full mx-auto p-6 rounded-[var(--win-radius-dialog)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-flyout)] shadow-[0_24px_60px_rgba(0,0,0,0.40)] flex flex-col gap-5',
+        previewMode === 'cinema' ? 'max-w-[920px]' : 'max-w-[760px]',
+      ].join(' ')}
     >
       <div className="flex items-center gap-3">
         <button

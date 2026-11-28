@@ -11,7 +11,9 @@ pub mod metadata;
 pub mod pipeline;
 pub mod pureref;
 pub mod resolvers;
+pub mod video_auth;
 pub mod video_platform;
+pub mod video_tools;
 pub mod visual_fingerprint;
 pub mod xiaohongshu;
 
@@ -48,12 +50,26 @@ pub use resolvers::{
     SocialPostReference, SocialPostResolver, SocialPostURLParser, WebBookmarkResolver,
     WebURLParser, XPostReference, XPostURLParser,
 };
+pub use video_auth::{
+    build_http_cookie_header, build_verified_account_status, format_netscape_cookies_txt,
+    has_authenticated_cookies, verify_bilibili_session_account, EphemeralCookieFile,
+    StoredVideoPlatformSession, VideoAuthPlatform, VideoAuthVaultStore, VideoCookieEntry,
+    VideoPlatformAccountStatus,
+};
 pub use video_platform::{
     compute_bounded_upstream_range, crop_png_region_to_jpeg, fetch_video_stream_chunk,
-    normalize_video_stream_content_type, VideoDirectStream, VideoEmbedPlayer,
-    VideoPlatformReference, VideoPlatformResolver, VideoPlatformURLParser, VideoStreamPlaybackPlan,
+    normalize_video_stream_content_type, parse_bilibili_quality_options,
+    parse_youtube_innertube_quality_options, parse_yt_dlp_json_quality_options, VideoDirectStream,
+    VideoDownloadPreference, VideoDownloadProbeResult, VideoEmbedPlayer, VideoPlatformReference,
+    VideoPlatformResolver, VideoPlatformURLParser, VideoQualityOption, VideoStreamPlaybackPlan,
     VideoStreamProxyError, VideoStreamProxyResponse, STREAM_ANDROID_YOUTUBE_UA, STREAM_BROWSER_UA,
     STREAM_IOS_YOUTUBE_UA,
+};
+pub use video_tools::{
+    extract_ffmpeg_zip_to_dir, find_ffmpeg_binary, find_js_runtime, find_yt_dlp_binary,
+    install_video_download_tools_windows, probe_video_download_toolchain,
+    select_windows_ffmpeg_asset, select_windows_yt_dlp_asset, VideoDownloadToolchainStatus,
+    VideoToolInstallProgress, VideoToolsInstallResult,
 };
 pub use visual_fingerprint::LocalVisualDescriptor;
 pub use xiaohongshu::{

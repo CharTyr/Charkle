@@ -51,6 +51,7 @@ import {
   SettingsSwitch,
 } from './SettingsChrome';
 import { GoogleOAuthSetupModal } from './SettingsPanesFoundation';
+import { VideoDownloadSettingsSection } from '../video/VideoDownloadSettingsSection';
 
 const DEFAULT_HOTKEYS: HotkeyConfig = {
   enabled: true,
@@ -999,6 +1000,8 @@ export const ExtensionsSettingsPane: React.FC = () => {
           />
         </InlineGuideDisclosure>
       </SettingsSection>
+
+      <VideoDownloadSettingsSection />
     </div>
   );
 };

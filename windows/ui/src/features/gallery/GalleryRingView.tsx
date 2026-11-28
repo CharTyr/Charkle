@@ -28,6 +28,7 @@ import {
   useResolvedIsDark,
 } from '../../design-system';
 import {
+  isPlainWebBookmark as isPlainWebBookmarkHelper,
   useCoordinatorStore,
   useLibraryStore,
   useMoodboardStore,
@@ -51,12 +52,7 @@ export interface GalleryRingViewProps {
 }
 
 function isPlainWebBookmark(asset: AssetRecord): boolean {
-  return (
-    asset.mediaKind === 'webBookmark' &&
-    !asset.richMetadata?.githubRepo &&
-    !asset.richMetadata?.socialPost &&
-    Boolean(asset.sourceURL?.trim())
-  );
+  return isPlainWebBookmarkHelper(asset);
 }
 
 function bookmarkDomainLabel(asset: AssetRecord): string {

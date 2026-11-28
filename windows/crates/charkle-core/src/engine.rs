@@ -38,17 +38,18 @@ use crate::media::{
     DuplicateDisposalMode, EaglePackImporter, IndexedMediaAsset, LocalVisualDescriptor,
     MaterialPackageImportResult, MediaPipeline, ParsedEagleFolder, PureRefAssetInput, PureRefCodec,
     PureRefExportReport, PureRefImportResult, SampleLibrarySeeder, SmartDeduplicator,
-    StagingDirGuard, VideoPlatformResolver, VideoPlatformURLParser,
+    StagingDirGuard, VideoAuthPlatform, VideoAuthVaultStore, VideoDownloadPreference,
+    VideoDownloadProbeResult, VideoPlatformResolver, VideoPlatformURLParser,
 };
 use crate::models::core::{
     AssetBatchPatch, AssetRecord, FilterCriteria, FolderRecord, FolderSuggestion, LabColor,
     MediaKind, QuickJumpMatch, ScoredAsset, SmartFolderRecord, SocialMediaAttachmentKind,
-    SocialPlatform, TagCount, WebPageRichMetadata,
+    SocialPlatform, TagCount, VideoClipAnnotation, VideoClipAnnotationInput, WebPageRichMetadata,
 };
 use crate::models::media::{
     cosine_similarity, AIProviderConfig, AssetVector, CacheStats, CaptureInput, ClosedSetTagOption,
-    ClosedSetTaggingResult, CloudAIProviderKind, CloudEnrichmentResult, ThumbnailTier,
-    TypeSafeExperimentalConfig,
+    ClosedSetTaggingResult, CloudAIProviderKind, CloudEnrichmentResult, DownloadedVideoCacheItem,
+    ReleaseLocalVideoReport, ThumbnailTier, TypeSafeExperimentalConfig,
 };
 use crate::models::moodboard::{
     AutoLayoutConfig, BoardLayoutMode, BoardNode, BoardNodeKind, BoardRect, MoodboardAgentStep,
@@ -2973,8 +2974,9 @@ impl LiveCharkleEngine {
                         }
                     }
                 }
-                merged_meta.media_fetch_failed =
-                    !merged_meta.effective_attachments().is_empty() && cover.is_none();
+                merged_meta.media_fetch_failed = !merged_meta.effective_attachments().is_empty()
+                    && cover.is_none()
+                    && !current.has_local_video_original();
                 let avatar = match merged_meta.author_avatar_url.as_deref() {
                     Some(av_url) if !av_url.trim().is_empty() => {
                         SocialPostResolver::fetch_avatar_image(av_url).await
@@ -3289,6 +3291,175 @@ impl LiveCharkleEngine {
         Ok(saved)
     }
 
+    /// Creates or updates a non-destructive time-range clip annotation on a video asset
+    /// (downloaded Bilibili/YouTube/Douyin/web bookmark video or standalone local `.video`),
+    /// optionally writing a bounded `<= 480px` keyframe JPEG to `<media>/ClipThumbnails/`.
+    pub fn upsert_video_clip_annotation(
+        &self,
+        asset_id: Uuid,
+        input: VideoClipAnnotationInput,
+        thumbnail_bytes: Option<&[u8]>,
+    ) -> CoreResult<AssetRecord> {
+        if !input.start_seconds.is_finite() || input.start_seconds < 0.0 {
+            return Err(CoreError::InvalidPayload(
+                "片段开始时间必须是有效的非负秒数。".to_string(),
+            ));
+        }
+        if !input.end_seconds.is_finite() || input.end_seconds < 0.0 {
+            return Err(CoreError::InvalidPayload(
+                "片段结束时间必须是有效的非负秒数。".to_string(),
+            ));
+        }
+        if input.end_seconds < input.start_seconds {
+            return Err(CoreError::InvalidPayload(
+                "片段结束时间不能早于开始时间。".to_string(),
+            ));
+        }
+
+        let start_seconds = (input.start_seconds * 1000.0).round() / 1000.0;
+        let end_seconds = (input.end_seconds * 1000.0).round() / 1000.0;
+
+        let clean_title: Option<String> = input
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(160).collect());
+        let clean_note: String = input.note.trim().chars().take(4_000).collect();
+
+        if end_seconds <= start_seconds && clean_title.is_none() && clean_note.is_empty() {
+            return Err(CoreError::InvalidPayload(
+                "请设置有效的片段时长或输入标注内容。".to_string(),
+            ));
+        }
+
+        let clean_color: Option<String> = match input.color_hex.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(raw) => {
+                let normalized = raw.strip_prefix('#').unwrap_or(raw);
+                if normalized.len() != 6 || !normalized.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(CoreError::InvalidPayload(
+                        "标注色值格式无效，应为 #RRGGBB。".to_string(),
+                    ));
+                }
+                Some(format!("#{}", normalized.to_ascii_uppercase()))
+            }
+        };
+
+        let clip_uuid = match input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Uuid::parse_str(raw)
+                .map_err(|_| CoreError::InvalidPayload("片段标注 ID 格式无效。".to_string()))?,
+            None => Uuid::new_v4(),
+        };
+        let canonical_clip_id = format_swift_uuid(&clip_uuid);
+
+        if self.db.asset(asset_id)?.is_none() {
+            return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
+        }
+
+        let mut wrote_thumbnail = false;
+        if let Some(bytes) = thumbnail_bytes.filter(|b| !b.is_empty()) {
+            const MAX_CLIP_THUMB_BYTES: usize = 4 * 1024 * 1024;
+            if bytes.len() > MAX_CLIP_THUMB_BYTES {
+                return Err(CoreError::InvalidPayload(
+                    "片段缩略图体积过大（上限 4 MB）。".to_string(),
+                ));
+            }
+            let decoded = image::load_from_memory(bytes)
+                .map_err(|_| CoreError::InvalidPayload("无法解析片段关键帧缩略图。".to_string()))?;
+            self.media
+                .write_clip_thumbnail(asset_id, clip_uuid, &decoded)?;
+            wrote_thumbnail = true;
+        } else if input.remove_thumbnail {
+            let _ = self.media.remove_clip_thumbnail(asset_id, clip_uuid);
+        }
+
+        let Some(mut latest) = self.db.asset(asset_id)? else {
+            return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
+        };
+        let now = Utc::now();
+        let mut rich = latest.rich_metadata.clone().unwrap_or_default();
+
+        if let Some(existing) = rich
+            .video_clip_annotations
+            .iter_mut()
+            .find(|c| c.id.eq_ignore_ascii_case(&canonical_clip_id))
+        {
+            existing.id = canonical_clip_id;
+            existing.start_seconds = start_seconds;
+            existing.end_seconds = end_seconds;
+            existing.title = clean_title;
+            existing.note = clean_note;
+            existing.color_hex = clean_color;
+            existing.has_thumbnail = if wrote_thumbnail {
+                true
+            } else if input.remove_thumbnail {
+                false
+            } else {
+                existing.has_thumbnail
+                    && self.media.clip_thumbnail_url(asset_id, clip_uuid).is_some()
+            };
+            existing.updated_at = now;
+        } else {
+            let has_thumbnail = wrote_thumbnail
+                || (!input.remove_thumbnail
+                    && self.media.clip_thumbnail_url(asset_id, clip_uuid).is_some());
+            rich.video_clip_annotations.push(VideoClipAnnotation {
+                id: canonical_clip_id,
+                start_seconds,
+                end_seconds,
+                title: clean_title,
+                note: clean_note,
+                color_hex: clean_color,
+                has_thumbnail,
+                created_at: now,
+                updated_at: now,
+            });
+        }
+
+        rich.video_clip_annotations.sort_by(|a, b| {
+            a.start_seconds
+                .total_cmp(&b.start_seconds)
+                .then_with(|| a.end_seconds.total_cmp(&b.end_seconds))
+                .then_with(|| a.created_at.cmp(&b.created_at))
+        });
+
+        latest.rich_metadata = Some(rich);
+        let saved = self.db.save_asset_locally(&latest, true)?;
+        self.emit(EngineEvent::AssetEnriched(saved.id));
+        self.emit(EngineEvent::LibraryChanged);
+        Ok(saved)
+    }
+
+    /// Removes a video clip annotation and deletes its cached keyframe thumbnail from disk.
+    pub fn delete_video_clip_annotation(
+        &self,
+        asset_id: Uuid,
+        clip_id: Uuid,
+    ) -> CoreResult<AssetRecord> {
+        let Some(mut latest) = self.db.asset(asset_id)? else {
+            return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
+        };
+        let canonical_clip_id = format_swift_uuid(&clip_id);
+        let _ = self.media.remove_clip_thumbnail(asset_id, clip_id);
+
+        if let Some(ref mut rich) = latest.rich_metadata {
+            let before = rich.video_clip_annotations.len();
+            rich.video_clip_annotations
+                .retain(|c| !c.id.eq_ignore_ascii_case(&canonical_clip_id));
+            if rich.video_clip_annotations.len() == before {
+                return Ok(latest);
+            }
+        } else {
+            return Ok(latest);
+        }
+
+        let saved = self.db.save_asset_locally(&latest, true)?;
+        self.emit(EngineEvent::AssetEnriched(saved.id));
+        self.emit(EngineEvent::LibraryChanged);
+        Ok(saved)
+    }
+
     /// Automatically migrates legacy Xiaohongshu social-bookmark assets whose covers were rendered
     /// with non-native dimensions (not `900×1440`) to the native 3:4 cover + title/author/likes card.
     /// Idempotent and zero-overhead once migrated; skips media-bearing notes when offline so covers
@@ -3498,6 +3669,10 @@ impl LiveCharkleEngine {
             .or_else(|| self.media.thumbnail_url(asset_id, ThumbnailTier::Grid520))
     }
 
+    pub fn cached_clip_thumbnail_path(&self, asset_id: Uuid, clip_id: Uuid) -> Option<PathBuf> {
+        self.media.clip_thumbnail_url(asset_id, clip_id)
+    }
+
     pub fn cached_original_path(&self, asset: &AssetRecord) -> Option<PathBuf> {
         self.media.cached_original(asset)
     }
@@ -3577,8 +3752,200 @@ impl LiveCharkleEngine {
     }
 
     pub fn evict_cache_now(&self) -> CoreResult<CacheStats> {
-        self.media
-            .cache_stats_and_evict(&self.db, true, &HashSet::new(), None)
+        let before = self.cache_stats()?;
+        let _ = self
+            .media
+            .cache_stats_and_evict(&self.db, true, &HashSet::new(), Some(0))?;
+        let after = self.cache_stats()?;
+        if after.original_cache_bytes != before.original_cache_bytes
+            || after.downloaded_video_count != before.downloaded_video_count
+            || after.cached_original_count != before.cached_original_count
+        {
+            self.emit(EngineEvent::LibraryChanged);
+        }
+        Ok(after)
+    }
+
+    /// Lists all active `WebBookmark` assets currently storing a locally downloaded video file,
+    /// sorted largest-first so Settings can display exact space usage and per-video release controls.
+    pub fn list_downloaded_video_cache(&self) -> CoreResult<Vec<DownloadedVideoCacheItem>> {
+        let protected = self.db.protected_asset_ids()?;
+        let mut items = Vec::new();
+        for entry in self.media.original_entries() {
+            let Some(asset) = self.db.asset(entry.id)? else {
+                continue;
+            };
+            if asset.is_trashed
+                || asset.media_kind != MediaKind::WebBookmark
+                || !asset.has_attached_video_file()
+            {
+                continue;
+            }
+            let platform_label = asset
+                .rich_metadata
+                .as_ref()
+                .and_then(|r| r.social_post.as_ref())
+                .map(|p| p.platform.display_name().to_string())
+                .or_else(|| {
+                    asset
+                        .rich_metadata
+                        .as_ref()
+                        .and_then(|r| r.web_page.as_ref())
+                        .and_then(|w| w.site_name.clone())
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| asset.source_domain.clone())
+                .unwrap_or_else(|| "网页视频".to_string());
+            let clip_count = asset
+                .rich_metadata
+                .as_ref()
+                .map(|r| r.video_clip_annotations.len())
+                .unwrap_or(0);
+            items.push(DownloadedVideoCacheItem {
+                asset_id: asset.id,
+                title: asset.title,
+                platform_label,
+                file_name: asset.file_name,
+                file_size_bytes: entry.bytes.max(0),
+                duration_seconds: asset.duration_seconds,
+                pinned_offline: protected.contains(&asset.id),
+                clip_count,
+                source_url: asset.source_url,
+            });
+        }
+        items.sort_by(|a, b| {
+            b.file_size_bytes
+                .cmp(&a.file_size_bytes)
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        Ok(items)
+    }
+
+    /// Releases a single bookmark asset's locally downloaded video file back to a lightweight
+    /// zero-download online bookmark stub while preserving cover, notes, tags, rating, and clips.
+    pub fn release_bookmark_local_video(
+        &self,
+        asset_id: Uuid,
+        allow_pinned: bool,
+    ) -> CoreResult<(AssetRecord, i64)> {
+        let Some(mut asset) = self.db.asset(asset_id)? else {
+            return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
+        };
+        if asset.media_kind != MediaKind::WebBookmark || !asset.has_attached_video_file() {
+            return Err(CoreError::InvalidOperation(
+                "当前素材不是可释放的已下载视频书签。".to_string(),
+            ));
+        }
+        if !allow_pinned {
+            let protected = self.db.protected_asset_ids()?;
+            if protected.contains(&asset.id) {
+                return Err(CoreError::InvalidOperation(
+                    "该视频已设为「始终保留在本地」，取消固定后即可释放空间。".to_string(),
+                ));
+            }
+        }
+
+        let freed_bytes = self
+            .media
+            .revert_bookmark_video_original_to_stub(&mut asset)?;
+
+        // Clear stale remote `.mp4` binding so cloud sync treats the asset as a lightweight
+        // bookmark stub again rather than re-downloading the video file.
+        asset.drive_file_id = None;
+        let asset_id_str = format_swift_uuid(&asset.id);
+        for profile in self.sync_config().backends {
+            if profile.is_primary {
+                continue;
+            }
+            let key = format!("backend.remoteAssets.{}", format_swift_uuid(&profile.id));
+            if let Ok(Some(mut map)) = self.db.state::<HashMap<String, String>>(&key) {
+                if map.remove(&asset_id_str).is_some() {
+                    let _ = self.db.set_state(&key, Some(&map));
+                }
+            }
+        }
+
+        let saved = self.db.save_asset_locally(&asset, true)?;
+        self.invalidate_dedup_fingerprint(saved.id);
+        self.emit(EngineEvent::AssetEnriched(saved.id));
+        self.emit(EngineEvent::LibraryChanged);
+        Ok((saved, freed_bytes))
+    }
+
+    /// Releases locally downloaded video files across a set of bookmark assets.
+    pub fn release_bookmark_local_videos(
+        &self,
+        asset_ids: &[Uuid],
+        allow_pinned: bool,
+    ) -> CoreResult<ReleaseLocalVideoReport> {
+        let protected = self.db.protected_asset_ids()?;
+        let mut seen = HashSet::new();
+        let mut released_asset_ids = Vec::new();
+        let mut freed_bytes: i64 = 0;
+        let mut skipped_pinned_count = 0usize;
+        let mut skipped_unsupported_count = 0usize;
+        let mut last_error: Option<CoreError> = None;
+
+        for &asset_id in asset_ids {
+            if !seen.insert(asset_id) {
+                continue;
+            }
+            let Some(asset) = self.db.asset(asset_id)? else {
+                skipped_unsupported_count += 1;
+                continue;
+            };
+            if asset.media_kind != MediaKind::WebBookmark || !asset.has_attached_video_file() {
+                skipped_unsupported_count += 1;
+                continue;
+            }
+            if !allow_pinned && protected.contains(&asset_id) {
+                skipped_pinned_count += 1;
+                continue;
+            }
+            match self.release_bookmark_local_video(asset_id, allow_pinned) {
+                Ok((saved, freed)) => {
+                    released_asset_ids.push(format_swift_uuid(&saved.id));
+                    freed_bytes += freed.max(0);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        asset_id = %asset_id,
+                        error = %err,
+                        "Failed to release local video cache for bookmark asset"
+                    );
+                    last_error = Some(err);
+                }
+            }
+        }
+
+        if released_asset_ids.is_empty() && asset_ids.len() == 1 {
+            if let Some(err) = last_error {
+                return Err(err);
+            }
+        }
+
+        let cache_stats = self.cache_stats()?;
+        Ok(ReleaseLocalVideoReport {
+            released_asset_ids,
+            freed_bytes,
+            skipped_pinned_count,
+            skipped_unsupported_count,
+            cache_stats,
+        })
+    }
+
+    /// One-click reclamation of all downloaded video bookmark caches (skipping pinned items unless
+    /// `include_pinned` is explicitly `true`).
+    pub fn release_all_downloaded_video_cache(
+        &self,
+        include_pinned: bool,
+    ) -> CoreResult<ReleaseLocalVideoReport> {
+        let ids: Vec<Uuid> = self
+            .list_downloaded_video_cache()?
+            .into_iter()
+            .map(|item| item.asset_id)
+            .collect();
+        self.release_bookmark_local_videos(&ids, include_pinned)
     }
 
     pub async fn seed_sample_library_if_empty(&self) -> CoreResult<bool> {
@@ -4660,14 +5027,295 @@ impl LiveCharkleEngine {
     // On-Demand Link Media & Video Extraction (Single & Multi-Select Batch)
     // =========================================================================
 
-    /// Extracts a single photo/GIF/video attachment from a social post, YouTube/Bilibili video
-    /// bookmark, or rich webpage bookmark into an independent first-class library asset.
+    /// Binds a downloaded local video file directly onto an existing website / social bookmark
+    /// asset instead of re-importing a separate standalone video asset.
+    ///
+    /// Preserves the asset's UUID, folder, tags, notes, `source_url`, `rich_metadata`, and cover
+    /// thumbnail while replacing the `.md`/`.url` stub original on disk with the downloaded video
+    /// and clearing stale remote stub bindings so the real video uploads on the next sync.
+    pub async fn attach_video_file_to_bookmark(
+        &self,
+        asset_id: Uuid,
+        video_path: &Path,
+        fallback_source_url: Option<&str>,
+    ) -> CoreResult<AssetRecord> {
+        self.attach_video_file_to_bookmark_with_options(
+            asset_id,
+            video_path,
+            fallback_source_url,
+            None,
+        )
+        .await
+    }
+
+    /// Binds a downloaded local video file directly onto an existing website / social bookmark
+    /// asset with optional offline pinning (`pin_offline: Some(true)` marks as permanent offline;
+    /// `None` / `Some(false)` stores as reclaimable temporary local cache by default).
+    pub async fn attach_video_file_to_bookmark_with_options(
+        &self,
+        asset_id: Uuid,
+        video_path: &Path,
+        fallback_source_url: Option<&str>,
+        pin_offline: Option<bool>,
+    ) -> CoreResult<AssetRecord> {
+        if !video_path.is_file() {
+            return Err(CoreError::Media(format!(
+                "视频文件不存在，无法绑定到来源素材：{}",
+                video_path.display()
+            )));
+        }
+        let Some(mut asset) = self.db.asset(asset_id)? else {
+            return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
+        };
+
+        let digests = MediaPipeline::digests(video_path)?;
+        let raw_ext = video_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let safe_ext = if matches!(
+            raw_ext.as_str(),
+            "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi"
+        ) {
+            raw_ext
+        } else {
+            "mp4".to_string()
+        };
+
+        let stem_src = if !asset.title.trim().is_empty() {
+            asset.title.trim().to_string()
+        } else {
+            Path::new(&asset.file_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("video")
+                .to_string()
+        };
+        let clean_stem = MediaPipeline::clean_name(&stem_src);
+        let new_file_name = format!("{clean_stem}.{safe_ext}");
+        let new_mime = MediaPipeline::mime_type(&new_file_name).to_string();
+
+        let content_changed = asset.content_hash != digests.sha256
+            || !asset.has_attached_video_file()
+            || !asset.file_name.eq_ignore_ascii_case(&new_file_name);
+
+        asset.file_name = new_file_name;
+        asset.mime_type = new_mime;
+        asset.content_hash = digests.sha256;
+        asset.file_size_bytes = digests.bytes;
+        asset.is_local_original_cached = true;
+        if let Some(pin) = pin_offline {
+            asset.pinned_offline = pin;
+        }
+
+        if asset.source_url.is_none() {
+            if let Some(raw) = fallback_source_url.map(str::trim).filter(|s| !s.is_empty()) {
+                asset.source_url = Some(raw.to_string());
+                if asset.source_domain.is_none() {
+                    asset.source_domain = Url::parse(raw)
+                        .ok()
+                        .and_then(|u| u.host_str().map(String::from));
+                }
+            }
+        }
+
+        // Update file_name first so `install_original` targets `originals/<UUID>.<video_ext>`
+        // and automatically removes the superseded `.md` / `.url` stub file.
+        let installed_path = self.media.install_original(video_path, &asset, false)?;
+
+        let mut rich = asset.rich_metadata.clone().unwrap_or_default();
+        if let Some(ref mut post) = rich.social_post {
+            post.has_video = true;
+            post.media_fetch_failed = false;
+            if asset.duration_seconds.is_none() {
+                asset.duration_seconds = post.video_duration_seconds.filter(|&d| d > 0.0);
+            }
+        } else if let Some(ref mut wp) = rich.web_page {
+            wp.has_video = true;
+            if asset.duration_seconds.is_none() {
+                asset.duration_seconds = wp.duration_seconds.filter(|&d| d > 0.0);
+            }
+        } else if rich.github_repo.is_none() {
+            rich.web_page = Some(WebPageRichMetadata {
+                site_name: asset.source_domain.clone(),
+                author_name: None,
+                published_at_text: None,
+                summary: (!asset.notes.trim().is_empty()).then(|| asset.notes.clone()),
+                attachments: Vec::new(),
+                has_video: true,
+                duration_seconds: asset.duration_seconds,
+                canonical_url: asset.source_url.clone(),
+            });
+        }
+        asset.rich_metadata = Some(rich);
+
+        // Preserve existing bookmark cover artwork; generate from video only when missing.
+        if self
+            .media
+            .thumbnail_url(asset.id, ThumbnailTier::Grid520)
+            .is_none()
+        {
+            if let Some(thumb) = self.media.try_shell_thumbnail(&installed_path, 1400).await {
+                let _ = self.media.write_custom_poster(&thumb, &mut asset);
+            }
+        }
+
+        // Reset stale remote stub bindings so the next sync uploads the downloaded video file
+        // instead of renaming the previous `.md` / `.url` placeholder on Drive/WebDAV.
+        if content_changed {
+            asset.drive_file_id = None;
+            let asset_id_str = format_swift_uuid(&asset.id);
+            for profile in self.sync_config().backends {
+                if profile.is_primary {
+                    continue;
+                }
+                let key = format!("backend.remoteAssets.{}", format_swift_uuid(&profile.id));
+                if let Ok(Some(mut map)) = self.db.state::<HashMap<String, String>>(&key) {
+                    if map.remove(&asset_id_str).is_some() {
+                        let _ = self.db.set_state(&key, Some(&map));
+                    }
+                }
+            }
+        }
+
+        let saved = self.db.save_asset_locally(&asset, true)?;
+        self.invalidate_dedup_fingerprint(saved.id);
+        self.emit(EngineEvent::AssetEnriched(saved.id));
+        self.emit(EngineEvent::LibraryChanged);
+        Ok(saved)
+    }
+
+    /// Returns the encrypted video platform session store backed by `SecretVault`.
+    pub fn video_auth_store(&self) -> VideoAuthVaultStore {
+        VideoAuthVaultStore::new(Arc::clone(&self.vault))
+    }
+
+    /// Probes available download resolutions, platform login status, and local high-res toolchain
+    /// readiness (`yt-dlp` + `FFmpeg`) for a video bookmark or webpage attachment.
+    pub async fn probe_video_download_options(
+        &self,
+        asset_id: Uuid,
+        attachment_url: Option<&str>,
+    ) -> CoreResult<VideoDownloadProbeResult> {
+        let Some(asset) = self.db.asset(asset_id)? else {
+            return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
+        };
+
+        let social_post = asset
+            .rich_metadata
+            .as_ref()
+            .and_then(|r| r.social_post.as_ref());
+        let web_page = asset
+            .rich_metadata
+            .as_ref()
+            .and_then(|r| r.web_page.as_ref());
+
+        let page_url = social_post
+            .map(|p| p.original_url.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                web_page
+                    .and_then(|w| w.canonical_url.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                asset
+                    .source_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| attachment_url.map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or("")
+            .to_string();
+
+        let direct_stream_url = attachment_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| Url::parse(s).ok())
+            .filter(VideoPlatformResolver::looks_like_direct_video_stream_url)
+            .or_else(|| {
+                social_post
+                    .and_then(|p| p.video_url.as_deref())
+                    .and_then(|s| Url::parse(s.trim()).ok())
+                    .filter(VideoPlatformResolver::looks_like_direct_video_stream_url)
+            });
+
+        let detected_platform = social_post
+            .and_then(|p| VideoAuthPlatform::from_social_platform(&p.platform))
+            .or_else(|| {
+                Url::parse(&page_url)
+                    .ok()
+                    .as_ref()
+                    .and_then(VideoAuthPlatform::detect_from_url)
+            });
+
+        let (account, cookies) = if let Some(plat) = detected_platform {
+            match self.video_auth_store().load_session(plat).await {
+                Ok(Some(sess)) => (Some(sess.status), sess.cookies),
+                _ => (
+                    Some(crate::media::VideoPlatformAccountStatus::signed_out(plat)),
+                    Vec::new(),
+                ),
+            }
+        } else {
+            (None, Vec::new())
+        };
+
+        let duration_hint = asset
+            .duration_seconds
+            .or_else(|| web_page.and_then(|w| w.duration_seconds));
+
+        Ok(VideoPlatformResolver::probe_video_download_options(
+            &page_url,
+            social_post,
+            direct_stream_url.as_ref(),
+            &asset.title,
+            duration_hint,
+            account,
+            &cookies,
+            &self.media.staging,
+        )
+        .await)
+    }
+
+    /// Downloads a photo/GIF/video attachment from a social post, YouTube/Bilibili/Douyin video
+    /// bookmark, or rich webpage bookmark.
+    ///
+    /// For videos belonging to a `WebBookmark` asset (when binding the primary video or when no
+    /// local video is attached yet), the downloaded video is combined directly onto the existing
+    /// source bookmark asset instead of re-importing a separate standalone video asset.
     pub async fn extract_link_media_attachment(
         &self,
         asset_id: Uuid,
         attachment_url: String,
         attachment_kind: SocialMediaAttachmentKind,
         attachment_index: Option<usize>,
+    ) -> CoreResult<AssetRecord> {
+        self.extract_link_media_attachment_with_options(
+            asset_id,
+            attachment_url,
+            attachment_kind,
+            attachment_index,
+            None,
+        )
+        .await
+    }
+
+    /// Downloads a link media attachment with optional high-resolution video quality preferences
+    /// and automatically injects any signed-in platform session cookies from `SecretVault`.
+    pub async fn extract_link_media_attachment_with_options(
+        &self,
+        asset_id: Uuid,
+        attachment_url: String,
+        attachment_kind: SocialMediaAttachmentKind,
+        attachment_index: Option<usize>,
+        video_preference: Option<VideoDownloadPreference>,
     ) -> CoreResult<AssetRecord> {
         let Some(parent) = self.db.asset(asset_id)? else {
             return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
@@ -4711,6 +5359,41 @@ impl LiveCharkleEngine {
                 }
             });
 
+        let auth_platform = social_platform
+            .as_ref()
+            .and_then(VideoAuthPlatform::from_social_platform)
+            .or_else(|| {
+                video_ref
+                    .as_ref()
+                    .and_then(|v| VideoAuthPlatform::from_social_platform(&v.platform()))
+            })
+            .or_else(|| {
+                parsed_parent_url
+                    .as_ref()
+                    .and_then(VideoAuthPlatform::detect_from_url)
+            })
+            .or_else(|| {
+                parsed_att_url
+                    .as_ref()
+                    .and_then(VideoAuthPlatform::detect_from_url)
+            });
+
+        let session_cookies = if attachment_kind == SocialMediaAttachmentKind::Video {
+            if let Some(plat) = auth_platform {
+                self.video_auth_store()
+                    .load_session(plat)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|s| s.cookies)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
         let base_title = {
             let clean = parent.title.trim();
             let stem = if clean.is_empty() {
@@ -4724,8 +5407,23 @@ impl LiveCharkleEngine {
             }
         };
 
-        let mut created_asset =
-            if let (SocialMediaAttachmentKind::Video, Some(vref)) = (attachment_kind, video_ref) {
+        // Combine downloaded videos directly onto the existing source website/bookmark asset
+        // rather than re-importing a disconnected duplicate video asset.
+        let bind_video_to_parent = parent.media_kind == MediaKind::WebBookmark
+            && attachment_kind == SocialMediaAttachmentKind::Video
+            && (!parent.has_local_video_original() || attachment_index.unwrap_or(0) == 0);
+
+        let prefer_quality_downloader = video_preference.as_ref().is_some_and(|p| {
+            p.format_selector
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || p.quality_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("ytdlp:"))
+        });
+
+        if bind_video_to_parent {
+            let staged_video_path = if let Some(vref) = video_ref {
                 let video_meta = parent
                     .rich_metadata
                     .as_ref()
@@ -4758,34 +5456,133 @@ impl LiveCharkleEngine {
                         video_id: None,
                         video_cid: None,
                     });
-                let dl_path = VideoPlatformResolver::download_video(
+                VideoPlatformResolver::download_video_with_options(
                     &video_meta,
                     &self.media.staging,
                     &base_title,
+                    video_preference.as_ref(),
+                    &session_cookies,
                 )
-                .await?;
-                let ingest_res = self
-                    .ingest(
-                        vec![CaptureInput::FilePath(dl_path.clone())],
-                        parent.folder_id,
-                        None,
+                .await?
+            } else if !prefer_quality_downloader {
+                if let Some((bytes, ext)) = SocialPostResolver::download_media_bytes_with_referer(
+                    &trimmed_url,
+                    SocialMediaAttachmentKind::Video,
+                    parent.source_url.as_deref(),
+                )
+                .await
+                {
+                    let tmp = self.media.staging.join(format!(
+                        "bind-video-{}.{}",
+                        Uuid::new_v4().simple(),
+                        if ext.is_empty() { "mp4" } else { ext.as_str() }
+                    ));
+                    std::fs::write(&tmp, &bytes)?;
+                    tmp
+                } else {
+                    let page_url = parent.source_url.as_deref().unwrap_or(&trimmed_url);
+                    VideoPlatformResolver::download_generic_web_video_with_options(
+                        page_url,
+                        parsed_att_url.as_ref(),
+                        &self.media.staging,
+                        &base_title,
+                        video_preference.as_ref(),
+                        &session_cookies,
                     )
-                    .await;
-                let _ = std::fs::remove_file(&dl_path);
-                let mut created = ingest_res?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| CoreError::Media("视频入库失败。".to_string()))?;
-                if let Some(dur) = parent.duration_seconds {
-                    if created.duration_seconds.is_none() {
-                        created.duration_seconds = Some(dur);
-                    }
+                    .await?
                 }
-                created
-            } else if matches!(
-                attachment_kind,
-                SocialMediaAttachmentKind::Video | SocialMediaAttachmentKind::Gif
-            ) {
+            } else {
+                let page_url = parent.source_url.as_deref().unwrap_or(&trimmed_url);
+                VideoPlatformResolver::download_generic_web_video_with_options(
+                    page_url,
+                    parsed_att_url.as_ref(),
+                    &self.media.staging,
+                    &base_title,
+                    video_preference.as_ref(),
+                    &session_cookies,
+                )
+                .await?
+            };
+
+            let pin_offline = video_preference.as_ref().and_then(|p| p.pin_offline);
+            let bind_res = self
+                .attach_video_file_to_bookmark_with_options(
+                    parent.id,
+                    &staged_video_path,
+                    Some(&trimmed_url),
+                    pin_offline,
+                )
+                .await;
+            let _ = std::fs::remove_file(&staged_video_path);
+            return bind_res;
+        }
+
+        let mut created_asset = if let (SocialMediaAttachmentKind::Video, Some(vref)) =
+            (attachment_kind, video_ref)
+        {
+            let video_meta = parent
+                .rich_metadata
+                .as_ref()
+                .and_then(|r| r.social_post.clone())
+                .filter(|p| p.platform.is_video_platform())
+                .unwrap_or_else(|| crate::models::core::SocialPostMetadata {
+                    platform: vref.platform(),
+                    author_name: parent.title.clone(),
+                    author_handle: String::new(),
+                    author_avatar_url: None,
+                    published_at_text: None,
+                    body_text: String::new(),
+                    quoted_author: None,
+                    quoted_text: None,
+                    article_title: Some(parent.title.clone()),
+                    media_urls: Vec::new(),
+                    media_thumbnail_urls: Vec::new(),
+                    attachments: Vec::new(),
+                    has_video: true,
+                    video_url: None,
+                    reply_count: None,
+                    repost_count: None,
+                    like_count: None,
+                    view_count: None,
+                    original_url: vref.canonical_url().to_string(),
+                    media_fetch_failed: false,
+                    video_duration_seconds: parent.duration_seconds,
+                    video_summary: None,
+                    video_outline: Vec::new(),
+                    video_id: None,
+                    video_cid: None,
+                });
+            let dl_path = VideoPlatformResolver::download_video_with_options(
+                &video_meta,
+                &self.media.staging,
+                &base_title,
+                video_preference.as_ref(),
+                &session_cookies,
+            )
+            .await?;
+            let ingest_res = self
+                .ingest(
+                    vec![CaptureInput::FilePath(dl_path.clone())],
+                    parent.folder_id,
+                    None,
+                )
+                .await;
+            let _ = std::fs::remove_file(&dl_path);
+            let mut created = ingest_res?
+                .into_iter()
+                .next()
+                .ok_or_else(|| CoreError::Media("视频入库失败。".to_string()))?;
+            if let Some(dur) = parent.duration_seconds {
+                if created.duration_seconds.is_none() {
+                    created.duration_seconds = Some(dur);
+                }
+            }
+            created
+        } else if matches!(
+            attachment_kind,
+            SocialMediaAttachmentKind::Video | SocialMediaAttachmentKind::Gif
+        ) {
+            if !prefer_quality_downloader {
                 if let Some((bytes, ext)) = SocialPostResolver::download_media_bytes_with_referer(
                     &trimmed_url,
                     attachment_kind,
@@ -4813,11 +5610,13 @@ impl LiveCharkleEngine {
                         .ok_or_else(|| CoreError::Media("媒体文件入库失败。".to_string()))?
                 } else if attachment_kind == SocialMediaAttachmentKind::Video {
                     let page_url = parent.source_url.as_deref().unwrap_or(&trimmed_url);
-                    let dl_path = VideoPlatformResolver::download_generic_web_video(
+                    let dl_path = VideoPlatformResolver::download_generic_web_video_with_options(
                         page_url,
                         parsed_att_url.as_ref(),
                         &self.media.staging,
                         &base_title,
+                        video_preference.as_ref(),
+                        &session_cookies,
                     )
                     .await?;
                     let ingest_res = self
@@ -4838,50 +5637,74 @@ impl LiveCharkleEngine {
                     ));
                 }
             } else {
-                let (bytes, ext) = SocialPostResolver::download_media_bytes_with_referer(
-                    &trimmed_url,
-                    SocialMediaAttachmentKind::Photo,
-                    parent.source_url.as_deref(),
+                let page_url = parent.source_url.as_deref().unwrap_or(&trimmed_url);
+                let dl_path = VideoPlatformResolver::download_generic_web_video_with_options(
+                    page_url,
+                    parsed_att_url.as_ref(),
+                    &self.media.staging,
+                    &base_title,
+                    video_preference.as_ref(),
+                    &session_cookies,
                 )
-                .await
-                .ok_or_else(|| {
-                    CoreError::Media("无法下载该图片附件，请检查网络连接后重试。".to_string())
-                })?;
-                let safe_ext = if ext.is_empty() { "jpg" } else { ext.as_str() };
-                let suggested = format!(
-                    "{}.{}",
-                    base_title
-                        .chars()
-                        .map(
-                            |c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' {
-                                c
-                            } else {
-                                '_'
-                            }
-                        )
-                        .take(64)
-                        .collect::<String>()
-                        .trim(),
-                    safe_ext
-                );
-                self.ingest(
-                    vec![CaptureInput::ImageData {
-                        data: bytes,
-                        suggested_name: if suggested.starts_with('.') {
-                            format!("extracted.{safe_ext}")
+                .await?;
+                let ingest_res = self
+                    .ingest(
+                        vec![CaptureInput::FilePath(dl_path.clone())],
+                        parent.folder_id,
+                        None,
+                    )
+                    .await;
+                let _ = std::fs::remove_file(&dl_path);
+                ingest_res?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| CoreError::Media("网页视频入库失败。".to_string()))?
+            }
+        } else {
+            let (bytes, ext) = SocialPostResolver::download_media_bytes_with_referer(
+                &trimmed_url,
+                SocialMediaAttachmentKind::Photo,
+                parent.source_url.as_deref(),
+            )
+            .await
+            .ok_or_else(|| {
+                CoreError::Media("无法下载该图片附件，请检查网络连接后重试。".to_string())
+            })?;
+            let safe_ext = if ext.is_empty() { "jpg" } else { ext.as_str() };
+            let suggested = format!(
+                "{}.{}",
+                base_title
+                    .chars()
+                    .map(
+                        |c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' {
+                            c
                         } else {
-                            suggested
-                        },
-                        source_url: parent.source_url.clone().or(Some(trimmed_url.clone())),
-                    }],
-                    parent.folder_id,
-                    None,
-                )
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| CoreError::Media("图片素材入库失败。".to_string()))?
-            };
+                            '_'
+                        }
+                    )
+                    .take(64)
+                    .collect::<String>()
+                    .trim(),
+                safe_ext
+            );
+            self.ingest(
+                vec![CaptureInput::ImageData {
+                    data: bytes,
+                    suggested_name: if suggested.starts_with('.') {
+                        format!("extracted.{safe_ext}")
+                    } else {
+                        suggested
+                    },
+                    source_url: parent.source_url.clone().or(Some(trimmed_url.clone())),
+                }],
+                parent.folder_id,
+                None,
+            )
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| CoreError::Media("图片素材入库失败。".to_string()))?
+        };
 
         created_asset.title = base_title;
         if created_asset.source_url.is_none() {
@@ -4909,8 +5732,9 @@ impl LiveCharkleEngine {
         Ok(saved)
     }
 
-    /// Batch-extracts all photos & videos from a multi-selected set of social, video, or webpage
-    /// bookmarks without aborting when an individual link fails.
+    /// Batch-processes media downloads across a multi-selected set of social, video, or webpage
+    /// bookmarks without aborting when an individual link fails. Already locally bound bookmark
+    /// videos are skipped cleanly without re-downloading or duplicating assets.
     pub async fn batch_extract_link_media(
         &self,
         asset_ids: &[Uuid],
@@ -4931,9 +5755,22 @@ impl LiveCharkleEngine {
                 report.skipped_count += 1;
                 continue;
             }
-            report.source_asset_count += 1;
+            let already_has_local_video = asset.media_kind == MediaKind::WebBookmark
+                && asset.has_local_video_original()
+                && self.media.cached_original(&asset).is_some();
+            let first_video_idx = attachments
+                .iter()
+                .position(|a| a.kind == SocialMediaAttachmentKind::Video);
             let multi = attachments.len() > 1;
+            let mut processed_any_for_asset = false;
             for (idx, att) in attachments.into_iter().enumerate() {
+                if already_has_local_video
+                    && att.kind == SocialMediaAttachmentKind::Video
+                    && first_video_idx == Some(idx)
+                {
+                    continue;
+                }
+                processed_any_for_asset = true;
                 match self
                     .extract_link_media_attachment(
                         asset_id,
@@ -4953,6 +5790,11 @@ impl LiveCharkleEngine {
                         report.failed_count += 1;
                     }
                 }
+            }
+            if processed_any_for_asset {
+                report.source_asset_count += 1;
+            } else {
+                report.skipped_count += 1;
             }
         }
 

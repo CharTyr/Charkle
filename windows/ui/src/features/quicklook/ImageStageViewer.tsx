@@ -2,10 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { FolderOpen16Regular, ImageOff24Regular } from '@fluentui/react-icons';
 import { getTransport } from '../../api/transport';
 import { Button } from '../../design-system';
-import type { AssetRecord } from '../../types/domain';
+import type { AssetRecord, QuickLookPreviewMode } from '../../types/domain';
 
 export interface ImageStageViewerProps {
   asset: AssetRecord;
+  previewMode?: QuickLookPreviewMode;
   zoom: number;
   onZoomChange: (nextZoom: number) => void;
   maxZoomLimit: number;
@@ -26,6 +27,7 @@ export interface ImageStageViewerProps {
  */
 export const ImageStageViewer: React.FC<ImageStageViewerProps> = ({
   asset,
+  previewMode = 'fillLeft',
   zoom,
   onZoomChange,
   maxZoomLimit,
@@ -249,7 +251,8 @@ export const ImageStageViewer: React.FC<ImageStageViewerProps> = ({
       }}
       onPointerCancel={() => setDragging(false)}
       className={[
-        'w-full h-full flex items-center justify-center p-4 overflow-hidden select-none',
+        'w-full h-full flex items-center justify-center overflow-hidden select-none',
+        previewMode === 'cinema' ? 'p-1.5' : 'p-2.5',
         zoom > 1.01 ? (dragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default',
       ].join(' ')}
     >
@@ -276,7 +279,9 @@ export const ImageStageViewer: React.FC<ImageStageViewerProps> = ({
           }}
           onError={handleImgError}
           draggable={false}
-          className={`max-w-full max-h-[76vh] object-contain rounded-[var(--win-radius-card)] shadow-[0_20px_54px_rgba(0,0,0,0.44)] ${
+          className={`max-w-full ${
+            previewMode === 'cinema' ? 'max-h-[86vh]' : 'max-h-[80vh]'
+          } object-contain rounded-[var(--win-radius-card)] shadow-[0_20px_54px_rgba(0,0,0,0.44)] ${
             pausedAnim ? 'opacity-0' : 'opacity-100'
           }`}
         />

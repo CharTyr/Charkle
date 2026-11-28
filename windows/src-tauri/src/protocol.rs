@@ -3,6 +3,7 @@
 //!
 //! Routes:
 //! - `charkle-media://localhost/thumb/{id}/{tier}` (`grid520` | `preview1400`)
+//! - `charkle-media://localhost/clip-thumb/{asset_id}/{clip_id}` (bounded video clip keyframe JPEG)
 //! - `charkle-media://localhost/original/{id}` (supports `?cachedOnly=1` so hover previews
 //!   strictly read local cache and never trigger cloud downloads)
 //! - `charkle-media://localhost/capture-frame/{token}` (frozen 1:1 physical-pixel screenshot
@@ -528,6 +529,17 @@ pub fn handle_media_request(
             };
             engine
                 .cached_thumbnail_path(id, tier)
+                .map(|p| (p, "image/jpeg".to_string(), "public, max-age=3600"))
+        }
+        ["clip-thumb", asset_id_str, clip_id_str] => {
+            let Ok(asset_id) = Uuid::parse_str(asset_id_str) else {
+                return error_response(StatusCode::BAD_REQUEST, "Invalid asset UUID");
+            };
+            let Ok(clip_id) = Uuid::parse_str(clip_id_str) else {
+                return error_response(StatusCode::BAD_REQUEST, "Invalid clip UUID");
+            };
+            engine
+                .cached_clip_thumbnail_path(asset_id, clip_id)
                 .map(|p| (p, "image/jpeg".to_string(), "public, max-age=3600"))
         }
         ["original", id_str] => {

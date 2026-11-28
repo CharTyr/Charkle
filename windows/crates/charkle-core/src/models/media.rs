@@ -73,6 +73,14 @@ pub struct CacheStats {
     pub budget_bytes: i64,
     pub cached_original_count: usize,
     pub pinned_asset_count: usize,
+    #[serde(default)]
+    pub downloaded_video_bytes: i64,
+    #[serde(default)]
+    pub downloaded_video_count: usize,
+    #[serde(default)]
+    pub reclaimable_video_bytes: i64,
+    #[serde(default)]
+    pub reclaimable_video_count: usize,
 }
 
 impl Default for CacheStats {
@@ -84,8 +92,41 @@ impl Default for CacheStats {
             budget_bytes: 10 * 1024 * 1024 * 1024,
             cached_original_count: 0,
             pinned_asset_count: 0,
+            downloaded_video_bytes: 0,
+            downloaded_video_count: 0,
+            reclaimable_video_bytes: 0,
+            reclaimable_video_count: 0,
         }
     }
+}
+
+/// Summary row of a video bookmark holding a locally cached downloaded video file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedVideoCacheItem {
+    #[serde(with = "upper_uuid")]
+    pub asset_id: Uuid,
+    pub title: String,
+    pub platform_label: String,
+    pub file_name: String,
+    pub file_size_bytes: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<f64>,
+    pub pinned_offline: bool,
+    pub clip_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+}
+
+/// Summary returned after releasing local downloaded video files back to zero-download bookmarks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseLocalVideoReport {
+    pub released_asset_ids: Vec<String>,
+    pub freed_bytes: i64,
+    pub skipped_pinned_count: usize,
+    pub skipped_unsupported_count: usize,
+    pub cache_stats: CacheStats,
 }
 
 /// Embedding BLOB numeric precision matching Swift `EmbeddingPrecision` (`16` or `32`).

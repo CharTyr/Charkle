@@ -4,6 +4,7 @@ import {
   createDefaultFilterCriteria,
   formatSocialDisplayHandle,
   formatVideoTimestamp,
+  hasAttachedVideoFile,
   isVideoSocialPlatform,
   isZeroDownloadVideoBookmark,
   matchesSmartFolderRule,
@@ -192,6 +193,7 @@ export async function moveAssetsToFolderWithUndo(
 export function isPlainWebBookmark(asset: AssetRecord | null | undefined): boolean {
   if (!asset || asset.mediaKind !== 'webBookmark') return false;
   if (asset.richMetadata?.githubRepo || asset.richMetadata?.socialPost) return false;
+  if (hasAttachedVideoFile(asset)) return false;
   const web = asset.richMetadata?.webPage;
   if (
     web &&
@@ -561,6 +563,7 @@ export interface LibraryState {
     attachment: SocialMediaAttachment,
     index: number,
     destination: SidebarDestination,
+    videoPreference?: import('../types/domain').VideoDownloadPreference | null,
   ) => Promise<AssetRecord | null>;
   extractAllSocialAttachments: (
     postAsset: AssetRecord,
@@ -571,11 +574,21 @@ export interface LibraryState {
     attachment: SocialMediaAttachment,
     index: number,
     destination: SidebarDestination,
+    videoPreference?: import('../types/domain').VideoDownloadPreference | null,
   ) => Promise<AssetRecord | null>;
   batchExtractLinkMedia: (
     assetIds: string[],
     destination: SidebarDestination,
   ) => Promise<import('../types/domain').BatchLinkMediaExtractionReport>;
+  releaseBookmarkLocalVideos: (
+    assetIds: string[],
+    destination?: SidebarDestination,
+    opts?: { allowPinned?: boolean; silentToast?: boolean },
+  ) => Promise<import('../types/domain').ReleaseLocalVideoReport | null>;
+  releaseAllDownloadedVideoCache: (
+    includePinned?: boolean,
+    destination?: SidebarDestination,
+  ) => Promise<import('../types/domain').ReleaseLocalVideoReport | null>;
   importPureRefScenes: (
     paths: string[],
     targetFolderId?: string | null,
@@ -592,6 +605,11 @@ export interface LibraryState {
     imageBase64: string,
     timestampSeconds?: number | null,
   ) => Promise<AssetRecord | null>;
+  upsertVideoClipAnnotation: (
+    assetId: string,
+    input: import('../types/domain').VideoClipAnnotationDraftInput,
+  ) => Promise<AssetRecord | null>;
+  deleteVideoClipAnnotation: (assetId: string, clipId: string) => Promise<AssetRecord | null>;
   hydrateImageMetadata: (id: string) => Promise<AssetRecord | null>;
   enrichAssets: (assetIds: string[], destination: SidebarDestination) => Promise<AssetRecord[]>;
   markAssetOpened: (id: string) => Promise<void>;
@@ -629,6 +647,35 @@ function computeLeavingAssetIds(
     }
   }
   return new Set();
+}
+
+function detachLiveVideoElementsForAssets(assetIds?: readonly string[]): void {
+  if (typeof document === 'undefined') return;
+  const targets =
+    assetIds && assetIds.length > 0
+      ? assetIds.map((id) => id.toLowerCase()).filter(Boolean)
+      : null;
+  const videos = document.querySelectorAll<HTMLVideoElement>('video');
+  for (const video of videos) {
+    const src = (video.currentSrc || video.getAttribute('src') || '').toLowerCase();
+    if (!src) continue;
+    const matchesTarget =
+      targets === null
+        ? src.includes('/original/')
+        : targets.some((id) => src.includes(`/original/${id}`) || src.includes(encodeURIComponent(id)));
+    if (!matchesTarget) continue;
+    try {
+      video.pause();
+    } catch {
+      // Ignore in jsdom
+    }
+    video.removeAttribute('src');
+    try {
+      video.load();
+    } catch {
+      // Ignore in jsdom
+    }
+  }
 }
 
 function pruneSelectionAndStepQuickLook(
@@ -973,6 +1020,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
 
   async permanentlyDeleteAssets(ids, destination) {
     if (ids.length === 0) return;
+    detachLiveVideoElementsForAssets(ids);
     const initialCoordDest = useCoordinatorStore.getState().destination;
     const previousAssets = get().assets;
     const previousAll = get().allAssets;
@@ -1220,7 +1268,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     return created;
   },
 
-  async extractSocialAttachment(postAsset, attachment, index, destination) {
+  async extractSocialAttachment(postAsset, attachment, index, destination, videoPreference) {
     const post = postAsset.richMetadata?.socialPost;
     if (!post || !attachment.url) return null;
     const isXiaohongshu = post.platform === 'xiaohongshu';
@@ -1281,21 +1329,37 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     const initialCoordDest = useCoordinatorStore.getState().destination;
     const attachments = getEffectiveSocialAttachments(post);
     try {
-      const standalone = await getTransport().extractLinkMediaAttachment(
-        postAsset.id,
-        attachment.url,
-        attachment.kind,
-        attachments.length > 1 ? index : null,
-      );
-      if (!standalone) return null;
+      const result = videoPreference
+        ? await getTransport().extractLinkMediaAttachment(
+            postAsset.id,
+            attachment.url,
+            attachment.kind,
+            attachments.length > 1 ? index : null,
+            videoPreference,
+          )
+        : await getTransport().extractLinkMediaAttachment(
+            postAsset.id,
+            attachment.url,
+            attachment.kind,
+            attachments.length > 1 ? index : null,
+          );
+      if (!result) return null;
+      if (result.id === postAsset.id) {
+        // Video was downloaded and combined directly onto this source website/post asset.
+        // Preserve the user's existing title/notes/tags without overwriting them.
+        get().patchSingleAssetInMemory(result);
+        await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
+        void useSyncAIStore.getState().refreshDownloadedVideoCache();
+        return result;
+      }
       await getTransport().updateAssets({
-        assetIDs: [standalone.id],
+        assetIDs: [result.id],
         title: extractedTitle,
         notes: attributionNotes,
         addTags: [platformLabel],
       });
       await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
-      return { ...standalone, title: extractedTitle, notes: attributionNotes };
+      return { ...result, title: extractedTitle, notes: attributionNotes };
     } catch (err) {
       useCoordinatorStore.getState().pushToast({
         message: `提取${postNoun}媒体失败：${err instanceof Error ? err.message : String(err)}`,
@@ -1310,19 +1374,31 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     return report.extractedAssets;
   },
 
-  async extractWebAttachment(webAsset, attachment, index, destination) {
+  async extractWebAttachment(webAsset, attachment, index, destination, videoPreference) {
     if (!attachment.url) return null;
     const initialCoordDest = useCoordinatorStore.getState().destination;
     const total = webAsset.richMetadata?.webPage?.attachments?.length ?? 1;
     try {
-      const standalone = await getTransport().extractLinkMediaAttachment(
-        webAsset.id,
-        attachment.url,
-        attachment.kind,
-        total > 1 ? index : null,
-      );
+      const result = videoPreference
+        ? await getTransport().extractLinkMediaAttachment(
+            webAsset.id,
+            attachment.url,
+            attachment.kind,
+            total > 1 ? index : null,
+            videoPreference,
+          )
+        : await getTransport().extractLinkMediaAttachment(
+            webAsset.id,
+            attachment.url,
+            attachment.kind,
+            total > 1 ? index : null,
+          );
+      if (result && result.id === webAsset.id) {
+        get().patchSingleAssetInMemory(result);
+      }
       await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
-      return standalone;
+      void useSyncAIStore.getState().refreshDownloadedVideoCache();
+      return result;
     } catch (err) {
       useCoordinatorStore.getState().pushToast({
         message: `提取网页媒体失败：${err instanceof Error ? err.message : String(err)}`,
@@ -1335,8 +1411,118 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   async batchExtractLinkMedia(assetIds, destination) {
     const initialCoordDest = useCoordinatorStore.getState().destination;
     const report = await getTransport().batchExtractLinkMedia(assetIds);
+    const idSet = new Set(assetIds);
+    for (const item of report.extractedAssets) {
+      if (idSet.has(item.id)) {
+        get().patchSingleAssetInMemory(item);
+      }
+    }
     await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
+    void useSyncAIStore.getState().refreshDownloadedVideoCache();
     return report;
+  },
+
+  async releaseBookmarkLocalVideos(assetIds, destination, opts) {
+    if (assetIds.length === 0) return null;
+    detachLiveVideoElementsForAssets(assetIds);
+    const initialCoordDest = useCoordinatorStore.getState().destination;
+    const targetDest = destination ?? initialCoordDest;
+    const allowPinned = opts?.allowPinned ?? true;
+    try {
+      const transport = getTransport();
+      const report = await transport.releaseBookmarkLocalVideos(assetIds, allowPinned);
+      const nextList = await transport.listDownloadedVideoCache().catch(() => undefined);
+      useSyncAIStore.getState().applyCacheStatsSnapshot(report.cacheStats, nextList);
+      await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, targetDest));
+      if (!opts?.silentToast) {
+        const count = report.releasedAssetIds.length;
+        if (count > 0) {
+          const mb =
+            report.freedBytes >= 1024 ** 3
+              ? `${(report.freedBytes / 1024 ** 3).toFixed(2)} GB`
+              : report.freedBytes >= 1024 ** 2
+                ? `${(report.freedBytes / 1024 ** 2).toFixed(1)} MB`
+                : report.freedBytes >= 1024
+                  ? `${(report.freedBytes / 1024).toFixed(1)} KB`
+                  : `${report.freedBytes} B`;
+          useCoordinatorStore.getState().pushToast({
+            message:
+              count === 1
+                ? `已释放本地视频空间（${mb}），封面、笔记与片段标注已完整保留`
+                : `已释放 ${count} 个本地视频（共 ${mb}），书签与片段标注已完整保留`,
+            tone: 'success',
+            durationMs: 3600,
+          });
+        } else if (report.skippedPinnedCount > 0) {
+          useCoordinatorStore.getState().pushToast({
+            message: '所选视频均已设为「始终保留在本地」，未释放',
+            tone: 'info',
+          });
+        } else {
+          useCoordinatorStore.getState().pushToast({
+            message: '没有可释放的已下载本地视频缓存',
+            tone: 'info',
+          });
+        }
+      }
+      return report;
+    } catch (err) {
+      useCoordinatorStore.getState().pushToast({
+        message: err instanceof Error ? err.message : '释放本地视频空间失败',
+        tone: 'error',
+      });
+      return null;
+    }
+  },
+
+  async releaseAllDownloadedVideoCache(includePinned = false, destination) {
+    detachLiveVideoElementsForAssets();
+    const initialCoordDest = useCoordinatorStore.getState().destination;
+    const targetDest = destination ?? initialCoordDest;
+    try {
+      const transport = getTransport();
+      const report = await transport.releaseAllDownloadedVideoCache(includePinned);
+      const nextList = await transport.listDownloadedVideoCache().catch(() => []);
+      useSyncAIStore.getState().applyCacheStatsSnapshot(report.cacheStats, nextList);
+      await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, targetDest));
+      const count = report.releasedAssetIds.length;
+      if (count > 0) {
+        const mb =
+          report.freedBytes >= 1024 ** 3
+            ? `${(report.freedBytes / 1024 ** 3).toFixed(2)} GB`
+            : report.freedBytes >= 1024 ** 2
+              ? `${(report.freedBytes / 1024 ** 2).toFixed(1)} MB`
+              : report.freedBytes >= 1024
+                ? `${(report.freedBytes / 1024).toFixed(1)} KB`
+                : `${report.freedBytes} B`;
+        const skippedNote =
+          report.skippedPinnedCount > 0
+            ? `（已跳过 ${report.skippedPinnedCount} 个常驻本地视频）`
+            : '';
+        useCoordinatorStore.getState().pushToast({
+          message: `已释放 ${count} 个本地视频缓存，共释放 ${mb} 空间${skippedNote}`,
+          tone: 'success',
+          durationMs: 3800,
+        });
+      } else if (report.skippedPinnedCount > 0) {
+        useCoordinatorStore.getState().pushToast({
+          message: `当前 ${report.skippedPinnedCount} 个已下载视频均已设为常驻本地，暂无可释放的临时视频缓存`,
+          tone: 'info',
+        });
+      } else {
+        useCoordinatorStore.getState().pushToast({
+          message: '当前没有已下载的本地视频缓存',
+          tone: 'info',
+        });
+      }
+      return report;
+    } catch (err) {
+      useCoordinatorStore.getState().pushToast({
+        message: err instanceof Error ? err.message : '批量释放视频缓存失败',
+        tone: 'error',
+      });
+      return null;
+    }
   },
 
   async importPureRefScenes(paths, targetFolderId = null, createMoodboard = true, destination) {
@@ -1385,6 +1571,42 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     } catch (err) {
       useCoordinatorStore.getState().pushToast({
         message: `设置封面失败：${err instanceof Error ? err.message : String(err)}`,
+        tone: 'error',
+      });
+      return null;
+    }
+  },
+
+  async upsertVideoClipAnnotation(assetId, input) {
+    try {
+      const updated = await getTransport().upsertVideoClipAnnotation(assetId, input);
+      get().patchSingleAssetInMemory(updated);
+      useCoordinatorStore.getState().pushToast({
+        message: input.clipId ? '已更新视频片段标注' : '已保存视频片段标注',
+        tone: 'success',
+      });
+      return updated;
+    } catch (err) {
+      useCoordinatorStore.getState().pushToast({
+        message: `保存片段标注失败：${err instanceof Error ? err.message : String(err)}`,
+        tone: 'error',
+      });
+      return null;
+    }
+  },
+
+  async deleteVideoClipAnnotation(assetId, clipId) {
+    try {
+      const updated = await getTransport().deleteVideoClipAnnotation(assetId, clipId);
+      get().patchSingleAssetInMemory(updated);
+      useCoordinatorStore.getState().pushToast({
+        message: '已删除视频片段标注',
+        tone: 'info',
+      });
+      return updated;
+    } catch (err) {
+      useCoordinatorStore.getState().pushToast({
+        message: `删除片段标注失败：${err instanceof Error ? err.message : String(err)}`,
         tone: 'error',
       });
       return null;

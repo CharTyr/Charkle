@@ -7,13 +7,17 @@ import {
   sanitizeMarkdownHtml,
 } from '../../design-system';
 import { useCoordinatorStore, useLibraryStore } from '../../stores';
-import type { AssetRecord } from '../../types/domain';
+import type { AssetRecord, QuickLookPreviewMode } from '../../types/domain';
 
 export interface GitHubRepoViewerProps {
   asset: AssetRecord;
+  previewMode?: QuickLookPreviewMode;
 }
 
-export const GitHubRepoViewer: React.FC<GitHubRepoViewerProps> = ({ asset }) => {
+export const GitHubRepoViewer: React.FC<GitHubRepoViewerProps> = ({
+  asset,
+  previewMode = 'fillLeft',
+}) => {
   const repo = asset.richMetadata?.githubRepo;
   const refreshRichAsset = useLibraryStore((s) => s.refreshRichAsset);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
@@ -65,7 +69,10 @@ export const GitHubRepoViewer: React.FC<GitHubRepoViewerProps> = ({ asset }) => 
     <div
       data-testid="quicklook-github-viewer"
       onClick={(e) => e.stopPropagation()}
-      className="w-full max-w-[760px] max-h-[82vh] mx-auto rounded-[var(--win-radius-dialog)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-flyout)] shadow-[0_24px_60px_rgba(0,0,0,0.42)] flex flex-col overflow-hidden"
+      className={[
+        'w-full max-h-full mx-auto rounded-[var(--win-radius-dialog)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-flyout)] shadow-[0_24px_60px_rgba(0,0,0,0.42)] flex flex-col overflow-hidden',
+        previewMode === 'cinema' ? 'max-w-[1360px]' : 'max-w-[1120px]',
+      ].join(' ')}
     >
       <div className="flex-1 min-h-0 overflow-y-auto charkle-scroll p-6 flex flex-col gap-4">
         {/* Header: Owner Avatar + owner / repo + Actions */}

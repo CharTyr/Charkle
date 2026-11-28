@@ -61,6 +61,7 @@ import {
   useResolvedIsDark,
 } from '../../design-system';
 import {
+  isPlainWebBookmark as isPlainWebBookmarkHelper,
   useCoordinatorStore,
   useLibraryStore,
   useMoodboardStore,
@@ -239,14 +240,7 @@ function nodeKindKey(kind: BoardNode['kind']): 'assetRef' | 'note' | 'groupFrame
 function isPlainWebBookmarkAsset(
   asset: AssetRecord | undefined,
 ): asset is AssetRecord & { sourceURL: string } {
-  return Boolean(
-    asset &&
-      asset.mediaKind === 'webBookmark' &&
-      !asset.richMetadata?.githubRepo &&
-      !asset.richMetadata?.socialPost &&
-      typeof asset.sourceURL === 'string' &&
-      asset.sourceURL.trim().length > 0,
-  );
+  return Boolean(asset && isPlainWebBookmarkHelper(asset) && typeof asset.sourceURL === 'string');
 }
 
 export type MoodboardDockLayoutTier = 'wide' | 'medium' | 'compact';

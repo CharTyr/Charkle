@@ -830,6 +830,45 @@ pub struct WebPageRichMetadata {
     pub canonical_url: Option<String>,
 }
 
+/// Non-destructive time-range clip annotation attached to a downloaded or local video asset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoClipAnnotation {
+    pub id: String,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_hex: Option<String>,
+    #[serde(default)]
+    pub has_thumbnail: bool,
+    #[serde(with = "cocoa_date")]
+    pub created_at: DateTime<Utc>,
+    #[serde(with = "cocoa_date")]
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Input payload for creating or updating a video clip annotation on an asset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoClipAnnotationInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_hex: Option<String>,
+    #[serde(default)]
+    pub remove_thumbnail: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetRichMetadata {
@@ -853,6 +892,8 @@ pub struct AssetRichMetadata {
         skip_serializing_if = "Option::is_none"
     )]
     pub model_3d_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub video_clip_annotations: Vec<VideoClipAnnotation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1149,7 +1190,26 @@ fn default_pixel_height() -> i32 {
 }
 
 impl AssetRecord {
-    /// Unified extractable link media across social posts, YouTube/Bilibili video bookmarks,
+    /// True when this asset's original file is a video (including a `.mp4`/`.webm`/`.mov`
+    /// downloaded and combined directly onto a website or social `WebBookmark` asset).
+    pub fn has_attached_video_file(&self) -> bool {
+        if self.mime_type.to_ascii_lowercase().starts_with("video/") {
+            return true;
+        }
+        let ext = std::path::Path::new(&self.file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi")
+    }
+
+    /// True when this asset currently has a locally cached video file bound as its original.
+    pub fn has_local_video_original(&self) -> bool {
+        self.is_local_original_cached && self.has_attached_video_file()
+    }
+
+    /// Unified extractable link media across social posts, YouTube/Bilibili/Douyin video bookmarks,
     /// and rich webpages (`rich_metadata.web_page.attachments`).
     pub fn extractable_link_attachments(&self) -> Vec<SocialMediaAttachment> {
         if let Some(ref rich) = self.rich_metadata {
@@ -1158,7 +1218,10 @@ impl AssetRecord {
                 if !effective.is_empty() {
                     return effective;
                 }
-                if post.platform.is_video_platform() && !post.original_url.trim().is_empty() {
+                if (post.platform.is_video_platform()
+                    || (post.platform.prefers_zero_download_video_bookmark() && post.has_video))
+                    && !post.original_url.trim().is_empty()
+                {
                     return vec![SocialMediaAttachment::new(
                         SocialMediaAttachmentKind::Video,
                         post.original_url.clone(),
@@ -1573,6 +1636,14 @@ impl SmartFolderRule {
                 if let Some(ref post) = rich.social_post {
                     parts.push(post.author_name.as_str());
                     parts.push(post.body_text.as_str());
+                }
+                for clip in &rich.video_clip_annotations {
+                    if let Some(ref clip_title) = clip.title {
+                        parts.push(clip_title.as_str());
+                    }
+                    if !clip.note.is_empty() {
+                        parts.push(clip.note.as_str());
+                    }
                 }
             }
             let haystack = parts.join("\n").to_lowercase();

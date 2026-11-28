@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera16Regular,
   Globe16Regular,
@@ -8,7 +8,12 @@ import {
 } from '@fluentui/react-icons';
 import { getTransport, isTauriRuntime } from '../../api/transport';
 import { isAllowedVideoEmbedUrl } from '../../design-system';
-import type { VideoDirectStream, VideoStreamPlaybackPlan } from '../../types/domain';
+import { useCoordinatorStore } from '../../stores';
+import type {
+  QuickLookPreviewMode,
+  VideoDirectStream,
+  VideoStreamPlaybackPlan,
+} from '../../types/domain';
 
 export interface CapturedVideoFrame {
   imageBase64: string;
@@ -73,6 +78,151 @@ function supportsNativeHlsPlayback(): boolean {
   }
 }
 
+function applyEmbedAutoplayPreference(rawUrl: string, autoPlay: boolean): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    const isKnownPlayerHost =
+      host === 'www.youtube.com' ||
+      host === 'youtube.com' ||
+      host === 'www.youtube-nocookie.com' ||
+      host === 'player.bilibili.com' ||
+      host === 'player.vimeo.com' ||
+      host === 'geo.dailymotion.com';
+    const hasAutoplayParam = parsed.searchParams.has('autoplay');
+    if (!isKnownPlayerHost && !hasAutoplayParam) {
+      return rawUrl;
+    }
+    const targetValue = autoPlay ? '1' : '0';
+    const hashIdx = rawUrl.indexOf('#');
+    const base = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+    const hash = hashIdx >= 0 ? rawUrl.slice(hashIdx) : '';
+    if (/[?&]autoplay=[^&]*/i.test(base)) {
+      return `${base.replace(/([?&])autoplay=[^&]*/i, `$1autoplay=${targetValue}`)}${hash}`;
+    }
+    const sep = base.includes('?') ? '&' : '?';
+    return `${base}${sep}autoplay=${targetValue}${hash}`;
+  } catch {
+    return rawUrl;
+  }
+}
+
+export interface QuickLookBoundLocalVideoViewProps {
+  src: string;
+  poster?: string;
+  testId?: string;
+  previewMode?: QuickLookPreviewMode;
+  autoPlay?: boolean;
+  onError?: () => void;
+  onSetCoverFrame?: (frame: CapturedVideoFrame) => Promise<void> | void;
+  onVideoElementChange?: (video: HTMLVideoElement | null) => void;
+}
+
+/**
+ * Local offline video player mounted inside a website / social bookmark card once its video has
+ * been downloaded and merged directly onto the source bookmark asset. Matches the exact 16:9 stage
+ * geometry of `QuickLookStreamingVideoView` for zero layout jump and tears down media on unmount.
+ */
+export const QuickLookBoundLocalVideoView: React.FC<QuickLookBoundLocalVideoViewProps> = ({
+  src,
+  poster,
+  testId = 'bound-local-video-player',
+  previewMode = 'fillLeft',
+  autoPlay,
+  onError,
+  onSetCoverFrame,
+  onVideoElementChange,
+}) => {
+  const autoPlayPref = useCoordinatorStore((s) => s.quickLookPreviewPrefs.autoPlayVideo);
+  const effectiveAutoPlay = autoPlay ?? autoPlayPref;
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const onVideoElementChangeRef = useRef(onVideoElementChange);
+  onVideoElementChangeRef.current = onVideoElementChange;
+  const [capturing, setCapturing] = useState(false);
+
+  const handleVideoRef = useCallback((node: HTMLVideoElement | null) => {
+    videoRef.current = node;
+    onVideoElementChangeRef.current?.(node);
+  }, []);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (el) {
+      onVideoElementChangeRef.current?.(el);
+    }
+    return () => {
+      if (el) {
+        try {
+          el.pause();
+        } catch {
+          // Ignore in jsdom
+        }
+        el.removeAttribute('src');
+        try {
+          el.load();
+        } catch {
+          // Ignore in jsdom
+        }
+      }
+      onVideoElementChangeRef.current?.(null);
+    };
+  }, [src]);
+
+  const handleCapture = async () => {
+    if (!onSetCoverFrame || capturing) return;
+    setCapturing(true);
+    try {
+      const captured = captureVideoElementFrameJpeg(videoRef.current);
+      if (captured) {
+        await onSetCoverFrame(captured);
+      }
+    } finally {
+      setCapturing(false);
+    }
+  };
+
+  return (
+    <div
+      data-testid="quicklook-bound-local-video-stage"
+      className={[
+        'relative aspect-video w-full rounded-[var(--win-radius-card)] overflow-hidden bg-black',
+        previewMode === 'cinema'
+          ? 'max-h-[calc(100vh-176px)] min-h-[260px] border border-white/10 shadow-[0_24px_64px_rgba(0,0,0,0.6)]'
+          : 'max-h-[calc(100vh-248px)] min-h-[240px] border border-[var(--win-stroke-card)]',
+      ].join(' ')}
+    >
+      <video
+        ref={handleVideoRef}
+        data-testid={testId}
+        src={src}
+        poster={poster}
+        crossOrigin="anonymous"
+        controls
+        preload="metadata"
+        autoPlay={effectiveAutoPlay}
+        playsInline
+        onError={onError}
+        className="w-full h-full bg-black object-contain"
+      />
+      {onSetCoverFrame && (
+        <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="bound-video-set-cover-btn"
+            disabled={capturing}
+            title="截取当前播放画面作为此素材封面"
+            onClick={() => void handleCapture()}
+            className="win-acrylic-dark charkle-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold hover:brightness-110 disabled:opacity-60 cursor-pointer"
+          >
+            <Camera16Regular className="w-3.5 h-3.5" />
+            <span>{capturing ? '截取中…' : '设当前帧为封面'}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
+
 export interface QuickLookStreamingVideoViewProps {
   assetId: string;
   playbackKey: string;
@@ -81,6 +231,8 @@ export interface QuickLookStreamingVideoViewProps {
   durationText?: string | null;
   watchUrl?: string | null;
   openActionLabel: string;
+  previewMode?: QuickLookPreviewMode;
+  autoPlay?: boolean;
   onOpenExternal?: () => void;
   onSetCoverFrame?: (frame: CapturedVideoFrame) => Promise<void> | void;
   debounceMs?: number;
@@ -106,10 +258,14 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
   durationText,
   watchUrl,
   openActionLabel,
+  previewMode = 'fillLeft',
+  autoPlay,
   onOpenExternal,
   onSetCoverFrame,
   debounceMs = 120,
 }) => {
+  const autoPlayPref = useCoordinatorStore((s) => s.quickLookPreviewPrefs.autoPlayVideo);
+  const effectiveAutoPlay = autoPlay ?? autoPlayPref;
   const [plan, setPlan] = useState<VideoStreamPlaybackPlan | null>(null);
   const [isResolving, setIsResolving] = useState(true);
   const [directStreamIndex, setDirectStreamIndex] = useState(0);
@@ -185,6 +341,11 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
       ? safeEmbedPlayer
       : null;
 
+  const activeEmbedSrc = useMemo(
+    () => (activeEmbed ? applyEmbedAutoplayPreference(activeEmbed.url, effectiveAutoPlay) : null),
+    [activeEmbed, effectiveAutoPlay],
+  );
+
   const directVideoSrc = useMemo(() => {
     if (!activeDirectStream) return undefined;
     const referer =
@@ -201,7 +362,11 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
     const el = videoRef.current;
     return () => {
       if (el) {
-        el.pause();
+        try {
+          el.pause();
+        } catch {
+          // Ignore in jsdom
+        }
         el.removeAttribute('src');
         try {
           el.load();
@@ -223,7 +388,7 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
         }
       }
     };
-  }, [activeEmbed?.url, playbackKey]);
+  }, [activeEmbedSrc, playbackKey]);
 
   const canToggleModes = Boolean(
     playableDirectStreams.length > 0 && !allDirectStreamsFailed && safeEmbedPlayer,
@@ -322,7 +487,12 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
     <div
       ref={stageRef}
       data-testid="quicklook-streaming-video-player"
-      className="relative aspect-video w-full rounded-[var(--win-radius-card)] overflow-hidden bg-black border border-[var(--win-stroke-card)]"
+      className={[
+        'relative aspect-video w-full rounded-[var(--win-radius-card)] overflow-hidden bg-black',
+        previewMode === 'cinema'
+          ? 'max-h-[calc(100vh-176px)] min-h-[260px] border border-white/10 shadow-[0_24px_64px_rgba(0,0,0,0.6)]'
+          : 'max-h-[calc(100vh-248px)] min-h-[240px] border border-[var(--win-stroke-card)]',
+      ].join(' ')}
     >
       {/* Active Player Layer */}
       {!isResolving && activeDirectStream && directVideoSrc ? (
@@ -334,21 +504,26 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
           poster={coverSrc}
           crossOrigin="anonymous"
           controls
-          autoPlay
+          preload="metadata"
+          autoPlay={effectiveAutoPlay}
           playsInline
           onError={handleDirectStreamError}
           className="w-full h-full bg-black object-contain"
         />
-      ) : !isResolving && activeEmbed ? (
+      ) : !isResolving && activeEmbed && activeEmbedSrc ? (
         <iframe
           ref={iframeRef}
-          key={`${playbackKey}:embed:${activeEmbed.url}`}
+          key={`${playbackKey}:embed:${activeEmbedSrc}`}
           data-testid="streaming-embed-iframe"
           title={coverAlt}
-          src={activeEmbed.url}
+          src={activeEmbedSrc}
           referrerPolicy="strict-origin-when-cross-origin"
           sandbox="allow-scripts allow-same-origin allow-presentation allow-popups"
-          allow="accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+          allow={
+            effectiveAutoPlay
+              ? 'accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen'
+              : 'accelerometer; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen'
+          }
           allowFullScreen
           className="w-full h-full border-0 bg-black"
         />

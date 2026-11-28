@@ -37,6 +37,7 @@ import {
 } from '../../design-system';
 import {
   getEffectiveSocialAttachments,
+  isPlainWebBookmark as isPlainWebBookmarkAsset,
   moveAssetsToFolderWithUndo,
   useCoordinatorStore,
   useLibraryStore,
@@ -44,6 +45,7 @@ import {
 } from '../../stores';
 import {
   formatSocialDisplayHandle,
+  hasLocalVideoOriginal,
   resolveSocialMediaUrl,
   type AssetRecord,
 } from '../../types/domain';
@@ -182,12 +184,26 @@ const AssetCardContextMenu: React.FC<AssetCardContextMenuProps> = ({
 
   const folders = useLibraryStore((s) => s.folders);
   const updateAssets = useLibraryStore((s) => s.updateAssets);
+  const releaseBookmarkLocalVideos = useLibraryStore((s) => s.releaseBookmarkLocalVideos);
   const boards = useMoodboardStore((s) => s.boards);
   const addAssetsToBoard = useMoodboardStore((s) => s.addAssetsToBoard);
 
   const transport = getTransport();
   const menuTargetIds = menuState.targetIds;
   const menuCountSuffix = menuTargetIds.length > 1 ? ` (${menuTargetIds.length} 项)` : '';
+  const releasableVideoIds = (() => {
+    const lib = useLibraryStore.getState();
+    const byId = new Map<string, AssetRecord>();
+    for (const item of lib.assets) byId.set(item.id, item);
+    for (const item of lib.allAssets) {
+      if (!byId.has(item.id)) byId.set(item.id, item);
+    }
+    byId.set(asset.id, asset);
+    return menuTargetIds.filter((id) => {
+      const item = byId.get(id);
+      return Boolean(item && !item.isTrashed && item.mediaKind === 'webBookmark' && hasLocalVideoOriginal(item));
+    });
+  })();
 
   const pruneSelectionIds = (removedIds: readonly string[]) => {
     const removedSet = new Set(removedIds);
@@ -486,6 +502,27 @@ const AssetCardContextMenu: React.FC<AssetCardContextMenuProps> = ({
               </span>
             </button>
 
+            {releasableVideoIds.length > 0 && (
+              <button
+                type="button"
+                data-testid="asset-card-release-local-video"
+                onClick={() => {
+                  const ids = [...releasableVideoIds];
+                  onClose();
+                  void releaseBookmarkLocalVideos(ids, destination, { allowPinned: true });
+                }}
+                className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
+              >
+                <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
+                  <Cloud16Regular className="w-4 h-4" />
+                </span>
+                <span className="flex-1 min-w-0 truncate">
+                  释放本地视频空间
+                  {releasableVideoIds.length > 1 ? ` (${releasableVideoIds.length} 项)` : ''}
+                </span>
+              </button>
+            )}
+
             {primaryHex && (
               <button
                 type="button"
@@ -691,26 +728,20 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
 
   const gh = asset.richMetadata?.githubRepo;
   const social = asset.richMetadata?.socialPost;
-  const webPage = asset.richMetadata?.webPage;
   const isXiaohongshu = social?.platform === 'xiaohongshu';
   const isDouyin = social?.platform === 'douyin';
   const isVerticalSocialFeed = isXiaohongshu || isDouyin;
   const isSwatch = asset.fileName.toLowerCase().endsWith('.swatch');
   const isAudio = asset.mediaKind === 'audio';
   const isMarkdownDoc = asset.mediaKind === 'document' && Boolean(asset.richMetadata?.textExcerpt);
-  const isRichWebPage = Boolean(
-    webPage &&
-      ((webPage.attachments && webPage.attachments.length > 0) ||
-        webPage.summary?.trim() ||
-        webPage.hasVideo),
-  );
-  const isPlainWebBookmark = asset.mediaKind === 'webBookmark' && !gh && !social && !isRichWebPage;
+  const hasBoundLocalVideo = asset.mediaKind === 'webBookmark' && hasLocalVideoOriginal(asset);
+  const isPlainWebBookmark = isPlainWebBookmarkAsset(asset);
 
   const supportsHoverPlayback =
     !gh &&
     !social &&
     asset.isLocalOriginalCached &&
-    (asset.mediaKind === 'video' || asset.mediaKind === 'animatedImage');
+    (asset.mediaKind === 'video' || asset.mediaKind === 'animatedImage' || hasBoundLocalVideo);
 
   const canHoverLivePreview =
     hovered && hoverDwellReady && !hoverPreviewFailed && supportsHoverPlayback;
@@ -1320,7 +1351,9 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
             />
 
             {/* Strictly cached-only muted hover live preview (140ms dwell debounce + zero black-frame flash) */}
-            {canHoverLivePreview && cachedOriginalUrl && asset.mediaKind === 'video' && (
+            {canHoverLivePreview &&
+              cachedOriginalUrl &&
+              (asset.mediaKind === 'video' || hasBoundLocalVideo) && (
               <>
                 <HoverVideoPreview
                   src={cachedOriginalUrl}
@@ -1392,8 +1425,22 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
         </button>
 
         {/* Top-right compact media & offline pin badges (hidden under active video muted pill) */}
-        {!(canHoverLivePreview && hoverMediaReady && asset.mediaKind === 'video') && (
+        {!(
+          canHoverLivePreview &&
+          hoverMediaReady &&
+          (asset.mediaKind === 'video' || hasBoundLocalVideo)
+        ) && (
           <div className="pointer-events-none absolute top-1.5 right-1.5 flex items-center gap-1">
+            {hasBoundLocalVideo && (
+              <span
+                data-testid="asset-card-local-video-badge"
+                title="已下载本地视频并与来源网站合并"
+                className="h-5 px-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent)]/92 text-[var(--accent-text)] text-[10px] font-semibold inline-flex items-center gap-0.5 shadow-[0_1px_4px_rgba(0,0,0,0.3)]"
+              >
+                <Play16Filled className="w-2.5 h-2.5" />
+                <span>本地</span>
+              </span>
+            )}
             {asset.pinnedOffline && (
               <span
                 title="已始终保留在本地"

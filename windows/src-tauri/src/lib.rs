@@ -11,6 +11,7 @@ pub mod desktop;
 pub mod events;
 pub mod pinterest_bridge;
 pub mod protocol;
+pub mod video_auth_bridge;
 pub mod web_snapshot;
 
 use std::backtrace::Backtrace;
@@ -356,6 +357,11 @@ pub fn run() {
                 app.handle().clone(),
                 data_dir.clone(),
             ));
+            let video_auth = Arc::new(video_auth_bridge::VideoPlatformAuthBridge::new(
+                app.handle().clone(),
+                data_dir.clone(),
+                engine.video_auth_store(),
+            ));
             let pinterest_board_import_cancel = Arc::new(AtomicBool::new(false));
 
             app.manage(AppState {
@@ -363,6 +369,7 @@ pub fn run() {
                 extension_bridge,
                 updater,
                 pinterest,
+                video_auth,
                 pinterest_board_import_cancel,
                 data_dir,
                 usage_store,
@@ -472,6 +479,9 @@ pub fn run() {
             commands::media::cache_stats,
             commands::media::set_cache_budget_bytes,
             commands::media::evict_cache_now,
+            commands::media::list_downloaded_video_cache,
+            commands::media::release_bookmark_local_videos,
+            commands::media::release_all_downloaded_video_cache,
             commands::media::read_asset_text_content,
             commands::media::reveal_in_explorer,
             commands::media::open_directory_in_explorer,
@@ -542,6 +552,8 @@ pub fn run() {
             commands::assets::resolve_video_playback_plan,
             commands::assets::update_asset_cover_image,
             commands::assets::capture_webview_region_jpeg,
+            commands::assets::upsert_video_clip_annotation,
+            commands::assets::delete_video_clip_annotation,
             // M5 Hybrid Cloud AI, TypeSafe Jev, External Agent, Migration & Diagnostics
             commands::settings::get_ai_provider_state,
             commands::settings::save_ai_provider_config,
@@ -595,6 +607,15 @@ pub fn run() {
             commands::pinterest::pinterest_import_pins,
             commands::pinterest::pinterest_import_boards,
             commands::pinterest::pinterest_cancel_board_import,
+            // High-Resolution Video Resolution Picker, Managed Toolchain & Platform Login
+            commands::video::probe_video_download_options,
+            commands::video::get_video_download_toolchain_status,
+            commands::video::install_video_download_tools,
+            commands::video::video_auth_list_accounts,
+            commands::video::video_auth_open_login,
+            commands::video::video_auth_close_login,
+            commands::video::video_auth_check_session,
+            commands::video::video_auth_sign_out,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Charkle desktop application")
@@ -615,6 +636,7 @@ pub fn run() {
             tauri::RunEvent::Exit => {
                 if let Some(state) = app_handle.try_state::<AppState>() {
                     state.pinterest.destroy_all_windows();
+                    state.video_auth.destroy_all_windows();
                     let bridge = Arc::clone(&state.extension_bridge);
                     tauri::async_runtime::block_on(async move {
                         let _ = bridge.stop().await;

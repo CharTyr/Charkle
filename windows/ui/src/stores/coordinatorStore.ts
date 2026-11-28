@@ -14,13 +14,23 @@ import {
   clampInspectorWidth,
   clampSidebarWidth,
 } from './sidebarResize';
-import type {
-  AccentSource,
-  DeduplicationScanScope,
-  GalleryLayoutMode,
-  SettingsTabId,
-  SidebarDestination,
-  WindowSurfaceState,
+import {
+  createDefaultQuickLookPreviewPreferences,
+  loadQuickLookPreviewPreferences,
+  loadVideoDownloadStoragePolicy,
+  saveQuickLookPreviewPreferences,
+  saveVideoDownloadStoragePolicy,
+  type AccentSource,
+  type DeduplicationScanScope,
+  type GalleryLayoutMode,
+  type QuickLookAssetFormatKey,
+  type QuickLookFormatModeSetting,
+  type QuickLookPreviewMode,
+  type QuickLookPreviewPreferences,
+  type SettingsTabId,
+  type SidebarDestination,
+  type VideoDownloadStoragePolicy,
+  type WindowSurfaceState,
 } from '../types/domain';
 
 export interface ToastItem {
@@ -72,6 +82,15 @@ export interface GalleryRevealRequest {
   assetId: string;
   sourceBoardId?: string | null;
   sourceBoardTitle?: string | null;
+  nonce: number;
+}
+
+export interface VideoClipSeekRequest {
+  assetId: string;
+  clipId: string;
+  startSeconds: number;
+  endSeconds: number;
+  autoplay?: boolean;
   nonce: number;
 }
 
@@ -250,6 +269,9 @@ export interface CoordinatorState {
   lastSelectedAssetId: string | null;
   quickLookAssetId: string | null;
   quickLookOriginRect: QuickLookOriginRect | null;
+  quickLookPreviewPrefs: QuickLookPreviewPreferences;
+  videoDownloadStoragePolicy: VideoDownloadStoragePolicy;
+  pendingVideoClipSeek: VideoClipSeekRequest | null;
   pendingGalleryReveal: GalleryRevealRequest | null;
   jumpOpen: boolean;
   captureOpen: boolean;
@@ -310,6 +332,16 @@ export interface CoordinatorState {
   clearSelection: () => void;
   openQuickLook: (id: string, originRect?: QuickLookOriginRect | null) => void;
   closeQuickLook: () => void;
+  setQuickLookGlobalMode: (mode: QuickLookPreviewMode) => void;
+  setQuickLookFormatMode: (
+    format: QuickLookAssetFormatKey,
+    mode: QuickLookFormatModeSetting,
+  ) => void;
+  setQuickLookAutoPlayVideo: (enabled: boolean) => void;
+  resetQuickLookPreviewPrefs: () => void;
+  setVideoDownloadStoragePolicy: (policy: VideoDownloadStoragePolicy) => void;
+  requestVideoClipSeek: (req: Omit<VideoClipSeekRequest, 'nonce'>) => void;
+  clearPendingVideoClipSeek: () => void;
   requestGalleryReveal: (req: Omit<GalleryRevealRequest, 'nonce'>) => void;
   clearPendingGalleryReveal: () => void;
   setJumpOpen: (open: boolean) => void;
@@ -358,6 +390,9 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
   lastSelectedAssetId: null,
   quickLookAssetId: null,
   quickLookOriginRect: null,
+  quickLookPreviewPrefs: loadQuickLookPreviewPreferences(),
+  videoDownloadStoragePolicy: loadVideoDownloadStoragePolicy(),
+  pendingVideoClipSeek: null,
   pendingGalleryReveal: null,
   jumpOpen: false,
   captureOpen: false,
@@ -683,7 +718,66 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
   },
 
   closeQuickLook() {
-    set({ quickLookAssetId: null, quickLookOriginRect: null });
+    set({ quickLookAssetId: null, quickLookOriginRect: null, pendingVideoClipSeek: null });
+  },
+
+  setQuickLookGlobalMode(mode) {
+    const current = get().quickLookPreviewPrefs;
+    const next: QuickLookPreviewPreferences = {
+      ...current,
+      globalMode: mode,
+      formatModes: { ...current.formatModes },
+    };
+    saveQuickLookPreviewPreferences(next);
+    set({ quickLookPreviewPrefs: next });
+  },
+
+  setQuickLookFormatMode(format, mode) {
+    const current = get().quickLookPreviewPrefs;
+    const next: QuickLookPreviewPreferences = {
+      ...current,
+      formatModes: {
+        ...current.formatModes,
+        [format]: mode,
+      },
+    };
+    saveQuickLookPreviewPreferences(next);
+    set({ quickLookPreviewPrefs: next });
+  },
+
+  setQuickLookAutoPlayVideo(enabled) {
+    const current = get().quickLookPreviewPrefs;
+    const next: QuickLookPreviewPreferences = {
+      ...current,
+      formatModes: { ...current.formatModes },
+      autoPlayVideo: Boolean(enabled),
+    };
+    saveQuickLookPreviewPreferences(next);
+    set({ quickLookPreviewPrefs: next });
+  },
+
+  resetQuickLookPreviewPrefs() {
+    const next = createDefaultQuickLookPreviewPreferences();
+    saveQuickLookPreviewPreferences(next);
+    set({ quickLookPreviewPrefs: next });
+  },
+
+  setVideoDownloadStoragePolicy(policy) {
+    saveVideoDownloadStoragePolicy(policy);
+    set({ videoDownloadStoragePolicy: policy });
+  },
+
+  requestVideoClipSeek(req) {
+    set({
+      pendingVideoClipSeek: {
+        ...req,
+        nonce: Date.now() + Math.random(),
+      },
+    });
+  },
+
+  clearPendingVideoClipSeek() {
+    set({ pendingVideoClipSeek: null });
   },
 
   requestGalleryReveal(req) {
