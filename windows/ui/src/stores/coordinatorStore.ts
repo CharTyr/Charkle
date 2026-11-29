@@ -255,7 +255,7 @@ export interface CoordinatorState {
   sidebarOpen: boolean;
   sidebarCollapsed: boolean;
   sidebarWidth: number;
-  sidebarSearchFocusNonce: number;
+  searchFocusNonce: number;
   inspectorOpen: boolean;
   inspectorWidth: number;
   inspectorTab: InspectorTab;
@@ -301,7 +301,7 @@ export interface CoordinatorState {
   setSidebarWidth: (width: number) => void;
   commitSidebarWidth: (width?: number) => void;
   resetSidebarWidth: () => void;
-  requestSidebarSearchFocus: () => void;
+  requestSearchFocus: () => void;
   setInspectorOpen: (open: boolean) => void;
   toggleInspector: () => void;
   setInspectorWidth: (width: number) => void;
@@ -365,8 +365,8 @@ export interface CoordinatorState {
 
 let toastSeq = 0;
 let revealSeq = 0;
+let clipSeekSeq = 0;
 let onboardingRunSeq = 0;
-let sidebarSearchFocusSeq = 0;
 
 export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
   themeMode: readStoredTheme(),
@@ -376,7 +376,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
   sidebarOpen: true,
   sidebarCollapsed: readStoredSidebarCollapsed(),
   sidebarWidth: readStoredSidebarWidth(),
-  sidebarSearchFocusNonce: 0,
+  searchFocusNonce: 0,
   inspectorOpen: true,
   inspectorWidth: readStoredInspectorWidth(),
   inspectorTab: 'info',
@@ -529,15 +529,8 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
     persistSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
   },
 
-  requestSidebarSearchFocus() {
-    const state = get();
-    if (!state.sidebarOpen) {
-      set({ sidebarOpen: true });
-    }
-    if (state.sidebarCollapsed) {
-      state.setSidebarCollapsed(false);
-    }
-    set({ sidebarSearchFocusNonce: ++sidebarSearchFocusSeq });
+  requestSearchFocus() {
+    set((state) => ({ searchFocusNonce: state.searchFocusNonce + 1 }));
   },
 
   setInspectorOpen(open) {
@@ -771,7 +764,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
     set({
       pendingVideoClipSeek: {
         ...req,
-        nonce: Date.now() + Math.random(),
+        nonce: ++clipSeekSeq,
       },
     });
   },
@@ -805,6 +798,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
             jumpOpen: false,
             quickLookAssetId: null,
             quickLookOriginRect: null,
+            pendingVideoClipSeek: null,
           }
         : { captureOpen: false },
     );
@@ -817,6 +811,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
       jumpOpen: false,
       quickLookAssetId: null,
       quickLookOriginRect: null,
+      pendingVideoClipSeek: null,
       resumeOnboardingOnSettingsClose: false,
     }));
   },
@@ -829,6 +824,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
       jumpOpen: false,
       quickLookAssetId: null,
       quickLookOriginRect: null,
+      pendingVideoClipSeek: null,
       resumeOnboardingOnSettingsClose: true,
     });
   },
@@ -855,6 +851,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
       jumpOpen: false,
       quickLookAssetId: null,
       quickLookOriginRect: null,
+      pendingVideoClipSeek: null,
       onboardingStep: 0,
       onboardingRunId: ++onboardingRunSeq,
       resumeOnboardingOnSettingsClose: false,
@@ -891,6 +888,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
             jumpOpen: false,
             quickLookAssetId: null,
             quickLookOriginRect: null,
+            pendingVideoClipSeek: null,
           }
         : { moodboardGeneratorOpen: false },
     );
@@ -903,6 +901,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
       jumpOpen: false,
       quickLookAssetId: null,
       quickLookOriginRect: null,
+      pendingVideoClipSeek: null,
     });
   },
 

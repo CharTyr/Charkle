@@ -10,11 +10,11 @@ use scraper::{Html, Selector};
 use serde_json::Value;
 use url::Url;
 
-use crate::media::resolvers::ResolvedSocialPost;
-use crate::media::xiaohongshu::XiaohongshuPostResolver;
 use crate::models::core::{
     SocialMediaAttachment, SocialMediaAttachmentKind, SocialPlatform, SocialPostMetadata,
 };
+use crate::resolvers::ResolvedSocialPost;
+use crate::xiaohongshu::XiaohongshuPostResolver;
 
 pub const DOUYIN_REFERER: &str = "https://www.douyin.com/";
 pub const DOUYIN_VIDEO_TAG: &str = "抖音视频";

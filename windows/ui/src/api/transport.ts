@@ -1,9 +1,57 @@
 //! Pluggable `CharkleTransport` seam with `TauriTransport` (Windows desktop IPC +
 //! zero-copy `charkle-media://` URLs) and `InMemoryMockTransport` (Vitest / browser preview).
 
-import { invoke } from '@tauri-apps/api/core';
+import { invoke as rawTauriInvoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
+
+/**
+ * Typed error raised when a Tauri Rust command rejects with a serialized `IpcError { code, message }`
+ * object or raw string, ensuring every UI catch handler receives a standard `Error` instance.
+ */
+export class TauriIpcError extends Error {
+  readonly code?: string;
+
+  constructor(message: string, code?: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'TauriIpcError';
+    this.code = code;
+  }
+}
+
+export function normalizeIpcError(err: unknown): Error {
+  if (err instanceof Error) return err;
+  if (typeof err === 'string' && err.trim().length > 0) {
+    return new TauriIpcError(err.trim());
+  }
+  if (err && typeof err === 'object') {
+    const record = err as { code?: unknown; message?: unknown; error?: unknown };
+    const msg =
+      typeof record.message === 'string' && record.message.trim().length > 0
+        ? record.message.trim()
+        : typeof record.error === 'string' && record.error.trim().length > 0
+          ? record.error.trim()
+          : null;
+    const code =
+      typeof record.code === 'string' && record.code.trim().length > 0
+        ? record.code.trim()
+        : undefined;
+    if (msg) {
+      return new TauriIpcError(msg, code, { cause: err });
+    }
+  }
+  return new TauriIpcError('操作失败，请稍后重试', undefined, { cause: err });
+}
+
+async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  try {
+    return args !== undefined
+      ? await rawTauriInvoke<T>(cmd, args)
+      : await rawTauriInvoke<T>(cmd);
+  } catch (err) {
+    throw normalizeIpcError(err);
+  }
+}
 import {
   backendLocationSummary,
   extractableLinkAttachments,
@@ -230,7 +278,7 @@ export interface CharkleTransport {
   getVideoDownloadToolchainStatus(): Promise<VideoDownloadToolchainStatus>;
   installVideoDownloadTools(forceReinstall?: boolean): Promise<VideoToolsInstallResult>;
   videoAuthListAccounts(): Promise<VideoPlatformAccountStatus[]>;
-  videoAuthOpenLogin(platform: VideoAuthPlatform): Promise<void>;
+  videoAuthOpenLogin(platform: VideoAuthPlatform, clearExisting?: boolean): Promise<void>;
   videoAuthCloseLogin(): Promise<void>;
   videoAuthCheckSession(platform: VideoAuthPlatform): Promise<VideoPlatformAccountStatus>;
   videoAuthSignOut(platform: VideoAuthPlatform): Promise<VideoPlatformAccountStatus>;
@@ -662,8 +710,8 @@ export class TauriTransport implements CharkleTransport {
     return invoke('video_auth_list_accounts');
   }
 
-  videoAuthOpenLogin(platform: VideoAuthPlatform): Promise<void> {
-    return invoke('video_auth_open_login', { platform });
+  videoAuthOpenLogin(platform: VideoAuthPlatform, clearExisting = false): Promise<void> {
+    return invoke('video_auth_open_login', { platform, clearExisting });
   }
 
   videoAuthCloseLogin(): Promise<void> {
@@ -1963,7 +2011,9 @@ export class InMemoryMockTransport implements CharkleTransport {
   }
 
   clipThumbnailUrl(assetId: string, clipId: string): string {
+    const normalizedId = clipId.trim().toUpperCase();
     return (
+      this.clipThumbs.get(`${assetId}:${normalizedId}`) ??
       this.clipThumbs.get(`${assetId}:${clipId}`) ??
       makeSvgDataUrl('#181B20', '#2A60E0', 'Clip Frame', 320, 180)
     );
@@ -4977,6 +5027,9 @@ export class InMemoryMockTransport implements CharkleTransport {
     if (!Number.isFinite(input.endSeconds) || input.endSeconds < input.startSeconds) {
       throw new Error('片段结束时间不能早于开始时间。');
     }
+    if (!input.title?.trim() && !input.note.trim()) {
+      throw new Error('请填写片段标题或标注说明（至少一项非空）。');
+    }
     this.mockClipSeq += 1;
     const clipId =
       input.clipId?.trim().toUpperCase() ||
@@ -5116,6 +5169,7 @@ export class InMemoryMockTransport implements CharkleTransport {
 
   public mockVideoProbeResults: Record<string, VideoDownloadProbeResult> = {};
   public mockOpenedVideoLoginPlatforms: VideoAuthPlatform[] = [];
+  public mockOpenedVideoLoginCalls: Array<{ platform: VideoAuthPlatform; clearExisting: boolean }> = [];
   public mockAutoCompleteVideoLogin = false;
 
   /** Test helper to simulate completing login inside the native WebView2 window. */
@@ -5441,8 +5495,22 @@ export class InMemoryMockTransport implements CharkleTransport {
     ];
   }
 
-  async videoAuthOpenLogin(platform: VideoAuthPlatform): Promise<void> {
+  async videoAuthOpenLogin(platform: VideoAuthPlatform, clearExisting = false): Promise<void> {
     this.mockOpenedVideoLoginPlatforms.push(platform);
+    this.mockOpenedVideoLoginCalls.push({ platform, clearExisting });
+    if (clearExisting) {
+      this.mockVideoAccounts[platform] = {
+        platform,
+        signedIn: false,
+        displayName: null,
+        handle: null,
+        avatarUrl: null,
+        isVip: false,
+        vipLabel: null,
+        cookieCount: 0,
+        updatedAt: null,
+      };
+    }
     if (this.mockAutoCompleteVideoLogin) {
       this.emitMockVideoAuthChanged(platform);
     }

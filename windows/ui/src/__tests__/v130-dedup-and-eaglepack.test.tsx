@@ -321,13 +321,15 @@ describe('Charkle v1.3.0 Parity: Pixiv/Instagram, Smart Dedup & Material Package
   it('exposes Smart Dedup & Material Package entrypoints across Sidebar, JumpAnywhere, Settings and Ctrl+Shift+D', async () => {
     mock.mockMaterialPackagePaths = ['C:\\Downloads\\Typography.eaglepack'];
 
-    // 1. Sidebar buttons
+    // 1. Sidebar labeled menus ("素材库 ··· -> 智能去重" & "+ 采集 / 导入 ▾ -> 导入外部素材包…")
     const sidebar = render(<SidebarView />);
-    fireEvent.click(screen.getByTestId('sidebar-smart-dedup-btn'));
+    fireEvent.click(screen.getByTestId('sidebar-library-more-btn'));
+    fireEvent.click(await screen.findByTestId('sidebar-smart-dedup-btn'));
     expect(useCoordinatorStore.getState().dedupOpen).toBe(true);
     useCoordinatorStore.getState().closeDeduplication();
 
-    fireEvent.click(screen.getByTestId('sidebar-import-package-btn'));
+    fireEvent.click(screen.getByTestId('sidebar-capture-menu-trigger'));
+    fireEvent.click(await screen.findByTestId('sidebar-import-package-btn'));
     await waitFor(() => {
       expect(mock.mockImportedPackagePaths).toEqual(['C:\\Downloads\\Typography.eaglepack']);
     });

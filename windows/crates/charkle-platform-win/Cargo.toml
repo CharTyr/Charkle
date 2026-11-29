@@ -7,14 +7,15 @@ rust-version.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-charkle-core = { path = "../charkle-core" }
+charkle-media = { path = "../charkle-media" }
+charkle-types = { path = "../charkle-types" }
 image.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, features = ["Win32_System_Com_StructuredStorage"] }
+windows = { workspace = true, features = ["Win32_Storage_IndexServer", "Win32_System_Com_StructuredStorage"] }
 windows-core.workspace = true
 
 [dev-dependencies]

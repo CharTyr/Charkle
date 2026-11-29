@@ -44,6 +44,26 @@ const PLATFORM_STYLE: Record<VideoAuthPlatform, { label: string; bg: string }> =
   douyin: { label: '抖音', bg: '#161823' },
 };
 
+function inferInitialVideoPlatform(
+  asset: AssetRecord | null,
+  attachment: SocialMediaAttachment | null,
+): VideoAuthPlatform | null {
+  const postPlatform = asset?.richMetadata?.socialPost?.platform;
+  if (postPlatform === 'bilibili') return 'bilibili';
+  if (postPlatform === 'youtube') return 'youtube';
+  if (postPlatform === 'douyin') return 'douyin';
+  const rawUrl = (
+    asset?.richMetadata?.socialPost?.originalURL ??
+    asset?.sourceURL ??
+    attachment?.url ??
+    ''
+  ).toLowerCase();
+  if (rawUrl.includes('bilibili.com') || rawUrl.includes('b23.tv')) return 'bilibili';
+  if (rawUrl.includes('youtube.com') || rawUrl.includes('youtu.be')) return 'youtube';
+  if (rawUrl.includes('douyin.com') || rawUrl.includes('iesdouyin.com')) return 'douyin';
+  return null;
+}
+
 function pickInitialOptionId(
   probe: VideoDownloadProbeResult,
   preset: VideoPreferredResolutionPreset,
@@ -133,18 +153,47 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
   const [downloading, setDownloading] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  const assetId = asset?.id ?? null;
+  const attachmentUrl = attachment?.url ?? null;
+  const initialPlatform = useMemo(
+    () => inferInitialVideoPlatform(asset, attachment),
+    [asset, attachment],
+  );
+
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selectedId;
   const activePlatformRef = useRef<VideoAuthPlatform | null>(null);
-  activePlatformRef.current = probe?.platform ?? null;
+  activePlatformRef.current = probe?.platform ?? initialPlatform;
+  const mountedRef = useRef(true);
+  const isOpenRef = useRef(open);
+  isOpenRef.current = open;
+  const probeSeqRef = useRef(0);
+  const suppressAuthEventProbeRef = useRef(false);
+  const lastInitKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const runProbe = useCallback(
-    async (preserveSelection = false) => {
-      if (!asset || !attachment) return;
+    async (
+      preserveSelection = false,
+    ): Promise<{
+      probe: VideoDownloadProbeResult;
+      selectedOption: VideoQualityOption | null;
+    } | null> => {
+      if (!assetId || !attachmentUrl) return null;
+      const seq = ++probeSeqRef.current;
       setLoading(true);
       setProbeError(null);
       try {
-        const result = await getTransport().probeVideoDownloadOptions(asset.id, attachment.url);
+        const result = await getTransport().probeVideoDownloadOptions(assetId, attachmentUrl);
+        if (!mountedRef.current || !isOpenRef.current || seq !== probeSeqRef.current) {
+          return null;
+        }
         setProbe(result);
         const preset = loadPreferredVideoResolution();
         const nextSelected = pickInitialOptionId(
@@ -153,27 +202,43 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
           preserveSelection ? selectedIdRef.current : null,
         );
         setSelectedId(nextSelected);
+        const nextOption =
+          result.options.find((o) => o.id === nextSelected) ?? result.options[0] ?? null;
+        return { probe: result, selectedOption: nextOption };
       } catch (err) {
+        if (!mountedRef.current || !isOpenRef.current || seq !== probeSeqRef.current) {
+          return null;
+        }
         setProbeError(err instanceof Error ? err.message : '探测视频清晰度失败，请稍后重试。');
+        return null;
       } finally {
-        setLoading(false);
+        if (mountedRef.current && seq === probeSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
-    [asset, attachment],
+    [assetId, attachmentUrl],
   );
 
   useEffect(() => {
-    if (!open || !asset || !attachment) {
+    if (!open || !assetId || !attachmentUrl) {
+      probeSeqRef.current += 1;
+      lastInitKeyRef.current = null;
       setProbe(null);
+      setSelectedId(null);
       setProbeError(null);
       setActionError(null);
       setWaitingForLogin(false);
       setInstallProgress(null);
       return;
     }
-    setStoragePolicy(defaultStoragePolicy);
-    void runProbe(false);
-  }, [open, asset?.id, attachment?.url, defaultStoragePolicy, runProbe]);
+    const initKey = `${assetId}:${attachmentUrl}`;
+    if (lastInitKeyRef.current !== initKey) {
+      lastInitKeyRef.current = initKey;
+      setStoragePolicy(useCoordinatorStore.getState().videoDownloadStoragePolicy);
+      void runProbe(false);
+    }
+  }, [open, assetId, attachmentUrl, runProbe]);
 
   useEffect(() => {
     if (!open) return;
@@ -185,6 +250,7 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
           if (!active) return;
           if (activePlatformRef.current && evt.platform !== activePlatformRef.current) return;
           setWaitingForLogin(false);
+          if (suppressAuthEventProbeRef.current) return;
           if (evt.status.signedIn) {
             pushToast({
               message: `已登录 ${PLATFORM_STYLE[evt.platform].label}，正在刷新高清清晰度…`,
@@ -225,28 +291,33 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
   const inTauri = isTauriRuntime();
   const accountAvatarSrc = resolveSocialMediaUrl(probe?.account?.avatarUrl, inTauri);
 
-  const handleOpenLogin = async () => {
+  const handleOpenLogin = async (clearExisting = false) => {
     if (!probe?.platform) return;
     setActionError(null);
     setWaitingForLogin(true);
     try {
-      await getTransport().videoAuthOpenLogin(probe.platform);
+      await getTransport().videoAuthOpenLogin(probe.platform, clearExisting);
     } catch (err) {
-      setWaitingForLogin(false);
-      setActionError(err instanceof Error ? err.message : '无法打开平台登录窗口。');
+      if (mountedRef.current) {
+        setWaitingForLogin(false);
+        setActionError(err instanceof Error ? err.message : '无法打开平台登录窗口。');
+      }
     }
   };
 
   const handleCheckAuth = async () => {
-    if (!probe?.platform || checkingAuth) return;
+    if (!probe?.platform || checkingAuth || downloading || installingTools) return;
+    const platform = probe.platform;
     setCheckingAuth(true);
     setActionError(null);
+    suppressAuthEventProbeRef.current = true;
     try {
-      const status = await getTransport().videoAuthCheckSession(probe.platform);
+      const status = await getTransport().videoAuthCheckSession(platform);
+      if (!mountedRef.current || !isOpenRef.current) return;
       if (status.signedIn) {
         setWaitingForLogin(false);
         pushToast({
-          message: `已检测到 ${PLATFORM_STYLE[probe.platform].label} 登录态，正在更新高清选项`,
+          message: `已检测到 ${PLATFORM_STYLE[platform].label} 登录态，正在更新高清选项`,
           tone: 'success',
         });
       } else {
@@ -257,32 +328,49 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
       }
       await runProbe(true);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : '刷新登录状态失败。');
+      if (mountedRef.current) {
+        setActionError(err instanceof Error ? err.message : '刷新登录状态失败。');
+      }
     } finally {
-      setCheckingAuth(false);
+      suppressAuthEventProbeRef.current = false;
+      if (mountedRef.current) {
+        setCheckingAuth(false);
+      }
     }
   };
 
   const handleSignOut = async () => {
-    if (!probe?.platform || signingOut) return;
+    if (!probe?.platform || signingOut || downloading || installingTools) return;
+    const platform = probe.platform;
     setSigningOut(true);
     setActionError(null);
+    suppressAuthEventProbeRef.current = true;
     try {
-      await getTransport().videoAuthSignOut(probe.platform);
+      await getTransport().videoAuthSignOut(platform);
+      if (!mountedRef.current || !isOpenRef.current) return;
+      setWaitingForLogin(false);
       pushToast({
-        message: `已退出 ${PLATFORM_STYLE[probe.platform].label} 登录`,
+        message: `已退出 ${PLATFORM_STYLE[platform].label} 登录`,
         tone: 'info',
       });
       await runProbe(false);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : '退出登录失败。');
+      if (mountedRef.current) {
+        setActionError(err instanceof Error ? err.message : '退出登录失败。');
+      }
     } finally {
-      setSigningOut(false);
+      suppressAuthEventProbeRef.current = false;
+      if (mountedRef.current) {
+        setSigningOut(false);
+      }
     }
   };
 
-  const handleInstallTools = async (): Promise<boolean> => {
-    if (installingTools) return false;
+  const handleInstallTools = async (): Promise<{
+    probe: VideoDownloadProbeResult;
+    selectedOption: VideoQualityOption | null;
+  } | null> => {
+    if (installingTools) return null;
     setInstallingTools(true);
     setActionError(null);
     setInstallProgress({
@@ -295,20 +383,25 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
     });
     try {
       await getTransport().installVideoDownloadTools(false);
+      if (!mountedRef.current) return null;
       pushToast({
         message: '高清下载组件（yt-dlp + FFmpeg）已安装就绪',
         tone: 'success',
       });
-      await runProbe(true);
-      return true;
+      if (!isOpenRef.current) return null;
+      return await runProbe(true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '安装高清下载组件失败。';
-      setActionError(msg);
+      if (mountedRef.current) {
+        setActionError(msg);
+      }
       pushToast({ message: msg, tone: 'error' });
-      return false;
+      return null;
     } finally {
-      setInstallingTools(false);
-      setInstallProgress(null);
+      if (mountedRef.current) {
+        setInstallingTools(false);
+        setInstallProgress(null);
+      }
     }
   };
 
@@ -332,8 +425,15 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
     try {
       const result =
         mode === 'social'
-          ? await extractSocialAttachment(asset, attachment, attachmentIndex, destination, pref)
-          : await extractWebAttachment(asset, attachment, attachmentIndex, destination, pref);
+          ? await extractSocialAttachment(asset, attachment, attachmentIndex, destination, pref, {
+              rethrow: true,
+              silentToast: true,
+            })
+          : await extractWebAttachment(asset, attachment, attachmentIndex, destination, pref, {
+              rethrow: true,
+              silentToast: true,
+            });
+      if (!mountedRef.current) return;
       if (result) {
         onDownloaded?.(result, option);
         onClose();
@@ -341,22 +441,29 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
         setActionError('视频下载未能完成，请检查登录状态或尝试切换其他清晰度。');
       }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : '视频下载失败，请稍后重试。');
+      if (mountedRef.current) {
+        setActionError(err instanceof Error ? err.message : '视频下载失败，请稍后重试。');
+      }
     } finally {
-      setDownloading(false);
+      if (mountedRef.current) {
+        setDownloading(false);
+      }
     }
   };
 
   const handlePrimaryAction = async () => {
     if (selectedNeedsLogin || selectedNeedsVip) {
-      await handleOpenLogin();
+      await handleOpenLogin(selectedNeedsVip || Boolean(probe?.account?.signedIn));
       return;
     }
+    let optionToDownload = selectedOption;
     if (selectedNeedsTools) {
-      const installed = await handleInstallTools();
-      if (!installed) return;
+      const refreshed = await handleInstallTools();
+      if (!refreshed || !mountedRef.current || !isOpenRef.current) return;
+      optionToDownload = refreshed.selectedOption;
     }
-    await executeDownload(selectedOption);
+    if (!mountedRef.current || !isOpenRef.current) return;
+    await executeDownload(optionToDownload);
   };
 
   const durationText = formatVideoDurationText(
@@ -388,7 +495,9 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
         if (downloading || installingTools) return;
         onClose();
       }}
+      hideCloseButton={downloading || installingTools}
       closeOnBackdrop={!downloading && !installingTools}
+      closeOnEscape={!downloading && !installingTools}
       zIndexBase={175}
       width="md"
       title={
@@ -463,65 +572,86 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
             }
           >
             {probe.account?.signedIn ? (
-              <div className="flex items-center justify-between gap-2.5">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  {accountAvatarSrc ? (
-                    <img
-                      src={accountAvatarSrc}
-                      alt={probe.account.displayName ?? platformStyle.label}
-                      referrerPolicy="no-referrer"
-                      className="w-7 h-7 rounded-full object-cover bg-[var(--bg-elevated)] shrink-0"
-                    />
-                  ) : (
-                    <span
-                      style={{ backgroundColor: platformStyle.bg }}
-                      className="w-7 h-7 rounded-full text-white text-[11px] font-bold inline-flex items-center justify-center shrink-0"
-                    >
-                      {(probe.account.displayName || platformStyle.label).slice(0, 1).toUpperCase()}
-                    </span>
-                  )}
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <CheckmarkCircle16Filled className="w-3.5 h-3.5 text-[var(--success)] shrink-0" />
-                      <span className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
-                        {probe.account.displayName || `${platformStyle.label} 账号`}
+              <>
+                <div className="flex items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {accountAvatarSrc ? (
+                      <img
+                        src={accountAvatarSrc}
+                        alt={probe.account.displayName ?? platformStyle.label}
+                        referrerPolicy="no-referrer"
+                        className="w-7 h-7 rounded-full object-cover bg-[var(--bg-elevated)] shrink-0"
+                      />
+                    ) : (
+                      <span
+                        style={{ backgroundColor: platformStyle.bg }}
+                        className="w-7 h-7 rounded-full text-white text-[11px] font-bold inline-flex items-center justify-center shrink-0"
+                      >
+                        {(probe.account.displayName || platformStyle.label).slice(0, 1).toUpperCase()}
                       </span>
-                      {probe.account.isVip && (
-                        <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--warning)]/18 text-[var(--warning)] text-[10px] font-semibold shrink-0">
-                          {probe.account.vipLabel || '大会员'}
+                    )}
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <CheckmarkCircle16Filled className="w-3.5 h-3.5 text-[var(--success)] shrink-0" />
+                        <span className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
+                          {probe.account.displayName || `${platformStyle.label} 账号`}
                         </span>
+                        {probe.account.isVip && (
+                          <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--warning)]/18 text-[var(--warning)] text-[10px] font-semibold shrink-0">
+                            {probe.account.vipLabel || '大会员'}
+                          </span>
+                        )}
+                      </div>
+                      {probe.loginGuidance && (
+                        <p className="text-[11px] text-[var(--text-secondary)] mt-0.5 leading-snug">
+                          {probe.loginGuidance}
+                        </p>
                       )}
                     </div>
-                    {probe.loginGuidance && (
-                      <p className="text-[11px] text-[var(--text-secondary)] mt-0.5 leading-snug">
-                        {probe.loginGuidance}
-                      </p>
-                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Button
+                      variant="subtle"
+                      size="xs"
+                      disabled={checkingAuth || downloading || installingTools}
+                      onClick={() => void handleCheckAuth()}
+                    >
+                      <ArrowSync16Regular
+                        className={`w-3.5 h-3.5 ${checkingAuth ? 'animate-spin motion-reduce:animate-none' : ''}`}
+                      />
+                      刷新
+                    </Button>
+                    <Button
+                      variant="subtle"
+                      size="xs"
+                      disabled={signingOut || downloading || installingTools}
+                      data-testid="video-download-signout-btn"
+                      onClick={() => void handleSignOut()}
+                    >
+                      退出
+                    </Button>
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <Button
-                    variant="subtle"
-                    size="xs"
-                    disabled={checkingAuth || downloading}
-                    onClick={() => void handleCheckAuth()}
-                  >
-                    <ArrowSync16Regular
-                      className={`w-3.5 h-3.5 ${checkingAuth ? 'animate-spin motion-reduce:animate-none' : ''}`}
-                    />
-                    刷新
-                  </Button>
-                  <Button
-                    variant="subtle"
-                    size="xs"
-                    disabled={signingOut || downloading}
-                    data-testid="video-download-signout-btn"
-                    onClick={() => void handleSignOut()}
-                  >
-                    退出
-                  </Button>
-                </div>
-              </div>
+                {waitingForLogin && (
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--win-stroke-divider)]">
+                    <span className="text-[11.5px] text-[var(--accent)] font-medium">
+                      已打开账号切换窗口… 在官方窗口登录大会员账号后将自动刷新 4K / 高帧率选项
+                    </span>
+                    <Button
+                      variant="standard"
+                      size="xs"
+                      data-testid="video-download-check-auth-btn"
+                      disabled={checkingAuth || downloading || installingTools}
+                      onClick={() => void handleCheckAuth()}
+                    >
+                      <ArrowSync16Regular
+                        className={`w-3.5 h-3.5 ${checkingAuth ? 'animate-spin motion-reduce:animate-none' : ''}`}
+                      />
+                      刷新状态
+                    </Button>
+                  </div>
+                )}
+              </>
             ) : (
               <>
                 <div className="flex items-start justify-between gap-3">
@@ -538,8 +668,8 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
                     variant="accent"
                     size="xs"
                     data-testid="video-download-login-btn"
-                    disabled={downloading}
-                    onClick={() => void handleOpenLogin()}
+                    disabled={downloading || installingTools}
+                    onClick={() => void handleOpenLogin(false)}
                     className="shrink-0"
                   >
                     <Person16Regular className="w-3.5 h-3.5" />
@@ -556,7 +686,7 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
                       variant="standard"
                       size="xs"
                       data-testid="video-download-check-auth-btn"
-                      disabled={checkingAuth}
+                      disabled={checkingAuth || downloading || installingTools}
                       onClick={() => void handleCheckAuth()}
                     >
                       <ArrowSync16Regular
@@ -635,7 +765,7 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
             </span>
             <button
               type="button"
-              disabled={loading || downloading}
+              disabled={loading || downloading || installingTools}
               onClick={() => void runProbe(true)}
               className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50 cursor-pointer"
             >
@@ -693,7 +823,7 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
                     role="radio"
                     aria-checked={isSelected}
                     data-testid={`video-quality-option-${opt.id}`}
-                    disabled={downloading}
+                    disabled={downloading || installingTools}
                     onClick={() => {
                       setSelectedId(opt.id);
                       setActionError(null);
@@ -779,6 +909,7 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
           <SegmentedControl<VideoDownloadStoragePolicy>
             value={storagePolicy}
             onChange={setStoragePolicy}
+            disabled={downloading || installingTools}
             ariaLabel="下载视频本地存储方式"
             options={[
               { value: 'temporaryCache', label: '临时缓存（推荐）' },

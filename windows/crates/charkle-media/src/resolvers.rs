@@ -19,22 +19,20 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::media::artwork::MediaArtwork;
-use crate::media::douyin::{
-    DouyinPostReference, DouyinPostResolver, DouyinURLParser, DOUYIN_REFERER,
-};
-use crate::media::video_platform::{
-    VideoPlatformReference, VideoPlatformResolver, VideoPlatformURLParser,
-};
-use crate::media::xiaohongshu::{
-    XhsProxyError, XhsProxyResponse, XiaohongshuNoteReference, XiaohongshuPostResolver,
-    XiaohongshuURLParser, MAX_XHS_PROXY_BYTES, XIAOHONGSHU_REFERER,
-};
+use crate::artwork::MediaArtwork;
+use crate::douyin::{DouyinPostReference, DouyinPostResolver, DouyinURLParser, DOUYIN_REFERER};
 use crate::models::core::{
     GitHubRepoMetadata, SocialMediaAttachment, SocialMediaAttachmentKind, SocialPlatform,
     SocialPostMetadata,
 };
 use crate::traits::WebPageSnapshotProvider;
+use crate::video_platform::{
+    VideoPlatformReference, VideoPlatformResolver, VideoPlatformURLParser,
+};
+use crate::xiaohongshu::{
+    XhsProxyError, XhsProxyResponse, XiaohongshuNoteReference, XiaohongshuPostResolver,
+    XiaohongshuURLParser, MAX_XHS_PROXY_BYTES, XIAOHONGSHU_REFERER,
+};
 
 const USER_AGENT: &str = "Charkle/1.0 (+https://charkle.app)";
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";

@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { InMemoryMockTransport, setTransport } from '../api/transport';
 import { ToastHost } from '../design-system';
+import { Titlebar } from '../features/chrome/Titlebar';
 import { GalleryFilmstripView } from '../features/gallery/GalleryFilmstripView';
 import { GalleryRingView } from '../features/gallery/GalleryRingView';
 import { HorizontalJustifiedView } from '../features/gallery/HorizontalJustifiedView';
@@ -753,7 +754,7 @@ describe('Round 7 — Moodboard Removal, Multi-Select Portal Isolation & Liquid 
       expect(document.querySelector('.win-smoke-scrim')).not.toBeNull();
     });
 
-    it('ToastHost & ring-tuning-panel use .win-acrylic, visual-filter-bar uses elevated Fluent card, and single search lives in SidebarView (not TopFilterCapsule)', () => {
+    it('uses Acrylic for transient controls and keeps the only material search in the titlebar', () => {
       const sampleAsset = makeAsset('GLASS-A', 'Fluent Legibility Sample');
       useCoordinatorStore.setState({
         sidebarCollapsed: false,
@@ -776,6 +777,7 @@ describe('Round 7 — Moodboard Removal, Multi-Select Portal Isolation & Liquid 
       const { container } = render(
         <>
           <SidebarView />
+          <Titlebar />
           <ToastHost />
           <div data-testid="top-filter-host">
             <TopFilterCapsule />
@@ -790,11 +792,10 @@ describe('Round 7 — Moodboard Removal, Multi-Select Portal Isolation & Liquid 
       expect(toastCard).not.toBeNull();
       expect(toastCard!.getAttribute('data-no-lens')).toBeNull();
 
-      // Single global search input lives inside SidebarView with .win-input-elevation (zero search input in TopFilterCapsule)
       const searchInputs = screen.getAllByRole('textbox', { name: '搜索素材' });
       expect(searchInputs).toHaveLength(1);
-      const sidebar = container.querySelector('aside[aria-label="主导航侧边栏"]')!;
-      expect(sidebar.contains(searchInputs[0])).toBe(true);
+      const titlebar = container.querySelector('.charkle-mica-titlebar')!;
+      expect(titlebar.contains(searchInputs[0])).toBe(true);
       expect(searchInputs[0].closest('.win-input-elevation')).not.toBeNull();
       const topFilterHost = screen.getByTestId('top-filter-host');
       expect(within(topFilterHost).queryByRole('textbox', { name: '搜索素材' })).toBeNull();

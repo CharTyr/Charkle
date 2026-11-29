@@ -23,6 +23,7 @@ use crate::media::artwork::{
 };
 use crate::media::audio::analyze_audio;
 use crate::media::color::ColorExtractor;
+use crate::media::document::DocumentTextFormat;
 use crate::media::douyin::{douyin_classification_tag, DouyinURLParser};
 use crate::media::metadata::ImageMetadataExtractor;
 use crate::media::resolvers::{
@@ -102,6 +103,14 @@ impl MediaPipeline {
             &staging,
         ] {
             fs::create_dir_all(dir)?;
+        }
+        // Zero and delete any ephemeral Netscape cookie files orphaned by an abnormal crash.
+        let swept = crate::media::sweep_stale_ephemeral_cookie_files(&staging);
+        if swept > 0 {
+            tracing::info!(
+                swept,
+                "Purged stale ephemeral video cookie files on startup"
+            );
         }
         Ok(Self {
             directory,
@@ -401,12 +410,30 @@ impl MediaPipeline {
             "ogg" | "opus" => "audio/ogg",
             "aac" => "audio/aac",
             "pdf" => "application/pdf",
+            "doc" => "application/msword",
+            "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "docm" => "application/vnd.ms-word.document.macroEnabled.12",
+            "xls" => "application/vnd.ms-excel",
+            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "xlsm" => "application/vnd.ms-excel.sheet.macroEnabled.12",
+            "xlsb" => "application/vnd.ms-excel.sheet.binary.macroEnabled.12",
+            "ppt" | "pps" => "application/vnd.ms-powerpoint",
+            "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "pptm" => "application/vnd.ms-powerpoint.presentation.macroEnabled.12",
+            "ppsx" => "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+            "odt" => "application/vnd.oasis.opendocument.text",
+            "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+            "odp" => "application/vnd.oasis.opendocument.presentation",
+            "rtf" => "application/rtf",
+            "epub" => "application/epub+zip",
             "md" | "markdown" => "text/markdown",
-            "txt" => "text/plain",
+            "txt" | "log" | "ini" => "text/plain",
             "json" => "application/json",
             "yaml" | "yml" => "application/x-yaml",
             "toml" => "application/toml",
             "csv" => "text/csv",
+            "tsv" => "text/tab-separated-values",
+            "xml" => "application/xml",
             "glb" => "model/gltf-binary",
             "gltf" => "model/gltf+json",
             "obj" => "model/obj",
@@ -1316,22 +1343,9 @@ impl MediaPipeline {
                     }
                 }
                 MediaKind::Document => {
-                    if matches!(
-                        ext.as_str(),
-                        "md" | "markdown"
-                            | "txt"
-                            | "rtf"
-                            | "json"
-                            | "yaml"
-                            | "yml"
-                            | "toml"
-                            | "csv"
-                    ) {
-                        if let Ok(mut f) = File::open(file) {
-                            let mut buf = Vec::new();
-                            let _ = (&mut f).take(65_536).read_to_end(&mut buf);
-                            let raw_text = String::from_utf8_lossy(&buf).into_owned();
-                            let is_md = ext == "md" || ext == "markdown";
+                    if asset.is_plain_text_document() {
+                        if let Some(raw_text) = DocumentTextFormat::Plain.read(file, 65_536) {
+                            let is_md = asset.is_markdown_document();
                             let plain = if is_md {
                                 MediaArtwork::markdown_to_plain_text(&raw_text)
                             } else {
@@ -1382,7 +1396,11 @@ impl MediaPipeline {
             )
         });
 
-        let (w, h) = natural_dims.unwrap_or((image.width() as i32, image.height() as i32));
+        let (w, h) = if asset.media_kind == MediaKind::Document {
+            (0, 0)
+        } else {
+            natural_dims.unwrap_or((image.width() as i32, image.height() as i32))
+        };
         asset.pixel_width = w;
         asset.pixel_height = h;
 
@@ -1407,7 +1425,7 @@ impl MediaPipeline {
             remove_if_present(&preview_path)?;
         }
 
-        if asset.media_kind != MediaKind::Audio {
+        if !matches!(asset.media_kind, MediaKind::Audio | MediaKind::Document) {
             asset.dominant_colors = ColorExtractor::extract_dominant_colors(&grid, 6);
         }
         Ok(())
@@ -1785,33 +1803,46 @@ impl MediaPipeline {
         keeping: &HashSet<Uuid>,
         budget_override: Option<i64>,
     ) -> CoreResult<CacheStats> {
+        let (stats, _, _) =
+            self.cache_stats_and_evict_with_report(db, evict, keeping, budget_override)?;
+        Ok(stats)
+    }
+
+    /// Runs `cache_stats_and_evict` and also returns `(reverted_bookmark_video_ids, evicted_other_count)`
+    /// so callers can synchronize secondary backends, dedup fingerprints, and `LibraryChanged` events
+    /// without re-scanning the library.
+    pub fn cache_stats_and_evict_with_report(
+        &self,
+        db: &LibraryDatabase,
+        evict: bool,
+        keeping: &HashSet<Uuid>,
+        budget_override: Option<i64>,
+    ) -> CoreResult<(CacheStats, Vec<Uuid>, usize)> {
         self.cleanup_deleted_media(db)?;
 
         let default_budget = CacheStats::default().budget_bytes;
+        let persisted_budget = db
+            .state::<i64>(CACHE_BUDGET_STATE_KEY)?
+            .unwrap_or(default_budget);
         let budget = match budget_override {
             Some(b) => b.max(0),
-            None => db
-                .state::<i64>(CACHE_BUDGET_STATE_KEY)?
-                .unwrap_or(default_budget),
+            None => persisted_budget,
         };
         let pinned = db.protected_asset_ids()?;
         let files = self.original_entries();
         let mut total_size: i64 = files.iter().map(|e| e.bytes).sum();
         let mut count = files.len();
 
-        // Identify locally cached downloaded video bookmarks so they participate in both
-        // cache breakdown stats and optional LRU / manual cache reclamation.
-        let mut bookmark_video_ids: HashSet<Uuid> = HashSet::new();
-        for entry in &files {
-            if let Some(asset) = db.asset(entry.id)? {
-                if !asset.is_trashed
-                    && asset.media_kind == MediaKind::WebBookmark
-                    && asset.has_attached_video_file()
-                {
-                    bookmark_video_ids.insert(entry.id);
-                }
-            }
-        }
+        // Single SQL query identifies all locally cached downloaded video bookmarks (zero N+1).
+        let all_video_bookmarks = db.active_video_bookmark_ids()?;
+        let mut bookmark_video_ids: HashSet<Uuid> = files
+            .iter()
+            .filter(|e| all_video_bookmarks.contains(&e.id))
+            .map(|e| e.id)
+            .collect();
+
+        let mut reverted_bookmark_ids: Vec<Uuid> = Vec::new();
+        let mut evicted_other_count: usize = 0;
 
         if evict && total_size > budget {
             let recoverable: HashSet<Uuid> = db
@@ -1845,9 +1876,16 @@ impl MediaPipeline {
                     if let Some(mut asset) = db.asset(entry.id)? {
                         if let Ok(freed) = self.revert_bookmark_video_original_to_stub(&mut asset) {
                             asset.drive_file_id = None;
-                            let _ = db.save_asset_locally(&asset, true);
+                            if let Err(err) = db.save_asset_locally(&asset, true) {
+                                tracing::warn!(
+                                    asset_id = %entry.id,
+                                    error = %err,
+                                    "Failed to persist stub metadata after LRU video eviction"
+                                );
+                            }
                             total_size = (total_size - freed).max(0);
                             bookmark_video_ids.remove(&entry.id);
+                            reverted_bookmark_ids.push(entry.id);
                         }
                     }
                     continue;
@@ -1855,6 +1893,7 @@ impl MediaPipeline {
                 remove_if_present(&entry.path)?;
                 total_size -= entry.bytes;
                 count = count.saturating_sub(1);
+                evicted_other_count += 1;
                 if let Some(mut asset) = db.asset(entry.id)? {
                     asset.is_local_original_cached = false;
                     db.put_asset(&asset)?;
@@ -1862,7 +1901,8 @@ impl MediaPipeline {
             }
         }
 
-        let live_files = if evict {
+        let live_files = if evict && (!reverted_bookmark_ids.is_empty() || evicted_other_count > 0)
+        {
             self.original_entries()
         } else {
             files
@@ -1892,18 +1932,22 @@ impl MediaPipeline {
 
         let _ = (total_size, count);
 
-        Ok(CacheStats {
-            thumbnail_bytes: self.thumbnail_bytes(),
-            original_cache_bytes: live_total_size,
-            pinned_offline_bytes: pinned_bytes,
-            budget_bytes: budget,
-            cached_original_count: live_count,
-            pinned_asset_count: pinned.len(),
-            downloaded_video_bytes,
-            downloaded_video_count,
-            reclaimable_video_bytes,
-            reclaimable_video_count,
-        })
+        Ok((
+            CacheStats {
+                thumbnail_bytes: self.thumbnail_bytes(),
+                original_cache_bytes: live_total_size,
+                pinned_offline_bytes: pinned_bytes,
+                budget_bytes: persisted_budget,
+                cached_original_count: live_count,
+                pinned_asset_count: pinned.len(),
+                downloaded_video_bytes,
+                downloaded_video_count,
+                reclaimable_video_bytes,
+                reclaimable_video_count,
+            },
+            reverted_bookmark_ids,
+            evicted_other_count,
+        ))
     }
 }
 

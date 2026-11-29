@@ -192,8 +192,10 @@ describe('Charkle Windows M3 Drop Shelf, Region Capture, OLE Drag-Out & Desktop 
       expect(screen.getByText(/识别文字：Charkle 视觉灵感参考/)).toBeInTheDocument();
     });
 
-    const dragOutChip = screen.getByRole('button', { name: /按住拖出/ });
-    fireEvent.pointerDown(dragOutChip, { button: 0, clientX: 50, clientY: 50 });
+    // Dragging directly from the Inspector top preview thumbnail initiates outbound Win32 OLE drag (no redundant standalone drag-out row)
+    expect(screen.queryByRole('button', { name: /按住拖出/ })).toBeNull();
+    const previewBtn = screen.getByTestId('inspector-preview-button');
+    fireEvent.pointerDown(previewBtn, { button: 0, clientX: 50, clientY: 50 });
     fireEvent.pointerMove(window, { clientX: 70, clientY: 70, buttons: 1 });
     fireEvent.pointerUp(window, { clientX: 70, clientY: 70 });
 

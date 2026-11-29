@@ -1082,7 +1082,7 @@ mod tests {
             16,
             image::Rgba([64, 128, 224, 255]),
         ));
-        crate::media::artwork::MediaArtwork::encode_png(&img).unwrap()
+        crate::artwork::MediaArtwork::encode_png(&img).unwrap()
     }
 
     #[test]

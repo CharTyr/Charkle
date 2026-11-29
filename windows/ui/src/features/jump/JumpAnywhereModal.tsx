@@ -5,8 +5,12 @@ import {
   Board16Filled,
   Board16Regular,
   DismissCircle16Regular,
+  DocumentCopy16Filled,
+  DocumentCopy16Regular,
   Folder16Filled,
   Folder16Regular,
+  FolderOpen16Filled,
+  FolderOpen16Regular,
   Image16Filled,
   Image16Regular,
   MailInbox16Filled,
@@ -16,14 +20,16 @@ import {
   Search20Regular,
   Settings16Filled,
   Settings16Regular,
-  Sparkle16Filled,
-  Sparkle16Regular,
   Tag16Filled,
   Tag16Regular,
+  WeatherMoon16Filled,
+  WeatherMoon16Regular,
   WindowHeaderHorizontal20Filled,
   WindowHeaderHorizontal20Regular,
 } from '@fluentui/react-icons';
 import { getTransport } from '../../api/transport';
+import type { ThemeMode } from '../../design-system';
+import { runMaterialPackageImport } from '../import/materialPackageImport';
 import {
   isPlainWebBookmark,
   useCoordinatorStore,
@@ -34,11 +40,25 @@ import type { AssetRecord, QuickJumpKind, QuickJumpMatch } from '../../types/dom
 
 type QuickCommandId =
   | 'newMoodboard'
+  | 'importPackage'
   | 'smartDedup'
   | 'openInbox'
   | 'toggleShelf'
   | 'captureArea'
+  | 'cycleTheme'
   | 'openSettings';
+
+const NEXT_THEME_MODE: Record<ThemeMode, ThemeMode> = {
+  system: 'light',
+  light: 'dark',
+  dark: 'system',
+};
+
+const THEME_MODE_TOAST: Record<ThemeMode, string> = {
+  light: '已切换为浅色外观',
+  dark: '已切换为深色外观',
+  system: '已切换为跟随系统外观',
+};
 
 interface QuickCommandItem {
   id: QuickCommandId;
@@ -50,6 +70,12 @@ interface QuickCommandItem {
 const QUICK_COMMANDS: QuickCommandItem[] = [
   { id: 'newMoodboard', title: '快速生成情绪板…', keywords: ['情绪板', 'moodboard', '生成'] },
   {
+    id: 'importPackage',
+    title: '导入外部素材包…',
+    shortcut: 'Ctrl+Shift+I',
+    keywords: ['导入', '素材包', 'eaglepack', 'zip', 'package'],
+  },
+  {
     id: 'smartDedup',
     title: '智能去重',
     shortcut: 'Ctrl+Shift+D',
@@ -58,6 +84,11 @@ const QUICK_COMMANDS: QuickCommandItem[] = [
   { id: 'openInbox', title: '前往收件箱清理台', keywords: ['收件箱', 'inbox'] },
   { id: 'toggleShelf', title: '展开 / 收起顶部悬浮窗', shortcut: 'Alt+Shift+S', keywords: ['悬浮窗', 'shelf'] },
   { id: 'captureArea', title: '交互式区域截图', shortcut: 'Alt+Shift+A', keywords: ['截图', 'capture'] },
+  {
+    id: 'cycleTheme',
+    title: '切换浅色 / 深色外观',
+    keywords: ['主题', '外观', '深色', '浅色', '暗色', '亮色', 'theme', 'dark', 'light'],
+  },
   { id: 'openSettings', title: '打开设置', shortcut: 'Ctrl+,', keywords: ['设置', 'settings'] },
 ];
 
@@ -90,9 +121,11 @@ const CommandIcon: React.FC<{ id: QuickCommandId; active: boolean }> = ({ id, ac
   const cls = active ? 'w-4 h-4 text-[var(--accent)] shrink-0' : 'w-4 h-4 text-[var(--text-secondary)] shrink-0';
   switch (id) {
     case 'newMoodboard':
-      return active ? <Sparkle16Filled className={cls} /> : <Sparkle16Regular className={cls} />;
+      return active ? <Board16Filled className={cls} /> : <Board16Regular className={cls} />;
+    case 'importPackage':
+      return active ? <FolderOpen16Filled className={cls} /> : <FolderOpen16Regular className={cls} />;
     case 'smartDedup':
-      return active ? <Sparkle16Filled className={cls} /> : <Sparkle16Regular className={cls} />;
+      return active ? <DocumentCopy16Filled className={cls} /> : <DocumentCopy16Regular className={cls} />;
     case 'openInbox':
       return active ? <MailInbox16Filled className={cls} /> : <MailInbox16Regular className={cls} />;
     case 'toggleShelf':
@@ -103,6 +136,8 @@ const CommandIcon: React.FC<{ id: QuickCommandId; active: boolean }> = ({ id, ac
       );
     case 'captureArea':
       return active ? <Screenshot20Filled className={cls} /> : <Screenshot20Regular className={cls} />;
+    case 'cycleTheme':
+      return active ? <WeatherMoon16Filled className={cls} /> : <WeatherMoon16Regular className={cls} />;
     case 'openSettings':
       return active ? <Settings16Filled className={cls} /> : <Settings16Regular className={cls} />;
   }
@@ -123,6 +158,8 @@ export const JumpAnywhereModal: React.FC = () => {
   const openMoodboardGenerator = useCoordinatorStore((s) => s.openMoodboardGenerator);
   const openDeduplication = useCoordinatorStore((s) => s.openDeduplication);
   const openSettings = useCoordinatorStore((s) => s.openSettings);
+  const themeMode = useCoordinatorStore((s) => s.themeMode);
+  const setThemeMode = useCoordinatorStore((s) => s.setThemeMode);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
 
   const refreshAll = useLibraryStore((s) => s.refreshAll);
@@ -222,6 +259,8 @@ export const JumpAnywhereModal: React.FC = () => {
     closeQuickLook();
     if (cmd === 'newMoodboard') {
       openMoodboardGenerator('prompt');
+    } else if (cmd === 'importPackage') {
+      void runMaterialPackageImport('files');
     } else if (cmd === 'smartDedup') {
       openDeduplication();
     } else if (cmd === 'openInbox') {
@@ -238,6 +277,11 @@ export const JumpAnywhereModal: React.FC = () => {
         .catch(() => {
           pushToast({ message: '无法启动区域截图', tone: 'error' });
         });
+    } else if (cmd === 'cycleTheme') {
+      const next = NEXT_THEME_MODE[themeMode];
+      void setThemeMode(next).then(() => {
+        pushToast({ message: THEME_MODE_TOAST[next], tone: 'info' });
+      });
     } else if (cmd === 'openSettings') {
       openSettings();
     }

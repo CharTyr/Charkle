@@ -1540,8 +1540,13 @@ export const LibrarySettingsPane: React.FC = () => {
   const [sliderGb, setSliderGb] = useState(budgetGb);
   const [showWizard, setShowWizard] = useState(false);
   const [evicting, setEvicting] = useState(false);
-  const [releasingAllVideos, setReleasingAllVideos] = useState(false);
-  const [releasingVideoAssetId, setReleasingVideoAssetId] = useState<string | null>(null);
+  const [releasingAllMode, setReleasingAllMode] = useState<null | 'temp' | 'all'>(null);
+  const [confirmReleasePinned, setConfirmReleasePinned] = useState(false);
+  const [releasingVideoAssetIds, setReleasingVideoAssetIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const releasingAllVideos = releasingAllMode !== null;
+  const anyRowReleasing = releasingVideoAssetIds.size > 0;
 
   useEffect(() => {
     setSliderGb(budgetGb);
@@ -1878,7 +1883,7 @@ export const LibrarySettingsPane: React.FC = () => {
           <SettingsButton
             variant="standard"
             size="xs"
-            disabled={loadingVideoCache || releasingAllVideos}
+            disabled={loadingVideoCache || releasingAllVideos || anyRowReleasing}
             data-testid="settings-refresh-video-cache-btn"
             onClick={() => void refreshDownloadedVideoCache()}
           >
@@ -1890,20 +1895,27 @@ export const LibrarySettingsPane: React.FC = () => {
           <SettingsButton
             variant="accent"
             size="xs"
-            loading={releasingAllVideos}
-            disabled={reclaimableVideoCount === 0 || releasingAllVideos || syncing || migrating}
+            loading={releasingAllMode === 'temp'}
+            disabled={
+              reclaimableVideoCount === 0 ||
+              releasingAllVideos ||
+              anyRowReleasing ||
+              syncing ||
+              migrating
+            }
             data-testid="settings-release-temp-video-cache-btn"
             onClick={async () => {
-              setReleasingAllVideos(true);
+              setConfirmReleasePinned(false);
+              setReleasingAllMode('temp');
               try {
                 await releaseAllDownloadedVideoCache(false);
               } finally {
-                setReleasingAllVideos(false);
+                setReleasingAllMode(null);
               }
             }}
           >
             <Cloud16Regular className="w-3.5 h-3.5 shrink-0" />
-            {releasingAllVideos ? '释放中…' : '一键释放临时视频'}
+            {releasingAllMode === 'temp' ? '释放中…' : '一键释放临时视频'}
           </SettingsButton>
         </SettingsRow>
 
@@ -1914,32 +1926,62 @@ export const LibrarySettingsPane: React.FC = () => {
               data-testid="settings-video-cache-list"
               className="px-4 py-3 flex flex-col gap-2"
             >
-              <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)]">
+              <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)] flex-wrap">
                 <span>已下载视频明细（按占用空间排序）</span>
                 {downloadedVideoCount > reclaimableVideoCount && (
-                  <button
-                    type="button"
-                    data-testid="settings-release-all-including-pinned-btn"
-                    disabled={releasingAllVideos || syncing || migrating}
-                    onClick={async () => {
-                      setReleasingAllVideos(true);
-                      try {
-                        await releaseAllDownloadedVideoCache(true);
-                      } finally {
-                        setReleasingAllVideos(false);
-                      }
-                    }}
-                    className="text-[11.5px] font-medium text-[var(--accent)] hover:underline disabled:opacity-50 cursor-pointer"
-                  >
-                    含常驻项全部释放（{downloadedVideoCount}）
-                  </button>
+                  confirmReleasePinned ? (
+                    <span className="inline-flex items-center gap-2">
+                      <span className="text-[var(--warning)] font-medium">
+                        将同时释放 {downloadedVideoCount - reclaimableVideoCount} 个常驻本地视频？
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="settings-confirm-release-all-including-pinned-btn"
+                        disabled={releasingAllVideos || anyRowReleasing || syncing || migrating}
+                        onClick={async () => {
+                          setConfirmReleasePinned(false);
+                          setReleasingAllMode('all');
+                          try {
+                            await releaseAllDownloadedVideoCache(true);
+                          } finally {
+                            setReleasingAllMode(null);
+                          }
+                        }}
+                        className="text-[11.5px] font-semibold text-[var(--danger)] hover:underline disabled:opacity-50 cursor-pointer"
+                      >
+                        确认全部释放
+                      </button>
+                      <button
+                        type="button"
+                        disabled={releasingAllVideos}
+                        onClick={() => setConfirmReleasePinned(false)}
+                        className="text-[11.5px] font-medium text-[var(--text-secondary)] hover:underline cursor-pointer"
+                      >
+                        取消
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="settings-release-all-including-pinned-btn"
+                      disabled={releasingAllVideos || anyRowReleasing || syncing || migrating}
+                      onClick={() => setConfirmReleasePinned(true)}
+                      className="text-[11.5px] font-medium text-[var(--accent)] hover:underline disabled:opacity-50 cursor-pointer"
+                    >
+                      {releasingAllMode === 'all'
+                        ? '正在释放全部视频…'
+                        : `含常驻项全部释放（${downloadedVideoCount}）`}
+                    </button>
+                  )
                 )}
               </div>
 
               <div className="max-h-[220px] overflow-y-auto charkle-scroll flex flex-col divide-y divide-[var(--win-stroke-divider)] rounded-[var(--win-radius-control)] border border-[var(--win-stroke-card)] bg-[var(--settings-subtle)]/55">
                 {downloadedVideoCache.map((item) => {
                   const durText = formatVideoDurationText(item.durationSeconds);
-                  const isBusy = releasingVideoAssetId === item.assetId || releasingAllVideos;
+                  const isRowLoading = releasingVideoAssetIds.has(item.assetId);
+                  const isBusy =
+                    isRowLoading || releasingAllVideos || syncing || migrating;
                   return (
                     <div
                       key={item.assetId}
@@ -1983,17 +2025,27 @@ export const LibrarySettingsPane: React.FC = () => {
                         <SettingsButton
                           variant="standard"
                           size="xs"
-                          loading={releasingVideoAssetId === item.assetId}
+                          loading={isRowLoading}
                           disabled={isBusy}
                           data-testid={`settings-release-video-item-${item.assetId}`}
                           onClick={async () => {
-                            setReleasingVideoAssetId(item.assetId);
+                            const id = item.assetId;
+                            setReleasingVideoAssetIds((prev) => {
+                              const next = new Set(prev);
+                              next.add(id);
+                              return next;
+                            });
                             try {
-                              await releaseBookmarkLocalVideos([item.assetId], undefined, {
+                              await releaseBookmarkLocalVideos([id], undefined, {
                                 allowPinned: true,
                               });
                             } finally {
-                              setReleasingVideoAssetId(null);
+                              setReleasingVideoAssetIds((prev) => {
+                                if (!prev.has(id)) return prev;
+                                const next = new Set(prev);
+                                next.delete(id);
+                                return next;
+                              });
                             }
                           }}
                         >

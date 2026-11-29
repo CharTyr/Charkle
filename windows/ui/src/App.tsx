@@ -6,6 +6,7 @@ import { QuickCaptureModal } from './features/capture/QuickCaptureModal';
 import { PaneResizeDivider } from './features/chrome/PaneResizeDivider';
 import { Titlebar } from './features/chrome/Titlebar';
 import { WindowResizeEdges } from './features/chrome/WindowResizeEdges';
+import { WorkspaceStatusBar } from './features/chrome/WorkspaceStatusBar';
 import { SmartDeduplicationModal } from './features/dedup/SmartDeduplicationModal';
 import {
   PointerDragGhostLayer,
@@ -74,6 +75,12 @@ function isTypingTarget(target: EventTarget | null): boolean {
     tag === 'SELECT' ||
     el.isContentEditable
   );
+}
+
+function isMediaPlaybackTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  return el.tagName === 'VIDEO' || el.tagName === 'AUDIO';
 }
 
 function formatBookmarkDomain(asset: {
@@ -783,11 +790,11 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Ctrl+F expands & focuses the single global Sidebar search box (when not in a modal or Quick Look)
+      // Ctrl+F focuses the workspace search unless a modal or Quick Look is active
       if (mod && !e.shiftKey && !e.altKey && lowerKey === 'f') {
         if (!anyBlockingModal && !coord.quickLookAssetId) {
           e.preventDefault();
-          coord.requestSidebarSearchFocus();
+          coord.requestSearchFocus();
         }
         return;
       }
@@ -1029,15 +1036,22 @@ export const App: React.FC = () => {
 
       if (
         document.querySelector(
-          '[data-charkle-popover-open="true"], [data-inspector-delete-open="true"], [data-quicklook-delete-open="true"], [role="dialog"][aria-modal="true"]:not([data-testid="quicklook-overlay"]):not([data-testid="smart-dedup-modal"])',
+          '[data-charkle-popover-open="true"], [data-inspector-delete-open="true"], [data-quicklook-delete-open="true"], [data-clip-editor-open="true"], [role="dialog"][aria-modal="true"]:not([data-testid="quicklook-overlay"]):not([data-testid="smart-dedup-modal"]), [role="alertdialog"][aria-modal="true"]',
         )
       ) {
         return;
       }
 
-      // Case 1: Quick Look is OPEN -> unmodified Space closes Quick Look (unless editing in Inspector)
+      // Case 1: Quick Look is OPEN -> unmodified Space closes Quick Look (unless editing or focusing media playback)
       if (coord.quickLookAssetId) {
-        if (isTypingTarget(e.target) || isTypingTarget(document.activeElement)) return;
+        if (
+          isTypingTarget(e.target) ||
+          isTypingTarget(document.activeElement) ||
+          isMediaPlaybackTarget(e.target) ||
+          isMediaPlaybackTarget(document.activeElement)
+        ) {
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
@@ -1055,7 +1069,14 @@ export const App: React.FC = () => {
         coord.destination.type === 'moodboard' ||
         coord.destination.type === 'pinterest';
       if (inMoodboard) return;
-      if (isTypingTarget(e.target) || isTypingTarget(document.activeElement)) return;
+      if (
+        isTypingTarget(e.target) ||
+        isTypingTarget(document.activeElement) ||
+        isMediaPlaybackTarget(e.target) ||
+        isMediaPlaybackTarget(document.activeElement)
+      ) {
+        return;
+      }
 
       const lib = useLibraryStore.getState();
       const targetId = coord.selectedAssetIds[0] ?? lib.assets[0]?.id;
@@ -1173,7 +1194,7 @@ export const App: React.FC = () => {
   });
 
   return (
-    <div className="w-screen h-screen min-h-0 min-w-0 flex overflow-hidden bg-transparent text-[var(--text-primary)]">
+    <div className="grid w-screen h-screen grid-cols-[auto_auto_minmax(0,1fr)] grid-rows-[minmax(0,1fr)_auto] overflow-hidden bg-transparent text-[var(--text-primary)]">
       {/* Left Full-Height Mica Alt Navigation Rail (draggable 188–420px / 76px collapsed rail) */}
       <div
         aria-hidden={!sidebarOpen}
@@ -1181,7 +1202,7 @@ export const App: React.FC = () => {
         data-testid="sidebar-slot"
         style={{ width: sidebarEffectiveWidth }}
         className={[
-          'shrink-0 min-h-0 h-full overflow-hidden flex justify-end',
+          'col-start-1 row-start-1 min-h-0 h-full overflow-hidden flex justify-end',
           sidebarOpen ? '' : 'pointer-events-none',
         ].join(' ')}
       >
@@ -1248,7 +1269,7 @@ export const App: React.FC = () => {
       )}
 
       {/* Right Column: Slim 40px Mica Titlebar + Elevated Rounded Content Surface */}
-      <div className="charkle-mica-chrome flex-1 min-w-0 min-h-0 h-full flex flex-col overflow-hidden">
+      <div className="charkle-mica-chrome col-start-3 row-start-1 min-w-0 min-h-0 h-full flex flex-col overflow-hidden">
         <Titlebar />
 
         <div className="charkle-gallery-surface rounded-tl-[8px] flex-1 min-w-0 min-h-0 flex overflow-hidden bg-[var(--bg-gallery)]">
@@ -1318,6 +1339,7 @@ export const App: React.FC = () => {
           </div>
         </div>
       </div>
+      <WorkspaceStatusBar showGalleryCounts={!isMoodboardView && !isPinterestView} />
 
       <SmartDeduplicationModal />
       <ErrorBoundary

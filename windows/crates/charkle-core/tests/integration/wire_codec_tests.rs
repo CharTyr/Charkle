@@ -17,9 +17,9 @@ use charkle_core::wire::swift_codec::{
 use chrono::{TimeZone, Utc};
 use uuid::Uuid;
 
-const GOLDEN_MANIFEST: &str = include_str!("fixtures/manifest.json");
-const GOLDEN_OPS: &str = include_str!("fixtures/ops-0123456789abcdef0123456789abcdef-7.jsonl");
-const GOLDEN_BOARD: &str = include_str!("fixtures/board-golden.json");
+const GOLDEN_MANIFEST: &str = include_str!("../fixtures/manifest.json");
+const GOLDEN_OPS: &str = include_str!("../fixtures/ops-0123456789abcdef0123456789abcdef-7.jsonl");
+const GOLDEN_BOARD: &str = include_str!("../fixtures/board-golden.json");
 
 #[test]
 fn cocoa_reference_date_matches_swift_exact_epoch() {

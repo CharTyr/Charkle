@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/charkle-types",
+    "crates/charkle-media",
     "crates/charkle-core",
     "crates/charkle-platform-win",
     "crates/charkle-cli",
@@ -18,10 +20,10 @@ async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-fast_image_resize = { version = "5", features = ["image"] }
+fast_image_resize = { version = "5", features = ["only_u8x4"] }
 flate2 = "1"
 hex = "0.4"
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "rayon", "tiff", "webp"] }
 kamadak-exif = "0.6"
 md-5 = "0.10"
 pinyin = "0.10"
@@ -35,7 +37,7 @@ scraper = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-symphonia = { version = "0.5", features = ["all"] }
+symphonia = { version = "0.5", default-features = false, features = ["aac", "aiff", "alac", "caf", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-build = "2"
 tauri-plugin-autostart = "2"
@@ -45,12 +47,12 @@ tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
-windows = { version = "0.58", features = [
+windows = { version = "0.62", features = [
     "Foundation",
     "Foundation_Collections",
     "Globalization",
@@ -81,9 +83,8 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
-    "implement",
 ] }
-windows-core = "0.58"
+windows-core = "0.62"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]
@@ -91,3 +92,17 @@ unsafe_code = "warn"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# Build performance & memory tuning:
+# - Keep line tables for workspace crates in dev/test so panic backtraces preserve file:line
+#   while dramatically shrinking PDB/DWARF outputs and peak linker memory.
+# - Omit debuginfo for the 700+ third-party dependency crates in dev/test.
+# - Strip debuginfo in release builds (matches Android FFI release profile).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.release]
+strip = "debuginfo"

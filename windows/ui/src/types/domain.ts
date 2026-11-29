@@ -131,6 +131,40 @@ export function hasPlayableBoundVideo(
   return Boolean(asset.isLocalOriginalCached || asset.driveFileID);
 }
 
+const CLIP_HEX_RE = /^#[0-9A-Fa-f]{6}$/;
+
+/** Validates a 6-digit `#RRGGBB` clip marker color to prevent malformed CSS values. */
+export function sanitizeClipColorHex(
+  raw?: string | null,
+  fallback = '#2A60E0',
+): string {
+  const trimmed = raw?.trim() ?? '';
+  return CLIP_HEX_RE.test(trimmed) ? trimmed : fallback;
+}
+
+/**
+ * True when an asset is a plain web bookmark (no GitHub repo, no social post, no attached video,
+ * no clip annotations, no streamable video URL, and no rich webpage media/summary) that opens
+ * directly in the system browser on Spacebar.
+ */
+export function isPlainWebBookmark(asset: AssetRecord | null | undefined): boolean {
+  if (!asset || asset.mediaKind !== 'webBookmark') return false;
+  if (asset.richMetadata?.githubRepo || asset.richMetadata?.socialPost) return false;
+  if (hasAttachedVideoFile(asset)) return false;
+  if ((asset.richMetadata?.videoClipAnnotations?.length ?? 0) > 0) return false;
+  if (isStreamableVideoUrl(asset.sourceURL)) return false;
+  const web = asset.richMetadata?.webPage;
+  if (
+    web &&
+    ((web.attachments && web.attachments.length > 0) ||
+      Boolean(web.summary?.trim()) ||
+      Boolean(web.hasVideo))
+  ) {
+    return false;
+  }
+  return Boolean(asset.sourceURL && asset.sourceURL.trim().length > 0);
+}
+
 export function formatVideoDurationText(seconds: number | null | undefined): string | null {
   if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return null;
   const total = Math.round(seconds);
@@ -1399,6 +1433,21 @@ export function flattenFolderTree(nodes: FolderTreeNode[]): FolderTreeNode[] {
   };
   visit(nodes);
   return result;
+}
+
+export function isPdfDocument(asset: Pick<AssetRecord, 'fileName' | 'mimeType'>): boolean {
+  return asset.mimeType === 'application/pdf' || /\.pdf$/i.test(asset.fileName);
+}
+
+export function documentFormatLabel(asset: Pick<AssetRecord, 'fileName' | 'mimeType'>): string {
+  if (isPdfDocument(asset)) return 'PDF';
+  return asset.fileName.match(/\.([a-z0-9]{1,12})$/i)?.[1].toUpperCase() ?? '';
+}
+
+export function hasAssetPixelDimensions(
+  asset: Pick<AssetRecord, 'mediaKind' | 'pixelWidth' | 'pixelHeight'>,
+): boolean {
+  return asset.mediaKind !== 'document' && asset.pixelWidth > 0 && asset.pixelHeight > 0;
 }
 
 export function mediaKindLabel(kind: MediaKind): string {

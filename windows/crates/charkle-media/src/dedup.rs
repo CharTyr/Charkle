@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
 
-use crate::media::resolvers::{GitHubRepoURLParser, SocialPostURLParser};
 use crate::models::core::{AssetRecord, MediaKind};
+use crate::resolvers::{GitHubRepoURLParser, SocialPostURLParser};
 use crate::wire::swift_codec::{upper_uuid, upper_uuid_vec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -1919,7 +1919,7 @@ fn luma_zncc(a: &[u8], b: &[u8]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::artwork::MediaArtwork;
+    use crate::artwork::MediaArtwork;
     use image::Rgba;
 
     fn make_pattern_image(w: u32, h: u32, tint: [u8; 3]) -> DynamicImage {

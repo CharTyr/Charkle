@@ -74,3 +74,5 @@ pwsh -File scripts/verify-windows.ps1
 # 4. Build x64 NSIS Release installer
 pwsh -File scripts/build-release-nsis.ps1
 ```
+
+在 `windows/` 工作区内运行开发、验证和打包命令时，Cargo 默认并行执行 2 个任务，以控制冷编译的内存峰值。可在当前 PowerShell 会话中用 `$env:CARGO_BUILD_JOBS = '1'` 降低并行度，或在内存充足时调高。直接运行 Cargo 时也可以使用 `--jobs`。

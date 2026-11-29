@@ -18,6 +18,7 @@ export interface SegmentedControlProps<T extends string> {
   ariaLabel?: string;
   /** Optional explicit Motion `layoutId` for shared-pill transitions. */
   layoutId?: string;
+  disabled?: boolean;
   className?: string;
 }
 
@@ -34,6 +35,7 @@ export function SegmentedControl<T extends string>({
   fullWidth = false,
   ariaLabel,
   layoutId,
+  disabled = false,
   className = '',
 }: SegmentedControlProps<T>) {
   const autoId = useId();
@@ -54,6 +56,7 @@ export function SegmentedControl<T extends string>({
         containerDisplay,
         'p-[2px] gap-0.5 bg-[var(--bg-subtle)] border border-[var(--win-stroke-control)]',
         'rounded-[var(--win-radius-control)] select-none',
+        disabled ? 'opacity-60 pointer-events-none' : '',
         className,
       ]
         .filter(Boolean)
@@ -67,8 +70,11 @@ export function SegmentedControl<T extends string>({
             type="button"
             role="radio"
             aria-checked={selected}
+            disabled={disabled}
             title={opt.title ?? opt.label}
-            onClick={() => onChange(opt.value)}
+            onClick={() => {
+              if (!disabled) onChange(opt.value);
+            }}
             className={[
               'relative inline-flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer font-medium',
               hasGridClass ? 'w-full min-w-0' : isFullWidth ? 'flex-1 min-w-0' : '',

@@ -683,9 +683,23 @@ export const useSyncAIStore = create<SyncAIState>((set, get) => ({
     const clamped = Math.max(minBytes, Math.min(maxBytes, Math.round(bytes)));
     set({ errorMessage: null });
     try {
-      await getTransport().setCacheBudgetBytes(clamped);
-      const cacheStats = await getTransport().cacheStats();
-      set({ cacheStats });
+      const prevVideoCount = get().cacheStats?.downloadedVideoCount ?? 0;
+      const transport = getTransport();
+      await transport.setCacheBudgetBytes(clamped);
+      const [cacheStats, nextVideoList] = await Promise.all([
+        transport.cacheStats(),
+        transport.listDownloadedVideoCache().catch(() => undefined),
+      ]);
+      set((s) => ({
+        cacheStats,
+        downloadedVideoCache: nextVideoList ?? s.downloadedVideoCache,
+      }));
+      if ((cacheStats.downloadedVideoCount ?? 0) < prevVideoCount) {
+        const { useLibraryStore } = await import('./libraryStore');
+        await useLibraryStore
+          .getState()
+          .refreshAll(useCoordinatorStore.getState().destination);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       set({ errorMessage: `更新缓存上限失败：${msg}` });
@@ -699,11 +713,25 @@ export const useSyncAIStore = create<SyncAIState>((set, get) => ({
   async evictCacheNow() {
     set({ errorMessage: null });
     try {
+      const { detachLiveVideoElementsForAssets, useLibraryStore } = await import('./libraryStore');
+      const unpinnedVideoIds = get()
+        .downloadedVideoCache.filter((item) => !item.pinnedOffline)
+        .map((item) => item.assetId);
+      if (unpinnedVideoIds.length > 0) {
+        detachLiveVideoElementsForAssets(unpinnedVideoIds);
+      }
       const transport = getTransport();
       const cacheStats = await transport.evictCacheNow();
-      const downloadedVideoCache = await transport.listDownloadedVideoCache().catch(() => []);
+      const nextVideoList = await transport.listDownloadedVideoCache().catch(() => undefined);
       const msg = '已释放临时本地缓存（已保留在本地的内容未受影响）';
-      set({ cacheStats, downloadedVideoCache, statusMessage: msg });
+      set((s) => ({
+        cacheStats,
+        downloadedVideoCache: nextVideoList ?? s.downloadedVideoCache,
+        statusMessage: msg,
+      }));
+      await useLibraryStore
+        .getState()
+        .refreshAll(useCoordinatorStore.getState().destination);
       useCoordinatorStore.getState().pushToast({
         message: msg,
         tone: 'info',

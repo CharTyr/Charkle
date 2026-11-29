@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 
-use charkle_core::media::resolvers::{GitHubRepoURLParser, SocialPostURLParser, WebURLParser};
+use charkle_media::resolvers::{GitHubRepoURLParser, SocialPostURLParser, WebURLParser};
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 
@@ -290,12 +290,11 @@ pub fn dib_bytes_to_png(dib: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
 
 #[cfg(target_os = "windows")]
 unsafe fn open_clipboard_with_retry() -> Result<(), String> {
-    use windows::Win32::Foundation::HWND;
     use windows::Win32::System::DataExchange::OpenClipboard;
 
     let mut last_err = String::new();
     for attempt in 0..5 {
-        match OpenClipboard(HWND::default()) {
+        match OpenClipboard(None) {
             Ok(()) => return Ok(()),
             Err(err) => {
                 last_err = format!("OpenClipboard failed: {err}");
@@ -715,14 +714,14 @@ pub fn write_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
         let ptr = GlobalLock(hmem);
         if ptr.is_null() {
-            let _ = GlobalFree(hmem);
+            let _ = GlobalFree(Some(hmem));
             return Err("GlobalLock failed".to_string());
         }
         std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr.cast::<u8>(), dib.len());
         let _ = GlobalUnlock(hmem);
 
-        if let Err(err) = SetClipboardData(CF_DIB.0 as u32, HANDLE(hmem.0)) {
-            let _ = GlobalFree(hmem);
+        if let Err(err) = SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hmem.0))) {
+            let _ = GlobalFree(Some(hmem));
             return Err(format!("SetClipboardData failed: {err}"));
         }
         Ok(())
@@ -754,7 +753,7 @@ impl Drop for ClipboardListenerHandle {
                 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
                 // SAFETY: `raw` is our owned message-only HWND registered by `start_clipboard_listener`.
                 unsafe {
-                    let _ = PostMessageW(HWND(raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
             }
         }
@@ -856,9 +855,9 @@ where
                     0,
                     0,
                     0,
-                    HWND_MESSAGE,
+                    Some(HWND_MESSAGE),
                     None,
-                    hinst,
+                    Some(hinst.into()),
                     None,
                 ) else {
                     return;
@@ -879,7 +878,7 @@ where
                 }
 
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = DispatchMessageW(&msg);
                 }
             }
@@ -936,7 +935,7 @@ pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<usize, String> {
                     .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
                 let ptr = GlobalLock(hmem);
                 if ptr.is_null() {
-                    let _ = GlobalFree(hmem);
+                    let _ = GlobalFree(Some(hmem));
                     return Err("GlobalLock failed".to_string());
                 }
                 std::ptr::copy_nonoverlapping(
@@ -945,8 +944,8 @@ pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<usize, String> {
                     hdrop_bytes.len(),
                 );
                 let _ = GlobalUnlock(hmem);
-                if let Err(err) = SetClipboardData(CF_HDROP.0 as u32, HANDLE(hmem.0)) {
-                    let _ = GlobalFree(hmem);
+                if let Err(err) = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hmem.0))) {
+                    let _ = GlobalFree(Some(hmem));
                     return Err(format!("SetClipboardData(CF_HDROP) failed: {err}"));
                 }
                 Ok(normalized.len())

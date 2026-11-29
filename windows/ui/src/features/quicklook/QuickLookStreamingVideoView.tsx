@@ -55,6 +55,9 @@ export function captureVideoElementFrameJpeg(
     return { imageBase64: base64, timestampSeconds: ts };
   } catch {
     return null;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
 }
 
@@ -95,13 +98,21 @@ function applyEmbedAutoplayPreference(rawUrl: string, autoPlay: boolean): string
     }
     const targetValue = autoPlay ? '1' : '0';
     const hashIdx = rawUrl.indexOf('#');
-    const base = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+    const withoutHash = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
     const hash = hashIdx >= 0 ? rawUrl.slice(hashIdx) : '';
-    if (/[?&]autoplay=[^&]*/i.test(base)) {
-      return `${base.replace(/([?&])autoplay=[^&]*/i, `$1autoplay=${targetValue}`)}${hash}`;
-    }
-    const sep = base.includes('?') ? '&' : '?';
-    return `${base}${sep}autoplay=${targetValue}${hash}`;
+    const queryIdx = withoutHash.indexOf('?');
+    const pathPart = queryIdx >= 0 ? withoutHash.slice(0, queryIdx) : withoutHash;
+    const rawQuery = queryIdx >= 0 ? withoutHash.slice(queryIdx + 1) : '';
+    const pairs = rawQuery
+      ? rawQuery.split('&').filter((part) => {
+          if (!part) return false;
+          const eq = part.indexOf('=');
+          const key = (eq >= 0 ? part.slice(0, eq) : part).toLowerCase();
+          return key !== 'autoplay';
+        })
+      : [];
+    pairs.unshift(`autoplay=${targetValue}`);
+    return `${pathPart}?${pairs.join('&')}${hash}`;
   } catch {
     return rawUrl;
   }
@@ -140,33 +151,40 @@ export const QuickLookBoundLocalVideoView: React.FC<QuickLookBoundLocalVideoView
   onVideoElementChangeRef.current = onVideoElementChange;
   const [capturing, setCapturing] = useState(false);
 
-  const handleVideoRef = useCallback((node: HTMLVideoElement | null) => {
-    videoRef.current = node;
-    onVideoElementChangeRef.current?.(node);
+  const teardownVideoElement = useCallback((el: HTMLVideoElement | null) => {
+    if (!el) return;
+    try {
+      el.pause();
+    } catch {
+      // Ignore in jsdom
+    }
+    el.removeAttribute('src');
+    try {
+      el.load();
+    } catch {
+      // Ignore in jsdom
+    }
   }, []);
 
-  useEffect(() => {
-    const el = videoRef.current;
-    if (el) {
-      onVideoElementChangeRef.current?.(el);
-    }
-    return () => {
-      if (el) {
-        try {
-          el.pause();
-        } catch {
-          // Ignore in jsdom
-        }
-        el.removeAttribute('src');
-        try {
-          el.load();
-        } catch {
-          // Ignore in jsdom
-        }
+  const handleVideoRef = useCallback(
+    (node: HTMLVideoElement | null) => {
+      const prev = videoRef.current;
+      if (prev && prev !== node) {
+        teardownVideoElement(prev);
       }
+      videoRef.current = node;
+      onVideoElementChangeRef.current?.(node);
+    },
+    [teardownVideoElement],
+  );
+
+  useEffect(() => {
+    return () => {
+      teardownVideoElement(videoRef.current);
+      videoRef.current = null;
       onVideoElementChangeRef.current?.(null);
     };
-  }, [src]);
+  }, [teardownVideoElement]);
 
   const handleCapture = async () => {
     if (!onSetCoverFrame || capturing) return;
@@ -175,6 +193,11 @@ export const QuickLookBoundLocalVideoView: React.FC<QuickLookBoundLocalVideoView
       const captured = captureVideoElementFrameJpeg(videoRef.current);
       if (captured) {
         await onSetCoverFrame(captured);
+      } else {
+        useCoordinatorStore.getState().pushToast({
+          message: '视频画面尚未就绪，请稍后再截取封面',
+          tone: 'info',
+        });
       }
     } finally {
       setCapturing(false);
@@ -192,6 +215,7 @@ export const QuickLookBoundLocalVideoView: React.FC<QuickLookBoundLocalVideoView
       ].join(' ')}
     >
       <video
+        key={src}
         ref={handleVideoRef}
         data-testid={testId}
         src={src}
@@ -227,6 +251,7 @@ export interface QuickLookStreamingVideoViewProps {
   assetId: string;
   playbackKey: string;
   coverSrc?: string;
+  fallbackCoverSrc?: string;
   coverAlt: string;
   durationText?: string | null;
   watchUrl?: string | null;
@@ -254,6 +279,7 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
   assetId,
   playbackKey,
   coverSrc,
+  fallbackCoverSrc,
   coverAlt,
   durationText,
   watchUrl,
@@ -274,6 +300,7 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
   const [isCapturingCover, setIsCapturingCover] = useState(false);
   const [hideControlsForCapture, setHideControlsForCapture] = useState(false);
   const [coverFailed, setCoverFailed] = useState(false);
+  const [useFallbackCover, setUseFallbackCover] = useState(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -296,7 +323,10 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
     setDirectStreamIndex(0);
     setUseEmbedMode(false);
     setAllDirectStreamsFailed(false);
+    setIsCapturingCover(false);
+    setHideControlsForCapture(false);
     setCoverFailed(false);
+    setUseFallbackCover(false);
 
     const timer = window.setTimeout(() => {
       void getTransport()
@@ -462,14 +492,25 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
     }
   };
 
+  const activeCoverSrc =
+    useFallbackCover && fallbackCoverSrc && fallbackCoverSrc !== coverSrc
+      ? fallbackCoverSrc
+      : coverSrc || fallbackCoverSrc;
+
   const renderCoverSurface = () => (
     <div className="relative w-full h-full bg-black">
-      {coverSrc && !coverFailed ? (
+      {activeCoverSrc && !coverFailed ? (
         <img
-          src={coverSrc}
+          src={activeCoverSrc}
           alt={coverAlt}
           referrerPolicy="no-referrer"
-          onError={() => setCoverFailed(true)}
+          onError={() => {
+            if (!useFallbackCover && fallbackCoverSrc && fallbackCoverSrc !== coverSrc) {
+              setUseFallbackCover(true);
+            } else {
+              setCoverFailed(true);
+            }
+          }}
           className="w-full h-full object-cover"
         />
       ) : (

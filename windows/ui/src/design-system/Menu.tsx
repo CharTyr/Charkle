@@ -146,7 +146,7 @@ export const DropdownMenu: React.FC<DropdownMenuProps> = ({
           collisionPadding={10}
           sticky
           positionMethod="fixed"
-          className="z-[150] outline-none"
+          className="z-[170] outline-none"
         >
           <BaseMenu.Popup
             data-charkle-popover-open="true"
@@ -234,6 +234,9 @@ export interface MenuItemProps {
   disabled?: boolean;
   closeOnClick?: boolean;
   label?: string;
+  title?: string;
+  'aria-label'?: string;
+  'data-testid'?: string;
   onSelect?: () => void;
   onClick?: React.MouseEventHandler<HTMLElement>;
   className?: string;
@@ -251,6 +254,9 @@ export const MenuItem = React.forwardRef<HTMLElement, MenuItemProps>(
       disabled = false,
       closeOnClick = true,
       label,
+      title,
+      'aria-label': ariaLabel,
+      'data-testid': dataTestId,
       onSelect,
       onClick,
       className = '',
@@ -265,6 +271,9 @@ export const MenuItem = React.forwardRef<HTMLElement, MenuItemProps>(
         disabled={disabled}
         closeOnClick={closeOnClick}
         label={label}
+        title={title}
+        aria-label={ariaLabel}
+        data-testid={dataTestId}
         onClick={(e) => {
           onClick?.(e);
           if (!e.defaultPrevented) {

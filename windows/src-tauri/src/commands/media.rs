@@ -1,5 +1,4 @@
-use std::io::Read;
-
+use charkle_core::media::document::{DocumentTextFormat, DOCUMENT_PREVIEW_BYTES};
 use charkle_core::models::media::{CacheStats, DownloadedVideoCacheItem, ReleaseLocalVideoReport};
 use tauri::State;
 use url::Url;
@@ -7,21 +6,39 @@ use url::Url;
 use super::{parse_uuid, AppState, IpcError, IpcResult};
 
 #[tauri::command]
-pub fn cache_stats(state: State<'_, AppState>) -> IpcResult<CacheStats> {
-    state.engine.cache_stats().map_err(Into::into)
-}
-
-#[tauri::command]
-pub fn set_cache_budget_bytes(state: State<'_, AppState>, bytes: i64) -> IpcResult<i64> {
-    state
-        .engine
-        .set_cache_budget_bytes(bytes)
+pub async fn cache_stats(state: State<'_, AppState>) -> IpcResult<CacheStats> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.cache_stats())
+        .await
+        .map_err(|e| IpcError {
+            code: "CACHE_STATS_FAILED",
+            message: format!("读取缓存统计失败：{e}"),
+        })?
         .map_err(Into::into)
 }
 
 #[tauri::command]
-pub fn evict_cache_now(state: State<'_, AppState>) -> IpcResult<CacheStats> {
-    state.engine.evict_cache_now().map_err(Into::into)
+pub async fn set_cache_budget_bytes(state: State<'_, AppState>, bytes: i64) -> IpcResult<i64> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.set_cache_budget_bytes(bytes))
+        .await
+        .map_err(|e| IpcError {
+            code: "CACHE_BUDGET_FAILED",
+            message: format!("更新缓存上限失败：{e}"),
+        })?
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn evict_cache_now(state: State<'_, AppState>) -> IpcResult<CacheStats> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.evict_cache_now())
+        .await
+        .map_err(|e| IpcError {
+            code: "CACHE_EVICT_FAILED",
+            message: format!("清理缓存失败：{e}"),
+        })?
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -75,26 +92,40 @@ pub async fn release_all_downloaded_video_cache(
         .map_err(Into::into)
 }
 
-/// Reads up to 512 KiB of UTF-8 text/Markdown/code content for Quick Look document preview.
 #[tauri::command]
-pub fn read_asset_text_content(
+pub async fn read_asset_text_content(
     state: State<'_, AppState>,
     id: String,
 ) -> IpcResult<Option<String>> {
     let uuid = parse_uuid(&id)?;
-    let Some(asset) = state.engine.fetch_asset(uuid)? else {
+    let join_error = |error: tokio::task::JoinError| IpcError {
+        code: "DOCUMENT_PREVIEW_FAILED",
+        message: format!("读取文档预览失败：{error}"),
+    };
+    let engine = state.engine.clone();
+    let Some(asset) = tokio::task::spawn_blocking(move || engine.fetch_asset(uuid))
+        .await
+        .map_err(join_error)??
+    else {
         return Ok(None);
     };
-    let Some(path) = state.engine.cached_original_path(&asset) else {
+    let Some(format) = DocumentTextFormat::for_asset(&asset) else {
         return Ok(None);
     };
-    let file = std::fs::File::open(path).map_err(|e| IpcError {
-        code: "IO_ERROR",
-        message: e.to_string(),
-    })?;
-    let mut buf = Vec::new();
-    let _ = file.take(512 * 1024).read_to_end(&mut buf);
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    let path = state.engine.original_path_or_download(uuid).await?;
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        if matches!(format, DocumentTextFormat::WindowsFilter) {
+            let path = strip_windows_verbatim_prefix(&path);
+            return charkle_platform_win::document_filter::read_legacy_document(
+                &path,
+                DOCUMENT_PREVIEW_BYTES,
+            );
+        }
+        format.read(&path, DOCUMENT_PREVIEW_BYTES)
+    })
+    .await
+    .map_err(join_error)
 }
 
 #[cfg(target_os = "windows")]

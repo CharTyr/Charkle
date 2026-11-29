@@ -241,7 +241,8 @@ describe('Charkle Windows Douyin Favorites Sync UI (Wave 3)', () => {
 
     // Platform badge, action label, duration, and sec_uid suppression
     expect(screen.getByText('抖音')).toBeInTheDocument();
-    expect(screen.getAllByRole('button', { name: '在抖音中打开' }).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByTitle('在抖音中打开')).toBeInTheDocument();
+    expect(screen.getByTestId('video-bookmark-save-asset')).toHaveTextContent('下载到本地');
     expect(container.textContent).not.toContain('MS4wLjABAAAA9x8y7z6w5v4u3t2s1r0q');
 
     // Mounts QuickLookStreamingVideoView & resolves native direct stream

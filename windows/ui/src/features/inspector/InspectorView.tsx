@@ -12,6 +12,7 @@ import {
   Bookmark16Regular,
   Camera16Regular,
   Checkmark16Regular,
+  ChevronDown12Regular,
   ChevronUpDown16Regular,
   Cloud16Regular,
   Code16Regular,
@@ -31,6 +32,7 @@ import {
   Info16Regular,
   LayerDiagonal16Regular,
   Location16Regular,
+  MoreHorizontal16Regular,
   NumberSymbol16Regular,
   Open16Regular,
   Options16Regular,
@@ -43,11 +45,16 @@ import {
 import { getTransport, isTauriRuntime } from '../../api/transport';
 import {
   Button,
+  CharkleFolderIcon,
   CharkleIcon,
+  DropdownMenu,
   EmptyStateVignette,
   InspectorSimilarSkeleton,
+  MenuItem,
+  MenuSeparator,
   Popover,
   SegmentedControl,
+  Tooltip,
   computeAmbientTintStyle,
   formatBytes,
   formatDuration,
@@ -69,9 +76,11 @@ import {
   type InspectorTab,
 } from '../../stores';
 import {
+  documentFormatLabel,
   formatSocialDisplayHandle,
   formatVideoClipRange,
   getVideoClipAnnotations,
+  hasAssetPixelDimensions,
   hasAttachedVideoFile,
   hasLocalVideoOriginal,
   hasPlayableBoundVideo,
@@ -80,6 +89,7 @@ import {
   isZeroDownloadVideoBookmark,
   mediaKindLabel,
   resolveSocialMediaUrl,
+  sanitizeClipColorHex,
   type AIGenerationMetadata,
   type AssetRecord,
   type PhotoExifMetadata,
@@ -145,10 +155,11 @@ function displayTypeLabel(asset: AssetRecord): string {
   const lower = asset.fileName.toLowerCase();
   if (lower.endsWith('.swatch')) return '灵感色卡';
   if (asset.mediaKind === 'document') {
-    if (lower.endsWith('.pdf') || asset.mimeType === 'application/pdf') return 'PDF 文档';
     if (asset.richMetadata?.isMarkdown || lower.endsWith('.md') || lower.endsWith('.markdown')) {
       return 'Markdown 文档';
     }
+    const format = documentFormatLabel(asset);
+    if (format) return `${format} 文档`;
   }
   return mediaKindLabel(asset.mediaKind);
 }
@@ -235,13 +246,13 @@ const SpecRow: React.FC<{ label: string; value: React.ReactNode }> = ({ label, v
   </div>
 );
 
-/** 6-dot vertical grip matching macOS `InspectorDragGripDots`. */
+/** 6-dot vertical grip that fades in ONLY when hovering the section header or dragging. */
 const InspectorDragGripDots: React.FC<{ highlighted: boolean }> = ({ highlighted }) => (
   <span
     aria-hidden="true"
     className={[
       'inline-grid grid-cols-2 gap-[2.2px] px-[3px] py-[2px] shrink-0 transition-opacity duration-120',
-      highlighted ? 'opacity-65' : 'opacity-25',
+      highlighted ? 'opacity-65' : 'opacity-0 pointer-events-none',
     ].join(' ')}
   >
     {[0, 1, 2, 3, 4, 5].map((i) => (
@@ -296,10 +307,10 @@ const InspectorSectionCard: React.FC<CardSectionShellProps> = ({
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
       className={[
-        'rounded-[var(--win-radius-card)] bg-[var(--bg-elevated)] border p-3 flex flex-col gap-[9px] shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:shadow-[0_1px_2px_rgba(0,0,0,0.2)] transition-opacity duration-150',
+        'py-2.5 px-0.5 flex flex-col gap-2 border-b border-[var(--win-stroke-divider)] last:border-b-0 transition-opacity duration-150',
         isDraggingSelf
-          ? 'opacity-35 border-dashed border-[var(--accent)]/60'
-          : 'border-[var(--win-stroke-card)]',
+          ? 'opacity-35 rounded-[var(--win-radius-control)] outline-1 outline-dashed outline-[var(--accent)]/60'
+          : '',
       ].join(' ')}
     >
       <div
@@ -595,7 +606,9 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       (asset.mediaKind === 'webBookmark' &&
         !socialPost &&
         !asset.richMetadata?.githubRepo &&
-        (hasPlayableBoundVideo(asset) || isStreamableVideoUrl(asset.sourceURL)));
+        (hasPlayableBoundVideo(asset) ||
+          isStreamableVideoUrl(asset.sourceURL) ||
+          (asset.richMetadata?.videoClipAnnotations?.length ?? 0) > 0));
     return inspectorCardOrder.filter((section) => {
       switch (section) {
         case 'previewIdentity':
@@ -973,7 +986,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             >
               <span
                 className="w-1.5 h-1.5 rounded-full shrink-0"
-                style={{ backgroundColor: clip.colorHex || '#2A60E0' }}
+                style={{ backgroundColor: sanitizeClipColorHex(clip.colorHex, '#2A60E0') }}
               />
               <span className="text-[10.5px] font-semibold charkle-mono charkle-tabular text-[var(--accent)] shrink-0">
                 {formatVideoClipRange(clip.startSeconds, clip.endSeconds)}
@@ -1032,81 +1045,92 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         <InspectorSectionCard
           key="previewIdentity"
           cardId="previewIdentity"
-          title="素材预览"
+          title={isQuickLookHosted ? '标题与评分' : '素材预览'}
           icon={<Image16Regular className="w-3.5 h-3.5" />}
           isDraggingSelf={isDraggingSelf}
           onStartHeaderDrag={handleStartHeaderDrag}
           onHeaderContextMenu={handleHeaderContextMenu}
         >
-          <div className="flex flex-col gap-2.5">
-            {/* Uncropped proportional preview (1:1 macOS formula, shown in both main & Quick Look) */}
-            <div className="w-full flex items-center justify-center">
-              <button
-                type="button"
-                onClick={() => {
-                  if (plainBookmark && targetAsset.sourceURL) {
-                    const domain = formatBookmarkDomain(targetAsset);
-                    void transport
-                      .openExternalUrl(targetAsset.sourceURL)
-                      .then(() => {
-                        pushToast({
-                          message: `已在默认浏览器中打开 ${domain}`,
-                          tone: 'info',
-                        });
-                      })
-                      .catch(() => {
-                        pushToast({ message: '无法在默认浏览器中打开链接', tone: 'error' });
-                      });
-                    void markAssetOpened(targetAsset.id);
-                    return;
-                  }
-                  if (!isQuickLookHosted) {
-                    openQuickLook(targetAsset.id, null);
-                  }
-                }}
-                title={
-                  plainBookmark
-                    ? '点击在默认浏览器中打开网页'
-                    : isQuickLookHosted
-                      ? targetAsset.title
-                      : '点击打开 Quick Look 全屏预览'
-                }
-                style={{ width: fittedWidth, height: fittedHeight }}
-                className={[
-                  'group relative rounded-[var(--win-radius-card)] overflow-hidden border border-[var(--win-stroke-card)] bg-[var(--bg-subtle)]/40 flex items-center justify-center',
-                  isQuickLookHosted && !plainBookmark
-                    ? 'cursor-default'
-                    : 'cursor-pointer charkle-pressable',
-                ].join(' ')}
-              >
-                {previewLoadFailed ? (
-                  <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 text-[var(--text-tertiary)]">
-                    <ImageOff20Regular className="w-5 h-5" />
-                    <span className="text-[10.5px]">预览暂不可用</span>
-                  </div>
-                ) : (
-                  <img
-                    src={previewSrc}
-                    alt={targetAsset.title}
-                    draggable={false}
-                    onError={() => {
-                      if (!previewFallbackThumb) setPreviewFallbackThumb(true);
-                      else setPreviewLoadFailed(true);
+          <div className="flex flex-col gap-2">
+            {/* Uncropped proportional preview: kept in main gallery (with outbound OLE drag), omitted inside Quick Look where left stage already displays full media */}
+            {!isQuickLookHosted && (
+              <>
+                <div className="w-full flex items-center justify-center">
+                  <button
+                    type="button"
+                    data-testid="inspector-preview-button"
+                    onPointerDown={(e) => {
+                      beginPointerDrag(
+                        e,
+                        {
+                          kind: 'assets',
+                          assetIds: [targetAsset.id],
+                          previewAssetId: targetAsset.id,
+                          title: targetAsset.title,
+                        },
+                        { forceOutboundOleOnDrag: true },
+                      );
                     }}
-                    className="w-full h-full object-contain"
-                  />
-                )}
-                {plainBookmark && (
-                  <span className="pointer-events-none absolute bottom-1.5 right-1.5 h-6 w-6 rounded-full bg-black/60 text-white inline-flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-150">
-                    <Open16Regular className="w-3.5 h-3.5" />
-                  </span>
-                )}
-              </button>
-            </div>
+                    onClick={() => {
+                      if (wasRecentPointerDrag()) return;
+                      if (plainBookmark && targetAsset.sourceURL) {
+                        const domain = formatBookmarkDomain(targetAsset);
+                        void transport
+                          .openExternalUrl(targetAsset.sourceURL)
+                          .then(() => {
+                            pushToast({
+                              message: `已在默认浏览器中打开 ${domain}`,
+                              tone: 'info',
+                            });
+                          })
+                          .catch(() => {
+                            pushToast({ message: '无法在默认浏览器中打开链接', tone: 'error' });
+                          });
+                        void markAssetOpened(targetAsset.id);
+                        return;
+                      }
+                      openQuickLook(targetAsset.id, null);
+                    }}
+                    title={
+                      plainBookmark
+                        ? '点击在默认浏览器中打开网页 · 按住可拖出'
+                        : '点击打开全屏预览 · 按住可拖出到其他应用'
+                    }
+                    style={{ width: fittedWidth, height: fittedHeight }}
+                    className="group relative rounded-[var(--win-radius-card)] overflow-hidden border border-[var(--win-stroke-card)] bg-[var(--bg-subtle)]/40 flex items-center justify-center cursor-pointer charkle-pressable"
+                  >
+                    {previewLoadFailed ? (
+                      <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 text-[var(--text-tertiary)]">
+                        <ImageOff20Regular className="w-5 h-5" />
+                        <span className="text-[10.5px]">预览暂不可用</span>
+                      </div>
+                    ) : (
+                      <img
+                        src={previewSrc}
+                        alt={targetAsset.title}
+                        draggable={false}
+                        onError={() => {
+                          if (!previewFallbackThumb) setPreviewFallbackThumb(true);
+                          else setPreviewLoadFailed(true);
+                        }}
+                        className="w-full h-full object-contain"
+                      />
+                    )}
+                    <span className="pointer-events-none absolute bottom-1.5 right-1.5 h-6 w-6 rounded-full bg-black/60 text-white inline-flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-150">
+                      {plainBookmark ? (
+                        <Open16Regular className="w-3.5 h-3.5" />
+                      ) : (
+                        <Share16Regular className="w-3 h-3" />
+                      )}
+                    </span>
+                  </button>
+                </div>
 
-            <InspectorInnerDivider />
+                <InspectorInnerDivider />
+              </>
+            )}
 
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-1.5">
               <input
                 ref={titleInputRef}
                 type="text"
@@ -1131,75 +1155,38 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 className="w-full px-1.5 -mx-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-transparent hover:bg-[var(--win-subtle-hover)] focus:bg-[var(--bg-inspector-field)] border border-transparent focus:border-[var(--accent)] text-[13.5px] font-semibold text-[var(--text-primary)] outline-none"
               />
 
-              <div className="flex items-center justify-between gap-2">
-                {/* 5 Gold Stars with micro-overshoot pop */}
-                <div className="flex items-center gap-[3px]">
-                  {[1, 2, 3, 4, 5].map((star) => {
-                    const filled = star <= targetAsset.rating;
-                    const isPeakStar = star === targetAsset.rating;
-                    return (
-                      <button
-                        key={star}
-                        type="button"
-                        aria-label={`评为 ${star} 星`}
-                        onClick={() => {
-                          const nextRating = targetAsset.rating === star ? 0 : star;
-                          void updateAssets(
-                            { assetIDs: [targetAsset.id], rating: nextRating },
-                            destination,
-                          );
-                        }}
-                        className={[
-                          'charkle-pressable h-5 w-5 inline-flex items-center justify-center rounded-[var(--win-radius-control)] cursor-pointer',
-                          filled
-                            ? 'text-[#E5B243]'
-                            : 'text-[var(--text-tertiary)]/55 hover:text-[var(--text-secondary)]',
-                          isPeakStar ? 'charkle-micro-pop' : '',
-                        ].join(' ')}
-                      >
-                        {filled ? (
-                          <Star16Filled className="w-3.5 h-3.5" />
-                        ) : (
-                          <Star16Regular className="w-3.5 h-3.5" />
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {!targetAsset.isTrashed && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const nextPinned = !targetAsset.pinnedOffline;
-                      void updateAssets(
-                        { assetIDs: [targetAsset.id], pinnedOffline: nextPinned },
-                        destination,
-                      ).then(() => {
-                        pushToast({
-                          message: nextPinned
-                            ? '已设为始终保留在本地'
-                            : '已取消始终保留，将按需管理空间',
-                          tone: 'info',
-                        });
-                      });
-                    }}
-                    title={
-                      targetAsset.pinnedOffline
-                        ? '已始终保留在本机，离线可用；点击取消'
-                        : '始终将原文件保留在本机，不会被缓存自动清理'
-                    }
-                    className={[
-                      'charkle-pressable inline-flex items-center gap-1 px-2 py-1 rounded-[var(--win-radius-control)] text-[10.5px] font-medium border cursor-pointer shrink-0',
-                      targetAsset.pinnedOffline
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-ring)]'
-                        : 'bg-[var(--win-control-fill)] text-[var(--text-secondary)] border-[var(--win-stroke-control)] hover:bg-[var(--win-control-fill-hover)] hover:text-[var(--text-primary)]',
-                    ].join(' ')}
-                  >
-                    <ArrowCircleDown16Regular className="w-3 h-3" />
-                    <span>{targetAsset.pinnedOffline ? '已保留本地' : '保留在本地'}</span>
-                  </button>
-                )}
+              <div className="flex items-center gap-[3px]">
+                {[1, 2, 3, 4, 5].map((star) => {
+                  const filled = star <= targetAsset.rating;
+                  const isPeakStar = star === targetAsset.rating;
+                  return (
+                    <button
+                      key={star}
+                      type="button"
+                      aria-label={`评为 ${star} 星`}
+                      onClick={() => {
+                        const nextRating = targetAsset.rating === star ? 0 : star;
+                        void updateAssets(
+                          { assetIDs: [targetAsset.id], rating: nextRating },
+                          destination,
+                        );
+                      }}
+                      className={[
+                        'charkle-pressable h-5 w-5 inline-flex items-center justify-center rounded-[var(--win-radius-control)] cursor-pointer',
+                        filled
+                          ? 'text-[#E5B243]'
+                          : 'text-[var(--text-tertiary)]/55 hover:text-[var(--text-secondary)]',
+                        isPeakStar ? 'charkle-micro-pop' : '',
+                      ].join(' ')}
+                    >
+                      {filled ? (
+                        <Star16Filled className="w-3.5 h-3.5" />
+                      ) : (
+                        <Star16Regular className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             </div>
           </div>
@@ -1211,7 +1198,18 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       const folderPath = targetAsset.folderID
         ? `当前所在：${getFolderDisplayPath(folders, targetAsset.folderID)}`
         : '当前所在：收件箱';
+      const currentFolderObj = targetAsset.folderID
+        ? folders.find((f) => f.id === targetAsset.folderID) ?? null
+        : null;
       const plainBookmark = isPlainWebBookmark(targetAsset);
+      const canRefreshRich = Boolean(
+        targetAsset.sourceURL &&
+          (targetAsset.richMetadata?.githubRepo ||
+            targetAsset.richMetadata?.socialPost ||
+            targetAsset.mediaKind === 'webBookmark'),
+      );
+      const hasBoundLocalVideo =
+        targetAsset.mediaKind === 'webBookmark' && hasPlayableBoundVideo(targetAsset);
 
       return (
         <InspectorSectionCard
@@ -1256,177 +1254,211 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             </div>
           ) : (
             <div className="flex flex-col gap-2">
-              {plainBookmark && targetAsset.sourceURL && (
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!targetAsset.sourceURL) return;
-                      const domain = formatBookmarkDomain(targetAsset);
-                      void transport
-                        .openExternalUrl(targetAsset.sourceURL)
-                        .then(() => {
-                          pushToast({
-                            message: `已在默认浏览器中打开 ${domain}`,
-                            tone: 'info',
-                          });
-                        })
-                        .catch(() => {
-                          pushToast({ message: '无法在默认浏览器中打开链接', tone: 'error' });
-                        });
-                      void markAssetOpened(targetAsset.id);
-                    }}
-                    className="charkle-pressable flex-1 min-w-0 h-[29px] px-2 rounded-[var(--win-radius-control)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-text)] text-[11px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer"
-                  >
-                    <Open16Regular className="w-3 h-3 shrink-0" />
-                    <span className="truncate">在默认浏览器中打开</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={refreshingRichAssetId === targetAsset.id}
-                    title="重新抓取网页标题与缩略图"
-                    onClick={async () => {
-                      const reqAssetId = targetAsset.id;
-                      setRefreshingRichAssetId(reqAssetId);
-                      try {
-                        await refreshRichAsset(reqAssetId);
-                        setPreviewFallbackThumb(false);
-                        setPreviewLoadFailed(false);
-                        setThumbBustNonce((n) => n + 1);
-                      } catch (err) {
-                        pushToast({
-                          message: `刷新缩略图失败：${err instanceof Error ? err.message : String(err)}`,
-                          tone: 'error',
-                        });
-                      } finally {
-                        setRefreshingRichAssetId((cur) => (cur === reqAssetId ? null : cur));
-                      }
-                    }}
-                    className="charkle-pressable win-control-elevation h-[29px] px-2 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11px] font-medium text-[var(--text-primary)] inline-flex items-center justify-center gap-1 disabled:opacity-50 cursor-pointer shrink-0"
-                  >
-                    <ArrowSync16Regular
-                      className={`w-3 h-3 text-[var(--text-secondary)] shrink-0 ${
-                        refreshingRichAssetId === targetAsset.id ? 'animate-spin motion-reduce:animate-none' : ''
-                      }`}
-                    />
-                    <span>刷新缩略图</span>
-                  </button>
-                </div>
-              )}
-
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  ref={boardBtnRef}
-                  type="button"
-                  onClick={() => setBoardMenuOpen((v) => !v)}
-                  className="charkle-pressable win-control-elevation h-[29px] px-2 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer min-w-0"
-                >
-                  <CharkleIcon name="sparkle-board" style="duotone" size={14} />
-                  <span className="truncate">加入情绪板</span>
-                </button>
-
+              {/* Row 1: Explicit Folder Property Row */}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-[var(--text-secondary)] shrink-0">
+                  文件夹
+                </span>
                 <button
                   ref={folderBtnRef}
                   type="button"
                   title={folderPath}
+                  data-testid="inspector-folder-select-btn"
                   onClick={() => setFolderMenuOpen((v) => !v)}
-                  className="charkle-pressable win-control-elevation h-[29px] px-2 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer min-w-0"
+                  className="charkle-pressable win-control-elevation max-w-[196px] h-[28px] px-2.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer min-w-0"
                 >
-                  <Folder16Regular className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+                  {currentFolderObj ? (
+                    <CharkleFolderIcon
+                      colorHex={currentFolderObj.colorHex}
+                      customSymbol={currentFolderObj.customSymbol}
+                      size={14}
+                      isActive
+                    />
+                  ) : (
+                    <Folder16Regular className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+                  )}
                   <span className="truncate">{folderLabelFor(targetAsset.folderID)}</span>
+                  <ChevronDown12Regular className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
                 </button>
               </div>
 
+              {/* Row 2: Single-Row Core Action Strip ([加入情绪板] + [拷贝] [定位] [打开来源] + [···]) */}
               <div className="flex items-center gap-1.5">
                 <button
+                  ref={boardBtnRef}
                   type="button"
-                  title="在文件资源管理器中显示"
-                  onClick={() =>
-                    void transport.revealInExplorer(targetAsset.id).catch(() => {
-                      pushToast({ message: '无法定位本地文件', tone: 'error' });
-                    })
-                  }
-                  className="charkle-pressable win-control-elevation flex-1 min-w-0 h-[27px] px-2 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11px] font-medium text-[var(--text-primary)] inline-flex items-center justify-center gap-1 cursor-pointer"
+                  onClick={() => setBoardMenuOpen((v) => !v)}
+                  className="charkle-pressable win-control-elevation flex-1 min-w-0 h-[28px] px-2 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer"
                 >
-                  <FolderOpen16Regular className="w-3 h-3 shrink-0 text-[var(--text-secondary)]" />
-                  <span className="truncate">定位文件</span>
+                  <CharkleIcon name="moodboard" style="duotone" size={14} />
+                  <span className="truncate">加入情绪板</span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() =>
-                    void transport
-                      .copyAssetsToClipboard([targetAsset.id])
-                      .then(() =>
-                        pushToast({ message: '已拷贝到剪贴板', tone: 'success' }),
-                      )
-                      .catch((err) =>
+                <Tooltip content="拷贝文件" shortcut="Ctrl+C">
+                  <button
+                    type="button"
+                    aria-label="拷贝"
+                    onClick={() =>
+                      void transport
+                        .copyAssetsToClipboard([targetAsset.id])
+                        .then(() =>
+                          pushToast({ message: '已拷贝到剪贴板', tone: 'success' }),
+                        )
+                        .catch((err) =>
+                          pushToast({
+                            message: err instanceof Error ? err.message : '无法拷贝该素材文件',
+                            tone: 'error',
+                          }),
+                        )
+                    }
+                    className="charkle-pressable win-control-elevation w-[28px] h-[28px] rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                  >
+                    <Copy16Regular className="w-3.5 h-3.5" />
+                  </button>
+                </Tooltip>
+
+                <Tooltip content="在文件资源管理器中显示">
+                  <button
+                    type="button"
+                    aria-label="定位文件"
+                    onClick={() =>
+                      void transport.revealInExplorer(targetAsset.id).catch(() => {
+                        pushToast({ message: '无法定位本地文件', tone: 'error' });
+                      })
+                    }
+                    className="charkle-pressable win-control-elevation w-[28px] h-[28px] rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                  >
+                    <FolderOpen16Regular className="w-3.5 h-3.5" />
+                  </button>
+                </Tooltip>
+
+                {targetAsset.sourceURL && (
+                  <Tooltip content={plainBookmark ? '在默认浏览器中打开' : '打开来源网页'}>
+                    <button
+                      type="button"
+                      aria-label={plainBookmark ? '在默认浏览器中打开' : '打开来源网页'}
+                      onClick={() => {
+                        if (!targetAsset.sourceURL) return;
+                        const domain = formatBookmarkDomain(targetAsset);
+                        void transport
+                          .openExternalUrl(targetAsset.sourceURL)
+                          .then(() => {
+                            if (plainBookmark) {
+                              pushToast({
+                                message: `已在默认浏览器中打开 ${domain}`,
+                                tone: 'info',
+                              });
+                            }
+                          })
+                          .catch(() => {
+                            pushToast({ message: '无法在默认浏览器中打开链接', tone: 'error' });
+                          });
+                        if (plainBookmark) {
+                          void markAssetOpened(targetAsset.id);
+                        }
+                      }}
+                      className="charkle-pressable win-control-elevation w-[28px] h-[28px] rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <Open16Regular className="w-3.5 h-3.5" />
+                    </button>
+                  </Tooltip>
+                )}
+
+                <DropdownMenu
+                  side="bottom"
+                  align="end"
+                  trigger={
+                    <button
+                      type="button"
+                      data-testid="inspector-quick-actions-more-btn"
+                      aria-label="更多快捷操作"
+                      title="更多操作"
+                      className="charkle-pressable win-control-elevation w-[28px] h-[28px] rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <MoreHorizontal16Regular className="w-3.5 h-3.5" />
+                    </button>
+                  }
+                >
+                  <MenuItem
+                    icon={<Cut16Regular className="w-4 h-4" />}
+                    shortcut="Ctrl+X"
+                    onSelect={() =>
+                      void cutAssets([targetAsset.id]).then(() =>
                         pushToast({
-                          message: err instanceof Error ? err.message : '无法拷贝该素材文件',
-                          tone: 'error',
+                          message: '已剪切，前往目标文件夹按 Ctrl+V 移动',
+                          tone: 'info',
                         }),
                       )
-                  }
-                  className="charkle-pressable win-control-elevation h-[27px] px-2.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0"
-                >
-                  <Copy16Regular className="w-3 h-3 text-[var(--text-secondary)]" />
-                  <span>拷贝</span>
-                </button>
+                    }
+                  >
+                    剪切
+                  </MenuItem>
 
-                <button
-                  type="button"
-                  onClick={() =>
-                    void cutAssets([targetAsset.id]).then(() =>
-                      pushToast({
-                        message: '已剪切，前往目标文件夹按 Ctrl+V 移动',
-                        tone: 'info',
-                      }),
-                    )
-                  }
-                  className="charkle-pressable win-control-elevation h-[27px] px-2.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0"
-                >
-                  <Cut16Regular className="w-3 h-3 text-[var(--text-secondary)]" />
-                  <span>剪切</span>
-                </button>
+                  {canRefreshRich && (
+                    <MenuItem
+                      disabled={refreshingRichAssetId === targetAsset.id}
+                      icon={<ArrowSync16Regular className="w-4 h-4" />}
+                      onSelect={async () => {
+                        const reqAssetId = targetAsset.id;
+                        setRefreshingRichAssetId(reqAssetId);
+                        try {
+                          await refreshRichAsset(reqAssetId);
+                          setPreviewFallbackThumb(false);
+                          setPreviewLoadFailed(false);
+                          setThumbBustNonce((n) => n + 1);
+                        } catch (err) {
+                          pushToast({
+                            message: `刷新元数据失败：${err instanceof Error ? err.message : String(err)}`,
+                            tone: 'error',
+                          });
+                        } finally {
+                          setRefreshingRichAssetId((cur) => (cur === reqAssetId ? null : cur));
+                        }
+                      }}
+                    >
+                      {refreshingRichAssetId === targetAsset.id ? '刷新中…' : '刷新元数据'}
+                    </MenuItem>
+                  )}
+
+                  {hasBoundLocalVideo && (
+                    <MenuItem
+                      disabled={releasingLocalVideoId === targetAsset.id}
+                      icon={<Cloud16Regular className="w-4 h-4" />}
+                      onSelect={async () => {
+                        const reqId = targetAsset.id;
+                        setReleasingLocalVideoId(reqId);
+                        try {
+                          await releaseBookmarkLocalVideos([reqId], destination, {
+                            allowPinned: true,
+                          });
+                        } finally {
+                          setReleasingLocalVideoId((cur) => (cur === reqId ? null : cur));
+                        }
+                      }}
+                    >
+                      释放本地空间
+                    </MenuItem>
+                  )}
+
+                  <MenuSeparator />
+
+                  <MenuItem
+                    tone="danger"
+                    icon={<Delete16Regular className="w-4 h-4" />}
+                    shortcut="Del"
+                    data-testid="inspector-move-to-trash-item"
+                    onSelect={() => {
+                      const id = targetAsset.id;
+                      void updateAssets({ assetIDs: [id], isTrashed: true }, destination, {
+                        undoMessage: '已移至回收站',
+                        undoPatch: { assetIDs: [id], isTrashed: false },
+                      });
+                    }}
+                  >
+                    移至回收站
+                  </MenuItem>
+                </DropdownMenu>
               </div>
-
-              {/* Native Windows OLE drag-out handle */}
-              <span
-                role="button"
-                tabIndex={0}
-                title="按住鼠标左键拖出原文件到设计软件或资源管理器"
-                onPointerDown={(e) => {
-                  beginPointerDrag(
-                    e,
-                    {
-                      kind: 'assets',
-                      assetIds: [targetAsset.id],
-                      previewAssetId: targetAsset.id,
-                      title: targetAsset.title,
-                    },
-                    { forceOutboundOleOnDrag: true },
-                  );
-                }}
-                className="charkle-pressable win-control-elevation h-[26px] px-2.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-grab active:cursor-grabbing select-none"
-              >
-                <Share16Regular className="w-3 h-3" />
-                <span>按住拖出到其他应用</span>
-              </span>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const id = targetAsset.id;
-                  void updateAssets({ assetIDs: [id], isTrashed: true }, destination, {
-                    undoMessage: '已移至回收站',
-                    undoPatch: { assetIDs: [id], isTrashed: false },
-                  });
-                }}
-                className="charkle-pressable w-full h-[27px] px-2.5 rounded-[var(--win-radius-control)] bg-[var(--danger-soft)] hover:bg-[var(--danger)]/20 text-[var(--danger)] text-[11px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <Delete16Regular className="w-3 h-3" />
-                <span>移至回收站</span>
-              </button>
             </div>
           )}
         </InspectorSectionCard>
@@ -1434,7 +1466,10 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     }
 
     if (section === 'colorsAndTags') {
-      const swatches = targetAsset.dominantColors.slice(0, 6);
+      const swatches =
+        targetAsset.mediaKind === 'document' && !targetAsset.fileName.toLowerCase().endsWith('.swatch')
+          ? []
+          : targetAsset.dominantColors.slice(0, 6);
       return (
         <InspectorSectionCard
           key="colorsAndTags"
@@ -1448,37 +1483,29 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           <div className="flex flex-col gap-2.5">
             {swatches.length > 0 && (
               <>
-                <div className="flex flex-col gap-1.5">
-                  <span className="text-[10.5px] font-medium text-[var(--text-secondary)]">
-                    提取色板
-                  </span>
-                  <div className="flex flex-wrap gap-1.5">
-                    {swatches.map((swatch) => {
-                      const hex = swatch.hex.toUpperCase();
-                      return (
+                <div
+                  data-testid="inspector-color-strip"
+                  className="flex items-center gap-1.5 w-full"
+                >
+                  {swatches.map((swatch) => {
+                    const hex = swatch.hex.toUpperCase();
+                    return (
+                      <Tooltip key={hex} content={`${hex} · 单击复制 / 右键按此色筛选`}>
                         <button
-                          key={hex}
                           type="button"
-                          title="点击复制 HEX，右键按色彩筛选"
+                          aria-label={`复制色值 ${hex}`}
                           onClick={() => void copyText(hex, `已复制色值 ${hex}`)}
                           onContextMenu={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
                             setSwatchMenu({ hex, point: { x: e.clientX, y: e.clientY } });
                           }}
-                          className="charkle-pressable win-control-elevation inline-flex items-center gap-[5px] px-[7px] py-[4px] rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] cursor-pointer"
-                        >
-                          <span
-                            className="w-[13px] h-[13px] rounded-[3px] border border-black/15 dark:border-white/15 shrink-0"
-                            style={{ backgroundColor: hex }}
-                          />
-                          <span className="text-[10px] font-medium charkle-mono text-[var(--text-primary)]">
-                            {hex}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
+                          style={{ backgroundColor: hex }}
+                          className="charkle-pressable flex-1 min-w-0 h-[22px] rounded-[var(--win-radius-control)] border border-black/14 dark:border-white/16 hover:ring-1 hover:ring-[var(--accent)] cursor-pointer"
+                        />
+                      </Tooltip>
+                    );
+                  })}
                 </div>
                 <InspectorInnerDivider />
               </>
@@ -1727,7 +1754,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               <div className="p-2 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)]/55 flex flex-col gap-1">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[10.5px] font-semibold text-[var(--text-secondary)]">
-                    OCR 识别文字
+                    {targetAsset.mediaKind === 'document' ? '文档文本' : 'OCR 识别文字'}
                   </span>
                   <button
                     type="button"
@@ -2037,7 +2064,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         <InspectorSectionCard
           key="mediaSpecs"
           cardId="mediaSpecs"
-          title="媒体信息"
+          title={targetAsset.mediaKind === 'document' ? '文件信息' : '媒体信息'}
           icon={<Info16Regular className="w-3.5 h-3.5" />}
           trailing={
             canRefreshRich ? (
@@ -2080,7 +2107,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           <div className="flex flex-col">
             <SpecRow label="类型" value={displayTypeLabel(targetAsset)} />
 
-            {targetAsset.pixelWidth > 0 && targetAsset.pixelHeight > 0 && (
+            {hasAssetPixelDimensions(targetAsset) && (
               <>
                 <InspectorRowDivider />
                 <SpecRow
@@ -2118,22 +2145,112 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             )}
 
             <InspectorRowDivider />
-            <SpecRow
-              label="原文件状态"
-              value={
-                targetAsset.mediaKind === 'webBookmark' && hasLocalVideoOriginal(targetAsset)
-                  ? '本地视频已缓存'
-                  : targetAsset.mediaKind === 'webBookmark' &&
-                      !hasAttachedVideoFile(targetAsset) &&
-                      (isZeroDownloadVideoBookmark(targetAsset.richMetadata?.socialPost) ||
-                        targetAsset.richMetadata?.webPage?.hasVideo ||
-                        isStreamableVideoUrl(targetAsset.sourceURL))
-                    ? '仅在线书签（未下载视频）'
-                    : targetAsset.isLocalOriginalCached
-                      ? '已缓存本地'
-                      : '云端按需拉取'
+            {(() => {
+              const hasBoundVideo =
+                targetAsset.mediaKind === 'webBookmark' && hasLocalVideoOriginal(targetAsset);
+              const isOnlineOnlyVideoBookmark =
+                targetAsset.mediaKind === 'webBookmark' &&
+                !hasAttachedVideoFile(targetAsset) &&
+                (isZeroDownloadVideoBookmark(targetAsset.richMetadata?.socialPost) ||
+                  Boolean(targetAsset.richMetadata?.webPage?.hasVideo) ||
+                  isStreamableVideoUrl(targetAsset.sourceURL));
+              const storageLabel = isOnlineOnlyVideoBookmark
+                ? '仅在线书签'
+                : targetAsset.pinnedOffline
+                  ? '始终保留离线'
+                  : targetAsset.isLocalOriginalCached || hasBoundVideo
+                    ? '按需缓存'
+                    : '云端按需拉取';
+
+              if (targetAsset.isTrashed || isOnlineOnlyVideoBookmark) {
+                return <SpecRow label="本地存储" value={storageLabel} />;
               }
-            />
+
+              return (
+                <div className="flex items-center justify-between gap-2 py-[4px] text-[11px]">
+                  <span className="text-[var(--text-secondary)] shrink-0">本地存储</span>
+                  <DropdownMenu
+                    side="bottom"
+                    align="end"
+                    trigger={
+                      <button
+                        type="button"
+                        data-testid="inspector-local-storage-btn"
+                        className={[
+                          'charkle-pressable inline-flex items-center gap-1 px-1.5 py-0.5 -mr-1 rounded-[var(--win-radius-control)] font-medium cursor-pointer',
+                          targetAsset.pinnedOffline
+                            ? 'text-[var(--accent)] bg-[var(--accent-soft)]/70'
+                            : 'text-[var(--text-primary)]/90 hover:bg-[var(--win-subtle-hover)]',
+                        ].join(' ')}
+                      >
+                        <span>{storageLabel}</span>
+                        <ChevronDown12Regular className="w-2.5 h-2.5 text-[var(--text-tertiary)]" />
+                      </button>
+                    }
+                  >
+                    <MenuItem
+                      checked={targetAsset.pinnedOffline}
+                      onSelect={() => {
+                        if (targetAsset.pinnedOffline) return;
+                        void updateAssets(
+                          { assetIDs: [targetAsset.id], pinnedOffline: true },
+                          destination,
+                        ).then(() =>
+                          pushToast({
+                            message: '已设为始终保留离线',
+                            tone: 'info',
+                          }),
+                        );
+                      }}
+                    >
+                      始终保留离线
+                    </MenuItem>
+                    <MenuItem
+                      checked={!targetAsset.pinnedOffline}
+                      onSelect={() => {
+                        if (!targetAsset.pinnedOffline) return;
+                        void updateAssets(
+                          { assetIDs: [targetAsset.id], pinnedOffline: false },
+                          destination,
+                        ).then(() =>
+                          pushToast({
+                            message: '已切换为按需缓存',
+                            tone: 'info',
+                          }),
+                        );
+                      }}
+                    >
+                      按需缓存
+                    </MenuItem>
+                    {hasBoundVideo && (
+                      <>
+                        <MenuSeparator />
+                        <MenuItem
+                          tone="danger"
+                          disabled={releasingLocalVideoId === targetAsset.id}
+                          icon={<Cloud16Regular className="w-4 h-4" />}
+                          onSelect={async () => {
+                            const reqId = targetAsset.id;
+                            setReleasingLocalVideoId(reqId);
+                            try {
+                              await releaseBookmarkLocalVideos([reqId], destination, {
+                                allowPinned: true,
+                              });
+                            } finally {
+                              setReleasingLocalVideoId((cur) => (cur === reqId ? null : cur));
+                            }
+                          }}
+                        >
+                          {releasingLocalVideoId === targetAsset.id
+                            ? '正在释放空间…'
+                            : '释放本地空间'}
+                        </MenuItem>
+                      </>
+                    )}
+                  </DropdownMenu>
+                </div>
+              );
+            })()}
 
             {targetAsset.sourceURL && (
               <>
@@ -2218,7 +2335,8 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         (Boolean(webPage?.hasVideo) ||
           Boolean(webPage?.attachments?.some((a) => a.kind === 'video')) ||
           hasBoundLocalVideo ||
-          isStreamableVideoUrl(targetAsset.sourceURL));
+          isStreamableVideoUrl(targetAsset.sourceURL) ||
+          (targetAsset.richMetadata?.videoClipAnnotations?.length ?? 0) > 0);
 
       if (
         !post &&
@@ -2306,57 +2424,61 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               )}
 
               {hasBoundLocalVideo ? (
-                <div className="flex flex-col gap-1.5">
-                  <div
-                    data-testid="inspector-web-local-video-status"
-                    className="px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)]/70 text-[var(--accent)] text-[11px] font-medium inline-flex items-center gap-1.5"
-                  >
-                    <Checkmark16Regular className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">
-                      已下载本地视频（{formatBytes(targetAsset.fileSizeBytes)} ·{' '}
-                      {targetAsset.pinnedOffline ? '常驻' : '临时缓存'}）
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    data-testid="inspector-release-local-video-btn"
-                    disabled={releasingLocalVideoId === targetAsset.id}
-                    onClick={async () => {
-                      setReleasingLocalVideoId(targetAsset.id);
-                      try {
-                        await releaseBookmarkLocalVideos([targetAsset.id], destination, {
-                          allowPinned: true,
-                        });
-                      } finally {
-                        setReleasingLocalVideoId(null);
-                      }
-                    }}
-                    className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-55 cursor-pointer"
-                  >
-                    <Cloud16Regular className="w-3.5 h-3.5 shrink-0" />
-                    <span>
-                      {releasingLocalVideoId === targetAsset.id
-                        ? '正在释放空间…'
-                        : '释放本地视频空间'}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void transport.revealInExplorer(targetAsset.id).catch(() => {
-                        pushToast({ message: '无法定位本地视频文件', tone: 'error' });
-                      })
-                    }
-                    className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <FolderOpen16Regular className="w-3.5 h-3.5 shrink-0" />
-                    <span>在资源管理器中显示视频</span>
-                  </button>
-                  {primaryWebVideoAtt && (
+                <DropdownMenu
+                  side="bottom"
+                  align="start"
+                  trigger={
                     <button
                       type="button"
+                      data-testid="inspector-web-local-video-status"
+                      className="charkle-pressable w-full px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)]/70 hover:bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium inline-flex items-center justify-between gap-1.5 cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                        <Checkmark16Regular className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">
+                          {targetAsset.pinnedOffline ? '始终保留离线' : '按需缓存'}
+                          {targetAsset.fileSizeBytes > 0
+                            ? ` · ${formatBytes(targetAsset.fileSizeBytes)}`
+                            : ''}
+                        </span>
+                      </span>
+                      <ChevronDown12Regular className="w-3 h-3 shrink-0 opacity-80" />
+                    </button>
+                  }
+                >
+                  <MenuItem
+                    checked={targetAsset.pinnedOffline}
+                    onSelect={() => {
+                      if (targetAsset.pinnedOffline) return;
+                      void updateAssets(
+                        { assetIDs: [targetAsset.id], pinnedOffline: true },
+                        destination,
+                      ).then(() =>
+                        pushToast({ message: '已设为始终保留离线', tone: 'info' }),
+                      );
+                    }}
+                  >
+                    始终保留离线
+                  </MenuItem>
+                  <MenuItem
+                    checked={!targetAsset.pinnedOffline}
+                    onSelect={() => {
+                      if (!targetAsset.pinnedOffline) return;
+                      void updateAssets(
+                        { assetIDs: [targetAsset.id], pinnedOffline: false },
+                        destination,
+                      ).then(() =>
+                        pushToast({ message: '已切换为按需缓存', tone: 'info' }),
+                      );
+                    }}
+                  >
+                    按需缓存
+                  </MenuItem>
+                  {primaryWebVideoAtt && (
+                    <MenuItem
+                      icon={<ArrowDownload16Regular className="w-4 h-4" />}
                       data-testid="inspector-redownload-video-quality-btn"
-                      onClick={() =>
+                      onSelect={() =>
                         setVideoDownloadTarget({
                           asset: targetAsset,
                           attachment: primaryWebVideoAtt,
@@ -2365,13 +2487,31 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                           postNoun: '网页',
                         })
                       }
-                      className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
                     >
-                      <ArrowDownload16Regular className="w-3.5 h-3.5 shrink-0" />
-                      <span>切换清晰度 / 重新下载</span>
-                    </button>
+                      切换清晰度 / 重新下载
+                    </MenuItem>
                   )}
-                </div>
+                  <MenuSeparator />
+                  <MenuItem
+                    tone="danger"
+                    disabled={releasingLocalVideoId === targetAsset.id}
+                    icon={<Cloud16Regular className="w-4 h-4" />}
+                    data-testid="inspector-release-local-video-btn"
+                    onSelect={async () => {
+                      const reqId = targetAsset.id;
+                      setReleasingLocalVideoId(reqId);
+                      try {
+                        await releaseBookmarkLocalVideos([reqId], destination, {
+                          allowPinned: true,
+                        });
+                      } finally {
+                        setReleasingLocalVideoId((cur) => (cur === reqId ? null : cur));
+                      }
+                    }}
+                  >
+                    {releasingLocalVideoId === targetAsset.id ? '正在释放空间…' : '释放本地空间'}
+                  </MenuItem>
+                </DropdownMenu>
               ) : primaryWebVideoAtt && firstVideoIdx < 0 ? (
                 <button
                   type="button"
@@ -2656,15 +2796,11 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               </ul>
             )}
 
-            <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
-              {isStreamingVideoBookmark && hasBoundLocalVideo
-                ? '视频已下载到本地并与当前来源信息合并保存，离线可直接播放，原链接与摘要均已保留。'
-                : isVideoPlatform
-                  ? '默认仅保存封面、元信息与视频摘要；可按需下载 MP4 并直接与当前来源网站合并保存。'
-                  : isStreamingVideoBookmark
-                    ? '默认仅保存封面与作品信息，不占用本地空间；可按需下载视频并直接与当前作品合并保存。'
-                    : `可将${postNoun}里的图片提取为独立素材，视频下载后将直接与当前${postNoun}合并保存。`}
-            </p>
+            {!isStreamingVideoBookmark && (
+              <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                {`可将${postNoun}里的图片提取为独立素材，视频下载后将直接与当前${postNoun}合并保存。`}
+              </p>
+            )}
 
             {!isStreamingVideoBookmark && effectiveExtractItems.length > 1 && (
               <button
@@ -2683,57 +2819,61 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             )}
 
             {isStreamingVideoBookmark && hasBoundLocalVideo ? (
-              <div className="flex flex-col gap-1.5">
-                <div
-                  data-testid="inspector-social-local-video-status"
-                  className="px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)]/70 text-[var(--accent)] text-[11px] font-medium inline-flex items-center gap-1.5"
-                >
-                  <Checkmark16Regular className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">
-                    已下载本地视频（{formatBytes(targetAsset.fileSizeBytes)} ·{' '}
-                    {targetAsset.pinnedOffline ? '常驻' : '临时缓存'}）
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  data-testid="inspector-release-local-video-btn"
-                  disabled={releasingLocalVideoId === targetAsset.id}
-                  onClick={async () => {
-                    setReleasingLocalVideoId(targetAsset.id);
-                    try {
-                      await releaseBookmarkLocalVideos([targetAsset.id], destination, {
-                        allowPinned: true,
-                      });
-                    } finally {
-                      setReleasingLocalVideoId(null);
-                    }
-                  }}
-                  className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-55 cursor-pointer"
-                >
-                  <Cloud16Regular className="w-3.5 h-3.5 shrink-0" />
-                  <span>
-                    {releasingLocalVideoId === targetAsset.id
-                      ? '正在释放空间…'
-                      : '释放本地视频空间'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void transport.revealInExplorer(targetAsset.id).catch(() => {
-                      pushToast({ message: '无法定位本地视频文件', tone: 'error' });
-                    })
-                  }
-                  className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <FolderOpen16Regular className="w-3.5 h-3.5 shrink-0" />
-                  <span>在资源管理器中显示视频</span>
-                </button>
-                {effectiveExtractItems[0] && (
+              <DropdownMenu
+                side="bottom"
+                align="start"
+                trigger={
                   <button
                     type="button"
+                    data-testid="inspector-social-local-video-status"
+                    className="charkle-pressable w-full px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)]/70 hover:bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium inline-flex items-center justify-between gap-1.5 cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                      <Checkmark16Regular className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">
+                        {targetAsset.pinnedOffline ? '始终保留离线' : '按需缓存'}
+                        {targetAsset.fileSizeBytes > 0
+                          ? ` · ${formatBytes(targetAsset.fileSizeBytes)}`
+                          : ''}
+                      </span>
+                    </span>
+                    <ChevronDown12Regular className="w-3 h-3 shrink-0 opacity-80" />
+                  </button>
+                }
+              >
+                <MenuItem
+                  checked={targetAsset.pinnedOffline}
+                  onSelect={() => {
+                    if (targetAsset.pinnedOffline) return;
+                    void updateAssets(
+                      { assetIDs: [targetAsset.id], pinnedOffline: true },
+                      destination,
+                    ).then(() =>
+                      pushToast({ message: '已设为始终保留离线', tone: 'info' }),
+                    );
+                  }}
+                >
+                  始终保留离线
+                </MenuItem>
+                <MenuItem
+                  checked={!targetAsset.pinnedOffline}
+                  onSelect={() => {
+                    if (!targetAsset.pinnedOffline) return;
+                    void updateAssets(
+                      { assetIDs: [targetAsset.id], pinnedOffline: false },
+                      destination,
+                    ).then(() =>
+                      pushToast({ message: '已切换为按需缓存', tone: 'info' }),
+                    );
+                  }}
+                >
+                  按需缓存
+                </MenuItem>
+                {effectiveExtractItems[0] && (
+                  <MenuItem
+                    icon={<ArrowDownload16Regular className="w-4 h-4" />}
                     data-testid="inspector-redownload-video-quality-btn"
-                    onClick={() =>
+                    onSelect={() =>
                       setVideoDownloadTarget({
                         asset: targetAsset,
                         attachment: effectiveExtractItems[0],
@@ -2742,18 +2882,42 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                         postNoun,
                       })
                     }
-                    className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
                   >
-                    <ArrowDownload16Regular className="w-3.5 h-3.5 shrink-0" />
-                    <span>切换清晰度 / 重新下载</span>
-                  </button>
+                    切换清晰度 / 重新下载
+                  </MenuItem>
                 )}
-              </div>
+                <MenuSeparator />
+                <MenuItem
+                  tone="danger"
+                  disabled={releasingLocalVideoId === targetAsset.id}
+                  icon={<Cloud16Regular className="w-4 h-4" />}
+                  data-testid="inspector-release-local-video-btn"
+                  onSelect={async () => {
+                    const reqId = targetAsset.id;
+                    setReleasingLocalVideoId(reqId);
+                    try {
+                      await releaseBookmarkLocalVideos([reqId], destination, {
+                        allowPinned: true,
+                      });
+                    } finally {
+                      setReleasingLocalVideoId((cur) => (cur === reqId ? null : cur));
+                    }
+                  }}
+                >
+                  {releasingLocalVideoId === targetAsset.id ? '正在释放空间…' : '释放本地空间'}
+                </MenuItem>
+              </DropdownMenu>
             ) : (
-              effectiveExtractItems.map((att, idx) => {
+              (() => {
+                const firstSocialVideoIdx = effectiveExtractItems.findIndex(
+                  (item) => item.kind === 'video',
+                );
+                return effectiveExtractItems.map((att, idx) => {
                 const isVideoLike = att.kind === 'video' || att.kind === 'gif';
                 const isPrimaryBoundVideo =
-                  hasBoundLocalVideo && att.kind === 'video' && idx === 0;
+                  hasBoundLocalVideo &&
+                  att.kind === 'video' &&
+                  (firstSocialVideoIdx >= 0 ? idx === firstSocialVideoIdx : idx === 0);
                 const kindText =
                   att.kind === 'video' ? '视频' : att.kind === 'gif' ? '动图' : '图片';
                 const key = `${att.id}-${idx}`;
@@ -2761,53 +2925,61 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
 
                 if (isPrimaryBoundVideo) {
                   return (
-                    <div key={key} className="flex flex-col gap-1.5">
-                      <div className="px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)]/70 text-[var(--accent)] text-[11px] font-medium inline-flex items-center gap-1.5">
-                        <Checkmark16Regular className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">
-                          已合并本地视频（{formatBytes(targetAsset.fileSizeBytes)} ·{' '}
-                          {targetAsset.pinnedOffline ? '常驻' : '临时缓存'}）
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        data-testid="inspector-release-local-video-btn"
-                        disabled={releasingLocalVideoId === targetAsset.id}
-                        onClick={async () => {
-                          setReleasingLocalVideoId(targetAsset.id);
-                          try {
-                            await releaseBookmarkLocalVideos([targetAsset.id], destination, {
-                              allowPinned: true,
-                            });
-                          } finally {
-                            setReleasingLocalVideoId(null);
-                          }
+                    <DropdownMenu
+                      key={key}
+                      side="bottom"
+                      align="start"
+                      trigger={
+                        <button
+                          type="button"
+                          data-testid="inspector-social-local-video-status"
+                          className="charkle-pressable w-full px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)]/70 hover:bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium inline-flex items-center justify-between gap-1.5 cursor-pointer"
+                        >
+                          <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                            <Checkmark16Regular className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">
+                              {targetAsset.pinnedOffline ? '始终保留离线' : '按需缓存'}
+                              {targetAsset.fileSizeBytes > 0
+                                ? ` · ${formatBytes(targetAsset.fileSizeBytes)}`
+                                : ''}
+                            </span>
+                          </span>
+                          <ChevronDown12Regular className="w-3 h-3 shrink-0 opacity-80" />
+                        </button>
+                      }
+                    >
+                      <MenuItem
+                        checked={targetAsset.pinnedOffline}
+                        onSelect={() => {
+                          if (targetAsset.pinnedOffline) return;
+                          void updateAssets(
+                            { assetIDs: [targetAsset.id], pinnedOffline: true },
+                            destination,
+                          ).then(() =>
+                            pushToast({ message: '已设为始终保留离线', tone: 'info' }),
+                          );
                         }}
-                        className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-55 cursor-pointer"
                       >
-                        <Cloud16Regular className="w-3.5 h-3.5 shrink-0" />
-                        <span>
-                          {releasingLocalVideoId === targetAsset.id
-                            ? '正在释放空间…'
-                            : '释放本地视频空间'}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void transport.revealInExplorer(targetAsset.id).catch(() => {
-                            pushToast({ message: '无法定位本地视频文件', tone: 'error' });
-                          })
-                        }
-                        className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                        始终保留离线
+                      </MenuItem>
+                      <MenuItem
+                        checked={!targetAsset.pinnedOffline}
+                        onSelect={() => {
+                          if (!targetAsset.pinnedOffline) return;
+                          void updateAssets(
+                            { assetIDs: [targetAsset.id], pinnedOffline: false },
+                            destination,
+                          ).then(() =>
+                            pushToast({ message: '已切换为按需缓存', tone: 'info' }),
+                          );
+                        }}
                       >
-                        <FolderOpen16Regular className="w-3.5 h-3.5 shrink-0" />
-                        <span>在资源管理器中显示视频</span>
-                      </button>
-                      <button
-                        type="button"
+                        按需缓存
+                      </MenuItem>
+                      <MenuItem
+                        icon={<ArrowDownload16Regular className="w-4 h-4" />}
                         data-testid="inspector-redownload-video-quality-btn"
-                        onClick={() =>
+                        onSelect={() =>
                           setVideoDownloadTarget({
                             asset: targetAsset,
                             attachment: att,
@@ -2816,12 +2988,30 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                             postNoun,
                           })
                         }
-                        className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
                       >
-                        <ArrowDownload16Regular className="w-3.5 h-3.5 shrink-0" />
-                        <span>切换清晰度 / 重新下载</span>
-                      </button>
-                    </div>
+                        切换清晰度 / 重新下载
+                      </MenuItem>
+                      <MenuSeparator />
+                      <MenuItem
+                        tone="danger"
+                        disabled={releasingLocalVideoId === targetAsset.id}
+                        icon={<Cloud16Regular className="w-4 h-4" />}
+                        data-testid="inspector-release-local-video-btn"
+                        onSelect={async () => {
+                          const reqId = targetAsset.id;
+                          setReleasingLocalVideoId(reqId);
+                          try {
+                            await releaseBookmarkLocalVideos([reqId], destination, {
+                              allowPinned: true,
+                            });
+                          } finally {
+                            setReleasingLocalVideoId((cur) => (cur === reqId ? null : cur));
+                          }
+                        }}
+                      >
+                        {releasingLocalVideoId === targetAsset.id ? '正在释放空间…' : '释放本地空间'}
+                      </MenuItem>
+                    </DropdownMenu>
                   );
                 }
 
@@ -2881,7 +3071,8 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     </span>
                   </button>
                 );
-              })
+              });
+              })()
             )}
 
             {renderClipAnnotationsSummary(targetAsset)}
@@ -3409,7 +3600,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         ) : (
           /* Tab 1: Reorderable Single Asset Info Cards (9 macOS InspectorInfoSection cards) */
           asset && (
-            <div className="flex flex-col gap-2.5 pb-2 charkle-pane-fade">
+            <div className="flex flex-col pb-2 charkle-pane-fade">
               {visibleSections.map((section) => renderSingleAssetCard(section, asset))}
 
               {isOrderCustomized && (
@@ -3419,7 +3610,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     resetInspectorCardOrder();
                     pushToast({ message: '已恢复信息栏默认排序', tone: 'info', durationMs: 2200 });
                   }}
-                  className="charkle-pressable mx-auto mt-0.5 inline-flex items-center gap-1 px-2.5 py-[5px] rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)]/80 hover:bg-[var(--bg-subtle)] text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="charkle-pressable mx-auto mt-2 inline-flex items-center gap-1 px-2.5 py-[5px] rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)]/80 hover:bg-[var(--bg-subtle)] text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
                   <ArrowReset20Regular className="w-3 h-3" />
                   <span>恢复信息栏默认排序</span>

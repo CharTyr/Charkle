@@ -95,7 +95,7 @@ function resetAllStores() {
     surfaceState: null,
     sidebarOpen: true,
     sidebarCollapsed: false,
-    sidebarSearchFocusNonce: 0,
+    searchFocusNonce: 0,
     inspectorOpen: true,
     inspectorTab: 'info',
     inspectorCardOrder: [...DEFAULT_INSPECTOR_CARD_ORDER],
@@ -184,7 +184,7 @@ describe('Fluent 2 Desktop Redesign Architecture & Regressions', () => {
   // 1. Single-Entry Uniqueness across <App /> Shell (§3.3)
   // -------------------------------------------------------------------------
 
-  it('enforces single-entry uniqueness for main search (Sidebar), Inspector toggle (Titlebar), and Settings/Sync (Sidebar footer)', async () => {
+  it('keeps search, inspector, and settings in the titlebar and sync in the workspace footer', async () => {
     render(<App />);
 
     await waitFor(() => {
@@ -193,14 +193,14 @@ describe('Fluent 2 Desktop Redesign Architecture & Regressions', () => {
 
     const sidebar = screen.getByRole('complementary', { name: '主导航侧边栏' });
     const titlebar = document.querySelector<HTMLElement>('header.charkle-mica-titlebar')!;
+    const statusBar = screen.getByRole('contentinfo', { name: '工作区状态栏' });
     const galleryStage = screen.getByTestId('gallery-stage');
     expect(titlebar).not.toBeNull();
 
-    // Exactly 1 main search input (`aria-label="搜索素材"`), housed inside Sidebar only
     const searchInputs = screen.getAllByRole('textbox', { name: '搜索素材' });
     expect(searchInputs).toHaveLength(1);
-    expect(sidebar.contains(searchInputs[0])).toBe(true);
-    expect(titlebar.contains(searchInputs[0])).toBe(false);
+    expect(sidebar.contains(searchInputs[0])).toBe(false);
+    expect(titlebar.contains(searchInputs[0])).toBe(true);
     expect(galleryStage.contains(searchInputs[0])).toBe(false);
 
     // Exactly 1 Inspector toggle button, housed inside the slim right-column Titlebar only
@@ -209,24 +209,51 @@ describe('Fluent 2 Desktop Redesign Architecture & Regressions', () => {
     expect(titlebar.contains(inspectorToggles[0])).toBe(true);
     expect(galleryStage.contains(inspectorToggles[0])).toBe(false);
 
-    // Exactly 1 Settings entry (`aria-label="打开设置中心"`), housed inside Sidebar footer only
     const settingsBtns = screen.getAllByRole('button', { name: '打开设置中心' });
     expect(settingsBtns).toHaveLength(1);
-    expect(sidebar.contains(settingsBtns[0])).toBe(true);
-    expect(titlebar.contains(settingsBtns[0])).toBe(false);
+    expect(titlebar.contains(settingsBtns[0])).toBe(true);
 
-    // Sync status row also lives in Sidebar footer (never duplicated in Titlebar)
     const syncBtns = screen.getAllByRole('button', { name: '同步状态' });
     expect(syncBtns).toHaveLength(1);
-    expect(sidebar.contains(syncBtns[0])).toBe(true);
-    expect(titlebar.contains(syncBtns[0])).toBe(false);
+    expect(statusBar.contains(syncBtns[0])).toBe(true);
+    expect(within(statusBar).getByText(/\d+ 项素材/)).toBeInTheDocument();
+
+    fireEvent.click(syncBtns[0]);
+    expect(await screen.findByText('本地待传队列')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '配置云端同步…' }));
+    expect(useCoordinatorStore.getState().settingsTab).toBe('sync');
+    act(() => useCoordinatorStore.getState().closeSettings());
+
+    // Streamlined Sidebar, Titlebar, Gallery Header & Inspector contracts:
+    expect(screen.getByTestId('sidebar-capture-split-btn')).toHaveTextContent('采集 / 导入');
+    expect(within(titlebar).getByRole('button', { name: '打开命令面板' })).toHaveTextContent('Ctrl+J');
+    expect(within(sidebar).getByText('探索与情绪板')).toBeInTheDocument();
+    expect(within(sidebar).queryByText('灵感发现')).toBeNull();
+    expect(within(sidebar).getByText('智能文件夹')).toBeInTheDocument();
+    act(() => {
+      useLibraryStore.setState({ smartFolders: [] });
+    });
+    expect(within(sidebar).queryByText('智能文件夹')).toBeNull();
+    expect(within(sidebar).queryByText('定义规则自动归集素材')).toBeNull();
+    // <= 10 tags render flat without secondary "最近常用" / "高频标签" subheadings
+    expect(within(sidebar).queryByText('最近常用')).toBeNull();
+    expect(within(sidebar).queryByText('高频标签')).toBeNull();
+
+    // 2. Titlebar drops low-frequency theme cycle icon (relocated to Settings & Ctrl+J command palette)
+    expect(within(titlebar).queryByRole('button', { name: /主题/ })).toBeNull();
+
+    // 3. Gallery header toolbar consolidates to 3 controls ([筛选] [排序] [视图 ▾]), dropping duplicate moodboard button
+    const stickyHeader = screen.getByTestId('gallery-sticky-header');
+    expect(within(stickyHeader).getByRole('button', { name: '筛选' })).toBeInTheDocument();
+    expect(within(stickyHeader).getByTestId('gallery-view-menu-btn')).toHaveTextContent('视图');
+    expect(within(stickyHeader).queryByRole('button', { name: '快速生成情绪板' })).toBeNull();
   });
 
   // -------------------------------------------------------------------------
-  // 2. Ctrl+F (Sidebar Search + Auto-Expand from 64px Rail) vs Ctrl+J (0ms Jump)
+  // 2. Ctrl+F workspace search and Ctrl+J command palette
   // -------------------------------------------------------------------------
 
-  it('focuses Sidebar search on Ctrl+F (expanding from 64px rail) while Ctrl+J opens JumpAnywhereModal instantaneously', async () => {
+  it('focuses titlebar search on Ctrl+F with the rail collapsed and still opens the command palette on Ctrl+J', async () => {
     useCoordinatorStore.setState({ sidebarCollapsed: true });
     render(<App />);
 
@@ -234,26 +261,18 @@ describe('Fluent 2 Desktop Redesign Architecture & Regressions', () => {
       expect(screen.getByTestId('gallery-stage')).toBeInTheDocument();
     });
 
-    // Starts collapsed as 76px icon rail with compact search icon button
     const collapsedAside = screen.getByRole('complementary', { name: '主导航侧边栏' });
     expect(collapsedAside).toHaveAttribute('data-collapsed', 'true');
     expect(screen.getByTestId('sidebar-slot').style.width).toBe('76px');
-    expect(screen.queryByRole('textbox', { name: '搜索素材' })).toBeNull();
+    const searchInput = screen.getByRole('textbox', { name: '搜索素材' });
 
-    // Ctrl+F automatically expands the Sidebar and focuses the single search input
     fireEvent.keyDown(window, { key: 'f', ctrlKey: true });
 
-    await waitFor(() => {
-      expect(useCoordinatorStore.getState().sidebarCollapsed).toBe(false);
-      const searchInput = screen.getByRole('textbox', { name: '搜索素材' });
-      expect(document.activeElement).toBe(searchInput);
-    });
-    const expandedAside = screen.getByRole('complementary', { name: '主导航侧边栏' });
-    expect(expandedAside).toHaveAttribute('data-collapsed', 'false');
-    expect(screen.getByTestId('sidebar-slot').style.width).toBe('232px');
+    await waitFor(() => expect(searchInput).toHaveFocus());
+    expect(collapsedAside).toHaveAttribute('data-collapsed', 'true');
+    expect(screen.getByTestId('sidebar-slot').style.width).toBe('76px');
 
-    // Blur search input and verify Ctrl+J opens JumpAnywhereModal instantaneously
-    (document.activeElement as HTMLElement | null)?.blur?.();
+    searchInput.blur();
     fireEvent.keyDown(window, { key: 'j', ctrlKey: true });
 
     expect(useCoordinatorStore.getState().jumpOpen).toBe(true);
@@ -261,10 +280,9 @@ describe('Fluent 2 Desktop Redesign Architecture & Regressions', () => {
     expect(jumpModal).toBeInTheDocument();
     expect(jumpModal.className).toContain('win-acrylic');
 
-    // Ctrl+F while Jump modal is open must NOT steal focus or fire sidebar search focus
-    const prevNonce = useCoordinatorStore.getState().sidebarSearchFocusNonce;
+    const prevNonce = useCoordinatorStore.getState().searchFocusNonce;
     fireEvent.keyDown(window, { key: 'f', ctrlKey: true });
-    expect(useCoordinatorStore.getState().sidebarSearchFocusNonce).toBe(prevNonce);
+    expect(useCoordinatorStore.getState().searchFocusNonce).toBe(prevNonce);
 
     // Escape closes JumpAnywhereModal cleanly
     fireEvent.keyDown(window, { key: 'Escape' });
@@ -313,7 +331,7 @@ describe('Fluent 2 Desktop Redesign Architecture & Regressions', () => {
     expect(useCoordinatorStore.getState().accentSource).toBe('studio');
     expect(document.documentElement.style.getPropertyValue('--accent')).toBe('#2A60E0');
 
-    // Open Settings via single Sidebar button and toggle "跟随 Windows 系统强调色"
+    // Open settings from the titlebar and toggle "跟随 Windows 系统强调色"
     fireEvent.click(screen.getByRole('button', { name: '打开设置中心' }));
     const accentSection = await screen.findByTestId('settings-accent-controls');
     expect(within(accentSection).getByTestId('settings-accent-swatch').textContent).toContain(

@@ -3,26 +3,25 @@ import {
   Add16Regular,
   Add20Regular,
   ArrowSort16Regular,
-  ArrowSync16Regular,
   ChevronDown12Regular,
   ClipboardPaste16Regular,
-  CloudSync16Regular,
   Delete16Regular,
   Dismiss12Regular,
+  DocumentCopy16Regular,
   Edit16Regular,
+  FolderAdd16Regular,
+  FolderArrowUp16Regular,
   FolderOpen16Regular,
   MoreHorizontal16Regular,
   Options16Regular,
   PanelLeftContract20Regular,
   PanelLeftExpand20Regular,
   Pin12Regular,
+  Screenshot16Regular,
   Search16Regular,
-  Search20Regular,
-  Sparkle16Regular,
 } from '@fluentui/react-icons';
 import { getTransport } from '../../api/transport';
 import {
-  Button,
   CharkleBrandMark,
   CharkleFolderIcon,
   CharkleIcon,
@@ -45,15 +44,8 @@ import {
   useCoordinatorStore,
   useLibraryStore,
   useMoodboardStore,
-  useSyncAIStore,
 } from '../../stores';
-import {
-  wireDateToMs,
-  type DriveTransportMode,
-  type SidebarDestination,
-  type SmartFolderRecord,
-  type SyncStatus,
-} from '../../types/domain';
+import type { SidebarDestination, SmartFolderRecord } from '../../types/domain';
 import { useDndStore } from '../dnd/dndStore';
 import { registerPointerDragHandlers } from '../dnd/PointerDragContext';
 import { runMaterialPackageImport } from '../import/materialPackageImport';
@@ -65,75 +57,6 @@ function isDestEqual(a: SidebarDestination, b: SidebarDestination): boolean {
   if ('id' in a && 'id' in b) return a.id === b.id;
   if ('name' in a && 'name' in b) return a.name === b.name;
   return true;
-}
-
-function formatRelativeSyncTime(value: SyncStatus['lastSyncedAt']): string {
-  const ms = wireDateToMs(value);
-  if (!ms) return '尚未同步';
-  const elapsedSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (elapsedSec < 15) return '刚刚';
-  if (elapsedSec < 60) return `${elapsedSec} 秒前`;
-  if (elapsedSec < 3600) return `${Math.floor(elapsedSec / 60)} 分钟前`;
-  if (elapsedSec < 86400) return `${Math.floor(elapsedSec / 3600)} 小时前`;
-  const d = new Date(ms);
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mi = String(d.getMinutes()).padStart(2, '0');
-  return `${mm}-${dd} ${hh}:${mi}`;
-}
-
-function syncModeLabel(mode: DriveTransportMode | undefined): string {
-  switch (mode) {
-    case 'directAPIWithGDirect':
-      return 'Google Drive';
-    case 'iCloudDrive':
-      return 'iCloud Drive';
-    case 'webDAV':
-      return 'WebDAV';
-    case 'gdirectMount':
-      return 'Drive 挂载';
-    default:
-      return '本地保存';
-  }
-}
-
-function syncPhaseLabel(
-  status: SyncStatus | null,
-  syncing: boolean,
-  mode?: DriveTransportMode,
-): string {
-  const resolvedMode = mode ?? status?.activeMode ?? 'localOnly';
-  const enabledBackendCount =
-    status?.backendStatuses?.filter((b) => b.isEnabled).length ?? 0;
-  if (!status) {
-    if (syncing) return '同步中…';
-    return resolvedMode === 'localOnly'
-      ? '本地保存'
-      : `${syncModeLabel(resolvedMode)} · 已同步`;
-  }
-  const pctSuffix =
-    status.progressFraction != null ? ` ${Math.round(status.progressFraction * 100)}%` : '';
-  if (status.phase === 'scanning') return `扫描中${pctSuffix}`;
-  if (status.phase === 'merging') return `整理中${pctSuffix}`;
-  if (typeof status.phase === 'object') {
-    if ('uploading' in status.phase) {
-      const { completed, total } = status.phase.uploading;
-      return total > 0 ? `上传 ${completed}/${total}` : `上传中${pctSuffix}`;
-    }
-    if ('downloading' in status.phase) {
-      const { completed, total } = status.phase.downloading;
-      return total > 0 ? `拉取 ${completed}/${total}` : `拉取中${pctSuffix}`;
-    }
-    if ('error' in status.phase) return '同步异常';
-  }
-  if (syncing) return '同步中…';
-  const base =
-    enabledBackendCount > 1
-      ? `多后端同步（${enabledBackendCount}）`
-      : syncModeLabel(resolvedMode);
-  if (enabledBackendCount <= 1 && resolvedMode === 'localOnly') return base;
-  return status.pendingOpCount > 0 ? `${base} · 待传 ${status.pendingOpCount}` : `${base} · 已同步`;
 }
 
 const SidebarSelectionIndicator: React.FC = () => (
@@ -181,7 +104,7 @@ const NavRow: React.FC<{
       'charkle-pressable relative w-full flex items-center gap-2.5 px-2.5 h-[34px] rounded-[var(--win-radius-control)] text-[13px] leading-[18px] cursor-pointer text-left',
       'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]',
       active
-        ? 'bg-[var(--win-subtle-active)] text-[var(--text-primary)] font-medium'
+        ? 'bg-[var(--win-workspace-nav-selected)] text-[var(--text-primary)] font-medium'
         : 'text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)]',
       dropHighlight ? 'ring-2 ring-[var(--accent)] bg-[var(--accent-soft)]' : '',
     ].join(' ')}
@@ -224,11 +147,7 @@ export const SidebarView: React.FC = () => {
   const setDestination = useCoordinatorStore((s) => s.setDestination);
   const sidebarCollapsed = useCoordinatorStore((s) => s.sidebarCollapsed);
   const toggleSidebarCollapsed = useCoordinatorStore((s) => s.toggleSidebarCollapsed);
-  const sidebarSearchFocusNonce = useCoordinatorStore((s) => s.sidebarSearchFocusNonce);
-  const requestSidebarSearchFocus = useCoordinatorStore((s) => s.requestSidebarSearchFocus);
   const surfaceState = useCoordinatorStore((s) => s.surfaceState);
-  const settingsOpen = useCoordinatorStore((s) => s.settingsOpen);
-  const openSettings = useCoordinatorStore((s) => s.openSettings);
   const setCaptureOpen = useCoordinatorStore((s) => s.setCaptureOpen);
   const openMoodboardGenerator = useCoordinatorStore((s) => s.openMoodboardGenerator);
   const openDeduplication = useCoordinatorStore((s) => s.openDeduplication);
@@ -242,8 +161,7 @@ export const SidebarView: React.FC = () => {
   const tagCounts = useLibraryStore((s) => s.tagCounts);
   const inboxCount = useLibraryStore((s) => s.inboxCount);
   const cutAssetIds = useLibraryStore((s) => s.cutAssetIds);
-  const criteria = useLibraryStore((s) => s.criteria);
-  const setCriteria = useLibraryStore((s) => s.setCriteria);
+  const ingestFiles = useLibraryStore((s) => s.ingestFiles);
   const recentlyTouchedTags = useLibraryStore((s) => s.recentlyTouchedTags);
   const tagUsageFrequency = useLibraryStore((s) => s.tagUsageFrequency);
   const recordTouchedTags = useLibraryStore((s) => s.recordTouchedTags);
@@ -261,17 +179,9 @@ export const SidebarView: React.FC = () => {
   const setBoardPinnedOffline = useMoodboardStore((s) => s.setBoardPinnedOffline);
   const deleteBoard = useMoodboardStore((s) => s.deleteBoard);
 
-  const syncConfig = useSyncAIStore((s) => s.syncConfig);
-  const syncStatus = useSyncAIStore((s) => s.syncStatus);
-  const syncing = useSyncAIStore((s) => s.syncing);
-  const syncNow = useSyncAIStore((s) => s.syncNow);
-  const refreshSyncAndCache = useSyncAIStore((s) => s.refreshSyncAndCache);
-
   const pointerTarget = useDndStore((s) => s.pointerTarget);
   const osFileDrop = useDndStore((s) => s.osFileDrop);
 
-  const [searchDraft, setSearchDraft] = useState(criteria.searchQuery);
-  const [syncPopoverOpen, setSyncPopoverOpen] = useState(false);
   const [creatingRootFolder, setCreatingRootFolder] = useState(false);
   const [rootFolderName, setRootFolderName] = useState('');
   const [folderSortMenuOpen, setFolderSortMenuOpen] = useState(false);
@@ -294,26 +204,11 @@ export const SidebarView: React.FC = () => {
     point: { x: number; y: number };
   } | null>(null);
 
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const lastSearchFocusNonceRef = useRef(0);
   const folderSortBtnRef = useRef<HTMLButtonElement | null>(null);
   const smartDeleteAnchorRef = useRef<HTMLButtonElement | null>(null);
   const allTagsBtnRef = useRef<HTMLButtonElement | null>(null);
   const collapsedTagsBtnRef = useRef<HTMLButtonElement | null>(null);
-  const syncBtnRef = useRef<HTMLButtonElement | null>(null);
-  const collapsedSyncBtnRef = useRef<HTMLButtonElement | null>(null);
   const rootCreateSettledRef = useRef(false);
-
-  const isMoodboardView =
-    destination.type === 'moodboardsHome' || destination.type === 'moodboard';
-  const effectiveSearchDestination: SidebarDestination = isMoodboardView
-    ? { type: 'allItems' }
-    : destination;
-
-  // Keep search input synchronized with external criteria resets
-  useEffect(() => {
-    setSearchDraft(criteria.searchQuery);
-  }, [criteria.searchQuery]);
 
   // Register folder asset drop handler at SidebarView level so it stays active even when
   // the sidebar is collapsed to the 64px icon rail (where FolderTree is not mounted).
@@ -331,51 +226,6 @@ export const SidebarView: React.FC = () => {
       },
     });
   }, []);
-
-  // 120ms debounced unified instant + hybrid search (single search bar, zero mode switching)
-  useEffect(() => {
-    if (searchDraft === criteria.searchQuery) return;
-    const timer = window.setTimeout(() => {
-      const trimmed = searchDraft.trim();
-      if (isMoodboardView && trimmed.length > 0) {
-        setDestination({ type: 'allItems' }, { preserveSearch: true });
-      }
-      void setCriteria({ searchQuery: searchDraft }, effectiveSearchDestination);
-    }, 120);
-    return () => window.clearTimeout(timer);
-  }, [
-    searchDraft,
-    criteria.searchQuery,
-    isMoodboardView,
-    effectiveSearchDestination,
-    setCriteria,
-    setDestination,
-  ]);
-
-  // Focus & select the single global search input on Ctrl+F or collapsed rail search click
-  useEffect(() => {
-    if (
-      sidebarSearchFocusNonce === 0 ||
-      sidebarSearchFocusNonce === lastSearchFocusNonceRef.current ||
-      sidebarCollapsed
-    ) {
-      return;
-    }
-    lastSearchFocusNonceRef.current = sidebarSearchFocusNonce;
-    const raf = window.requestAnimationFrame(() => {
-      searchInputRef.current?.focus();
-      searchInputRef.current?.select();
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [sidebarSearchFocusNonce, sidebarCollapsed]);
-
-  const commitSearchImmediately = () => {
-    const trimmed = searchDraft.trim();
-    if (isMoodboardView && trimmed.length > 0) {
-      setDestination({ type: 'allItems' });
-    }
-    void setCriteria({ searchQuery: searchDraft }, effectiveSearchDestination);
-  };
 
   const totalNonTrashedCount = useMemo(
     () => allAssets.filter((a) => !a.isTrashed).length,
@@ -446,29 +296,6 @@ export const SidebarView: React.FC = () => {
       : osFileDrop.active && osFileDrop.target?.kind === 'board'
         ? osFileDrop.target.id
         : null;
-
-  const activeMode = syncConfig?.mode ?? syncStatus?.activeMode ?? 'localOnly';
-  const syncBusy =
-    syncing ||
-    (syncStatus != null &&
-      syncStatus.phase !== 'idle' &&
-      !(typeof syncStatus.phase === 'object' && 'error' in syncStatus.phase));
-  const syncError =
-    syncStatus != null && typeof syncStatus.phase === 'object' && 'error' in syncStatus.phase;
-  const syncDotClass = syncError
-    ? 'bg-[var(--danger)]'
-    : syncBusy || (syncStatus?.pendingOpCount ?? 0) > 0
-      ? 'bg-[var(--warning)]'
-      : activeMode === 'localOnly'
-        ? 'bg-[var(--text-tertiary)]'
-        : 'bg-[var(--success)]';
-  const syncSummaryText = syncPhaseLabel(syncStatus, syncing, activeMode);
-
-  const handleToggleSyncPopover = () => {
-    const next = !syncPopoverOpen;
-    setSyncPopoverOpen(next);
-    if (next) void refreshSyncAndCache();
-  };
 
   const handleHeaderDoubleClick = (e: React.MouseEvent) => {
     if ((e.target as HTMLElement).closest('button, input, [data-tauri-drag-region="false"]')) {
@@ -610,122 +437,6 @@ export const SidebarView: React.FC = () => {
     </div>
   );
 
-  const renderSyncPopover = () => (
-    <Popover
-      open={syncPopoverOpen}
-      onOpenChange={setSyncPopoverOpen}
-      anchorEl={sidebarCollapsed ? collapsedSyncBtnRef.current : syncBtnRef.current}
-      placement={sidebarCollapsed ? 'right-start' : 'top-start'}
-      className="w-[296px] p-3.5"
-    >
-      <div className="flex flex-col gap-3 text-[12px]">
-        <div className="flex items-center gap-2.5">
-          {syncBusy ? (
-            <ArrowSync16Regular className="w-4 h-4 animate-spin motion-reduce:animate-none text-[var(--accent)] shrink-0" />
-          ) : (
-            <span className={`h-2 w-2 rounded-full shrink-0 ${syncDotClass}`} />
-          )}
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5">
-              <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
-                {activeMode === 'localOnly'
-                  ? '本地存储模式'
-                  : syncBusy
-                    ? syncSummaryText
-                    : (syncStatus?.pendingOpCount ?? 0) > 0
-                      ? `有 ${syncStatus?.pendingOpCount} 项待同步`
-                      : '云端存储已连接'}
-              </span>
-              {syncBusy && syncStatus?.progressFraction != null && (
-                <span className="text-[11px] font-semibold charkle-mono charkle-tabular text-[var(--accent)]">
-                  {Math.round(syncStatus.progressFraction * 100)}%
-                </span>
-              )}
-            </div>
-            <div className="text-[11px] text-[var(--text-secondary)] truncate">
-              {syncModeLabel(activeMode)}
-            </div>
-          </div>
-        </div>
-
-        {syncBusy && (
-          <div className="flex flex-col gap-1.5">
-            <div className="h-1.5 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
-              <div
-                className="h-full bg-[var(--accent)] rounded-full transition-transform duration-150 origin-left"
-                style={{
-                  transform: `scaleX(${Math.max(0.08, Math.min(1, syncStatus?.progressFraction ?? 0.35))})`,
-                }}
-              />
-            </div>
-            {syncStatus?.currentDetail && (
-              <div className="text-[11px] text-[var(--text-secondary)] truncate">
-                {syncStatus.currentDetail}
-              </div>
-            )}
-          </div>
-        )}
-
-        {!syncBusy && syncStatus?.lastError && (
-          <div className="p-2.5 rounded-[var(--win-radius-control)] bg-[var(--danger-soft)] text-[11.5px] text-[var(--danger)] leading-relaxed charkle-wrap-safe">
-            {syncStatus.lastError}
-          </div>
-        )}
-
-        <div className="p-2.5 rounded-[var(--win-radius-card)] bg-[var(--win-layer-default)] border border-[var(--win-stroke-card)] flex flex-col gap-1.5 text-[12px]">
-          <div className="flex items-center justify-between">
-            <span className="text-[var(--text-secondary)]">上次同步</span>
-            <span className="font-medium text-[var(--text-primary)] charkle-tabular">
-              {activeMode === 'localOnly'
-                ? '仅本地保存'
-                : formatRelativeSyncTime(syncStatus?.lastSyncedAt)}
-            </span>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-[var(--text-secondary)]">本地待传队列</span>
-            <span
-              className={[
-                'font-medium charkle-tabular',
-                (syncStatus?.pendingOpCount ?? 0) > 0
-                  ? 'text-[var(--warning)]'
-                  : 'text-[var(--text-secondary)]',
-              ].join(' ')}
-            >
-              {(syncStatus?.pendingOpCount ?? 0) > 0
-                ? `${syncStatus?.pendingOpCount} 项`
-                : '已清空'}
-            </span>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2">
-          {activeMode !== 'localOnly' && (
-            <Button
-              variant="accent"
-              size="xs"
-              disabled={syncBusy}
-              onClick={() => void syncNow()}
-              className="flex-1 justify-center"
-            >
-              {syncBusy ? '同步中…' : '立即同步'}
-            </Button>
-          )}
-          <Button
-            variant={activeMode === 'localOnly' ? 'accent' : 'standard'}
-            size="xs"
-            onClick={() => {
-              setSyncPopoverOpen(false);
-              openSettings('sync');
-            }}
-            className={activeMode === 'localOnly' ? 'flex-1 justify-center' : ''}
-          >
-            {activeMode === 'localOnly' ? '配置云端同步…' : '存储设置…'}
-          </Button>
-        </div>
-      </div>
-    </Popover>
-  );
-
   // Collapsed 64px Icon-Only Mica Rail (fluent2-design-system.md §3.2)
   if (sidebarCollapsed) {
     const topFolders = folders.filter((f) => !f.parentID).slice(0, 8);
@@ -734,7 +445,7 @@ export const SidebarView: React.FC = () => {
         'charkle-pressable relative w-[44px] h-[36px] rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
         'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]',
         active
-          ? 'bg-[var(--win-subtle-active)] text-[var(--accent)]'
+          ? 'bg-[var(--win-workspace-nav-selected)] text-[var(--accent)]'
           : 'text-[var(--text-secondary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] hover:text-[var(--text-primary)]',
         highlighted ? 'ring-2 ring-[var(--accent)] bg-[var(--accent-soft)]' : '',
       ].join(' ');
@@ -766,7 +477,7 @@ export const SidebarView: React.FC = () => {
             <CharkleBrandMark size={20} />
           </div>
 
-          {/* Compact Rail Utility Actions (Expand, Search, Quick Capture) */}
+          {/* Compact Rail Utility Actions */}
           <div className="pb-2 flex flex-col items-center gap-1">
             <Tooltip content="展开侧边栏" shortcut="Ctrl+\" side="right">
               <button
@@ -776,17 +487,6 @@ export const SidebarView: React.FC = () => {
                 className={railBtnClass(false)}
               >
                 <PanelLeftExpand20Regular className="w-[18px] h-[18px]" />
-              </button>
-            </Tooltip>
-
-            <Tooltip content="搜索素材" shortcut="Ctrl+F" side="right">
-              <button
-                type="button"
-                onClick={requestSidebarSearchFocus}
-                aria-label="搜索素材"
-                className="charkle-pressable win-control-elevation w-[44px] h-[36px] rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
-              >
-                <Search20Regular className="w-[17px] h-[17px]" />
               </button>
             </Tooltip>
 
@@ -890,7 +590,7 @@ export const SidebarView: React.FC = () => {
               >
                 {isPinterestActive && <SidebarSelectionIndicator />}
                 <CharkleIcon
-                  name="ai-spark"
+                  name="compass"
                   style="duotone"
                   size={18}
                   isActive={isPinterestActive}
@@ -1004,39 +704,6 @@ export const SidebarView: React.FC = () => {
             </Tooltip>
           </div>
 
-          {/* Pinned Bottom Footer: Cloud Sync + Settings */}
-          <div className="w-full shrink-0 border-t border-[var(--win-stroke-divider)] py-2 flex flex-col items-center gap-1">
-            <Tooltip content={syncSummaryText} side="right">
-              <button
-                ref={collapsedSyncBtnRef}
-                type="button"
-                aria-label="同步状态"
-                onClick={handleToggleSyncPopover}
-                className={railBtnClass(syncPopoverOpen)}
-              >
-                {syncBusy ? (
-                  <ArrowSync16Regular className="w-4 h-4 animate-spin motion-reduce:animate-none text-[var(--accent)]" />
-                ) : (
-                  <CloudSync16Regular className="w-[18px] h-[18px]" />
-                )}
-                <span
-                  className={`absolute top-2 right-2 w-[6px] h-[6px] rounded-full ${syncDotClass}`}
-                />
-              </button>
-            </Tooltip>
-
-            <Tooltip content="设置" shortcut="Ctrl+," side="right">
-              <button
-                type="button"
-                onClick={() => openSettings()}
-                aria-label="打开设置中心"
-                className={railBtnClass(settingsOpen)}
-              >
-                <CharkleIcon name="settings" style="duotone" size={18} isActive={settingsOpen} />
-              </button>
-            </Tooltip>
-          </div>
-
           <Popover
             open={allTagsOpen}
             onOpenChange={setAllTagsOpen}
@@ -1047,7 +714,6 @@ export const SidebarView: React.FC = () => {
             {renderAllTagsPopoverContent()}
           </Popover>
 
-          {renderSyncPopover()}
         </aside>
       </LayoutGroup>
     );
@@ -1062,7 +728,7 @@ export const SidebarView: React.FC = () => {
         data-backdrop={surfaceState?.backdrop ?? 'solidFallback'}
         className="charkle-sidebar-surface w-full min-w-0 shrink-0 h-full flex flex-col select-none"
       >
-        {/* Top 40px Drag Header: BrandMark + Wordmark + Collapse (Ctrl+\) + Quick Capture (Ctrl+N) */}
+        {/* Top 40px Drag Header: BrandMark + Wordmark + Collapse (Ctrl+\) */}
         <div
           data-tauri-drag-region
           onDoubleClick={handleHeaderDoubleClick}
@@ -1090,63 +756,114 @@ export const SidebarView: React.FC = () => {
                 <PanelLeftContract20Regular className="w-4 h-4" />
               </button>
             </Tooltip>
-
-            <Tooltip content="导入或采集素材" shortcut="Ctrl+N" side="bottom">
-              <button
-                type="button"
-                data-tauri-drag-region="false"
-                onClick={() => setCaptureOpen(true)}
-                aria-label="导入或采集素材"
-                className="charkle-pressable h-7 w-7 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
-              >
-                <Add20Regular className="w-4 h-4" />
-              </button>
-            </Tooltip>
           </div>
         </div>
 
-        {/* THE ONLY Unified Global Search Input (Instant Literal + Hybrid Semantic, Ctrl+F) */}
-        <div className="px-3 pb-2 shrink-0">
-          <div className="win-input-elevation h-8 px-2 flex items-center gap-1.5 rounded-[var(--win-radius-control)]">
-            <Search16Regular className="w-3.5 h-3.5 shrink-0 text-[var(--text-tertiary)]" />
-            <input
-              ref={searchInputRef}
-              type="text"
-              value={searchDraft}
-              onChange={(e) => setSearchDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  commitSearchImmediately();
-                } else if (e.key === 'Escape') {
-                  e.preventDefault();
-                  if (searchDraft) {
-                    setSearchDraft('');
-                    void setCriteria({ searchQuery: '' }, effectiveSearchDestination);
-                  } else {
-                    searchInputRef.current?.blur();
-                  }
-                }
-              }}
-              placeholder="搜索素材、摘要或画面内容…"
-              aria-label="搜索素材"
-              className="flex-1 min-w-0 bg-transparent text-[13px] leading-[18px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none"
-            />
-            {searchDraft && (
+        {/* Explicit "+ 采集 / 导入" Split Button (primary click opens Quick Capture; chevron opens full Add/Import menu) */}
+        <div className="px-3 pb-1.5 shrink-0">
+          <div className="win-control-elevation h-8 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] flex items-stretch overflow-hidden">
+            <Tooltip content="快速采集链接、文件、笔记或色卡" shortcut="Ctrl+N" side="bottom">
               <button
                 type="button"
-                aria-label="清空搜索"
-                onClick={() => {
-                  setSearchDraft('');
-                  void setCriteria({ searchQuery: '' }, effectiveSearchDestination);
-                  searchInputRef.current?.focus();
-                }}
-                className="h-5 w-5 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer shrink-0"
+                data-testid="sidebar-capture-split-btn"
+                aria-label="导入或采集素材"
+                onClick={() => setCaptureOpen(true)}
+                className="charkle-pressable flex-1 min-w-0 px-2.5 inline-flex items-center justify-center gap-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--win-control-fill-hover)] cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)]"
               >
-                <Dismiss12Regular className="w-3 h-3" />
+                <Add16Regular className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                <span className="truncate">采集 / 导入</span>
               </button>
-            )}
+            </Tooltip>
+
+            <DropdownMenu
+              side="bottom"
+              align="end"
+              trigger={
+                <button
+                  type="button"
+                  data-testid="sidebar-capture-menu-trigger"
+                  aria-label="更多导入与新建选项"
+                  title="展开完整导入与新建菜单"
+                  className="charkle-pressable w-7 border-l border-[var(--win-stroke-divider)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-control-fill-hover)] cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)]"
+                >
+                  <ChevronDown12Regular className="w-3 h-3" />
+                </button>
+              }
+            >
+              <MenuItem
+                icon={<FolderArrowUp16Regular className="w-4 h-4" />}
+                onSelect={() => {
+                  const targetFolderId =
+                    destination.type === 'folder' ? destination.id : null;
+                  void getTransport()
+                    .pickFilesDialog()
+                    .then((paths) => {
+                      if (paths.length > 0) {
+                        void ingestFiles(paths, targetFolderId, destination);
+                      }
+                    })
+                    .catch((err) => {
+                      pushToast({
+                        message: `导入本地文件失败：${err instanceof Error ? err.message : String(err)}`,
+                        tone: 'error',
+                      });
+                    });
+                }}
+              >
+                导入本地文件…
+              </MenuItem>
+              <MenuItem
+                icon={<FolderOpen16Regular className="w-4 h-4" />}
+                shortcut="Ctrl+Shift+I"
+                data-testid="sidebar-import-package-btn"
+                onSelect={() => void runMaterialPackageImport('files')}
+              >
+                导入外部素材包…
+              </MenuItem>
+              <MenuItem
+                icon={<Screenshot16Regular className="w-4 h-4" />}
+                shortcut="Alt+Shift+A"
+                onSelect={() => {
+                  const targetFolderId =
+                    destination.type === 'folder' ? destination.id : null;
+                  const targetBoardId =
+                    destination.type === 'moodboard' ? destination.id : null;
+                  void getTransport()
+                    .startRegionCapture(targetFolderId, targetBoardId)
+                    .catch((err) => {
+                      pushToast({
+                        message:
+                          err instanceof Error && err.message ? err.message : '无法启动区域截图',
+                        tone: 'error',
+                      });
+                    });
+                }}
+              >
+                区域截图采集
+              </MenuItem>
+              <MenuSeparator />
+              <MenuItem
+                icon={<FolderAdd16Regular className="w-4 h-4" />}
+                onSelect={startCreateRootFolder}
+              >
+                新建文件夹
+              </MenuItem>
+              <MenuItem
+                icon={<CharkleIcon name="smart-folder" style="duotone" size={16} />}
+                onSelect={() => {
+                  setEditingSmartFolder(null);
+                  setSmartModalOpen(true);
+                }}
+              >
+                新建智能文件夹…
+              </MenuItem>
+              <MenuItem
+                icon={<CharkleIcon name="moodboard" style="duotone" size={16} />}
+                onSelect={() => openMoodboardGenerator('prompt')}
+              >
+                快速生成情绪板…
+              </MenuItem>
+            </DropdownMenu>
           </div>
         </div>
 
@@ -1158,102 +875,114 @@ export const SidebarView: React.FC = () => {
               <span className="text-[11px] font-semibold tracking-[0.02em] text-[var(--text-tertiary)]">
                 素材库
               </span>
-              <Tooltip content="全媒体智能去重" shortcut="Ctrl+Shift+D" side="right">
-                <button
-                  type="button"
-                  aria-label="全媒体智能去重"
+              <DropdownMenu
+                side="bottom"
+                align="end"
+                trigger={
+                  <button
+                    type="button"
+                    aria-label="素材库工具"
+                    title="素材库工具"
+                    data-testid="sidebar-library-more-btn"
+                    className="charkle-pressable h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
+                  >
+                    <MoreHorizontal16Regular className="w-3.5 h-3.5" />
+                  </button>
+                }
+              >
+                <MenuItem
+                  icon={<DocumentCopy16Regular className="w-4 h-4" />}
+                  shortcut="Ctrl+Shift+D"
                   data-testid="sidebar-smart-dedup-btn"
-                  onClick={() => openDeduplication({ type: 'allActive' })}
-                  className="charkle-pressable h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-tertiary)] hover:text-[var(--accent)] hover:bg-[var(--win-subtle-hover)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
+                  onSelect={() => openDeduplication({ type: 'allActive' })}
                 >
-                  <Sparkle16Regular className="w-3.5 h-3.5" />
-                </button>
-              </Tooltip>
+                  智能去重
+                </MenuItem>
+                <MenuItem
+                  icon={<FolderOpen16Regular className="w-4 h-4" />}
+                  shortcut="Ctrl+Shift+I"
+                  onSelect={() => void runMaterialPackageImport('files')}
+                >
+                  导入外部素材包…
+                </MenuItem>
+                <MenuItem
+                  icon={<CharkleIcon name="smart-folder" style="duotone" size={16} />}
+                  onSelect={() => {
+                    setEditingSmartFolder(null);
+                    setSmartModalOpen(true);
+                  }}
+                >
+                  新建智能文件夹…
+                </MenuItem>
+              </DropdownMenu>
             </div>
             <nav aria-label="素材库导航" className="flex flex-col gap-0.5">
-            <NavRow
-              iconName="library"
-              label="全部素材"
-              badge={totalNonTrashedCount || null}
-              active={isDestEqual(destination, { type: 'allItems' })}
-              onClick={() => setDestination({ type: 'allItems' })}
-            />
-            <NavRow
-              iconName="inbox"
-              label="收件箱"
-              badge={inboxCount}
-              highlightBadge={inboxCount > 0}
-              dropHighlight={isDropOverInbox}
-              dataAttrs={{ 'data-drop-inbox': 'true' }}
-              active={isDestEqual(destination, { type: 'inbox' })}
-              onClick={() => setDestination({ type: 'inbox' })}
-              onContextMenu={(e) => {
-                if (cutAssetIds.length === 0) return;
-                e.preventDefault();
-                e.stopPropagation();
-                setInboxContextPoint({ x: e.clientX, y: e.clientY });
-              }}
-            />
-            <NavRow
-              iconName="untagged"
-              label="未打标签"
-              badge={untaggedCount || null}
-              active={isDestEqual(destination, { type: 'untagged' })}
-              onClick={() => setDestination({ type: 'untagged' })}
-            />
-            <NavRow
-              iconName="recent"
-              label="最近浏览"
-              active={isDestEqual(destination, { type: 'recent' })}
-              onClick={() => setDestination({ type: 'recent' })}
-            />
-            <NavRow
-              iconName="trash"
-              label="回收站"
-              badge={trashCount || null}
-              dropHighlight={isDropOverTrash}
-              dataAttrs={{ 'data-drop-trash': 'true' }}
-              active={isDestEqual(destination, { type: 'trash' })}
-              onClick={() => setDestination({ type: 'trash' })}
-            />
+              <NavRow
+                iconName="library"
+                label="全部素材"
+                badge={totalNonTrashedCount || null}
+                active={isDestEqual(destination, { type: 'allItems' })}
+                onClick={() => setDestination({ type: 'allItems' })}
+              />
+              <NavRow
+                iconName="inbox"
+                label="收件箱"
+                badge={inboxCount}
+                highlightBadge={inboxCount > 0}
+                dropHighlight={isDropOverInbox}
+                dataAttrs={{ 'data-drop-inbox': 'true' }}
+                active={isDestEqual(destination, { type: 'inbox' })}
+                onClick={() => setDestination({ type: 'inbox' })}
+                onContextMenu={(e) => {
+                  if (cutAssetIds.length === 0) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setInboxContextPoint({ x: e.clientX, y: e.clientY });
+                }}
+              />
+              <NavRow
+                iconName="untagged"
+                label="未打标签"
+                badge={untaggedCount || null}
+                active={isDestEqual(destination, { type: 'untagged' })}
+                onClick={() => setDestination({ type: 'untagged' })}
+              />
+              <NavRow
+                iconName="recent"
+                label="最近浏览"
+                active={isDestEqual(destination, { type: 'recent' })}
+                onClick={() => setDestination({ type: 'recent' })}
+              />
+              <NavRow
+                iconName="trash"
+                label="回收站"
+                badge={trashCount || null}
+                dropHighlight={isDropOverTrash}
+                dataAttrs={{ 'data-drop-trash': 'true' }}
+                active={isDestEqual(destination, { type: 'trash' })}
+                onClick={() => setDestination({ type: 'trash' })}
+              />
             </nav>
           </section>
 
           <div className="h-px bg-[var(--win-stroke-divider)] mx-1.5" />
 
-          {/* Section: Pinterest Infinite Exploration Space */}
+          {/* Section 2: Exploration & Moodboards (merged single-item Pinterest space + Moodboards) */}
           <section className="flex flex-col gap-0.5">
             <div className="flex items-center justify-between px-2 pb-0.5">
               <span className="text-[11px] font-semibold tracking-[0.02em] text-[var(--text-tertiary)]">
-                灵感发现
+                探索与情绪板
               </span>
-            </div>
-            <NavRow
-              iconName="ai-spark"
-              label="Pinterest 空间"
-              dataAttrs={{ 'data-testid': 'sidebar-pinterest-nav-btn' }}
-              active={destination.type === 'pinterest'}
-              onClick={() => setDestination({ type: 'pinterest' })}
-            />
-          </section>
-
-          <div className="h-px bg-[var(--win-stroke-divider)] mx-1.5" />
-
-          {/* Section 2: Moodboards */}
-          <section className="flex flex-col gap-0.5">
-            <div className="flex items-center justify-between px-2 pb-0.5">
-              <span className="text-[11px] font-semibold tracking-[0.02em] text-[var(--text-tertiary)]">
-                情绪板
-              </span>
-              <button
-                type="button"
-                onClick={() => openMoodboardGenerator('prompt')}
-                aria-label="快速生成情绪板"
-                className="charkle-pressable inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] hover:text-[var(--accent)] text-[11px] font-medium text-[var(--text-secondary)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
-              >
-                <Add16Regular className="w-3 h-3" />
-                <span>生成</span>
-              </button>
+              <Tooltip content="快速生成情绪板" side="right">
+                <button
+                  type="button"
+                  onClick={() => openMoodboardGenerator('prompt')}
+                  aria-label="快速生成情绪板"
+                  className="charkle-pressable h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
+                >
+                  <Add16Regular className="w-3.5 h-3.5" />
+                </button>
+              </Tooltip>
             </div>
 
             <NavRow
@@ -1264,10 +993,18 @@ export const SidebarView: React.FC = () => {
               onClick={() => setDestination({ type: 'moodboardsHome' })}
             />
 
+            <NavRow
+              iconName="compass"
+              label="Pinterest 空间"
+              dataAttrs={{ 'data-testid': 'sidebar-pinterest-nav-btn' }}
+              active={destination.type === 'pinterest'}
+              onClick={() => setDestination({ type: 'pinterest' })}
+            />
+
             {boards.map((board) => (
               <NavRow
                 key={board.id}
-                iconName="sparkle-board"
+                iconName="moodboard"
                 label={board.title}
                 badge={board.itemCount || null}
                 isActiveMoodboard={activeMoodboardId === board.id}
@@ -1290,130 +1027,119 @@ export const SidebarView: React.FC = () => {
             ))}
           </section>
 
-          <div className="h-px bg-[var(--win-stroke-divider)] mx-1.5" />
-
-          {/* Section 3: Smart Folders */}
-          <section className="flex flex-col gap-0.5">
-            <div className="flex items-center justify-between px-2 pb-0.5">
-              <span className="text-[11px] font-semibold tracking-[0.02em] text-[var(--text-tertiary)]">
-                智能文件夹
-              </span>
-              <Tooltip content="新建智能文件夹（按标签、描述、颜色或类型自动归集）" side="right">
-                <button
-                  type="button"
-                  aria-label="新建智能文件夹"
-                  onClick={() => {
-                    setEditingSmartFolder(null);
-                    setSmartModalOpen(true);
-                  }}
-                  className="charkle-pressable h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
-                >
-                  <Add16Regular className="w-3.5 h-3.5" />
-                </button>
-              </Tooltip>
-            </div>
-
-            <div className="flex flex-col gap-0.5">
-              {smartFolders.length === 0 ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingSmartFolder(null);
-                    setSmartModalOpen(true);
-                  }}
-                  className="charkle-pressable w-full flex items-center gap-2 px-2.5 h-8 rounded-[var(--win-radius-control)] text-[12px] text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
-                >
-                  <CharkleIcon name="smart-folder" style="duotone" size={14} />
-                  <span className="truncate">定义规则自动归集素材…</span>
-                </button>
-              ) : (
-                smartFolders.map((sf) => {
-                  const active = destination.type === 'smartFolder' && destination.id === sf.id;
-                  const matchCount = getSmartFolderMatchCount(allAssets, sf.rule);
-                  return (
-                    <div
-                      key={sf.id}
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => setDestination({ type: 'smartFolder', id: sf.id })}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          setDestination({ type: 'smartFolder', id: sf.id });
-                        }
+          {/* Section 3: Smart Folders (shown automatically once at least 1 rule exists) */}
+          {smartFolders.length > 0 && (
+            <>
+              <div className="h-px bg-[var(--win-stroke-divider)] mx-1.5" />
+              <section className="flex flex-col gap-0.5">
+                <div className="flex items-center justify-between px-2 pb-0.5">
+                  <span className="text-[11px] font-semibold tracking-[0.02em] text-[var(--text-tertiary)]">
+                    智能文件夹
+                  </span>
+                  <Tooltip content="新建智能文件夹（按标签、描述、颜色或类型自动归集）" side="right">
+                    <button
+                      type="button"
+                      aria-label="新建智能文件夹"
+                      onClick={() => {
+                        setEditingSmartFolder(null);
+                        setSmartModalOpen(true);
                       }}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setSmartContextMenu({
-                          folder: sf,
-                          point: { x: e.clientX, y: e.clientY },
-                        });
-                      }}
-                      className={[
-                        'group relative flex items-center gap-2.5 px-2.5 h-[34px] rounded-[var(--win-radius-control)] text-[13px] leading-[18px] cursor-pointer',
-                        'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]',
-                        active
-                          ? 'bg-[var(--win-subtle-active)] text-[var(--text-primary)] font-medium'
-                          : 'text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)]',
-                      ].join(' ')}
+                      className="charkle-pressable h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
                     >
-                      {active && <SidebarSelectionIndicator />}
-                      <CharkleIcon
-                        name="smart-folder"
-                        style="duotone"
-                        size={16}
-                        isActive={active}
-                        tintHex={sf.colorHex}
-                      />
-                      <span className="truncate flex-1 min-w-0">{sf.name}</span>
-                      {matchCount > 0 && (
-                        <span
-                          className={[
-                            'text-[11px] text-[var(--text-tertiary)] charkle-tabular',
-                            deletingSmartId === sf.id ? 'hidden' : 'group-hover:hidden',
-                          ].join(' ')}
-                        >
-                          {matchCount}
-                        </span>
-                      )}
+                      <Add16Regular className="w-3.5 h-3.5" />
+                    </button>
+                  </Tooltip>
+                </div>
+
+                <div className="flex flex-col gap-0.5">
+                  {smartFolders.map((sf) => {
+                    const active = destination.type === 'smartFolder' && destination.id === sf.id;
+                    const matchCount = getSmartFolderMatchCount(allAssets, sf.rule);
+                    return (
                       <div
+                        key={sf.id}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => setDestination({ type: 'smartFolder', id: sf.id })}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setDestination({ type: 'smartFolder', id: sf.id });
+                          }
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setSmartContextMenu({
+                            folder: sf,
+                            point: { x: e.clientX, y: e.clientY },
+                          });
+                        }}
                         className={[
-                          'items-center gap-0.5 shrink-0',
-                          deletingSmartId === sf.id ? 'flex' : 'hidden group-hover:flex',
+                          'group relative flex items-center gap-2.5 px-2.5 h-[34px] rounded-[var(--win-radius-control)] text-[13px] leading-[18px] cursor-pointer',
+                          'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]',
+                          active
+                            ? 'bg-[var(--win-workspace-nav-selected)] text-[var(--text-primary)] font-medium'
+                            : 'text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)]',
                         ].join(' ')}
                       >
-                        <button
-                          type="button"
-                          aria-label={`编辑智能文件夹 ${sf.name}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setEditingSmartFolder(sf);
-                            setSmartModalOpen(true);
-                          }}
-                          className="h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-secondary)] hover:bg-[var(--win-subtle-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                        {active && <SidebarSelectionIndicator />}
+                        <CharkleIcon
+                          name="smart-folder"
+                          style="duotone"
+                          size={16}
+                          isActive={active}
+                          tintHex={sf.colorHex}
+                        />
+                        <span className="truncate flex-1 min-w-0">{sf.name}</span>
+                        {matchCount > 0 && (
+                          <span
+                            className={[
+                              'text-[11px] text-[var(--text-tertiary)] charkle-tabular',
+                              deletingSmartId === sf.id ? 'hidden' : 'group-hover:hidden',
+                            ].join(' ')}
+                          >
+                            {matchCount}
+                          </span>
+                        )}
+                        <div
+                          className={[
+                            'items-center gap-0.5 shrink-0',
+                            deletingSmartId === sf.id ? 'flex' : 'hidden group-hover:flex',
+                          ].join(' ')}
                         >
-                          <Edit16Regular className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`删除智能文件夹 ${sf.name}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            smartDeleteAnchorRef.current = e.currentTarget;
-                            setDeletingSmartId(sf.id);
-                          }}
-                          className="h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
-                        >
-                          <Delete16Regular className="w-3.5 h-3.5" />
-                        </button>
+                          <button
+                            type="button"
+                            aria-label={`编辑智能文件夹 ${sf.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEditingSmartFolder(sf);
+                              setSmartModalOpen(true);
+                            }}
+                            className="h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-secondary)] hover:bg-[var(--win-subtle-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                          >
+                            <Edit16Regular className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`删除智能文件夹 ${sf.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              smartDeleteAnchorRef.current = e.currentTarget;
+                              setDeletingSmartId(sf.id);
+                            }}
+                            className="h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
+                          >
+                            <Delete16Regular className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </section>
+                    );
+                  })}
+                </div>
+              </section>
+            </>
+          )}
 
           <div className="h-px bg-[var(--win-stroke-divider)] mx-1.5" />
 
@@ -1430,17 +1156,6 @@ export const SidebarView: React.FC = () => {
                 文件夹
               </span>
               <div className="flex items-center gap-0.5">
-                <Tooltip content="导入外部素材包 (.eaglepack / .zip)" shortcut="Ctrl+Shift+I" side="right">
-                  <button
-                    type="button"
-                    aria-label="导入外部素材包"
-                    data-testid="sidebar-import-package-btn"
-                    onClick={() => void runMaterialPackageImport('files')}
-                    className="charkle-pressable h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
-                  >
-                    <FolderOpen16Regular className="w-3.5 h-3.5" />
-                  </button>
-                </Tooltip>
                 {folders.length > 1 && (
                   <Tooltip content="排序文件夹" side="right">
                     <button
@@ -1552,121 +1267,91 @@ export const SidebarView: React.FC = () => {
 
                 {tagsExpanded && (
                   <div className="flex flex-col gap-0.5">
-                    {extraSelectedTag && (
-                      <NavRow
-                        iconName="tag"
-                        label={`#${extraSelectedTag.name}`}
-                        badge={extraSelectedTag.count}
-                        active
-                        onClick={() => selectTag(extraSelectedTag.name)}
-                      />
-                    )}
-
-                    {recentFive.length > 0 && (
-                      <>
-                        <div className="px-2.5 pt-1 pb-0.5 text-[10px] font-semibold text-[var(--text-tertiary)]">
-                          最近常用
-                        </div>
-                        {recentFive.map((tag) => (
+                    {tagCounts.length <= 10 ? (
+                      [...tagCounts]
+                        .sort(
+                          (a, b) =>
+                            b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'),
+                        )
+                        .map((tag) => (
                           <NavRow
-                            key={`recent-${tag.name}`}
+                            key={`flat-${tag.name}`}
                             iconName="tag"
                             label={`#${tag.name}`}
                             badge={tag.count}
                             active={destination.type === 'tag' && destination.name === tag.name}
                             onClick={() => selectTag(tag.name)}
                           />
-                        ))}
-                      </>
-                    )}
-
-                    {topNonDuplicate.length > 0 && (
+                        ))
+                    ) : (
                       <>
-                        {recentFive.length > 0 && (
-                          <div className="px-2.5 pt-1.5 pb-0.5 text-[10px] font-semibold text-[var(--text-tertiary)]">
-                            高频标签
-                          </div>
+                        {extraSelectedTag && (
+                          <NavRow
+                            iconName="tag"
+                            label={`#${extraSelectedTag.name}`}
+                            badge={extraSelectedTag.count}
+                            active
+                            onClick={() => selectTag(extraSelectedTag.name)}
+                          />
                         )}
-                        {topNonDuplicate.map((tag) => (
-                          <NavRow
-                            key={`top-${tag.name}`}
-                            iconName="tag"
-                            label={`#${tag.name}`}
-                            badge={tag.count}
-                            active={destination.type === 'tag' && destination.name === tag.name}
-                            onClick={() => selectTag(tag.name)}
-                          />
-                        ))}
-                      </>
-                    )}
 
-                    {hiddenTagCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setAllTagsOpen(true)}
-                        className="charkle-pressable mt-1 mx-0.5 h-7 px-2.5 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[11.5px] font-medium text-[var(--text-secondary)] flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <MoreHorizontal16Regular className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">
-                          查看全部 {tagCounts.length} 个标签（已隐藏 {hiddenTagCount} 个）
-                        </span>
-                      </button>
+                        {recentFive.length > 0 && (
+                          <>
+                            <div className="px-2.5 pt-1 pb-0.5 text-[10px] font-semibold text-[var(--text-tertiary)]">
+                              最近常用
+                            </div>
+                            {recentFive.map((tag) => (
+                              <NavRow
+                                key={`recent-${tag.name}`}
+                                iconName="tag"
+                                label={`#${tag.name}`}
+                                badge={tag.count}
+                                active={destination.type === 'tag' && destination.name === tag.name}
+                                onClick={() => selectTag(tag.name)}
+                              />
+                            ))}
+                          </>
+                        )}
+
+                        {topNonDuplicate.length > 0 && (
+                          <>
+                            {recentFive.length > 0 && (
+                              <div className="px-2.5 pt-1.5 pb-0.5 text-[10px] font-semibold text-[var(--text-tertiary)]">
+                                高频标签
+                              </div>
+                            )}
+                            {topNonDuplicate.map((tag) => (
+                              <NavRow
+                                key={`top-${tag.name}`}
+                                iconName="tag"
+                                label={`#${tag.name}`}
+                                badge={tag.count}
+                                active={destination.type === 'tag' && destination.name === tag.name}
+                                onClick={() => selectTag(tag.name)}
+                              />
+                            ))}
+                          </>
+                        )}
+
+                        {hiddenTagCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setAllTagsOpen(true)}
+                            className="charkle-pressable mt-1 mx-0.5 h-7 px-2.5 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[11.5px] font-medium text-[var(--text-secondary)] flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <MoreHorizontal16Regular className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">
+                              查看全部 {tagCounts.length} 个标签（已隐藏 {hiddenTagCount} 个）
+                            </span>
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
                 )}
               </section>
             </>
           )}
-        </div>
-
-        {/* Pinned Bottom Footer: Cloud Sync Status Row + THE ONLY Settings Entry */}
-        <div className="shrink-0 border-t border-[var(--win-stroke-divider)] px-2 py-2 flex flex-col gap-0.5">
-          <button
-            ref={syncBtnRef}
-            type="button"
-            aria-label="同步状态"
-            aria-expanded={syncPopoverOpen}
-            onClick={handleToggleSyncPopover}
-            className={[
-              'charkle-pressable w-full flex items-center gap-2.5 px-2.5 h-[34px] rounded-[var(--win-radius-control)] text-[12.5px] cursor-pointer text-left',
-              'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]',
-              syncError
-                ? 'text-[var(--danger)] bg-[var(--danger-soft)] font-medium'
-                : syncPopoverOpen
-                  ? 'bg-[var(--win-subtle-active)] text-[var(--text-primary)] font-medium'
-                  : 'text-[var(--text-secondary)] hover:bg-[var(--win-subtle-hover)] hover:text-[var(--text-primary)]',
-            ].join(' ')}
-          >
-            <span className="w-4 h-4 inline-flex items-center justify-center shrink-0">
-              {syncBusy ? (
-                <ArrowSync16Regular className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none text-[var(--accent)]" />
-              ) : (
-                <span className={`w-2 h-2 rounded-full ${syncDotClass}`} />
-              )}
-            </span>
-            <span className="truncate flex-1 min-w-0 charkle-tabular">{syncSummaryText}</span>
-          </button>
-
-          <button
-            type="button"
-            aria-label="打开设置中心"
-            onClick={() => openSettings()}
-            className={[
-              'charkle-pressable w-full flex items-center justify-between gap-2 px-2.5 h-[34px] rounded-[var(--win-radius-control)] text-[13px] leading-[18px] cursor-pointer',
-              'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]',
-              settingsOpen
-                ? 'bg-[var(--win-subtle-active)] text-[var(--text-primary)] font-medium'
-                : 'text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)]',
-            ].join(' ')}
-          >
-            <span className="inline-flex items-center gap-2.5 min-w-0">
-              <CharkleIcon name="settings" style="duotone" size={16} isActive={settingsOpen} />
-              <span className="truncate">设置</span>
-            </span>
-            <kbd className="text-[11px] charkle-mono text-[var(--text-tertiary)] shrink-0">
-              Ctrl+,
-            </kbd>
-          </button>
         </div>
 
         {/* Folder Sort Dropdown Menu */}
@@ -1826,7 +1511,6 @@ export const SidebarView: React.FC = () => {
           {renderAllTagsPopoverContent()}
         </Popover>
 
-        {renderSyncPopover()}
 
         <SmartFolderEditorModal
           open={smartModalOpen}

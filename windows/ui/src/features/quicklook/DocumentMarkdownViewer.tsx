@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Copy16Regular } from '@fluentui/react-icons';
+import { Copy16Regular, FolderOpen16Regular } from '@fluentui/react-icons';
 import { getTransport } from '../../api/transport';
 import {
   Button,
@@ -8,48 +8,40 @@ import {
   sanitizeMarkdownHtml,
 } from '../../design-system';
 import { useCoordinatorStore } from '../../stores';
-import type { AssetRecord, QuickLookPreviewMode } from '../../types/domain';
+import { documentFormatLabel, type AssetRecord, type QuickLookPreviewMode } from '../../types/domain';
 
 export interface DocumentMarkdownViewerProps {
   asset: AssetRecord;
   previewMode?: QuickLookPreviewMode;
 }
 
-function extensionBadge(fileName: string): string {
-  const parts = fileName.split('.');
-  const ext = parts.length > 1 ? parts[parts.length - 1].trim().toUpperCase() : '';
-  return ext && ext.length <= 6 ? ext : 'TXT';
-}
-
-/**
- * Markdown & plain text reader card (1:1 macOS `QuickLookMarkdownReaderCard`):
- * - File extension mono badge + rendered / raw source toggle for Markdown + Copy All
- * - Intercepts anchor clicks to open externally rather than navigating the app webview
- */
 export const DocumentMarkdownViewer: React.FC<DocumentMarkdownViewerProps> = ({
   asset,
   previewMode = 'fillLeft',
 }) => {
   const pushToast = useCoordinatorStore((s) => s.pushToast);
-  const [rawText, setRawText] = useState<string>(asset.richMetadata?.textExcerpt ?? '');
+  const [loadedText, setLoadedText] = useState<string | null | undefined>(undefined);
   const [showRawSource, setShowRawSource] = useState(false);
+  const format = documentFormatLabel(asset);
+  const excerpt = format === 'RTF' ? '' : asset.richMetadata?.textExcerpt ?? '';
+  const rawText = loadedText || excerpt;
 
   useEffect(() => {
     let cancelled = false;
     setShowRawSource(false);
-    setRawText(asset.richMetadata?.textExcerpt ?? asset.notes ?? asset.ocrText ?? '');
+    setLoadedText(undefined);
     void getTransport()
       .readAssetTextContent(asset.id)
       .then((loaded) => {
-        if (!cancelled && loaded != null && loaded.trim().length > 0) {
-          setRawText(loaded);
-        }
+        if (!cancelled) setLoadedText(loaded?.trim() ? loaded : null);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setLoadedText(null);
+      });
     return () => {
       cancelled = true;
     };
-  }, [asset.id, asset.richMetadata?.textExcerpt, asset.notes, asset.ocrText]);
+  }, [asset.id, asset.contentHash, asset.isLocalOriginalCached]);
 
   const isMarkdown =
     Boolean(asset.richMetadata?.isMarkdown) ||
@@ -85,16 +77,18 @@ export const DocumentMarkdownViewer: React.FC<DocumentMarkdownViewerProps> = ({
     >
       <div className="px-6 py-4 border-b border-[var(--win-stroke-divider)] flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="px-2 py-1 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] text-[11px] font-bold charkle-mono text-[var(--text-primary)] shrink-0">
-            {extensionBadge(asset.fileName)}
-          </span>
+          {format && (
+            <span className="px-2 py-1 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] text-[11px] font-bold charkle-mono text-[var(--text-primary)] shrink-0">
+              {format}
+            </span>
+          )}
           <span className="text-[16px] font-semibold text-[var(--text-primary)] truncate">
             {asset.title}
           </span>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {isMarkdown && (
+          {isMarkdown && rawText && (
             <Button
               variant="standard"
               size="xs"
@@ -103,30 +97,50 @@ export const DocumentMarkdownViewer: React.FC<DocumentMarkdownViewerProps> = ({
               {showRawSource ? '渲染视图' : '查看原文'}
             </Button>
           )}
-          <Button
-            variant="standard"
-            size="xs"
-            onClick={() => {
-              void copyTextToClipboard(rawText)
-                .then(() => {
-                  pushToast({ message: '已复制文档全文', tone: 'success', durationMs: 2200 });
-                })
-                .catch((err) => {
-                  pushToast({
-                    message: err instanceof Error ? err.message : '无法写入系统剪贴板',
-                    tone: 'error',
+          {rawText.trim() && (
+            <Button
+              variant="standard"
+              size="xs"
+              onClick={() => {
+                void copyTextToClipboard(rawText)
+                  .then(() => {
+                    pushToast({ message: '已复制预览文本', tone: 'success', durationMs: 2200 });
+                  })
+                  .catch((err) => {
+                    pushToast({
+                      message: err instanceof Error ? err.message : '无法写入系统剪贴板',
+                      tone: 'error',
+                    });
                   });
-                });
-            }}
-          >
-            <Copy16Regular className="w-3.5 h-3.5" />
-            复制全文
-          </Button>
+              }}
+            >
+              <Copy16Regular className="w-3.5 h-3.5" />
+              复制预览文本
+            </Button>
+          )}
         </div>
       </div>
 
       <div className="flex-1 min-h-0 overflow-y-auto charkle-scroll p-6">
-        {isMarkdown && !showRawSource ? (
+        {!rawText.trim() ? (
+          <div className="flex flex-col items-center gap-3 py-4 text-[13px] text-[var(--text-secondary)]">
+            <p role="status">{loadedText === undefined ? '正在读取文档…' : '暂无可预览正文'}</p>
+            {loadedText === null && (
+              <Button
+                variant="standard"
+                size="sm"
+                onClick={() => {
+                  void getTransport().revealInExplorer(asset.id).catch(() => {
+                    pushToast({ message: '无法在资源管理器中显示原文件', tone: 'error' });
+                  });
+                }}
+              >
+                <FolderOpen16Regular className="w-4 h-4" />
+                在资源管理器中显示
+              </Button>
+            )}
+          </div>
+        ) : isMarkdown && !showRawSource ? (
           <article
             onClick={handleLinkClick}
             onAuxClick={handleLinkClick}
@@ -137,10 +151,12 @@ export const DocumentMarkdownViewer: React.FC<DocumentMarkdownViewerProps> = ({
           <pre
             className={[
               'text-[var(--text-primary)] whitespace-pre-wrap break-words select-text',
-              showRawSource ? 'text-[12.5px] leading-[1.6] charkle-mono' : 'text-[14px] leading-[1.65]',
+              showRawSource || /^(XLSX|XLSM|CSV|TSV)$/.test(format)
+                ? 'text-[12.5px] leading-[1.6] charkle-mono'
+                : 'text-[14px] leading-[1.65]',
             ].join(' ')}
           >
-            {rawText || '暂无可预览正文'}
+            {rawText}
           </pre>
         )}
       </div>

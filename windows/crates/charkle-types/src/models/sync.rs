@@ -1084,7 +1084,7 @@ pub fn tag_map(tags: &[String]) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
     for tag in tags {
         let clean = tag.trim();
-        let key = crate::db::search_text::normalize(clean);
+        let key = crate::search_text::normalize(clean);
         if !key.is_empty() {
             result.insert(key, clean.to_string());
         }

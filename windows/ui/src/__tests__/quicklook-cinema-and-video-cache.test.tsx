@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
-import { InMemoryMockTransport, setTransport } from '../api/transport';
+import { InMemoryMockTransport, TauriIpcError, normalizeIpcError, setTransport } from '../api/transport';
 import { QuickLookOverlay } from '../features/quicklook/QuickLookOverlay';
 import { ErrorBoundary } from '../design-system';
 import { BatchActionPill } from '../features/gallery/BatchActionPill';
@@ -164,7 +164,7 @@ describe('Quick Look enlarged layout, hide bar, Cinema Mode, per-format settings
     });
   });
 
-  it('expands the left video detail panel and toggles Cinema Mode via the collapsible hide bar', async () => {
+  it('expands the left video detail panel, removes duplicate edge hide bar & bottom HUD clutter, and toggles Cinema Mode via top-bar button', async () => {
     const bili = makeBiliVideoAsset();
     mock.seedAssets([bili]);
     useLibraryStore.setState({ assets: [bili], allAssets: [bili] });
@@ -174,16 +174,24 @@ describe('Quick Look enlarged layout, hide bar, Cinema Mode, per-format settings
 
     const overlay = screen.getByTestId('quicklook-overlay');
     const viewer = screen.getByTestId('quicklook-social-viewer');
-    const hideBar = screen.getByTestId('quicklook-sidebar-hide-bar');
+    const toggleBtn = screen.getByTestId('quicklook-toggle-inspector-btn');
 
     expect(overlay.getAttribute('data-preview-mode')).toBe('fillLeft');
     expect(viewer.className).toContain('max-w-[1440px]');
     expect(viewer.className).not.toContain('max-w-[760px]');
-    expect(hideBar).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.queryByTestId('quicklook-sidebar-hide-bar')).toBeNull();
     expect(screen.getByTestId('quicklook-inspector-slot').style.width).toBe('300px');
+    // When Inspector is open on a video bookmark, bottom HUD is completely omitted (zero duplicate stars/actions)
+    expect(screen.queryByTestId('quicklook-bottom-hud')).toBeNull();
+    // Empty clip annotation panel defaults to compact single-row folded bar without timeline
+    expect(screen.getByTestId('video-clip-annotation-panel')).toHaveAttribute(
+      'data-collapsed-empty',
+      'true',
+    );
+    expect(screen.queryByTestId('video-clip-timeline')).toBeNull();
 
-    // Click the right-edge hide bar -> collapses right sidebar and enters Cinema Mode
-    fireEvent.click(hideBar);
+    // Click the top-right Inspector toggle -> collapses right sidebar and enters Cinema Mode with compact HUD
+    fireEvent.click(toggleBtn);
 
     await waitFor(() => {
       expect(screen.getByTestId('quicklook-overlay').getAttribute('data-preview-mode')).toBe(
@@ -193,13 +201,11 @@ describe('Quick Look enlarged layout, hide bar, Cinema Mode, per-format settings
     expect(screen.getByTestId('quicklook-cinema-badge')).toHaveTextContent('影院模式');
     expect(screen.getByTestId('quicklook-social-viewer').className).toContain('max-w-none');
     expect(screen.getByTestId('quicklook-inspector-slot').style.width).toBe('0px');
-    expect(screen.getByTestId('quicklook-sidebar-hide-bar')).toHaveAttribute(
-      'aria-expanded',
-      'false',
-    );
+    expect(screen.getByTestId('quicklook-bottom-hud')).toBeInTheDocument();
+    expect(screen.getByTestId('quicklook-cinema-more-btn')).toBeInTheDocument();
 
-    // Clicking the hide bar again restores Fill-Left mode and expands the right sidebar
-    fireEvent.click(screen.getByTestId('quicklook-sidebar-hide-bar'));
+    // Clicking the toggle button again restores Fill-Left mode and expands the right sidebar
+    fireEvent.click(screen.getByTestId('quicklook-toggle-inspector-btn'));
     await waitFor(() => {
       expect(screen.getByTestId('quicklook-overlay').getAttribute('data-preview-mode')).toBe(
         'fillLeft',
@@ -282,9 +288,11 @@ describe('Quick Look enlarged layout, hide bar, Cinema Mode, per-format settings
 
     render(<QuickLookOverlay />);
 
-    // Local downloaded video badge shows temporary cache status & release button
-    expect(screen.getByTestId('video-bookmark-local-badge')).toHaveTextContent('临时缓存');
-    const releaseBtn = screen.getByTestId('video-bookmark-release-local');
+    // Local downloaded video status pill shows clean "本地缓存" status & opens menu with release action
+    const statusBadge = screen.getByTestId('video-bookmark-local-badge');
+    expect(statusBadge).toHaveTextContent('本地缓存');
+    fireEvent.click(statusBadge);
+    const releaseBtn = await screen.findByTestId('video-bookmark-release-local');
     fireEvent.click(releaseBtn);
 
     // Switches seamlessly back to zero-download streaming player while retaining clip annotation
@@ -459,15 +467,16 @@ describe('Quick Look enlarged layout, hide bar, Cinema Mode, per-format settings
     expect(screen.getByTestId('video-clip-annotation-panel')).toBeInTheDocument();
     expect(screen.queryByText('快速预览遇到意外中断')).toBeNull();
 
-    // 3. Release local video space (canCaptureClips transitions true -> false with 0 clips): must not crash
-    fireEvent.click(screen.getByTestId('video-bookmark-release-local'));
+    // 3. Release local video space via unified status dropdown (canCaptureClips transitions true -> false with 0 clips): must not crash
+    fireEvent.click(screen.getByTestId('video-bookmark-local-badge'));
+    fireEvent.click(await screen.findByTestId('video-bookmark-release-local'));
     await waitFor(() => {
       expect(screen.getByTestId('quicklook-streaming-video-player')).toBeInTheDocument();
     });
     expect(screen.queryByTestId('video-clip-annotation-panel')).toBeNull();
     expect(screen.queryByText('快速预览遇到意外中断')).toBeNull();
 
-    // 4. Re-download video 1, then delete video 1 so Quick Look steps to streaming-only video 2: must not crash
+    // 4. Re-download video 1, then move video 1 to trash via Inspector "···" menu so Quick Look steps to streaming-only video 2: must not crash
     fireEvent.click(screen.getByTestId('video-bookmark-save-asset'));
     const confirmAgain = await screen.findByTestId('video-download-confirm-btn');
     await waitFor(() => {
@@ -476,7 +485,8 @@ describe('Quick Look enlarged layout, hide bar, Cinema Mode, per-format settings
     fireEvent.click(confirmAgain);
     await screen.findByTestId('bound-local-video-player');
 
-    fireEvent.click(screen.getAllByRole('button', { name: '移至回收站' })[0]);
+    fireEvent.click(screen.getByTestId('inspector-quick-actions-more-btn'));
+    fireEvent.click(await screen.findByTestId('inspector-move-to-trash-item'));
     await waitFor(() => {
       expect(useCoordinatorStore.getState().quickLookAssetId).toBe(secondStreamingBili.id);
     });
@@ -484,7 +494,8 @@ describe('Quick Look enlarged layout, hide bar, Cinema Mode, per-format settings
     expect(screen.queryByText('快速预览遇到意外中断')).toBeNull();
 
     // 5. Deleting the final video closes Quick Look cleanly without crashing
-    fireEvent.click(screen.getAllByRole('button', { name: '移至回收站' })[0]);
+    fireEvent.click(screen.getByTestId('inspector-quick-actions-more-btn'));
+    fireEvent.click(await screen.findByTestId('inspector-move-to-trash-item'));
     await waitFor(() => {
       expect(useCoordinatorStore.getState().quickLookAssetId).toBeNull();
     });
@@ -516,5 +527,97 @@ describe('Quick Look enlarged layout, hide bar, Cinema Mode, per-format settings
     // Resetting Quick Look defaults turns autoPlayVideo back off
     fireEvent.click(screen.getByTestId('settings-quicklook-modes-reset'));
     expect(useCoordinatorStore.getState().quickLookPreviewPrefs.autoPlayVideo).toBe(false);
+  });
+
+  it('preserves <video src> when stepping directly between two downloaded video bookmarks', async () => {
+    const biliA = makeBiliVideoAsset({ id: 'BILI-STEP-A', title: '视频 A' });
+    const biliB = makeBiliVideoAsset({ id: 'BILI-STEP-B', title: '视频 B' });
+    vi.spyOn(mock, 'originalUrl').mockImplementation(
+      (id) => `http://charkle-media.localhost/original/${id}`,
+    );
+    mock.seedAssets([biliA, biliB]);
+    useLibraryStore.setState({ assets: [biliA, biliB], allAssets: [biliA, biliB] });
+    useCoordinatorStore.setState({ quickLookAssetId: biliA.id, inspectorOpen: true });
+
+    render(<QuickLookOverlay />);
+
+    const videoA = screen.getByTestId('bound-local-video-player') as HTMLVideoElement;
+    expect(videoA.getAttribute('src')).toContain('/original/BILI-STEP-A');
+
+    // Step directly to downloaded Video B: the newly mounted <video> must retain its src attribute!
+    fireEvent.click(screen.getByRole('button', { name: '下一项素材' }));
+    await waitFor(() => {
+      expect(useCoordinatorStore.getState().quickLookAssetId).toBe(biliB.id);
+    });
+    const videoB = screen.getByTestId('bound-local-video-player') as HTMLVideoElement;
+    expect(videoB.getAttribute('src')).toContain('/original/BILI-STEP-B');
+  });
+
+  it('resets per-session Cinema sidebar override when Quick Look closes and reopens, and sets aria-modal on ModalShell', async () => {
+    const bili = makeBiliVideoAsset({ id: 'BILI-OVERRIDE-RESET' });
+    mock.seedAssets([bili]);
+    useLibraryStore.setState({ assets: [bili], allAssets: [bili] });
+    useCoordinatorStore.getState().setQuickLookFormatMode('videoBookmark', 'cinema');
+    useCoordinatorStore.setState({ quickLookAssetId: bili.id, inspectorOpen: true });
+
+    render(<QuickLookOverlay />);
+    expect(screen.getByTestId('quicklook-overlay').getAttribute('data-preview-mode')).toBe('cinema');
+
+    // Temporarily reveal Inspector during this Quick Look session
+    fireEvent.click(screen.getByTestId('quicklook-toggle-inspector-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('quicklook-overlay').getAttribute('data-preview-mode')).toBe(
+        'fillLeft',
+      );
+    });
+
+    // Close and reopen Quick Look -> must honor Cinema Mode preference again (no stale override)
+    useCoordinatorStore.getState().closeQuickLook();
+    await waitFor(() => {
+      expect(screen.queryByTestId('quicklook-overlay')).toBeNull();
+    });
+    useCoordinatorStore.getState().openQuickLook(bili.id, null);
+    await waitFor(() => {
+      expect(screen.getByTestId('quicklook-overlay').getAttribute('data-preview-mode')).toBe(
+        'cinema',
+      );
+    });
+
+    // Open VideoDownloadModal via unified status dropdown and verify ModalShell sets aria-modal="true" so global Spacebar won't leak
+    fireEvent.click(screen.getByTestId('video-bookmark-local-badge'));
+    fireEvent.click(await screen.findByTestId('video-bookmark-redownload-quality'));
+    const modal = await screen.findByTestId('video-download-modal');
+    const dialogPopup = modal.closest('[role="dialog"]');
+    expect(dialogPopup).not.toBeNull();
+    expect(dialogPopup?.getAttribute('aria-modal')).toBe('true');
+  });
+
+  it('normalizes structured Rust IpcError objects into TauriIpcError instances and avoids detaching standalone videos during cache release', async () => {
+    const ipcErr = normalizeIpcError({ code: 'invalid_operation', message: '下载需要 FFmpeg' });
+    expect(ipcErr).toBeInstanceOf(Error);
+    expect(ipcErr).toBeInstanceOf(TauriIpcError);
+    expect(ipcErr.message).toBe('下载需要 FFmpeg');
+    expect((ipcErr as TauriIpcError).code).toBe('invalid_operation');
+
+    // Mount a standalone local video element alongside a temp bookmark video; releasing all temp
+    // bookmark video cache must NOT strip the standalone local video element's src.
+    const tempBookmark = makeBiliVideoAsset({ id: 'BILI-TEMP-DETACH', pinnedOffline: false });
+    const standalone = makeLocalVideoAsset('LOCAL-SAFE-KEEP');
+    vi.spyOn(mock, 'originalUrl').mockImplementation(
+      (id) => `http://charkle-media.localhost/original/${id}`,
+    );
+    mock.seedAssets([tempBookmark, standalone]);
+    useLibraryStore.setState({
+      assets: [tempBookmark, standalone],
+      allAssets: [tempBookmark, standalone],
+    });
+    useCoordinatorStore.setState({ quickLookAssetId: standalone.id, inspectorOpen: true });
+
+    render(<QuickLookOverlay />);
+    const localVideoEl = screen.getByTestId('quicklook-local-video') as HTMLVideoElement;
+    expect(localVideoEl.getAttribute('src')).toContain('/original/LOCAL-SAFE-KEEP');
+
+    await useLibraryStore.getState().releaseAllDownloadedVideoCache(false);
+    expect(localVideoEl.getAttribute('src')).toContain('/original/LOCAL-SAFE-KEEP');
   });
 });

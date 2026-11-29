@@ -14,6 +14,8 @@
 
 pub mod capture;
 pub mod clipboard;
+#[cfg(target_os = "windows")]
+pub mod document_filter;
 pub mod drag_out;
 pub mod mount;
 pub mod ocr;

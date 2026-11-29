@@ -1,23 +1,27 @@
 # Windows Client Guidelines (Tauri v2 · Rust · React 19)
 
-> Architectural & coding standards for `./windows/` (`charkle-core`, `charkle-platform-win`, `charkle-cli`, `src-tauri`, `ui`).  
+> Architectural & coding standards for `./windows/` (`charkle-types`, `charkle-media`, `charkle-core`, `charkle-platform-win`, `charkle-cli`, `src-tauri`, `ui`).  
 > **Windows UI & Component Spec**: See [Charkle Windows Fluent 2 设计与组件规范](./fluent2-design-system.md) for the canonical Windows 11 Fluent 2 / WinUI 3 desktop layout, Token system, `@base-ui/react` + `motion/react` + `@fluentui/react-icons` architecture, and motion contracts.
 
 ---
 
 ## 1. Crate & Directory Architecture
 
-- `windows/crates/charkle-core`: Pure OS-agnostic Rust domain core (SQLite v2 + FTS5 + Pinyin, 8-kind Media Pipeline, EXIF/A1111/ComfyUI metadata, CIELAB k-means, `/.charkle/` CRDT HLC Sync + Storage Migration, `EditorialLayoutSolver`, Hybrid Cloud AI + ChatGPT PKCE OAuth + Usage Tracker + TypeSafe Jev Visual Grounding + Contact Sheet, `BoardImageExporter` + `FigmaBridgeExporter`, 14-tool `CharkleExternalAgentService`). Zero Win32/Tauri imports allowed.
-- `windows/crates/charkle-platform-win`: Concrete Windows 10/11 native implementations of `charkle-core` OS seams + desktop UX:
+- `windows/crates/charkle-types`: Pure OS-agnostic shared models (`core`, `media`, `moodboard`, `sync`, `agent`), `/.charkle/` `wire/swift_codec`, `error`, `traits`, `layout/editorial`, `net_safety` (SSRF `PublicDnsResolver`, bounded readers), `search_text`, and `release_helpers`. Zero Win32/Tauri imports allowed.
+- `windows/crates/charkle-media`: Pure OS-agnostic media codecs & resolvers (`artwork`, `audio`, `color`, `dedup`, `document` OOXML/ODF/GB18030 text extraction, `douyin`, `eaglepack`, `metadata`, `pureref`, `resolvers`, `video_auth`, `video_platform`, `video_tools`, `visual_fingerprint`, `xiaohongshu`). Zero Win32/Tauri imports allowed.
+- `windows/crates/charkle-core`: Pure OS-agnostic Rust domain core (SQLite v2 + FTS5 + Pinyin, 8-kind `MediaPipeline`, `/.charkle/` CRDT HLC Sync + Storage Migration, Hybrid Cloud AI + ChatGPT PKCE OAuth + Usage Tracker + TypeSafe Jev Visual Grounding + Contact Sheet, `BoardImageExporter` + `FigmaBridgeExporter`, Pure MCP v2 `CharkleExternalAgentService`, in-app `updater`). Re-exports all `charkle-types` and `charkle-media` modules via `pub use` to preserve 100% source compatibility for `charkle-cli`, `src-tauri`, and `android/rust/charkle-android-ffi`. Integration tests are consolidated under one binary (`tests/integration.rs` -> `tests/integration/*.rs`). Zero Win32/Tauri imports allowed.
+- `windows/crates/charkle-platform-win`: Concrete Windows 10/11 native implementations of OS seams + desktop UX (depends directly on `charkle-types` + `charkle-media` and `windows`/`windows-core` `0.62`):
   - `windowing.rs`: Win11 22H2+ Mica (`DWMWA_SYSTEMBACKDROP_TYPE`), Win10/Transparency-Off solid fallback, custom frameless Snap Layouts (`WM_NCHITTEST` -> `HTMAXBUTTON`).
   - `vault.rs`: Windows Credential Manager + DPAPI (`SecretVault`). **Zero plaintext secrets on disk.**
   - `ocr.rs`: Offline WinRT `Windows.Media.Ocr.OcrEngine` (`NativeOcrProvider`).
+  - `document_filter.rs`: STA COM Win32 `IFilter` extractor (`read_legacy_document`) for legacy `.doc`/`.xls`/`.xlsb`/`.ppt`/`.pps`/`.rtf`/`.wps`/`.et`/`.dps`.
   - `shell_thumb.rs`: Dedicated STA COM thread (`IShellItemImageFactory`) for PDF/PSD/3D/Office thumbnails with GDI `DeleteObject` cleanup verified over 500 calls.
   - `shelf_win.rs` / `drag_out.rs` / `capture.rs` / `clipboard.rs`: Non-activating Top-Edge Drop Shelf (`WS_EX_NOACTIVATE`), OLE `DoDragDrop` (`CF_HDROP`), multi-DPI DXGI/GDI screen capture, `AddClipboardFormatListener` + `CF_DIB` writer.
   - `wake.rs`: Cross-process Win32 named event (`Local\CharkleLibraryChanged`) + `.wake` file fallback bridging headless `charkle-cli.exe` writes to live desktop UI refreshes.
 - `windows/crates/charkle-cli`: Standalone `charkle-cli.exe` exposing `mcp` (JSON-RPC 2.0 stdio) and CLI subcommands directly over SQLite `WAL` mode, enforcing `external-agent.json` policy (`mcpEnabled`, `cliEnabled`, `readOnly` / `readWriteOrganize`, soft-trash only).
 - `windows/src-tauri`: Thin Tauri v2 host registering typed IPC commands (`commands/*.rs`), `charkle-media://` zero-copy HTTP 206 Range media protocol, tray/hotkeys/autostart/single-instance/`charkle://` deep links, and NSIS bundling.
 - `windows/ui`: React 19 + TypeScript + Tailwind v4 + Zustand UI implementing Windows 11 Fluent 2 desktop design tokens ([`fluent2-design-system.md`](./fluent2-design-system.md)) alongside `DESIGN.md` brand invariants, zero native `<select>`, zero `transition: all`, and dual-transport (`TauriTransport` / `InMemoryMockTransport`).
+- `windows/.cargo/config.toml` & `windows/scripts/tune-cargo-env.ps1`: Default `jobs = 2` memory cap and automatic `lld-link` detection sourced by `verify-windows.ps1` and `build-release-nsis.ps1`.
 
 ---
 

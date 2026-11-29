@@ -379,7 +379,7 @@ pub fn apply_shelf_no_activate_style(hwnd_raw: isize, allow: bool) {
         let hwnd = HWND(hwnd_raw as *mut _);
         // SAFETY: Toggles `WS_EX_NOACTIVATE` on our owned shelf HWND on the owning Win32 UI thread.
         unsafe {
-            if !IsWindow(hwnd).as_bool() {
+            if !IsWindow(Some(hwnd)).as_bool() {
                 return;
             }
             let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -449,7 +449,8 @@ pub fn configure_shelf_window_for_edge(
 ) -> Result<ShelfWindowPlacement, String> {
     use std::ffi::c_void;
     use std::mem::size_of;
-    use windows::Win32::Foundation::{BOOL, HWND};
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{
         DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
         DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
@@ -466,7 +467,8 @@ pub fn configure_shelf_window_for_edge(
     let hwnd = HWND(hwnd_raw as *mut _);
     // SAFETY: Configuring Win32 popup styles & disabling Win11 DWM border on our own shelf HWND.
     unsafe {
-        if hwnd_raw == 0 || !windows::Win32::UI::WindowsAndMessaging::IsWindow(hwnd).as_bool() {
+        if hwnd_raw == 0 || !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool()
+        {
             return Err("Shelf HWND is invalid or already destroyed".to_string());
         }
         // 1. Strip any frame/caption/thickframe/border styles into a pure WS_POPUP window.
@@ -524,7 +526,7 @@ pub fn configure_shelf_window_for_edge(
         // Flush style changes once on creation
         let _ = SetWindowPos(
             hwnd,
-            HWND_TOPMOST,
+            Some(HWND_TOPMOST),
             0,
             0,
             0,
@@ -564,13 +566,13 @@ pub fn show_shelf_no_activate(hwnd_raw: isize) {
     let hwnd = HWND(hwnd_raw as *mut _);
     // SAFETY: Showing & raising our owned topmost shelf window without stealing foreground focus.
     unsafe {
-        if !IsWindow(hwnd).as_bool() {
+        if !IsWindow(Some(hwnd)).as_bool() {
             return;
         }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
             hwnd,
-            HWND_TOPMOST,
+            Some(HWND_TOPMOST),
             0,
             0,
             0,
@@ -594,7 +596,7 @@ pub fn hide_shelf_native(hwnd_raw: isize) {
     let hwnd = HWND(hwnd_raw as *mut _);
     // SAFETY: Hiding our owned shelf window.
     unsafe {
-        if !IsWindow(hwnd).as_bool() {
+        if !IsWindow(Some(hwnd)).as_bool() {
             return;
         }
         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -711,12 +713,13 @@ pub fn reposition_shelf_to_cursor_monitor_for_edge(
     let hwnd = HWND(hwnd_raw as *mut _);
     // SAFETY: Moves shelf window without activating it (no SWP_FRAMECHANGED storm).
     unsafe {
-        if hwnd_raw == 0 || !windows::Win32::UI::WindowsAndMessaging::IsWindow(hwnd).as_bool() {
+        if hwnd_raw == 0 || !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool()
+        {
             return Err("Shelf HWND is invalid or already destroyed".to_string());
         }
         let _ = SetWindowPos(
             hwnd,
-            HWND_TOPMOST,
+            Some(HWND_TOPMOST),
             placement.x,
             placement.y,
             placement.width,
@@ -1798,18 +1801,14 @@ pub fn classify_dropped_text(raw: &str) -> Option<ShelfDropPayload> {
         return None;
     }
     if let Some(social_url) =
-        charkle_core::media::resolvers::SocialPostURLParser::extract_post_url(trimmed)
+        charkle_media::resolvers::SocialPostURLParser::extract_post_url(trimmed)
     {
         return Some(ShelfDropPayload::Url(social_url.to_string()));
     }
-    if let Some(gh_url) =
-        charkle_core::media::resolvers::GitHubRepoURLParser::extract_repo_url(trimmed)
-    {
+    if let Some(gh_url) = charkle_media::resolvers::GitHubRepoURLParser::extract_repo_url(trimmed) {
         return Some(ShelfDropPayload::Url(gh_url.to_string()));
     }
-    if let Some(web_url) =
-        charkle_core::media::resolvers::WebURLParser::extract_web_url(trimmed, true)
-    {
+    if let Some(web_url) = charkle_media::resolvers::WebURLParser::extract_web_url(trimmed, true) {
         return Some(ShelfDropPayload::Url(web_url.to_string()));
     }
     Some(ShelfDropPayload::Text(trimmed.to_string()))
@@ -1834,10 +1833,10 @@ mod drop_target {
     use std::os::windows::ffi::OsStringExt;
     use std::ptr;
 
-    use windows::core::{implement, w};
+    use windows::core::{implement, w, BOOL};
     use windows::Win32::Foundation::{
-        BOOL, COLORREF, DRAGDROP_E_INVALIDHWND, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINTL,
-        RECT, WPARAM,
+        COLORREF, DRAGDROP_E_INVALIDHWND, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINTL, RECT,
+        WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{FillRect, GetStockObject, BLACK_BRUSH, HBRUSH, HDC};
     use windows::Win32::System::Com::{
@@ -2141,7 +2140,7 @@ mod drop_target {
     impl IDropTarget_Impl for ShelfDropTarget_Impl {
         fn DragEnter(
             &self,
-            pdataobj: Option<&IDataObject>,
+            pdataobj: windows::core::Ref<'_, IDataObject>,
             _grfkeystate: MODIFIERKEYS_FLAGS,
             _pt: &POINTL,
             pdweffect: *mut DROPEFFECT,
@@ -2150,7 +2149,7 @@ mod drop_target {
                 self.enter_is_valid.set(false);
                 self.cursor_effect.set(DROPEFFECT_NONE);
 
-                if let Some(payload) = extract_shelf_drop_payload(pdataobj) {
+                if let Some(payload) = extract_shelf_drop_payload(pdataobj.as_ref()) {
                     let count = payload.item_count();
                     let allowed = if !pdweffect.is_null() {
                         // SAFETY: Valid COM in/out pointer per `IDropTarget::DragEnter`.
@@ -2211,7 +2210,7 @@ mod drop_target {
 
         fn Drop(
             &self,
-            pdataobj: Option<&IDataObject>,
+            pdataobj: windows::core::Ref<'_, IDataObject>,
             _grfkeystate: MODIFIERKEYS_FLAGS,
             _pt: &POINTL,
             pdweffect: *mut DROPEFFECT,
@@ -2227,7 +2226,7 @@ mod drop_target {
                     sync_catcher(self.auto_hide_shelf_raw, None);
                 }
 
-                if let Some(payload) = extract_shelf_drop_payload(pdataobj) {
+                if let Some(payload) = extract_shelf_drop_payload(pdataobj.as_ref()) {
                     if !pdweffect.is_null() {
                         let allowed = unsafe { (*pdweffect).0 };
                         let chosen = if allowed == 0 && fallback_effect.0 != 0 {
@@ -2256,7 +2255,7 @@ mod drop_target {
         let existing = SHELF_DROP_CATCHERS.with(|cell| {
             cell.try_borrow().ok().and_then(|map| {
                 map.get(&shelf_hwnd_raw).and_then(|entry| {
-                    unsafe { IsWindow(entry.hwnd) }
+                    unsafe { IsWindow(Some(entry.hwnd)) }
                         .as_bool()
                         .then_some(entry.hwnd)
                 })
@@ -2289,7 +2288,7 @@ mod drop_target {
                 1,
                 None,
                 None,
-                hinst,
+                Some(hinst),
                 None,
             )
         }
@@ -2349,7 +2348,7 @@ mod drop_target {
                 unsafe {
                     let _ = SetWindowPos(
                         hwnd,
-                        HWND_TOPMOST,
+                        Some(HWND_TOPMOST),
                         rc.x,
                         rc.y,
                         rc.width,
@@ -2381,7 +2380,7 @@ mod drop_target {
                     })
                 });
                 if let Some(hwnd) = hide_hwnd {
-                    if unsafe { IsWindow(hwnd) }.as_bool() {
+                    if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
                         let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
                     }
                 }
@@ -2430,7 +2429,7 @@ mod drop_target {
         let cur_pid = unsafe { GetCurrentProcessId() };
         let cur_tid = unsafe { GetCurrentThreadId() };
         let root_hwnd = HWND(shelf_hwnd_raw as *mut _);
-        if !unsafe { IsWindow(root_hwnd) }.as_bool()
+        if !unsafe { IsWindow(Some(root_hwnd)) }.as_bool()
             || !is_own_thread_hwnd(root_hwnd, cur_pid, cur_tid)
         {
             return 0;
@@ -2458,7 +2457,7 @@ mod drop_target {
         }
         unsafe {
             let _ = EnumChildWindows(
-                root_hwnd,
+                Some(root_hwnd),
                 Some(collect_child),
                 LPARAM(&mut all_hwnds as *mut Vec<HWND> as isize),
             );
@@ -2466,7 +2465,7 @@ mod drop_target {
         let valid_hwnds: Vec<HWND> = all_hwnds
             .into_iter()
             .filter(|&h| {
-                unsafe { IsWindow(h) }.as_bool() && is_own_thread_hwnd(h, cur_pid, cur_tid)
+                unsafe { IsWindow(Some(h)) }.as_bool() && is_own_thread_hwnd(h, cur_pid, cur_tid)
             })
             .collect();
 
@@ -2478,7 +2477,7 @@ mod drop_target {
                 return HashMap::new();
             };
             let targets = root_map.entry(shelf_hwnd_raw).or_default();
-            targets.retain(|&h_raw, _| unsafe { IsWindow(HWND(h_raw as *mut _)) }.as_bool());
+            targets.retain(|&h_raw, _| unsafe { IsWindow(Some(HWND(h_raw as *mut _))) }.as_bool());
             targets
                 .iter()
                 .map(|(&h_raw, entry)| (h_raw, entry.installed_prop))
@@ -2555,7 +2554,7 @@ mod drop_target {
                 .and_then(|mut map| map.remove(&shelf_hwnd_raw))
         });
         if let Some(catcher) = drained_catcher {
-            if unsafe { IsWindow(catcher.hwnd) }.as_bool() {
+            if unsafe { IsWindow(Some(catcher.hwnd)) }.as_bool() {
                 let _ = unsafe { RevokeDragDrop(catcher.hwnd) };
                 let _ = unsafe { DestroyWindow(catcher.hwnd) };
             }
@@ -2570,7 +2569,8 @@ mod drop_target {
             let cur_tid = unsafe { GetCurrentThreadId() };
             for (h_raw, _entry) in targets {
                 let h = HWND(h_raw as *mut _);
-                if unsafe { IsWindow(h) }.as_bool() && is_own_thread_hwnd(h, cur_pid, cur_tid) {
+                if unsafe { IsWindow(Some(h)) }.as_bool() && is_own_thread_hwnd(h, cur_pid, cur_tid)
+                {
                     let _ = unsafe { RevokeDragDrop(h) };
                 }
             }
@@ -2881,9 +2881,9 @@ mod tests {
                 0,
                 0,
                 0,
-                HWND_MESSAGE,
+                Some(HWND_MESSAGE),
                 None,
-                hinst,
+                Some(hinst.into()),
                 None,
             )
         }
@@ -3003,9 +3003,9 @@ mod tests {
                 0,
                 0,
                 0,
-                HWND_MESSAGE,
+                Some(HWND_MESSAGE),
                 None,
-                hinst,
+                Some(hinst.into()),
                 None,
             )
         }

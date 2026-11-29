@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { InMemoryMockTransport, setTransport } from '../api/transport';
 import { VerticalMasonryView } from '../features/gallery/VerticalMasonryView';
@@ -59,6 +59,42 @@ describe('Charkle Windows M2 Gallery, Navigation, Inspector & Quick Look', () =>
     localStorage.clear();
     setTransport(new InMemoryMockTransport(true));
     resetStores();
+  });
+
+  it('shows document text and hides legacy thumbnail resolution', async () => {
+    const transport = new InMemoryMockTransport(true);
+    const seeded = (await transport.fetchAssets(createDefaultFilterCriteria())).find(
+      (asset) => asset.mediaKind === 'document',
+    )!;
+    const legacyDocument: AssetRecord = {
+      ...seeded,
+      title: '风扇控制系统',
+      fileName: '风扇控制系统.DOCX',
+      mimeType: 'application/octet-stream',
+      notes: '用户备注',
+      pixelWidth: 1400,
+      pixelHeight: 1400,
+      richMetadata: null,
+    };
+    vi.spyOn(transport, 'fetchAssets').mockResolvedValue([legacyDocument]);
+    vi.spyOn(transport, 'fetchAsset').mockResolvedValue(legacyDocument);
+    vi.spyOn(transport, 'readAssetTextContent').mockResolvedValue('风扇根据温度调节转速。');
+    setTransport(transport);
+    const { container } = render(<App />);
+    const card = await waitFor(() => {
+      const element = container.querySelector(`[data-asset-id="${legacyDocument.id}"]`);
+      expect(element).toBeInTheDocument();
+      return element!;
+    });
+    fireEvent.click(card);
+    expect(await screen.findByText('DOCX 文档')).toBeInTheDocument();
+    expect(screen.queryByText(/1400 × 1400/)).not.toBeInTheDocument();
+
+    fireEvent.doubleClick(card);
+    const viewer = await screen.findByTestId('quicklook-document-viewer');
+    expect(await within(viewer).findByText('风扇根据温度调节转速。')).toBeInTheDocument();
+    expect(within(viewer).queryByText('用户备注')).not.toBeInTheDocument();
+    expect(screen.queryByText(/1400 × 1400/)).not.toBeInTheDocument();
   });
 
   it('bootstraps seeded library, renders nested folders, switches 3 layouts, and opens Inspector EXIF & AI cards', async () => {

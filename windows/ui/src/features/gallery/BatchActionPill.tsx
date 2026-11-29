@@ -201,7 +201,7 @@ export const BatchActionPill: React.FC = () => {
     <>
       {showPill && (
         <div className="pointer-events-none absolute bottom-5 left-1/2 -translate-x-1/2 z-30 max-w-[calc(100%-32px)]">
-          <div className="charkle-reveal-bottom pointer-events-auto win-acrylic rounded-[var(--win-radius-overlay)] px-2.5 py-1.5 flex items-center gap-1.5 text-[12.5px]">
+          <div className="charkle-reveal-bottom pointer-events-auto win-acrylic rounded-[var(--win-radius-overlay)] px-2.5 py-1.5 flex flex-wrap items-center justify-center gap-1.5 text-[12.5px]">
             <span className="pl-1 pr-1.5 font-semibold text-[var(--text-primary)] charkle-tabular whitespace-nowrap">
               已选 {selectedAssetIds.length} 项
             </span>

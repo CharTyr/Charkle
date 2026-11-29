@@ -1517,7 +1517,8 @@ impl LiveCharkleEngine {
                 .as_ref()
                 .map(|f| f.select_candidates(&before, 20))
                 .unwrap_or_default();
-            let should_run_jev = can_use_jev && !candidate_tags.is_empty();
+            let is_document = before.media_kind == MediaKind::Document;
+            let should_run_jev = !is_document && can_use_jev && !candidate_tags.is_empty();
             let has_existing_desc = before
                 .ai_description
                 .as_deref()
@@ -1533,7 +1534,7 @@ impl LiveCharkleEngine {
             } else {
                 None
             };
-            let vlm_jpeg = if should_run_vlm && ai_config.send_thumbnails_to_cloud {
+            let vlm_jpeg = if !is_document && should_run_vlm && ai_config.send_thumbnails_to_cloud {
                 self.media
                     .thumbnail_url(before.id, ThumbnailTier::Grid520)
                     .and_then(|p| std::fs::read(p).ok())
@@ -2497,6 +2498,9 @@ impl LiveCharkleEngine {
     }
 
     fn visual_descriptor_source_path(&self, asset: &AssetRecord) -> Option<PathBuf> {
+        if asset.media_kind == MediaKind::Document {
+            return None;
+        }
         if let Some(thumb) = self.media.thumbnail_url(asset.id, ThumbnailTier::Grid520) {
             return Some(thumb);
         }
@@ -2534,6 +2538,9 @@ impl LiveCharkleEngine {
         let priority_set: HashSet<Uuid> = priority_ids.iter().copied().collect();
 
         for asset in assets {
+            if asset.media_kind == MediaKind::Document {
+                continue;
+            }
             let fp = visual_descriptor_fingerprint(asset);
             if let Some((cached_fp, bytes)) = cached.get(&asset.id) {
                 if cached_fp == &fp {
@@ -3310,9 +3317,17 @@ impl LiveCharkleEngine {
                 "片段结束时间必须是有效的非负秒数。".to_string(),
             ));
         }
+        const MAX_CLIP_TIMESTAMP_SECONDS: f64 = 86_400.0 * 7.0;
         if input.end_seconds < input.start_seconds {
             return Err(CoreError::InvalidPayload(
                 "片段结束时间不能早于开始时间。".to_string(),
+            ));
+        }
+        if input.start_seconds > MAX_CLIP_TIMESTAMP_SECONDS
+            || input.end_seconds > MAX_CLIP_TIMESTAMP_SECONDS
+        {
+            return Err(CoreError::InvalidPayload(
+                "片段时间戳超出允许范围。".to_string(),
             ));
         }
 
@@ -3327,9 +3342,9 @@ impl LiveCharkleEngine {
             .map(|s| s.chars().take(160).collect());
         let clean_note: String = input.note.trim().chars().take(4_000).collect();
 
-        if end_seconds <= start_seconds && clean_title.is_none() && clean_note.is_empty() {
+        if clean_title.is_none() && clean_note.is_empty() {
             return Err(CoreError::InvalidPayload(
-                "请设置有效的片段时长或输入标注内容。".to_string(),
+                "请填写片段标题或标注说明（至少一项非空）。".to_string(),
             ));
         }
 
@@ -3746,24 +3761,53 @@ impl LiveCharkleEngine {
             .cache_stats_and_evict(&self.db, false, &HashSet::new(), None)
     }
 
+    fn cleanup_secondary_remote_bindings_for_asset(&self, asset_id: Uuid) {
+        let asset_id_str = format_swift_uuid(&asset_id);
+        for profile in self.sync_config().backends {
+            if profile.is_primary {
+                continue;
+            }
+            let key = crate::sync::DriveSyncEngine::active_secondary_remote_assets_key(
+                &self.db, profile.id,
+            );
+            if let Ok(Some(mut map)) = self
+                .db
+                .state::<HashMap<String, crate::models::sync::SecondaryAssetBinding>>(&key)
+            {
+                if map.remove(&asset_id_str).is_some() {
+                    let _ = self.db.set_state(&key, Some(&map));
+                }
+            }
+        }
+    }
+
     pub fn set_cache_budget_bytes(&self, bytes: i64) -> CoreResult<i64> {
         let clamped = MediaPipeline::set_cache_budget_bytes(&self.db, bytes)?;
-        let _ = self
-            .media
-            .cache_stats_and_evict(&self.db, true, &HashSet::new(), None)?;
+        let (_, reverted_ids, evicted_other) =
+            self.media
+                .cache_stats_and_evict_with_report(&self.db, true, &HashSet::new(), None)?;
+        for &id in &reverted_ids {
+            self.cleanup_secondary_remote_bindings_for_asset(id);
+            self.invalidate_dedup_fingerprint(id);
+        }
+        if !reverted_ids.is_empty() || evicted_other > 0 {
+            self.emit(EngineEvent::LibraryChanged);
+        }
         Ok(clamped)
     }
 
     pub fn evict_cache_now(&self) -> CoreResult<CacheStats> {
-        let before = self.cache_stats()?;
-        let _ = self
-            .media
-            .cache_stats_and_evict(&self.db, true, &HashSet::new(), Some(0))?;
-        let after = self.cache_stats()?;
-        if after.original_cache_bytes != before.original_cache_bytes
-            || after.downloaded_video_count != before.downloaded_video_count
-            || after.cached_original_count != before.cached_original_count
-        {
+        let (after, reverted_ids, evicted_other) = self.media.cache_stats_and_evict_with_report(
+            &self.db,
+            true,
+            &HashSet::new(),
+            Some(0),
+        )?;
+        for &id in &reverted_ids {
+            self.cleanup_secondary_remote_bindings_for_asset(id);
+            self.invalidate_dedup_fingerprint(id);
+        }
+        if !reverted_ids.is_empty() || evicted_other > 0 {
             self.emit(EngineEvent::LibraryChanged);
         }
         Ok(after)
@@ -3773,17 +3817,17 @@ impl LiveCharkleEngine {
     /// sorted largest-first so Settings can display exact space usage and per-video release controls.
     pub fn list_downloaded_video_cache(&self) -> CoreResult<Vec<DownloadedVideoCacheItem>> {
         let protected = self.db.protected_asset_ids()?;
+        let original_sizes: HashMap<Uuid, i64> = self
+            .media
+            .original_entries()
+            .into_iter()
+            .map(|e| (e.id, e.bytes.max(0)))
+            .collect();
         let mut items = Vec::new();
-        for entry in self.media.original_entries() {
-            let Some(asset) = self.db.asset(entry.id)? else {
+        for asset in self.db.active_video_bookmarks()? {
+            let Some(&bytes) = original_sizes.get(&asset.id) else {
                 continue;
             };
-            if asset.is_trashed
-                || asset.media_kind != MediaKind::WebBookmark
-                || !asset.has_attached_video_file()
-            {
-                continue;
-            }
             let platform_label = asset
                 .rich_metadata
                 .as_ref()
@@ -3809,7 +3853,7 @@ impl LiveCharkleEngine {
                 title: asset.title,
                 platform_label,
                 file_name: asset.file_name,
-                file_size_bytes: entry.bytes.max(0),
+                file_size_bytes: bytes,
                 duration_seconds: asset.duration_seconds,
                 pinned_offline: protected.contains(&asset.id),
                 clip_count,
@@ -3855,23 +3899,7 @@ impl LiveCharkleEngine {
         // Clear stale remote `.mp4` binding so cloud sync treats the asset as a lightweight
         // bookmark stub again rather than re-downloading the video file.
         asset.drive_file_id = None;
-        let asset_id_str = format_swift_uuid(&asset.id);
-        for profile in self.sync_config().backends {
-            if profile.is_primary {
-                continue;
-            }
-            let key = crate::sync::DriveSyncEngine::active_secondary_remote_assets_key(
-                &self.db, profile.id,
-            );
-            if let Ok(Some(mut map)) = self
-                .db
-                .state::<HashMap<String, crate::models::sync::SecondaryAssetBinding>>(&key)
-            {
-                if map.remove(&asset_id_str).is_some() {
-                    let _ = self.db.set_state(&key, Some(&map));
-                }
-            }
-        }
+        self.cleanup_secondary_remote_bindings_for_asset(asset.id);
 
         let saved = self.db.save_asset_locally(&asset, true)?;
         self.invalidate_dedup_fingerprint(saved.id);
@@ -5073,11 +5101,10 @@ impl LiveCharkleEngine {
                 video_path.display()
             )));
         }
-        let Some(mut asset) = self.db.asset(asset_id)? else {
+        let Some(initial_asset) = self.db.asset(asset_id)? else {
             return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
         };
 
-        let digests = MediaPipeline::digests(video_path)?;
         let raw_ext = video_path
             .extension()
             .and_then(|e| e.to_str())
@@ -5093,10 +5120,10 @@ impl LiveCharkleEngine {
             "mp4".to_string()
         };
 
-        let stem_src = if !asset.title.trim().is_empty() {
-            asset.title.trim().to_string()
+        let stem_src = if !initial_asset.title.trim().is_empty() {
+            initial_asset.title.trim().to_string()
         } else {
-            Path::new(&asset.file_name)
+            Path::new(&initial_asset.file_name)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .map(str::trim)
@@ -5107,6 +5134,37 @@ impl LiveCharkleEngine {
         let clean_stem = MediaPipeline::clean_name(&stem_src);
         let new_file_name = format!("{clean_stem}.{safe_ext}");
         let new_mime = MediaPipeline::mime_type(&new_file_name).to_string();
+
+        // Offload multi-GB SHA-256 hashing and original file copy off Tokio async worker threads.
+        let src_for_io = video_path.to_path_buf();
+        let media_for_io = self.media.clone();
+        let mut target_for_install = initial_asset.clone();
+        target_for_install.file_name = new_file_name.clone();
+        let (digests, installed_path) = tokio::task::spawn_blocking(move || {
+            let digests = MediaPipeline::digests(&src_for_io)?;
+            let installed =
+                media_for_io.install_original(&src_for_io, &target_for_install, false)?;
+            Ok::<_, CoreError>((digests, installed))
+        })
+        .await
+        .map_err(|e| CoreError::Media(format!("绑定本地视频任务异常终止：{e}")))??;
+
+        // Preserve existing bookmark cover artwork; generate from video only when missing.
+        let generated_thumb = if self
+            .media
+            .thumbnail_url(asset_id, ThumbnailTier::Grid520)
+            .is_none()
+        {
+            self.media.try_shell_thumbnail(&installed_path, 1400).await
+        } else {
+            None
+        };
+
+        // Re-fetch latest DB row right before saving so concurrent edits (tags, notes, clip
+        // annotations) made during download/hashing/thumbnail generation are never overwritten.
+        let Some(mut asset) = self.db.asset(asset_id)? else {
+            return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
+        };
 
         let content_changed = asset.content_hash != digests.sha256
             || !asset.has_attached_video_file()
@@ -5131,10 +5189,6 @@ impl LiveCharkleEngine {
                 }
             }
         }
-
-        // Update file_name first so `install_original` targets `originals/<UUID>.<video_ext>`
-        // and automatically removes the superseded `.md` / `.url` stub file.
-        let installed_path = self.media.install_original(video_path, &asset, false)?;
 
         let mut rich = asset.rich_metadata.clone().unwrap_or_default();
         if let Some(ref mut post) = rich.social_post {
@@ -5162,38 +5216,15 @@ impl LiveCharkleEngine {
         }
         asset.rich_metadata = Some(rich);
 
-        // Preserve existing bookmark cover artwork; generate from video only when missing.
-        if self
-            .media
-            .thumbnail_url(asset.id, ThumbnailTier::Grid520)
-            .is_none()
-        {
-            if let Some(thumb) = self.media.try_shell_thumbnail(&installed_path, 1400).await {
-                let _ = self.media.write_custom_poster(&thumb, &mut asset);
-            }
+        if let Some(thumb) = generated_thumb {
+            let _ = self.media.write_custom_poster(&thumb, &mut asset);
         }
 
         // Reset stale remote stub bindings so the next sync uploads the downloaded video file
         // instead of renaming the previous `.md` / `.url` placeholder on Drive/WebDAV.
         if content_changed {
             asset.drive_file_id = None;
-            let asset_id_str = format_swift_uuid(&asset.id);
-            for profile in self.sync_config().backends {
-                if profile.is_primary {
-                    continue;
-                }
-                let key = crate::sync::DriveSyncEngine::active_secondary_remote_assets_key(
-                    &self.db, profile.id,
-                );
-                if let Ok(Some(mut map)) = self
-                    .db
-                    .state::<HashMap<String, crate::models::sync::SecondaryAssetBinding>>(&key)
-                {
-                    if map.remove(&asset_id_str).is_some() {
-                        let _ = self.db.set_state(&key, Some(&map));
-                    }
-                }
-            }
+            self.cleanup_secondary_remote_bindings_for_asset(asset.id);
         }
 
         let saved = self.db.save_asset_locally(&asset, true)?;
@@ -5421,11 +5452,17 @@ impl LiveCharkleEngine {
             }
         };
 
-        // Combine downloaded videos directly onto the existing source website/bookmark asset
-        // rather than re-importing a disconnected duplicate video asset.
+        // Combine the primary video attachment directly onto the existing website/bookmark asset
+        // rather than re-importing a disconnected duplicate video asset; secondary video
+        // attachments in multi-video posts extract as standalone assets without overwriting primary.
+        let primary_video_idx = parent
+            .extractable_link_attachments()
+            .iter()
+            .position(|a| a.kind == SocialMediaAttachmentKind::Video)
+            .unwrap_or(0);
         let bind_video_to_parent = parent.media_kind == MediaKind::WebBookmark
             && attachment_kind == SocialMediaAttachmentKind::Video
-            && (!parent.has_local_video_original() || attachment_index.unwrap_or(0) == 0);
+            && attachment_index.is_none_or(|idx| idx == primary_video_idx);
 
         let prefer_quality_downloader = video_preference.as_ref().is_some_and(|p| {
             p.format_selector
@@ -7587,12 +7624,30 @@ mod tests {
             })
             .unwrap();
 
-        // Target asset already has an ai_description -> VLM MUST be skipped even when configured
+        // Target image asset already has an ai_description -> VLM MUST be skipped even when configured
+        let poster_path = write_test_card_png(
+            dir.path(),
+            "described_poster.png",
+            [235, 165, 110],
+            [180, 90, 50],
+        );
         let target = engine
+            .ingest(vec![CaptureInput::FilePath(poster_path)], None, None)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut described = engine.fetch_asset(target.id).unwrap().unwrap();
+        described.title = "Described Poster".to_string();
+        described.ai_description = Some("已有暖色胶片海报描述".to_string());
+        engine.db.save_asset_locally(&described, false).unwrap();
+
+        // Plain document asset MUST be skipped by visual Jev closed-set tagging
+        let skipped_doc = engine
             .ingest(
                 vec![CaptureInput::TextSnippet {
-                    title: "Described Poster".to_string(),
-                    text: "already described".to_string(),
+                    title: "Text Note".to_string(),
+                    text: "should skip jev visual tagging".to_string(),
                     source_url: None,
                 }],
                 None,
@@ -7602,9 +7657,6 @@ mod tests {
             .unwrap()
             .pop()
             .unwrap();
-        let mut described = engine.fetch_asset(target.id).unwrap().unwrap();
-        described.ai_description = Some("已有暖色胶片海报描述".to_string());
-        engine.db.save_asset_locally(&described, false).unwrap();
 
         let usage = Arc::new(CloudAIUsageStore::in_memory());
         let ts_cfg_suggest_only = TypeSafeExperimentalConfig {
@@ -7618,10 +7670,11 @@ mod tests {
         };
 
         // Case A: Pure-Jev unlock with VLM Disabled + auto_apply = false -> fills suggested_tags, leaves tags untouched
+        // Also verifies plain document assets are skipped by visual Jev tagging.
         let disabled_ai = AIProviderConfig::default();
         let res_a = engine
             .enrich_assets_with_ai(
-                &[target.id],
+                &[target.id, skipped_doc.id],
                 &disabled_ai,
                 None,
                 &ts_cfg_suggest_only,
@@ -7631,6 +7684,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res_a.len(), 1);
+        assert_eq!(res_a[0].id, target.id);
         assert!(res_a[0].tags.is_empty());
         assert_eq!(res_a[0].suggested_tags.len(), 2);
         assert_eq!(jev_hits.load(Ordering::SeqCst), 1);

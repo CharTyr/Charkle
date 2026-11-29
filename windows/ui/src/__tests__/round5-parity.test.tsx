@@ -266,9 +266,10 @@ describe('Round 5 Full macOS Parity Regressions (3D Ring Gallery, Responsive Doc
       pixelHeight: 1400,
     });
 
-    // TopFilterCapsule exposes 4th layout button "环形画廊" and hides density slider when active
+    // TopFilterCapsule consolidates 4-mode layout switcher & density slider inside "视图 ▾" popover (and hides density slider in ringGallery)
     const { unmount: unmountTop } = render(<TopFilterCapsule galleryViewportWidth={1100} />);
-    const ringBtn = screen.getByRole('radio', { name: '环形画廊' });
+    fireEvent.click(screen.getByTestId('gallery-view-menu-btn'));
+    const ringBtn = await screen.findByRole('radio', { name: '环形画廊' });
     expect(ringBtn).toBeInTheDocument();
     expect(screen.getByRole('slider', { name: '卡片缩放尺寸' })).toBeInTheDocument();
 

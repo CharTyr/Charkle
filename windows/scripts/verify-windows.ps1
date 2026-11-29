@@ -8,8 +8,10 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $windowsRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'tune-cargo-env.ps1')
 Push-Location $windowsRoot
 try {
+    Initialize-CharkleCargoBuildEnv
     Write-Host '==> Checking Windows toolchain prerequisites...' -ForegroundColor Cyan
     if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
         throw 'Node.js 22+ is required. Install with: winget install OpenJS.NodeJS.LTS'

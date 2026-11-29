@@ -1633,6 +1633,34 @@ impl LibraryDatabase {
         Ok(out)
     }
 
+    /// Returns all non-trashed `WebBookmark` assets currently carrying an attached video file in
+    /// one SQL query (eliminating N+1 lookups during cache statistics and eviction).
+    pub fn active_video_bookmarks(&self) -> CoreResult<Vec<AssetRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt =
+            conn.prepare("SELECT payload FROM assets WHERE trashed=0 AND kind='webBookmark'")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let bytes = row?;
+            if let Ok(asset) = serde_json::from_slice::<AssetRecord>(&bytes) {
+                if asset.has_attached_video_file() {
+                    out.push(asset);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns IDs of all non-trashed `WebBookmark` assets currently carrying an attached video file.
+    pub fn active_video_bookmark_ids(&self) -> CoreResult<HashSet<Uuid>> {
+        Ok(self
+            .active_video_bookmarks()?
+            .into_iter()
+            .map(|a| a.id)
+            .collect())
+    }
+
     /// Returns all asset IDs currently indexed in `board_assets` for `board_id`.
     pub fn board_asset_ids(&self, board_id: Uuid) -> CoreResult<HashSet<Uuid>> {
         let conn = self.lock_conn()?;
@@ -2673,10 +2701,13 @@ impl LibraryDatabase {
                                 .unwrap_or_else(AssetRichMetadata::default);
                             let mut merged_any = false;
                             for clip in dup_clips {
+                                let clip_title = clip.title.as_deref().unwrap_or("").trim();
                                 let already_exists = rich.video_clip_annotations.iter().any(|k| {
+                                    let k_title = k.title.as_deref().unwrap_or("").trim();
                                     k.id.eq_ignore_ascii_case(&clip.id)
                                         || ((k.start_seconds - clip.start_seconds).abs() < 0.05
                                             && (k.end_seconds - clip.end_seconds).abs() < 0.05
+                                            && k_title.eq_ignore_ascii_case(clip_title)
                                             && k.note.trim().eq_ignore_ascii_case(clip.note.trim()))
                                 });
                                 if !already_exists {

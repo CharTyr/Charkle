@@ -350,10 +350,94 @@ describe('Windows Video Clip Annotations (non-destructive time-range bookmarks i
     fireEvent.keyDown(endHandle, { key: 'ArrowRight' });
     expect((screen.getByTestId('clip-end-input') as HTMLInputElement).value).toBe('01:11');
 
-    // Save trimmed clip and verify persisted range
+    // Save trimmed clip with a title and verify persisted range
+    fireEvent.change(screen.getByTestId('clip-title-input'), {
+      target: { value: '拉手截取测试' },
+    });
     fireEvent.click(screen.getByTestId('clip-save-btn'));
     const savedItem = await screen.findByTestId('video-clip-item');
     expect(savedItem.textContent).toContain('00:35 – 01:11');
+  });
+
+  it('rejects empty title and note even when end > start, and blurs focused inputs before closing composer on Escape', async () => {
+    stubCanvasFrameCapture();
+    const biliAsset = makeBilibiliBoundVideoAsset();
+    mock.seedAssets([biliAsset]);
+    useLibraryStore.setState({ assets: [biliAsset], allAssets: [biliAsset] });
+
+    render(<SocialPostViewer asset={biliAsset} />);
+    const video = screen.getByTestId('bound-local-video-player') as HTMLVideoElement;
+    configureVideoMetrics(video, { currentTime: 10, duration: 180 });
+    fireEvent(video, new Event('loadedmetadata'));
+
+    fireEvent.click(screen.getByTestId('clip-new-btn'));
+    expect((screen.getByTestId('clip-start-input') as HTMLInputElement).value).toBe('00:10');
+    expect((screen.getByTestId('clip-end-input') as HTMLInputElement).value).toBe('00:15');
+
+    // Clicking save with blank title and blank note must fail validation (contract alignment)
+    fireEvent.click(screen.getByTestId('clip-save-btn'));
+    expect(screen.getByTestId('clip-validation-error').textContent).toContain('至少一项非空');
+    expect(screen.queryByTestId('video-clip-item')).toBeNull();
+
+    // Pressing Escape while typing inside textarea blurs first without closing composer
+    const noteInput = screen.getByTestId('clip-note-input') as HTMLTextAreaElement;
+    noteInput.focus();
+    fireEvent.change(noteInput, { target: { value: '草稿内容不应丢失' } });
+    fireEvent.keyDown(noteInput, { key: 'Escape' });
+    expect(screen.getByTestId('video-clip-editor')).toBeInTheDocument();
+    expect(document.activeElement).not.toBe(noteInput);
+
+    // Pressing Escape a second time (when no input is focused) closes the composer
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByTestId('video-clip-editor')).toBeNull();
+    });
+  });
+
+  it('clears pending cross-panel clip seek and shows a toast when local video is not yet downloaded', async () => {
+    const clipId = '40000000-0000-4000-8000-000000000088';
+    const streamingOnly = makeBilibiliBoundVideoAsset({
+      id: '30000000-0000-4000-8000-000000000088',
+      fileName: 'stream.md',
+      mimeType: 'text/markdown',
+      isLocalOriginalCached: false,
+      richMetadata: {
+        ...makeBilibiliBoundVideoAsset().richMetadata,
+        videoClipAnnotations: [
+          {
+            id: clipId,
+            startSeconds: 10,
+            endSeconds: 20,
+            title: '仅在线书签片段',
+            note: '待下载播放',
+            colorHex: '#2A60E0',
+            hasThumbnail: false,
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ],
+      },
+    });
+    mock.seedAssets([streamingOnly]);
+    useLibraryStore.setState({ assets: [streamingOnly], allAssets: [streamingOnly] });
+    useCoordinatorStore.getState().requestVideoClipSeek({
+      assetId: streamingOnly.id,
+      clipId,
+      startSeconds: 10,
+      endSeconds: 20,
+      autoplay: true,
+    });
+
+    render(<SocialPostViewer asset={streamingOnly} />);
+
+    await waitFor(() => {
+      expect(useCoordinatorStore.getState().pendingVideoClipSeek).toBeNull();
+    });
+    expect(
+      useCoordinatorStore
+        .getState()
+        .toasts.some((t) => t.message.includes('请先下载视频到本地')),
+    ).toBe(true);
   });
 
   it('supports clip annotations on downloaded generic web video bookmarks and standalone local videos while preserving Escape safety', async () => {

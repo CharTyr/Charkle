@@ -5,7 +5,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use charkle_core::traits::VolumeMountInspector;
+use charkle_types::traits::VolumeMountInspector;
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "windows")]

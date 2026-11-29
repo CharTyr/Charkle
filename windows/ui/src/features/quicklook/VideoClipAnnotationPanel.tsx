@@ -33,6 +33,7 @@ import {
   formatVideoTimestamp,
   getVideoClipAnnotations,
   parseVideoTimestamp,
+  sanitizeClipColorHex,
   type AssetRecord,
   type VideoClipAnnotation,
 } from '../../types/domain';
@@ -87,6 +88,9 @@ export function captureVideoElementClipThumbJpeg(
     return { imageBase64: base64, dataUrl, timestampSeconds: ts };
   } catch {
     return null;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
 }
 
@@ -215,7 +219,7 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
   const [draftThumbBase64, setDraftThumbBase64] = useState<string | null>(null);
   const [draftThumbDataUrl, setDraftThumbDataUrl] = useState<string | null>(null);
   const [editingHadThumb, setEditingHadThumb] = useState(false);
-  const [removeThumb, setRemoveThumb] = useState(false);
+  const [composerThumbFailed, setComposerThumbFailed] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -228,13 +232,15 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
   const [activePlayback, setActivePlayback] = useState<ActiveClipPlayback | null>(null);
   const [failedThumbIds, setFailedThumbIds] = useState<Record<string, boolean>>({});
 
+  const activeAssetIdRef = useRef(asset.id);
+  activeAssetIdRef.current = asset.id;
   const activePlaybackRef = useRef<ActiveClipPlayback | null>(null);
   activePlaybackRef.current = activePlayback;
   const programmaticSeekUntilRef = useRef<number>(0);
   const suppressTimelineClickUntilRef = useRef<number>(0);
   const timelineRef = useRef<HTMLDivElement | null>(null);
-  const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
   const dragSessionRef = useRef<ActiveDragSession | null>(null);
+  const flashRafRef = useRef<number | null>(null);
   const flashTimerRef = useRef<number | null>(null);
   const pendingSeekThumbCleanupRef = useRef<(() => void) | null>(null);
   const manualThumbLockedRef = useRef<boolean>(false);
@@ -273,30 +279,44 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
     }
   }, []);
 
-  const triggerHandleFlash = useCallback((side: Exclude<FlashHandleSide, null>) => {
+  const clearFlashHandleTimers = useCallback(() => {
+    if (flashRafRef.current != null) {
+      window.cancelAnimationFrame(flashRafRef.current);
+      flashRafRef.current = null;
+    }
     if (flashTimerRef.current != null) {
       window.clearTimeout(flashTimerRef.current);
       flashTimerRef.current = null;
     }
-    setFlashHandle(null);
-    window.requestAnimationFrame(() => {
-      setFlashHandle(side);
-      flashTimerRef.current = window.setTimeout(() => {
-        setFlashHandle(null);
-        flashTimerRef.current = null;
-      }, 480);
-    });
   }, []);
+
+  const triggerHandleFlash = useCallback(
+    (side: Exclude<FlashHandleSide, null>) => {
+      clearFlashHandleTimers();
+      setFlashHandle(null);
+      flashRafRef.current = window.requestAnimationFrame(() => {
+        flashRafRef.current = null;
+        if (flashTimerRef.current != null) {
+          window.clearTimeout(flashTimerRef.current);
+          flashTimerRef.current = null;
+        }
+        setFlashHandle(side);
+        flashTimerRef.current = window.setTimeout(() => {
+          setFlashHandle(null);
+          flashTimerRef.current = null;
+        }, 480);
+      });
+    },
+    [clearFlashHandleTimers],
+  );
 
   // Reset transient editor/playback state when switching assets
   useEffect(() => {
     clearPendingSeekThumbCapture();
-    if (flashTimerRef.current != null) {
-      window.clearTimeout(flashTimerRef.current);
-      flashTimerRef.current = null;
-    }
+    clearFlashHandleTimers();
     dragSessionRef.current = null;
     manualThumbLockedRef.current = false;
+    activePlaybackRef.current = null;
     setEditorOpen(false);
     setEditingClipId(null);
     setValidationError(null);
@@ -311,21 +331,18 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
     setDraftThumbBase64(null);
     setDraftThumbDataUrl(null);
     setEditingHadThumb(false);
-    setRemoveThumb(false);
+    setComposerThumbFailed(false);
     setCurrentTime(0);
     setVideoDuration(0);
     setIsPlaying(false);
-  }, [asset.id, clearPendingSeekThumbCapture]);
+  }, [asset.id, clearPendingSeekThumbCapture, clearFlashHandleTimers]);
 
   useEffect(() => {
     return () => {
       clearPendingSeekThumbCapture();
-      if (flashTimerRef.current != null) {
-        window.clearTimeout(flashTimerRef.current);
-        flashTimerRef.current = null;
-      }
+      clearFlashHandleTimers();
     };
-  }, [clearPendingSeekThumbCapture]);
+  }, [clearPendingSeekThumbCapture, clearFlashHandleTimers]);
 
   // Event-driven sync with live `<video>` element (zero polling / zero idle CPU)
   useEffect(() => {
@@ -334,7 +351,7 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
       return;
     }
 
-    const syncMetrics = () => {
+    const syncMetrics = (enforceBounds: boolean) => {
       const nextTime = Number.isFinite(videoElement.currentTime)
         ? Math.max(0, videoElement.currentTime)
         : 0;
@@ -345,6 +362,8 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
       setCurrentTime(nextTime);
       if (nextDur > 0) setVideoDuration(nextDur);
       setIsPlaying(!videoElement.paused && !videoElement.ended);
+
+      if (!enforceBounds || videoElement.seeking) return;
 
       const active = activePlaybackRef.current;
       if (active && active.endSeconds > active.startSeconds + 0.05) {
@@ -360,11 +379,15 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
             videoElement.currentTime = active.endSeconds;
             setCurrentTime(active.endSeconds);
             setIsPlaying(false);
+            activePlaybackRef.current = null;
             setActivePlayback(null);
           }
         }
       }
     };
+
+    const handleTimeUpdate = () => syncMetrics(true);
+    const handlePassiveSync = () => syncMetrics(false);
 
     const handleSeeked = () => {
       const nextTime = Number.isFinite(videoElement.currentTime)
@@ -374,6 +397,7 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
       const active = activePlaybackRef.current;
       if (active && Date.now() > programmaticSeekUntilRef.current) {
         if (nextTime < active.startSeconds - 0.6 || nextTime > active.endSeconds + 0.6) {
+          activePlaybackRef.current = null;
           setActivePlayback(null);
         }
       }
@@ -388,24 +412,25 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
         return;
       }
       setIsPlaying(false);
+      activePlaybackRef.current = null;
       setActivePlayback(null);
     };
 
-    syncMetrics();
-    videoElement.addEventListener('timeupdate', syncMetrics);
-    videoElement.addEventListener('loadedmetadata', syncMetrics);
-    videoElement.addEventListener('durationchange', syncMetrics);
-    videoElement.addEventListener('play', syncMetrics);
-    videoElement.addEventListener('pause', syncMetrics);
+    syncMetrics(false);
+    videoElement.addEventListener('timeupdate', handleTimeUpdate);
+    videoElement.addEventListener('loadedmetadata', handlePassiveSync);
+    videoElement.addEventListener('durationchange', handlePassiveSync);
+    videoElement.addEventListener('play', handlePassiveSync);
+    videoElement.addEventListener('pause', handlePassiveSync);
     videoElement.addEventListener('seeked', handleSeeked);
     videoElement.addEventListener('ended', handleEnded);
 
     return () => {
-      videoElement.removeEventListener('timeupdate', syncMetrics);
-      videoElement.removeEventListener('loadedmetadata', syncMetrics);
-      videoElement.removeEventListener('durationchange', syncMetrics);
-      videoElement.removeEventListener('play', syncMetrics);
-      videoElement.removeEventListener('pause', syncMetrics);
+      videoElement.removeEventListener('timeupdate', handleTimeUpdate);
+      videoElement.removeEventListener('loadedmetadata', handlePassiveSync);
+      videoElement.removeEventListener('durationchange', handlePassiveSync);
+      videoElement.removeEventListener('play', handlePassiveSync);
+      videoElement.removeEventListener('pause', handlePassiveSync);
       videoElement.removeEventListener('seeked', handleSeeked);
       videoElement.removeEventListener('ended', handleEnded);
     };
@@ -419,19 +444,20 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
       }
       const clampedStart = Math.max(0, startSeconds);
       const clampedEnd = Math.max(clampedStart, endSeconds);
+      const nextPlayback =
+        clampedEnd > clampedStart + 0.05
+          ? {
+              clipId,
+              startSeconds: clampedStart,
+              endSeconds: clampedEnd,
+              loop,
+            }
+          : null;
+      activePlaybackRef.current = nextPlayback;
+      setActivePlayback(nextPlayback);
       programmaticSeekUntilRef.current = Date.now() + 450;
       videoElement.currentTime = clampedStart;
       setCurrentTime(clampedStart);
-      if (clampedEnd > clampedStart + 0.05) {
-        setActivePlayback({
-          clipId,
-          startSeconds: clampedStart,
-          endSeconds: clampedEnd,
-          loop,
-        });
-      } else {
-        setActivePlayback(null);
-      }
       if (autoplay) {
         setIsPlaying(true);
         void videoElement.play?.()?.catch?.(() => {});
@@ -443,10 +469,31 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
   // Fulfill cross-panel seek requests (e.g., clicking a clip inside the Inspector panel)
   useEffect(() => {
     if (!pendingVideoClipSeek || pendingVideoClipSeek.assetId !== asset.id) return;
-    if (!canCaptureClips || !videoElement) return;
+    if (!canCaptureClips) {
+      clearPendingVideoClipSeek();
+      pushToast({ message: '请先下载视频到本地，再跳转到该片段播放', tone: 'info' });
+      return;
+    }
+    if (!videoElement) return;
     const req = pendingVideoClipSeek;
     clearPendingVideoClipSeek();
     seekAndPlayRange(req.clipId, req.startSeconds, req.endSeconds, false, req.autoplay ?? true);
+    if (videoElement.readyState < 1) {
+      const onLoadedMetadata = () => {
+        if (activeAssetIdRef.current !== req.assetId) return;
+        seekAndPlayRange(
+          req.clipId,
+          req.startSeconds,
+          req.endSeconds,
+          false,
+          req.autoplay ?? true,
+        );
+      };
+      videoElement.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+      return () => {
+        videoElement.removeEventListener('loadedmetadata', onLoadedMetadata);
+      };
+    }
   }, [
     pendingVideoClipSeek,
     asset.id,
@@ -454,6 +501,7 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
     videoElement,
     clearPendingVideoClipSeek,
     seekAndPlayRange,
+    pushToast,
   ]);
 
   const readNowSeconds = useCallback((): number => {
@@ -468,7 +516,7 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
     if (thumb) {
       setDraftThumbBase64(thumb.imageBase64);
       setDraftThumbDataUrl(thumb.dataUrl);
-      setRemoveThumb(false);
+      setComposerThumbFailed(false);
     }
     return thumb;
   }, []);
@@ -510,6 +558,8 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
   );
 
   const openNewClipComposer = useCallback(() => {
+    clearPendingSeekThumbCapture();
+    dragSessionRef.current = null;
     const nowSec = readNowSeconds();
     let startSec = nowSec;
     let endSec = defaultEndAfter(nowSec);
@@ -526,7 +576,7 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
     setNoteDraft('');
     setColorHex(CLIP_MARKER_COLORS[0].hex);
     setEditingHadThumb(false);
-    setRemoveThumb(false);
+    setComposerThumbFailed(false);
     setDraftThumbBase64(null);
     setDraftThumbDataUrl(null);
     setValidationError(null);
@@ -537,7 +587,13 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
     setEditorOpen(true);
     setTrimSessionId((n) => n + 1);
     captureCurrentThumb();
-  }, [readNowSeconds, defaultEndAfter, effectiveDuration, captureCurrentThumb]);
+  }, [
+    clearPendingSeekThumbCapture,
+    readNowSeconds,
+    defaultEndAfter,
+    effectiveDuration,
+    captureCurrentThumb,
+  ]);
 
   const handleMarkInPoint = useCallback(() => {
     if (!editorOpen) return;
@@ -592,17 +648,19 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
 
   const openEditClipComposer = useCallback(
     (clip: VideoClipAnnotation) => {
+      clearPendingSeekThumbCapture();
+      dragSessionRef.current = null;
       manualThumbLockedRef.current = Boolean(clip.hasThumbnail);
       setEditingClipId(clip.id);
       setStartText(formatTimestampForInput(clip.startSeconds, effectiveDuration));
       setEndText(formatTimestampForInput(clip.endSeconds, effectiveDuration));
       setTitleDraft(clip.title ?? '');
       setNoteDraft(clip.note ?? '');
-      setColorHex(clip.colorHex || CLIP_MARKER_COLORS[0].hex);
+      setColorHex(sanitizeClipColorHex(clip.colorHex, CLIP_MARKER_COLORS[0].hex));
       setDraftThumbBase64(null);
       setDraftThumbDataUrl(null);
       setEditingHadThumb(Boolean(clip.hasThumbnail));
-      setRemoveThumb(false);
+      setComposerThumbFailed(false);
       setValidationError(null);
       setDragMode(null);
       setDragRange(null);
@@ -611,7 +669,7 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
       setEditorOpen(true);
       setTrimSessionId((n) => n + 1);
     },
-    [effectiveDuration],
+    [clearPendingSeekThumbCapture, effectiveDuration],
   );
 
   const closeComposer = useCallback(() => {
@@ -640,6 +698,10 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
+        if (isEditableKeyboardTarget(e.target)) {
+          (e.target as HTMLElement).blur();
+          return;
+        }
         closeComposer();
         return;
       }
@@ -693,14 +755,17 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
       setCurrentTime(targetSec);
     };
 
-    const onPointerMove = (e: PointerEvent) => {
+    let moveRafId: number | null = null;
+    let pendingClientX: number | null = null;
+
+    const applyPointerMove = (clientX: number) => {
       const session = dragSessionRef.current;
       if (!session) return;
-      if (Math.abs(e.clientX - session.originClientX) >= 2) {
+      if (Math.abs(clientX - session.originClientX) >= 2) {
         session.hasMoved = true;
       }
       const dur = effectiveDurationRef.current;
-      const sec = getSecFromClientX(e.clientX);
+      const sec = getSecFromClientX(clientX);
       if (sec == null || dur <= 0) return;
 
       const minGap = computeMinClipSpan(dur);
@@ -750,7 +815,37 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
       }
     };
 
-    const finishDrag = () => {
+    const onPointerMove = (e: PointerEvent) => {
+      const session = dragSessionRef.current;
+      if (!session || e.pointerId !== session.pointerId) return;
+      if (moveRafId === null) {
+        applyPointerMove(e.clientX);
+        moveRafId = window.requestAnimationFrame(() => {
+          moveRafId = null;
+          if (pendingClientX !== null) {
+            const x = pendingClientX;
+            pendingClientX = null;
+            applyPointerMove(x);
+          }
+        });
+      } else {
+        pendingClientX = e.clientX;
+      }
+    };
+
+    const finishDrag = (e: PointerEvent) => {
+      const activeSession = dragSessionRef.current;
+      if (activeSession && e.pointerId !== activeSession.pointerId) return;
+      if (moveRafId !== null) {
+        window.cancelAnimationFrame(moveRafId);
+        moveRafId = null;
+      }
+      if (pendingClientX !== null) {
+        const finalX = pendingClientX;
+        pendingClientX = null;
+        applyPointerMove(finalX);
+      }
+
       const session = dragSessionRef.current;
       dragSessionRef.current = null;
       if (session?.captureTarget) {
@@ -774,13 +869,16 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
           let committedEnd = session.currentEnd;
 
           if (dur >= 3) {
-            committedStart = Math.round(committedStart);
-            committedEnd = Math.round(committedEnd);
+            committedStart = clampNumber(Math.round(committedStart), 0, dur);
+            committedEnd = clampNumber(Math.round(committedEnd), 0, dur);
             if (committedEnd < committedStart + minGap) {
               if (session.mode === 'start') {
                 committedStart = Math.max(0, committedEnd - minGap);
               } else {
                 committedEnd = Math.min(dur, committedStart + minGap);
+                if (committedEnd < committedStart + minGap) {
+                  committedStart = Math.max(0, committedEnd - minGap);
+                }
               }
             }
           }
@@ -789,6 +887,10 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
           setEndText(formatTimestampForInput(committedEnd, dur));
 
           if (session.mode === 'start' || session.mode === 'move') {
+            const video = videoElementRef.current;
+            if (video && Math.abs((video.currentTime || 0) - committedStart) > 0.05) {
+              scrubVideo(committedStart);
+            }
             scheduleAutoThumbCaptureAtCurrentFrame();
           }
         }
@@ -802,6 +904,10 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
     window.addEventListener('pointerup', finishDrag);
     window.addEventListener('pointercancel', finishDrag);
     return () => {
+      if (moveRafId !== null) {
+        window.cancelAnimationFrame(moveRafId);
+        moveRafId = null;
+      }
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', finishDrag);
       window.removeEventListener('pointercancel', finishDrag);
@@ -928,60 +1034,83 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
       setValidationError('结束时间不能早于开始时间。');
       return;
     }
+    if (
+      effectiveDuration > 0 &&
+      (startSec > effectiveDuration + 0.5 || endSec > effectiveDuration + 0.5)
+    ) {
+      setValidationError('起止时间不能超过视频总时长。');
+      return;
+    }
+    if (endSec > 86_400 * 7) {
+      setValidationError('时间戳超出允许范围。');
+      return;
+    }
     const trimmedTitle = titleDraft.trim();
     const trimmedNote = noteDraft.trim();
-    if (endSec <= startSec && !trimmedTitle && !trimmedNote) {
-      setValidationError('请设置有效的片段时间段或填写标注内容。');
+    if (!trimmedTitle && !trimmedNote) {
+      setValidationError('请填写片段标题或标注说明（至少一项非空）。');
       return;
     }
 
+    const requestAssetId = asset.id;
+    const requestEditingClipId = editingClipId;
     setSaving(true);
     setValidationError(null);
     try {
       let thumbToSend = draftThumbBase64;
-      if (!thumbToSend && !editingHadThumb && !removeThumb && videoElement) {
+      if (!thumbToSend && !editingHadThumb && videoElement) {
         const autoThumb = captureVideoElementClipThumbJpeg(videoElement);
         if (autoThumb) thumbToSend = autoThumb.imageBase64;
       }
-      const saved = await upsertVideoClipAnnotation(asset.id, {
-        clipId: editingClipId,
+      const saved = await upsertVideoClipAnnotation(requestAssetId, {
+        clipId: requestEditingClipId,
         startSeconds: startSec,
         endSeconds: endSec,
         title: trimmedTitle || null,
         note: trimmedNote,
         colorHex,
         thumbnailBase64: thumbToSend,
-        removeThumbnail: removeThumb,
+        removeThumbnail: false,
       });
+      if (activeAssetIdRef.current !== requestAssetId) return;
       if (saved) {
-        if (editingClipId) {
+        if (requestEditingClipId) {
           setFailedThumbIds((prev) => {
-            if (!prev[editingClipId]) return prev;
+            if (!prev[requestEditingClipId]) return prev;
             const next = { ...prev };
-            delete next[editingClipId];
+            delete next[requestEditingClipId];
             return next;
           });
         }
         closeComposer();
       }
     } finally {
-      setSaving(false);
+      if (activeAssetIdRef.current === requestAssetId) {
+        setSaving(false);
+      }
     }
   };
 
   const handleDeleteClip = async (clip: VideoClipAnnotation) => {
     if (deletingId) return;
+    const requestAssetId = asset.id;
     setDeletingId(clip.id);
     try {
-      if (activePlayback?.clipId === clip.id) {
-        setActivePlayback(null);
+      const updated = await deleteVideoClipAnnotation(requestAssetId, clip.id);
+      if (activeAssetIdRef.current !== requestAssetId) return;
+      if (updated) {
+        if (activePlaybackRef.current?.clipId === clip.id) {
+          activePlaybackRef.current = null;
+          setActivePlayback(null);
+        }
+        if (editingClipId === clip.id) {
+          closeComposer();
+        }
       }
-      if (editingClipId === clip.id) {
-        closeComposer();
-      }
-      await deleteVideoClipAnnotation(asset.id, clip.id);
     } finally {
-      setDeletingId(null);
+      if (activeAssetIdRef.current === requestAssetId) {
+        setDeletingId(null);
+      }
     }
   };
 
@@ -1067,17 +1196,22 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
     : null;
   const composerThumbPreviewSrc = draftThumbDataUrl
     ? draftThumbDataUrl
-    : editingExistingClip && editingExistingClip.hasThumbnail && !removeThumb
+    : editingExistingClip && editingExistingClip.hasThumbnail && !composerThumbFailed
       ? withClipThumbCacheBust(
           transport.clipThumbnailUrl(asset.id, editingExistingClip.id),
           editingExistingClip.updatedAt,
         )
       : null;
 
-  const containerClass =
-    surface === 'stage'
-      ? 'w-full rounded-[var(--win-radius-card)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-flyout)] p-4 flex flex-col gap-3 shadow-[0_12px_36px_rgba(0,0,0,0.32)]'
-      : 'w-full rounded-[var(--win-radius-card)] bg-[var(--bg-subtle)]/65 border border-[var(--win-stroke-card)] p-3.5 flex flex-col gap-3';
+  const isCollapsedEmpty = clips.length === 0 && !editorOpen;
+
+  const containerClass = isCollapsedEmpty
+    ? surface === 'stage'
+      ? 'w-full rounded-[var(--win-radius-card)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-flyout)] px-3 py-1.5 flex flex-col shadow-[0_8px_24px_rgba(0,0,0,0.24)]'
+      : 'w-full rounded-[var(--win-radius-card)] bg-[var(--bg-subtle)]/55 border border-[var(--win-stroke-card)] px-3 py-1.5 flex flex-col'
+    : surface === 'stage'
+      ? 'w-full rounded-[var(--win-radius-card)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-flyout)] p-3.5 flex flex-col gap-2.5 shadow-[0_12px_36px_rgba(0,0,0,0.32)]'
+      : 'w-full rounded-[var(--win-radius-card)] bg-[var(--bg-subtle)]/65 border border-[var(--win-stroke-card)] p-3 flex flex-col gap-2.5';
 
   const startPct =
     activeTrimRange && effectiveDuration > 0
@@ -1100,6 +1234,7 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
     <section
       data-testid="video-clip-annotation-panel"
       data-marking-mode={editorOpen ? 'true' : 'false'}
+      data-collapsed-empty={isCollapsedEmpty ? 'true' : 'false'}
       aria-label="视频片段标注"
       className={containerClass}
     >
@@ -1107,35 +1242,41 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
           <Bookmark16Regular className="w-4 h-4 text-[var(--accent)] shrink-0" />
-          <h4 className="text-[13px] font-semibold text-[var(--text-primary)]">视频片段标注</h4>
-          {clips.length > 0 && (
-            <span
-              data-testid="video-clip-count-badge"
-              className="px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold charkle-tabular"
-            >
-              {clips.length} 个片段
-            </span>
-          )}
-          {editorOpen && (
-            <span
-              data-testid="video-clip-mode-badge"
-              className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--accent)]/14 border border-[var(--accent)]/30 text-[var(--accent)] text-[11px] font-semibold"
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />
-              {editingClipId ? '正在编辑片段' : '正在标记片段'}
-            </span>
-          )}
-          {canCaptureClips && (
-            <span
-              data-testid="video-clip-playhead"
-              className="inline-flex items-center gap-1 text-[11.5px] charkle-mono charkle-tabular text-[var(--text-secondary)]"
-            >
-              <Clock16Regular className="w-3 h-3 shrink-0 text-[var(--text-tertiary)]" />
-              <span>
-                {formatVideoTimestamp(currentTime)}
-                {effectiveDuration > 0 ? ` / ${formatVideoTimestamp(effectiveDuration)}` : ''}
-              </span>
-            </span>
+          <h4 className="text-[12.5px] font-semibold text-[var(--text-primary)]">片段标注</h4>
+          {isCollapsedEmpty ? (
+            <span className="text-[11.5px] text-[var(--text-tertiary)]">· 暂无标记</span>
+          ) : (
+            <>
+              {clips.length > 0 && (
+                <span
+                  data-testid="video-clip-count-badge"
+                  className="px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold charkle-tabular"
+                >
+                  {clips.length} 个片段
+                </span>
+              )}
+              {editorOpen && (
+                <span
+                  data-testid="video-clip-mode-badge"
+                  className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--accent)]/14 border border-[var(--accent)]/30 text-[var(--accent)] text-[11px] font-semibold"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />
+                  {editingClipId ? '正在编辑片段' : '正在标记片段'}
+                </span>
+              )}
+              {canCaptureClips && (
+                <span
+                  data-testid="video-clip-playhead"
+                  className="inline-flex items-center gap-1 text-[11.5px] charkle-mono charkle-tabular text-[var(--text-secondary)]"
+                >
+                  <Clock16Regular className="w-3 h-3 shrink-0 text-[var(--text-tertiary)]" />
+                  <span>
+                    {formatVideoTimestamp(currentTime)}
+                    {effectiveDuration > 0 ? ` / ${formatVideoTimestamp(effectiveDuration)}` : ''}
+                  </span>
+                </span>
+              )}
+            </>
           )}
         </div>
 
@@ -1151,7 +1292,7 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
                   transition={WIN_TRANSITION_FAST}
                 >
                   <Button
-                    variant="accent"
+                    variant={isCollapsedEmpty ? 'subtle' : 'accent'}
                     size="xs"
                     data-testid="clip-new-btn"
                     onClick={openNewClipComposer}
@@ -1226,8 +1367,8 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
         )}
       </div>
 
-      {/* Interactive Timeline & Guided Range Trimmer */}
-      {canCaptureClips && effectiveDuration > 0 && (
+      {/* Interactive Timeline & Guided Range Trimmer (expanded only when clips exist or marking) */}
+      {!isCollapsedEmpty && canCaptureClips && effectiveDuration > 0 && (
         <div
           className={[
             'flex flex-col gap-1.5 rounded-[var(--win-radius-card)] transition-colors duration-160',
@@ -1341,12 +1482,9 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
           <div className={editorOpen ? 'px-[16px]' : ''}>
             <div
               ref={timelineRef}
-              role="slider"
+              role="group"
               tabIndex={0}
               aria-label="视频片段标注时间轴"
-              aria-valuemin={0}
-              aria-valuemax={Math.round(effectiveDuration)}
-              aria-valuenow={Math.round(currentTime)}
               data-testid="video-clip-timeline"
               data-trimming={editorOpen ? 'true' : 'false'}
               onClick={handleTimelineClick}
@@ -1414,7 +1552,10 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
                     100;
                   const clipWidthPct = Math.max(1.8, Math.min(100 - clipLeftPct, rawWidthPct));
                   const isActive = activePlayback?.clipId === clip.id;
-                  const markerColor = clip.colorHex || CLIP_MARKER_COLORS[0].hex;
+                  const markerColor = sanitizeClipColorHex(
+                    clip.colorHex,
+                    CLIP_MARKER_COLORS[0].hex,
+                  );
                   const label = `${formatVideoClipRange(clip.startSeconds, clip.endSeconds)}${clip.title ? ` · ${clip.title}` : clip.note ? ` · ${clip.note.slice(0, 28)}` : ''}`;
 
                   return (
@@ -1651,6 +1792,7 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
                     <img
                       src={composerThumbPreviewSrc}
                       alt="片段关键帧预览"
+                      onError={() => setComposerThumbFailed(true)}
                       className="w-full h-full object-cover"
                     />
                   ) : (
@@ -1723,8 +1865,11 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
                     data-testid="clip-title-input"
                     aria-label="片段标题"
                     value={titleDraft}
-                    onChange={(e) => setTitleDraft(e.target.value)}
-                    placeholder="片段标题（可选，例如：运镜转场 / 配色光影）"
+                    onChange={(e) => {
+                      setTitleDraft(e.target.value);
+                      setValidationError(null);
+                    }}
+                    placeholder="片段标题（与标注说明至少填写一项，例如：运镜转场 / 配色光影）"
                     className="win-input-elevation flex-1 min-w-0 h-7 px-2 rounded-[var(--win-radius-control)] bg-[var(--bg-inspector-field)] text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none"
                   />
                   {canCaptureClips && activeTrimRange && (
@@ -1751,7 +1896,6 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
             </div>
 
             <textarea
-              ref={noteInputRef}
               rows={2}
               data-testid="clip-note-input"
               aria-label="片段标注笔记"
@@ -1826,13 +1970,7 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
       </AnimatePresence>
 
       {/* Saved Clip Annotations List */}
-      {clips.length === 0 ? (
-        !editorOpen && canCaptureClips ? (
-          <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
-            点击右上角「标记片段」，即可在时间轴上拖动左右拉手或用当前播放点定标起点与终点，将关键帧与笔记保留在此详情页中。
-          </p>
-        ) : null
-      ) : (
+      {clips.length > 0 && (
         <div data-testid="video-clip-list" className="flex flex-col gap-2">
           {clips.map((clip) => {
             const isEditingThis = editorOpen && editingClipId === clip.id;
@@ -1843,7 +1981,7 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
               canCaptureClips &&
               currentTime >= clip.startSeconds - 0.15 &&
               currentTime <= clip.endSeconds + 0.15;
-            const markerColor = clip.colorHex || CLIP_MARKER_COLORS[0].hex;
+            const markerColor = sanitizeClipColorHex(clip.colorHex, CLIP_MARKER_COLORS[0].hex);
             const thumbFailed = Boolean(failedThumbIds[clip.id]);
             const thumbSrc =
               clip.hasThumbnail && !thumbFailed
@@ -1874,6 +2012,7 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
                 <button
                   type="button"
                   data-testid={`clip-thumb-btn-${clip.id}`}
+                  aria-label={canCaptureClips ? `跳转到片段 ${rangeText} 播放` : `片段 ${rangeText}`}
                   title={canCaptureClips ? `跳转到 ${rangeText} 播放` : rangeText}
                   onClick={() => handleTogglePlayClip(clip)}
                   className="relative w-[96px] h-[54px] rounded-[var(--win-radius-control)] overflow-hidden bg-black/85 border border-[var(--win-stroke-control)] shrink-0 flex items-center justify-center cursor-pointer"

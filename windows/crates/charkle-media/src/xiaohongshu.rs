@@ -14,10 +14,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::media::resolvers::{ResolvedSocialPost, WebBookmarkResolver};
 use crate::models::core::{
     SocialMediaAttachment, SocialMediaAttachmentKind, SocialPlatform, SocialPostMetadata,
 };
+use crate::resolvers::{ResolvedSocialPost, WebBookmarkResolver};
 
 pub const XIAOHONGSHU_REFERER: &str = "https://www.xiaohongshu.com/";
 const XHS_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";

@@ -70,8 +70,12 @@ impl MediaKind {
             "jpg" | "jpeg" | "png" | "heic" | "heif" | "webp" | "tiff" | "tif" | "bmp" | "avif"
             | "jxl" => Self::Image,
             "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" => Self::Video,
-            "pdf" | "md" | "markdown" | "txt" | "rtf" | "docx" | "pptx" | "key" | "pages"
-            | "json" | "yaml" | "yml" | "toml" | "csv" => Self::Document,
+            "pdf" | "md" | "markdown" | "txt" | "rtf" | "doc" | "docx" | "docm" | "xls"
+            | "xlsx" | "xlsm" | "xlsb" | "ppt" | "pptx" | "pptm" | "pps" | "ppsx" | "wps"
+            | "et" | "dps" | "odt" | "ods" | "odp" | "key" | "pages" | "numbers" | "epub"
+            | "ofd" | "json" | "yaml" | "yml" | "toml" | "csv" | "tsv" | "log" | "xml" | "ini" => {
+                Self::Document
+            }
             "svg" | "psd" | "psb" | "sketch" | "fig" | "ai" | "eps" | "xd" | "afdesign"
             | "afphoto" => Self::DesignFile,
             "mp3" | "wav" | "m4a" | "aac" | "flac" | "ogg" | "aiff" | "aif" | "opus" | "caf"
@@ -1355,7 +1359,18 @@ impl AssetRecord {
         self.media_kind == MediaKind::Document
             && matches!(
                 ext.as_str(),
-                "txt" | "md" | "markdown" | "json" | "yaml" | "yml" | "toml" | "csv" | "rtf"
+                "txt"
+                    | "md"
+                    | "markdown"
+                    | "json"
+                    | "yaml"
+                    | "yml"
+                    | "toml"
+                    | "csv"
+                    | "tsv"
+                    | "log"
+                    | "xml"
+                    | "ini"
             )
     }
 }

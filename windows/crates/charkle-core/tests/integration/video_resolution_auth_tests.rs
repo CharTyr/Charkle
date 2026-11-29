@@ -3,8 +3,9 @@ use std::sync::Arc;
 use charkle_core::media::{
     build_http_cookie_header, format_netscape_cookies_txt, has_authenticated_cookies,
     parse_bilibili_quality_options, parse_youtube_innertube_quality_options,
-    parse_yt_dlp_json_quality_options, EphemeralCookieFile, StoredVideoPlatformSession,
-    VideoAuthPlatform, VideoAuthVaultStore, VideoCookieEntry, VideoPlatformAccountStatus,
+    parse_yt_dlp_json_quality_options, sweep_stale_ephemeral_cookie_files, EphemeralCookieFile,
+    StoredVideoPlatformSession, VideoAuthPlatform, VideoAuthVaultStore, VideoCookieEntry,
+    VideoPlatformAccountStatus,
 };
 use charkle_core::traits::InMemorySecretVault;
 use serde_json::json;
@@ -242,4 +243,127 @@ async fn video_auth_vault_and_ephemeral_cookies_sanitize_and_cleanup() {
         assert!(leaked_path.is_file());
     }
     assert!(!leaked_path.exists());
+}
+
+#[test]
+fn yt_dlp_json_parser_handles_vertical_video_null_fields_and_untrusted_format_ids() {
+    let payload = json!({
+        "duration": 60.0,
+        "formats": [
+            { "format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "filesize": null, "filesize_approx": 1200000 },
+            { "format_id": "--exec bad", "ext": "mp4", "width": 720, "height": 1280, "fps": 30, "vcodec": "avc1.64001f", "acodec": null, "filesize": null, "filesize_approx": 11000000, "tbr": 1500.0 },
+            { "format_id": "299", "ext": "mp4", "width": 1080, "height": 1920, "fps": 60, "vcodec": "avc1.64002a", "acodec": "none", "filesize": null, "filesize_approx": 24000000, "tbr": 3000.0 }
+        ]
+    });
+
+    let opts =
+        parse_yt_dlp_json_quality_options(&payload, Some(VideoAuthPlatform::Youtube), true, true);
+    assert_eq!(opts.len(), 2);
+
+    // 1. Vertical 1080x1920 adaptive stream buckets at 1080P (short edge), adds audio filesize_approx,
+    //    and emits safe exact format_id + raw height 1920 fallback.
+    let vertical_1080 = &opts[0];
+    assert_eq!(vertical_1080.height, 1080);
+    assert_eq!(vertical_1080.width, Some(1080));
+    assert_eq!(vertical_1080.file_size_bytes, Some(25_200_000));
+    let selector_1080 = vertical_1080.format_selector.as_deref().unwrap_or("");
+    assert!(selector_1080.starts_with("299+bestaudio"));
+    assert!(selector_1080.contains("height<=1920"));
+    assert!(vertical_1080.requires_ffmpeg);
+
+    // 2. Vertical 720x1280 stream with `"acodec": null` is treated as progressive, and untrusted
+    //    `format_id: "--exec bad"` is never emitted into format_selector.
+    let vertical_720 = &opts[1];
+    assert_eq!(vertical_720.height, 720);
+    assert!(vertical_720.is_progressive);
+    assert!(!vertical_720.requires_ffmpeg);
+    assert_eq!(vertical_720.file_size_bytes, Some(11_000_000));
+    let selector_720 = vertical_720.format_selector.as_deref().unwrap_or("");
+    assert!(!selector_720.contains("--exec"));
+    assert!(selector_720.contains("height<=1280"));
+}
+
+#[tokio::test]
+async fn video_auth_enforces_host_only_cookies_expiry_pruning_and_stale_file_sweep() {
+    let host_only = VideoCookieEntry {
+        domain: "bilibili.com".to_string(),
+        include_subdomains: false,
+        path: "/".to_string(),
+        secure: true,
+        expires: 4_102_444_800,
+        name: "SESSDATA".to_string(),
+        value: "host_only_token".to_string(),
+    };
+    let expired = VideoCookieEntry {
+        domain: ".bilibili.com".to_string(),
+        include_subdomains: true,
+        path: "/".to_string(),
+        secure: true,
+        expires: 100, // expired in 1970
+        name: "SESSDATA".to_string(),
+        value: "expired_token".to_string(),
+    };
+    let bad_name = VideoCookieEntry {
+        domain: ".bilibili.com".to_string(),
+        include_subdomains: true,
+        path: "/".to_string(),
+        secure: true,
+        expires: 4_102_444_800,
+        name: "BAD=NAME".to_string(),
+        value: "val\x00\x7f".to_string(),
+    };
+
+    // Host-only cookie must match apex host only, NOT subdomains.
+    assert!(build_http_cookie_header(std::slice::from_ref(&host_only), "bilibili.com").is_some());
+    assert!(
+        build_http_cookie_header(std::slice::from_ref(&host_only), "api.bilibili.com").is_none()
+    );
+
+    // Expired cookies do not authenticate.
+    assert!(!has_authenticated_cookies(
+        VideoAuthPlatform::Bilibili,
+        std::slice::from_ref(&expired)
+    ));
+
+    // Malformed cookie name containing `=` is excluded from HTTP header.
+    assert!(
+        build_http_cookie_header(std::slice::from_ref(&bad_name), "api.bilibili.com").is_none()
+    );
+
+    // Saving a session prunes expired cookies.
+    let vault = Arc::new(InMemorySecretVault::new());
+    let store = VideoAuthVaultStore::new(vault);
+    let session = StoredVideoPlatformSession {
+        status: VideoPlatformAccountStatus {
+            platform: VideoAuthPlatform::Bilibili,
+            signed_in: true,
+            display_name: Some("Tester".to_string()),
+            handle: None,
+            avatar_url: None,
+            is_vip: false,
+            vip_label: None,
+            cookie_count: 2,
+            updated_at: None,
+        },
+        cookies: vec![host_only, expired],
+    };
+    store.save_session(&session).await.expect("save");
+    let loaded = store
+        .load_session(VideoAuthPlatform::Bilibili)
+        .await
+        .expect("load")
+        .expect("present");
+    assert_eq!(loaded.cookies.len(), 1);
+    assert_eq!(loaded.status.cookie_count, 1);
+
+    // Startup sweep deletes orphaned `charkle-ck-*.txt` files without touching other files.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let orphan = tmp.path().join("charkle-ck-deadbeef.txt");
+    let keep = tmp.path().join("normal-file.txt");
+    std::fs::write(&orphan, "SESSDATA=secret").unwrap();
+    std::fs::write(&keep, "keep me").unwrap();
+    let swept = sweep_stale_ephemeral_cookie_files(tmp.path());
+    assert_eq!(swept, 1);
+    assert!(!orphan.exists());
+    assert!(keep.exists());
 }
