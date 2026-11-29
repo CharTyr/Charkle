@@ -1277,7 +1277,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             for item in incoming { media.removeFiles(for: item.asset) }
             throw error
         }
-        _ = try await evict(keeping: Set(committed.map(\.id)))
+        await evictBestEffort(keeping: Set(committed.map(\.id)), context: "importAssets")
 
         // 3. Fire heavier Vision OCR + optional Cloud AI auto-tagging in a tracked background task
         // (cancelled cleanly on deinit) so dropped files appear in Inbox immediately while still having
@@ -2422,7 +2422,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             await warmOfflinePins(result.filter(\.pinnedOffline).map(\.id))
             return try await database.transaction { store in try result.compactMap { try store.asset(id: $0.id) } }
         }
-        if patch.pinnedOffline == false { _ = try await evict(keeping: []) }
+        if patch.pinnedOffline == false { await evictBestEffort(keeping: [], context: "updateAssets") }
         return result
     }
 
@@ -2449,7 +2449,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             return try await database.transaction { store in try result.compactMap { try store.asset(id: $0.id) } }
         }
         if patches.contains(where: { $0.pinnedOffline == false }) {
-            _ = try await evict(keeping: [])
+            await evictBestEffort(keeping: [], context: "updateAssetsBatch")
         }
         return result
     }
@@ -3147,7 +3147,10 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 if profile.isPrimary {
                     remoteOverride = nil
                 } else {
-                    let map: [String: SecondaryAssetBinding] = try await database.state("backend.remoteAssets.\(profile.id.uuidString)") ?? [:]
+                    let activeScope: String? = try? await database.state(DriveSyncEngine.activeScopeStateKey(for: profile.id))
+                    let assetsKey = activeScope.map(DriveSyncEngine.scopedRemoteAssetsKey(for:))
+                        ?? "backend.remoteAssets.\(profile.id.uuidString)"
+                    let map: [String: SecondaryAssetBinding] = try await database.state(assetsKey) ?? [:]
                     guard let binding = map[assetID.uuidString] else { continue }
                     remoteOverride = binding.id
                 }
@@ -3156,7 +3159,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                     using: backendTransport,
                     remoteFileIDOverride: remoteOverride
                 )
-                _ = try await evict(keeping: [assetID])
+                await evictBestEffort(keeping: [assetID], context: "resolveOriginalURL")
                 return result
             } catch {
                 lastError = error
@@ -3211,6 +3214,14 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     private func evict(keeping: Set<UUID>) async throws -> CacheStats {
         let allowed = await canEvictCloudOriginals()
         return try await media.cache(in: database, evict: true, keeping: keeping, canEvictCloudOriginals: allowed)
+    }
+
+    private func evictBestEffort(keeping: Set<UUID>, context: String) async {
+        do {
+            _ = try await evict(keeping: keeping)
+        } catch {
+            engineLogger.warning("Post-\(context, privacy: .public) cache eviction failed after commit: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private func warmOfflinePins(_ ids: [UUID]) async {
@@ -3661,7 +3672,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             guard try store.board(id: id) != nil else { return }
             try store.record(.deleteBoard(id))
         }
-        _ = try await evict(keeping: [])
+        await evictBestEffort(keeping: [], context: "deleteBoard")
     }
 
     public func setBoardPinnedOffline(id: UUID, pinned: Bool) async throws {
@@ -3671,7 +3682,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             return try store.saveBoardLocally(board)
         }
         if pinned { await warmOfflinePins(board.referencedAssetIDs) }
-        else { _ = try await evict(keeping: []) }
+        else { await evictBestEffort(keeping: [], context: "setBoardPinnedOffline") }
     }
 
     public func extractBoardPalette(assetIDs: [UUID], count: Int) async throws -> [LabColor] {
@@ -5300,7 +5311,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             previousPending = remaining
         }
         if targetConfig.mode != .localOnly {
-            _ = try await evict(keeping: [])
+            await evictBestEffort(keeping: [], context: "migrateStorage")
         }
 
         let duration = start.duration(to: .now).components
@@ -5511,10 +5522,12 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 ? ((try? await database.projection("embeddings")) ?? [:])
                 : [:]
 
+            let previousGlobalLastSyncedAt = await driveSync.status().lastSyncedAt
             var statuses = await self.mergedBackendStatuses(for: config)
             var aggregated = SyncReport()
             var discoveredIDSet = Set<UUID>()
             var firstError: Error?
+            var failedBackendNames: [String] = []
             var succeededCount = 0
             let start = ContinuousClock.now
 
@@ -5566,9 +5579,10 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                     }
                 } catch {
                     if firstError == nil { firstError = error }
+                    failedBackendNames.append(profile.name)
                     if let sIdx = statuses.firstIndex(where: { $0.backendID == profile.id }) {
                         statuses[sIdx].phase = background ? .idle : .error(error.localizedDescription)
-                        statuses[sIdx].lastError = background ? statuses[sIdx].lastError : error.localizedDescription
+                        statuses[sIdx].lastError = error.localizedDescription
                         statuses[sIdx].currentDetail = background ? nil : error.localizedDescription
                         statuses[sIdx].progressFraction = nil
                     }
@@ -5591,7 +5605,12 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             if isMulti && succeededCount == enabled.count {
                 var cursors: [Int64] = []
                 for profile in enabled {
-                    let c: Int64 = (try? await database.state("backend.opCursor.\(profile.id.uuidString)")) ?? 0
+                    let activeScope: String? = profile.isPrimary
+                        ? nil
+                        : (try? await database.state(DriveSyncEngine.activeScopeStateKey(for: profile.id)))
+                    let cursorKey = activeScope.map(DriveSyncEngine.scopedOpCursorKey(for:))
+                        ?? "backend.opCursor.\(profile.id.uuidString)"
+                    let c: Int64 = (try? await database.state(cursorKey)) ?? 0
                     cursors.append(c)
                 }
                 if let safeMin = cursors.min(), safeMin > 0 {
@@ -5626,21 +5645,34 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 throw firstError
             }
 
+            aggregated.backendStatuses = statuses
+            aggregated.failedBackendNames = failedBackendNames
+            let allSucceeded = failedBackendNames.isEmpty
             self.recordSyncCompletion()
-            let partialErr = firstError?.localizedDescription
+            let partialErr: String? = {
+                guard !allSucceeded else { return nil }
+                let failedDetails = statuses
+                    .filter { $0.isEnabled && $0.lastError != nil }
+                    .compactMap { s in s.lastError.map { "\(s.name)：\($0)" } }
+                    .joined(separator: "；")
+                return failedDetails.isEmpty
+                    ? (firstError?.localizedDescription ?? "部分同步目标失败")
+                    : failedDetails
+            }()
             await driveSync.updateBackendStatuses(
                 statuses,
                 activeMode: config.primaryBackend.mode,
                 phase: .idle,
-                detail: nil,
+                detail: partialErr,
                 progress: nil,
                 lastError: .some(partialErr),
-                markSyncedNow: true
+                markSyncedNow: allSucceeded,
+                lastSyncedAtOverride: allSucceeded ? nil : .some(previousGlobalLastSyncedAt)
             )
 
             if !config.enabledCloudBackends.isEmpty,
                !background || aggregated.hasVisibleLibraryChanges || aggregated.uploadedOps > 0 {
-                _ = try await self.evict(keeping: [])
+                await self.evictBestEffort(keeping: [], context: "syncNow")
             }
 
             let duration = start.duration(to: .now).components

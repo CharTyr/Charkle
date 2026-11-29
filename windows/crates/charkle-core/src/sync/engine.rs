@@ -25,10 +25,10 @@ use crate::media::MediaPipeline;
 use crate::models::core::{AssetRecord, FilterCriteria, FolderRecord, MediaKind};
 use crate::models::media::ThumbnailTier;
 use crate::models::sync::{
-    DeletedAssetFingerprint, DeletedFolderFingerprint, DriveAccountInfo, DriveSyncConfig,
-    DriveTransportMode, RemoteDriveFile, StorageMigrationReport, SyncBackendProfile,
-    SyncBackendStatus, SyncLogLine, SyncManifest, SyncOperation, SyncOperationChange, SyncPhase,
-    SyncReport, SyncStatus,
+    AssetChanges, BoardChanges, DeletedAssetFingerprint, DeletedFolderFingerprint,
+    DriveAccountInfo, DriveSyncConfig, DriveTransportMode, RemoteDriveFile, SecondaryAssetBinding,
+    StorageMigrationReport, SyncBackendProfile, SyncBackendStatus, SyncLogLine, SyncManifest,
+    SyncOperation, SyncOperationChange, SyncPhase, SyncReport, SyncStamp, SyncStatus,
 };
 use crate::sync::icloud_drive::ICLOUD_PATH_ID_PREFIX;
 use crate::sync::local_folder::MOUNTED_PATH_ID_PREFIX;
@@ -865,10 +865,82 @@ impl DriveSyncEngine {
         Ok(report)
     }
 
+    pub fn active_scope_state_key(backend_id: Uuid) -> String {
+        format!("backend.activeScope.{}", format_swift_uuid(&backend_id))
+    }
+
+    pub fn scoped_op_cursor_key(scope: &str) -> String {
+        format!("backend.opCursor.{scope}")
+    }
+
+    pub fn scoped_remote_assets_key(scope: &str) -> String {
+        format!("backend.remoteAssets.{scope}")
+    }
+
+    pub fn scoped_remote_folders_key(scope: &str) -> String {
+        format!("backend.remoteFolders.{scope}")
+    }
+
+    pub fn scoped_initialized_key(scope: &str) -> String {
+        format!("backend.initialized.{scope}")
+    }
+
+    /// Resolves the active `remoteAssets` state key for a secondary backend (preferring its
+    /// scope-isolated map and falling back to the legacy unscoped key only before scope migration).
+    pub fn active_secondary_remote_assets_key(db: &LibraryDatabase, backend_id: Uuid) -> String {
+        if let Ok(Some(scope)) = db.state::<String>(&Self::active_scope_state_key(backend_id)) {
+            if !scope.is_empty() {
+                return Self::scoped_remote_assets_key(&scope);
+            }
+        }
+        format!("backend.remoteAssets.{}", format_swift_uuid(&backend_id))
+    }
+
+    /// Resolves the active `opCursor` state key for a backend profile.
+    pub fn active_backend_op_cursor_key(
+        db: &LibraryDatabase,
+        profile: &SyncBackendProfile,
+    ) -> String {
+        if !profile.is_primary {
+            if let Ok(Some(scope)) = db.state::<String>(&Self::active_scope_state_key(profile.id)) {
+                if !scope.is_empty() {
+                    return Self::scoped_op_cursor_key(&scope);
+                }
+            }
+        }
+        format!("backend.opCursor.{}", format_swift_uuid(&profile.id))
+    }
+
+    fn is_remote_id_within_target_root(
+        id: &str,
+        layout_root: &str,
+        transport: &dyn DriveTransport,
+    ) -> bool {
+        if !transport.accepts_remote_id(id) {
+            return false;
+        }
+        if id.split('/').any(|seg| seg == "..") {
+            return false;
+        }
+        if transport.is_path_based_transport() {
+            if layout_root == ICLOUD_PATH_ID_PREFIX {
+                return id.starts_with(ICLOUD_PATH_ID_PREFIX)
+                    && id.len() > ICLOUD_PATH_ID_PREFIX.len();
+            }
+            let trimmed_root = layout_root.trim_end_matches('/');
+            if trimmed_root.is_empty() {
+                return id.starts_with('/') && id.len() > 1;
+            }
+            return id.starts_with(&format!("{trimmed_root}/"));
+        }
+        true
+    }
+
     /// Non-clobbering bidirectional mirror sync for simultaneously connected secondary backends
     /// (e.g. iCloud Drive or WebDAV running alongside primary Google Drive).
-    /// Keeps its own per-backend remote folder/asset ID maps and op cursor so primary `driveFileID`
-    /// bindings are never overwritten and local changes & deletions fan out cleanly across all backends.
+    /// Keeps its own scope-isolated remote folder/asset maps and op cursor so primary `driveFileID`
+    /// bindings are never overwritten, retargeting A -> B never touches old root A, candidate claiming
+    /// & deletion require verified content hashes, and fresh replicas bootstrap full metadata.
     async fn sync_secondary_backend(
         &self,
         transport: &dyn DriveTransport,
@@ -878,9 +950,10 @@ impl DriveSyncEngine {
         let backend_id = options.backend_id.unwrap_or_else(Uuid::new_v4);
         let backend_id_str = format_swift_uuid(&backend_id);
         let start = Instant::now();
-        let op_cursor_key = format!("backend.opCursor.{backend_id_str}");
-        let remote_assets_key = format!("backend.remoteAssets.{backend_id_str}");
-        let remote_folders_key = format!("backend.remoteFolders.{backend_id_str}");
+        let active_scope_key = Self::active_scope_state_key(backend_id);
+        let legacy_op_cursor_key = format!("backend.opCursor.{backend_id_str}");
+        let legacy_remote_assets_key = format!("backend.remoteAssets.{backend_id_str}");
+        let legacy_remote_folders_key = format!("backend.remoteFolders.{backend_id_str}");
 
         self.update_progress(
             Some(SyncPhase::Scanning),
@@ -909,6 +982,11 @@ impl DriveSyncEngine {
                 layout.root
             )))
         );
+        let op_cursor_key = Self::scoped_op_cursor_key(&scope);
+        let remote_assets_key = Self::scoped_remote_assets_key(&scope);
+        let remote_folders_key = Self::scoped_remote_folders_key(&scope);
+        let initialized_key = Self::scoped_initialized_key(&scope);
+        let previous_active_scope: Option<String> = self.db.state(&active_scope_key)?;
 
         let mut report = SyncReport::default();
         self.update_manifest(&layout, existing_manifest.as_ref(), &scope, transport)
@@ -955,49 +1033,143 @@ impl DriveSyncEngine {
             None
         };
 
-        // 2. Load isolated secondary remote folder & asset maps
+        // 2. Load scope-isolated secondary remote folder & asset maps; absorb legacy unscoped maps
+        // ONLY when upgrading the exact same target root (NEVER across a root switch A -> B).
         let mut remote_folders: HashMap<String, String> =
             self.db.state(&remote_folders_key)?.unwrap_or_default();
-        let mut remote_assets: HashMap<String, String> =
+        let mut remote_assets: HashMap<String, SecondaryAssetBinding> =
             self.db.state(&remote_assets_key)?.unwrap_or_default();
+        let same_or_first_scope = previous_active_scope.is_none()
+            || previous_active_scope.as_deref() == Some(scope.as_str());
+        let mut absorbed_legacy = false;
+        if same_or_first_scope {
+            if let Ok(Some(legacy_folders)) = self
+                .db
+                .state::<HashMap<String, String>>(&legacy_remote_folders_key)
+            {
+                for (folder_id_str, remote_folder_id) in legacy_folders {
+                    if Self::is_remote_id_within_target_root(
+                        &remote_folder_id,
+                        &layout.root,
+                        transport,
+                    ) {
+                        remote_folders.insert(folder_id_str, remote_folder_id);
+                        absorbed_legacy = true;
+                    }
+                }
+                let _ = self
+                    .db
+                    .set_state::<HashMap<String, String>>(&legacy_remote_folders_key, None);
+            }
+            if let Ok(Some(legacy_assets)) = self
+                .db
+                .state::<HashMap<String, SecondaryAssetBinding>>(&legacy_remote_assets_key)
+            {
+                for (asset_id_str, binding) in legacy_assets {
+                    if Self::is_remote_id_within_target_root(&binding.id, &layout.root, transport) {
+                        remote_assets.insert(asset_id_str, binding);
+                        absorbed_legacy = true;
+                    }
+                }
+                let _ = self.db.set_state::<HashMap<String, SecondaryAssetBinding>>(
+                    &legacy_remote_assets_key,
+                    None,
+                );
+            }
+        }
+        remote_folders
+            .retain(|_, rid| Self::is_remote_id_within_target_root(rid, &layout.root, transport));
+        remote_assets.retain(|_, binding| {
+            Self::is_remote_id_within_target_root(&binding.id, &layout.root, transport)
+        });
+        self.db.set_state(&active_scope_key, Some(&scope))?;
 
         let all_folders = self.db.fetch_folders()?;
         let folders_by_id: HashMap<Uuid, FolderRecord> =
             all_folders.iter().cloned().map(|f| (f.id, f)).collect();
         let existing_asset_ids = self.db.existing_asset_ids()?;
+        let mut cursor_seq: i64 = self.db.state(&op_cursor_key)?.unwrap_or(0);
+        if cursor_seq == 0 && same_or_first_scope && absorbed_legacy {
+            if let Ok(Some(legacy_cursor)) = self.db.state::<i64>(&legacy_op_cursor_key) {
+                if legacy_cursor > 0 {
+                    cursor_seq = legacy_cursor;
+                    let _ = self.db.set_state(&op_cursor_key, Some(&cursor_seq));
+                    let _ = self.db.set_state::<i64>(&legacy_op_cursor_key, None);
+                }
+            }
+        }
+        let is_scope_initialized: bool = self.db.state(&initialized_key)?.unwrap_or(false);
+        let pending_after_cursor = self
+            .db
+            .pending_ops_after::<SyncOperation>(cursor_seq, 10_000)?;
 
-        // 2a. Propagate permanent asset deletions to this secondary backend
-        let mut stale_asset_keys: Vec<(String, String)> = Vec::new();
-        for (asset_id_str, remote_file_id) in &remote_assets {
+        // 2a. Propagate permanent asset deletions to this secondary backend ONLY when:
+        // (1) local asset has a permanent delete tombstone, (2) remote ID is within active target root,
+        // and (3) remote file's current SHA-256 matches the verified content hash or deleted fingerprint.
+        let mut stale_asset_keys: Vec<(String, SecondaryAssetBinding)> = Vec::new();
+        for (asset_id_str, binding) in &remote_assets {
             let still_exists = Uuid::parse_str(asset_id_str)
                 .ok()
                 .is_some_and(|uid| existing_asset_ids.contains(&uid));
             if !still_exists {
-                stale_asset_keys.push((asset_id_str.clone(), remote_file_id.clone()));
+                stale_asset_keys.push((asset_id_str.clone(), binding.clone()));
             }
         }
         if !stale_asset_keys.is_empty() {
-            let trash_concurrency = concurrency_limit(transport, 4);
-            let trash_results = run_bounded(
-                stale_asset_keys.clone(),
-                trash_concurrency,
-                |(_, remote_id)| async move {
-                    if transport.accepts_remote_id(&remote_id) {
-                        Self::trash_if_present(&remote_id, transport).await?;
-                    }
-                    Ok::<(), CoreError>(())
-                },
-            )
-            .await;
-            for res in trash_results {
-                res?;
+            let fingerprints = self
+                .db
+                .states_with_prefix::<DeletedAssetFingerprint>("deleted.content.")
+                .unwrap_or_default();
+            let mut hashes_by_asset: HashMap<Uuid, DeletedAssetFingerprint> = HashMap::new();
+            for (_, fp) in fingerprints {
+                hashes_by_asset
+                    .entry(fp.asset_id)
+                    .and_modify(|existing| {
+                        if fp.deleted_at > existing.deleted_at {
+                            *existing = fp.clone();
+                        }
+                    })
+                    .or_insert(fp);
             }
-            for (key, _) in stale_asset_keys {
-                remote_assets.remove(&key);
+            for (key, binding) in &stale_asset_keys {
+                if let Ok(uid) = Uuid::parse_str(key) {
+                    let is_tombstoned = self.db.is_tombstoned("asset", uid)?;
+                    let expected_hash = binding
+                        .content_hash
+                        .as_deref()
+                        .or_else(|| hashes_by_asset.get(&uid).map(|fp| fp.sha256.as_str()));
+                    if is_tombstoned
+                        && Self::is_remote_id_within_target_root(
+                            &binding.id,
+                            &layout.root,
+                            transport,
+                        )
+                    {
+                        if let Some(expected_sha256) = expected_hash {
+                            match self
+                                .remote_file_matches_sha256(&binding.id, expected_sha256, transport)
+                                .await
+                            {
+                                Ok(true) => {
+                                    Self::trash_if_present(&binding.id, transport).await?;
+                                }
+                                Ok(false) => {
+                                    // Content was replaced externally or legacy binding pointed to wrong file — preserve!
+                                }
+                                Err(CoreError::NotFound(_)) => {}
+                                Err(CoreError::Http {
+                                    status_code: 404, ..
+                                }) => {}
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    }
+                }
+                remote_assets.remove(key);
             }
         }
 
-        // 2b. Propagate deleted folders to this secondary backend (deepest-first, strictly only when empty)
+        // 2b. Propagate deleted folders to this secondary backend (deepest-first, strictly within active root & only when empty)
         let mut stale_folder_keys: Vec<(String, String)> = Vec::new();
         for (folder_id_str, remote_folder_id) in &remote_folders {
             let still_exists = Uuid::parse_str(folder_id_str)
@@ -1011,7 +1183,7 @@ impl DriveSyncEngine {
             let compatible_folder_ids: Vec<String> = stale_folder_keys
                 .iter()
                 .map(|(_, rid)| rid.clone())
-                .filter(|rid| transport.accepts_remote_id(rid))
+                .filter(|rid| Self::is_remote_id_within_target_root(rid, &layout.root, transport))
                 .collect();
             let empty_inv = BTreeMap::new();
             let _ = Self::trash_empty_folders_deepest_first(
@@ -1026,9 +1198,10 @@ impl DriveSyncEngine {
         }
 
         // 2c. Mirror active folder hierarchy & locally cached active assets onto this secondary
-        // backend without clobbering primary `drive_file_id` (excluding already-bound remote IDs
-        // and checkpointing every 20 uploads or on early failure).
-        let mut bound_remote_ids: HashSet<String> = remote_assets.values().cloned().collect();
+        // backend without clobbering primary `drive_file_id` (requiring verified content hash match
+        // before claiming any pre-existing remote candidate).
+        let mut bound_remote_ids: HashSet<String> =
+            remote_assets.values().map(|b| b.id.clone()).collect();
         let mirror_result: CoreResult<()> = async {
             self.update_progress(
                 Some(SyncPhase::Uploading {
@@ -1064,7 +1237,10 @@ impl DriveSyncEngine {
             let unmapped_cached: Vec<AssetRecord> = active_assets
                 .into_iter()
                 .filter(|a| {
-                    !remote_assets.contains_key(&format_swift_uuid(&a.id))
+                    remote_assets
+                        .get(&format_swift_uuid(&a.id))
+                        .and_then(|b| b.content_hash.as_ref())
+                        .is_none()
                         && self.media.cached_original(a).is_some()
                 })
                 .collect();
@@ -1104,25 +1280,92 @@ impl DriveSyncEngine {
                     let safe_name = sanitize_windows_filename(&asset.file_name);
                     let asset_id_str = format_swift_uuid(&asset.id);
                     let short_id = asset_id_str[..8].to_lowercase();
-                    let unclaimed_by_id = existing_files.iter().find(|f| {
-                        !f.is_folder()
-                            && !bound_remote_ids.contains(&f.id)
-                            && f.name.to_lowercase().contains(&short_id)
-                    });
-                    let unclaimed_by_name = existing_files.iter().find(|f| {
-                        !f.is_folder()
-                            && !bound_remote_ids.contains(&f.id)
-                            && f.name == safe_name
-                            && match f.size {
-                                Some(remote_size) if asset.file_size_bytes > 0 => {
-                                    remote_size == asset.file_size_bytes
+                    let local_digests = MediaPipeline::digests(&local_path)?;
+
+                    // If a legacy binding without content_hash already exists, verify its actual content first.
+                    if let Some(existing_binding) = remote_assets.get(&asset_id_str).cloned() {
+                        if existing_files.iter().any(|f| f.id == existing_binding.id) {
+                            match self
+                                .remote_file_matches_sha256(
+                                    &existing_binding.id,
+                                    &local_digests.sha256,
+                                    transport,
+                                )
+                                .await
+                            {
+                                Ok(true) => {
+                                    remote_assets.insert(
+                                        asset_id_str,
+                                        SecondaryAssetBinding {
+                                            id: existing_binding.id,
+                                            content_hash: Some(local_digests.sha256),
+                                        },
+                                    );
+                                    continue;
                                 }
-                                _ => true,
+                                Ok(false) | Err(CoreError::NotFound(_)) => {
+                                    bound_remote_ids.remove(&existing_binding.id);
+                                    remote_assets.remove(&asset_id_str);
+                                }
+                                Err(err) => return Err(err),
                             }
-                    });
-                    if let Some(matched) = unclaimed_by_id.or(unclaimed_by_name) {
-                        remote_assets.insert(asset_id_str, matched.id.clone());
-                        bound_remote_ids.insert(matched.id.clone());
+                        } else {
+                            bound_remote_ids.remove(&existing_binding.id);
+                            remote_assets.remove(&asset_id_str);
+                        }
+                    }
+
+                    // Narrow candidate files by exact name or canonical short-ID suffixed name,
+                    // then REQUIRE exact content digest verification (MD5 or SHA-256) before claiming!
+                    let mut single_taken = HashSet::new();
+                    single_taken.insert(safe_name.to_lowercase());
+                    let alternative =
+                        next_available_file_name(&safe_name, &short_id, &single_taken, 1);
+
+                    let mut verified_match: Option<RemoteDriveFile> = None;
+                    for candidate in &existing_files {
+                        if candidate.is_folder() || bound_remote_ids.contains(&candidate.id) {
+                            continue;
+                        }
+                        if !candidate.name.eq_ignore_ascii_case(&safe_name)
+                            && !candidate.name.eq_ignore_ascii_case(&alternative)
+                        {
+                            continue;
+                        }
+                        if let Some(md5) = candidate.md5_checksum.as_deref() {
+                            if !md5.eq_ignore_ascii_case(&local_digests.md5) {
+                                continue;
+                            }
+                        } else {
+                            if let Some(remote_size) = candidate.size {
+                                if remote_size != local_digests.bytes {
+                                    continue;
+                                }
+                            }
+                            if !self
+                                .remote_file_matches_sha256(
+                                    &candidate.id,
+                                    &local_digests.sha256,
+                                    transport,
+                                )
+                                .await?
+                            {
+                                continue;
+                            }
+                        }
+                        verified_match = Some(candidate.clone());
+                        break;
+                    }
+
+                    if let Some(matched) = verified_match {
+                        remote_assets.insert(
+                            asset_id_str,
+                            SecondaryAssetBinding {
+                                id: matched.id.clone(),
+                                content_hash: Some(local_digests.sha256),
+                            },
+                        );
+                        bound_remote_ids.insert(matched.id);
                         uploads_since_checkpoint += 1;
                         if uploads_since_checkpoint >= 20 {
                             uploads_since_checkpoint = 0;
@@ -1145,7 +1388,13 @@ impl DriveSyncEngine {
                     let uploaded = transport
                         .upload_file(&local_path, &uploaded_name, mime, &target_parent_id, None)
                         .await?;
-                    remote_assets.insert(asset_id_str, uploaded.id.clone());
+                    remote_assets.insert(
+                        asset_id_str,
+                        SecondaryAssetBinding {
+                            id: uploaded.id.clone(),
+                            content_hash: Some(local_digests.sha256),
+                        },
+                    );
                     bound_remote_ids.insert(uploaded.id.clone());
                     parent_listing_cache
                         .entry(target_parent_id)
@@ -1188,11 +1437,16 @@ impl DriveSyncEngine {
         self.db
             .set_state(&remote_assets_key, Some(&remote_assets))?;
 
-        // 4. Push local metadata/board ops after this backend's cursor (excluding primary-only driveFileID bindings)
-        let cursor_seq: i64 = self.db.state(&op_cursor_key)?.unwrap_or(0);
-        let pending_after_cursor = self
-            .db
-            .pending_ops_after::<SyncOperation>(cursor_seq, 10_000)?;
+        // 4. Bootstrap full metadata snapshot on initial setup of this target scope so an empty
+        // library restoring from this replica recovers exact UUIDs, tags, notes, clips, and boards.
+        if !is_scope_initialized {
+            let bootstrap_count = self
+                .publish_secondary_bootstrap_snapshot(transport, &layout, &scope, &all_folders)
+                .await?;
+            report.uploaded_ops += bootstrap_count;
+        }
+
+        // 4b. Push local metadata/board ops after this backend's cursor (excluding primary-only driveFileID bindings)
         let secondary_ops: Vec<(i64, SyncOperation)> = pending_after_cursor
             .iter()
             .filter(|(_, op)| match &op.change {
@@ -1204,7 +1458,11 @@ impl DriveSyncEngine {
                             .keys()
                             .all(|k| k == "driveFileID" || k == "fileName")
                         && delta.tags_added.is_empty()
-                        && delta.tags_removed.is_empty();
+                        && delta.tags_removed.is_empty()
+                        && delta
+                            .video_clip_annotations
+                            .as_ref()
+                            .is_none_or(|c| c.is_empty());
                     !is_primary_binding_only
                 }
                 SyncOperationChange::Folder(_) => op.project_location != Some(false),
@@ -1223,7 +1481,7 @@ impl DriveSyncEngine {
                 Some(0.78),
             )
             .await;
-            report.uploaded_ops = self
+            report.uploaded_ops += self
                 .push_ops(
                     &secondary_ops,
                     transport,
@@ -1289,10 +1547,141 @@ impl DriveSyncEngine {
                 self.db.clear_projections("embeddings", &pairs)?;
             }
         }
+        if !is_scope_initialized {
+            self.db.set_state(&initialized_key, Some(&true))?;
+        }
 
         report.updated_boards = changed_boards.len();
         report.duration_seconds = start.elapsed().as_secs_f64();
         Ok(report)
+    }
+
+    async fn publish_secondary_bootstrap_snapshot(
+        &self,
+        transport: &dyn DriveTransport,
+        layout: &Layout,
+        scope: &str,
+        folders: &[FolderRecord],
+    ) -> CoreResult<usize> {
+        let local_device = self.db.device_id()?;
+        let bootstrap_device =
+            format_swift_uuid(&stable_uuid(&format!("bootstrap:{local_device}:{scope}")))
+                .replace('-', "")
+                .to_lowercase();
+
+        let mut sorted_folders = folders.to_vec();
+        sorted_folders.sort_by_key(|f| format_swift_uuid(&f.id));
+        let mut all_assets = self.db.fetch_assets(
+            &FilterCriteria {
+                include_trashed: true,
+                ..FilterCriteria::default()
+            },
+            None,
+        )?;
+        all_assets.sort_by_key(|a| format_swift_uuid(&a.id));
+        let mut all_boards = self.db.fetch_boards()?;
+        all_boards.sort_by_key(|b| format_swift_uuid(&b.id));
+
+        let mut ops: Vec<SyncOperation> =
+            Vec::with_capacity(sorted_folders.len() + all_assets.len() + all_boards.len());
+        for folder in sorted_folders {
+            let hlc = (folder.created_at.timestamp_millis().max(1) * 1_024).max(1);
+            ops.push(SyncOperation {
+                stamp: SyncStamp {
+                    time: hlc,
+                    device: bootstrap_device.clone(),
+                },
+                change: SyncOperationChange::Folder(folder),
+                project_location: Some(false),
+            });
+        }
+        for mut asset in all_assets {
+            asset.drive_file_id = None;
+            let delta = AssetChanges::diff(&asset, None)?;
+            if delta.is_empty() {
+                continue;
+            }
+            let fallback_hlc = (asset.updated_at.timestamp_millis().max(1) * 1_024).max(1);
+            let hlc = if asset.updated_hlc > 0 {
+                asset.updated_hlc
+            } else {
+                fallback_hlc
+            };
+            ops.push(SyncOperation {
+                stamp: SyncStamp {
+                    time: hlc,
+                    device: bootstrap_device.clone(),
+                },
+                change: SyncOperationChange::Asset(delta),
+                project_location: Some(false),
+            });
+        }
+        for board in all_boards {
+            let delta = BoardChanges::diff(&board, None)?;
+            if delta.is_empty() {
+                continue;
+            }
+            let hlc = (board.updated_at.timestamp_millis().max(1) * 1_024).max(1);
+            ops.push(SyncOperation {
+                stamp: SyncStamp {
+                    time: hlc,
+                    device: bootstrap_device.clone(),
+                },
+                change: SyncOperationChange::Board(delta),
+                project_location: Some(false),
+            });
+        }
+        if ops.is_empty() {
+            return Ok(0);
+        }
+
+        let known = keyed_by_name(&transport.list_files(&layout.ops).await?);
+        let existing_max: i64 = known
+            .keys()
+            .filter_map(|name| parse_ops_shard_file_name(name))
+            .filter(|(dev, _)| dev == &bootstrap_device)
+            .map(|(_, end)| end)
+            .max()
+            .unwrap_or(0);
+        let mut next_seq = existing_max + 1;
+        let mut uploaded = 0usize;
+        for chunk in ops.chunks(200) {
+            let mut bytes = Vec::new();
+            let mut end_seq = next_seq - 1;
+            for op in chunk {
+                end_seq = next_seq;
+                let line = SyncLogLine {
+                    seq: next_seq,
+                    operation: op.clone(),
+                };
+                bytes.extend_from_slice(&canonical_json_bytes(&line)?);
+                bytes.push(b'\n');
+                next_seq += 1;
+            }
+            if bytes.is_empty() {
+                continue;
+            }
+            let shard_name = format_ops_shard_file_name(&bootstrap_device, end_seq);
+            let existing_id = known.get(&shard_name).map(|f| f.id.as_str());
+            transport
+                .upload_data(
+                    &bytes,
+                    &shard_name,
+                    "application/x-ndjson",
+                    &layout.ops,
+                    existing_id,
+                )
+                .await?;
+            uploaded += chunk.len();
+        }
+
+        let cursor_state_key = format!("{scope}.deviceCursors");
+        let mut cursors: HashMap<String, i64> =
+            self.db.state(&cursor_state_key)?.unwrap_or_default();
+        let entry = cursors.entry(bootstrap_device).or_insert(0);
+        *entry = (*entry).max(next_seq - 1);
+        self.db.set_state(&cursor_state_key, Some(&cursors))?;
+        Ok(uploaded)
     }
 
     fn ensure_secondary_folder<'a>(

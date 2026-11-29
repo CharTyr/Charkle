@@ -2020,6 +2020,11 @@ export class LibraryDatabase implements SyncOperationStore {
     return Number(row?.cnt ?? 0);
   }
 
+  lastPendingOpSeq(): number {
+    const row = this.sql.get<{ max_seq: number | null }>('SELECT MAX(seq) AS max_seq FROM sync_ops');
+    return Number(row?.max_seq ?? 0);
+  }
+
   clearMigrationSyncState(): void {
     this.sql.exec('DELETE FROM sync_ops;');
     this.sql.exec(`
@@ -2028,8 +2033,98 @@ export class LibraryDatabase implements SyncOperationStore {
          OR key LIKE 'local.delete.%'
          OR key LIKE 'deleted.drive.%'
          OR key LIKE 'clock.%'
-         OR key LIKE 'projection.%';
+         OR key LIKE 'projection.%'
+         OR key = 'activeSyncScope';
     `);
+  }
+
+  retargetSyncScope(
+    targetScope: string,
+    syncThumbnails: boolean,
+    syncEmbeddings: boolean,
+  ): { assets: number; folders: number; boards: number } {
+    return this.transaction(() => {
+      // Clear pending ops from the previous scope (so stale deleteAsset/deleteFolder driveIDs
+      // can never delete files in the old root) and clear per-asset remote markers while
+      // preserving HLC tombstones (`clock.*`) and per-scope device cursors.
+      this.sql.exec('DELETE FROM sync_ops;');
+      this.sql.exec(`
+        DELETE FROM sync_state
+        WHERE key LIKE 'remote.sig.%'
+           OR key LIKE 'remote.retry.%'
+           OR key LIKE 'remote.scope.%'
+           OR key LIKE 'local.delete.%'
+           OR key LIKE 'deleted.drive.%'
+           OR key LIKE 'projection.%';
+      `);
+
+      // Re-queue folders in parent-before-child topological order with unbound driveFolderID
+      const existingFolders = this.fetchFolders();
+      const byID = new Map(existingFolders.map((f) => [f.id, f]));
+      const orderedFolders: FolderRecord[] = [];
+      const visited = new Set<UUID>();
+      const visit = (f: FolderRecord): void => {
+        if (visited.has(f.id)) return;
+        visited.add(f.id);
+        if (f.parentID && byID.has(f.parentID)) {
+          visit(byID.get(f.parentID)!);
+        }
+        orderedFolders.push(f);
+      };
+      for (const f of existingFolders) visit(f);
+
+      for (const folder of orderedFolders) {
+        const cleanFolder: FolderRecord = { ...folder, driveFolderID: null };
+        this.putFolder(cleanFolder);
+        this.recordSyncChange({ type: 'folder', folder: cleanFolder });
+      }
+
+      // Unbind all local assets (including trashed items) and re-queue non-trashed assets for the new target
+      const allAssets = this.fetchAssets({ includeTrashed: true });
+      const allVectors = this.getAllVectors();
+      let activeAssets = 0;
+      for (const asset of allAssets) {
+        if (asset.isTrashed) {
+          if (asset.driveFileID !== null) {
+            this.putAsset({ ...asset, driveFileID: null });
+          }
+          continue;
+        }
+        activeAssets++;
+        const cleanAsset: AssetRecord = { ...asset, driveFileID: null };
+        this.putAsset(cleanAsset);
+        const delta = diffAssetChanges(cleanAsset, null);
+        if (!isAssetChangesEmpty(delta)) {
+          this.recordSyncChange({ type: 'asset', delta });
+        }
+        if (syncThumbnails) {
+          this.markProjection('thumbnails', cleanAsset.id);
+        }
+        if (syncEmbeddings) {
+          const vec = allVectors.get(cleanAsset.id);
+          if (vec) {
+            this.recordSyncChange({ type: 'vector', id: cleanAsset.id, vector: vec });
+          }
+        }
+      }
+
+      // Re-queue moodboards for the new target
+      const allBoards = this.fetchBoards();
+      for (const board of allBoards) {
+        const delta = diffBoardChanges(board, null);
+        if (!isBoardChangesEmpty(delta)) {
+          this.recordSyncChange({ type: 'board', delta });
+        }
+        this.markProjection('boards', board.id);
+      }
+
+      this.setState('activeSyncScope', targetScope);
+      return {
+        assets: activeAssets,
+        folders: orderedFolders.length,
+        boards: allBoards.length,
+      };
+    });
   }
 
   markProjection(name: string, id: UUID): void {

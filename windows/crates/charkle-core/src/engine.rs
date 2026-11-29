@@ -3700,12 +3700,15 @@ impl LiveCharkleEngine {
             let remote_override = if profile.is_primary {
                 None
             } else {
-                let key = format!("backend.remoteAssets.{}", format_swift_uuid(&profile.id));
-                let map: HashMap<String, String> = self.db.state(&key)?.unwrap_or_default();
-                let Some(mapped_id) = map.get(&asset_id_str).cloned() else {
+                let key = crate::sync::DriveSyncEngine::active_secondary_remote_assets_key(
+                    &self.db, profile.id,
+                );
+                let map: HashMap<String, crate::models::sync::SecondaryAssetBinding> =
+                    self.db.state(&key)?.unwrap_or_default();
+                let Some(mapped) = map.get(&asset_id_str) else {
                     continue;
                 };
-                Some(mapped_id)
+                Some(mapped.id.clone())
             };
             match self
                 .build_transport_for_profile(&profile, &config, allow_local, None)
@@ -3857,8 +3860,13 @@ impl LiveCharkleEngine {
             if profile.is_primary {
                 continue;
             }
-            let key = format!("backend.remoteAssets.{}", format_swift_uuid(&profile.id));
-            if let Ok(Some(mut map)) = self.db.state::<HashMap<String, String>>(&key) {
+            let key = crate::sync::DriveSyncEngine::active_secondary_remote_assets_key(
+                &self.db, profile.id,
+            );
+            if let Ok(Some(mut map)) = self
+                .db
+                .state::<HashMap<String, crate::models::sync::SecondaryAssetBinding>>(&key)
+            {
                 if map.remove(&asset_id_str).is_some() {
                     let _ = self.db.set_state(&key, Some(&map));
                 }
@@ -4567,7 +4575,8 @@ impl LiveCharkleEngine {
         if is_multi && succeeded_count == enabled.len() {
             let mut cursors = Vec::with_capacity(enabled.len());
             for profile in &enabled {
-                let key = format!("backend.opCursor.{}", format_swift_uuid(&profile.id));
+                let key =
+                    crate::sync::DriveSyncEngine::active_backend_op_cursor_key(&self.db, profile);
                 let cursor: i64 = self.db.state(&key).ok().flatten().unwrap_or(0);
                 cursors.push(cursor);
             }
@@ -5173,8 +5182,13 @@ impl LiveCharkleEngine {
                 if profile.is_primary {
                     continue;
                 }
-                let key = format!("backend.remoteAssets.{}", format_swift_uuid(&profile.id));
-                if let Ok(Some(mut map)) = self.db.state::<HashMap<String, String>>(&key) {
+                let key = crate::sync::DriveSyncEngine::active_secondary_remote_assets_key(
+                    &self.db, profile.id,
+                );
+                if let Ok(Some(mut map)) = self
+                    .db
+                    .state::<HashMap<String, crate::models::sync::SecondaryAssetBinding>>(&key)
+                {
                     if map.remove(&asset_id_str).is_some() {
                         let _ = self.db.set_state(&key, Some(&map));
                     }

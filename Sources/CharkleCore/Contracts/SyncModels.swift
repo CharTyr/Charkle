@@ -693,9 +693,15 @@ public struct SyncReport: Codable, Hashable, Sendable {
     public var updatedBoards: Int
     public var reconciledRenames: Int
     public var durationSeconds: Double
+    public var backendStatuses: [SyncBackendStatus]
+    public var failedBackendNames: [String]
 
     public var hasVisibleLibraryChanges: Bool {
         discoveredRemoteAssets > 0 || downloadedOps > 0 || reconciledRenames > 0 || updatedBoards > 0
+    }
+
+    public var isPartialSuccess: Bool {
+        !failedBackendNames.isEmpty
     }
 
     public init(
@@ -705,7 +711,9 @@ public struct SyncReport: Codable, Hashable, Sendable {
         discoveredAssetIDs: [UUID] = [],
         updatedBoards: Int = 0,
         reconciledRenames: Int = 0,
-        durationSeconds: Double = 0
+        durationSeconds: Double = 0,
+        backendStatuses: [SyncBackendStatus] = [],
+        failedBackendNames: [String] = []
     ) {
         self.uploadedOps = uploadedOps
         self.downloadedOps = downloadedOps
@@ -714,11 +722,14 @@ public struct SyncReport: Codable, Hashable, Sendable {
         self.updatedBoards = updatedBoards
         self.reconciledRenames = reconciledRenames
         self.durationSeconds = durationSeconds
+        self.backendStatuses = backendStatuses
+        self.failedBackendNames = failedBackendNames
     }
 
     private enum CodingKeys: String, CodingKey {
         case uploadedOps, downloadedOps, discoveredRemoteAssets, discoveredAssetIDs
         case updatedBoards, reconciledRenames, durationSeconds
+        case backendStatuses, failedBackendNames
     }
 
     public init(from decoder: any Decoder) throws {
@@ -730,6 +741,8 @@ public struct SyncReport: Codable, Hashable, Sendable {
         updatedBoards = try c.decodeIfPresent(Int.self, forKey: .updatedBoards) ?? 0
         reconciledRenames = try c.decodeIfPresent(Int.self, forKey: .reconciledRenames) ?? 0
         durationSeconds = try c.decodeIfPresent(Double.self, forKey: .durationSeconds) ?? 0
+        backendStatuses = try c.decodeIfPresent([SyncBackendStatus].self, forKey: .backendStatuses) ?? []
+        failedBackendNames = try c.decodeIfPresent([String].self, forKey: .failedBackendNames) ?? []
     }
 }
 
