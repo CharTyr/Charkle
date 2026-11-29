@@ -641,5 +641,15 @@ struct NativeRedesignRegressionTests {
         #expect(iosDetail.contains("func syncPanEnabledForCurrentZoom"))
         #expect(iosRoot.contains("struct DetailPresentation"))
         #expect(iosRoot.contains("struct DetailCoverTransitionHost"))
+
+        // 4. iPadOS Apple Photos-aligned full-bleed retracting gallery header & anti-wrap single-column sidebar
+        #expect(iosRoot.contains("showPhotosFloatingHeader: true"))
+        #expect(iosRoot.contains("onToggleSidebar:"))
+        #expect(iosGallery.contains("func updateHeaderRetraction"))
+        #expect(iosGallery.contains("effectiveHeaderRetracted"))
+        #expect(iosGallery.contains("isColorPopoverPresented"))
+        #expect(iosSidebar.contains("func sidebarNavigationRow"))
+        #expect(iosSidebar.contains("rectangle.compress.vertical"))
+        #expect(!iosSidebar.contains("children.count) 子目录"))
     }
 }
