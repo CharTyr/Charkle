@@ -2,14 +2,87 @@ import CharkleCore
 import SwiftUI
 import UIKit
 
-/// Charkle Mobile Design System Tokens — strictly aligned with root `DESIGN.md`.
+/// Dual accent source matching macOS `CharkleAccentSource`:
+/// calibrated Studio Cobalt by default, or live iOS/iPadOS system tint on demand.
+enum MobileAccentSource: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case studio
+    case system
+
+    var id: String { rawValue }
+
+    var displayTitle: String {
+        switch self {
+        case .studio: "工作室钴蓝"
+        case .system: "跟随系统强调色"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .studio: "工作室钴蓝"
+        case .system: "跟随系统"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .studio: "校准工作室钴蓝，保持画布中性专注"
+        case .system: "实时跟随系统辅助与外观强调色"
+        }
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var mobileAccentSource: MobileAccentSource = .studio
+}
+
+/// Canonical 4-step studio typography scale (`>= 12pt` floor for all readable UI copy),
+/// aligned with desktop `CharkleTextStyle`. Hierarchy is expressed with weight, ink contrast,
+/// and `.monospacedDigit()` rather than fragmented sub-12pt sizes.
+enum MobileTextStyle: CGFloat, CaseIterable, Hashable, Sendable {
+    /// `12pt` — Metadata, secondary subtitles, inspector specs, badges, pills.
+    case caption = 12
+    /// `13.5pt` — Standard mobile body text, buttons, inputs, sidebar/settings rows.
+    case body = 13.5
+    /// `16pt` — Section & sheet headers, empty-state headlines, modal card headings.
+    case headline = 16
+    /// `20pt` — Top-level page and hero titles.
+    case title = 20
+}
+
+/// Charkle Mobile Design System Tokens — strictly aligned with root `DESIGN.md`
+/// and macOS `CharkleTheme`.
 ///
 /// Enforces 90–95% neutral gallery canvas, Studio Cobalt accent (`#2A60E0` / `#5B8DEF`),
-/// zero violet/neon gradients, 4pt spacing scale, and continuous concentric corners.
+/// zero violet/neon gradients, 4pt spacing scale, 0.5pt Retina hairlines, and concentric corners.
 enum MobileTheme {
+    // MARK: - Canonical 4-Step Studio Typography (`>= 12pt` Floor)
+
+    static func text(
+        _ style: MobileTextStyle,
+        weight: Font.Weight = .regular,
+        design: Font.Design = .default
+    ) -> Font {
+        .system(size: style.rawValue, weight: weight, design: design)
+    }
+
+    /// Standard Retina 1px interior hairline divider thickness (`0.5pt`).
+    static let hairlineWidth: CGFloat = 0.5
+
+    static func resolvedHairlineWidth(reduceTransparency: Bool) -> CGFloat {
+        reduceTransparency ? 1.0 : hairlineWidth
+    }
+
     static let studioAccentLightHex = "#2A60E0"
     static let studioAccentDarkHex = "#5B8DEF"
     static let studioAccentDarkFillHex = "#3A70E4"
+
+    /// Star rating highlight gold.
+    static let starGold = Color(charkleHex: "#E5B243")
+
+    /// Document visual diff accents (red-cyan overlay / split curtain).
+    static let diffDeleteTint = Color(charkleHex: "#D93B30")
+    static let diffInsertTint = Color(charkleHex: "#0891B2")
 
     /// 10 calibrated low-saturation filter swatches from `DESIGN.md` §2.4.
     static let filterSwatches: [String] = [
@@ -17,11 +90,40 @@ enum MobileTheme {
         "#D4A373", "#BA6B55", "#E5B243", "#C8B8A6", "#F0EEE9"
     ]
 
-    /// Folder accent palette matching macOS / Windows neutral studio hues.
+    /// Folder & video clip marker palette matching desktop neutral studio hues.
     static let folderPalette: [String] = [
         "#2A60E0", "#4E7D96", "#6B8E76", "#C98212",
         "#BA6B55", "#5C6B73", "#3D5A80", "#8A7968"
     ]
+
+    static let clipMarkerPalette: [String] = [
+        "#2A60E0", "#249A4B", "#C98212", "#D93B30", "#4E7D96", "#5C6B73"
+    ]
+
+    /// Calibrated neutral studio hues for smart sidebar categories.
+    enum SmartCategoryInk {
+        static let inbox = Color(charkleHex: "#4E7D96")
+        static let recent = Color(charkleHex: "#6B8E76")
+        static let untagged = Color(charkleHex: "#C98212")
+        static let trash = Color(charkleHex: "#BA6B55")
+    }
+
+    static func vignettePlate(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(charkleHex: "#23252A") : Color(charkleHex: "#FAFAFA")
+    }
+
+    static func socialBrandColor(for platform: SocialPlatform) -> Color {
+        switch platform {
+        case .xiaohongshu: Color(charkleHex: "#FF2442")
+        case .douyin: Color(charkleHex: "#161823")
+        case .youtube: Color(charkleHex: "#FF0000")
+        case .bilibili: Color(charkleHex: "#FB7299")
+        case .pixiv: Color(charkleHex: "#0096FA")
+        case .instagram: Color(charkleHex: "#D93B58")
+        case .x, .threads, .bluesky: Color(charkleHex: "#52525B")
+        case .unknown: Color(charkleHex: "#5C6069")
+        }
+    }
 
     static func galleryGround(for scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(charkleHex: "#141518") : Color(charkleHex: "#F5F5F6")
@@ -63,16 +165,39 @@ enum MobileTheme {
         scheme == .dark ? Color(charkleHex: "#6E737D") : Color(charkleHex: "#8A8F99")
     }
 
-    static func accent(for scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(charkleHex: studioAccentDarkHex) : Color(charkleHex: studioAccentLightHex)
+    static func accent(for scheme: ColorScheme, source: MobileAccentSource = .studio) -> Color {
+        switch source {
+        case .studio:
+            scheme == .dark ? Color(charkleHex: studioAccentDarkHex) : Color(charkleHex: studioAccentLightHex)
+        case .system:
+            Color(uiColor: .tintColor)
+        }
     }
 
-    static func accentSoft(for scheme: ColorScheme) -> Color {
-        accent(for: scheme).opacity(scheme == .dark ? 0.16 : 0.11)
+    static func accentSoft(for scheme: ColorScheme, source: MobileAccentSource = .studio) -> Color {
+        accent(for: scheme, source: source).opacity(scheme == .dark ? 0.16 : 0.11)
     }
 
-    static func accentButtonFill(for scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(charkleHex: studioAccentDarkFillHex) : Color(charkleHex: studioAccentLightHex)
+    static func accentBorder(for scheme: ColorScheme, source: MobileAccentSource = .studio) -> Color {
+        accent(for: scheme, source: source).opacity(scheme == .dark ? 0.38 : 0.26)
+    }
+
+    static func accentButtonFill(for scheme: ColorScheme, source: MobileAccentSource = .studio) -> Color {
+        switch source {
+        case .studio:
+            scheme == .dark ? Color(charkleHex: studioAccentDarkFillHex) : Color(charkleHex: studioAccentLightHex)
+        case .system:
+            Color(uiColor: .tintColor)
+        }
+    }
+
+    static func accentButtonForeground(for scheme: ColorScheme, source: MobileAccentSource = .studio) -> Color {
+        switch source {
+        case .studio:
+            return .white
+        case .system:
+            return .white
+        }
     }
 
     static func positive(for scheme: ColorScheme) -> Color {
@@ -163,12 +288,15 @@ enum MobileTheme {
 
     enum Radius {
         static let dockOuter: CGFloat = 20
-        static let dockInner: CGFloat = 12
+        static let popoverOuter: CGFloat = 16
         static let settingsOuter: CGFloat = 14
-        static let settingsInner: CGFloat = 8
+        static let dockInner: CGFloat = 12
         static let cardOuter: CGFloat = 12
-        static let cardInnerBadge: CGFloat = 6
+        static let popoverInner: CGFloat = 10
+        static let settingsInner: CGFloat = 8
         static let chip: CGFloat = 8
+        static let cardInnerBadge: CGFloat = 6
+        static let micro: CGFloat = 4
     }
 
     enum Space {
@@ -493,9 +621,9 @@ enum MobileMasonryLayout {
     static func adaptiveCornerRadius(for colCount: Int) -> CGFloat {
         switch colCount {
         case 1, 2: return MobileTheme.Radius.cardOuter
-        case 3: return 9
-        case 4: return 6
-        default: return 3
+        case 3: return MobileTheme.Radius.chip
+        case 4: return MobileTheme.Radius.cardInnerBadge
+        default: return MobileTheme.Radius.micro
         }
     }
 

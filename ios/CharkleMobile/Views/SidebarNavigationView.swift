@@ -248,7 +248,7 @@ struct SidebarNavigationView: View {
             )
             .overlay(
                 Capsule()
-                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
             )
             .padding(.horizontal, isCompactSheet ? 14 : 12)
             .padding(.top, 8)
@@ -281,21 +281,21 @@ struct SidebarNavigationView: View {
                         scope: .inbox,
                         title: "收件箱",
                         icon: "tray.fill",
-                        tint: Color(charkleHex: "#4E7D96"),
+                        tint: MobileTheme.SmartCategoryInk.inbox,
                         badge: store.inboxCount > 0 ? store.inboxCount : nil
                     )
                     scopeTile(
                         scope: .recent,
                         title: "最近 14 天",
                         icon: "clock.fill",
-                        tint: Color(charkleHex: "#6B8E76"),
+                        tint: MobileTheme.SmartCategoryInk.recent,
                         badge: nil
                     )
                     scopeTile(
                         scope: .untagged,
                         title: "未打标",
                         icon: "tag.slash.fill",
-                        tint: Color(charkleHex: "#C98212"),
+                        tint: MobileTheme.SmartCategoryInk.untagged,
                         badge: nil
                     )
                 }
@@ -305,7 +305,7 @@ struct SidebarNavigationView: View {
                         scope: .pinterest,
                         title: "Pinterest 空间",
                         icon: "sparkles",
-                        tint: Color(charkleHex: "#BA6B55"),
+                        tint: MobileTheme.SmartCategoryInk.trash,
                         badge: store.pinterestController.trayCount > 0 ? store.pinterestController.trayCount : nil
                     )
                     compactUtilityPill(
@@ -332,21 +332,21 @@ struct SidebarNavigationView: View {
                         scope: .inbox,
                         title: "收件箱",
                         icon: "tray.fill",
-                        tint: Color(charkleHex: "#4E7D96"),
+                        tint: MobileTheme.SmartCategoryInk.inbox,
                         badge: store.inboxCount > 0 ? store.inboxCount : nil
                     )
                     sidebarNavigationRow(
                         scope: .recent,
                         title: "最近 14 天",
                         icon: "clock.fill",
-                        tint: Color(charkleHex: "#6B8E76"),
+                        tint: MobileTheme.SmartCategoryInk.recent,
                         badge: nil
                     )
                     sidebarNavigationRow(
                         scope: .untagged,
                         title: "未打标",
                         icon: "tag.slash.fill",
-                        tint: Color(charkleHex: "#C98212"),
+                        tint: MobileTheme.SmartCategoryInk.untagged,
                         badge: nil
                     )
                 }
@@ -356,7 +356,7 @@ struct SidebarNavigationView: View {
                         scope: .pinterest,
                         title: "Pinterest 空间",
                         icon: "sparkles",
-                        tint: Color(charkleHex: "#BA6B55"),
+                        tint: MobileTheme.SmartCategoryInk.trash,
                         badge: store.pinterestController.trayCount > 0 ? store.pinterestController.trayCount : nil
                     )
                     sidebarNavigationRow(
@@ -385,7 +385,7 @@ struct SidebarNavigationView: View {
         } label: {
             HStack(spacing: 10) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(isSelected ? tint : tint.opacity(colorScheme == .dark ? 0.22 : 0.13))
                         .frame(width: 26, height: 26)
                     Image(systemName: icon)
@@ -405,7 +405,7 @@ struct SidebarNavigationView: View {
 
                 if let badge {
                     Text(badge > 999 ? "999+" : "\(badge)")
-                        .font(.system(size: 11, weight: .bold).monospacedDigit())
+                        .font(.system(size: 12, weight: .bold).monospacedDigit())
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
@@ -461,7 +461,7 @@ struct SidebarNavigationView: View {
 
                 if let badge {
                     Text(badge > 99 ? "99+" : "\(badge)")
-                        .font(.system(size: 11, weight: .bold).monospacedDigit())
+                        .font(.system(size: 12, weight: .bold).monospacedDigit())
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
@@ -517,7 +517,7 @@ struct SidebarNavigationView: View {
                     .layoutPriority(1)
                 if let badge {
                     Text("\(badge)")
-                        .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                        .font(.system(size: 12, weight: .bold).monospacedDigit())
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
@@ -538,7 +538,7 @@ struct SidebarNavigationView: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
             )
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
@@ -659,11 +659,11 @@ struct SidebarNavigationView: View {
                 }
                 .background {
                     if isCompactSheet {
-                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .fill(MobileTheme.surfaceElevated(for: colorScheme))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
                             )
                     }
                 }
@@ -751,7 +751,7 @@ struct SidebarNavigationView: View {
                     }
                 }
             }
-            Button("删除文件夹", systemImage: "trash", role: .destructive) {
+            Button("仅删除文件夹", systemImage: "trash", role: .destructive) {
                 folderToDelete = node.folder
             }
         }
@@ -807,11 +807,11 @@ struct SidebarNavigationView: View {
                 }
                 .background {
                     if isCompactSheet {
-                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .fill(MobileTheme.surfaceElevated(for: colorScheme))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
                             )
                     }
                 }
@@ -849,7 +849,7 @@ struct SidebarNavigationView: View {
                                         .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
                                         .lineLimit(1)
                                     Text("\(item.count)")
-                                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                        .font(.system(size: 12, weight: .medium).monospacedDigit())
                                         .foregroundStyle(
                                             isSelected ? .white.opacity(0.85) : MobileTheme.tertiaryInk(for: colorScheme)
                                         )
@@ -964,7 +964,7 @@ struct SidebarNavigationView: View {
                     .lineLimit(1)
                 if let count {
                     Text("\(count)")
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
                         .foregroundStyle(isSelected ? .white.opacity(0.82) : MobileTheme.tertiaryInk(for: colorScheme))
                         .lineLimit(1)
                 }
@@ -980,7 +980,7 @@ struct SidebarNavigationView: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(isSelected ? .clear : MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                    .strokeBorder(isSelected ? .clear : MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
             )
         }
         .buttonStyle(MobileTactileButtonStyle())
@@ -1035,7 +1035,7 @@ struct SidebarNavigationView: View {
             } label: {
                 HStack(spacing: 10) {
                     ZStack(alignment: .bottomTrailing) {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(MobileTheme.surfaceSubtle(for: colorScheme))
                             .frame(width: 34, height: 34)
                             .overlay {
@@ -1059,7 +1059,7 @@ struct SidebarNavigationView: View {
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                         Text(syncSummarySubtitle)
-                            .font(.system(size: 11.5))
+                            .font(.system(size: 12))
                             .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -1112,7 +1112,7 @@ struct SidebarNavigationView: View {
                         .lineLimit(1)
                     if count > 0 {
                         Text("\(count)")
-                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
                             .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                             .lineLimit(1)
                     }
@@ -1170,7 +1170,7 @@ struct SidebarNavigationView: View {
             return store.syncStatus.currentDetail ?? store.syncStatus.localizedPhaseTitle
         }
         if let synced = store.syncStatus.lastSyncedAt {
-            return "\(store.syncConfig.activeStorageLocationSummary) · \(MobileFormatters.relativeDate(synced))"
+            return "\(store.syncConfig.activeStorageLocationSummary)  \(MobileFormatters.relativeDate(synced))"
         }
         if store.hasConnectedCloudBackend {
             return store.syncConfig.activeStorageLocationSummary

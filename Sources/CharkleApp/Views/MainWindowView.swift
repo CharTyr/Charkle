@@ -42,6 +42,7 @@ public struct MainWindowView: View {
     @State private var selectedTriageIDs: Set<UUID> = []
     @State private var galleryViewportWidth: CGFloat = 960
     @State private var windowContentWidth: CGFloat = 1280
+    @State private var windowContentHeight: CGFloat = 800
     @State private var liveDraggedSidebarWidth: CGFloat? = nil
     @State private var sidebarDragStartWidth: CGFloat = AppCoordinatorStore.defaultSidebarWidth
     @State private var sidebarDragStartedCollapsed: Bool = false
@@ -284,11 +285,17 @@ public struct MainWindowView: View {
                 .clipped()
                 .layoutPriority(1)
             }
-            .onGeometryChange(for: CGFloat.self) { proxy in
-                floor(max(640, proxy.size.width))
-            } action: { _, newWidth in
-                if abs(newWidth - windowContentWidth) >= 2 {
-                    windowContentWidth = newWidth
+            .onGeometryChange(for: CGSize.self) { proxy in
+                CGSize(
+                    width: floor(max(640, proxy.size.width)),
+                    height: floor(max(420, proxy.size.height))
+                )
+            } action: { _, newSize in
+                if abs(newSize.width - windowContentWidth) >= 2 {
+                    windowContentWidth = newSize.width
+                }
+                if abs(newSize.height - windowContentHeight) >= 2 {
+                    windowContentHeight = newSize.height
                 }
             }
             .ignoresSafeArea(.container, edges: .top)
@@ -300,6 +307,26 @@ public struct MainWindowView: View {
                 value: coordinator.isSidebarCollapsed
             )
             .animation(CharkleMotion.accessible(CharkleMotion.drawerEase, reduced: reduceMotion), value: coordinator.isInspectorVisible)
+
+            // Immediate collapsed left-sidebar folder-names peek overlay (unclipped beside the 76pt rail)
+            if coordinator.isSidebarCollapsed,
+               isSidebarVisible,
+               !isMainWorkspaceOverlayPresented,
+               !library.folders.isEmpty {
+                CollapsedSidebarFolderPeekOverlay(
+                    coordinator: coordinator,
+                    library: library,
+                    viewportHeight: windowContentHeight,
+                    isPresented: coordinator.isCollapsedFolderPeekPresented,
+                    onSelectFolder: { folderID in
+                        withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
+                            navigate(to: .folder(folderID))
+                        }
+                    }
+                )
+                .ignoresSafeArea(.container, edges: .top)
+                .zIndex(145)
+            }
 
             // Centered Non-AI Multi-Media Smart Deduplication Studio (zIndex 190 so Quick Look at 200 opens cleanly on top)
             if coordinator.isSmartDeduplicationPresented {
@@ -425,6 +452,7 @@ public struct MainWindowView: View {
             CharkleToastOverlay(coordinator: coordinator)
                 .zIndex(300)
         }
+        .coordinateSpace(name: "mainWorkspace")
         .environment(\.charkleAccentSource, coordinator.accentSource)
         .tint(activeAccent)
         .background {
@@ -583,6 +611,16 @@ public struct MainWindowView: View {
             searchDebounceTask = nil
             colorToleranceDebounceTask?.cancel()
             colorToleranceDebounceTask = nil
+        }
+        .onChange(of: isMainWorkspaceOverlayPresented) { _, presented in
+            if presented {
+                coordinator.dismissCollapsedFolderPeekImmediately()
+            }
+        }
+        .onChange(of: isSidebarVisible) { _, visible in
+            if !visible {
+                coordinator.dismissCollapsedFolderPeekImmediately()
+            }
         }
         .onChange(of: coordinator.selectedDestination) { _, newDest in
             if case .moodboard(let id) = newDest {
@@ -3661,6 +3699,20 @@ public struct MainWindowView: View {
         }
     }
 
+    private func toggleRecentFolder() {
+        let validIDs = Set(library.folders.map(\.id))
+        guard let targetID = coordinator.nextRecentFolderTarget(validFolderIDs: validIDs),
+              let targetFolder = library.folder(byID: targetID) else {
+            coordinator.showToast("打开过至少两个文件夹后，可用 ⌃Tab 快速来回切换", icon: "folder")
+            return
+        }
+        coordinator.dismissCollapsedFolderPeekImmediately()
+        withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
+            navigate(to: .folder(targetID))
+        }
+        coordinator.showToast("已切换到「\(targetFolder.name)」", icon: "folder")
+    }
+
     /// Jumps from a Moodboard asset node straight to that asset's actual location in the Library
     /// (folder / inbox / trash), clears blocking search/visual filters if needed, selects & scrolls
     /// directly to the exact card with a spotlight pulse, and offers a 1-click "返回情绪板" toast CTA.
@@ -3811,6 +3863,20 @@ public struct MainWindowView: View {
         let isInGalleryStage = !coordinator.isViewingMoodboard
             && coordinator.selectedDestination != .moodboardsHome
             && coordinator.selectedDestination != .pinterest
+
+        // Ctrl+Tab: toggle back and forth between the two most recently opened folders
+        if event.keyCode == 48,
+           primaryModifiers == [.control],
+           event.window === hostWindow,
+           !coordinator.isModalOverlayPresented,
+           !showInboxBatchTriageSheet,
+           !isEditingText(in: hostWindow),
+           !isComposingIME(in: hostWindow) {
+            if !event.isARepeat {
+                toggleRecentFolder()
+            }
+            return nil
+        }
 
         // Inbox 1-9 rapid folder triage handled at window level so AppKit firstResponders
         // (VirtualizedMasonryView, RingGalleryMTKView) never swallow digit shortcuts.

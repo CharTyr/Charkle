@@ -58,6 +58,7 @@ public struct InspectorView: View {
     @State private var versionNoteDraft: String = ""
     @State private var isTitleHovered: Bool = false
     @State private var isOCRExpanded: Bool = false
+    @State private var isInspectorCustomizePopoverPresented: Bool = false
 
     @FocusState private var isTitleFocused: Bool
     @FocusState private var isNotesFocused: Bool
@@ -179,34 +180,66 @@ public struct InspectorView: View {
 
     private func singleAssetInspector(_ asset: AssetRecord) -> some View {
         VStack(spacing: 0) {
-            // Top Segmented Switcher (信息 | 相似)
-            CharkleSegmentedControl(
-                selection: Binding(
-                    get: { coordinator.selectedInspectorTab },
-                    set: { coordinator.selectedInspectorTab = $0 }
-                ),
-                options: InspectorDetailTab.allCases,
-                size: .regular,
-                fullWidth: true,
-                tooltipGroup: "inspector-tabs",
-                title: { tab in
-                    switch tab {
-                    case .info: "信息"
-                    case .similar: "相似"
+            // Top Segmented Switcher (信息 | 相似) + Inspector Section Customizer
+            HStack(spacing: 8) {
+                CharkleSegmentedControl(
+                    selection: Binding(
+                        get: { coordinator.selectedInspectorTab },
+                        set: { coordinator.selectedInspectorTab = $0 }
+                    ),
+                    options: InspectorDetailTab.allCases,
+                    size: .regular,
+                    fullWidth: true,
+                    tooltipGroup: "inspector-tabs",
+                    title: { tab in
+                        switch tab {
+                        case .info: "信息"
+                        case .similar: "相似"
+                        }
+                    },
+                    badge: { tab in
+                        tab == .similar && !library.similarAssets.isEmpty
+                            ? "\(library.similarAssets.count)"
+                            : nil
+                    },
+                    helpText: { tab in
+                        switch tab {
+                        case .info: "素材信息"
+                        case .similar: "相似素材"
+                        }
                     }
-                },
-                badge: { tab in
-                    tab == .similar && !library.similarAssets.isEmpty
-                        ? "\(library.similarAssets.count)"
-                        : nil
-                },
-                helpText: { tab in
-                    switch tab {
-                    case .info: "素材信息"
-                    case .similar: "相似素材"
+                )
+
+                if coordinator.selectedInspectorTab == .info {
+                    Button {
+                        isInspectorCustomizePopoverPresented.toggle()
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(
+                                    isInspectorCustomizePopoverPresented || coordinator.isInspectorVisibilityOrOrderCustomized
+                                        ? accentColor
+                                        : CharkleTheme.secondaryInk(for: colorScheme)
+                                )
+                            if coordinator.isInspectorVisibilityOrOrderCustomized {
+                                Circle()
+                                    .fill(accentColor)
+                                    .frame(width: 5, height: 5)
+                                    .offset(x: 2, y: -2)
+                            }
+                        }
+                    }
+                    .buttonStyle(.charkle(.subtle, size: .icon, iconDimension: 26))
+                    .accessibilityLabel("自定义检查器板块")
+                    .charkleTooltip("自定义检查器板块", group: "inspector-tabs", edge: .bottom)
+                    .popover(isPresented: $isInspectorCustomizePopoverPresented, arrowEdge: .bottom) {
+                        inspectorCustomizationPopover
+                            .environment(\.charkleAccentSource, accentSource)
+                            .tint(activeAccentColor)
                     }
                 }
-            )
+            }
             .padding(.horizontal, 16)
             .padding(.top, 10)
             .padding(.bottom, 9)
@@ -364,11 +397,140 @@ public struct InspectorView: View {
         .scrollIndicators(.hidden)
     }
 
+    private var activeAccentColor: Color {
+        accentColor
+    }
+
+    private var inspectorCustomizationPopover: some View {
+        let hasCollapsedVisible = coordinator.inspectorInfoSectionOrder.contains {
+            !coordinator.isInspectorSectionHidden($0) && coordinator.isInspectorSectionCollapsed($0)
+        }
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text("自定义检查器板块")
+                    .font(CharkleTheme.text(.body, weight: .semibold))
+                Spacer()
+                if coordinator.isInspectorLayoutCustomized {
+                    Button("恢复默认") {
+                        withAnimation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion)) {
+                            coordinator.resetInspectorCustomization()
+                        }
+                        coordinator.showToast("已恢复检查器默认设置", icon: "arrow.counterclockwise")
+                    }
+                    .font(CharkleTheme.text(.caption, weight: .medium))
+                    .foregroundStyle(accentColor)
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+
+            CharkleHairlineDivider()
+
+            VStack(spacing: 2) {
+                ForEach(coordinator.inspectorInfoSectionOrder) { section in
+                    let isHidden = coordinator.isInspectorSectionHidden(section)
+                    let isCollapsed = coordinator.isInspectorSectionCollapsed(section)
+
+                    HStack(spacing: 8) {
+                        Button {
+                            withAnimation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion)) {
+                                coordinator.toggleInspectorSectionHidden(section)
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: isHidden ? "eye.slash" : "eye")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(isHidden ? Color.secondary.opacity(0.55) : accentColor)
+                                    .frame(width: 16, alignment: .center)
+
+                                Text(section.defaultTitle)
+                                    .font(CharkleTheme.text(.caption, weight: isHidden ? .regular : .medium))
+                                    .foregroundStyle(isHidden ? Color.secondary.opacity(0.65) : Color.primary)
+                                    .strikethrough(isHidden, color: .secondary.opacity(0.45))
+                                    .lineLimit(1)
+
+                                Spacer(minLength: 4)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
+                                coordinator.toggleInspectorSectionCollapsed(section)
+                            }
+                        } label: {
+                            Text(isCollapsed ? "已折叠" : "展开")
+                                .font(CharkleTheme.text(.caption, weight: .medium))
+                                .foregroundStyle(
+                                    isHidden
+                                        ? Color.secondary.opacity(0.35)
+                                        : (isCollapsed ? CharkleTheme.secondaryInk(for: colorScheme) : accentColor)
+                                )
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    isHidden
+                                        ? Color.clear
+                                        : (isCollapsed
+                                            ? CharkleTheme.surfaceSubtle(for: colorScheme)
+                                            : accentSoft),
+                                    in: Capsule(style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isHidden)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5.5)
+                    .contentShape(Rectangle())
+                }
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 6)
+
+            CharkleHairlineDivider()
+
+            HStack(spacing: 8) {
+                Text("点击板块标题折叠，拖拽排序")
+                    .font(CharkleTheme.text(.caption))
+                    .foregroundStyle(CharkleTheme.tertiaryInk(for: colorScheme))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if hasCollapsedVisible {
+                    Button("全部展开") {
+                        withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
+                            coordinator.expandAllInspectorSections()
+                        }
+                    }
+                    .font(CharkleTheme.text(.caption, weight: .medium))
+                    .foregroundStyle(accentColor)
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+        }
+        .frame(width: 276)
+        .background(CharkleTheme.surfaceElevated(for: colorScheme))
+    }
+
+    private func sectionExpandedBinding(for section: InspectorInfoSection) -> Binding<Bool> {
+        Binding(
+            get: { !coordinator.isInspectorSectionCollapsed(section) },
+            set: { expanded in
+                coordinator.setInspectorSectionCollapsed(section, collapsed: !expanded)
+            }
+        )
+    }
+
     private func visibleInfoSections(
         for asset: AssetRecord,
         resolvedMeta: ExtractedImageMetadata
     ) -> [InspectorInfoSection] {
         coordinator.inspectorInfoSectionOrder.filter { section in
+            guard !coordinator.isInspectorSectionHidden(section) else { return false }
             switch section {
             case .previewIdentity, .quickActions, .colorsAndTags, .notesAndOCR, .mediaSpecs:
                 return true
@@ -476,15 +638,38 @@ public struct InspectorView: View {
                     )
                 }
 
-                if coordinator.isInspectorSectionOrderCustomized {
+                if visibleSections.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "eye.slash")
+                            .font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(CharkleTheme.tertiaryInk(for: colorScheme))
+                        Text("已隐藏全部检查器板块")
+                            .font(CharkleTheme.text(.body, weight: .medium))
+                            .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
+                        Button {
+                            withAnimation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion)) {
+                                coordinator.resetInspectorCustomization()
+                            }
+                            coordinator.showToast("已恢复检查器默认设置", icon: "arrow.counterclockwise")
+                        } label: {
+                            Label("恢复默认板块", systemImage: "arrow.counterclockwise")
+                        }
+                        .buttonStyle(.charkle(.accent, size: .sm))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 48)
+                    .padding(.horizontal, 16)
+                }
+
+                if coordinator.isInspectorVisibilityOrOrderCustomized && !visibleSections.isEmpty {
                     CharkleHairlineDivider()
                     Button {
                         withAnimation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion)) {
-                            coordinator.resetInspectorSectionOrder()
+                            coordinator.resetInspectorCustomization()
                         }
-                        coordinator.showToast("已恢复默认排序", icon: "arrow.counterclockwise")
+                        coordinator.showToast("已恢复检查器默认设置", icon: "arrow.counterclockwise")
                     } label: {
-                        Label("恢复默认排序", systemImage: "arrow.counterclockwise")
+                        Label("恢复默认板块布局", systemImage: "arrow.counterclockwise")
                     }
                     .buttonStyle(.charkle(.subtle, size: .xs))
                     .frame(maxWidth: .infinity)
@@ -493,6 +678,7 @@ public struct InspectorView: View {
             }
             .padding(.bottom, 12)
             .animation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion), value: coordinator.inspectorInfoSectionOrder)
+            .animation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion), value: coordinator.hiddenInspectorSections)
             .charkleCleanScrollbars(hidden: true)
         }
         .scrollIndicators(.hidden)
@@ -512,14 +698,29 @@ public struct InspectorView: View {
         return CharkleSectionReorderActions(
             canMoveUp: !isFirst,
             canMoveDown: !isLast,
-            isCustomized: coordinator.isInspectorSectionOrderCustomized,
+            isCustomized: coordinator.isInspectorLayoutCustomized,
+            isCollapsed: coordinator.isInspectorSectionCollapsed(section),
+            onToggleCollapse: {
+                coordinator.toggleInspectorSectionCollapsed(section)
+            },
+            onHideSection: {
+                coordinator.setInspectorSectionHidden(section, hidden: true)
+                coordinator.showToast(
+                    "已隐藏「\(section.defaultTitle)」板块",
+                    icon: "eye.slash",
+                    actionTitle: "撤销",
+                    onAction: {
+                        coordinator.setInspectorSectionHidden(section, hidden: false)
+                    }
+                )
+            },
             onMoveToTop: { coordinator.moveInspectorSectionToTop(section) },
             onMoveUp: { coordinator.stepInspectorSection(section, delta: -1, visibleSections: visibleSections) },
             onMoveDown: { coordinator.stepInspectorSection(section, delta: 1, visibleSections: visibleSections) },
             onMoveToBottom: { coordinator.moveInspectorSectionToBottom(section) },
             onResetOrder: {
-                coordinator.resetInspectorSectionOrder()
-                coordinator.showToast("已恢复信息栏默认排序", icon: "arrow.counterclockwise")
+                coordinator.resetInspectorCustomization()
+                coordinator.showToast("已恢复检查器默认设置", icon: "arrow.counterclockwise")
             },
             onBeginDrag: {
                 draggingInspectorSection = section
@@ -589,9 +790,11 @@ public struct InspectorView: View {
         showsTopDivider: Bool
     ) -> some View {
         let hideRedundantThumbnail = isQuickLookHosted || coordinator.galleryLayoutMode == .galleryFilmstrip
+        let isPreviewCollapsed = coordinator.isInspectorSectionCollapsed(.previewIdentity)
         return CharkleInspectorSection(
-            "",
+            isPreviewCollapsed ? "概览与标题" : "",
             systemImage: nil,
+            isExpanded: isPreviewCollapsed ? sectionExpandedBinding(for: .previewIdentity) : nil,
             showsTopDivider: showsTopDivider,
             isReorderHighlighted: isSectionHighlighted(.previewIdentity),
             reorderActions: reorderActions(for: .previewIdentity, visibleSections: visibleSections)
@@ -762,6 +965,7 @@ public struct InspectorView: View {
         CharkleInspectorSection(
             asset.isTrashed ? "废纸篓操作" : "快捷操作",
             systemImage: nil,
+            isExpanded: sectionExpandedBinding(for: .quickActions),
             showsTopDivider: showsTopDivider,
             isReorderHighlighted: isSectionHighlighted(.quickActions),
             reorderActions: reorderActions(for: .quickActions, visibleSections: visibleSections)
@@ -973,6 +1177,7 @@ public struct InspectorView: View {
         return CharkleInspectorSection(
             showsPalette ? "色彩与标签" : "标签",
             systemImage: nil,
+            isExpanded: sectionExpandedBinding(for: .colorsAndTags),
             showsTopDivider: showsTopDivider,
             isReorderHighlighted: isSectionHighlighted(.colorsAndTags),
             reorderActions: reorderActions(for: .colorsAndTags, visibleSections: visibleSections)
@@ -1028,6 +1233,19 @@ public struct InspectorView: View {
                                 .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                         }
                         Spacer()
+                        if asset.tags.count >= 2 {
+                            Button {
+                                let joined = asset.tags.joined(separator: ", ")
+                                copyInspectorText(joined, toast: "已复制全部 \(asset.tags.count) 个标签")
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("复制全部标签")
+                            .charkleTooltip("复制全部标签", group: "inspector-colors-tags", edge: .top)
+                        }
                         if !asset.isTrashed {
                             let isRetaggingThis = library.enrichingAssetIDs.contains(asset.id)
                             Button {
@@ -1056,23 +1274,25 @@ public struct InspectorView: View {
                     if !asset.tags.isEmpty {
                         CharkleFlowLayout(spacing: 6, lineSpacing: 6) {
                             ForEach(asset.tags, id: \.self) { tag in
-                                HStack(spacing: 4) {
-                                    Text("#\(tag)")
-                                        .font(CharkleTheme.text(.caption, weight: .medium))
-                                    Button {
+                                InspectorTagChipView(
+                                    tag: tag,
+                                    onCopyText: {
+                                        copyInspectorText(tag, toast: "已复制标签「\(tag)」")
+                                    },
+                                    onCopyWithHash: {
+                                        copyInspectorText("#\(tag)", toast: "已复制标签「#\(tag)」")
+                                    },
+                                    onFilterByTag: {
+                                        if isQuickLookHosted {
+                                            onRequestCloseQuickLook?()
+                                            coordinator.closeQuickLook()
+                                        }
+                                        coordinator.selectedDestination = .tag(tag)
+                                        Task { await library.applyDestination(.tag(tag)) }
+                                    },
+                                    onRemove: {
                                         Task { await library.removeTag(tag, from: [asset.id]) }
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 8.5, weight: .bold))
-                                            .foregroundStyle(.secondary)
                                     }
-                                    .buttonStyle(.plain)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3.5)
-                                .background(
-                                    CharkleTheme.surfaceSubtle(for: colorScheme),
-                                    in: Capsule(style: .continuous)
                                 )
                             }
                         }
@@ -1136,6 +1356,12 @@ public struct InspectorView: View {
                                         Button("采纳「\(tag)」") {
                                             Task { await library.acceptSuggestedTag(tag, for: asset.id) }
                                         }
+                                        Button {
+                                            copyInspectorText(tag, toast: "已复制标签「\(tag)」")
+                                        } label: {
+                                            Label("复制标签文字", systemImage: "doc.on.doc")
+                                        }
+                                        Divider()
                                         Button("忽略此建议", role: .destructive) {
                                             Task { await library.dismissSuggestedTag(tag, for: asset.id) }
                                         }
@@ -1161,6 +1387,7 @@ public struct InspectorView: View {
         return CharkleInspectorSection(
             "备注",
             systemImage: nil,
+            isExpanded: sectionExpandedBinding(for: .notesAndOCR),
             showsTopDivider: showsTopDivider,
             isReorderHighlighted: isSectionHighlighted(.notesAndOCR),
             reorderActions: reorderActions(for: .notesAndOCR, visibleSections: visibleSections)
@@ -1243,7 +1470,7 @@ public struct InspectorView: View {
         if doc.wordCount > 0 {
             parts.append("\(doc.wordCount.formatted()) 字")
         }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        return parts.isEmpty ? nil : parts.joined(separator: " / ")
     }
 
     private func singleAssetMediaSpecsSection(
@@ -1253,8 +1480,9 @@ public struct InspectorView: View {
         showsTopDivider: Bool
     ) -> some View {
         CharkleInspectorSection(
-            "信息",
+            "详细信息",
             systemImage: nil,
+            isExpanded: sectionExpandedBinding(for: .mediaSpecs),
             showsTopDivider: showsTopDivider,
             isReorderHighlighted: isSectionHighlighted(.mediaSpecs),
             reorderActions: reorderActions(for: .mediaSpecs, visibleSections: visibleSections)
@@ -1354,6 +1582,7 @@ public struct InspectorView: View {
         CharkleInspectorSection(
             "仓库信息",
             systemImage: nil,
+            isExpanded: sectionExpandedBinding(for: .githubRepo),
             showsTopDivider: showsTopDivider,
             isReorderHighlighted: isSectionHighlighted(.githubRepo),
             reorderActions: reorderActions(for: .githubRepo, visibleSections: visibleSections)
@@ -1387,6 +1616,7 @@ public struct InspectorView: View {
         return CharkleInspectorSection(
             "媒体提取",
             systemImage: nil,
+            isExpanded: sectionExpandedBinding(for: .socialMediaExtract),
             showsTopDivider: showsTopDivider,
             isReorderHighlighted: isSectionHighlighted(.socialMediaExtract),
             reorderActions: reorderActions(for: .socialMediaExtract, visibleSections: visibleSections)
@@ -1508,6 +1738,7 @@ public struct InspectorView: View {
         return CharkleInspectorSection(
             "网页内容",
             systemImage: nil,
+            isExpanded: sectionExpandedBinding(for: .socialMediaExtract),
             showsTopDivider: showsTopDivider,
             isReorderHighlighted: isSectionHighlighted(.socialMediaExtract),
             reorderActions: reorderActions(for: .socialMediaExtract, visibleSections: visibleSections)
@@ -1687,6 +1918,7 @@ public struct InspectorView: View {
         CharkleInspectorSection(
             "生成参数",
             systemImage: nil,
+            isExpanded: sectionExpandedBinding(for: .aiGeneration),
             showsTopDivider: showsTopDivider,
             isReorderHighlighted: isSectionHighlighted(.aiGeneration),
             reorderActions: reorderActions(for: .aiGeneration, visibleSections: visibleSections)
@@ -1849,6 +2081,7 @@ public struct InspectorView: View {
         CharkleInspectorSection(
             "拍摄参数",
             systemImage: nil,
+            isExpanded: sectionExpandedBinding(for: .photoExif),
             showsTopDivider: showsTopDivider,
             isReorderHighlighted: isSectionHighlighted(.photoExif),
             reorderActions: reorderActions(for: .photoExif, visibleSections: visibleSections)
@@ -3456,6 +3689,82 @@ private struct InspectorQuickActionButtonStyle: ButtonStyle {
                 }
                 .animation(CharkleMotion.accessible(CharkleMotion.hoverPress, reduced: reduceMotion), value: pressed)
                 .animation(CharkleMotion.accessible(CharkleMotion.hoverPress, reduced: reduceMotion), value: hovered)
+        }
+    }
+}
+
+/// Interactive Inspector tag pill: single-click copies plain tag text, right-click offers copy/filter/remove,
+/// and the trailing close button removes the tag without triggering copy.
+private struct InspectorTagChipView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let tag: String
+    let onCopyText: () -> Void
+    let onCopyWithHash: () -> Void
+    let onFilterByTag: () -> Void
+    let onRemove: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        let shape = Capsule(style: .continuous)
+        HStack(spacing: 4) {
+            Button(action: onCopyText) {
+                Text("#\(tag)")
+                    .font(CharkleTheme.text(.caption, weight: .medium))
+                    .foregroundStyle(Color.primary.opacity(isHovered ? 0.96 : 0.86))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .charkleTooltip("点击复制标签文字", group: "inspector-tags", edge: .top)
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(isHovered ? Color.primary.opacity(0.68) : Color.secondary)
+                    .frame(width: 14, height: 14)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("移除标签 \(tag)")
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, 5)
+        .padding(.vertical, 3.5)
+        .background(
+            isHovered
+                ? CharkleTheme.inspectorFieldSurface(for: colorScheme)
+                : CharkleTheme.surfaceSubtle(for: colorScheme),
+            in: shape
+        )
+        .overlay(
+            shape.strokeBorder(
+                isHovered ? CharkleTheme.hairline(for: colorScheme) : Color.clear,
+                lineWidth: CharkleTheme.hairlineWidth
+            )
+        )
+        .onHover { hovering in
+            if isHovered != hovering {
+                withAnimation(CharkleMotion.accessible(CharkleMotion.hoverPress, reduced: reduceMotion)) {
+                    isHovered = hovering
+                }
+            }
+        }
+        .contextMenu {
+            Button(action: onCopyText) {
+                Label("复制标签文字", systemImage: "doc.on.doc")
+            }
+            Button(action: onCopyWithHash) {
+                Label("复制 #\(tag)", systemImage: "number")
+            }
+            Button(action: onFilterByTag) {
+                Label("按此标签筛选", systemImage: "line.3.horizontal.decrease.circle")
+            }
+            Divider()
+            Button(role: .destructive, action: onRemove) {
+                Label("移除标签", systemImage: "trash")
+            }
         }
     }
 }

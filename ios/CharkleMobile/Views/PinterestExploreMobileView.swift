@@ -649,10 +649,10 @@ struct PinterestExploreMobileView: View {
             }
             .padding(24)
             .background(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .fill(MobileTheme.surfaceElevated(for: colorScheme))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
                             .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 1)
                     )
             )
@@ -735,7 +735,7 @@ private struct PinterestPinDetailOverlayMobile: View {
                                 .font(.system(size: 14, weight: .semibold))
                                 .lineLimit(1)
                             Text(subtitleText)
-                                .font(.system(size: 11.5))
+                                .font(.system(size: 12))
                                 .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                 .lineLimit(1)
                         }
@@ -865,9 +865,9 @@ private struct PinterestPinDetailOverlayMobile: View {
                 }
                 .frame(width: cardWidth, height: cardHeight)
                 .background(MobileTheme.surfaceElevated(for: colorScheme))
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
                         .strokeBorder(MobileTheme.borderStrong(for: colorScheme), lineWidth: 0.9)
                 )
                 .shadow(color: .black.opacity(colorScheme == .dark ? 0.52 : 0.24), radius: 28, y: 12)
@@ -945,9 +945,9 @@ private struct PinterestPinDetailOverlayMobile: View {
                     contentMode: .fill
                 )
                 .frame(width: size.width, height: size.height)
-                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.7)
                 )
 
@@ -956,7 +956,7 @@ private struct PinterestPinDetailOverlayMobile: View {
                         Image(systemName: "video.fill")
                             .font(.system(size: 9.5, weight: .bold))
                         Text("视频")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 7)
@@ -992,7 +992,7 @@ private struct PinterestPinDetailOverlayMobile: View {
                 }
                 Text("\(pin.width)×\(pin.height)")
             }
-            .font(.system(size: 11))
+            .font(.system(size: 12))
             .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
             .lineLimit(1)
         }
@@ -1040,7 +1040,7 @@ private struct PinterestPinDetailOverlayMobile: View {
                     .foregroundStyle(.primary)
                     .frame(maxWidth: .infinity)
                     .frame(height: compact ? 34 : 36)
-                    .background(MobileTheme.surfaceSubtle(for: colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(MobileTheme.surfaceSubtle(for: colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .disabled(isSingleImporting)
@@ -1059,7 +1059,7 @@ private struct PinterestPinDetailOverlayMobile: View {
                     .foregroundStyle(.primary)
                     .frame(maxWidth: .infinity)
                     .frame(height: compact ? 34 : 36)
-                    .background(MobileTheme.surfaceSubtle(for: colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(MobileTheme.surfaceSubtle(for: colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
@@ -1070,7 +1070,7 @@ private struct PinterestPinDetailOverlayMobile: View {
         var parts: [String] = ["Pinterest 条目"]
         if let board = pin.boardName, !board.isEmpty { parts.append(board) }
         if let domain = pin.domain, !domain.isEmpty { parts.append(domain) }
-        return parts.joined(separator: " · ")
+        return parts.joined(separator: "  ")
     }
 
     private func similarCard(_ simPin: PinterestPin) -> some View {
@@ -1148,7 +1148,7 @@ private struct PinterestTraySheetMobile: View {
                 } else {
                     // Selection Controls Strip
                     HStack(spacing: 10) {
-                        Text("已勾选 \(controller.selectedTrayCount)/\(controller.trayCount) · 点卡片跳转条目")
+                        Text("已勾选 \(controller.selectedTrayCount)/\(controller.trayCount)，点卡片跳转")
                             .font(.system(size: 12))
                             .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                         Spacer()
@@ -1225,14 +1225,14 @@ private struct PinterestTraySheetMobile: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .frame(height: 34)
-                                .background(MobileTheme.surfaceSubtle(for: colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .background(MobileTheme.surfaceSubtle(for: colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             }
 
                             TextField("附加标签（逗号分隔）", text: $extraTagsText)
                                 .font(.system(size: 12.5))
                                 .padding(.horizontal, 10)
                                 .frame(height: 34)
-                                .background(MobileTheme.surfaceSubtle(for: colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .background(MobileTheme.surfaceSubtle(for: colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
 
                         if let prog = controller.importProgress {
@@ -1374,9 +1374,9 @@ private struct PinterestTraySheetMobile: View {
                     contentMode: .fill
                 )
                 .frame(width: width, height: height)
-                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(isSelected ? accent : MobileTheme.hairline(for: colorScheme), lineWidth: isSelected ? 2 : 0.7)
                 )
             }
@@ -1415,7 +1415,7 @@ private struct PinterestTraySheetMobile: View {
                     Spacer()
                     HStack {
                         Text("已入库")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -1613,7 +1613,7 @@ private struct PinterestBoardImportSheetMobile: View {
                                     Text(parentLabel)
                                         .lineLimit(1)
                                     Image(systemName: "chevron.up.chevron.down")
-                                        .font(.system(size: 10))
+                                        .font(.system(size: 12))
                                 }
                                 .foregroundStyle(accent)
                             }
@@ -1635,7 +1635,7 @@ private struct PinterestBoardImportSheetMobile: View {
                                 .tint(accent)
                             Text(progress.statusText)
                                 .font(.system(size: 13, weight: .medium))
-                            Text("新增 \(progress.overallImported) · 跳过重复 \(progress.overallSkipped) · 失败 \(progress.overallFailed)")
+                            Text("新增 \(progress.overallImported)  跳过重复 \(progress.overallSkipped)  失败 \(progress.overallFailed)")
                                 .font(.system(size: 12).monospacedDigit())
                                 .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                         }

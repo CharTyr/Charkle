@@ -106,7 +106,10 @@ public struct SidebarView: View {
     @State private var renameDraft: String = ""
     @FocusState private var isRenameFieldFocused: Bool
 
-    @State private var expandedFolderIDs: Set<UUID> = []
+    private var expandedFolderIDs: Set<UUID> {
+        get { coordinator.sidebarExpandedFolderIDs }
+        nonmutating set { coordinator.sidebarExpandedFolderIDs = newValue }
+    }
     @State private var didSeedInitialExpansion: Bool = false
     @State private var selectedFolderIDs: Set<UUID> = []
     @State private var lastClickedFolderID: UUID?
@@ -382,55 +385,86 @@ public struct SidebarView: View {
                     let topFolders = library.childFolders(of: nil)
                     if !topFolders.isEmpty {
                         railDivider
-                        ForEach(topFolders.prefix(8)) { folder in
-                            let isSelected = coordinator.selectedDestination == .folder(folder.id)
-                            let shape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
-                            Button {
-                                withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
-                                    onSelectDestination(.folder(folder.id))
+                        VStack(spacing: 6) {
+                            ForEach(topFolders.prefix(8)) { folder in
+                                let isSelected = coordinator.selectedDestination == .folder(folder.id)
+                                let shape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+                                Button {
+                                    coordinator.dismissCollapsedFolderPeekImmediately()
+                                    withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
+                                        onSelectDestination(.folder(folder.id))
+                                    }
+                                } label: {
+                                    CharkleFolderIcon(
+                                        colorHex: folder.colorHex,
+                                        customSymbol: folder.customSymbol,
+                                        size: 19,
+                                        isActive: isSelected
+                                    )
+                                    .frame(width: 38, height: 34)
+                                    .background {
+                                        if isSelected {
+                                            shape
+                                                .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09))
+                                                .matchedGeometryEffect(id: "sidebar-collapsed-selection-pill", in: collapsedSelectionNamespace)
+                                        } else if dropTargetedFolderID == folder.id {
+                                            shape
+                                                .fill(activeAccent.opacity(0.18))
+                                                .overlay(shape.strokeBorder(activeAccent, lineWidth: 1.5))
+                                        }
+                                    }
+                                    .contentShape(shape)
+                                    .charkleContinuousHoverTarget(
+                                        id: "rail-folder:\(folder.id.uuidString)",
+                                        in: Self.collapsedHoverScope,
+                                        controller: collapsedHoverController
+                                    )
                                 }
-                            } label: {
-                                CharkleFolderIcon(
-                                    colorHex: folder.colorHex,
-                                    customSymbol: folder.customSymbol,
-                                    size: 19,
-                                    isActive: isSelected
-                                )
-                                .frame(width: 38, height: 34)
-                                .background {
-                                    if isSelected {
-                                        shape
-                                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09))
-                                            .matchedGeometryEffect(id: "sidebar-collapsed-selection-pill", in: collapsedSelectionNamespace)
-                                    } else if dropTargetedFolderID == folder.id {
-                                        shape
-                                            .fill(activeAccent.opacity(0.18))
-                                            .overlay(shape.strokeBorder(activeAccent, lineWidth: 1.5))
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(folder.name)
+                                .onHover { hovering in
+                                    guard !isSidebarDragTargetingActive else { return }
+                                    if hovering {
+                                        coordinator.beginHoveringCollapsedFolderRail(folderID: folder.id)
                                     }
                                 }
-                                .contentShape(shape)
-                                .charkleContinuousHoverTarget(
-                                    id: "rail-folder:\(folder.id.uuidString)",
-                                    in: Self.collapsedHoverScope,
-                                    controller: collapsedHoverController
-                                )
+                                .onDrop(
+                                    of: [.plainText, .fileURL, .url, .image],
+                                    isTargeted: Binding(
+                                        get: { dropTargetedFolderID == folder.id },
+                                        set: { targeted in
+                                            dropTargetedFolderID = targeted ? folder.id : (dropTargetedFolderID == folder.id ? nil : dropTargetedFolderID)
+                                        }
+                                    )
+                                ) { providers in
+                                    handleDrop(providers: providers, folderID: folder.id, boardID: nil)
+                                }
                             }
-                            .buttonStyle(.plain)
-                            .charkleTooltip(
-                                "\(folder.name) (\(library.subtreeAssetCount(for: folder.id)))",
-                                group: "sidebar-rail",
-                                edge: .trailing
-                            )
-                            .onDrop(
-                                of: [.plainText, .fileURL, .url, .image],
-                                isTargeted: Binding(
-                                    get: { dropTargetedFolderID == folder.id },
-                                    set: { targeted in
-                                        dropTargetedFolderID = targeted ? folder.id : (dropTargetedFolderID == folder.id ? nil : dropTargetedFolderID)
-                                    }
-                                )
-                            ) { providers in
-                                handleDrop(providers: providers, folderID: folder.id, boardID: nil)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .contentShape(Rectangle())
+                        .onHover { hovering in
+                            if hovering {
+                                guard !isSidebarDragTargetingActive else { return }
+                                coordinator.beginHoveringCollapsedFolderRail(folderID: nil)
+                            } else {
+                                coordinator.endHoveringCollapsedFolderRail()
+                            }
+                        }
+                        .onGeometryChange(for: CGRect.self) { proxy in
+                            proxy.frame(in: .named("mainWorkspace"))
+                        } action: { _, frame in
+                            guard frame.height > 0 else { return }
+                            if abs(frame.minY - coordinator.collapsedFolderRailMinY) >= 2 {
+                                coordinator.collapsedFolderRailMinY = frame.minY
+                            }
+                            if abs(frame.maxY - coordinator.collapsedFolderRailMaxY) >= 2 {
+                                coordinator.collapsedFolderRailMaxY = frame.maxY
+                            }
+                        }
+                        .onChange(of: isSidebarDragTargetingActive) { _, active in
+                            if active {
+                                coordinator.dismissCollapsedFolderPeekImmediately()
                             }
                         }
                     }
@@ -2493,5 +2527,309 @@ extension SidebarView {
            ((bytes[0] == 0x49 && bytes[1] == 0x49 && bytes[2] == 0x2A && bytes[3] == 0x00)
             || (bytes[0] == 0x4D && bytes[1] == 0x4D && bytes[2] == 0x00 && bytes[3] == 0x2A)) { return "tiff" }
         return "png"
+    }
+}
+
+// MARK: - Collapsed Sidebar Immediate Folder Names Peek Flyout
+
+/// Floating overlay anchored flush beside the collapsed `76pt` left sidebar rail.
+/// Appears immediately when the pointer hovers the collapsed folder rail, listing ALL
+/// expanded/visible folders in exact sidebar hierarchy order with direct click navigation.
+public struct CollapsedSidebarFolderPeekOverlay: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.charkleAccentSource) private var accentSource
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public let coordinator: AppCoordinatorStore
+    public let library: LibraryStore
+    public let viewportHeight: CGFloat
+    public let isPresented: Bool
+    public let onSelectFolder: (UUID) -> Void
+
+    @State private var localHoveredFolderID: UUID? = nil
+
+    private struct PeekNode: Identifiable {
+        let folder: FolderRecord
+        let depth: Int
+        let hasChildren: Bool
+        let isExpanded: Bool
+        var id: UUID { folder.id }
+    }
+
+    public init(
+        coordinator: AppCoordinatorStore,
+        library: LibraryStore,
+        viewportHeight: CGFloat,
+        isPresented: Bool,
+        onSelectFolder: @escaping (UUID) -> Void
+    ) {
+        self.coordinator = coordinator
+        self.library = library
+        self.viewportHeight = viewportHeight
+        self.isPresented = isPresented
+        self.onSelectFolder = onSelectFolder
+    }
+
+    private var activeAccent: Color {
+        CharkleTheme.accent(for: colorScheme, source: accentSource)
+    }
+
+    private var visibleExpandedNodes: [PeekNode] {
+        var nodes: [PeekNode] = []
+        nodes.reserveCapacity(library.folders.count)
+        var visited = Set<UUID>()
+        visited.reserveCapacity(library.folders.count)
+
+        func visit(parentID: UUID?, depth: Int) {
+            let childrenList = library.childFolders(of: parentID)
+            for folder in childrenList where visited.insert(folder.id).inserted {
+                let hasChildren = !library.childFolders(of: folder.id).isEmpty
+                let isExpanded = coordinator.sidebarExpandedFolderIDs.contains(folder.id)
+                nodes.append(
+                    PeekNode(
+                        folder: folder,
+                        depth: depth,
+                        hasChildren: hasChildren,
+                        isExpanded: isExpanded
+                    )
+                )
+                if hasChildren && isExpanded {
+                    visit(parentID: folder.id, depth: depth + 1)
+                }
+            }
+        }
+
+        visit(parentID: nil, depth: 0)
+
+        for folder in library.folders where !visited.contains(folder.id) && (folder.parentID == nil || library.folder(byID: folder.parentID!) == nil) {
+            nodes.append(PeekNode(folder: folder, depth: 0, hasChildren: false, isExpanded: false))
+        }
+        return nodes
+    }
+
+    private var peekTransition: AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        return .asymmetric(
+            insertion: .opacity
+                .combined(with: .scale(scale: 0.96, anchor: .leading))
+                .combined(with: .offset(x: -7)),
+            removal: .opacity
+                .combined(with: .scale(scale: 0.97, anchor: .leading))
+                .combined(with: .offset(x: -4))
+        )
+    }
+
+    public var body: some View {
+        let nodes = isPresented ? visibleExpandedNodes : []
+        let rowHeight: CGFloat = 30
+        let chromeHeight: CGFloat = 68
+        let maxPanelHeight = max(180, min(460, viewportHeight - 64))
+        let contentHeight = CGFloat(nodes.count) * rowHeight + 12
+        let panelHeight = min(maxPanelHeight, contentHeight + chromeHeight)
+        let desiredTop = coordinator.collapsedFolderRailMinY - 34
+        let clampedTop = min(
+            max(46, desiredTop),
+            max(46, viewportHeight - panelHeight - 16)
+        )
+
+        ZStack(alignment: .topLeading) {
+            Color.clear
+                .allowsHitTesting(false)
+
+            if isPresented {
+                peekPanelContent(
+                    nodes: nodes,
+                    panelHeight: panelHeight,
+                    maxPanelHeight: maxPanelHeight,
+                    chromeHeight: chromeHeight
+                )
+                .transition(peekTransition)
+                .padding(.leading, AppCoordinatorStore.collapsedSidebarWidth)
+                .padding(.top, clampedTop)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .animation(
+            CharkleMotion.enterExit(
+                isPresented,
+                enter: CharkleMotion.popoverEnter,
+                exit: CharkleMotion.popoverExit,
+                reduced: reduceMotion
+            ),
+            value: isPresented
+        )
+    }
+
+    private func peekPanelContent(
+        nodes: [PeekNode],
+        panelHeight: CGFloat,
+        maxPanelHeight: CGFloat,
+        chromeHeight: CGFloat
+    ) -> some View {
+        let cardShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.popoverOuter, style: .continuous)
+
+        return HStack(alignment: .top, spacing: 0) {
+            // Invisible 8pt pointer bridge flush against the collapsed 76pt rail so moving horizontally never drops hover.
+            Color.clear
+                .frame(width: 8, height: panelHeight)
+                .contentShape(Rectangle())
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    Text("文件夹")
+                        .font(CharkleTheme.text(.caption, weight: .semibold))
+                        .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
+                    Text("\(nodes.count)")
+                        .font(CharkleTheme.text(.caption, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(CharkleTheme.tertiaryInk(for: colorScheme))
+                    Spacer(minLength: 4)
+                    Text("⌃Tab")
+                        .font(CharkleTheme.text(.caption, weight: .medium))
+                        .foregroundStyle(CharkleTheme.tertiaryInk(for: colorScheme))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            CharkleTheme.surfaceSubtle(for: colorScheme),
+                            in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous)
+                        )
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+
+                CharkleHairlineDivider()
+
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(nodes) { node in
+                            peekRow(node)
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 6)
+                    .charkleCleanScrollbars(hidden: true)
+                }
+                .scrollIndicators(.hidden)
+                .frame(maxHeight: max(100, maxPanelHeight - chromeHeight))
+
+                CharkleHairlineDivider()
+
+                HStack(spacing: 6) {
+                    Text("⌃Tab 在最近两个文件夹间切换")
+                        .font(CharkleTheme.text(.caption))
+                        .foregroundStyle(CharkleTheme.tertiaryInk(for: colorScheme))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+            }
+            .frame(width: 236)
+            .background(CharkleTheme.surfaceElevated(for: colorScheme), in: cardShape)
+            .overlay(
+                cardShape.strokeBorder(
+                    CharkleTheme.hairline(for: colorScheme),
+                    lineWidth: CharkleTheme.hairlineWidth
+                )
+            )
+            .shadow(
+                color: .black.opacity(colorScheme == .dark ? 0.36 : 0.12),
+                radius: 14,
+                y: 4
+            )
+        }
+        .onHover { hovering in
+            coordinator.setHoveringCollapsedFolderPeek(hovering)
+            if !hovering {
+                localHoveredFolderID = nil
+            }
+        }
+    }
+
+    private func peekRow(_ node: PeekNode) -> some View {
+        let folder = node.folder
+        let isSelected = coordinator.selectedDestination == .folder(folder.id)
+        let isSpotlighted = localHoveredFolderID == folder.id
+            || (localHoveredFolderID == nil && coordinator.hoveredCollapsedFolderID == folder.id)
+        let count = library.subtreeAssetCount(for: folder.id)
+        let rowShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+
+        return HStack(spacing: 4) {
+            if node.depth > 0 {
+                Spacer()
+                    .frame(width: CGFloat(min(node.depth, 5)) * 13)
+            }
+
+            if node.hasChildren {
+                Button {
+                    withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
+                        if coordinator.sidebarExpandedFolderIDs.contains(folder.id) {
+                            coordinator.sidebarExpandedFolderIDs.remove(folder.id)
+                        } else {
+                            coordinator.sidebarExpandedFolderIDs.insert(folder.id)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(CharkleTheme.tertiaryInk(for: colorScheme))
+                        .rotationEffect(.degrees(node.isExpanded ? 90 : 0))
+                        .frame(width: 16, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(node.isExpanded ? "折叠 \(folder.name)" : "展开 \(folder.name)")
+            } else {
+                Spacer().frame(width: 16)
+            }
+
+            Button {
+                coordinator.dismissCollapsedFolderPeekImmediately()
+                onSelectFolder(folder.id)
+            } label: {
+                HStack(spacing: 7) {
+                    CharkleFolderIcon(
+                        colorHex: folder.colorHex,
+                        customSymbol: folder.customSymbol,
+                        size: 15,
+                        isActive: isSelected
+                    )
+
+                    Text(folder.name)
+                        .font(CharkleTheme.text(.caption, weight: isSelected || isSpotlighted ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? activeAccent : Color.primary.opacity(isSpotlighted ? 0.96 : 0.86))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    if count > 0 {
+                        Text("\(count)")
+                            .font(CharkleTheme.text(.caption))
+                            .monospacedDigit()
+                            .foregroundStyle(isSelected ? activeAccent.opacity(0.85) : CharkleTheme.tertiaryInk(for: colorScheme))
+                    }
+                }
+                .padding(.trailing, 8)
+                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.leading, 4)
+        .background(
+            isSelected
+                ? Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08)
+                : (isSpotlighted ? Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05) : Color.clear),
+            in: rowShape
+        )
+        .animation(CharkleMotion.accessible(CharkleMotion.hoverPress, reduced: reduceMotion), value: isSpotlighted)
+        .onHover { hovering in
+            if hovering {
+                localHoveredFolderID = folder.id
+                coordinator.hoveredCollapsedFolderID = folder.id
+            } else if localHoveredFolderID == folder.id {
+                localHoveredFolderID = nil
+            }
+        }
     }
 }

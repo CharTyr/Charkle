@@ -219,6 +219,10 @@ public enum CharkleTheme {
         scheme == .dark ? Color.white.opacity(0.64) : Color(red: 60 / 255, green: 60 / 255, blue: 67 / 255).opacity(0.72)
     }
 
+    public static func tertiaryInk(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.42) : Color(red: 60 / 255, green: 60 / 255, blue: 67 / 255).opacity(0.48)
+    }
+
     /// Ultra-subtle low-saturation ambient tint for Quick Look & Single Asset Inspector (never pollutes artwork color).
     public static func ambientTint(from hex: String?, scheme: ColorScheme) -> Color {
         guard let hex else { return .clear }

@@ -15,7 +15,12 @@ struct MobileSettingsView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.mobileAccentSource) private var accentSource
     @State private var cacheBudgetGB: Double = 4.0
+
+    private var activeAccent: Color {
+        MobileTheme.accent(for: colorScheme, source: accentSource)
+    }
 
     private var appVersionSummary: String {
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.5.1"
@@ -28,7 +33,7 @@ struct MobileSettingsView: View {
             return MobileTheme.destructive(for: colorScheme)
         }
         if store.isSyncing || store.syncStatus.isSyncing {
-            return MobileTheme.accent(for: colorScheme)
+            return activeAccent
         }
         return store.hasConnectedCloudBackend
             ? MobileTheme.positive(for: colorScheme)
@@ -46,19 +51,19 @@ struct MobileSettingsView: View {
         if let syncedAt = store.syncStatus.lastSyncedAt {
             let pending = store.syncStatus.pendingOpCount
             if pending > 0 {
-                return "\(store.syncConfig.activeStorageLocationSummary) · \(pending) 条待上传"
+                return "\(store.syncConfig.activeStorageLocationSummary)，\(pending) 条待上传"
             }
             if enabledCount > 1 {
-                return "已启用 \(enabledCount) 个后端 · \(MobileFormatters.relativeDate(syncedAt))"
+                return "已启用 \(enabledCount) 个后端，\(MobileFormatters.relativeDate(syncedAt))"
             }
-            return "\(store.syncConfig.activeStorageLocationSummary) · \(MobileFormatters.relativeDate(syncedAt))"
+            return "\(store.syncConfig.activeStorageLocationSummary)，\(MobileFormatters.relativeDate(syncedAt))"
         }
         if store.hasConnectedCloudBackend {
             return enabledCount > 1
                 ? "已启用 \(enabledCount) 个并行同步后端"
                 : store.syncConfig.activeStorageLocationSummary
         }
-        return "未连接云盘 · 点击配置 iCloud / Google Drive / WebDAV"
+        return "未连接云盘，点击配置同步后端"
     }
 
     var body: some View {
@@ -141,8 +146,20 @@ struct MobileSettingsView: View {
                 Text("管理 iCloud Drive、Google Drive、WebDAV 与本地目录的多后端并行同步与授权凭据。")
             }
 
-            // 2. Gallery Layout & Version Stack Preferences
+            // 2. Appearance, Accent Source & Gallery Layout Preferences
             Section {
+                Picker(
+                    "强调色",
+                    selection: Binding(
+                        get: { store.accentSource },
+                        set: { store.setAccentSource($0) }
+                    )
+                ) {
+                    ForEach(MobileAccentSource.allCases) { source in
+                        Text(source.shortTitle).tag(source)
+                    }
+                }
+
                 Picker(
                     "默认画廊视图",
                     selection: Binding(
@@ -158,22 +175,22 @@ struct MobileSettingsView: View {
 
                 if !store.scopeLayoutOverrides.isEmpty {
                     HStack {
-                        Text("已记忆独立视图的目录")
+                        Text("独立视图目录")
                         Spacer()
-                        Text("\(store.scopeLayoutOverrides.count) 个位置")
-                            .font(.system(size: 13).monospacedDigit())
+                        Text("\(store.scopeLayoutOverrides.count) 个")
+                            .font(MobileTheme.text(.body).monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
 
-                    Button("重置各文件夹的独立视图记忆") {
+                    Button("重置目录视图记忆") {
                         store.resetPerFolderLayoutMemory()
                     }
-                    .foregroundStyle(MobileTheme.accent(for: colorScheme))
+                    .foregroundStyle(activeAccent)
                 }
             } header: {
-                Text("画廊视图与历史版本")
+                Text("外观与画廊")
             } footer: {
-                Text("切换文件夹视图时会自动按目录单独记忆（例如摄影目录用瀑布流、办公文档目录用紧凑视图）；分享多版本素材时默认锁定对外「主版本」，防止误发未审草稿。")
+                Text("每个文件夹会记住各自偏好的视图；分享多版本素材时默认发送主版本。")
             }
 
             // 3. Local Storage & Offline Cache
@@ -235,7 +252,7 @@ struct MobileSettingsView: View {
             // 4. About Charkle
             Section("关于") {
                 metricRow("版本", appVersionSummary)
-                metricRow("文件夹 / 情绪板", "\(store.folders.count) 个文件夹 · \(store.boards.count) 个情绪板")
+                metricRow("文件夹 / 情绪板", "\(store.folders.count) 个文件夹 / \(store.boards.count) 个情绪板")
             }
         }
         .charkleScrollEdgeSoft(for: .bottom)

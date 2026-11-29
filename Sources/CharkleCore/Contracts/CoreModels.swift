@@ -1935,15 +1935,25 @@ public nonisolated enum InspectorInfoSection: String, CaseIterable, Codable, Has
 
     public var defaultTitle: String {
         switch self {
-        case .previewIdentity: "素材预览"
+        case .previewIdentity: "概览与标题"
         case .quickActions: "快捷操作"
-        case .colorsAndTags: "色板与标签"
+        case .colorsAndTags: "色彩与标签"
         case .notesAndOCR: "备注与识别文本"
-        case .aiGeneration: "AI 生图信息"
-        case .photoExif: "拍摄参数 (EXIF)"
-        case .mediaSpecs: "媒体信息"
-        case .githubRepo: "GitHub 仓库信息"
-        case .socialMediaExtract: "推文媒体提取"
+        case .aiGeneration: "AI 生图参数"
+        case .photoExif: "拍摄参数"
+        case .mediaSpecs: "详细信息"
+        case .githubRepo: "仓库信息"
+        case .socialMediaExtract: "媒体提取"
+        }
+    }
+
+    /// Conditional sections only appear when the selected asset carries matching metadata.
+    public var isConditional: Bool {
+        switch self {
+        case .aiGeneration, .photoExif, .githubRepo, .socialMediaExtract:
+            return true
+        case .previewIdentity, .quickActions, .colorsAndTags, .notesAndOCR, .mediaSpecs:
+            return false
         }
     }
 
@@ -1958,6 +1968,67 @@ public nonisolated enum InspectorInfoSection: String, CaseIterable, Codable, Has
         .githubRepo,
         .socialMediaExtract
     ]
+
+    /// Sections collapsed by default to keep the Inspector focused and low-noise (`详细信息` folds until expanded).
+    public static let defaultCollapsedSections: Set<InspectorInfoSection> = [
+        .mediaSpecs
+    ]
+
+    /// Sections hidden by default (all visible until the user chooses to hide specific sections).
+    public static let defaultHiddenSections: Set<InspectorInfoSection> = []
+
+    /// Decodes a persisted raw section set safely, dropping unknown legacy/future identifiers.
+    public static func normalizedSectionSet(from rawValues: [String]) -> Set<InspectorInfoSection> {
+        var result = Set<InspectorInfoSection>()
+        result.reserveCapacity(rawValues.count)
+        for raw in rawValues {
+            if let section = InspectorInfoSection(rawValue: raw) {
+                result.insert(section)
+            }
+        }
+        return result
+    }
+}
+
+/// Platform-neutral MRU folder history powering `Ctrl+Tab` rapid bouncing between the two most recently opened folders.
+public nonisolated struct RecentFolderHistory: Codable, Equatable, Sendable {
+    public private(set) var folderIDs: [UUID]
+    public let capacity: Int
+
+    public init(folderIDs: [UUID] = [], capacity: Int = 16) {
+        self.capacity = max(2, capacity)
+        var seen = Set<UUID>()
+        var unique: [UUID] = []
+        for id in folderIDs where seen.insert(id).inserted {
+            unique.append(id)
+            if unique.count >= self.capacity { break }
+        }
+        self.folderIDs = unique
+    }
+
+    public mutating func recordVisit(_ folderID: UUID) {
+        if folderIDs.first == folderID { return }
+        var next = folderIDs.filter { $0 != folderID }
+        next.insert(folderID, at: 0)
+        if next.count > capacity {
+            next = Array(next.prefix(capacity))
+        }
+        folderIDs = next
+    }
+
+    /// Resolves the target folder for `Ctrl+Tab`:
+    /// - When currently inside `activeFolderID`, returns the other most recently opened valid folder.
+    /// - When outside folders (`activeFolderID == nil`), returns the most recently opened valid folder.
+    public func nextToggleTarget(activeFolderID: UUID?, validFolderIDs: Set<UUID>) -> UUID? {
+        let validHistory = folderIDs.filter { validFolderIDs.contains($0) }
+        if let activeFolderID {
+            return validHistory.first(where: { $0 != activeFolderID })
+        }
+        return validHistory.first
+    }
+}
+
+nonisolated extension InspectorInfoSection {
 
     /// Restores a persisted raw order while deduplicating and appending any newly introduced sections.
     public static func normalizedOrder(from rawValues: [String]) -> [InspectorInfoSection] {

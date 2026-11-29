@@ -15,6 +15,7 @@ struct CaptureSheetView: View {
     @State private var rawLinkText: String = ""
     @State private var notesText: String = ""
     @State private var tagsText: String = ""
+    @State private var stagedTags: [String] = []
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var isFileImporterPresented = false
     @State private var isCameraPresented = false
@@ -155,45 +156,80 @@ struct CaptureSheetView: View {
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous)
-                                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
                         )
 
-                        TextField("标签（空格或逗号分隔，可选）", text: $tagsText)
-                            .font(.system(size: 13.5))
-                            .textInputAutocapitalization(.never)
-                            .padding(11)
+                        VStack(alignment: .leading, spacing: 8) {
+                            if !stagedTags.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(stagedTags, id: \.self) { tag in
+                                            HStack(spacing: 4) {
+                                                Text("#\(tag)")
+                                                    .font(MobileTheme.text(.caption, weight: .medium))
+                                                Button {
+                                                    stagedTags.removeAll { $0 == tag }
+                                                } label: {
+                                                    Image(systemName: "xmark")
+                                                        .font(MobileTheme.text(.caption, weight: .semibold))
+                                                        .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
+                                                }
+                                                .buttonStyle(.plain)
+                                                .accessibilityLabel("移除标签 \(tag)")
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(MobileTheme.surfaceSubtle(for: colorScheme), in: Capsule())
+                                        }
+                                    }
+                                }
+                            }
+
+                            MobileTagAutocompleteField(
+                                placeholder: "添加标签（可选，支持拼音联想）…",
+                                text: $tagsText,
+                                libraryTags: store.tagCounts,
+                                recentTagNames: store.recentManualTagNames,
+                                tagUsageFrequency: store.tagUsageFrequency,
+                                excludedTags: stagedTags,
+                                onCommitTags: { committed in
+                                    appendStagedTags(committed)
+                                    store.recordManualTagUsage(committed)
+                                }
+                            )
+                        }
+
+                        TextField("备注（可选）", text: $notesText)
+                            .font(MobileTheme.text(.body))
+                            .padding(12)
                             .background(
                                 MobileTheme.surfaceElevated(for: colorScheme),
                                 in: RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous)
                             )
-
-                        TextField("备注（可选）", text: $notesText)
-                            .font(.system(size: 13.5))
-                            .padding(11)
-                            .background(
-                                MobileTheme.surfaceElevated(for: colorScheme),
-                                in: RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous)
+                                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
                             )
 
                         Toggle(isOn: $autoExtractSocialMedia) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("社媒链接自动拆出独立素材")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                Text("将小红书 / X 帖子内的图片与视频同步存为单独素材，并保留原帖来源")
-                                    .font(.system(size: 11.5))
+                                    .font(MobileTheme.text(.body, weight: .medium))
+                                Text("将帖子内的图片与视频同步存为独立素材并保留来源")
+                                    .font(MobileTheme.text(.caption))
                                     .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                             }
                         }
-                        .tint(MobileTheme.accent(for: colorScheme))
+                        .tint(MobileTheme.accent(for: colorScheme, source: store.accentSource))
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
+                        .padding(.vertical, 10)
                         .background(
                             MobileTheme.surfaceElevated(for: colorScheme),
                             in: RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous)
-                                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
                         )
 
                         Button {
@@ -282,10 +318,24 @@ struct CaptureSheetView: View {
     }
 
     private var parsedTags: [String] {
-        tagsText
-            .split(whereSeparator: { $0 == "," || $0 == "，" || $0 == " " })
+        let combined = (stagedTags + [tagsText])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+            .joined(separator: ", ")
+        return TagAutocomplete.commitTags(
+            selecting: nil,
+            rawInput: combined,
+            libraryTags: store.tagCounts
+        )
+    }
+
+    private func appendStagedTags(_ tags: [String]) {
+        let combined = (stagedTags + tags).joined(separator: ", ")
+        stagedTags = TagAutocomplete.commitTags(
+            selecting: nil,
+            rawInput: combined,
+            libraryTags: store.tagCounts
+        )
     }
 
     private func destinationPill(title: String, id: UUID?) -> some View {
@@ -294,17 +344,17 @@ struct CaptureSheetView: View {
             selectedFolderID = id
         } label: {
             Text(title)
-                .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                .font(MobileTheme.text(.body, weight: selected ? .semibold : .medium))
                 .foregroundStyle(selected ? .white : .primary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
                 .background(
                     selected
-                        ? MobileTheme.accentButtonFill(for: colorScheme)
+                        ? MobileTheme.accentButtonFill(for: colorScheme, source: store.accentSource)
                         : MobileTheme.surfaceElevated(for: colorScheme),
                     in: Capsule()
                 )
-                .overlay(Capsule().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: selected ? 0 : 0.75))
+                .overlay(Capsule().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: selected ? 0 : MobileTheme.hairlineWidth))
         }
         .buttonStyle(.plain)
     }
@@ -414,7 +464,7 @@ private struct CaptureSourceTileView: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.primary)
                 Text(subtitle)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 12))
                     .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                     .lineLimit(1)
             }
@@ -427,7 +477,7 @@ private struct CaptureSourceTileView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous)
-                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
         )
     }
 }

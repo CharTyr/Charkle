@@ -2224,9 +2224,9 @@ struct MasonryGalleryView: View {
                         .frame(width: 10, height: 10)
                 }
                 Text(text)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                 Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
             }
             .foregroundStyle(.primary)
             .padding(.horizontal, 10)
@@ -2329,7 +2329,7 @@ struct MasonryGalleryView: View {
                 .tint(MobileTheme.accent(for: colorScheme))
             if let detail = store.syncStatus.currentDetail, !detail.isEmpty {
                 Text(detail)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 12))
                     .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                     .lineLimit(1)
             }
@@ -2342,7 +2342,7 @@ struct MasonryGalleryView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous)
-                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
         )
     }
 
@@ -2582,7 +2582,7 @@ struct GalleryCardView: View {
         guard hasStack else { return nil }
         let pVer = primaryAsset.richMetadata?.versionStack?.versionNumber ?? stackSiblings.count
         let pending = store.newerThanPrimaryCount(for: asset)
-        return pending > 0 ? "主版 v\(pVer) · +\(pending)" : "v\(pVer) · 共\(stackSiblings.count)版"
+        return pending > 0 ? "主版 v\(pVer) +\(pending)" : "v\(pVer)/\(stackSiblings.count)"
     }
 
     private var resolvedDisplayImage: UIImage? {
@@ -2619,7 +2619,7 @@ struct GalleryCardView: View {
                                             .font(.system(size: 20, weight: .medium))
                                             .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                         Text(asset.title)
-                                            .font(.system(size: 11.5, weight: .medium))
+                                            .font(.system(size: 12, weight: .medium))
                                             .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                             .lineLimit(2)
                                             .multilineTextAlignment(.center)
@@ -2635,7 +2635,7 @@ struct GalleryCardView: View {
                         HStack(spacing: 4) {
                             if let badge = mediaBadgeText {
                                 Text(badge)
-                                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 3)
@@ -2646,7 +2646,7 @@ struct GalleryCardView: View {
                             }
                             if let stackBadge = stackBadgeLabel {
                                 Text(stackBadge)
-                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                    .font(.system(size: 12, weight: .bold).monospacedDigit())
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 3)
@@ -2733,7 +2733,7 @@ struct GalleryCardView: View {
         }
     }
 
-    // MARK: - 1:1 Desktop Right-Click Context Menu Parity
+    // MARK: - Unified Desktop-Parity Context Menu (DESIGN.md §7.7)
 
     @ViewBuilder
     private var desktopParityContextMenu: some View {
@@ -2752,11 +2752,11 @@ struct GalleryCardView: View {
                 Task {
                     await store.patchAssets(
                         AssetBatchPatch(assetIDs: [asset.id], isTrashed: false),
-                        successToast: "已放回原处"
+                        successToast: "已从回收站恢复"
                     )
                 }
             } label: {
-                Label("放回原处", systemImage: "arrow.uturn.backward")
+                Label("从回收站恢复", systemImage: "arrow.uturn.backward")
             }
 
             Button(role: .destructive) {
@@ -2774,112 +2774,10 @@ struct GalleryCardView: View {
             }
 
             Button(action: onShareOriginal) {
-                Label(hasStack ? "分享主版本（防误发）" : "分享原文件", systemImage: "square.and.arrow.up")
-            }
-
-            if hasStack {
-                if stackSiblings.count >= 2, let onOpenDiff {
-                    let pair = Array(stackSiblings.suffix(2))
-                    Button {
-                        onOpenDiff(pair[0].id, pair[1].id)
-                    } label: {
-                        Label("对比版本差异与合成", systemImage: "arrow.left.arrow.right")
-                    }
-                }
-                Menu {
-                    ForEach(Array(stackSiblings.enumerated()), id: \.element.id) { idx, member in
-                        let v = member.richMetadata?.versionStack?.versionNumber ?? (idx + 1)
-                        let isPrimary = member.id == primaryAsset.id
-                        Button {
-                            Task { await store.setPrimaryVersion(assetID: member.id) }
-                        } label: {
-                            Label(
-                                "v\(v) · \(member.title)" + (isPrimary ? "（当前主版 ✓）" : ""),
-                                systemImage: isPrimary ? "checkmark.seal.fill" : "circle"
-                            )
-                        }
-                    }
-                } label: {
-                    Label("切换主版本…", systemImage: "checkmark.seal")
-                }
-                if let onRequestMergeStack {
-                    Button(action: onRequestMergeStack) {
-                        Label("合并其他版本…", systemImage: "arrow.triangle.merge")
-                    }
-                }
-                Button {
-                    Task { await store.unstackAsset(assetID: primaryAsset.id) }
-                } label: {
-                    Label("拆分为独立素材", systemImage: "square.stack.3d.up.slash")
-                }
-            } else if let onRequestMergeStack {
-                Button(action: onRequestMergeStack) {
-                    Label("合并版本…", systemImage: "square.stack.3d.up")
-                }
+                Label(hasStack ? "分享主版本" : "分享原文件", systemImage: "square.and.arrow.up")
             }
 
             Divider()
-
-            Menu {
-                ForEach(store.boards) { board in
-                    Button(board.title) {
-                        Task { await store.addAssets([asset.id], toBoard: board.id) }
-                    }
-                }
-                if !store.boards.isEmpty {
-                    Divider()
-                }
-                Button {
-                    let id = asset.id
-                    let title = asset.title
-                    Task { _ = await store.createMoodboard(title: title, seedAssetIDs: [id]) }
-                } label: {
-                    Label("新建情绪板并加入", systemImage: "plus")
-                }
-            } label: {
-                Label("加入情绪板…", systemImage: "rectangle.3.group")
-            }
-
-            Menu {
-                ForEach((1...5).reversed(), id: \.self) { stars in
-                    Button {
-                        Task {
-                            await store.patchAssets(
-                                AssetBatchPatch(assetIDs: [asset.id], rating: stars),
-                                successToast: "已评为 \(stars) 星"
-                            )
-                        }
-                    } label: {
-                        Label(
-                            String(repeating: "★", count: stars) + (asset.rating == stars ? "  ✓" : ""),
-                            systemImage: asset.rating == stars ? "star.fill" : "star"
-                        )
-                    }
-                }
-                if asset.rating > 0 {
-                    Divider()
-                    Button("清除评分") {
-                        Task {
-                            await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], rating: 0))
-                        }
-                    }
-                }
-            } label: {
-                Label(
-                    asset.rating > 0 ? "评分（\(asset.rating)★）" : "评分",
-                    systemImage: asset.rating > 0 ? "star.fill" : "star"
-                )
-            }
-
-            Button {
-                Task { await store.retagAssets([asset.id]) }
-            } label: {
-                Label("AI 重新打标", systemImage: "sparkles")
-            }
-
-            Button(action: onFindSimilar) {
-                Label("查找相似素材", systemImage: "sparkle.magnifyingglass")
-            }
 
             Menu {
                 Button {
@@ -2916,81 +2814,195 @@ struct GalleryCardView: View {
                     }
                 }
             } label: {
-                Label("移动到文件夹", systemImage: "folder.badge.plus")
+                Label("移动到", systemImage: "folder")
             }
 
-            Button {
-                let next = !asset.pinnedOffline
-                Task {
-                    await store.patchAssets(
-                        AssetBatchPatch(assetIDs: [asset.id], pinnedOffline: next),
-                        successToast: next ? "已始终保留在本地" : "已取消始终保留在本地"
-                    )
+            Menu {
+                ForEach(store.boards) { board in
+                    Button(board.title) {
+                        Task { await store.addAssets([asset.id], toBoard: board.id) }
+                    }
+                }
+                if !store.boards.isEmpty {
+                    Divider()
+                }
+                Button {
+                    let id = asset.id
+                    let title = asset.title
+                    Task { _ = await store.createMoodboard(title: title, seedAssetIDs: [id]) }
+                } label: {
+                    Label("新建情绪板并加入", systemImage: "plus")
+                }
+            } label: {
+                Label("加入情绪板", systemImage: "rectangle.3.group")
+            }
+
+            Menu {
+                ForEach((1...5).reversed(), id: \.self) { stars in
+                    Button {
+                        Task {
+                            await store.patchAssets(
+                                AssetBatchPatch(assetIDs: [asset.id], rating: stars),
+                                successToast: "已评为 \(stars) 星"
+                            )
+                        }
+                    } label: {
+                        Label(
+                            String(repeating: "★", count: stars) + (asset.rating == stars ? "  ✓" : ""),
+                            systemImage: asset.rating == stars ? "star.fill" : "star"
+                        )
+                    }
+                }
+                if asset.rating > 0 {
+                    Divider()
+                    Button("清除评分") {
+                        Task {
+                            await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], rating: 0))
+                        }
+                    }
                 }
             } label: {
                 Label(
-                    asset.pinnedOffline ? "取消始终保留在本地" : "始终保留在本地",
-                    systemImage: asset.pinnedOffline ? "icloud" : "arrow.down.circle"
+                    asset.rating > 0 ? "评分（\(asset.rating)★）" : "评分",
+                    systemImage: asset.rating > 0 ? "star.fill" : "star"
                 )
             }
 
-            if let hex = asset.dominantColors.first?.hex.uppercased() {
-                Button {
-                    UIPasteboard.general.string = hex
-                    MobileHaptics.light()
-                    store.showToast("已复制主色 \(hex)", tone: .info)
-                } label: {
-                    Label("复制主色 \(hex)", systemImage: "paintpalette")
+            if hasStack {
+                Divider()
+                if stackSiblings.count >= 2, let onOpenDiff {
+                    let pair = Array(stackSiblings.suffix(2))
+                    Button {
+                        onOpenDiff(pair[0].id, pair[1].id)
+                    } label: {
+                        Label("对比差异", systemImage: "arrow.left.arrow.right")
+                    }
                 }
-
-                Button {
-                    store.setColorFilter(hex)
+                Menu {
+                    ForEach(Array(stackSiblings.enumerated()), id: \.element.id) { idx, member in
+                        let v = member.richMetadata?.versionStack?.versionNumber ?? (idx + 1)
+                        let isPrimary = member.id == primaryAsset.id
+                        Button {
+                            Task { await store.setPrimaryVersion(assetID: member.id) }
+                        } label: {
+                            Label(
+                                "v\(v)  \(member.title)" + (isPrimary ? "（当前主版）" : ""),
+                                systemImage: isPrimary ? "pin.fill" : "pin"
+                            )
+                        }
+                    }
                 } label: {
-                    Label("按主色筛图", systemImage: "eyedropper")
+                    Label("切换主版本…", systemImage: "pin")
+                }
+                if let onRequestMergeStack {
+                    Button(action: onRequestMergeStack) {
+                        Label("合并版本…", systemImage: "arrow.triangle.merge")
+                    }
+                }
+                Button {
+                    Task { await store.unstackAsset(assetID: primaryAsset.id) }
+                } label: {
+                    Label("拆分为独立素材", systemImage: "square.stack.3d.up.slash")
+                }
+            } else if let onRequestMergeStack {
+                Divider()
+                Button(action: onRequestMergeStack) {
+                    Label("合并版本…", systemImage: "square.stack.3d.up")
                 }
             }
 
-            if let post = asset.richMetadata?.socialPost, (!post.effectiveAttachments.isEmpty || post.isZeroDownloadVideoBookmark) {
-                Button {
-                    let target = asset
-                    Task { _ = await store.extractAllMediaFromSocialPost(postAsset: target) }
-                } label: {
-                    Label(
-                        post.isZeroDownloadVideoBookmark
-                            ? "保存视频为独立素材"
-                            : "提取帖子内媒体为独立素材（\(post.effectiveAttachments.count) 项）",
-                        systemImage: post.isZeroDownloadVideoBookmark ? "film.stack" : "square.and.arrow.down.on.square"
-                    )
-                }
-            } else if let web = asset.richMetadata?.webPage, !web.attachments.isEmpty {
-                Button {
-                    let target = asset
-                    Task { _ = await store.extractAllMediaFromLinkAsset(target) }
-                } label: {
-                    Label(
-                        web.hasVideo ? "保存网页视频为独立素材" : "提取网页媒体为独立素材（\(web.attachments.count) 项）",
-                        systemImage: web.hasVideo ? "film.stack" : "square.and.arrow.down.on.square"
-                    )
-                }
-            }
+            Divider()
 
-            Button(action: onSelectMultiple) {
-                Label("多选批处理", systemImage: "checkmark.circle")
+            Menu {
+                Button(action: onFindSimilar) {
+                    Label("查找相似素材", systemImage: "sparkle.magnifyingglass")
+                }
+
+                Button {
+                    Task { await store.retagAssets([asset.id]) }
+                } label: {
+                    Label("AI 重新打标", systemImage: "sparkles")
+                }
+
+                Button {
+                    let next = !asset.pinnedOffline
+                    Task {
+                        await store.patchAssets(
+                            AssetBatchPatch(assetIDs: [asset.id], pinnedOffline: next),
+                            successToast: next ? "已始终保留在本地" : "已取消始终保留在本地"
+                        )
+                    }
+                } label: {
+                    Label(
+                        asset.pinnedOffline ? "取消始终保留在本地" : "始终保留在本地",
+                        systemImage: asset.pinnedOffline ? "icloud" : "arrow.down.circle"
+                    )
+                }
+
+                if let hex = asset.dominantColors.first?.hex.uppercased() {
+                    Divider()
+                    Button {
+                        UIPasteboard.general.string = hex
+                        MobileHaptics.light()
+                        store.showToast("已复制主色 \(hex)", tone: .info)
+                    } label: {
+                        Label("复制主色 \(hex)", systemImage: "paintpalette")
+                    }
+
+                    Button {
+                        store.setColorFilter(hex)
+                    } label: {
+                        Label("按主色筛图", systemImage: "eyedropper")
+                    }
+                }
+
+                if let post = asset.richMetadata?.socialPost, (!post.effectiveAttachments.isEmpty || post.isZeroDownloadVideoBookmark) {
+                    Divider()
+                    Button {
+                        let target = asset
+                        Task { _ = await store.extractAllMediaFromSocialPost(postAsset: target) }
+                    } label: {
+                        Label(
+                            post.isZeroDownloadVideoBookmark
+                                ? "保存视频为独立素材"
+                                : "提取帖子媒体（\(post.effectiveAttachments.count) 项）",
+                            systemImage: post.isZeroDownloadVideoBookmark ? "film.stack" : "square.and.arrow.down.on.square"
+                        )
+                    }
+                } else if let web = asset.richMetadata?.webPage, !web.attachments.isEmpty {
+                    Divider()
+                    Button {
+                        let target = asset
+                        Task { _ = await store.extractAllMediaFromLinkAsset(target) }
+                    } label: {
+                        Label(
+                            web.hasVideo ? "保存网页视频为独立素材" : "提取网页媒体（\(web.attachments.count) 项）",
+                            systemImage: web.hasVideo ? "film.stack" : "square.and.arrow.down.on.square"
+                        )
+                    }
+                }
+
+                Divider()
+                Button(action: onSelectMultiple) {
+                    Label("多选批处理", systemImage: "checkmark.circle")
+                }
+            } label: {
+                Label("更多操作", systemImage: "ellipsis.circle")
             }
 
             Divider()
 
             Button(role: .destructive) {
-                let targetID = asset.id
+                let targetIDs = hasStack ? stackSiblings.map(\.id) : [asset.id]
                 Task {
                     await store.patchAssets(
-                        AssetBatchPatch(assetIDs: [targetID], isTrashed: true),
+                        AssetBatchPatch(assetIDs: targetIDs, isTrashed: true),
                         successToast: "已移至回收站",
                         actionTitle: "撤销",
                         onAction: {
                             Task {
                                 await store.patchAssets(
-                                    AssetBatchPatch(assetIDs: [targetID], isTrashed: false),
+                                    AssetBatchPatch(assetIDs: targetIDs, isTrashed: false),
                                     successToast: "已恢复素材"
                                 )
                             }
@@ -2998,7 +3010,7 @@ struct GalleryCardView: View {
                     )
                 }
             } label: {
-                Label("移至回收站", systemImage: "trash")
+                Label(hasStack ? "移至回收站（全部版本）" : "移至回收站", systemImage: "trash")
             }
         }
     }

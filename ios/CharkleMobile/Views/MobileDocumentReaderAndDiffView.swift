@@ -275,18 +275,18 @@ struct MobileDocumentStageView: View {
             // Left: Format Badge + Concise Spec
             HStack(spacing: 6) {
                 Text(formatFamily.badgeLabel)
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
                     .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2.5)
                     .background(
                         MobileTheme.surfaceSubtle(for: colorScheme),
-                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                     )
 
                 if !conciseHeaderSpec.isEmpty {
                     Text(conciseHeaderSpec)
-                        .font(.system(size: 11.5).monospacedDigit())
+                        .font(.system(size: 12).monospacedDigit())
                         .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                         .lineLimit(1)
                 }
@@ -311,7 +311,7 @@ struct MobileDocumentStageView: View {
                             onSelectVersionAsset(item)
                         } label: {
                             Label(
-                                "v\(vNum)" + (desc.map { " · \($0)" } ?? "") + (isPrimary ? "（主版）" : ""),
+                                "v\(vNum)" + (desc.map { "  \($0)" } ?? "") + (isPrimary ? "（主版）" : ""),
                                 systemImage: item.id == asset.id ? "checkmark" : (isPrimary ? "pin.fill" : "doc.text")
                             )
                         }
@@ -334,7 +334,7 @@ struct MobileDocumentStageView: View {
 
                         if asset.id == primaryAsset.id {
                             Text("主版")
-                                .font(.system(size: 9.5, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(pos)
                                 .padding(.horizontal, 4.5)
                                 .padding(.vertical, 1)
@@ -353,10 +353,10 @@ struct MobileDocumentStageView: View {
                     .padding(.vertical, 5)
                     .background(
                         MobileTheme.surfaceElevated(for: colorScheme),
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.5)
                     )
                 }
@@ -379,7 +379,7 @@ struct MobileDocumentStageView: View {
                                     .font(.system(size: 12, weight: selected ? .semibold : .medium))
                                 if m == .diff && diffCount > 0 {
                                     Text("\(diffCount)")
-                                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                         .foregroundStyle(selected ? .primary : MobileTheme.tertiaryInk(for: colorScheme))
                                 }
                             }
@@ -417,7 +417,7 @@ struct MobileDocumentStageView: View {
         if words > 0 && sheets == 0 {
             parts.append("\(words.formatted()) 字")
         }
-        return parts.joined(separator: " · ")
+        return parts.joined(separator: "  ")
     }
 
     // MARK: - Mode 1: Native Document Reader Workspace (Zero Instructional Banners)
@@ -454,10 +454,10 @@ struct MobileDocumentStageView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Text(title)
-                            .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                            .font(.system(size: 12, weight: selected ? .semibold : .medium))
                         if sub == .structured && commentCount > 0 {
                             Text("\(commentCount)")
-                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(MobileTheme.warning(for: colorScheme))
                         }
                     }
@@ -539,12 +539,12 @@ struct MobileDocumentStageView: View {
                 let hasText = payload?.hasTextLayer ?? asset.richMetadata?.document?.hasTextLayer ?? true
                 if pageCnt > 0 {
                     Text("\(pageCnt) 页")
-                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
                         .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                 }
                 if !hasText {
                     Text("扫描件")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(MobileTheme.warning(for: colorScheme))
                 }
 
@@ -553,7 +553,7 @@ struct MobileDocumentStageView: View {
                     pdfContinuousMode.toggle()
                 } label: {
                     Text(pdfContinuousMode ? "单页" : "连续")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(MobileTheme.accent(for: colorScheme))
                 }
                 .buttonStyle(.plain)
@@ -608,7 +608,7 @@ struct MobileDocumentStageView: View {
                                         Text(sheet.name)
                                             .font(.system(size: 12, weight: selected ? .semibold : .medium))
                                         Text("\(sheet.rows.count)")
-                                            .font(.system(size: 10.5).monospacedDigit())
+                                            .font(.system(size: 12).monospacedDigit())
                                             .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                                     }
                                     .foregroundStyle(selected ? .primary : MobileTheme.secondaryInk(for: colorScheme))
@@ -616,10 +616,10 @@ struct MobileDocumentStageView: View {
                                     .padding(.vertical, 5.5)
                                     .background(
                                         selected ? MobileTheme.surfaceElevated(for: colorScheme) : MobileTheme.surfaceSubtle(for: colorScheme),
-                                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     )
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                                             .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.5)
                                     )
                                 }
@@ -631,10 +631,10 @@ struct MobileDocumentStageView: View {
                     if let selectedFormulaDetail {
                         HStack(spacing: 6) {
                             Text("fx")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
                                 .foregroundStyle(MobileTheme.positive(for: colorScheme))
                             Text(selectedFormulaDetail)
-                                .font(.system(size: 11.5, design: .monospaced))
+                                .font(.system(size: 12, design: .monospaced))
                                 .lineLimit(1)
                             Button {
                                 UIPasteboard.general.string = selectedFormulaDetail
@@ -657,7 +657,7 @@ struct MobileDocumentStageView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: 0) {
                             Text("#")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
                                 .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                                 .frame(width: 44, height: 34)
                                 .background(MobileTheme.surfaceSubtle(for: colorScheme))
@@ -665,8 +665,8 @@ struct MobileDocumentStageView: View {
                             ForEach(0..<colCount, id: \.self) { col in
                                 let letter = Self.excelColumnName(col)
                                 let headerTitle = col < activeSheet.headers.count ? activeSheet.headers[col] : ""
-                                Text(headerTitle.isEmpty ? letter : "\(letter) · \(headerTitle)")
-                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text(headerTitle.isEmpty ? letter : "\(letter)  \(headerTitle)")
+                                    .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
                                     .padding(.horizontal, 8)
@@ -689,7 +689,7 @@ struct MobileDocumentStageView: View {
                             ForEach(activeSheet.rows) { row in
                                 HStack(spacing: 0) {
                                     Text("\(row.rowNumber)")
-                                        .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
+                                        .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
                                         .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                                         .frame(width: 44, height: 34)
                                         .background(MobileTheme.surfaceSubtle(for: colorScheme).opacity(0.55))
@@ -711,7 +711,7 @@ struct MobileDocumentStageView: View {
                                                 Spacer(minLength: 0)
                                                 if formula != nil {
                                                     Text("fx")
-                                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                                        .font(.system(size: 12, weight: .bold, design: .monospaced))
                                                         .foregroundStyle(MobileTheme.positive(for: colorScheme))
                                                         .padding(.horizontal, 3.5)
                                                         .padding(.vertical, 1)
@@ -792,7 +792,7 @@ struct MobileDocumentStageView: View {
                         ForEach(Array(rawLines.enumerated()), id: \.offset) { idx, line in
                             HStack(alignment: .top, spacing: 10) {
                                 Text("\(idx + 1)")
-                                    .font(.system(size: 11.5, design: .monospaced).monospacedDigit())
+                                    .font(.system(size: 12, design: .monospaced).monospacedDigit())
                                     .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                                     .frame(width: 36, alignment: .trailing)
                                 Text(line.isEmpty ? " " : line)
@@ -901,14 +901,14 @@ struct MobileDocumentStageView: View {
                                                 .font(.system(size: 12, weight: .semibold))
                                             if let date = comment.dateText, !date.isEmpty {
                                                 Text(date)
-                                                    .font(.system(size: 11).monospacedDigit())
+                                                    .font(.system(size: 12).monospacedDigit())
                                                     .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                                             }
                                             Spacer()
                                         }
                                         if let excerpt = comment.anchorExcerpt, !excerpt.isEmpty {
                                             Text("“\(excerpt)”")
-                                                .font(.system(size: 11.5))
+                                                .font(.system(size: 12))
                                                 .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                                 .padding(.horizontal, 8)
                                                 .padding(.vertical, 4)
@@ -1020,7 +1020,7 @@ struct MobileDocumentStageView: View {
                 Rectangle().fill(MobileTheme.hairline(for: colorScheme)).frame(height: 0.5)
                 if let p = block.pageNumber {
                     Text("第 \(p) 页")
-                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
                         .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                 }
                 Rectangle().fill(MobileTheme.hairline(for: colorScheme)).frame(height: 0.5)
@@ -1049,7 +1049,7 @@ struct MobileDocumentStageView: View {
                                 let isIns = rev.kind == .inserted
                                 let tint = isIns ? MobileTheme.positive(for: colorScheme) : MobileTheme.destructive(for: colorScheme)
                                 Text("\(isIns ? "+" : "−") \(rev.text)")
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(.system(size: 12, weight: .medium))
                                     .strikethrough(!isIns)
                                     .foregroundStyle(tint)
                                     .padding(.horizontal, 7)
@@ -1067,7 +1067,7 @@ struct MobileDocumentStageView: View {
                             Image(systemName: "text.bubble")
                                 .font(.system(size: 10.5, weight: .semibold))
                             Text("\(c.author)：\(c.text)")
-                                .font(.system(size: 11.5))
+                                .font(.system(size: 12))
                                 .lineLimit(2)
                         }
                         .foregroundStyle(MobileTheme.warning(for: colorScheme))
@@ -1210,7 +1210,7 @@ struct MobileDocumentStageView: View {
                         Text(baseTag)
                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 7.5, weight: .bold))
+                            .font(.system(size: 12, weight: .bold))
                             .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                     }
                     .foregroundStyle(.primary)
@@ -1218,10 +1218,10 @@ struct MobileDocumentStageView: View {
                     .padding(.vertical, 5)
                     .background(
                         MobileTheme.surfaceElevated(for: colorScheme),
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.5)
                     )
                 }
@@ -1257,7 +1257,7 @@ struct MobileDocumentStageView: View {
                         Text(targetTag)
                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 7.5, weight: .bold))
+                            .font(.system(size: 12, weight: .bold))
                             .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                     }
                     .foregroundStyle(.primary)
@@ -1265,10 +1265,10 @@ struct MobileDocumentStageView: View {
                     .padding(.vertical, 5)
                     .background(
                         MobileTheme.surfaceElevated(for: colorScheme),
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.5)
                     )
                 }
@@ -1288,20 +1288,20 @@ struct MobileDocumentStageView: View {
                             }
                         } label: {
                             Text(sub.rawValue)
-                                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                                .font(.system(size: 12, weight: active ? .semibold : .medium))
                                 .foregroundStyle(active ? .primary : MobileTheme.secondaryInk(for: colorScheme))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
                                 .background(
                                     active ? MobileTheme.surfaceElevated(for: colorScheme) : .clear,
-                                    in: RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                                    in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
                                 )
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(2)
-                .background(MobileTheme.surfaceSubtle(for: colorScheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(MobileTheme.surfaceSubtle(for: colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             } else if horizontalSizeClass == .regular && isTextPaperDiffTarget {
                 HStack(spacing: 2) {
                     ForEach(TextDiffLayoutMode.allCases, id: \.self) { layout in
@@ -1313,20 +1313,20 @@ struct MobileDocumentStageView: View {
                             }
                         } label: {
                             Text(layout.rawValue)
-                                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                                .font(.system(size: 12, weight: active ? .semibold : .medium))
                                 .foregroundStyle(active ? .primary : MobileTheme.secondaryInk(for: colorScheme))
                                 .padding(.horizontal, 8.5)
                                 .padding(.vertical, 4)
                                 .background(
                                     active ? MobileTheme.surfaceElevated(for: colorScheme) : .clear,
-                                    in: RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                                    in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
                                 )
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(2)
-                .background(MobileTheme.surfaceSubtle(for: colorScheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(MobileTheme.surfaceSubtle(for: colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             // Only-Changed Toggle Chip
@@ -1338,13 +1338,13 @@ struct MobileDocumentStageView: View {
                     }
                 } label: {
                     Text("仅看改动")
-                        .font(.system(size: 11.5, weight: onlyChangedBlocks ? .semibold : .medium))
+                        .font(.system(size: 12, weight: onlyChangedBlocks ? .semibold : .medium))
                         .foregroundStyle(onlyChangedBlocks ? accent : MobileTheme.secondaryInk(for: colorScheme))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .background(
                             onlyChangedBlocks ? MobileTheme.accentSoft(for: colorScheme) : MobileTheme.surfaceSubtle(for: colorScheme),
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
                 }
                 .buttonStyle(.plain)
@@ -1410,9 +1410,9 @@ struct MobileDocumentStageView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Text(filter.rawValue)
-                                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
                                 Text("\(count)")
-                                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                     .foregroundStyle(selected ? accent : MobileTheme.tertiaryInk(for: colorScheme))
                             }
                             .foregroundStyle(selected ? accent : MobileTheme.secondaryInk(for: colorScheme))
@@ -1436,7 +1436,7 @@ struct MobileDocumentStageView: View {
                     Task { await reloadDiffReport() }
                 } label: {
                     Text(useOCRIfScanned ? "OCR 开" : "OCR 关")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(MobileTheme.accent(for: colorScheme))
                 }
                 .buttonStyle(.plain)
@@ -1512,7 +1512,7 @@ struct MobileDocumentStageView: View {
                         ForEach(report.commentDiffs) { cDiff in
                             HStack(alignment: .top, spacing: 8) {
                                 Text(cDiff.changeKind.localizedLabel)
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(changeKindColor(cDiff.changeKind))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1.5)
@@ -1551,7 +1551,7 @@ struct MobileDocumentStageView: View {
                 .fill(MobileTheme.hairline(for: colorScheme))
                 .frame(height: 0.5)
             Text("⋯ 省略未改动段落")
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                 .fixedSize()
             Rectangle()
@@ -1585,24 +1585,24 @@ struct MobileDocumentStageView: View {
                 if hunk.changeKind.isChanged {
                     HStack(spacing: 6) {
                         Text("#\(hunk.hunkIndex + 1)")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
+                            .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
                             .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
 
                         if let sec = hunk.sectionTitle, !sec.isEmpty {
                             Text(sec)
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                 .lineLimit(1)
                         } else if let p = hunk.pageNumber {
                             Text("第 \(p) 页")
-                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .font(.system(size: 12, weight: .medium).monospacedDigit())
                                 .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                         }
 
                         if let from = hunk.movedFromIndex {
                             let to = hunk.movedToIndex ?? hunk.targetBlockIndex ?? hunk.hunkIndex
                             Text("↕ 第\(from + 1)→\(to + 1)段")
-                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(accent)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1.5)
@@ -1613,7 +1613,7 @@ struct MobileDocumentStageView: View {
                             let isNum = pair.flag == .numberOrCurrency
                             let tint = isNum ? danger : warn
                             Text(isNum ? "数字" : "时间")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(tint)
                                 .padding(.horizontal, 5.5)
                                 .padding(.vertical, 1)
@@ -1625,7 +1625,7 @@ struct MobileDocumentStageView: View {
                                 Image(systemName: "lock.fill")
                                     .font(.system(size: 9))
                                 Text("受保护")
-                                    .font(.system(size: 10, weight: .medium))
+                                    .font(.system(size: 12, weight: .medium))
                             }
                             .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                         }
@@ -1715,8 +1715,8 @@ struct MobileDocumentStageView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(hunk.tableCellDiffs) { cell in
                             HStack(spacing: 6) {
-                                Text(cell.columnHeader ?? "第 \(cell.rowIndex + 1) 行 · 第 \(cell.colIndex + 1) 列")
-                                    .font(.system(size: 11.5, weight: .medium))
+                                Text(cell.columnHeader ?? "第 \(cell.rowIndex + 1) 行 第 \(cell.colIndex + 1) 列")
+                                    .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                 Spacer()
                                 if let oldV = cell.oldValue, !oldV.isEmpty {
@@ -1726,7 +1726,7 @@ struct MobileDocumentStageView: View {
                                         .foregroundStyle(danger)
                                 }
                                 Text("→")
-                                    .font(.system(size: 11))
+                                    .font(.system(size: 12))
                                     .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                                 Text(cell.newValue ?? "（空）")
                                     .font(.system(size: 12, weight: .semibold).monospacedDigit())
@@ -1974,7 +1974,7 @@ struct MobileDocumentStageView: View {
                             preferTargetAsTemplate = true
                         } label: {
                             Text("以新版为准")
-                                .font(.system(size: 11.5, weight: preferTargetAsTemplate ? .semibold : .medium))
+                                .font(.system(size: 12, weight: preferTargetAsTemplate ? .semibold : .medium))
                                 .foregroundStyle(preferTargetAsTemplate ? .primary : MobileTheme.secondaryInk(for: colorScheme))
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
@@ -1990,7 +1990,7 @@ struct MobileDocumentStageView: View {
                             preferTargetAsTemplate = false
                         } label: {
                             Text("以旧版为准")
-                                .font(.system(size: 11.5, weight: !preferTargetAsTemplate ? .semibold : .medium))
+                                .font(.system(size: 12, weight: !preferTargetAsTemplate ? .semibold : .medium))
                                 .foregroundStyle(!preferTargetAsTemplate ? .primary : MobileTheme.secondaryInk(for: colorScheme))
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
@@ -2007,7 +2007,7 @@ struct MobileDocumentStageView: View {
                     Spacer()
 
                     Text("\(changedHunksForMerge.count) 处差异")
-                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
                         .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                 }
                 .padding(.horizontal, 12)
@@ -2043,12 +2043,12 @@ struct MobileDocumentStageView: View {
                                     VStack(alignment: .leading, spacing: 8) {
                                         HStack(spacing: 6) {
                                             Text("#\(idx + 1)")
-                                                .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
+                                                .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
                                                 .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
 
                                             if let sec = hunk.sectionTitle, !sec.isEmpty {
                                                 Text(sec)
-                                                    .font(.system(size: 11.5, weight: .medium))
+                                                    .font(.system(size: 12, weight: .medium))
                                                     .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                                     .lineLimit(1)
                                             }
@@ -2056,7 +2056,7 @@ struct MobileDocumentStageView: View {
                                             ForEach(hunk.highRiskPairs.prefix(1)) { pair in
                                                 let isNum = pair.flag == .numberOrCurrency
                                                 Text(isNum ? "数字" : "时间")
-                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .font(.system(size: 12, weight: .semibold))
                                                     .foregroundStyle(isNum ? danger : warn)
                                                     .padding(.horizontal, 5)
                                                     .padding(.vertical, 1)
@@ -2068,7 +2068,7 @@ struct MobileDocumentStageView: View {
                                             if hunk.isProtectedComplex {
                                                 HStack(spacing: 6) {
                                                     Label("受保护结构", systemImage: "lock.fill")
-                                                        .font(.system(size: 10.5, weight: .medium))
+                                                        .font(.system(size: 12, weight: .medium))
                                                         .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                                                     Button("打开") {
                                                         let ref = preferTargetAsTemplate
@@ -2080,7 +2080,7 @@ struct MobileDocumentStageView: View {
                                                             }
                                                         }
                                                     }
-                                                    .font(.system(size: 11, weight: .semibold))
+                                                    .font(.system(size: 12, weight: .semibold))
                                                     .foregroundStyle(accent)
                                                     .buttonStyle(.plain)
                                                 }
@@ -2375,13 +2375,13 @@ struct MobileDocumentStageView: View {
             action()
         } label: {
             Text(title)
-                .font(.system(size: 11, weight: active ? .semibold : .medium).monospacedDigit())
+                .font(.system(size: 12, weight: active ? .semibold : .medium).monospacedDigit())
                 .foregroundStyle(active ? .primary : MobileTheme.secondaryInk(for: colorScheme))
                 .padding(.horizontal, 7.5)
                 .padding(.vertical, 3.5)
                 .background(
                     active ? MobileTheme.surfaceElevated(for: colorScheme) : .clear,
-                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                 )
         }
         .buttonStyle(.plain)
@@ -2481,7 +2481,7 @@ struct MobileDocumentStageView: View {
                                             .font(.system(size: 12, weight: isOn ? .semibold : .medium))
                                         if totalRowDelta > 0 {
                                             Text("Δ\(totalRowDelta)")
-                                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                                 .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                         }
                                     }
@@ -2490,10 +2490,10 @@ struct MobileDocumentStageView: View {
                                     .padding(.vertical, 5)
                                     .background(
                                         isOn ? MobileTheme.surfaceElevated(for: colorScheme) : MobileTheme.surfaceSubtle(for: colorScheme),
-                                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     )
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                                             .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.5)
                                     )
                                 }
@@ -2511,7 +2511,7 @@ struct MobileDocumentStageView: View {
                             }
                             Divider()
                             ForEach(Array(activeSheet.headers.enumerated()), id: \.offset) { colIdx, hdr in
-                                Button("\(Self.excelColumnName(colIdx)) · \(hdr.isEmpty ? "第\(colIdx + 1)列" : hdr)") {
+                                Button("\(Self.excelColumnName(colIdx))  \(hdr.isEmpty ? "第\(colIdx + 1)列" : hdr)") {
                                     selectedPrimaryKeyCol = colIdx
                                     selectedDiffSheetName = activeSheet.sheetName
                                     Task { await reloadDiffReport() }
@@ -2522,7 +2522,7 @@ struct MobileDocumentStageView: View {
                                 Image(systemName: "key.fill")
                                     .font(.system(size: 10))
                                 Text("主键：\(activeSheet.primaryKeyHeader ?? "自动")")
-                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .font(.system(size: 12, weight: .semibold))
                                     .lineLimit(1)
                             }
                             .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
@@ -2607,7 +2607,7 @@ struct MobileDocumentStageView: View {
                     }()
                     if !rowLoc.isEmpty {
                         Text(rowLoc)
-                            .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                            .font(.system(size: 12, design: .monospaced).monospacedDigit())
                             .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                     }
                 }
@@ -2618,7 +2618,7 @@ struct MobileDocumentStageView: View {
                             HStack(spacing: 6) {
                                 let colName = cell.columnHeader ?? (cell.colIndex < headers.count ? headers[cell.colIndex] : Self.excelColumnName(cell.colIndex))
                                 Text(colName.isEmpty ? Self.excelColumnName(cell.colIndex) : colName)
-                                    .font(.system(size: 11.5, weight: .medium))
+                                    .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
 
                                 Spacer()
@@ -2631,7 +2631,7 @@ struct MobileDocumentStageView: View {
                                 }
                                 if cell.oldValue != nil && cell.newValue != nil {
                                     Text("→")
-                                        .font(.system(size: 11))
+                                        .font(.system(size: 12))
                                         .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                                 }
                                 if let newVal = cell.newValue, !newVal.isEmpty {
@@ -2643,14 +2643,14 @@ struct MobileDocumentStageView: View {
 
                             if cell.oldFormula != cell.newFormula, (cell.oldFormula != nil || cell.newFormula != nil) {
                                 Text("fx =\(cell.oldFormula ?? "无") → =\(cell.newFormula ?? "无")")
-                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .font(.system(size: 12, design: .monospaced))
                                     .foregroundStyle(MobileTheme.warning(for: colorScheme))
                             }
                         }
                     }
                 } else {
                     let values = !row.targetValues.isEmpty ? row.targetValues : row.baseValues
-                    Text(values.filter { !$0.isEmpty }.joined(separator: " · "))
+                    Text(values.filter { !$0.isEmpty }.joined(separator: "  "))
                         .font(.system(size: 12.5).monospacedDigit())
                         .foregroundStyle(row.changeKind == .removed ? danger : .primary)
                 }
@@ -2755,7 +2755,7 @@ struct MobileDocumentStageView: View {
             editorName: verMeta?.editorName
         ) ?? MobileVersionDisplayFormatting.cleanEditor(verMeta?.editorName)
         var label = "v\(v)"
-        if let desc { label += " · \(desc)" }
+        if let desc { label += "  \(desc)" }
         if isPrimary { label += "（主版）" }
         return label
     }
@@ -2850,14 +2850,14 @@ struct PDFAndImageVisualOverlayDiffView: View {
                             VStack {
                                 HStack {
                                     Text(baseAsset.richMetadata?.versionStack?.displayVersionTag ?? "v1")
-                                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 7.5)
                                         .padding(.vertical, 3.5)
                                         .background(.black.opacity(0.55), in: Capsule())
                                     Spacer()
                                     Text(targetAsset.richMetadata?.versionStack?.displayVersionTag ?? "v2")
-                                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 7.5)
                                         .padding(.vertical, 3.5)
@@ -2888,15 +2888,15 @@ struct PDFAndImageVisualOverlayDiffView: View {
                         // Minimal Legend Dots (`● 旧版  ● 新版`)
                         HStack(spacing: 10) {
                             HStack(spacing: 4) {
-                                Circle().fill(Color(charkleHex: "#D93B30")).frame(width: 6.5, height: 6.5)
+                                Circle().fill(MobileTheme.diffDeleteTint).frame(width: 6.5, height: 6.5)
                                 Text("旧版")
                             }
                             HStack(spacing: 4) {
-                                Circle().fill(Color(charkleHex: "#0891B2")).frame(width: 6.5, height: 6.5)
+                                Circle().fill(MobileTheme.diffInsertTint).frame(width: 6.5, height: 6.5)
                                 Text("新版")
                             }
                         }
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
@@ -3234,7 +3234,7 @@ struct DocumentTwoWayMergeSheet: View {
                     .frame(maxWidth: 210)
                     Spacer()
                     Text("\(changedHunks.count) 处差异")
-                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
                         .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                 }
                 .padding(.horizontal, 16)
@@ -3254,7 +3254,7 @@ struct DocumentTwoWayMergeSheet: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
                                     Text("#\(idx + 1)")
-                                        .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
+                                        .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
                                         .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                                     Spacer()
                                     if !hunk.isProtectedComplex {

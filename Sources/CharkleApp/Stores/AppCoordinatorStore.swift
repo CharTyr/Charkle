@@ -82,8 +82,36 @@ public struct QuickLookSeekRequest: Equatable, Sendable {
 /// Quick Look target/playlist, modal presentations, column density, Notch Shelf preferences, and toast queue.
 @Observable
 public final class AppCoordinatorStore {
-    public var selectedDestination: SidebarDestination = .allItems
+    public var selectedDestination: SidebarDestination = .allItems {
+        didSet {
+            if case .folder(let folderID) = selectedDestination {
+                recordFolderVisit(folderID)
+            }
+        }
+    }
     public var activeMoodboardID: UUID?
+
+    /// Most-recently-opened folder IDs (index 0 = most recent), powering `Ctrl+Tab` rapid bounce.
+    public private(set) var recentFolderIDs: [UUID] = [] {
+        didSet {
+            guard recentFolderIDs != oldValue else { return }
+            defaults.set(recentFolderIDs.map(\.uuidString), forKey: Keys.recentFolderIDs)
+        }
+    }
+
+    /// Live set of expanded parent folder IDs in the left Sidebar, shared with the collapsed-rail hover peek.
+    public var sidebarExpandedFolderIDs: Set<UUID> = []
+
+    /// Transient hover state for the collapsed left sidebar folder-names peek flyout.
+    public var isHoveringCollapsedFolderRail: Bool = false
+    public var isHoveringCollapsedFolderPeek: Bool = false
+    public var hoveredCollapsedFolderID: UUID? = nil
+    public var collapsedFolderRailMinY: CGFloat = 240
+    public var collapsedFolderRailMaxY: CGFloat = 520
+    public var isCollapsedFolderPeekPresented: Bool = false
+
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var collapsedFolderPeekDismissTask: Task<Void, Never>?
 
     public var quickLookAssetID: UUID?
     public var quickLookPlaylist: [UUID] = []
@@ -160,7 +188,12 @@ public final class AppCoordinatorStore {
 
     /// Collapsible icon-only sidebar rail (⌘\).
     public var isSidebarCollapsed: Bool {
-        didSet { UserDefaults.standard.set(isSidebarCollapsed, forKey: Keys.sidebarCollapsed) }
+        didSet {
+            UserDefaults.standard.set(isSidebarCollapsed, forKey: Keys.sidebarCollapsed)
+            if !isSidebarCollapsed {
+                dismissCollapsedFolderPeekImmediately()
+            }
+        }
     }
 
     /// Persisted user-adjusted expanded sidebar width (`188...420pt`, default `232pt`).
@@ -316,9 +349,31 @@ public final class AppCoordinatorStore {
     /// User-customizable order of cards in the Single-Asset Inspector info tab.
     public var inspectorInfoSectionOrder: [InspectorInfoSection] {
         didSet {
-            UserDefaults.standard.set(
+            defaults.set(
                 inspectorInfoSectionOrder.map(\.rawValue),
                 forKey: Keys.inspectorInfoSectionOrder
+            )
+        }
+    }
+
+    /// Sections explicitly hidden by the user from the right Inspector rail.
+    public var hiddenInspectorSections: Set<InspectorInfoSection> {
+        didSet {
+            guard hiddenInspectorSections != oldValue else { return }
+            defaults.set(
+                hiddenInspectorSections.map(\.rawValue).sorted(),
+                forKey: Keys.inspectorHiddenSections
+            )
+        }
+    }
+
+    /// Sections currently folded in the right Inspector rail (defaults to `[.mediaSpecs]` to reduce information density).
+    public var collapsedInspectorSections: Set<InspectorInfoSection> {
+        didSet {
+            guard collapsedInspectorSections != oldValue else { return }
+            defaults.set(
+                collapsedInspectorSections.map(\.rawValue).sorted(),
+                forKey: Keys.inspectorCollapsedSections
             )
         }
     }
@@ -344,6 +399,15 @@ public final class AppCoordinatorStore {
 
     public var isInspectorSectionOrderCustomized: Bool {
         inspectorInfoSectionOrder != InspectorInfoSection.defaultOrder
+    }
+
+    public var isInspectorVisibilityOrOrderCustomized: Bool {
+        isInspectorSectionOrderCustomized || hiddenInspectorSections != InspectorInfoSection.defaultHiddenSections
+    }
+
+    public var isInspectorLayoutCustomized: Bool {
+        isInspectorVisibilityOrOrderCustomized
+            || collapsedInspectorSections != InspectorInfoSection.defaultCollapsedSections
     }
 
     public var toasts: [CharkleToast] = []
@@ -378,10 +442,14 @@ public final class AppCoordinatorStore {
         static let accentSource = "charkle.accentSource"
         static let hasCompletedOnboarding = "charkle.hasCompletedOnboarding"
         static let inspectorInfoSectionOrder = "charkle.inspectorInfoSectionOrder"
+        static let inspectorHiddenSections = "charkle.inspectorHiddenSections"
+        static let inspectorCollapsedSections = "charkle.inspectorCollapsedSections"
+        static let recentFolderIDs = "charkle.recentFolderIDs"
         static let quickLookPreviewPreferences = "charkle.quickLookPreviewPreferences"
     }
 
     public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         self.notchShelfEnabled = defaults.object(forKey: Keys.notchShelfEnabled) as? Bool ?? true
         self.notchHoverTriggerEnabled = defaults.object(forKey: Keys.notchHoverTriggerEnabled) as? Bool ?? true
         self.notchPresentationMode = defaults.string(forKey: Keys.notchPresentationMode)
@@ -411,6 +479,15 @@ public final class AppCoordinatorStore {
         self.hasCompletedOnboarding = defaults.object(forKey: Keys.hasCompletedOnboarding) as? Bool ?? false
         let storedOrder = defaults.stringArray(forKey: Keys.inspectorInfoSectionOrder) ?? []
         self.inspectorInfoSectionOrder = InspectorInfoSection.normalizedOrder(from: storedOrder)
+        let storedHidden = defaults.stringArray(forKey: Keys.inspectorHiddenSections) ?? []
+        self.hiddenInspectorSections = InspectorInfoSection.normalizedSectionSet(from: storedHidden)
+        if let storedCollapsed = defaults.stringArray(forKey: Keys.inspectorCollapsedSections) {
+            self.collapsedInspectorSections = InspectorInfoSection.normalizedSectionSet(from: storedCollapsed)
+        } else {
+            self.collapsedInspectorSections = InspectorInfoSection.defaultCollapsedSections
+        }
+        let storedRecentFolders = defaults.stringArray(forKey: Keys.recentFolderIDs) ?? []
+        self.recentFolderIDs = storedRecentFolders.compactMap(UUID.init(uuidString:))
         if let rawPrefs = defaults.data(forKey: Keys.quickLookPreviewPreferences),
            let decodedPrefs = try? JSONDecoder().decode(QuickLookPreviewPreferences.self, from: rawPrefs) {
             self.quickLookPreferences = decodedPrefs
@@ -519,6 +596,134 @@ public final class AppCoordinatorStore {
     public func resetInspectorSectionOrder() {
         if inspectorInfoSectionOrder != InspectorInfoSection.defaultOrder {
             inspectorInfoSectionOrder = InspectorInfoSection.defaultOrder
+        }
+    }
+
+    public func isInspectorSectionHidden(_ section: InspectorInfoSection) -> Bool {
+        hiddenInspectorSections.contains(section)
+    }
+
+    public func setInspectorSectionHidden(_ section: InspectorInfoSection, hidden: Bool) {
+        var next = hiddenInspectorSections
+        if hidden {
+            next.insert(section)
+        } else {
+            next.remove(section)
+        }
+        if next != hiddenInspectorSections {
+            hiddenInspectorSections = next
+        }
+    }
+
+    public func toggleInspectorSectionHidden(_ section: InspectorInfoSection) {
+        setInspectorSectionHidden(section, hidden: !isInspectorSectionHidden(section))
+    }
+
+    public func isInspectorSectionCollapsed(_ section: InspectorInfoSection) -> Bool {
+        collapsedInspectorSections.contains(section)
+    }
+
+    public func setInspectorSectionCollapsed(_ section: InspectorInfoSection, collapsed: Bool) {
+        var next = collapsedInspectorSections
+        if collapsed {
+            next.insert(section)
+        } else {
+            next.remove(section)
+        }
+        if next != collapsedInspectorSections {
+            collapsedInspectorSections = next
+        }
+    }
+
+    public func toggleInspectorSectionCollapsed(_ section: InspectorInfoSection) {
+        setInspectorSectionCollapsed(section, collapsed: !isInspectorSectionCollapsed(section))
+    }
+
+    public func expandAllInspectorSections() {
+        if !collapsedInspectorSections.isEmpty {
+            collapsedInspectorSections = []
+        }
+    }
+
+    public func resetInspectorCustomization() {
+        if inspectorInfoSectionOrder != InspectorInfoSection.defaultOrder {
+            inspectorInfoSectionOrder = InspectorInfoSection.defaultOrder
+        }
+        if hiddenInspectorSections != InspectorInfoSection.defaultHiddenSections {
+            hiddenInspectorSections = InspectorInfoSection.defaultHiddenSections
+        }
+        if collapsedInspectorSections != InspectorInfoSection.defaultCollapsedSections {
+            collapsedInspectorSections = InspectorInfoSection.defaultCollapsedSections
+        }
+    }
+
+    /// Records a folder visit at the front of the MRU stack (`Ctrl+Tab` bounces between the top two).
+    public func recordFolderVisit(_ folderID: UUID) {
+        var history = RecentFolderHistory(folderIDs: recentFolderIDs)
+        history.recordVisit(folderID)
+        if history.folderIDs != recentFolderIDs {
+            recentFolderIDs = history.folderIDs
+        }
+    }
+
+    /// Resolves the target folder for `Ctrl+Tab`: bounces between the two most recently opened valid folders,
+    /// or returns the most recent valid folder when currently viewing a non-folder destination.
+    public func nextRecentFolderTarget(validFolderIDs: Set<UUID>) -> UUID? {
+        let activeFolderID: UUID? = if case .folder(let currentID) = selectedDestination { currentID } else { nil }
+        return RecentFolderHistory(folderIDs: recentFolderIDs)
+            .nextToggleTarget(activeFolderID: activeFolderID, validFolderIDs: validFolderIDs)
+    }
+
+    // MARK: - Collapsed Left Sidebar Immediate Folder Peek
+
+    public func beginHoveringCollapsedFolderRail(folderID: UUID?) {
+        collapsedFolderPeekDismissTask?.cancel()
+        collapsedFolderPeekDismissTask = nil
+        isHoveringCollapsedFolderRail = true
+        if let folderID {
+            hoveredCollapsedFolderID = folderID
+        }
+        if !isCollapsedFolderPeekPresented {
+            isCollapsedFolderPeekPresented = true
+        }
+    }
+
+    public func endHoveringCollapsedFolderRail() {
+        isHoveringCollapsedFolderRail = false
+        scheduleCollapsedFolderPeekDismissIfNeeded()
+    }
+
+    public func setHoveringCollapsedFolderPeek(_ hovering: Bool) {
+        if hovering {
+            collapsedFolderPeekDismissTask?.cancel()
+            collapsedFolderPeekDismissTask = nil
+            isHoveringCollapsedFolderPeek = true
+        } else {
+            isHoveringCollapsedFolderPeek = false
+            scheduleCollapsedFolderPeekDismissIfNeeded()
+        }
+    }
+
+    public func dismissCollapsedFolderPeekImmediately() {
+        collapsedFolderPeekDismissTask?.cancel()
+        collapsedFolderPeekDismissTask = nil
+        isHoveringCollapsedFolderRail = false
+        isHoveringCollapsedFolderPeek = false
+        hoveredCollapsedFolderID = nil
+        if isCollapsedFolderPeekPresented {
+            isCollapsedFolderPeekPresented = false
+        }
+    }
+
+    private func scheduleCollapsedFolderPeekDismissIfNeeded() {
+        collapsedFolderPeekDismissTask?.cancel()
+        collapsedFolderPeekDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(140))
+            guard let self, !Task.isCancelled else { return }
+            if !self.isHoveringCollapsedFolderRail && !self.isHoveringCollapsedFolderPeek {
+                self.isCollapsedFolderPeekPresented = false
+                self.hoveredCollapsedFolderID = nil
+            }
         }
     }
 

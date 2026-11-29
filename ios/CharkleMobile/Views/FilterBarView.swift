@@ -57,7 +57,7 @@ struct MobileColorFilterPanel: View {
                                     Circle().strokeBorder(Color.primary.opacity(0.22), lineWidth: 0.5)
                                 )
                             Text(activeHex.uppercased())
-                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                .font(.system(size: 12, weight: .medium, design: .monospaced))
                                 .foregroundStyle(.primary.opacity(0.88))
                         }
                         .padding(.horizontal, 7)
@@ -137,7 +137,7 @@ struct MobileColorFilterPanel: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
                 )
 
                 HStack(spacing: 6) {
@@ -164,7 +164,7 @@ struct MobileColorFilterPanel: View {
                         Button("应用") {
                             commitHexDraft()
                         }
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
@@ -180,7 +180,7 @@ struct MobileColorFilterPanel: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
                 )
             }
 
@@ -192,14 +192,14 @@ struct MobileColorFilterPanel: View {
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                         Spacer(minLength: 4)
-                        Text("\(MobileTheme.colorToleranceLabel(store.criteria.colorTolerance)) · ΔE \(Int(store.criteria.colorTolerance.rounded()))")
+                        Text("\(MobileTheme.colorToleranceLabel(store.criteria.colorTolerance))  ΔE \(Int(store.criteria.colorTolerance.rounded()))")
                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
                             .foregroundStyle(accent)
                     }
 
                     HStack(spacing: 8) {
                         Text("精确")
-                            .font(.system(size: 11))
+                            .font(.system(size: 12))
                             .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                         Slider(
                             value: Binding(
@@ -210,7 +210,7 @@ struct MobileColorFilterPanel: View {
                         )
                         .tint(accent)
                         Text("宽松")
-                            .font(.system(size: 11))
+                            .font(.system(size: 12))
                             .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                     }
                 }
@@ -239,7 +239,7 @@ struct MobileColorFilterPanel: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous)
-                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
                 )
         }
     }
@@ -268,7 +268,7 @@ struct MobileActiveFilterTokensRow: View {
             HStack(spacing: 6) {
                 if showResultCount {
                     Text("\(store.assets.count) 项")
-                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
                         .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                         .padding(.trailing, 2)
                 }
@@ -317,7 +317,7 @@ struct MobileActiveFilterTokensRow: View {
                 Button("清除全部") {
                     store.clearFilters()
                 }
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(MobileTheme.accent(for: colorScheme))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
@@ -345,9 +345,9 @@ struct MobileActiveFilterTokensRow: View {
                         .foregroundStyle(MobileTheme.accent(for: colorScheme))
                 }
                 Text(label)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                 Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
             }
             .foregroundStyle(.primary)
@@ -426,7 +426,7 @@ struct FilterBarView: View {
                     in: Capsule()
                 )
                 .overlay(
-                    Capsule().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                    Capsule().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
                 )
 
                 // Color panel toggle button
@@ -454,7 +454,7 @@ struct FilterBarView: View {
                             : MobileTheme.surfaceElevated(for: colorScheme),
                         in: Circle()
                     )
-                    .overlay(Circle().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75))
+                    .overlay(Circle().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth))
                 }
                 .buttonStyle(MobileTactileButtonStyle())
                 .accessibilityLabel("按主色筛选")
@@ -471,7 +471,7 @@ struct FilterBarView: View {
                                 : MobileTheme.surfaceElevated(for: colorScheme),
                             in: Circle()
                         )
-                        .overlay(Circle().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75))
+                        .overlay(Circle().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth))
                 }
                 .buttonStyle(MobileTactileButtonStyle())
                 .accessibilityLabel("筛选与排序")
@@ -500,7 +500,7 @@ struct FilterBarView: View {
                                 : MobileTheme.surfaceElevated(for: colorScheme),
                             in: Circle()
                         )
-                        .overlay(Circle().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75))
+                        .overlay(Circle().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth))
                 }
                 .buttonStyle(MobileTactileButtonStyle())
                 .accessibilityLabel(store.activeGalleryLayoutMode == .compactList ? "切回纵向瀑布流" : "切换紧凑视图")
@@ -552,7 +552,7 @@ struct FilterBarView: View {
                         .foregroundStyle(.primary)
                         .frame(width: 36, height: 36)
                         .background(MobileTheme.surfaceElevated(for: colorScheme), in: Circle())
-                        .overlay(Circle().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75))
+                        .overlay(Circle().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth))
                 }
                 .accessibilityLabel("画廊视图选项")
             }
@@ -667,7 +667,7 @@ struct FilterOptionsSheet: View {
                                     .font(.system(size: 18, weight: .medium))
                                     .foregroundStyle(
                                         filled
-                                            ? Color(charkleHex: "#E5B243")
+                                            ? MobileTheme.starGold
                                             : MobileTheme.tertiaryInk(for: colorScheme)
                                     )
                                     .frame(width: 28, height: 28)
@@ -807,7 +807,7 @@ struct VisualSearchTabView: View {
                                             .font(.system(size: 13, weight: .semibold))
                                         if store.pinterestController.trayCount > 0 {
                                             Text("\(store.pinterestController.trayCount)")
-                                                .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                                .font(.system(size: 12, weight: .bold).monospacedDigit())
                                                 .foregroundStyle(.white)
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 1)
@@ -850,7 +850,7 @@ struct VisualSearchTabView: View {
                             .padding(.vertical, 8)
                             .background(
                                 MobileTheme.positive(for: colorScheme).opacity(colorScheme == .dark ? 0.16 : 0.10),
-                                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                             )
                             .padding(.horizontal, 14)
                         }
@@ -1098,7 +1098,7 @@ struct VisualSearchTabView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous)
-                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
         )
     }
 
@@ -1142,7 +1142,7 @@ struct VisualSearchTabView: View {
                             : MobileTheme.surfaceElevated(for: colorScheme),
                         in: Capsule()
                     )
-                    .overlay(Capsule().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75))
+                    .overlay(Capsule().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth))
                 }
                 .buttonStyle(MobileTactileButtonStyle())
 
@@ -1156,10 +1156,10 @@ struct VisualSearchTabView: View {
                         Image(systemName: "line.3.horizontal.decrease.circle")
                             .font(.system(size: 13, weight: .medium))
                             .symbolVariant(activeVisualFilterCount > 0 ? .fill : .none)
-                        Text(activeVisualFilterCount > 0 ? "筛选 · \(activeVisualFilterCount)" : "媒体与评分")
+                        Text(activeVisualFilterCount > 0 ? "筛选 \(activeVisualFilterCount)" : "媒体与评分")
                             .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
                         Image(systemName: isVisualFilterExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 9.5, weight: .bold))
+                            .font(.system(size: 12, weight: .bold))
                     }
                     .foregroundStyle(
                         (isVisualFilterExpanded || activeVisualFilterCount > 0) ? accent : .primary
@@ -1172,7 +1172,7 @@ struct VisualSearchTabView: View {
                             : MobileTheme.surfaceElevated(for: colorScheme),
                         in: Capsule()
                     )
-                    .overlay(Capsule().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75))
+                    .overlay(Capsule().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth))
                 }
                 .buttonStyle(MobileTactileButtonStyle())
 
@@ -1201,7 +1201,7 @@ struct VisualSearchTabView: View {
                     .padding(.horizontal, 11)
                     .frame(height: 32)
                     .background(MobileTheme.surfaceElevated(for: colorScheme), in: Capsule())
-                    .overlay(Capsule().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75))
+                    .overlay(Capsule().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth))
                 }
             }
         }
@@ -1307,7 +1307,7 @@ struct VisualSearchTabView: View {
                             Image(systemName: filled ? "star.fill" : "star")
                                 .font(.system(size: 15, weight: .medium))
                                 .foregroundStyle(
-                                    filled ? Color(charkleHex: "#E5B243") : MobileTheme.tertiaryInk(for: colorScheme)
+                                    filled ? MobileTheme.starGold : MobileTheme.tertiaryInk(for: colorScheme)
                                 )
                                 .frame(width: 24, height: 28)
                                 .contentShape(Rectangle())
@@ -1349,7 +1349,7 @@ struct VisualSearchTabView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous)
-                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
         )
     }
 
@@ -1397,7 +1397,7 @@ struct VisualSearchTabView: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .background(MobileTheme.surfaceElevated(for: colorScheme), in: Capsule())
-                            .overlay(Capsule().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75))
+                            .overlay(Capsule().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth))
                         }
                         .buttonStyle(MobileTactileButtonStyle())
                     }
@@ -1425,7 +1425,7 @@ struct VisualSearchTabView: View {
                             }
                             Task { await store.reloadAssets() }
                         } label: {
-                            Text("#\(item.name) · \(item.count)")
+                            Text("#\(item.name)  \(item.count)")
                                 .font(.system(size: 12, weight: active ? .semibold : .medium).monospacedDigit())
                                 .foregroundStyle(active ? .white : .primary)
                                 .padding(.horizontal, 10)
