@@ -645,12 +645,15 @@ public struct CharkleReorderGrip: View {
     }
 }
 
-/// Optional drag-and-context-menu reorder descriptor for `CharkleInspectorSection`.
+/// Optional drag-and-context-menu reorder, fold, and visibility descriptor for `CharkleInspectorSection`.
 /// Keeps `.onDrag` strictly off SwiftUI `Button` views to preserve native macOS click/drag reliability.
 public struct CharkleSectionReorderActions {
     public let canMoveUp: Bool
     public let canMoveDown: Bool
     public let isCustomized: Bool
+    public let isCollapsed: Bool?
+    public let onToggleCollapse: (() -> Void)?
+    public let onHideSection: (() -> Void)?
     public let onMoveToTop: () -> Void
     public let onMoveUp: () -> Void
     public let onMoveDown: () -> Void
@@ -662,6 +665,9 @@ public struct CharkleSectionReorderActions {
         canMoveUp: Bool,
         canMoveDown: Bool,
         isCustomized: Bool,
+        isCollapsed: Bool? = nil,
+        onToggleCollapse: (() -> Void)? = nil,
+        onHideSection: (() -> Void)? = nil,
         onMoveToTop: @escaping () -> Void,
         onMoveUp: @escaping () -> Void,
         onMoveDown: @escaping () -> Void,
@@ -672,6 +678,9 @@ public struct CharkleSectionReorderActions {
         self.canMoveUp = canMoveUp
         self.canMoveDown = canMoveDown
         self.isCustomized = isCustomized
+        self.isCollapsed = isCollapsed
+        self.onToggleCollapse = onToggleCollapse
+        self.onHideSection = onHideSection
         self.onMoveToTop = onMoveToTop
         self.onMoveUp = onMoveUp
         self.onMoveDown = onMoveDown
@@ -784,7 +793,7 @@ public struct CharkleInspectorSection<HeaderTrailing: View, Content: View>: View
                     }
                 }
                 .padding(.horizontal, horizontalPadding)
-                .padding(.vertical, verticalPadding)
+                .padding(.vertical, effectivelyExpanded ? verticalPadding : max(7, verticalPadding - 5))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1843,6 +1852,34 @@ private struct OptionalReorderContextMenuModifier: ViewModifier {
     func body(content: Content) -> some View {
         if let actions {
             content.contextMenu {
+                if let onToggleCollapse = actions.onToggleCollapse {
+                    let collapsed = actions.isCollapsed ?? false
+                    Button {
+                        withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
+                            onToggleCollapse()
+                        }
+                    } label: {
+                        Label(
+                            collapsed ? "展开此板块" : "折叠此板块",
+                            systemImage: collapsed ? "rectangle.expand.vertical" : "rectangle.compress.vertical"
+                        )
+                    }
+                }
+
+                if let onHideSection = actions.onHideSection {
+                    Button {
+                        withAnimation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion)) {
+                            onHideSection()
+                        }
+                    } label: {
+                        Label("隐藏此板块", systemImage: "eye.slash")
+                    }
+                }
+
+                if actions.onToggleCollapse != nil || actions.onHideSection != nil {
+                    Divider()
+                }
+
                 Button {
                     withAnimation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion)) {
                         actions.onMoveToTop()
