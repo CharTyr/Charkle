@@ -496,7 +496,9 @@ public final class SyncAndAIStore {
             let report = try await engine.syncNow(background: true)
             lastSyncReport = report
             syncStatus = await engine.syncStatus()
-            cacheStats = await engine.cacheStats()
+            if report.hasVisibleLibraryChanges || report.uploadedOps > 0 {
+                cacheStats = await engine.cacheStats()
+            }
             return report
         } catch {
             let latest = await engine.syncStatus()

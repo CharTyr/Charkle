@@ -622,6 +622,109 @@ struct VideoStudioClipsAuthCacheTests {
         #expect(copiedClip?.note == "保留此镜头")
     }
 
+    @Test("Two devices merge independent clips and keep one remote original as a bookmark is downloaded and released")
+    func bookmarkAndClipSync() async throws {
+        let root = try makeTempDir(prefix: "charkle-bookmark-sync")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let drive = InMemoryDriveTransport()
+        let media = try MediaPipeline(directory: root.appending(path: "first"))
+        let first = LiveCharkleEngine(database: try LibraryDatabase(), media: media, transport: drive)
+        let second = try BackendFixture.makeEngine(root.appending(path: "second"), transport: drive)
+        var config = BackendFixture.syncConfig()
+        config.syncThumbnails = false
+        try await first.saveSyncConfig(config)
+        try await second.saveSyncConfig(config)
+        let bookmark = makeSampleVideoBookmark(title: "Bookmark")
+        let stub = root.appending(path: "Bookmark.md")
+        try Data("original bookmark stub".utf8).write(to: stub)
+        var record = bookmark
+        let digest = try MediaPipeline.digests(stub)
+        record.contentHash = digest.sha256
+        record.fileSizeBytes = digest.bytes
+        _ = try media.installOriginal(stub, for: record)
+        let initial = record
+        try await first.database.transaction { _ = try $0.saveAssetLocally(initial) }
+        _ = try await first.syncNow()
+        _ = try await second.syncNow()
+        let initialID = try #require(try await first.fetchAsset(id: record.id)?.driveFileID)
+
+        let clipA = try await first.upsertVideoClipAnnotation(
+            assetID: record.id, input: VideoClipAnnotationInput(startSeconds: 1, endSeconds: 3, title: "First")
+        )
+        _ = try await second.upsertVideoClipAnnotation(
+            assetID: record.id, input: VideoClipAnnotationInput(startSeconds: 3, endSeconds: 5, title: "Second")
+        )
+        _ = try await first.syncNow()
+        _ = try await second.syncNow()
+        _ = try await first.syncNow()
+        #expect(try await first.fetchAsset(id: record.id)?.videoClipAnnotations.map(\.title) == ["First", "Second"])
+        let firstClipID = try #require(clipA.videoClipAnnotations.first.flatMap { UUID(uuidString: $0.id) })
+        _ = try await second.deleteVideoClipAnnotation(assetID: record.id, clipID: firstClipID)
+
+        let video = try makeFakeMP4File(in: root, name: "attached.mp4")
+        _ = try await first.attachVideoFileToBookmark(assetID: record.id, fileURL: video)
+        _ = try await first.syncNow()
+        _ = try await second.syncNow()
+        _ = try await first.syncNow()
+        #expect(try await first.fetchAsset(id: record.id)?.videoClipAnnotations.map(\.title) == ["Second"])
+        #expect(try await second.fetchAsset(id: record.id)?.mediaKind == .webBookmark)
+
+        _ = try await first.releaseBookmarkLocalVideos(assetIDs: [record.id])
+        _ = try await first.syncNow()
+        _ = try await second.syncNow()
+        let library = try await drive.findOrCreateFolder(named: "Charkle", parentID: DriveFiles.rootID)
+        let inbox = try await drive.findOrCreateFolder(named: "Inbox", parentID: library.id)
+        let originals = try await drive.listFiles(inFolderID: inbox.id)
+        #expect(originals.map(\.id) == [initialID])
+        #expect(originals.first?.name.hasSuffix(".md") == true)
+        let assets = try await second.fetchAssets(matching: FilterCriteria())
+        #expect(assets.map(\.id) == [record.id])
+        #expect(assets.first?.mediaKind == .webBookmark)
+        #expect(assets.first?.hasAttachedVideoFile == false)
+    }
+
+    #if os(macOS)
+    @Test("Format probing reads a child process response larger than a pipe buffer")
+    func largeFormatProbeResponse() async throws {
+        let root = try makeTempDir(prefix: "charkle-probe-output")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tool = root.appending(path: "yt-dlp")
+        let payload = root.appending(path: "payload.json")
+        try JSONSerialization.data(withJSONObject: [
+            "formats": [["height": 360, "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a"]],
+            "padding": String(repeating: "x", count: 200_000)
+        ]).write(to: payload)
+        let script = """
+        #!/bin/sh
+        if [ "$1" = "--version" ]; then
+          printf '2026.11.01\n'
+        else
+          /bin/cat "$(dirname "$0")/payload.json"
+        fi
+        """
+        try Data(script.utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        let asset = AssetRecord(title: "YouTube", fileName: "video.url", mediaKind: .webBookmark,
+                                sourceURL: "https://www.youtube.com/")
+        let options = await VideoDownloadProber.probeDownloadOptions(for: asset, managedBinDir: root, stagingDir: root)
+        #expect(options.options.map(\.height) == [360])
+    }
+    #endif
+
+    @Test("YouTube keeps 4320p and requires yt-dlp for a progressive entry without a direct URL")
+    func youtubeQualityWithoutDirectURL() {
+        let sample: [String: Any] = ["streamingData": [
+            "formats": [["height": 720, "mimeType": "video/mp4", "signatureCipher": "fixture"]],
+            "adaptiveFormats": [["height": 4320, "mimeType": "video/webm"]]
+        ]]
+        let options = VideoDownloadProber.buildYouTubeInnerTubeQualityOptions(playerResponse: sample)
+        #expect(options.map(\.height) == [4320, 720])
+        #expect(options.first?.formatSelector?.contains("4320") == true)
+        #expect(options.last?.directVideoURL == nil)
+        #expect(options.last?.requiresYtDlp == true)
+        #expect(options.last?.requiresFFmpeg == false)
+    }
+
     @Test("YouTube InnerTube quality parser deduplicates buckets with video+audio size summing and parseTimestamp handles formats")
     func innerTubeQualityProbingAndTimestampParsing() {
         let payload: [String: Any] = [

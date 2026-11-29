@@ -92,6 +92,56 @@ struct MultiBackendAndICloudTests {
         #expect(roundtripped.backends.contains(where: { $0.mode == .iCloudDrive }))
     }
 
+    @Test("Secondary mirrors rename folders, verify candidates by content and recheck legacy bindings before deletion")
+    func secondaryMirrorIdentity() async throws {
+        let root = try makeTempDir("charkle-secondary-identity")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let primary = root.appending(path: "Primary")
+        let secondary = root.appending(path: "Secondary")
+        let engine = try BackendFixture.makeEngine(root.appending(path: "Library"))
+        let main = SyncBackendProfile(id: SyncBackendProfile.legacyPrimaryID, name: "Primary", mode: .localOnly,
+                                      isEnabled: true, isPrimary: true, localLibraryPath: primary.path)
+        let mirror = SyncBackendProfile(name: "Secondary", mode: .localOnly, isEnabled: true,
+                                        isPrimary: false, localLibraryPath: secondary.path)
+        var config = DriveSyncConfig(autoSyncIntervalSeconds: 0, syncThumbnails: false, syncEmbeddings: false,
+                                     backends: [main, mirror])
+        config.synchronizePrimaryFields()
+        try await engine.saveSyncConfig(config)
+        let folder = try await engine.createFolder(name: "Old", parentID: nil)
+        let actual = Data("LOCAL".utf8)
+        let unrelated = Data("OTHER".utf8)
+        let source = root.appending(path: "note.txt")
+        try actual.write(to: source)
+        let collision = secondary.appending(path: "Old/note.txt")
+        try FileManager.default.createDirectory(at: collision.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try unrelated.write(to: collision)
+        let asset = try #require(try await engine.ingest([.fileURL(source)], targetFolderID: folder.id, targetBoardID: nil).first)
+
+        _ = try await engine.syncNow()
+        #expect(await engine.syncStatus().backendStatuses.allSatisfy { $0.lastError == nil })
+        #expect(try Data(contentsOf: collision) == unrelated)
+        let copies = try FileManager.default.contentsOfDirectory(at: collision.deletingLastPathComponent(), includingPropertiesForKeys: nil)
+        #expect(copies.count == 2)
+        let mirrored = try #require(copies.first { $0.lastPathComponent != collision.lastPathComponent })
+        #expect(try Data(contentsOf: mirrored) == actual)
+
+        _ = try await engine.renameFolder(id: folder.id, newName: "New")
+        _ = try await engine.syncNow()
+        #expect(!FileManager.default.fileExists(atPath: collision.deletingLastPathComponent().path))
+        let preserved = secondary.appending(path: "New/note.txt")
+        #expect(try Data(contentsOf: preserved) == unrelated)
+
+        let transport = MountedVolumeTransport(mountPath: root.path, rootFolderName: "Secondary", requireDedicatedMount: false)
+        let remoteRoot = try await transport.findOrCreateFolder(named: "Secondary", parentID: DriveFiles.rootID)
+        let remoteFolder = try await transport.findOrCreateFolder(named: "New", parentID: remoteRoot.id)
+        let wrong = try #require(try await transport.listFiles(inFolderID: remoteFolder.id).first { $0.name == "note.txt" })
+        let key = "backend.remoteAssets." + mirror.id.uuidString
+        try await engine.database.setState(key, [asset.id.uuidString: wrong.id])
+        try await engine.permanentlyDeleteAssets(ids: [asset.id])
+        _ = try await engine.syncNow()
+        #expect(try Data(contentsOf: preserved) == unrelated)
+    }
+
     @Test("LiveCharkleEngine simultaneously syncs two backends (Local Primary + iCloud Secondary) without clobbering primary IDs or dropping ops")
     func simultaneousMultiBackendSync() async throws {
         let appDir = try makeTempDir("charkle-app-support")

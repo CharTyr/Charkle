@@ -76,10 +76,10 @@ Reference: `windows/crates/charkle-core/src/engine.rs` (`attach_video_file_to_bo
   - `hasPlayableBoundVideo`: `mediaKind == .webBookmark && hasAttachedVideoFile && (isLocalOriginalCached || driveFileID != nil)`.
 - **In-Place Video Binding**:
   - Downloading a video from a `webBookmark` replaces its `.md`/`.url` stub original on disk with `originals/<UUID>.<video_ext>` while keeping the same asset UUID, folder, tags, notes, `sourceURL`, `richMetadata`, cover artwork (only generating cover if absent), and `videoClipAnnotations`.
-  - Clears stale remote stub bindings (`driveFileID`, etc.) so cloud sync uploads the real video rather than renaming the old stub.
+  - Uses the existing remote binding to replace the stub content with the video and records any changed path ID.
   - Default storage policy is `temporaryCache` (`pinnedOffline = false`), unless user explicitly sets `pinOffline = true` (`pinnedOffline`).
 - **Release Back to Zero-Download Bookmark Stub**:
-  - `revert_bookmark_video_original_to_stub` deletes the local `.mp4`/`.webm`/`.mov` original, writes back a lightweight `.md`/`.url` stub, sets `isLocalOriginalCached` / `fileName` / `mimeType` / `fileSizeBytes` back to stub values, clears stale remote `.mp4` binding so cloud sync does not re-download the video, and **preserves** cover, tags, notes, rating, `richMetadata` (including `videoClipAnnotations`), and `ClipThumbnails/`.
+  - `revert_bookmark_video_original_to_stub` deletes the local `.mp4`/`.webm`/`.mov` original, writes back a lightweight `.md`/`.url` stub, sets `isLocalOriginalCached` / `fileName` / `mimeType` / `fileSizeBytes` back to stub values, replaces the bound remote video with the stub, and **preserves** cover, tags, notes, rating, `richMetadata` (including `videoClipAnnotations`), and `ClipThumbnails/`.
   - LRU cache eviction treats unpinned downloaded bookmark videos (`webBookmark && hasLocalVideoOriginal && !pinnedOffline`) as reclaimable temporary cache, reverting them cleanly to online bookmark stubs when over budget.
 - **Extended `CacheStats` (Backward-Compatible Optional Fields)**:
   - `downloadedVideoBytes: Int64` (default `0`)
@@ -193,8 +193,8 @@ For the next Windows developer / session picking up from this commit on `dev`:
 
 ### 6.2 视频书签原位绑定、可回收临时缓存与 LRU 自动回收
 - **原位绑定与释放回存根** (`Sources/CharkleCore/LiveCharkleEngine.swift`, `Sources/CharkleCore/Media/MediaPipeline.swift`):
-  - `attachVideoFileToBookmark(assetID:videoFileURL:suggestedFileName:storagePolicy:)` 原位替换 `webBookmark` 原件为 `originals/<UUID>.<ext>`，保留原 UUID、目录、标签、备注、`sourceURL`、`richMetadata`、封面（仅无封面时补生成）与 `videoClipAnnotations`，清理陈旧 `driveFileID` 以确保云同步上传真视频，默认 `storagePolicy = .temporaryCache`（`pinnedOffline = false`）。
-  - `revertBookmarkVideoOriginalToStub` 与 `releaseBookmarkLocalVideos` / `releaseAllDownloadedVideoCache` 安全删除本地视频原件、写回轻量 `.md` 存根、复位 `fileName` / `mimeType` / `fileSizeBytes`、清空 `driveFileID`，完整保留封面、标签、备注、评分、`videoClipAnnotations` 与 `ClipThumbnails/`；正确跳过已钉选素材并在报告中精准计入 `skippedPinnedCount`。
+  - `attachVideoFileToBookmark(assetID:fileURL:storagePolicy:)` 原位替换 `webBookmark` 原件为 `originals/<UUID>.<ext>`，保留原 UUID、目录、标签、备注、`sourceURL`、`richMetadata`、封面（仅无封面时补生成）与 `videoClipAnnotations`，沿用 `driveFileID` 上传替换内容并保存返回的标识，默认 `storagePolicy = .temporaryCache`（`pinnedOffline = false`）。
+  - `revertBookmarkVideoOriginalToStub` 与 `releaseBookmarkLocalVideos` / `releaseAllDownloadedVideoCache` 安全删除本地视频原件、写回轻量 `.md` 存根、复位 `fileName` / `mimeType` / `fileSizeBytes`，沿用远端绑定替换内容，完整保留封面、标签、备注、评分、`videoClipAnnotations` 与 `ClipThumbnails/`；正确跳过已钉选素材并在报告中精准计入 `skippedPinnedCount`。
   - `evictCacheIfNeeded` 将未钉选已下载书签视频纳入可回收缓存池，超容量预算时按 LRU 自动释放回轻量在线书签存根。
 - **双路径统一原位绑定** (`Sources/CharkleApp/Stores/LibraryStore.swift`, `Sources/CharkleApp/Views/InspectorView.swift`):
   - `extractMediaFromSocialPostAsset` 与 `extractMediaFromWebPageAsset` 在源素材为 `webBookmark` 且目标附件为 `.video` 时均优先调用 `attachVideoFileToBookmark(..., storagePolicy: .temporaryCache)` 原位绑定，彻底杜绝重复书签。
@@ -232,3 +232,7 @@ For the next Windows developer / session picking up from this commit on `dev`:
 - **严格零警告构建**: `swift build --build-tests -Xswiftc -warnings-as-errors` 通过（0 warnings）。
 - **全量单元测试**: `swift test --skip-build` 全部 **345 / 345 tests（50 suites）** 通过，其中 `Tests/CharkleTests/VideoStudioClipsAuthCacheTests.swift` 包含 12 项专项端到端与安全单测，且 `SwarmMacOSAuditTests`、`HoverTooltipStandardTests`、`DouyinSyncParityTests` 均 100% 通过。
 - **签名发布包与空载能耗**: `./scripts/build-app.sh release` 打包并通过 `/tmp` 干净副本 `codesign --verify --deep --strict --verbose=2`（`Charkle.app` 与 `CharkleSafariExtension.appex`），独立拉起后静置空载 CPU `< 1%`。
+
+## 后续同步修复交接
+
+[同步可靠性与视频工作室交接](sync-reliability-handoff.md)记录各平台接入点和共用回归场景。

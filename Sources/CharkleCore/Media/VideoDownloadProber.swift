@@ -279,7 +279,7 @@ public nonisolated enum VideoDownloadProber {
         ytDlpFormats: [[String: Any]],
         progressiveFallbackHeights: [(height: Int, url: String, bytes: Int64?)] = []
     ) -> [VideoQualityOption] {
-        let standardBuckets = [2160, 1440, 1080, 720, 480, 360]
+        let standardBuckets = [4320, 2160, 1440, 1080, 720, 480, 360, 240]
         let bestAudio = ytDlpFormats
             .filter { f in
                 let vcodec = (f["vcodec"] as? String) ?? "none"
@@ -325,8 +325,8 @@ public nonisolated enum VideoDownloadProber {
             let selector = muxed
                 ? "best[height<=\(bucket)][ext=mp4]/best[height<=\(bucket)]"
                 : "bestvideo[height<=\(bucket)][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=\(bucket)]+bestaudio/best[height<=\(bucket)]"
-            let label = bucket >= 2160 ? "4K (\(bucket)p)" : (bucket >= 1440 ? "2K (\(bucket)p)" : "\(bucket)p")
-            let detail = [codecLabel, fps.map { "\($0)fps" }, muxed ? "直连 MP4" : "自适应高清"].compactMap { $0 }.joined(separator: " / ")
+            let label = youtubeQualityLabel(bucket)
+            let detail = [codecLabel, fps.map { "\($0)fps" }, muxed ? "音视频合并" : "自适应高清"].compactMap { $0 }.joined(separator: " / ")
 
             let opt = VideoQualityOption(
                 id: "yt-\(bucket)p",
@@ -340,7 +340,7 @@ public nonisolated enum VideoDownloadProber {
                 formatSelector: selector,
                 requiresLogin: false,
                 requiresVIP: false,
-                requiresYtDlp: !muxed,
+                requiresYtDlp: true,
                 requiresFFmpeg: !muxed,
                 isAudioVideoMuxed: muxed
             )
@@ -414,7 +414,7 @@ public nonisolated enum VideoDownloadProber {
             .map(parseContentLength)
             .max() ?? 0
 
-        let standardBuckets = [2160, 1440, 1080, 720, 480, 360]
+        let standardBuckets = [4320, 2160, 1440, 1080, 720, 480, 360, 240]
         var bestByBucket: [Int: (option: VideoQualityOption, score: Int)] = [:]
 
         func ingest(_ item: [String: Any], muxed: Bool) {
@@ -434,7 +434,7 @@ public nonisolated enum VideoDownloadProber {
                 let sum = muxed ? vBytes : (vBytes > 0 ? vBytes + bestAudioBytes : 0)
                 return sum > 0 ? sum : nil
             }()
-            let directURL = muxed ? (item["url"] as? String) : nil
+            let directURL = muxed && isMP4 ? (item["url"] as? String) : nil
             let score = (muxed && directURL != nil ? 120 : 0)
                 + (isH264 ? 300 : 150)
                 + (isMP4 ? 50 : 0)
@@ -442,8 +442,8 @@ public nonisolated enum VideoDownloadProber {
             let selector = muxed
                 ? "best[height<=\(bucket)][ext=mp4]/best[height<=\(bucket)]"
                 : "bestvideo[height<=\(bucket)][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=\(bucket)]+bestaudio/best[height<=\(bucket)]"
-            let label = bucket >= 2160 ? "4K (\(bucket)p)" : (bucket >= 1440 ? "2K (\(bucket)p)" : "\(bucket)p")
-            let detail = [codecLabel, fps.map { "\($0)fps" }, muxed ? "直连 MP4" : "自适应高清"].compactMap { $0 }.joined(separator: " / ")
+            let label = youtubeQualityLabel(bucket)
+            let detail = [codecLabel, fps.map { "\($0)fps" }, directURL != nil ? "直连 MP4" : (muxed ? "音视频合并" : "自适应高清")].compactMap { $0 }.joined(separator: " / ")
 
             let opt = VideoQualityOption(
                 id: muxed ? "yt-it-prog-\(bucket)p" : "yt-it-\(bucket)p",
@@ -454,10 +454,10 @@ public nonisolated enum VideoDownloadProber {
                 codec: codecLabel,
                 container: "mp4",
                 estimatedBytes: totalBytes,
-                formatSelector: selector,
+                formatSelector: directURL == nil ? selector : nil,
                 requiresLogin: false,
                 requiresVIP: false,
-                requiresYtDlp: !muxed,
+                requiresYtDlp: directURL == nil,
                 requiresFFmpeg: !muxed,
                 isAudioVideoMuxed: muxed,
                 directVideoURL: directURL
@@ -473,6 +473,15 @@ public nonisolated enum VideoDownloadProber {
         return bestByBucket.values
             .map(\.option)
             .sorted { $0.height > $1.height }
+    }
+
+    private static func youtubeQualityLabel(_ height: Int) -> String {
+        switch height {
+        case 4320: "8K (4320p)"
+        case 2160: "4K (2160p)"
+        case 1440: "2K (1440p)"
+        default: "\(height)p"
+        }
     }
 
     // MARK: - Live Probing
@@ -720,12 +729,12 @@ public nonisolated enum VideoDownloadProber {
                 VideoQualityOption(
                     id: "yt-720p",
                     label: "720p",
-                    detail: "标准直连 MP4",
+                    detail: "标准画质（需 yt-dlp）",
                     height: 720,
                     codec: "H.264",
                     container: "mp4",
                     formatSelector: "best[height<=720][ext=mp4]/best[height<=720]",
-                    requiresYtDlp: false,
+                    requiresYtDlp: true,
                     requiresFFmpeg: false,
                     isAudioVideoMuxed: true
                 )
@@ -795,7 +804,7 @@ public nonisolated enum VideoDownloadProber {
             try await aTask
 
             let outURL = directory.appending(path: "muxed-\(UUID().uuidString).mp4")
-            try runFFmpegMux(ffmpegURL: ffmpegURL, videoPath: vTmp, audioPath: aTmp, outputPath: outURL)
+            try await runFFmpegMux(ffmpegURL: ffmpegURL, videoPath: vTmp, audioPath: aTmp, outputPath: outURL)
             if FileManager.default.fileExists(atPath: outURL.path) {
                 return outURL
             }
@@ -866,25 +875,14 @@ public nonisolated enum VideoDownloadProber {
     }
 
     #if os(macOS)
-    private static func runFFmpegMux(ffmpegURL: URL, videoPath: URL, audioPath: URL, outputPath: URL) throws {
-        let proc = Process()
-        proc.executableURL = ffmpegURL
-        proc.arguments = [
+    private static func runFFmpegMux(ffmpegURL: URL, videoPath: URL, audioPath: URL, outputPath: URL) async throws {
+        let result = try await runProcess(ffmpegURL, arguments: [
             "-y", "-hide_banner", "-loglevel", "error",
-            "-i", videoPath.path,
-            "-i", audioPath.path,
-            "-c", "copy",
-            "-movflags", "+faststart",
-            outputPath.path
-        ]
-        proc.standardOutput = FileHandle.nullDevice
-        let errPipe = Pipe()
-        proc.standardError = errPipe
-        try proc.run()
-        proc.waitUntilExit()
-        guard proc.terminationStatus == 0 else {
-            let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "FFmpeg 合并失败"
-            throw VideoPlatformDownloadError.downloadFailed(msg.trimmingCharacters(in: .whitespacesAndNewlines))
+            "-i", videoPath.path, "-i", audioPath.path,
+            "-c", "copy", "-movflags", "+faststart", outputPath.path
+        ], captureErrors: true)
+        guard result.status == 0 else {
+            throw VideoPlatformDownloadError.downloadFailed(result.outputText.isEmpty ? "FFmpeg 合并失败" : result.outputText)
         }
     }
 
@@ -894,37 +892,18 @@ public nonisolated enum VideoDownloadProber {
         cookieFileURL: URL?,
         managedBinDir: URL
     ) async -> Data? {
-        await Task.detached(priority: .utility) { () async -> Data? in
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: ytDlpPath)
-            var args = ["-J", "--no-playlist", "--no-warnings"]
-            if let js = VideoToolchainManager.findJSRuntime(managedBinDir: managedBinDir) {
-                args += ["--js-runtimes", "\(js.kind):\(js.url.path)"]
-            }
-            if let cookieFileURL {
-                args += ["--cookies", cookieFileURL.path]
-            }
-            args.append(pageURL)
-            proc.arguments = args
-            let outPipe = Pipe()
-            proc.standardOutput = outPipe
-            proc.standardError = FileHandle.nullDevice
-            do {
-                try proc.run()
-            } catch {
-                return nil
-            }
-            let deadline = Date().addingTimeInterval(15)
-            while proc.isRunning && Date() < deadline {
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-            if proc.isRunning {
-                proc.terminate()
-                return nil
-            }
-            guard proc.terminationStatus == 0 else { return nil }
-            return outPipe.fileHandleForReading.readDataToEndOfFile()
-        }.value
+        var args = ["-J", "--no-playlist", "--no-warnings"]
+        if let js = VideoToolchainManager.findJSRuntime(managedBinDir: managedBinDir) {
+            args += ["--js-runtimes", "\(js.kind):\(js.url.path)"]
+        }
+        if let cookieFileURL { args += ["--cookies", cookieFileURL.path] }
+        args.append(pageURL)
+        guard let result = try? await runProcess(
+            URL(fileURLWithPath: ytDlpPath), arguments: args, timeout: .seconds(15)
+        ), result.status == 0 else {
+            return nil
+        }
+        return result.output
     }
 
     private static func downloadViaManagedYtDlp(
@@ -936,41 +915,64 @@ public nonisolated enum VideoDownloadProber {
         cookieFileURL: URL?,
         to directory: URL
     ) async throws -> URL? {
-        try await Task.detached(priority: .userInitiated) {
-            let stem = "charkle-dl-\(UUID().uuidString)"
-            let outTemplate = directory.appending(path: "\(stem).%(ext)s").path
-            let proc = Process()
-            proc.executableURL = ytDlpURL
-            var args = ["--no-playlist", "--no-warnings", "--merge-output-format", "mp4", "-o", outTemplate]
-            if let selector = formatSelector, !selector.isEmpty {
-                args += ["-f", selector]
-            }
-            if let ffmpegURL {
-                args += ["--ffmpeg-location", ffmpegURL.deletingLastPathComponent().path]
-            }
-            if let jsRuntime {
-                args += ["--js-runtimes", "\(jsRuntime.kind):\(jsRuntime.url.path)"]
-            }
-            if let cookieFileURL {
-                args += ["--cookies", cookieFileURL.path]
-            }
-            args.append(pageURL)
-            proc.arguments = args
-            proc.standardOutput = FileHandle.nullDevice
-            let errPipe = Pipe()
-            proc.standardError = errPipe
-            try proc.run()
-            proc.waitUntilExit()
-            guard proc.terminationStatus == 0 else {
-                let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                if !errText.isEmpty {
-                    throw VideoPlatformDownloadError.downloadFailed(errText.trimmingCharacters(in: .whitespacesAndNewlines))
-                }
-                return nil
-            }
-            let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-            return files.first { $0.lastPathComponent.hasPrefix(stem) && !$0.pathExtension.lowercased().hasPrefix("part") }
-        }.value
+        let stem = "charkle-dl-\(UUID().uuidString)"
+        let outTemplate = directory.appending(path: "\(stem).%(ext)s").path
+        var args = ["--no-playlist", "--no-warnings", "--merge-output-format", "mp4", "-o", outTemplate]
+        if let selector = formatSelector, !selector.isEmpty { args += ["-f", selector] }
+        if let ffmpegURL { args += ["--ffmpeg-location", ffmpegURL.deletingLastPathComponent().path] }
+        if let jsRuntime { args += ["--js-runtimes", "\(jsRuntime.kind):\(jsRuntime.url.path)"] }
+        if let cookieFileURL { args += ["--cookies", cookieFileURL.path] }
+        args.append(pageURL)
+        let result = try await runProcess(ytDlpURL, arguments: args, captureErrors: true)
+        guard result.status == 0 else {
+            if !result.outputText.isEmpty { throw VideoPlatformDownloadError.downloadFailed(result.outputText) }
+            return nil
+        }
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        return files.first { $0.lastPathComponent.hasPrefix(stem) && !$0.pathExtension.lowercased().hasPrefix("part") }
+    }
+
+    private struct ProcessResult {
+        let status: Int32
+        let output: Data
+
+        var outputText: String { String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+
+    @concurrent
+    private static func runProcess(
+        _ executable: URL, arguments: [String], captureErrors: Bool = false, timeout: Duration? = nil
+    ) async throws -> ProcessResult {
+        let url = FileManager.default.temporaryDirectory.appending(path: "charkle-video-\(UUID().uuidString).log")
+        guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        defer { try? FileManager.default.removeItem(at: url) }
+        let output = try FileHandle(forUpdating: url)
+        defer { try? output.close() }
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        // A seekable file lets the child finish even when its output exceeds a pipe buffer.
+        process.standardOutput = captureErrors ? FileHandle.nullDevice : output
+        process.standardError = captureErrors ? output : FileHandle.nullDevice
+        try Task.checkCancellation()
+        try process.run()
+        defer { if process.isRunning { process.terminate() } }
+        let deadline = timeout.map { ContinuousClock.now.advanced(by: $0) }
+        while process.isRunning {
+            if let deadline, ContinuousClock.now >= deadline { throw URLError(.timedOut) }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try Task.checkCancellation()
+        if captureErrors {
+            let length = try output.seekToEnd()
+            try output.seek(toOffset: length > 64 * 1024 ? length - 64 * 1024 : 0)
+        } else {
+            try output.seek(toOffset: 0)
+        }
+        let data = try output.readToEnd() ?? Data()
+        return ProcessResult(status: process.terminationStatus, output: data)
     }
     #endif
 }

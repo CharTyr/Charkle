@@ -84,6 +84,39 @@ struct PerformanceCoreTests {
         return (folders, assets)
     }
 
+    @Test("Recent assets preserve pinned version representatives and honor the query limit")
+    func recentPrimaryAssets() async throws {
+        let db = try LibraryDatabase()
+        let group = UUID()
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        let pinned = AssetRecord(title: "Pinned", fileName: "pinned.txt", createdAt: start,
+                                 richMetadata: AssetRichMetadata(versionStack: .init(groupID: group, isPinnedPrimary: true)))
+        let later = AssetRecord(title: "New version", fileName: "new.txt",
+                                createdAt: start.addingTimeInterval(100),
+                                richMetadata: AssetRichMetadata(versionStack: .init(groupID: group, versionNumber: 2)))
+        var recent = AssetRecord(title: "Recently opened", fileName: "recent.txt", createdAt: start.addingTimeInterval(-20))
+        recent.lastOpenedAt = start.addingTimeInterval(200)
+        let trashed = AssetRecord(title: "Trash", fileName: "trash.txt", isTrashed: true,
+                                  createdAt: start.addingTimeInterval(500))
+        try await db.upsertAssets([pinned, later, recent, trashed])
+        #expect(try await db.fetchRecentAssets(limit: 2).map(\.id) == [recent.id, pinned.id])
+        #expect(try await db.fetchRecentAssets(limit: 1).map(\.id) == [recent.id])
+    }
+
+    @Test("Projection versions migrate old dictionaries and acknowledge only the version sent")
+    func updateProjectionVersions() async throws {
+        let db = try LibraryDatabase()
+        let id = UUID()
+        try await db.setState("projection.thumbnails", [id.uuidString: "legacy"])
+        #expect(try await db.projection("thumbnails")[id.uuidString] == "legacy")
+        try await db.markProjection("thumbnails", id: id)
+        let updated = try #require(try await db.projection("thumbnails")[id.uuidString])
+        try await db.clearProjection("thumbnails", id: id.uuidString, ifVersion: "legacy")
+        #expect(try await db.projection("thumbnails")[id.uuidString] == updated)
+        try await db.clearProjection("thumbnails", id: id.uuidString, ifVersion: updated)
+        #expect(try await db.projection("thumbnails").isEmpty)
+    }
+
     @Test("Baseline & regression benchmark across CharkleCore memory layout, SQLite, MediaPipeline, SearchText, and Sync")
     func coreBenchmarks() async throws {
         // 1. Struct inline memory layout

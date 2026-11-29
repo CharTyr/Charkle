@@ -6,23 +6,22 @@ nonisolated enum SearchText {
     private static let zhCNLocale = Locale(identifier: "zh_CN")
 
     private final class PinyinCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private var entries: [String: (full: String, initials: String)] = [:]
+        private final class Entry {
+            let value: (full: String, initials: String)
+
+            init(_ value: (full: String, initials: String)) { self.value = value }
+        }
+
+        private let entries = NSCache<NSString, Entry>()
+
+        init() { entries.countLimit = 8_192 }
 
         func get(_ key: String) -> (full: String, initials: String)? {
-            lock.lock()
-            let value = entries[key]
-            lock.unlock()
-            return value
+            entries.object(forKey: key as NSString)?.value
         }
 
         func set(_ key: String, value: (full: String, initials: String)) {
-            lock.lock()
-            if entries.count >= 2_048 {
-                entries.removeAll(keepingCapacity: true)
-            }
-            entries[key] = value
-            lock.unlock()
+            entries.setObject(Entry(value), forKey: key as NSString)
         }
     }
 

@@ -40,6 +40,27 @@ public struct SyncExecutionOptions: Sendable {
     }
 }
 
+struct SecondaryAssetBinding: Codable, Sendable {
+    var id: String
+    let contentHash: String?
+
+    init(id: String, contentHash: String) {
+        self.id = id
+        self.contentHash = contentHash
+    }
+
+    init(from decoder: Decoder) throws {
+        if let legacyID = try? decoder.singleValueContainer().decode(String.self) {
+            id = legacyID
+            contentHash = nil
+        } else {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            id = try fields.decode(String.self, forKey: .id)
+            contentHash = try fields.decodeIfPresent(String.self, forKey: .contentHash)
+        }
+    }
+}
+
 public final actor DriveSyncEngine {
     private struct CachedFastPathSession {
         let account: DriveAccountInfo
@@ -215,13 +236,16 @@ public final actor DriveSyncEngine {
         let sharedRootID = config.mode == .directAPIWithGDirect ? config.resolvedSharedFolderID : nil
         let rootPath = Self.resolvedRootPath(for: config)
         let fastPathKey = "\(options.backendID?.uuidString ?? "primary"):\(config.mode.rawValue):\(transport.displayName):\(rootPath):\(sharedRootID ?? "")"
+        let cached = cachedFastPathSessions[fastPathKey]
+        let verifyInventory = cached.map {
+            Date().timeIntervalSince($0.lastFullVerifyAt) >= options.fastPathFullVerifyIntervalSeconds
+        } ?? false
 
         do {
             if options.allowFastPathNoOp,
                sharedRootID == nil,
                transport.supportsGlobalChangeFeedFastPath,
-               let cached = cachedFastPathSessions[fastPathKey],
-               Date().timeIntervalSince(cached.lastFullVerifyAt) < options.fastPathFullVerifyIntervalSeconds,
+               let cached, !verifyInventory,
                let noOpReport = try await tryFastPathNoOp(
                    cached: cached,
                    fastPathKey: fastPathKey,
@@ -261,7 +285,7 @@ public final actor DriveSyncEngine {
                 layout,
                 transport: transport,
                 scope: scope,
-                forceFullCrawl: sharedRootID != nil
+                forceFullCrawl: sharedRootID != nil || verifyInventory
             )
 
             var pulled = try await pullOps(layout, from: transport, scope: scope, syncEmbeddings: config.syncEmbeddings)
@@ -309,15 +333,15 @@ public final actor DriveSyncEngine {
             report.discoveredAssetIDs = reconciled.discoveredIDs
             report.reconciledRenames = reconciled.renames
             var savedFiles = inventory.current.files
-            for deferredID in reconciled.deferredFileIDs {
-                savedFiles.removeValue(forKey: deferredID)
-            }
             for removedID in reconciled.removedFileIDs {
                 savedFiles.removeValue(forKey: removedID)
             }
-            var state = SavedInventory(files: savedFiles, startPageToken: inventory.current.startPageToken)
+            var state = inventory.current
+            state.files = savedFiles
+            state.deferredFileIDs = reconciled.deferredFileIDs
             let inventoryUnchanged = inventory.previousStartPageToken == inventory.current.startPageToken
                 && savedFiles == inventory.previous
+                && state.deferredFileIDs == inventory.current.deferredFileIDs
             if !inventoryUnchanged {
                 try await database.setState(scope + ".inventory", state)
             }
@@ -344,7 +368,7 @@ public final actor DriveSyncEngine {
                     inventoryMutated = true
                 }
                 if inventoryMutated {
-                    state = SavedInventory(files: savedFiles, startPageToken: inventory.current.startPageToken)
+                    state.files = savedFiles
                     try await database.setState(scope + ".inventory", state)
                 }
             }
@@ -392,11 +416,6 @@ public final actor DriveSyncEngine {
                 pulled = try await pullOps(layout, from: transport, scope: scope, syncEmbeddings: config.syncEmbeddings)
                 report.downloadedOps += pulled.count
                 changedBoards.formUnion(pulled.boards)
-            } else if options.deferOpPruning, let opCursorKey {
-                let latestSeq = (try? await database.maxPendingOpSeq()) ?? cursorSeq
-                if latestSeq > cursorSeq {
-                    try? await database.setState(opCursorKey, latestSeq)
-                }
             }
 
             updateProgress(phase: .merging, detail: "正在同步情绪板与缩略图…", progress: 0.88, forceBroadcast: true)
@@ -521,32 +540,44 @@ public final actor DriveSyncEngine {
 
             // 2. Mirror active folder hierarchy into this secondary backend using isolated remote folder IDs
             var remoteFolders: [String: String] = (try? await database.state(remoteFoldersKey)) ?? [:]
-            var remoteAssets: [String: String] = (try? await database.state(remoteAssetsKey)) ?? [:]
+            var remoteAssets: [String: SecondaryAssetBinding] = try await database.state(remoteAssetsKey) ?? [:]
 
             let allFolders = try await database.fetchFolders()
             let foldersByID = Dictionary(uniqueKeysWithValues: allFolders.map { ($0.id, $0) })
             let existingAssetIDs = try await database.existingAssetIDs()
-
-            // 2a. Propagate permanent asset deletions to this secondary backend so deleted files never linger or resurrect
-            var staleSecondaryAssetKeys: [(key: String, remoteID: String)] = []
-            for (assetIDStr, remoteFileID) in remoteAssets {
-                guard let uuid = UUID(uuidString: assetIDStr) else {
-                    staleSecondaryAssetKeys.append((assetIDStr, remoteFileID))
-                    continue
-                }
-                if !existingAssetIDs.contains(uuid) {
-                    staleSecondaryAssetKeys.append((assetIDStr, remoteFileID))
+            let cursorSeq: Int64 = try await database.state(opCursorKey) ?? 0
+            let pending = try await database.pendingOps(afterSeq: cursorSeq, as: SyncOperation.self, limit: 10_000)
+            var changedFolders = Set<UUID>()
+            var changedContent = Set<UUID>()
+            for (_, op) in pending where op.projectLocation != false {
+                switch op.change {
+                case .folder(let folder): changedFolders.insert(folder.id)
+                case .asset(let delta) where delta.touchesContent: changedContent.insert(delta.id)
+                default: break
                 }
             }
+
+            // 2a. Propagate permanent asset deletions to this secondary backend so deleted files never linger or resurrect
+            let staleSecondaryAssetKeys = remoteAssets.filter { key, _ in
+                UUID(uuidString: key).map { !existingAssetIDs.contains($0) } ?? true
+            }
             if !staleSecondaryAssetKeys.isEmpty {
-                let trashConcurrency = Self.concurrencyLimit(for: transport, directDefault: 4)
-                _ = try await Self.runBounded(items: staleSecondaryAssetKeys, maxConcurrent: trashConcurrency) { item in
-                    if Self.isRemoteIDCompatible(item.remoteID, with: transport) {
-                        try await Self.trashIfPresentStatic(item.remoteID, transport: transport)
+                let fingerprints = try await database.states(withPrefix: "deleted.content.", as: DeletedAssetFingerprint.self)
+                let hashesByAsset = Dictionary(grouping: fingerprints.map(\.1), by: \.assetID)
+                for (key, binding) in staleSecondaryAssetKeys {
+                    if let id = UUID(uuidString: key),
+                       try await database.isTombstoned("asset", id: id),
+                       let hash = binding.contentHash ?? hashesByAsset[id]?.max(by: { $0.deletedAt < $1.deletedAt })?.sha256,
+                       Self.isRemoteIDCompatible(binding.id, with: transport) {
+                        do {
+                            if try await remoteFileMatchesHash(fileID: binding.id, expectedSHA256: hash, transport: transport) {
+                                try await transport.trashFile(fileID: binding.id)
+                            }
+                        } catch DriveTransportError.fileNotFound {
+                        } catch DriveTransportError.httpError(statusCode: 404, message: _) {
+                        }
                     }
-                }
-                for item in staleSecondaryAssetKeys {
-                    remoteAssets.removeValue(forKey: item.key)
+                    remoteAssets.removeValue(forKey: key)
                 }
             }
 
@@ -572,7 +603,6 @@ public final actor DriveSyncEngine {
                 }
             }
 
-            var boundRemoteIDs = Set(remoteAssets.values)
             do {
                 updateProgress(phase: .uploading(completed: 0, total: allFolders.count), detail: "同步目录结构…", progress: 0.45, forceBroadcast: true)
                 for folder in allFolders {
@@ -581,62 +611,76 @@ public final actor DriveSyncEngine {
                         foldersByID: foldersByID,
                         layoutRoot: layout.root,
                         transport: transport,
-                        remoteFolders: &remoteFolders
+                        remoteFolders: &remoteFolders,
+                        remoteAssets: &remoteAssets,
+                        changedFolders: &changedFolders
                     )
                 }
 
                 // 3. Mirror locally cached active assets onto this secondary backend without clobbering primary driveFileID
                 let activeAssets = try await database.fetchAssets(matching: FilterCriteria(includeTrashed: false))
                 var parentListingCache: [String: [RemoteDriveFile]] = [:]
+                var boundRemoteIDs = Set(remoteAssets.values.map(\.id))
                 let unmappedCached = activeAssets.filter { asset in
-                    remoteAssets[asset.id.uuidString] == nil && media.cachedOriginal(for: asset) != nil
+                    let replacement = asset.mediaKind == .webBookmark && changedContent.contains(asset.id)
+                    return (remoteAssets[asset.id.uuidString]?.contentHash == nil || replacement)
+                        && media.cachedOriginal(for: asset) != nil
                 }
                 if !unmappedCached.isEmpty {
                     let total = unmappedCached.count
                     var uploadsSinceCheckpoint = 0
                     for (index, asset) in unmappedCached.enumerated() {
                         guard let localURL = media.cachedOriginal(for: asset) else { continue }
-                        let targetParentID: String = if let fid = asset.folderID {
-                            try await ensureSecondaryFolder(
-                                fid,
-                                foldersByID: foldersByID,
-                                layoutRoot: layout.root,
-                                transport: transport,
-                                remoteFolders: &remoteFolders
-                            )
-                        } else {
-                            layout.inbox
-                        }
+                        let targetParentID = asset.folderID.flatMap { remoteFolders[$0.uuidString] } ?? layout.inbox
                         let existingFiles: [RemoteDriveFile]
                         if let cached = parentListingCache[targetParentID] {
                             existingFiles = cached
                         } else {
-                            let listed = (try? await transport.listFiles(inFolderID: targetParentID)) ?? []
+                            let listed = try await transport.listFiles(inFolderID: targetParentID)
                             parentListingCache[targetParentID] = listed
                             existingFiles = listed
                         }
 
                         let safeName = DriveFiles.sanitizedFileName(asset.fileName)
                         let shortID = String(asset.id.uuidString.lowercased().prefix(8))
-                        let unclaimedFiles = existingFiles.filter { !$0.isFolder && !boundRemoteIDs.contains($0.id) }
-                        let matchedByID = unclaimedFiles.first { $0.name.lowercased().contains(shortID) }
-                        let matchedByName = unclaimedFiles.first { candidate in
-                            guard candidate.name == safeName else { return false }
-                            if let remoteSize = candidate.size, asset.fileSizeBytes > 0 {
-                                return remoteSize == asset.fileSizeBytes
+                        let hash = try MediaPipeline.digests(localURL)
+                        let assetKey = asset.id.uuidString
+                        if let binding = remoteAssets[assetKey] {
+                            let remoteID = binding.id
+                            if binding.contentHash == hash.sha256 { continue }
+                            if let remote = existingFiles.first(where: { $0.id == remoteID }) {
+                                let remoteHash = try await remoteFileHash(fileID: remoteID, transport: transport)
+                                if remoteHash == hash.sha256 {
+                                    remoteAssets[assetKey] = SecondaryAssetBinding(id: remoteID, contentHash: hash.sha256)
+                                    continue
+                                }
+                                if remoteHash == binding.contentHash {
+                                    let uploaded = try await replaceOriginal(asset, at: localURL, replacing: remote, parent: targetParentID, transport: transport)
+                                    remoteAssets[assetKey] = SecondaryAssetBinding(id: uploaded.id, contentHash: hash.sha256)
+                                    parentListingCache[targetParentID] = nil
+                                    continue
+                                }
                             }
-                            return true
+                            boundRemoteIDs.remove(remoteID)
+                            remoteAssets.removeValue(forKey: assetKey)
                         }
-                        if let match = matchedByID ?? matchedByName {
-                            remoteAssets[asset.id.uuidString] = match.id
-                            boundRemoteIDs.insert(match.id)
-                            uploadsSinceCheckpoint += 1
-                            if uploadsSinceCheckpoint >= 20 {
-                                uploadsSinceCheckpoint = 0
-                                try await database.setState(remoteFoldersKey, remoteFolders)
-                                try await database.setState(remoteAssetsKey, remoteAssets)
+
+                        let alternative = Self.nextAvailableFileName(
+                            preferred: safeName, shortID: shortID,
+                            takenLowercasedNames: [safeName.lowercased()], startIndex: 1
+                        )
+                        var match: RemoteDriveFile?
+                        for candidate in existingFiles where !candidate.isFolder && !boundRemoteIDs.contains(candidate.id) {
+                            guard candidate.name.caseInsensitiveCompare(safeName) == .orderedSame
+                                    || candidate.name.caseInsensitiveCompare(alternative) == .orderedSame else { continue }
+                            if let md5 = candidate.md5Checksum {
+                                guard md5.caseInsensitiveCompare(hash.md5) == .orderedSame else { continue }
+                            } else {
+                                guard candidate.size == nil || candidate.size == hash.bytes,
+                                      try await remoteFileMatchesHash(fileID: candidate.id, expectedSHA256: hash.sha256, transport: transport) else { continue }
                             }
-                            continue
+                            match = candidate
+                            break
                         }
 
                         let takenNames = Set(existingFiles.map { $0.name.lowercased() })
@@ -647,17 +691,18 @@ public final actor DriveSyncEngine {
                             startIndex: 0
                         )
 
-                        let mime = DriveFiles.mimeType(for: localURL)
-                        let uploaded = try await transport.uploadFile(
-                            from: localURL,
-                            name: uploadedName,
-                            mimeType: mime,
-                            parentID: targetParentID,
-                            existingFileID: nil
-                        )
-                        remoteAssets[asset.id.uuidString] = uploaded.id
+                        let uploaded = if let match {
+                            match
+                        } else {
+                            try await Self.uploadWithConflictRetry(
+                                localURL: localURL, preferredName: safeName, reservedName: uploadedName,
+                                shortID: shortID, mimeType: asset.mimeType, parentID: targetParentID,
+                                initialTaken: takenNames, transport: transport
+                            )
+                        }
+                        remoteAssets[assetKey] = SecondaryAssetBinding(id: uploaded.id, contentHash: hash.sha256)
                         boundRemoteIDs.insert(uploaded.id)
-                        parentListingCache[targetParentID, default: []].append(uploaded)
+                        if match == nil { parentListingCache[targetParentID, default: []].append(uploaded) }
                         uploadsSinceCheckpoint += 1
                         if uploadsSinceCheckpoint >= 20 {
                             uploadsSinceCheckpoint = 0
@@ -683,8 +728,7 @@ public final actor DriveSyncEngine {
             try await database.setState(remoteAssetsKey, remoteAssets)
 
             // 4. Push local metadata/board ops after this backend's cursor (excluding primary-only driveFileID bindings)
-            let cursorSeq: Int64 = (try? await database.state(opCursorKey, as: Int64.self)) ?? 0
-            let pendingAfterCursor = try await database.pendingOps(afterSeq: cursorSeq, as: SyncOperation.self, limit: 10_000)
+            let pendingAfterCursor = pending
             let secondaryOps = pendingAfterCursor.filter { row in
                 switch row.1.change {
                 case .asset(let delta):
@@ -763,31 +807,46 @@ public final actor DriveSyncEngine {
         layoutRoot: String,
         transport: any DriveTransport,
         remoteFolders: inout [String: String],
+        remoteAssets: inout [String: SecondaryAssetBinding],
+        changedFolders: inout Set<UUID>,
         visited: Set<UUID> = []
     ) async throws -> String {
-        if let cached = remoteFolders[folderID.uuidString] {
-            return cached
-        }
-        guard !visited.contains(folderID), let folder = foldersByID[folderID] else {
-            return layoutRoot
-        }
-        var nextVisited = visited
-        nextVisited.insert(folderID)
-        let parentRemoteID: String = if let parentID = folder.parentID {
-            try await ensureSecondaryFolder(
-                parentID,
-                foldersByID: foldersByID,
-                layoutRoot: layoutRoot,
-                transport: transport,
-                remoteFolders: &remoteFolders,
-                visited: nextVisited
+        let key = folderID.uuidString
+        if let cached = remoteFolders[key], !changedFolders.contains(folderID) { return cached }
+        guard !visited.contains(folderID), let folder = foldersByID[folderID] else { return layoutRoot }
+        let parent: String
+        if let parentID = folder.parentID {
+            parent = try await ensureSecondaryFolder(
+                parentID, foldersByID: foldersByID, layoutRoot: layoutRoot, transport: transport,
+                remoteFolders: &remoteFolders, remoteAssets: &remoteAssets,
+                changedFolders: &changedFolders, visited: visited.union([folderID])
             )
         } else {
-            layoutRoot
+            parent = layoutRoot
         }
-        let safeName = DriveFiles.sanitizedFileName(folder.name)
-        let remote = try await transport.findOrCreateFolder(named: safeName, parentID: parentRemoteID)
-        remoteFolders[folderID.uuidString] = remote.id
+        let name = DriveFiles.sanitizedFileName(folder.name)
+        let remote: RemoteDriveFile
+        if let known = remoteFolders[key] {
+            do {
+                remote = try await transport.moveFile(fileID: known, fromParentID: nil, toParentID: parent, newName: name)
+            } catch DriveTransportError.fileNotFound {
+                remote = try await transport.findOrCreateFolder(named: name, parentID: parent)
+            } catch DriveTransportError.httpError(statusCode: 404, message: _) {
+                remote = try await transport.findOrCreateFolder(named: name, parentID: parent)
+            }
+            if known != remote.id, Self.isPathBasedTransport(transport) {
+                remoteFolders = remoteFolders.mapValues { Self.replacingPathPrefix($0, old: known, new: remote.id) }
+                remoteAssets = remoteAssets.mapValues { binding in
+                    var updated = binding
+                    updated.id = Self.replacingPathPrefix(binding.id, old: known, new: remote.id)
+                    return updated
+                }
+            }
+        } else {
+            remote = try await transport.findOrCreateFolder(named: name, parentID: parent)
+        }
+        remoteFolders[key] = remote.id
+        changedFolders.remove(folderID)
         return remote.id
     }
 
@@ -813,8 +872,12 @@ public final actor DriveSyncEngine {
             throw DriveTransportError.fileNotFound(assetID.uuidString)
         }
         let target = media.staging.appending(path: "original-" + assetID.uuidString)
-        try await transport.downloadFile(fileID: remote, to: target)
         defer { try? FileManager.default.removeItem(at: target) }
+        try await transport.downloadFile(fileID: remote, to: target)
+        if remoteFileIDOverride != nil, !asset.contentHash.isEmpty,
+           try MediaPipeline.digests(target).sha256 != asset.contentHash {
+            throw DriveTransportError.invalidResponse("副后端原件内容与素材记录不一致。")
+        }
         return try await database.transaction { [media] store in
             guard var current = try store.asset(id: assetID),
                   (remoteFileIDOverride != nil || current.driveFileID == remote) else {
@@ -840,7 +903,8 @@ public final actor DriveSyncEngine {
         opCursorKey: String?,
         start: ContinuousClock.Instant
     ) async throws -> SyncReport? {
-        guard let previous: SavedInventory = try await database.state(cached.scope + ".inventory") else {
+        guard var previous: SavedInventory = try await database.state(cached.scope + ".inventory"),
+              previous.deferredFileIDs?.isEmpty == true else {
             return nil
         }
         guard (try await database.state(cached.scope + ".boardsSynced", as: Bool.self) ?? false) else {
@@ -856,14 +920,14 @@ public final actor DriveSyncEngine {
             : try await database.pendingOps(as: SyncOperation.self, limit: 1)
         guard pending.isEmpty else { return nil }
 
-        let dirtyBoards: [String: String] = (try? await database.state("projection.boards")) ?? [:]
+        let dirtyBoards: [String: String] = (try? await database.projection("boards")) ?? [:]
         guard dirtyBoards.isEmpty else { return nil }
         if config.syncThumbnails {
-            let dirtyThumbs: [String: String] = (try? await database.state("projection.thumbnails")) ?? [:]
+            let dirtyThumbs: [String: String] = (try? await database.projection("thumbnails")) ?? [:]
             guard dirtyThumbs.isEmpty else { return nil }
         }
         if config.syncEmbeddings {
-            let dirtyEmbeddings: [String: String] = (try? await database.state("projection.embeddings")) ?? [:]
+            let dirtyEmbeddings: [String: String] = (try? await database.projection("embeddings")) ?? [:]
             guard dirtyEmbeddings.isEmpty else { return nil }
         }
         guard !(try await hasMissingPinnedOriginals()) else { return nil }
@@ -879,13 +943,23 @@ public final actor DriveSyncEngine {
             throw error
         }
 
-        guard page.changes.isEmpty, page.nextPageToken == nil else {
+        let layout = cached.layout
+        let directories = Set([layout.root, layout.inbox, layout.metadata, layout.ops, layout.boards,
+                               layout.thumbnails, layout.embeddings])
+        guard page.nextPageToken == nil, let newToken = page.newStartPageToken,
+              page.changes.allSatisfy({ change in
+                  guard let file = change.file, !file.parents.isEmpty,
+                        !directories.contains(change.fileID), previous.files[change.fileID] == nil else {
+                      return false
+                  }
+                  return file.parents.allSatisfy { !directories.contains($0) && previous.files[$0] == nil }
+              }) else {
             return nil
         }
 
-        if let newToken = page.newStartPageToken, newToken != previous.startPageToken {
-            let updated = SavedInventory(files: previous.files, startPageToken: newToken)
-            try await database.setState(cached.scope + ".inventory", updated)
+        if newToken != previous.startPageToken {
+            previous.startPageToken = newToken
+            try await database.setState(cached.scope + ".inventory", previous)
         }
 
         var report = SyncReport()
@@ -1351,7 +1425,7 @@ public final actor DriveSyncEngine {
         changedBoards: Set<UUID>,
         deferProjectionClearing: Bool = false
     ) async throws {
-        let dirty: [String: String] = try await database.state("projection.boards") ?? [:]
+        let dirty: [String: String] = try await database.projection("boards")
         let initialized = try await database.state(scope + ".boardsSynced", as: Bool.self) ?? false
         guard !dirty.isEmpty || !changedBoards.isEmpty || !initialized else { return }
         if !dirty.isEmpty || !changedBoards.isEmpty {
@@ -1421,7 +1495,7 @@ public final actor DriveSyncEngine {
         transport: any DriveTransport,
         deferProjectionClearing: Bool = false
     ) async throws {
-        let dirty: [String: String] = try await database.state("projection.embeddings") ?? [:]
+        let dirty: [String: String] = try await database.projection("embeddings")
         guard !dirty.isEmpty else { return }
         revealProgressIfSilent()
         let files = keyedByName(try await transport.listFiles(inFolderID: layout.embeddings))
@@ -1557,7 +1631,7 @@ public final actor DriveSyncEngine {
         } else {
             files = keyedByName(try await transport.listFiles(inFolderID: layout.thumbnails))
         }
-        let dirty: [String: String] = try await database.state("projection.thumbnails") ?? [:]
+        let dirty: [String: String] = try await database.projection("thumbnails")
         let concurrency = Self.concurrencyLimit(for: transport, directDefault: 8)
 
         let existingAssetIDs = try await database.existingAssetIDs()
@@ -1686,7 +1760,7 @@ public final actor DriveSyncEngine {
         if let dirty {
             dirtyMap = dirty
         } else {
-            dirtyMap = try await database.state("projection.thumbnails") ?? [:]
+            dirtyMap = try await database.projection("thumbnails")
         }
         let createdAtByID = try await database.assetCreatedAtByID()
         var stamps: [String: String]
@@ -1971,6 +2045,12 @@ public final actor DriveSyncEngine {
         return directDefault
     }
 
+    private nonisolated static func replacingPathPrefix(_ value: String, old: String, new: String) -> String {
+        if value == old { return new }
+        if value.hasPrefix(old + "/") { return new + "/" + value.dropFirst(old.count + 1) }
+        return value
+    }
+
     private nonisolated static func applyingRenamedPrefixes(
         _ prefixes: [(old: String, new: String)],
         to files: [String: RemoteDriveFile]
@@ -1979,11 +2059,7 @@ public final actor DriveSyncEngine {
         func rewrite(_ value: String) -> String {
             var current = value
             for (old, new) in prefixes where old != new {
-                if current == old {
-                    current = new
-                } else if current.hasPrefix(old + "/") {
-                    current = new + "/" + current.dropFirst(old.count + 1)
-                }
+                current = replacingPathPrefix(current, old: old, new: new)
             }
             return current
         }
@@ -2101,8 +2177,10 @@ extension DriveSyncEngine {
     }
 
     private struct SavedInventory: Codable, Sendable {
-        let files: [String: RemoteDriveFile]
-        let startPageToken: String
+        var files: [String: RemoteDriveFile]
+        var startPageToken: String
+        // nil decodes inventories written before retries were persisted.
+        var deferredFileIDs: Set<String>? = nil
     }
 
     private func fetchInventory(
@@ -2113,9 +2191,10 @@ extension DriveSyncEngine {
     ) async throws -> InventoryUpdate {
         let previous: SavedInventory? = try await database.state(scope + ".inventory")
         var inventory: Inventory
-        if forceFullCrawl {
-            // Shared folders & Team Drives can receive writes from other collaborators that My-Drive-scoped
-            // `changes.list` omits; walking the shared root directly guarantees 100% collaborator visibility.
+        let needsCrawl = forceFullCrawl || previous?.deferredFileIDs == nil
+        if needsCrawl {
+            // Rebuild legacy inventories once to recover files previously dropped after a download failure.
+            // Shared folders also need a crawl because their collaborators' writes can be absent from the feed.
             inventory = try await crawl(layout: layout, transport: transport)
         } else if let previous {
             do {
@@ -2129,14 +2208,18 @@ extension DriveSyncEngine {
         let known = previous?.files ?? [:]
         var visible = reachable(inventory.files, layout: layout)
         let newFolders = visible.folders.filter { known[$0.id] == nil }
-        if !forceFullCrawl && previous != nil {
+        if !needsCrawl {
             // Drive changes can report only the ancestor when a whole folder is moved into Charkle.
             for folder in newFolders where folder.id != layout.inbox {
                 try await collectChildren(of: folder.id, into: &inventory.files, layout: layout, transport: transport)
             }
             visible = reachable(inventory.files, layout: layout)
         }
-        let current = SavedInventory(files: visible.files, startPageToken: inventory.startPageToken)
+        let current = SavedInventory(
+            files: visible.files,
+            startPageToken: inventory.startPageToken,
+            deferredFileIDs: previous?.deferredFileIDs
+        )
         return InventoryUpdate(
             previous: known,
             previousStartPageToken: previous?.startPageToken,
@@ -2310,13 +2393,15 @@ extension DriveSyncEngine {
     ) async throws -> (discovered: Int, discoveredIDs: [UUID], renames: Int, deferredFileIDs: Set<String>, removedFileIDs: Set<String>) {
         let isMountedTransport = transport is MountedVolumeTransport
         var pendingMoves = Set<UUID>()
+        var pendingContent = Set<UUID>()
         var pendingFolders = Set<UUID>()
         var pendingDeletedDriveIDs = Set<String>()
         var pendingDeletedFolderDriveIDs = Set<String>()
         for (_, op) in pending {
             switch op.change {
-            case .asset(let delta) where delta.touchesLocation && op.projectLocation != false:
-                pendingMoves.insert(delta.id)
+            case .asset(let delta) where op.projectLocation != false:
+                if delta.touchesLocation { pendingMoves.insert(delta.id) }
+                if delta.touchesContent { pendingContent.insert(delta.id) }
             case .folder(let folder) where op.projectLocation != false:
                 pendingFolders.insert(folder.id)
             case .deleteAsset(let id, let driveID):
@@ -2511,7 +2596,7 @@ extension DriveSyncEngine {
         var linked = Dictionary(uniqueKeysWithValues: bindings)
         let visible = update.current.files.values.filter { file in
             guard !file.isFolder else { return false }
-            if update.previous[file.id] != file { return true }
+            if update.current.deferredFileIDs?.contains(file.id) == true || update.previous[file.id] != file { return true }
             guard let id = linked[file.id] else { return true }
             return media.thumbnailURL(for: id, tier: .grid520) == nil
         }.sorted { $0.id < $1.id }
@@ -2577,6 +2662,8 @@ extension DriveSyncEngine {
             let previous = update.previous[file.id]
             let folderID = file.parents.first.flatMap { folderIDs[$0] }
             let existing = linked[file.id].flatMap { assetsByID[$0] }
+            // A queued bookmark replacement owns the current local original until it is uploaded.
+            if let existing, existing.mediaKind == .webBookmark, pendingContent.contains(existing.id) { continue }
             if existing == nil,
                let md5 = file.md5Checksum, !md5.isEmpty,
                let deleted = deletedMD5s[md5],
@@ -2585,8 +2672,9 @@ extension DriveSyncEngine {
                 removedFileIDs.insert(file.id)
                 continue
             }
-            let changedContent = Self.contentChanged(before: previous, after: file)
-            if let existing, !changedContent || previous == nil {
+            let retry = update.current.deferredFileIDs?.contains(file.id) == true
+            let changedContent = retry || Self.contentChanged(before: previous, after: file)
+            if let existing, !changedContent {
                 // Only enqueue a SQLite location update if a genuinely newer Drive-side rename/move
                 // or hidden-trash restoration occurred. On a fresh install (`previous == nil`), trust
                 // authoritative `.charkle/ops/` metadata instead of reverting trashed/moved items.
@@ -3031,6 +3119,7 @@ extension DriveSyncEngine {
                                 scope: String) async throws -> (removedFiles: Set<String>, removedFolders: Set<String>, renamedPrefixes: [(old: String, new: String)]) {
         var changedFolders = Set<UUID>()
         var movedAssets = Set<UUID>()
+        var changedContent = Set<UUID>()
         var visitedAssets = Set<UUID>()
         var removedFiles = Set<String>()
         var removedFolders = Set<String>()
@@ -3041,6 +3130,7 @@ extension DriveSyncEngine {
             case .asset(let delta):
                 visitedAssets.insert(delta.id)
                 if delta.touchesLocation { movedAssets.insert(delta.id) }
+                if delta.touchesContent { changedContent.insert(delta.id) }
             case .deleteAsset(let id, let driveID):
                 if let driveID { removedFiles.insert(driveID) }
                 else if transport is MountedVolumeTransport,
@@ -3086,10 +3176,17 @@ extension DriveSyncEngine {
         for id in orderedAssets {
             guard let asset = try await database.asset(id: id) else { continue }
             let remote = asset.driveFileID.flatMap { effectiveInventoryFiles[$0] }
-            if remote != nil, !movedAssets.contains(id) { continue }
+            let replacesOriginal = asset.mediaKind == .webBookmark && changedContent.contains(id)
+            if remote != nil, !movedAssets.contains(id), !replacesOriginal { continue }
             let parent = if let folder = asset.folderID {
                 try await resolveFolder(folder, layout: layout, transport: transport, path: [], resolved: &parents, renamedPrefixes: &renamedPrefixes)
             } else { layout.inbox }
+            if let remote, replacesOriginal, let url = media.cachedOriginal(for: asset) {
+                let uploaded = try await replaceOriginal(asset, at: url, replacing: remote, parent: parent, transport: transport)
+                _ = try await bindUploadedAsset(asset: asset, uploaded: uploaded, transport: transport)
+                if remote.id != uploaded.id { renamedPrefixes.append((remote.id, uploaded.id)) }
+                continue
+            }
             if let remote {
                 let rename = Self.originalName(remote) == asset.fileName ? nil : asset.fileName
                 if remote.parents.first != parent || rename != nil {
@@ -3296,6 +3393,30 @@ extension DriveSyncEngine {
         return (compatibleRemovedFiles, trashedFolders, renamedPrefixes)
     }
 
+    private func replaceOriginal(
+        _ asset: AssetRecord,
+        at localURL: URL,
+        replacing remote: RemoteDriveFile,
+        parent: String,
+        transport: any DriveTransport
+    ) async throws -> RemoteDriveFile {
+        let oldParent = remote.parents.first ?? parent
+        let uploaded = try await transport.uploadFile(
+            from: localURL, name: remote.name, mimeType: asset.mimeType,
+            parentID: oldParent, existingFileID: remote.id
+        )
+        guard uploaded.name != asset.fileName || oldParent != parent else { return uploaded }
+        let siblings = try await transport.listFiles(inFolderID: parent)
+        let taken = Set(siblings.filter { $0.id != uploaded.id }.map { $0.name.lowercased() })
+        let name = Self.nextAvailableFileName(
+            preferred: asset.fileName, shortID: String(asset.id.uuidString.lowercased().prefix(8)),
+            takenLowercasedNames: taken, startIndex: 0
+        )
+        return try await transport.moveFile(
+            fileID: uploaded.id, fromParentID: oldParent, toParentID: parent, newName: name
+        )
+    }
+
     @discardableResult
     private func bindUploadedAsset(
         asset: AssetRecord,
@@ -3431,10 +3552,14 @@ extension DriveSyncEngine {
         expectedSHA256: String,
         transport: any DriveTransport
     ) async throws -> Bool {
+        try await remoteFileHash(fileID: fileID, transport: transport) == expectedSHA256
+    }
+
+    private func remoteFileHash(fileID: String, transport: any DriveTransport) async throws -> String {
         let probe = media.staging.appending(path: "verify-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: probe) }
         try await transport.downloadFile(fileID: fileID, to: probe)
-        return try MediaPipeline.digests(probe).sha256 == expectedSHA256
+        return try MediaPipeline.digests(probe).sha256
     }
 
     private static func nextAvailableFileName(
@@ -3469,7 +3594,7 @@ private extension AssetRecord {
     mutating func foldRemote(fileID: String, folderID: UUID?, kind: MediaKind, mime: String, hash: String, size: Int64) {
         driveFileID = fileID
         self.folderID = folderID
-        mediaKind = kind
+        if mediaKind != .webBookmark { mediaKind = kind }
         mimeType = mime
         contentHash = hash
         fileSizeBytes = size

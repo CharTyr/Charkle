@@ -206,7 +206,9 @@ public nonisolated struct MediaPipeline: Sendable {
     /// a lightweight online bookmark stub (`.md` for social/video posts, `.url` for generic pages),
     /// freeing the local video file while preserving cover artwork, tags, notes, rating, and clip annotations.
     @discardableResult
-    func revertBookmarkVideoOriginalToStub(for asset: inout AssetRecord) throws -> Int64 {
+    func revertBookmarkVideoOriginalToStub(
+        for asset: AssetRecord, save: (AssetRecord) throws -> Void
+    ) throws -> Int64 {
         guard asset.mediaKind == .webBookmark, asset.hasAttachedVideoFile else {
             throw LibraryDatabaseError("仅支持释放已合并到网页/视频书签的本地视频缓存。")
         }
@@ -257,25 +259,15 @@ public nonisolated struct MediaPipeline: Sendable {
         defer { try? FileManager.default.removeItem(at: stagedStub) }
         let digest = try Self.digests(stagedStub)
 
-        let newFileName = "\(cleanStem).\(stubExt)"
-        let newDest = originals.appending(path: "\(asset.id.uuidString).\(stubExt)")
-        if let oldVideoURL, oldVideoURL != newDest {
-            try removeIfPresent(oldVideoURL)
-        }
-        let fm = FileManager.default
-        if fm.fileExists(atPath: newDest.path) {
-            _ = try fm.replaceItemAt(newDest, withItemAt: stagedStub)
-        } else {
-            try fm.moveItem(at: stagedStub, to: newDest)
-        }
-        originalIndex.invalidate()
-
-        asset.fileName = newFileName
-        asset.mimeType = stubMIME
-        asset.contentHash = digest.sha256
-        asset.fileSizeBytes = digest.bytes
-        asset.isLocalOriginalCached = true
-        asset.pinnedOffline = false
+        var stub = asset
+        stub.fileName = "\(cleanStem).\(stubExt)"
+        stub.mimeType = stubMIME
+        stub.contentHash = digest.sha256
+        stub.fileSizeBytes = digest.bytes
+        stub.isLocalOriginalCached = true
+        stub.pinnedOffline = false
+        try save(stub)
+        _ = try installOriginal(stagedStub, for: stub, moveSource: true)
 
         return max(Int64(0), oldBytes - digest.bytes)
     }
@@ -517,7 +509,13 @@ public nonisolated struct MediaPipeline: Sendable {
     @concurrent
     func refreshed(_ asset: AssetRecord, from file: URL) async throws -> AssetRecord {
         var result = asset
-        try await render(file, for: &result, preferredTitle: asset.mediaKind == .webBookmark ? nil : asset.title)
+        if asset.mediaKind == .webBookmark, asset.hasAttachedVideoFile {
+            if thumbnailURL(for: asset.id, tier: .grid520) == nil, let poster = await Self.videoPosterFrame(file) {
+                try writeCustomPoster(poster, for: &result)
+            }
+        } else {
+            try await render(file, for: &result, preferredTitle: asset.mediaKind == .webBookmark ? nil : asset.title)
+        }
         return result
     }
 

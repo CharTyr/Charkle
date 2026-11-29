@@ -303,59 +303,6 @@ public final class LibraryStore {
         thumbnailLoader.setLowResourceMode(false)
     }
 
-    /// Selects the top `limit` non-trashed assets ordered by `recentActivityDate` in O(N × limit)
-    /// while collapsing Version Stacks onto their Primary Version representative.
-    private static func selectTopRecentAssets(_ source: [AssetRecord], limit: Int) -> [AssetRecord] {
-        guard limit > 0 else { return [] }
-        let active = source.filter { !$0.isTrashed }
-        var byGroup: [UUID: [AssetRecord]] = [:]
-        for asset in active {
-            if let gid = asset.richMetadata?.versionStack?.groupID {
-                byGroup[gid, default: []].append(asset)
-            }
-        }
-        var primaryByGroup: [UUID: AssetRecord] = Dictionary(minimumCapacity: byGroup.count)
-        for (gid, members) in byGroup {
-            if let primary = AssetVersionStackMetadata.resolvePrimaryAsset(in: members) {
-                primaryByGroup[gid] = primary
-            }
-        }
-        var seenGroups = Set<UUID>()
-        var folded: [AssetRecord] = []
-        folded.reserveCapacity(active.count)
-        for asset in active {
-            if let gid = asset.richMetadata?.versionStack?.groupID {
-                guard seenGroups.insert(gid).inserted else { continue }
-                folded.append(primaryByGroup[gid] ?? asset)
-            } else {
-                folded.append(asset)
-            }
-        }
-
-        var top: [AssetRecord] = []
-        top.reserveCapacity(limit + 1)
-        func comesBefore(_ lhs: AssetRecord, _ rhs: AssetRecord) -> Bool {
-            let ld = lhs.recentActivityDate
-            let rd = rhs.recentActivityDate
-            if ld != rd { return ld > rd }
-            return lhs.id.uuidString < rhs.id.uuidString
-        }
-        for asset in folded where !asset.isTrashed {
-            if top.count == limit, let last = top.last, !comesBefore(asset, last) {
-                continue
-            }
-            var insertIdx = top.count
-            while insertIdx > 0 && comesBefore(asset, top[insertIdx - 1]) {
-                insertIdx -= 1
-            }
-            top.insert(asset, at: insertIdx)
-            if top.count > limit {
-                top.removeLast()
-            }
-        }
-        return top
-    }
-
     /// Lightweight metadata refresh used in Minimal Capture Mode (folders, inbox count, and latest 16 recent items only).
     public func refreshMinimalMetadataOnly() async {
         minimalRefreshGeneration &+= 1
@@ -363,10 +310,9 @@ public final class LibraryStore {
         do {
             async let folderList = engine.fetchFolders()
             async let inbox = engine.inboxCount()
-            async let fetchedActive = engine.fetchAssets(matching: FilterCriteria(includeTrashed: false, sortBy: .newest))
-            let (f, i, active) = try await (folderList, inbox, fetchedActive)
+            async let recent = engine.fetchRecentAssets(limit: Self.minimalRecentLimit)
+            let (f, i, topRecent) = try await (folderList, inbox, recent)
             guard gen == minimalRefreshGeneration, isMinimalCaptureMode else { return }
-            let topRecent = Self.selectTopRecentAssets(active, limit: Self.minimalRecentLimit)
             isBatchUpdating = true
             folders = f
             inboxCount = i

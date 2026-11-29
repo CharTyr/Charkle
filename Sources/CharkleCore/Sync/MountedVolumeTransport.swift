@@ -109,7 +109,15 @@ public final actor MountedVolumeTransport: DriveTransport {
     public func uploadFile(from localURL: URL, name: String, mimeType: String, parentID: String,
                            existingFileID: String?) throws -> RemoteDriveFile {
         let destination = try uploadPath(name: name, parentID: parentID, existingFileID: existingFileID)
-        try DriveFiles.writeStream(from: localURL, to: destination, removeOnFailure: existingFileID == nil)
+        if existingFileID != nil {
+            let staging = destination.deletingLastPathComponent().appending(path: ".charkle-write-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: staging) }
+            try DriveFiles.writeStream(from: localURL, to: staging, removeOnFailure: true)
+            try verifyMount()
+            _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging, options: .usingNewMetadataOnly)
+        } else {
+            try DriveFiles.writeStream(from: localURL, to: destination, removeOnFailure: true)
+        }
         return try metadata(destination, parentID: parentID)
     }
 

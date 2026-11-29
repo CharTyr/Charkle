@@ -20,6 +20,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     let driveSession: URLSession
     let injectedTransport: (any DriveTransport)?
     private var syncTask: Task<SyncReport, Error>?
+    private var syncTaskIsBackground = false
     private var autoSyncTask: Task<Void, Never>?
     private var lastSyncCompletedAt: Date?
     private var backgroundEnrichmentTasks: [UUID: Task<Void, Never>] = [:]
@@ -60,6 +61,11 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     public func fetchAssets(matching criteria: FilterCriteria) async throws -> [AssetRecord] {
         await healSplitVersionStacksIfNeeded()
         return try await database.fetchAssets(matching: criteria)
+    }
+
+    public func fetchRecentAssets(limit: Int) async throws -> [AssetRecord] {
+        await healSplitVersionStacksIfNeeded()
+        return try await database.fetchRecentAssets(limit: limit)
     }
 
     public func fetchAsset(id: UUID) async throws -> AssetRecord? { try await database.asset(id: id) }
@@ -3141,9 +3147,9 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 if profile.isPrimary {
                     remoteOverride = nil
                 } else {
-                    let map: [String: String] = (try? await database.state("backend.remoteAssets.\(profile.id.uuidString)")) ?? [:]
-                    guard let mappedID = map[assetID.uuidString] else { continue }
-                    remoteOverride = mappedID
+                    let map: [String: SecondaryAssetBinding] = try await database.state("backend.remoteAssets.\(profile.id.uuidString)") ?? [:]
+                    guard let binding = map[assetID.uuidString] else { continue }
+                    remoteOverride = binding.id
                 }
                 let result = try await driveSync.downloadOriginal(
                     for: assetID,
@@ -3351,15 +3357,16 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         let allowedVideoExts: Set<String> = ["mp4", "mov", "m4v", "webm", "mkv", "avi"]
         let safeExt = allowedVideoExts.contains(ext) ? ext : "mp4"
         let mime = MediaPipeline.mimeType(fileName: "video.\(safeExt)")
-        let digest = try MediaPipeline.digests(fileURL)
-
-        let probedMeta = await Self.probeVideoFileMetadata(at: fileURL)
+        let staging = media.staging.appending(path: "bookmark-video-\(UUID().uuidString).\(safeExt)")
+        defer { try? FileManager.default.removeItem(at: staging) }
+        let digest = try await Self.prepareBookmarkVideo(from: fileURL, to: staging)
+        let probedMeta = await Self.probeVideoFileMetadata(at: staging)
 
         // Preserve original cover if already present; generate fallback cover only if absent.
         let hadExistingCover = media.thumbnailURL(for: assetID, tier: .grid520) != nil
         var generatedCoverColors: [LabColor]? = nil
         var generatedCoverSize: (width: Int, height: Int)? = nil
-        if !hadExistingCover, let frameImage = await Self.extractVideoFirstFrame(from: fileURL) {
+        if !hadExistingCover, let frameImage = await Self.extractVideoFirstFrame(from: staging) {
             let prepared = try? await Self.prepareCustomCoverOffActor(
                 imageData: frameImage,
                 asset: existing,
@@ -3381,16 +3388,10 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         let safeStem = String(cleanStem.prefix(96)).trimmingCharacters(in: .whitespacesAndNewlines)
         let newFileName = "\(safeStem.isEmpty ? "Video" : safeStem).\(safeExt)"
 
-        var stagedAsset = existing
-        stagedAsset.fileName = newFileName
-        stagedAsset.mimeType = mime
-        _ = try media.installOriginal(fileURL, for: stagedAsset, moveSource: false)
-        invalidateDedupFingerprint(for: assetID)
-
         let syncCfg = await syncConfig()
         let finalCoverColors = generatedCoverColors
         let finalCoverSize = generatedCoverSize
-        let updated = try await database.transaction { store -> AssetRecord in
+        let updated = try await database.transaction { [media] store -> AssetRecord in
             guard var latest = try store.asset(id: assetID) else {
                 throw DriveTransportError.fileNotFound(assetID.uuidString)
             }
@@ -3400,8 +3401,6 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             latest.fileSizeBytes = digest.bytes
             latest.isLocalOriginalCached = true
             latest.pinnedOffline = (storagePolicy == .pinOffline)
-            // Clear stale remote stub binding so cloud sync uploads/tracks the bound video cleanly.
-            latest.driveFileID = nil
             if let dur = probedMeta.durationSeconds, dur > 0 {
                 latest.durationSeconds = dur
             }
@@ -3422,17 +3421,19 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 try store.markProjection("thumbnails", id: assetID)
             }
             try store.touchOriginal(assetID)
+            _ = try media.installOriginal(staging, for: saved, moveSource: true)
             return saved
         }
+        invalidateDedupFingerprint(for: assetID)
         return updated
     }
 
     public func listDownloadedVideoCache() async throws -> [DownloadedVideoCacheItem] {
-        let allAssets = try await database.fetchAssets(matching: FilterCriteria(includeTrashed: false))
+        let bookmarks = try await database.fetchAssets(matching: FilterCriteria(kinds: [.webBookmark]))
         let protected = try await database.protectedAssetIDs()
         var items: [DownloadedVideoCacheItem] = []
 
-        for asset in allAssets where asset.mediaKind == .webBookmark && asset.hasAttachedVideoFile {
+        for asset in bookmarks where asset.hasAttachedVideoFile {
             guard let origURL = media.cachedOriginal(for: asset) else { continue }
             let diskSize: Int64 = {
                 if let vals = try? origURL.resourceValues(forKeys: [.fileSizeKey]), let sz = vals.fileSize {
@@ -3477,38 +3478,27 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             return ReleaseLocalVideoReport(cacheStats: stats)
         }
 
-        let protected = try await database.protectedAssetIDs()
         var releasedIDs: [UUID] = []
         var freedBytes: Int64 = 0
         var skippedPinned = 0
         var skippedUnsupported = 0
-        var revertedAssets: [AssetRecord] = []
 
         for id in uniqueIDs {
-            guard var asset = try await database.asset(id: id),
-                  asset.mediaKind == .webBookmark,
-                  asset.hasAttachedVideoFile else {
-                skippedUnsupported += 1
-                continue
+            let outcome = try await database.transaction { [media] store -> (bytes: Int64?, pinned: Bool) in
+                guard let asset = try store.asset(id: id),
+                      asset.mediaKind == .webBookmark, asset.hasAttachedVideoFile else { return (nil, false) }
+                if !forcePinned, try store.isProtectedAsset(id) { return (nil, true) }
+                let bytes = try media.revertBookmarkVideoOriginalToStub(for: asset) { _ = try store.saveAssetLocally($0) }
+                return (bytes, false)
             }
-            if !forcePinned && (asset.pinnedOffline || protected.contains(id)) {
+            if let bytes = outcome.bytes {
+                releasedIDs.append(id)
+                freedBytes += bytes
+                invalidateDedupFingerprint(for: id)
+            } else if outcome.pinned {
                 skippedPinned += 1
-                continue
-            }
-            let freed = try media.revertBookmarkVideoOriginalToStub(for: &asset)
-            asset.driveFileID = nil
-            revertedAssets.append(asset)
-            releasedIDs.append(id)
-            freedBytes += freed
-            invalidateDedupFingerprint(for: id)
-        }
-
-        if !revertedAssets.isEmpty {
-            let toSave = revertedAssets
-            try await database.transaction { store in
-                for item in toSave {
-                    _ = try store.saveAssetLocally(item, projectLocation: true)
-                }
+            } else {
+                skippedUnsupported += 1
             }
         }
 
@@ -3614,6 +3604,15 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             fileURL: downloadedURL,
             storagePolicy: storagePolicy
         )
+    }
+
+    @concurrent
+    private static func prepareBookmarkVideo(from source: URL, to staging: URL) async throws -> (sha256: String, md5: String, bytes: Int64) {
+        try Task.checkCancellation()
+        try FileManager.default.copyItem(at: source, to: staging)
+        let hash = try MediaPipeline.digests(staging)
+        try Task.checkCancellation()
+        return hash
     }
 
     @concurrent
@@ -5472,7 +5471,11 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         guard !isMigrating else {
             throw DriveTransportError.notConfigured("正在执行素材库迁移，请等待迁移完成后再同步。")
         }
-        if let syncTask { return try await syncTask.value }
+        if let syncTask {
+            if background || !syncTaskIsBackground { return try await syncTask.value }
+            _ = try? await syncTask.value
+            return try await syncNow(background: false)
+        }
         let config = await syncConfig()
         let enabled = config.enabledBackends.sorted { ($0.isPrimary ? 0 : 1) < ($1.isPrimary ? 0 : 1) }
         if enabled.isEmpty { return SyncReport() }
@@ -5484,20 +5487,28 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         guard !isMigrating else {
             throw DriveTransportError.notConfigured("正在执行素材库迁移，请等待迁移完成后再同步。")
         }
-        if let syncTask { return try await syncTask.value }
+        if let syncTask {
+            if background || !syncTaskIsBackground { return try await syncTask.value }
+            _ = try? await syncTask.value
+            return try await syncNow(background: false)
+        }
 
         let task = Task { () throws -> SyncReport in
+            defer {
+                self.syncTask = nil
+                self.syncTaskIsBackground = false
+            }
             let isMulti = enabled.count > 1
             // In multi-backend mode, snapshot dirty projection versions before syncing so primary backend
             // does not clear shared projection markers before secondary backends upload the same changes.
             let initialBoardsDirty: [String: String] = isMulti
-                ? ((try? await database.state("projection.boards")) ?? [:])
+                ? ((try? await database.projection("boards")) ?? [:])
                 : [:]
             let initialThumbsDirty: [String: String] = (isMulti && config.syncThumbnails)
-                ? ((try? await database.state("projection.thumbnails")) ?? [:])
+                ? ((try? await database.projection("thumbnails")) ?? [:])
                 : [:]
             let initialEmbeddingsDirty: [String: String] = (isMulti && config.syncEmbeddings)
-                ? ((try? await database.state("projection.embeddings")) ?? [:])
+                ? ((try? await database.projection("embeddings")) ?? [:])
                 : [:]
 
             var statuses = await self.mergedBackendStatuses(for: config)
@@ -5627,7 +5638,8 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 markSyncedNow: true
             )
 
-            if !config.enabledCloudBackends.isEmpty {
+            if !config.enabledCloudBackends.isEmpty,
+               !background || aggregated.hasVisibleLibraryChanges || aggregated.uploadedOps > 0 {
                 _ = try await self.evict(keeping: [])
             }
 
@@ -5680,7 +5692,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             return aggregated
         }
         syncTask = task
-        defer { syncTask = nil }
+        syncTaskIsBackground = background
         return try await task.value
     }
 

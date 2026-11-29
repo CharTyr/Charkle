@@ -38,15 +38,8 @@ extension MediaPipeline {
             let pinnedFiles = files.filter { pinned.contains($0.id) }
             let pinnedBytes = pinnedFiles.reduce(Int64(0)) { $0 + $1.bytes }
 
-            var bookmarkVideoIDs = Set<UUID>()
-            for entry in files {
-                if let asset = try store.asset(id: entry.id),
-                   !asset.isTrashed,
-                   asset.mediaKind == .webBookmark,
-                   asset.hasAttachedVideoFile {
-                    bookmarkVideoIDs.insert(entry.id)
-                }
-            }
+            let bookmarks = try store.fetchAssets(matching: FilterCriteria(kinds: [.webBookmark]))
+            let bookmarkVideoIDs = Set(bookmarks.lazy.filter(\.hasAttachedVideoFile).map(\.id))
 
             // Never evict local cloud originals in pure local mode or when cloud recovery is unavailable.
             // Unpinned downloaded bookmark videos remain reclaimable because they revert cleanly to online stubs.
@@ -92,16 +85,19 @@ extension MediaPipeline {
 
         if !plan.candidatesToRemove.isEmpty {
             var removedCloudIDs: [UUID] = []
-            var revertedBookmarkAssets: [AssetRecord] = []
-
             for entry in plan.candidatesToRemove {
                 if entry.isBookmarkVideo {
-                    if var asset = try await database.asset(id: entry.id),
-                       (try? revertBookmarkVideoOriginalToStub(for: &asset)) != nil {
-                        asset.driveFileID = nil
-                        revertedBookmarkAssets.append(asset)
-                        remainingBookmarkVideoIDs.remove(entry.id)
+                    let reverted = try? await database.transaction { store -> Bool in
+                        guard let asset = try store.asset(id: entry.id), !asset.isTrashed,
+                              asset.hasAttachedVideoFile, try !store.isProtectedAsset(entry.id),
+                              let current = cachedOriginal(for: asset),
+                              current.resolvingSymlinksInPath().path == entry.url.resolvingSymlinksInPath().path else {
+                            return false
+                        }
+                        _ = try revertBookmarkVideoOriginalToStub(for: asset) { _ = try store.saveAssetLocally($0) }
+                        return true
                     }
+                    if reverted == true { remainingBookmarkVideoIDs.remove(entry.id) }
                     continue
                 }
                 do {
@@ -115,8 +111,7 @@ extension MediaPipeline {
             }
 
             let finalizedCloudIDs = removedCloudIDs
-            let finalizedReverted = revertedBookmarkAssets
-            if !finalizedCloudIDs.isEmpty || !finalizedReverted.isEmpty {
+            if !finalizedCloudIDs.isEmpty {
                 invalidateOriginalIndex()
                 try await database.transaction { store in
                     for id in finalizedCloudIDs {
@@ -125,12 +120,7 @@ extension MediaPipeline {
                             try store.put(asset)
                         }
                     }
-                    if !finalizedCloudIDs.isEmpty {
-                        try store.removeOriginalCacheEntries(finalizedCloudIDs)
-                    }
-                    for reverted in finalizedReverted {
-                        _ = try store.saveAssetLocally(reverted, projectLocation: true)
-                    }
+                    try store.removeOriginalCacheEntries(finalizedCloudIDs)
                 }
             }
         }

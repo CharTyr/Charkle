@@ -2,6 +2,27 @@ import AppKit
 import CharkleCore
 import SwiftUI
 
+private nonisolated struct TagSuggestionQuery: Equatable, Sendable {
+    let text: String
+    let libraryTags: [TagCount]
+    let recentTagNames: [String]
+    let tagUsageFrequency: [String: Int]
+    let suggestedAssetTags: [String]
+    let excludedTags: [String]
+    let allowCreateNew: Bool
+    let limit: Int
+
+    @concurrent
+    func evaluate() async -> TagAutocompleteResult {
+        TagAutocomplete.suggest(
+            input: text, libraryTags: libraryTags, recentTagNames: recentTagNames,
+            tagUsageFrequency: tagUsageFrequency, suggestedAssetTags: suggestedAssetTags,
+            excludedTags: excludedTags, allowCreateNew: allowCreateNew, limit: limit,
+            emptyQueryLimit: min(6, limit)
+        )
+    }
+}
+
 /// Native macOS manual tag input with live autocomplete (exact, prefix, substring, Mandarin full pinyin,
 /// pinyin initials, comma-separated multi-tag support, and recent/frequency ranking).
 ///
@@ -70,31 +91,24 @@ public struct CharkleTagAutocompleteField<ResetID: Equatable>: View {
         CharkleTheme.accent(for: colorScheme, source: accentSource)
     }
 
-    /// Computes live suggestions only while focused so unfocused scrolling/rendering pays zero cost.
-    private var activeResult: TagAutocompleteResult? {
-        guard isFocused, !isDismissedByEscape else { return nil }
-        let parsed = TagAutocomplete.parseInput(text)
-        if parsed.activeToken.isEmpty && !showRecentWhenEmpty {
-            return nil
-        }
-        let result = TagAutocomplete.suggest(
-            input: text,
-            libraryTags: libraryTags,
-            recentTagNames: recentTagNames,
-            tagUsageFrequency: tagUsageFrequency,
-            suggestedAssetTags: suggestedAssetTags,
-            excludedTags: excludedTags,
-            allowCreateNew: allowCreateNew,
-            limit: maxVisibleResults,
-            emptyQueryLimit: min(6, maxVisibleResults)
+    @State private var suggestions: (query: TagSuggestionQuery, result: TagAutocompleteResult)?
+
+    private var suggestionQuery: TagSuggestionQuery? {
+        guard isFocused, !isDismissedByEscape,
+              showRecentWhenEmpty || !TagAutocomplete.parseInput(text).activeToken.isEmpty else { return nil }
+        return TagSuggestionQuery(
+            text: text, libraryTags: libraryTags, recentTagNames: recentTagNames,
+            tagUsageFrequency: tagUsageFrequency, suggestedAssetTags: suggestedAssetTags,
+            excludedTags: excludedTags, allowCreateNew: allowCreateNew, limit: maxVisibleResults
         )
-        guard !result.options.isEmpty || result.alreadyAppliedExactMatch != nil else { return nil }
-        return result
     }
 
     public var body: some View {
         let fieldShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
-        let result = activeResult
+        let query = suggestionQuery
+        let result = suggestions.flatMap { cached in
+            cached.query == query ? cached.result : nil
+        }
 
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
@@ -192,6 +206,20 @@ public struct CharkleTagAutocompleteField<ResetID: Equatable>: View {
                 DispatchQueue.main.async {
                     isFocused = true
                 }
+            }
+        }
+        .task(id: query) {
+            guard let query else {
+                suggestions = nil
+                return
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(40))
+                let result = await query.evaluate()
+                try Task.checkCancellation()
+                suggestions = result.options.isEmpty && result.alreadyAppliedExactMatch == nil ? nil : (query, result)
+            } catch {
+                // SwiftUI cancels the task when the input or its context changes.
             }
         }
         .onChange(of: text) { _, newValue in

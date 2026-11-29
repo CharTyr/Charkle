@@ -9,6 +9,7 @@ public nonisolated enum CharkleCoreNotifications {
 public protocol CharkleEngineProtocol: Sendable {
     // MARK: - Library & Inbox
     func fetchAssets(matching criteria: FilterCriteria) async throws -> [AssetRecord]
+    func fetchRecentAssets(limit: Int) async throws -> [AssetRecord]
     func fetchAsset(id: UUID) async throws -> AssetRecord?
     func fetchFolders() async throws -> [FolderRecord]
     func fetchTagCounts() async throws -> [TagCount]
@@ -222,6 +223,21 @@ public protocol CharkleEngineProtocol: Sendable {
 }
 
 public extension CharkleEngineProtocol {
+    func fetchRecentAssets(limit: Int) async throws -> [AssetRecord] {
+        guard limit > 0 else { return [] }
+        let assets = try await fetchAssets(matching: FilterCriteria())
+        let stacks = Dictionary(grouping: assets.filter { $0.richMetadata?.versionStack != nil }) {
+            $0.richMetadata?.versionStack?.groupID
+        }
+        let primaryIDs = Set(stacks.values.compactMap { AssetVersionStackMetadata.resolvePrimaryAsset(in: $0)?.id })
+        return Array(assets.filter { $0.richMetadata?.versionStack == nil || primaryIDs.contains($0.id) }
+            .sorted {
+                if $0.recentActivityDate != $1.recentActivityDate { return $0.recentActivityDate > $1.recentActivityDate }
+                return $0.id < $1.id
+            }.prefix(limit))
+    }
+
+
     func importMaterialPackage(
         at url: URL,
         targetFolderID: UUID?,
