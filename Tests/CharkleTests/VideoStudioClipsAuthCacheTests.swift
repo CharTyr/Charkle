@@ -1,0 +1,534 @@
+import CoreGraphics
+import CryptoKit
+import Foundation
+import ImageIO
+import Testing
+import UniformTypeIdentifiers
+@testable import CharkleCore
+
+@Suite("Video Studio: Clip Annotations, In-Place Bookmark Video Cache, Auth & Toolchain Parity")
+struct VideoStudioClipsAuthCacheTests {
+
+    // MARK: - Helpers
+
+    private func makeTempDir(prefix: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appending(path: "\(prefix)-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func makeTestJPEGData(width: Int, height: Int, r: CGFloat = 0.2, g: CGFloat = 0.5, b: CGFloat = 0.8) throws -> Data {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!
+        ctx.setFillColor(CGColor(srgbRed: r, green: g, blue: b, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let img = ctx.makeImage()!
+        return try #require(MediaArtwork.encode(img, type: .jpeg))
+    }
+
+    private func makeFakeMP4File(in dir: URL, name: String = "sample.mp4", bytes: Int = 32_768) throws -> URL {
+        let url = dir.appending(path: name)
+        var payload = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6D, 0x70, 0x34, 0x32])
+        if bytes > payload.count {
+            payload.append(Data(repeating: 0x42, count: bytes - payload.count))
+        }
+        try payload.write(to: url, options: .atomic)
+        return url
+    }
+
+    private func makeSampleVideoBookmark(id: UUID = UUID(), title: String = "光影镜头研究") -> AssetRecord {
+        let post = SocialPostMetadata(
+            platform: .bilibili,
+            authorName: "CharkleLab",
+            authorHandle: "charkle_lab",
+            bodyText: "镜头拆解",
+            mediaThumbnailURLs: ["https://i0.hdslb.com/bfs/archive/sample.jpg"],
+            originalURL: "https://www.bilibili.com/video/BV1xx411c7mD",
+            videoDurationSeconds: 120,
+            videoID: "BV1xx411c7mD",
+            videoCID: 123456
+        )
+        return AssetRecord(
+            id: id,
+            title: title,
+            fileName: "\(title).md",
+            mediaKind: .webBookmark,
+            mimeType: "text/markdown",
+            fileSizeBytes: 512,
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            durationSeconds: 120,
+            sourceURL: "https://www.bilibili.com/video/BV1xx411c7mD",
+            sourceDomain: "bilibili.com",
+            notes: "片头光影参考",
+            tags: ["分镜", "光影"],
+            richMetadata: AssetRichMetadata(socialPost: post)
+        )
+    }
+
+    // MARK: - AC-1: Wire Contract, Validation, FTS5/Pinyin, Smart Folder, Dedup Merge & Bounded ClipThumbnails
+
+    @Test("AssetRichMetadata preserves 8-byte CoW stride, omits empty videoClipAnnotations on wire, and canonicalizes round-trip JSON")
+    func wireContractAndCoWStride() throws {
+        #expect(MemoryLayout<AssetRichMetadata>.stride == 8)
+
+        let emptyMeta = AssetRichMetadata()
+        let emptyData = try JSONEncoder().encode(emptyMeta)
+        let emptyJSON = try #require(String(data: emptyData, encoding: .utf8))
+        #expect(!emptyJSON.contains("videoClipAnnotations"))
+
+        let id1 = UUID()
+        let id2 = UUID()
+        let t0 = Date(timeIntervalSinceReferenceDate: 700_000_000)
+        let cLate = VideoClipAnnotation(
+            id: id2.uuidString.lowercased(),
+            startSeconds: 42.5,
+            endSeconds: 55.0,
+            title: "高潮转场",
+            note: "逆光轮廓",
+            colorHex: "#10B981",
+            hasThumbnail: true,
+            createdAt: t0.addingTimeInterval(10),
+            updatedAt: t0.addingTimeInterval(10)
+        )
+        let cEarly = VideoClipAnnotation(
+            id: id1.uuidString.lowercased(),
+            startSeconds: 5.0,
+            endSeconds: 12.0,
+            title: "开场推镜",
+            note: "冷暖对比",
+            colorHex: "#3B82F6",
+            hasThumbnail: false,
+            createdAt: t0,
+            updatedAt: t0
+        )
+
+        var meta = AssetRichMetadata()
+        meta.videoClipAnnotations = VideoClipAnnotation.sortedCanonical([cLate, cEarly])
+        let encoded = try JSONEncoder().encode(meta)
+        let jsonStr = try #require(String(data: encoded, encoding: .utf8))
+        #expect(jsonStr.contains("\"videoClipAnnotations\""))
+        #expect(jsonStr.contains(id1.uuidString.uppercased()))
+        #expect(jsonStr.contains(id2.uuidString.uppercased()))
+
+        let decoded = try JSONDecoder().decode(AssetRichMetadata.self, from: encoded)
+        #expect(decoded.videoClipAnnotations.count == 2)
+        #expect(decoded.videoClipAnnotations[0].id == id1.uuidString.uppercased())
+        #expect(decoded.videoClipAnnotations[1].id == id2.uuidString.uppercased())
+        #expect(abs(decoded.videoClipAnnotations[0].createdAt.timeIntervalSinceReferenceDate - t0.timeIntervalSinceReferenceDate) < 0.001)
+    }
+
+    @Test("VideoClipAnnotation validation rejects malformed bounds, empty text, and invalid colors while normalizing valid hex")
+    func clipAnnotationValidation() throws {
+        #expect(throws: Error.self) {
+            _ = try VideoClipAnnotation.validated(
+                from: VideoClipAnnotationInput(startSeconds: -1, endSeconds: 5, title: "Bad"),
+                hasThumbnail: false
+            )
+        }
+        #expect(throws: Error.self) {
+            _ = try VideoClipAnnotation.validated(
+                from: VideoClipAnnotationInput(startSeconds: 10, endSeconds: 5, title: "Bad"),
+                hasThumbnail: false
+            )
+        }
+        #expect(throws: Error.self) {
+            _ = try VideoClipAnnotation.validated(
+                from: VideoClipAnnotationInput(startSeconds: 1, endSeconds: 5, title: "   ", note: "  "),
+                hasThumbnail: false
+            )
+        }
+        #expect(throws: Error.self) {
+            _ = try VideoClipAnnotation.validated(
+                from: VideoClipAnnotationInput(startSeconds: 1, endSeconds: 5, title: "BadColor", colorHex: "red"),
+                hasThumbnail: false
+            )
+        }
+
+        let (valid, uuid) = try VideoClipAnnotation.validated(
+            from: VideoClipAnnotationInput(
+                startSeconds: 3.5,
+                endSeconds: 9.25,
+                title: "  运镜特写  ",
+                note: "  柔光  ",
+                colorHex: "#0ea5e9"
+            ),
+            hasThumbnail: true
+        )
+        #expect(valid.id == uuid.uuidString.uppercased())
+        #expect(valid.title == "运镜特写")
+        #expect(valid.note == "柔光")
+        #expect(valid.colorHex == "#0EA5E9")
+        #expect(valid.hasThumbnail == true)
+    }
+
+    @Test("Clip annotations support CRUD, <=480px ClipThumbnails cleanup, FTS5+Pinyin search, SmartFolder match, and dedup merge")
+    func clipAnnotationsEndToEndEngine() async throws {
+        let root = try makeTempDir(prefix: "charkle-clips-e2e")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let engine = try BackendFixture.makeEngine(root)
+        let videoFile = try makeFakeMP4File(in: root, name: "clip-studio.mp4", bytes: 24_576)
+        let imported = try await engine.ingest([.fileURL(videoFile)], targetFolderID: nil, targetBoardID: nil)
+        let asset = try #require(imported.first)
+        #expect(asset.mediaKind == .video)
+
+        // Upsert clip with oversized 900x600 thumbnail -> must be bounded to <= 480px
+        let oversizedThumb = try makeTestJPEGData(width: 900, height: 600, r: 0.9, g: 0.4, b: 0.1)
+        let afterUpsert = try await engine.upsertVideoClipAnnotation(
+            assetID: asset.id,
+            input: VideoClipAnnotationInput(
+                startSeconds: 12.0,
+                endSeconds: 24.5,
+                title: "赛博霓虹转场",
+                note: "快速推拉镜头",
+                colorHex: "#3B82F6"
+            ),
+            thumbnailData: oversizedThumb
+        )
+        #expect(afterUpsert.videoClipAnnotations.count == 1)
+        let clip = try #require(afterUpsert.videoClipAnnotations.first)
+        let clipUUID = try #require(UUID(uuidString: clip.id))
+        #expect(clip.hasThumbnail == true)
+
+        // Verify ClipThumbnails/<ASSET_UUID>/<CLIP_UUID>.jpg exists and is <= 480px
+        let thumbURL = try #require(await engine.clipThumbnailURL(assetID: asset.id, clipID: clipUUID))
+        #expect(thumbURL.path.contains("ClipThumbnails/\(asset.id.uuidString)/\(clipUUID.uuidString).jpg"))
+        let src = try #require(CGImageSourceCreateWithURL(thumbURL as CFURL, nil))
+        let cgThumb = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
+        #expect(max(cgThumb.width, cgThumb.height) <= 480)
+
+        // Verify SQLite FTS5 Chinese + Pinyin search matches clip title & note
+        let zhHits = try await engine.fetchAssets(matching: FilterCriteria(searchQuery: "霓虹转场"))
+        #expect(zhHits.contains(where: { $0.id == asset.id }))
+        let pinyinHits = try await engine.fetchAssets(matching: FilterCriteria(searchQuery: "saibonihong"))
+        #expect(pinyinHits.contains(where: { $0.id == asset.id }))
+
+        // Verify SmartFolderRule.descriptionQuery matches clip annotations
+        let sfRule = SmartFolderRule(descriptionQuery: "推拉镜头")
+        #expect(sfRule.matches(afterUpsert))
+
+        // Verify VideoClipAnnotation.merged clears hasThumbnail on incoming copies
+        let merged = VideoClipAnnotation.merged(existing: [], incoming: afterUpsert.videoClipAnnotations)
+        #expect(merged.count == 1)
+        #expect(merged[0].title == "赛博霓虹转场")
+        #expect(merged[0].hasThumbnail == false)
+
+        // Delete clip -> thumbnail file removed cleanly
+        let afterDelete = try await engine.deleteVideoClipAnnotation(assetID: asset.id, clipID: clipUUID)
+        #expect(afterDelete.videoClipAnnotations.isEmpty)
+        #expect(await engine.clipThumbnailURL(assetID: asset.id, clipID: clipUUID) == nil)
+
+        // Re-add clip then permanently delete asset -> ClipThumbnails directory cleaned up
+        let reAdded = try await engine.upsertVideoClipAnnotation(
+            assetID: asset.id,
+            input: VideoClipAnnotationInput(startSeconds: 1, endSeconds: 4, title: "清理校验"),
+            thumbnailData: oversizedThumb
+        )
+        let reAddedID = try #require(reAdded.videoClipAnnotations.first?.id)
+        let reAddedUUID = try #require(UUID(uuidString: reAddedID))
+        #expect(await engine.clipThumbnailURL(assetID: asset.id, clipID: reAddedUUID) != nil)
+
+        _ = try await engine.updateAssets(AssetBatchPatch(assetIDs: [asset.id], isTrashed: true))
+        try await engine.permanentlyDeleteAssets(ids: [asset.id])
+        #expect(await engine.clipThumbnailURL(assetID: asset.id, clipID: reAddedUUID) == nil)
+    }
+
+    // MARK: - AC-2: In-Place Bookmark Video Binding, Extended CacheStats, Release to Stub & LRU Eviction
+
+    @Test("In-place bookmark binding preserves metadata/clips, updates CacheStats, releases back to stub, and obeys pinned LRU protection")
+    func inPlaceBookmarkBindingCacheAndEviction() async throws {
+        let root = try makeTempDir(prefix: "charkle-vcache-e2e")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let engine = try BackendFixture.makeEngine(root)
+        let folder = try await engine.createFolder(name: "视频参考", parentID: nil)
+
+        // Seed two zero-download video bookmarks directly via database + stub files
+        var bmTemp = makeSampleVideoBookmark(title: "临时缓存书签")
+        bmTemp.folderID = folder.id
+        var bmPinned = makeSampleVideoBookmark(title: "离线保留书签")
+        bmPinned.folderID = folder.id
+
+        let coverJPEG = try makeTestJPEGData(width: 640, height: 360, r: 0.15, g: 0.35, b: 0.7)
+        let savedTemp = bmTemp
+        let savedPinned = bmPinned
+        try await engine.database.transaction { store in
+            _ = try store.saveAssetLocally(savedTemp)
+            _ = try store.saveAssetLocally(savedPinned)
+        }
+        _ = try await engine.updateAssetCoverImage(id: savedTemp.id, imageData: coverJPEG)
+        _ = try await engine.updateAssetCoverImage(id: savedPinned.id, imageData: coverJPEG)
+        _ = try await engine.upsertVideoClipAnnotation(
+            assetID: bmTemp.id,
+            input: VideoClipAnnotationInput(startSeconds: 2, endSeconds: 8, title: "保留片段", note: "释放缓存不能丢失")
+        )
+
+        // Attach videos in-place with temporaryCache vs pinOffline policies
+        let video1 = try makeFakeMP4File(in: root, name: "temp.mp4", bytes: 65_536)
+        let video2 = try makeFakeMP4File(in: root, name: "pinned.mp4", bytes: 65_536)
+
+        let boundTemp = try await engine.attachVideoFileToBookmark(
+            assetID: bmTemp.id,
+            fileURL: video1,
+            storagePolicy: .temporaryCache
+        )
+        #expect(boundTemp.id == bmTemp.id)
+        #expect(boundTemp.mediaKind == .webBookmark)
+        #expect(boundTemp.folderID == folder.id)
+        #expect(Set(boundTemp.tags) == Set(["分镜", "光影"]))
+        #expect(boundTemp.notes == "片头光影参考")
+        #expect(boundTemp.videoClipAnnotations.count == 1)
+        #expect(boundTemp.hasAttachedVideoFile == true)
+        #expect(boundTemp.pinnedOffline == false)
+
+        let boundPinned = try await engine.attachVideoFileToBookmark(
+            assetID: bmPinned.id,
+            fileURL: video2,
+            storagePolicy: .pinOffline
+        )
+        #expect(boundPinned.hasAttachedVideoFile == true)
+        #expect(boundPinned.pinnedOffline == true)
+
+        // Extended CacheStats & listDownloadedVideoCache
+        let stats = await engine.cacheStats()
+        #expect(stats.downloadedVideoCount == 2)
+        #expect(stats.downloadedVideoBytes >= 131_072)
+        #expect(stats.reclaimableVideoCount == 1)
+        #expect(stats.reclaimableVideoBytes >= 65_536)
+
+        let cacheItems = try await engine.listDownloadedVideoCache()
+        #expect(cacheItems.count == 2)
+
+        // Releasing all without includePinned releases ONLY the temporary bookmark and keeps the pinned one
+        let releaseReport = try await engine.releaseAllDownloadedVideoCache(includePinned: false)
+        #expect(releaseReport.releasedAssetIDs == [bmTemp.id])
+        #expect(releaseReport.releasedCount == 1)
+        #expect(releaseReport.skippedPinnedCount == 1)
+        #expect(releaseReport.freedBytes > 60_000)
+
+        let reverted = try #require(try await engine.fetchAsset(id: bmTemp.id))
+        #expect(reverted.mediaKind == .webBookmark)
+        #expect(reverted.hasAttachedVideoFile == false)
+        #expect(reverted.fileName.hasSuffix(".md"))
+        #expect(Set(reverted.tags) == Set(["分镜", "光影"]))
+        #expect(reverted.videoClipAnnotations.count == 1)
+        #expect(engine.cachedThumbnailURL(for: bmTemp.id, tier: .grid520) != nil)
+
+        // Re-bind bmTemp and verify LRU eviction evicts bmTemp while protecting bmPinned even in localOnly mode
+        let video3 = try makeFakeMP4File(in: root, name: "temp2.mp4", bytes: 65_536)
+        _ = try await engine.attachVideoFileToBookmark(assetID: bmTemp.id, fileURL: video3, storagePolicy: .temporaryCache)
+        await engine.setCacheBudgetBytes(1_024)
+        let afterEvict = try await engine.evictCacheNow()
+        #expect(afterEvict.reclaimableVideoCount == 0)
+        #expect(afterEvict.downloadedVideoCount == 1)
+
+        let evictedAsset = try #require(try await engine.fetchAsset(id: bmTemp.id))
+        let survivingPinned = try #require(try await engine.fetchAsset(id: bmPinned.id))
+        #expect(evictedAsset.hasAttachedVideoFile == false)
+        #expect(survivingPinned.hasAttachedVideoFile == true)
+    }
+
+    // MARK: - AC-3: Auth Cookie Sanitization, Domain Filtering & RAII EphemeralCookieFile
+
+    @Test("VideoAuthCookieCodec sanitizes injection characters, enforces domain allowlist, and EphemeralCookieFile zeroes + unlinks")
+    func videoAuthCookiesAndEphemeralRAII() throws {
+        #expect(VideoAuthPlatform.bilibili.vaultKey == "video.auth.session.bilibili.v1")
+        #expect(VideoAuthPlatform.youtube.vaultKey == "video.auth.session.youtube.v1")
+        #expect(VideoAuthPlatform.douyin.vaultKey == "video.auth.session.douyin.v1")
+
+        #expect(VideoAuthCookieCodec.sanitizeToken("abc\r\nX-Injected:\t1\0") == "abcX-Injected:1")
+
+        let mixed = [
+            VideoCookieEntry(domain: ".bilibili.com", name: "SESSDATA", value: "tok123\r\n"),
+            VideoCookieEntry(domain: ".evil.example.com", name: "SESSDATA", value: "spoofed"),
+            VideoCookieEntry(domain: ".bilibili.com", expires: 1, name: "EXPIRED", value: "old")
+        ]
+        let filtered = VideoAuthCookieCodec.filterCookies(mixed, for: .bilibili)
+        #expect(filtered.count == 2)
+        #expect(filtered.allSatisfy { !$0.domain.contains("evil") })
+        #expect(VideoAuthCookieCodec.hasAuthenticatedCookies(for: .bilibili, cookies: filtered))
+
+        let header = VideoAuthCookieCodec.buildHTTPCookieHeader(cookies: filtered, host: "api.bilibili.com", nowUnix: 100)
+        #expect(header == "SESSDATA=tok123")
+
+        // Verify RAII EphemeralCookieFile creates 0600 file and unlinks on cleanup()
+        let dir = try makeTempDir(prefix: "charkle-ck-raii")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let ephemeral = try EphemeralCookieFile(cookies: filtered, in: dir)
+        let path = ephemeral.url.path
+        #expect(FileManager.default.fileExists(atPath: path))
+        let attrs = try FileManager.default.attributesOfItem(atPath: path)
+        #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        let content = try String(contentsOf: ephemeral.url, encoding: .utf8)
+        #expect(content.contains("# Netscape HTTP Cookie File"))
+        #expect(content.contains("SESSDATA\ttok123"))
+
+        ephemeral.cleanup()
+        #expect(!FileManager.default.fileExists(atPath: path))
+    }
+
+    // MARK: - AC-4: Toolchain Security Guards & Bilibili / YouTube Quality Probing
+
+    @Test("VideoToolchainManager enforces HTTPS, SHA-256 verification, Mach-O/script magic, release asset selection, and Zip-Slip guard")
+    func toolchainSecurityGuards() throws {
+        // HTTPS enforcement
+        #expect(VideoToolchainManager.isHTTPSURL("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"))
+        #expect(!VideoToolchainManager.isHTTPSURL("http://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"))
+        #expect(!VideoToolchainManager.isHTTPSURL("file:///tmp/yt-dlp"))
+
+        // SHA-256 extraction & verification
+        let sample = Data("charkle-tool-payload".utf8)
+        let expectedHash = SHA256.hash(data: sample).map { String(format: "%02x", $0) }.joined()
+        #expect(VideoToolchainManager.extractSHA256FromDigest("sha256:\(expectedHash.uppercased())") == expectedHash)
+        let sumsText = "\(expectedHash)  yt-dlp_macos\n0000000000000000000000000000000000000000000000000000000000000000  other.bin\n"
+        #expect(VideoToolchainManager.extractSHA256(fromSumsText: sumsText, assetName: "yt-dlp_macos") == expectedHash)
+        #expect(VideoToolchainManager.verifySHA256(data: sample, expectedHex: expectedHash))
+        #expect(!VideoToolchainManager.verifySHA256(data: sample, expectedHex: String(repeating: "0", count: 64)))
+
+        // Mach-O / script magic check rejects HTML error payloads
+        let machO64 = Data([0xCF, 0xFA, 0xED, 0xFE, 0x00, 0x00, 0x00, 0x00])
+        let shebang = Data("#!/usr/bin/env python3\n".utf8)
+        let htmlError = Data("<html><body>404 Not Found</body></html>".utf8)
+        #expect(VideoToolchainManager.isValidMacOSExecutableHeader(machO64))
+        #expect(VideoToolchainManager.isValidMacOSExecutableHeader(shebang))
+        #expect(!VideoToolchainManager.isValidMacOSExecutableHeader(htmlError))
+
+        // Zip-Slip guard
+        #expect(VideoToolchainManager.isSafeArchiveEntryPath("ffmpeg"))
+        #expect(VideoToolchainManager.isSafeArchiveEntryPath("bin/ffmpeg"))
+        #expect(!VideoToolchainManager.isSafeArchiveEntryPath("../escape"))
+        #expect(!VideoToolchainManager.isSafeArchiveEntryPath("/etc/passwd"))
+
+        // Release asset selector chooses yt-dlp_macos
+        let chosen = VideoToolchainManager.selectMacOSYtDlpAsset(from: [
+            GitHubToolReleaseAsset(name: "yt-dlp.exe", browserDownloadURL: "https://github.com/yt-dlp/yt-dlp/releases/download/1/yt-dlp.exe"),
+            GitHubToolReleaseAsset(name: "yt-dlp_macos", browserDownloadURL: "https://github.com/yt-dlp/yt-dlp/releases/download/1/yt-dlp_macos")
+        ])
+        #expect(chosen?.name == "yt-dlp_macos")
+    }
+
+    @Test("VideoDownloadProber parses Bilibili qn/login/VIP/H.264/DASH tiers and YouTube height buckets deterministically")
+    func multiSourceQualityProbing() {
+        let biliPayload: [String: Any] = [
+            "accept_quality": [120, 112, 80, 64],
+            "accept_description": ["4K 超清", "1080P+ 高码率", "1080P 高清", "720P 清晰"],
+            "dash": [
+                "video": [
+                    ["id": 80, "height": 1080, "codecid": 12, "bandwidth": 2_000_000, "baseUrl": "https://cdn.example/hevc.m4s"],
+                    ["id": 80, "height": 1080, "codecid": 7, "bandwidth": 2_200_000, "baseUrl": "https://cdn.example/avc.m4s"],
+                    ["id": 64, "height": 720, "codecid": 7, "bandwidth": 1_200_000, "baseUrl": "https://cdn.example/720.m4s"]
+                ],
+                "audio": [
+                    ["id": 30280, "bandwidth": 192_000, "baseUrl": "https://cdn.example/audio.m4s"]
+                ]
+            ]
+        ]
+
+        // Guest: 1080P requiresLogin, 4K & 1080P+ requireVIP, H.264 preferred over HEVC for qn=80
+        let guestOpts = VideoDownloadProber.buildBilibiliQualityOptions(
+            playurlData: biliPayload,
+            isSignedIn: false,
+            isVIP: false,
+            durationSeconds: 100
+        )
+        let qn80 = guestOpts.first(where: { $0.bilibiliQN == 80 })
+        #expect(qn80?.requiresLogin == true)
+        #expect(qn80?.requiresFFmpeg == true)
+        #expect(qn80?.codec == "H.264")
+        let qn120 = guestOpts.first(where: { $0.bilibiliQN == 120 })
+        #expect(qn120?.requiresVIP == true)
+        let qn64 = guestOpts.first(where: { $0.bilibiliQN == 64 })
+        #expect(qn64?.requiresLogin == false)
+
+        // YouTube height bucket deduplication & ordering
+        let ytFormats: [[String: Any]] = [
+            ["format_id": "313", "height": 2160, "vcodec": "vp9", "acodec": "none", "ext": "webm", "fps": 60, "filesize": 50_000_000],
+            ["format_id": "137", "height": 1080, "vcodec": "avc1.640028", "acodec": "none", "ext": "mp4", "fps": 30, "filesize": 18_000_000],
+            ["format_id": "248", "height": 1080, "vcodec": "vp9", "acodec": "none", "ext": "webm", "fps": 30, "filesize": 15_000_000],
+            ["format_id": "22", "height": 720, "vcodec": "avc1.64001F", "acodec": "mp4a.40.2", "ext": "mp4", "fps": 30, "filesize": 8_000_000]
+        ]
+        let ytOpts = VideoDownloadProber.buildYouTubeQualityOptions(ytDlpFormats: ytFormats)
+        #expect(ytOpts.map(\.height) == [2160, 1080, 720])
+        #expect(ytOpts[0].requiresYtDlp == true && ytOpts[0].requiresFFmpeg == true)
+        #expect(ytOpts[1].codec == "H.264")
+        #expect(ytOpts[2].isAudioVideoMuxed == true)
+    }
+
+    // MARK: - AC-5 & AC-6: Quick Look Modes, 8-Format Rules, Default-Paused Video & WebView Teardown
+
+    @Test("QuickLookPreviewPreferences defaults to fillLeft + paused video, classifies all 8 formats, and resolves per-format overrides")
+    func quickLookPreviewPreferencesAndDefaultPaused() throws {
+        var prefs = QuickLookPreviewPreferences()
+        #expect(prefs.globalMode == .fillLeft)
+        #expect(prefs.autoPlayVideo == false)
+        #expect(QuickLookFormatKey.allCases.count == 8)
+
+        let videoBm = makeSampleVideoBookmark()
+        let localVid = AssetRecord(title: "Demo", fileName: "demo.mp4", mediaKind: .video, mimeType: "video/mp4")
+        let img = AssetRecord(title: "Pic", fileName: "pic.png", mediaKind: .image, mimeType: "image/png")
+        let doc = AssetRecord(title: "Doc", fileName: "spec.pdf", mediaKind: .document, mimeType: "application/pdf")
+
+        #expect(QuickLookFormatKey.classify(videoBm) == .videoBookmark)
+        #expect(QuickLookFormatKey.classify(localVid) == .localVideo)
+        #expect(QuickLookFormatKey.classify(img) == .image)
+        #expect(QuickLookFormatKey.classify(doc) == .document)
+
+        #expect(prefs.resolvedMode(for: videoBm) == .fillLeft)
+        prefs.setRule(.cinema, for: .videoBookmark)
+        #expect(prefs.resolvedMode(for: videoBm) == .cinema)
+        #expect(prefs.resolvedMode(for: img) == .fillLeft)
+
+        prefs.globalMode = .cinema
+        prefs.setRule(.fillLeft, for: .document)
+        #expect(prefs.resolvedMode(for: img) == .cinema)
+        #expect(prefs.resolvedMode(for: doc) == .fillLeft)
+
+        // Embedded HTML defaults to autoplay=0 when autoPlay == false
+        let ytEmbed = try #require(VideoPlatformResolver.embedPlayer(for: URL(string: "https://www.youtube.com/watch?v=dQw4w9WgXcQ")!))
+        let pausedHTML = VideoPlatformResolver.embedHTML(for: ytEmbed, autoPlay: false).html
+        let playingHTML = VideoPlatformResolver.embedHTML(for: ytEmbed, autoPlay: true).html
+        #expect(pausedHTML.contains("autoplay=0"))
+        #expect(!pausedHTML.contains("allow=\"accelerometer; autoplay;"))
+        #expect(playingHTML.contains("autoplay=1"))
+    }
+
+    @Test("VideoPlatformLoginSheet tears down WKWebView cleanly and Quick Look players default to paused")
+    func structuralPlaybackAndWebViewTeardownContracts() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let loginSource = try String(
+            contentsOf: repoRoot.appending(path: "Sources/CharkleApp/Views/Video/VideoPlatformLoginSheet.swift"),
+            encoding: .utf8
+        )
+        #expect(loginSource.contains("stopLoading()"))
+        #expect(loginSource.contains("loadHTMLString(\"\", baseURL: nil)"))
+        #expect(loginSource.contains("navigationDelegate = nil"))
+        #expect(loginSource.contains("nonPersistent()"))
+
+        let qlSource = try String(
+            contentsOf: repoRoot.appending(path: "Sources/CharkleApp/Views/QuickLookOverlayView.swift"),
+            encoding: .utf8
+        )
+        #expect(qlSource.contains("var autoPlay: Bool = false"))
+
+        let filmstripSource = try String(
+            contentsOf: repoRoot.appending(path: "Sources/CharkleApp/Views/GalleryFilmstripView.swift"),
+            encoding: .utf8
+        )
+        #expect(filmstripSource.contains("autoPlayVideo: Bool = false"))
+    }
+}

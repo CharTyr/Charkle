@@ -32,6 +32,7 @@
 | **Quick Look 全格式预览（图/GIF/视频/音频/PDF/MD/3D/社媒）** | ✅（同步 300pt 检查器） | ✅（原图缩放 + 检查器） | ✅（同步 300px 检查器） | 🚧（Zone B 作品主色 + 原色校对） | ✅（同步 300px 检查器） |
 | **视频书签（YouTube / B站）与通用网页批量提取** | ✅ | ✅ | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **视频书签零下载内联流式播放 + 设当前帧为封面（v1.5.1）** | ✅ | ✅ | ✅ | 📋 | 📋 |
+| **视频工作台（原位绑定/可回收缓存、片段标注、高画质认证/工具链、影院模式）** | ✅（`dev`） | 📋（共享 `CharkleCore` 已就绪） | ✅（`dev`） | 📋（复用 Rust Core） | 📋 |
 | **双模情绪板工作室（自动 ⇄ 自由、便签、分组、连线、手绘）** | ✅ | ✅ | ✅ | 🚧 | ✅ |
 | **情绪板互通导出（高清 PNG / `.charkleboard` Figma / PureRef `.pur`）** | ✅（全部 3 种） | ✅（全部 3 种） | ✅（全部 3 种） | 🚧（复用 Rust Core） | ✅（PNG + `.charkleboard`） |
 | **Pinterest 无限 2D 空间浏览器、托盘与按板批量导入** | ✅ | ✅ | ✅ | 🚧（复用 Rust Core） | — |
@@ -66,7 +67,9 @@
 ### 当前待推进 / 进行中重点任务
 | 任务目录 | 目标平台 | 状态 | 核心内容 |
 | :--- | :--- | :--- | :--- |
-| [`11-28-macos-ios-web-video-studio-clips-auth-cache-parity`](../.trellis/tasks/11-28-macos-ios-web-video-studio-clips-auth-cache-parity/prd.md) | macOS / iOS / Web / Android | **待对齐（Windows 已合入 `dev`）** | 视频书签原位合并与可回收临时缓存、非破坏性视频片段打点（`videoClipAnnotations`）、B站/YouTube/抖音高清清晰度选择与 Vault 加密登录、托管 `yt-dlp`/`FFmpeg` 工具链、Quick Look 影院模式与按格式预览规则 |
+| [`11-29-windows-hover-tooltip-standard`](../.trellis/tasks/11-29-windows-hover-tooltip-standard/prd.md) | Windows | **待落地（macOS 已合入 `dev`）** | 统一悬停与提示标准（Label `500/0/400/140/60`、Card `700/300`、边缘浮窗空指针 `900/400`、画廊视频/GIF 悬停预览 `500/60/250/140` + 速度门控）、检查器 4 图标快捷行、无嵌套槽分段器与 0 原生 `title=` |
+| [`11-29-windows-context-menu-tag-autocomplete-sync-fastpath`](../.trellis/tasks/11-29-windows-context-menu-tag-autocomplete-sync-fastpath/prd.md) | Windows | **待落地（macOS 已合入 `dev`）** | 全画廊/情绪板/侧栏右键菜单精简与去冗余文案、顶栏固定宽度同步胶囊、手动打标中英/拼音/首字母/逗号多标签实时联想、Google Drive 零变更单请求快速短路 + 后台静默巡检 + 统一冷却时钟与间隔设置 |
+| [`11-28-macos-ios-web-video-studio-clips-auth-cache-parity`](../.trellis/tasks/11-28-macos-ios-web-video-studio-clips-auth-cache-parity/prd.md) | macOS / iOS / Web / Android | **macOS 与 Windows 已合入 `dev`（iOS / Web / Android 待对齐）** | 视频书签原位合并与可回收临时缓存、非破坏性视频片段打点（`videoClipAnnotations`）、B站/YouTube/抖音高清清晰度选择与 Vault 加密登录、托管 `yt-dlp`/`FFmpeg` 工具链、Quick Look 影院模式与按格式预览规则 |
 | [`11-28-windows-document-stack-diff-and-compact-view-parity`](../.trellis/tasks/11-28-windows-document-stack-diff-and-compact-view-parity/prd.md) | Windows | **待落地（macOS / iOS 已合入 `dev`）** | 文档版本历史（`历史版本`）、原生 OOXML/PDF/GB18030 解析与多模态差异对比、Scheme B 双向合并、第 5 画廊模式「紧凑视图（`compactList`）」与纯中性灰工作室色板同步 |
 | [`11-27-windows-shelf-presentation-modes-and-core-hardening`](../.trellis/tasks/11-27-windows-shelf-presentation-modes-and-core-hardening/prd.md) | Windows | **Part 2 已落地，Part 1 待落地** | 边缘浮窗「托盘展开形态」三档设置（始终完整 / 拖放极简 / 默认仅收集）+ 流式视频本地自定义封面优先与空帧提示修复（Part 2 Rust Core 加固已于 `37d74f7` 合入 `dev`） |
 | [`11-27-android-m3-expressive-app`](../.trellis/tasks/11-27-android-m3-expressive-app/prd.md) | Android | **主干已落地，持续完善** | Phase 0–3：UniFFI 桥接 `charkle-core` + Material 3 Expressive 原生 UI + 对齐 iOS v1.5 能力 + Android 原生分享/磁贴/Glance 微件 |

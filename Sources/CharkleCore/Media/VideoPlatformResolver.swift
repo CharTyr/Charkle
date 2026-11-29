@@ -1057,12 +1057,31 @@ public nonisolated enum VideoPlatformResolver {
 
     /// Generates clean full-bleed responsive iframe HTML with explicit `strict-origin-when-cross-origin`
     /// Referer policy and non-nil `baseURL` (prevents YouTube Error 153 and Bilibili Referer rejection in `WKWebView`).
-    public static func embedHTML(for embed: VideoStreamPlaybackPlan.EmbedPlayer) -> (html: String, baseURL: URL) {
-        let escapedSrc = embed.url.absoluteString
+    public static func embedHTML(
+        for embed: VideoStreamPlaybackPlan.EmbedPlayer,
+        autoPlay: Bool = false
+    ) -> (html: String, baseURL: URL) {
+        let resolvedURL: URL = {
+            guard var comps = URLComponents(url: embed.url, resolvingAgainstBaseURL: false) else {
+                return embed.url
+            }
+            var items = comps.queryItems ?? []
+            if let idx = items.firstIndex(where: { $0.name.lowercased() == "autoplay" }) {
+                items[idx].value = autoPlay ? "1" : "0"
+            } else if autoPlay {
+                items.append(URLQueryItem(name: "autoplay", value: "1"))
+            }
+            comps.queryItems = items.isEmpty ? nil : items
+            return comps.url ?? embed.url
+        }()
+        let escapedSrc = resolvedURL.absoluteString
             .replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "\"", with: "&quot;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
+        let allowAttr = autoPlay
+            ? "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+            : "accelerometer; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
         let html = """
         <!DOCTYPE html>
         <html>
@@ -1093,7 +1112,7 @@ public nonisolated enum VideoPlatformResolver {
           <iframe
             src="\(escapedSrc)"
             referrerpolicy="strict-origin-when-cross-origin"
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+            allow="\(allowAttr)"
             allowfullscreen
             webkitallowfullscreen>
           </iframe>

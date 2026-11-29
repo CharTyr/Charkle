@@ -1,6 +1,7 @@
 #if canImport(AppKit)
 import AppKit
 #endif
+import AVFoundation
 import CryptoKit
 import Foundation
 import ImageIO
@@ -2902,6 +2903,16 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                             keeper.richMetadata = rich
                             didMutateKeeper = true
                         }
+                        if let dupClips = dup.richMetadata?.videoClipAnnotations, !dupClips.isEmpty {
+                            let existingClips = keeper.richMetadata?.videoClipAnnotations ?? []
+                            let mergedClips = VideoClipAnnotation.merged(existing: existingClips, incoming: dupClips)
+                            if mergedClips != existingClips {
+                                var rich = keeper.richMetadata ?? AssetRichMetadata()
+                                rich.videoClipAnnotations = mergedClips
+                                keeper.richMetadata = rich
+                                didMutateKeeper = true
+                            }
+                        }
                     }
 
                     if tagLookup.count != originalTagCount {
@@ -3243,6 +3254,407 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         let saved = try await database.transaction { store in try store.saveBoardLocally(document) }
         if saved.pinnedOffline { await warmOfflinePins(saved.referencedAssetIDs) }
         return saved
+    }
+
+    // MARK: - Non-Destructive Video Clip Annotations
+
+    public func clipThumbnailURL(assetID: UUID, clipID: UUID) async -> URL? {
+        media.clipThumbnailURL(assetID: assetID, clipID: clipID)
+    }
+
+    public func upsertVideoClipAnnotation(
+        assetID: UUID,
+        input: VideoClipAnnotationInput,
+        thumbnailData: Data? = nil
+    ) async throws -> AssetRecord {
+        guard let current = try await database.asset(id: assetID) else {
+            throw DriveTransportError.fileNotFound(assetID.uuidString)
+        }
+        guard current.mediaKind == .video || current.hasAttachedVideoFile || current.mediaKind == .webBookmark else {
+            throw LibraryDatabaseError("仅支持为视频素材或视频书签添加片段标注。")
+        }
+
+        let existingClips = current.richMetadata?.videoClipAnnotations ?? []
+        let matchedExisting: VideoClipAnnotation? = {
+            guard let rawID = input.id?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawID.isEmpty,
+                  let parsed = UUID(uuidString: rawID) else { return nil }
+            return existingClips.first { $0.id.caseInsensitiveCompare(parsed.uuidString) == .orderedSame }
+        }()
+
+        let provisional = try VideoClipAnnotation.validated(
+            from: input,
+            existing: matchedExisting,
+            hasThumbnail: matchedExisting?.hasThumbnail ?? false
+        )
+
+        var finalHasThumb = matchedExisting?.hasThumbnail ?? false
+        if input.removeThumbnail {
+            try media.removeClipThumbnail(assetID: assetID, clipID: provisional.uuid)
+            finalHasThumb = false
+        } else if let thumbnailData, !thumbnailData.isEmpty {
+            _ = try media.writeClipThumbnail(assetID: assetID, clipID: provisional.uuid, imageData: thumbnailData)
+            finalHasThumb = true
+        }
+
+        var finalClip = provisional.clip
+        finalClip.hasThumbnail = finalHasThumb
+        let clipToSave = finalClip
+
+        return try await database.transaction { store in
+            guard var latest = try store.asset(id: assetID) else {
+                throw DriveTransportError.fileNotFound(assetID.uuidString)
+            }
+            var rich = latest.richMetadata ?? AssetRichMetadata()
+            var nextClips = rich.videoClipAnnotations
+            nextClips.removeAll { $0.id.caseInsensitiveCompare(clipToSave.id) == .orderedSame }
+            nextClips.append(clipToSave)
+            rich.videoClipAnnotations = VideoClipAnnotation.sortedCanonical(nextClips)
+            latest.richMetadata = rich
+            return try store.saveAssetLocally(latest)
+        }
+    }
+
+    public func deleteVideoClipAnnotation(assetID: UUID, clipID: UUID) async throws -> AssetRecord {
+        try media.removeClipThumbnail(assetID: assetID, clipID: clipID)
+        return try await database.transaction { store in
+            guard var latest = try store.asset(id: assetID) else {
+                throw DriveTransportError.fileNotFound(assetID.uuidString)
+            }
+            var rich = latest.richMetadata ?? AssetRichMetadata()
+            var nextClips = rich.videoClipAnnotations
+            nextClips.removeAll { $0.id.caseInsensitiveCompare(clipID.uuidString) == .orderedSame }
+            rich.videoClipAnnotations = VideoClipAnnotation.sortedCanonical(nextClips)
+            latest.richMetadata = rich
+            return try store.saveAssetLocally(latest)
+        }
+    }
+
+    // MARK: - In-Place Bookmark Video Binding & Reclaimable Temporary Video Cache
+
+    public func attachVideoFileToBookmark(
+        assetID: UUID,
+        fileURL: URL,
+        storagePolicy: VideoBookmarkStoragePolicy = .temporaryCache
+    ) async throws -> AssetRecord {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            throw DriveTransportError.fileNotFound(fileURL.lastPathComponent)
+        }
+        guard let existing = try await database.asset(id: assetID) else {
+            throw DriveTransportError.fileNotFound(assetID.uuidString)
+        }
+        guard existing.mediaKind == .webBookmark else {
+            throw LibraryDatabaseError("仅支持将下载视频原位绑定到网页或视频书签素材。")
+        }
+
+        let ext = fileURL.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let allowedVideoExts: Set<String> = ["mp4", "mov", "m4v", "webm", "mkv", "avi"]
+        let safeExt = allowedVideoExts.contains(ext) ? ext : "mp4"
+        let mime = MediaPipeline.mimeType(fileName: "video.\(safeExt)")
+        let digest = try MediaPipeline.digests(fileURL)
+
+        let probedMeta = await Self.probeVideoFileMetadata(at: fileURL)
+
+        // Preserve original cover if already present; generate fallback cover only if absent.
+        let hadExistingCover = media.thumbnailURL(for: assetID, tier: .grid520) != nil
+        var generatedCoverColors: [LabColor]? = nil
+        var generatedCoverSize: (width: Int, height: Int)? = nil
+        if !hadExistingCover, let frameImage = await Self.extractVideoFirstFrame(from: fileURL) {
+            let prepared = try? await Self.prepareCustomCoverOffActor(
+                imageData: frameImage,
+                asset: existing,
+                media: media
+            )
+            if let prepared {
+                generatedCoverColors = prepared.colors
+                generatedCoverSize = (prepared.width, prepared.height)
+            }
+        }
+
+        let rawStem = existing.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? ((existing.fileName as NSString).deletingPathExtension)
+            : existing.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanStem = rawStem
+            .components(separatedBy: CharacterSet(charactersIn: "/:\\?*\"<>|\n\r\t"))
+            .joined(separator: " ")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". ").union(.whitespacesAndNewlines))
+        let safeStem = String(cleanStem.prefix(96)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let newFileName = "\(safeStem.isEmpty ? "Video" : safeStem).\(safeExt)"
+
+        var stagedAsset = existing
+        stagedAsset.fileName = newFileName
+        stagedAsset.mimeType = mime
+        _ = try media.installOriginal(fileURL, for: stagedAsset, moveSource: false)
+        invalidateDedupFingerprint(for: assetID)
+
+        let syncCfg = await syncConfig()
+        let finalCoverColors = generatedCoverColors
+        let finalCoverSize = generatedCoverSize
+        let updated = try await database.transaction { store -> AssetRecord in
+            guard var latest = try store.asset(id: assetID) else {
+                throw DriveTransportError.fileNotFound(assetID.uuidString)
+            }
+            latest.fileName = newFileName
+            latest.mimeType = mime
+            latest.contentHash = digest.sha256
+            latest.fileSizeBytes = digest.bytes
+            latest.isLocalOriginalCached = true
+            latest.pinnedOffline = (storagePolicy == .pinOffline)
+            // Clear stale remote stub binding so cloud sync uploads/tracks the bound video cleanly.
+            latest.driveFileID = nil
+            if let dur = probedMeta.durationSeconds, dur > 0 {
+                latest.durationSeconds = dur
+            }
+            if let w = probedMeta.width, let h = probedMeta.height, w > 0, h > 0,
+               (latest.pixelWidth <= 0 || latest.pixelHeight <= 0) {
+                latest.pixelWidth = w
+                latest.pixelHeight = h
+            }
+            if let colors = finalCoverColors, !colors.isEmpty, latest.dominantColors.isEmpty {
+                latest.dominantColors = colors
+            }
+            if let size = finalCoverSize, latest.pixelWidth <= 0 || latest.pixelHeight <= 0 {
+                latest.pixelWidth = size.width
+                latest.pixelHeight = size.height
+            }
+            let saved = try store.saveAssetLocally(latest)
+            if !hadExistingCover, finalCoverColors != nil, syncCfg.syncThumbnails {
+                try store.markProjection("thumbnails", id: assetID)
+            }
+            try store.touchOriginal(assetID)
+            return saved
+        }
+        return updated
+    }
+
+    public func listDownloadedVideoCache() async throws -> [DownloadedVideoCacheItem] {
+        let allAssets = try await database.fetchAssets(matching: FilterCriteria(includeTrashed: false))
+        let protected = try await database.protectedAssetIDs()
+        var items: [DownloadedVideoCacheItem] = []
+
+        for asset in allAssets where asset.mediaKind == .webBookmark && asset.hasAttachedVideoFile {
+            guard let origURL = media.cachedOriginal(for: asset) else { continue }
+            let diskSize: Int64 = {
+                if let vals = try? origURL.resourceValues(forKeys: [.fileSizeKey]), let sz = vals.fileSize {
+                    return Int64(sz)
+                }
+                return max(Int64(0), asset.fileSizeBytes)
+            }()
+            let platformLabel: String = {
+                if let post = asset.richMetadata?.socialPost {
+                    return post.platform.displayName
+                }
+                if let domain = asset.sourceDomain, !domain.isEmpty {
+                    return domain
+                }
+                return "网页视频"
+            }()
+            items.append(DownloadedVideoCacheItem(
+                assetID: asset.id,
+                title: asset.title.isEmpty ? asset.fileName : asset.title,
+                platformLabel: platformLabel,
+                fileName: asset.fileName,
+                fileSizeBytes: diskSize,
+                durationSeconds: asset.durationSeconds ?? asset.richMetadata?.socialPost?.videoDurationSeconds,
+                pinnedOffline: asset.pinnedOffline || protected.contains(asset.id),
+                clipCount: asset.videoClipAnnotations.count,
+                sourceURL: asset.sourceURL
+            ))
+        }
+        return items.sorted { lhs, rhs in
+            if lhs.fileSizeBytes != rhs.fileSizeBytes { return lhs.fileSizeBytes > rhs.fileSizeBytes }
+            return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+        }
+    }
+
+    public func releaseBookmarkLocalVideos(
+        assetIDs: [UUID],
+        forcePinned: Bool = false
+    ) async throws -> ReleaseLocalVideoReport {
+        let uniqueIDs = Array(Set(assetIDs))
+        guard !uniqueIDs.isEmpty else {
+            let stats = await cacheStats()
+            return ReleaseLocalVideoReport(cacheStats: stats)
+        }
+
+        let protected = try await database.protectedAssetIDs()
+        var releasedIDs: [UUID] = []
+        var freedBytes: Int64 = 0
+        var skippedPinned = 0
+        var skippedUnsupported = 0
+        var revertedAssets: [AssetRecord] = []
+
+        for id in uniqueIDs {
+            guard var asset = try await database.asset(id: id),
+                  asset.mediaKind == .webBookmark,
+                  asset.hasAttachedVideoFile else {
+                skippedUnsupported += 1
+                continue
+            }
+            if !forcePinned && (asset.pinnedOffline || protected.contains(id)) {
+                skippedPinned += 1
+                continue
+            }
+            let freed = try media.revertBookmarkVideoOriginalToStub(for: &asset)
+            asset.driveFileID = nil
+            revertedAssets.append(asset)
+            releasedIDs.append(id)
+            freedBytes += freed
+            invalidateDedupFingerprint(for: id)
+        }
+
+        if !revertedAssets.isEmpty {
+            let toSave = revertedAssets
+            try await database.transaction { store in
+                for item in toSave {
+                    _ = try store.saveAssetLocally(item, projectLocation: true)
+                }
+            }
+        }
+
+        let stats = await cacheStats()
+        return ReleaseLocalVideoReport(
+            releasedAssetIDs: releasedIDs,
+            freedBytes: freedBytes,
+            skippedPinnedCount: skippedPinned,
+            skippedUnsupportedCount: skippedUnsupported,
+            cacheStats: stats
+        )
+    }
+
+    public func releaseAllDownloadedVideoCache(includePinned: Bool = false) async throws -> ReleaseLocalVideoReport {
+        let cached = try await listDownloadedVideoCache()
+        return try await releaseBookmarkLocalVideos(
+            assetIDs: cached.map(\.assetID),
+            forcePinned: includePinned
+        )
+    }
+
+    // MARK: - Video Platform Auth, Managed Toolchain & High-Res Download Probing
+
+    public func videoAuthStatuses() async -> [VideoPlatformAccountStatus] {
+        VideoAuthVaultStore(keychain: intelligence.keychain).allStatuses()
+    }
+
+    public func saveVideoPlatformSession(
+        platform: VideoAuthPlatform,
+        cookies: [VideoCookieEntry]
+    ) async throws -> VideoPlatformAccountStatus {
+        let store = VideoAuthVaultStore(keychain: intelligence.keychain)
+        if platform == .bilibili {
+            let profile = await VideoAuthVaultStore.probeBilibiliAccountProfile(cookies: cookies)
+            return try store.saveSession(
+                platform: platform,
+                cookies: cookies,
+                displayName: profile.displayName ?? "Bilibili 账号",
+                avatarURL: profile.avatarURL,
+                isVIP: profile.isVIP,
+                vipLabel: profile.vipLabel
+            )
+        }
+        return try store.saveSession(
+            platform: platform,
+            cookies: cookies,
+            displayName: "\(platform.displayName) 已登录"
+        )
+    }
+
+    public func signOutVideoPlatform(_ platform: VideoAuthPlatform) async throws -> VideoPlatformAccountStatus {
+        let store = VideoAuthVaultStore(keychain: intelligence.keychain)
+        try store.signOut(platform: platform)
+        return .signedOut(platform)
+    }
+
+    public func probeVideoToolchain() async -> VideoDownloadToolchainStatus {
+        VideoToolchainManager.probeToolchain()
+    }
+
+    public func installVideoToolchain(
+        installYtDlp: Bool = true,
+        installFFmpeg: Bool = true
+    ) async throws -> VideoToolsInstallResult {
+        try await VideoToolchainManager.installToolchain(
+            installYtDlp: installYtDlp,
+            installFFmpeg: installFFmpeg
+        )
+    }
+
+    public func probeBookmarkVideoDownloadOptions(assetID: UUID) async throws -> VideoDownloadProbeResult {
+        guard let asset = try await database.asset(id: assetID) else {
+            throw DriveTransportError.fileNotFound(assetID.uuidString)
+        }
+        return await VideoDownloadProber.probeDownloadOptions(
+            for: asset,
+            authStore: VideoAuthVaultStore(keychain: intelligence.keychain),
+            stagingDir: media.staging
+        )
+    }
+
+    public func downloadAndBindBookmarkVideo(
+        assetID: UUID,
+        option: VideoQualityOption?,
+        storagePolicy: VideoBookmarkStoragePolicy = .temporaryCache
+    ) async throws -> AssetRecord {
+        guard let asset = try await database.asset(id: assetID) else {
+            throw DriveTransportError.fileNotFound(assetID.uuidString)
+        }
+        let tempDir = media.staging.appending(path: "video-dl-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let downloadedURL = try await VideoDownloadProber.downloadVideo(
+            for: asset,
+            option: option,
+            to: tempDir,
+            authStore: VideoAuthVaultStore(keychain: intelligence.keychain),
+            stagingDir: media.staging
+        )
+        return try await attachVideoFileToBookmark(
+            assetID: assetID,
+            fileURL: downloadedURL,
+            storagePolicy: storagePolicy
+        )
+    }
+
+    @concurrent
+    private static func probeVideoFileMetadata(at url: URL) async -> (durationSeconds: Double?, width: Int?, height: Int?) {
+        let avAsset = AVURLAsset(url: url)
+        var dur: Double? = nil
+        if let cmDur = try? await avAsset.load(.duration) {
+            let secs = CMTimeGetSeconds(cmDur)
+            if secs.isFinite && secs > 0 { dur = secs }
+        }
+        var width: Int? = nil
+        var height: Int? = nil
+        if let tracks = try? await avAsset.loadTracks(withMediaType: .video), let track = tracks.first {
+            if let natural = try? await track.load(.naturalSize),
+               let transform = try? await track.load(.preferredTransform) {
+                let rect = CGRect(origin: .zero, size: natural).applying(transform)
+                let w = Int(abs(rect.width).rounded())
+                let h = Int(abs(rect.height).rounded())
+                if w > 0, h > 0 { width = w; height = h }
+            }
+        }
+        return (dur, width, height)
+    }
+
+    @concurrent
+    private static func extractVideoFirstFrame(from url: URL) async -> Data? {
+        let avAsset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: avAsset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 1_600, height: 1_600)
+        let target = CMTime(seconds: 1.0, preferredTimescale: 600)
+        let cgImage: CGImage?
+        if let pair = try? await generator.image(at: target) {
+            cgImage = pair.image
+        } else if let pair = try? await generator.image(at: .zero) {
+            cgImage = pair.image
+        } else {
+            cgImage = nil
+        }
+        guard let cgImage else { return nil }
+        return MediaArtwork.encode(cgImage, type: .jpeg)
     }
 
     public func deleteBoard(id: UUID) async throws {

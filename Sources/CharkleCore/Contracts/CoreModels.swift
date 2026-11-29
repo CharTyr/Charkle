@@ -784,6 +784,212 @@ public struct WebPageRichMetadata: Codable, Hashable, Sendable {
     }
 }
 
+/// Non-destructive time-range clip annotation attached to a local video or downloaded video bookmark.
+/// Synced losslessly via `AssetRichMetadata.videoClipAnnotations` (`/.charkle/ops/*.jsonl`),
+/// while optional keyframe thumbnails (`<= 480px` JPEG) stay strictly local under `ClipThumbnails/<ASSET_UUID>/<CLIP_UUID>.jpg`.
+public struct VideoClipAnnotation: Codable, Hashable, Identifiable, Sendable {
+    public var id: String
+    public var startSeconds: Double
+    public var endSeconds: Double
+    public var title: String?
+    public var note: String
+    public var colorHex: String?
+    public var hasThumbnail: Bool
+    public var createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        id: String = UUID().uuidString,
+        startSeconds: Double,
+        endSeconds: Double,
+        title: String? = nil,
+        note: String = "",
+        colorHex: String? = nil,
+        hasThumbnail: Bool = false,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id.uppercased()
+        self.startSeconds = max(0, startSeconds)
+        self.endSeconds = max(self.startSeconds, endSeconds)
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = (trimmedTitle?.isEmpty == false) ? trimmedTitle : nil
+        self.note = note
+        self.colorHex = colorHex
+        self.hasThumbnail = hasThumbnail
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, startSeconds, endSeconds, title, note, colorHex, hasThumbnail, createdAt, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawID = try c.decode(String.self, forKey: .id)
+        id = UUID(uuidString: rawID)?.uuidString ?? rawID.uppercased()
+        let rawStart = try c.decode(Double.self, forKey: .startSeconds)
+        let rawEnd = try c.decode(Double.self, forKey: .endSeconds)
+        startSeconds = rawStart.isFinite ? max(0, rawStart) : 0
+        endSeconds = rawEnd.isFinite ? max(startSeconds, rawEnd) : startSeconds
+        let decodedTitle = try c.decodeIfPresent(String.self, forKey: .title)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        title = (decodedTitle?.isEmpty == false) ? decodedTitle : nil
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        colorHex = try c.decodeIfPresent(String.self, forKey: .colorHex)
+        hasThumbnail = try c.decodeIfPresent(Bool.self, forKey: .hasThumbnail) ?? false
+        let now = Date()
+        let created = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? now
+        createdAt = created
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? created
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(startSeconds, forKey: .startSeconds)
+        try c.encode(endSeconds, forKey: .endSeconds)
+        try c.encodeIfPresent(title, forKey: .title)
+        try c.encode(note, forKey: .note)
+        try c.encodeIfPresent(colorHex, forKey: .colorHex)
+        try c.encode(hasThumbnail, forKey: .hasThumbnail)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(updatedAt, forKey: .updatedAt)
+    }
+
+    public var durationSeconds: Double {
+        max(0, endSeconds - startSeconds)
+    }
+
+    /// Canonical ascending sort order: `(startSeconds, endSeconds, createdAt, id)`.
+    public static func sortedCanonical(_ clips: [VideoClipAnnotation]) -> [VideoClipAnnotation] {
+        clips.sorted { lhs, rhs in
+            if lhs.startSeconds != rhs.startSeconds { return lhs.startSeconds < rhs.startSeconds }
+            if lhs.endSeconds != rhs.endSeconds { return lhs.endSeconds < rhs.endSeconds }
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+            return lhs.id < rhs.id
+        }
+    }
+
+    /// Validates and normalizes an optional `#RRGGBB` hex string; returns `nil` when empty/omitted.
+    public static func normalizedColorHex(_ raw: String?) throws -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let hexBody = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
+        guard hexBody.count == 6,
+              hexBody.utf8.allSatisfy({
+                  (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+              }) else {
+            throw LibraryDatabaseError("片段颜色标签必须为 #RRGGBB 十六进制色值。")
+        }
+        return "#" + hexBody.uppercased()
+    }
+
+    /// Validates a `VideoClipAnnotationInput` and builds a canonical `VideoClipAnnotation`.
+    public static func validated(
+        from input: VideoClipAnnotationInput,
+        existing: VideoClipAnnotation? = nil,
+        hasThumbnail: Bool,
+        now: Date = Date()
+    ) throws -> (clip: VideoClipAnnotation, uuid: UUID) {
+        guard input.startSeconds.isFinite, input.endSeconds.isFinite,
+              input.startSeconds >= 0, input.endSeconds >= input.startSeconds else {
+            throw LibraryDatabaseError("片段起止时间无效（需满足 0 ≤ 开始时间 ≤ 结束时间）。")
+        }
+        let trimmedTitle = input.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedTitle = (trimmedTitle?.isEmpty == false) ? trimmedTitle : nil
+        let trimmedNote = input.note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normalizedTitle != nil || !trimmedNote.isEmpty else {
+            throw LibraryDatabaseError("片段标题与备注不能同时为空。")
+        }
+        let normalizedColor = try normalizedColorHex(input.colorHex)
+
+        let clipUUID: UUID
+        if let rawID = input.id?.trimmingCharacters(in: .whitespacesAndNewlines), !rawID.isEmpty {
+            guard let parsed = UUID(uuidString: rawID) else {
+                throw LibraryDatabaseError("片段 ID 格式无效，必须为标准 UUID。")
+            }
+            clipUUID = parsed
+        } else if let existing, let existingUUID = UUID(uuidString: existing.id) {
+            clipUUID = existingUUID
+        } else {
+            clipUUID = UUID()
+        }
+
+        let clip = VideoClipAnnotation(
+            id: clipUUID.uuidString,
+            startSeconds: input.startSeconds,
+            endSeconds: input.endSeconds,
+            title: normalizedTitle,
+            note: trimmedNote,
+            colorHex: normalizedColor,
+            hasThumbnail: hasThumbnail,
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now
+        )
+        return (clip, clipUUID)
+    }
+
+    /// Merges incoming clips onto `existing`, deduplicating by UUID or near-identical range+note,
+    /// stripping `hasThumbnail` on imported copies so missing cross-asset local files are never requested.
+    public static func merged(
+        existing: [VideoClipAnnotation],
+        incoming: [VideoClipAnnotation]
+    ) -> [VideoClipAnnotation] {
+        guard !incoming.isEmpty else { return sortedCanonical(existing) }
+        var result = existing
+        for candidate in incoming {
+            let normNote = candidate.note.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normTitle = candidate.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let isDup = result.contains { cur in
+                if cur.id.caseInsensitiveCompare(candidate.id) == .orderedSame { return true }
+                let nearRange = abs(cur.startSeconds - candidate.startSeconds) < 0.05
+                    && abs(cur.endSeconds - candidate.endSeconds) < 0.05
+                guard nearRange else { return false }
+                let curNote = cur.note.trimmingCharacters(in: .whitespacesAndNewlines)
+                let curTitle = cur.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return curNote == normNote && curTitle == normTitle
+            }
+            if !isDup {
+                var copy = candidate
+                copy.hasThumbnail = false
+                result.append(copy)
+            }
+        }
+        return sortedCanonical(result)
+    }
+}
+
+/// Input payload for creating or updating a video clip annotation on an asset.
+public struct VideoClipAnnotationInput: Codable, Hashable, Sendable {
+    public var id: String?
+    public var startSeconds: Double
+    public var endSeconds: Double
+    public var title: String?
+    public var note: String
+    public var colorHex: String?
+    public var removeThumbnail: Bool
+
+    public init(
+        id: String? = nil,
+        startSeconds: Double,
+        endSeconds: Double,
+        title: String? = nil,
+        note: String = "",
+        colorHex: String? = nil,
+        removeThumbnail: Bool = false
+    ) {
+        self.id = id
+        self.startSeconds = startSeconds
+        self.endSeconds = endSeconds
+        self.title = title
+        self.note = note
+        self.colorHex = colorHex
+        self.removeThumbnail = removeThumbnail
+    }
+}
+
 public struct AssetRichMetadata: Codable, Hashable, Sendable {
     private final class Storage: Hashable, Sendable {
         static let empty = Storage(
@@ -796,7 +1002,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
             isMarkdown: false,
             model3DFormat: nil,
             versionStack: nil,
-            document: nil
+            document: nil,
+            videoClipAnnotations: []
         )
 
         let githubRepo: ImmutableMetadataBox<GitHubRepoMetadata>?
@@ -809,6 +1016,7 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
         let model3DFormat: String?
         let versionStack: ImmutableMetadataBox<AssetVersionStackMetadata>?
         let document: ImmutableMetadataBox<DocumentRichMetadata>?
+        let videoClipAnnotations: [VideoClipAnnotation]
 
         init(
             githubRepo: ImmutableMetadataBox<GitHubRepoMetadata>?,
@@ -820,7 +1028,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
             isMarkdown: Bool,
             model3DFormat: String?,
             versionStack: ImmutableMetadataBox<AssetVersionStackMetadata>?,
-            document: ImmutableMetadataBox<DocumentRichMetadata>?
+            document: ImmutableMetadataBox<DocumentRichMetadata>?,
+            videoClipAnnotations: [VideoClipAnnotation]
         ) {
             self.githubRepo = githubRepo
             self.socialPost = socialPost
@@ -832,6 +1041,7 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
             self.model3DFormat = model3DFormat
             self.versionStack = versionStack
             self.document = document
+            self.videoClipAnnotations = videoClipAnnotations
         }
 
         static func == (lhs: Storage, rhs: Storage) -> Bool {
@@ -846,6 +1056,7 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 && lhs.aiGeneration == rhs.aiGeneration
                 && lhs.versionStack == rhs.versionStack
                 && lhs.document == rhs.document
+                && lhs.videoClipAnnotations == rhs.videoClipAnnotations
         }
 
         func hash(into hasher: inout Hasher) {
@@ -859,6 +1070,7 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
             hasher.combine(model3DFormat)
             hasher.combine(versionStack)
             hasher.combine(document)
+            hasher.combine(videoClipAnnotations)
         }
     }
 
@@ -873,6 +1085,7 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
         case model3DFormat
         case versionStack
         case document
+        case videoClipAnnotations
     }
 
     private var storage: Storage
@@ -890,7 +1103,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 isMarkdown: storage.isMarkdown,
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
-                document: storage.document
+                document: storage.document,
+                videoClipAnnotations: storage.videoClipAnnotations
             )
         }
     }
@@ -908,7 +1122,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 isMarkdown: storage.isMarkdown,
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
-                document: storage.document
+                document: storage.document,
+                videoClipAnnotations: storage.videoClipAnnotations
             )
         }
     }
@@ -926,7 +1141,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 isMarkdown: storage.isMarkdown,
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
-                document: storage.document
+                document: storage.document,
+                videoClipAnnotations: storage.videoClipAnnotations
             )
         }
     }
@@ -944,7 +1160,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 isMarkdown: storage.isMarkdown,
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
-                document: storage.document
+                document: storage.document,
+                videoClipAnnotations: storage.videoClipAnnotations
             )
         }
     }
@@ -962,7 +1179,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 isMarkdown: storage.isMarkdown,
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
-                document: storage.document
+                document: storage.document,
+                videoClipAnnotations: storage.videoClipAnnotations
             )
         }
     }
@@ -980,7 +1198,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 isMarkdown: storage.isMarkdown,
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
-                document: storage.document
+                document: storage.document,
+                videoClipAnnotations: storage.videoClipAnnotations
             )
         }
     }
@@ -998,7 +1217,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 isMarkdown: newValue,
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
-                document: storage.document
+                document: storage.document,
+                videoClipAnnotations: storage.videoClipAnnotations
             )
         }
     }
@@ -1016,7 +1236,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 isMarkdown: storage.isMarkdown,
                 model3DFormat: newValue,
                 versionStack: storage.versionStack,
-                document: storage.document
+                document: storage.document,
+                videoClipAnnotations: storage.videoClipAnnotations
             )
         }
     }
@@ -1034,7 +1255,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 isMarkdown: storage.isMarkdown,
                 model3DFormat: storage.model3DFormat,
                 versionStack: newValue.map(ImmutableMetadataBox.init),
-                document: storage.document
+                document: storage.document,
+                videoClipAnnotations: storage.videoClipAnnotations
             )
         }
     }
@@ -1052,7 +1274,27 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 isMarkdown: storage.isMarkdown,
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
-                document: newValue.map(ImmutableMetadataBox.init)
+                document: newValue.map(ImmutableMetadataBox.init),
+                videoClipAnnotations: storage.videoClipAnnotations
+            )
+        }
+    }
+
+    public var videoClipAnnotations: [VideoClipAnnotation] {
+        get { storage.videoClipAnnotations }
+        set {
+            storage = Storage(
+                githubRepo: storage.githubRepo,
+                socialPost: storage.socialPost,
+                webPage: storage.webPage,
+                photoExif: storage.photoExif,
+                aiGeneration: storage.aiGeneration,
+                textExcerpt: storage.textExcerpt,
+                isMarkdown: storage.isMarkdown,
+                model3DFormat: storage.model3DFormat,
+                versionStack: storage.versionStack,
+                document: storage.document,
+                videoClipAnnotations: VideoClipAnnotation.sortedCanonical(newValue)
             )
         }
     }
@@ -1067,10 +1309,13 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
         isMarkdown: Bool = false,
         model3DFormat: String? = nil,
         versionStack: AssetVersionStackMetadata? = nil,
-        document: DocumentRichMetadata? = nil
+        document: DocumentRichMetadata? = nil,
+        videoClipAnnotations: [VideoClipAnnotation] = []
     ) {
+        let sortedClips = VideoClipAnnotation.sortedCanonical(videoClipAnnotations)
         if githubRepo == nil, socialPost == nil, webPage == nil, photoExif == nil, aiGeneration == nil,
-           textExcerpt == nil, !isMarkdown, model3DFormat == nil, versionStack == nil, document == nil {
+           textExcerpt == nil, !isMarkdown, model3DFormat == nil, versionStack == nil, document == nil,
+           sortedClips.isEmpty {
             self.storage = .empty
         } else {
             self.storage = Storage(
@@ -1083,7 +1328,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 isMarkdown: isMarkdown,
                 model3DFormat: model3DFormat,
                 versionStack: versionStack.map(ImmutableMetadataBox.init),
-                document: document.map(ImmutableMetadataBox.init)
+                document: document.map(ImmutableMetadataBox.init),
+                videoClipAnnotations: sortedClips
             )
         }
     }
@@ -1100,6 +1346,7 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
         let model3DFormat = try container.decodeIfPresent(String.self, forKey: .model3DFormat)
         let versionStack = try container.decodeIfPresent(AssetVersionStackMetadata.self, forKey: .versionStack)
         let document = try container.decodeIfPresent(DocumentRichMetadata.self, forKey: .document)
+        let videoClipAnnotations = try container.decodeIfPresent([VideoClipAnnotation].self, forKey: .videoClipAnnotations) ?? []
         self.init(
             githubRepo: githubRepo,
             socialPost: socialPost,
@@ -1110,7 +1357,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
             isMarkdown: isMarkdown,
             model3DFormat: model3DFormat,
             versionStack: versionStack,
-            document: document
+            document: document,
+            videoClipAnnotations: videoClipAnnotations
         )
     }
 
@@ -1126,6 +1374,9 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
         try container.encodeIfPresent(storage.model3DFormat, forKey: .model3DFormat)
         try container.encodeIfPresent(storage.versionStack?.value, forKey: .versionStack)
         try container.encodeIfPresent(storage.document?.value, forKey: .document)
+        if !storage.videoClipAnnotations.isEmpty {
+            try container.encode(storage.videoClipAnnotations, forKey: .videoClipAnnotations)
+        }
     }
 }
 
@@ -1320,6 +1571,32 @@ public struct AssetRecord: Codable, Hashable, Identifiable, Sendable {
 
     public var isSocialPost: Bool {
         richMetadata?.socialPost != nil
+    }
+
+    private static let videoFileExtensions: Set<String> = [
+        "mp4", "mov", "m4v", "webm", "mkv", "avi"
+    ]
+
+    /// True when this asset's attached file is a video (`video/*` MIME or common video extension).
+    public var hasAttachedVideoFile: Bool {
+        if mimeType.lowercased().hasPrefix("video/") { return true }
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        return Self.videoFileExtensions.contains(ext)
+    }
+
+    /// True when this asset currently has a locally cached video file on disk.
+    public var hasLocalVideoOriginal: Bool {
+        isLocalOriginalCached && hasAttachedVideoFile
+    }
+
+    /// True when a `webBookmark` asset has an in-place bound video file (cached locally or recoverable from cloud).
+    public var hasPlayableBoundVideo: Bool {
+        mediaKind == .webBookmark && hasAttachedVideoFile && (isLocalOriginalCached || driveFileID != nil)
+    }
+
+    /// Non-destructive video clip annotations attached to this asset.
+    public var videoClipAnnotations: [VideoClipAnnotation] {
+        richMetadata?.videoClipAnnotations ?? []
     }
 
     /// Unified list of extractable media attachments across social posts, YouTube/Bilibili videos,
@@ -1933,6 +2210,7 @@ public struct SmartFolderRule: Codable, Hashable, Sendable {
     private static func matchesDescriptionTokens(_ trimmedQuery: String, in asset: AssetRecord) -> Bool {
         let repo = asset.richMetadata?.githubRepo
         let post = asset.richMetadata?.socialPost
+        let clips = asset.richMetadata?.videoClipAnnotations ?? []
         func assetContains(_ token: Substring) -> Bool {
             fieldContainsCaseInsensitive(asset.title, token: token)
                 || fieldContainsCaseInsensitive(asset.notes, token: token)
@@ -1942,6 +2220,10 @@ public struct SmartFolderRule: Codable, Hashable, Sendable {
                 || fieldContainsCaseInsensitive(repo?.description, token: token)
                 || fieldContainsCaseInsensitive(post?.authorName, token: token)
                 || fieldContainsCaseInsensitive(post?.bodyText, token: token)
+                || clips.contains {
+                    fieldContainsCaseInsensitive($0.title, token: token)
+                        || fieldContainsCaseInsensitive($0.note, token: token)
+                }
         }
         if !trimmedQuery.contains(where: \.isWhitespace) {
             return assetContains(trimmedQuery[...])

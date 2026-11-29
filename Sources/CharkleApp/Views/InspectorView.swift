@@ -554,7 +554,12 @@ public struct InspectorView: View {
         case .colorsAndTags:
             singleAssetColorsAndTagsSection(asset, visibleSections: visibleSections, showsTopDivider: showsTopDivider)
         case .notesAndOCR:
-            singleAssetNotesAndOCRSection(asset, visibleSections: visibleSections, showsTopDivider: showsTopDivider)
+            VStack(alignment: .leading, spacing: 0) {
+                singleAssetNotesAndOCRSection(asset, visibleSections: visibleSections, showsTopDivider: showsTopDivider)
+                if !asset.videoClipAnnotations.isEmpty {
+                    singleAssetVideoClipsSummarySection(asset)
+                }
+            }
         case .aiGeneration:
             if let aiGen = resolvedMeta.aiGeneration, !aiGen.isEmpty {
                 aiGenerationInspectorSection(aiGen, visibleSections: visibleSections, showsTopDivider: showsTopDivider)
@@ -681,37 +686,67 @@ public struct InspectorView: View {
                         Spacer()
 
                         if !asset.isTrashed {
-                            Button {
-                                let nextPinned = !asset.pinnedOffline
-                                Task {
-                                    await library.togglePinOffline(ids: [asset.id], pinned: nextPinned)
-                                    coordinator.showToast(
-                                        nextPinned ? "已保留在本地" : "已取消本地保留",
-                                        icon: nextPinned ? "arrow.down.circle.fill" : "icloud"
+                            HStack(spacing: 6) {
+                                if asset.mediaKind == .webBookmark && asset.hasLocalVideoOriginal {
+                                    Button {
+                                        let id = asset.id
+                                        Task {
+                                            if let report = await library.releaseBookmarkLocalVideos(assetIDs: [id], forcePinned: true),
+                                               report.releasedCount > 0 {
+                                                coordinator.showToast("已释放本地视频缓存", icon: "icloud")
+                                            }
+                                        }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "icloud.and.arrow.up")
+                                                .font(.system(size: 11))
+                                            Text("释放视频")
+                                                .font(CharkleTheme.text(.caption, weight: .medium))
+                                        }
+                                        .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
+                                        .padding(.horizontal, 8)
+                                        .frame(height: 24)
+                                        .background(
+                                            CharkleTheme.inspectorFieldSurface(for: colorScheme),
+                                            in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+                                        )
+                                    }
+                                    .buttonStyle(CharkleTactileButtonStyle())
+                                    .charkleTooltip("释放本地视频文件并还原为在线书签", group: "inspector-preview", edge: .top)
+                                }
+
+                                Button {
+                                    let nextPinned = !asset.pinnedOffline
+                                    Task {
+                                        await library.togglePinOffline(ids: [asset.id], pinned: nextPinned)
+                                        coordinator.showToast(
+                                            nextPinned ? "已保留在本地" : "已取消本地保留",
+                                            icon: nextPinned ? "arrow.down.circle.fill" : "icloud"
+                                        )
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "arrow.down.circle")
+                                            .symbolVariant(asset.pinnedOffline ? .fill : .none)
+                                            .font(.system(size: 11))
+                                        Text(asset.pinnedOffline ? "已保留本地" : "保留本地")
+                                            .font(CharkleTheme.text(.caption, weight: .medium))
+                                    }
+                                    .foregroundStyle(asset.pinnedOffline ? accentColor : CharkleTheme.secondaryInk(for: colorScheme))
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 24)
+                                    .background(
+                                        asset.pinnedOffline ? accentSoft : CharkleTheme.inspectorFieldSurface(for: colorScheme),
+                                        in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
                                     )
                                 }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "arrow.down.circle")
-                                        .symbolVariant(asset.pinnedOffline ? .fill : .none)
-                                        .font(.system(size: 11))
-                                    Text(asset.pinnedOffline ? "已保留本地" : "保留本地")
-                                        .font(CharkleTheme.text(.caption, weight: .medium))
-                                }
-                                .foregroundStyle(asset.pinnedOffline ? accentColor : CharkleTheme.secondaryInk(for: colorScheme))
-                                .padding(.horizontal, 8)
-                                .frame(height: 24)
-                                .background(
-                                    asset.pinnedOffline ? accentSoft : CharkleTheme.inspectorFieldSurface(for: colorScheme),
-                                    in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+                                .buttonStyle(CharkleTactileButtonStyle())
+                                .charkleTooltip(
+                                    asset.pinnedOffline ? "取消本地保留" : "保留在本地",
+                                    group: "inspector-preview",
+                                    edge: .top
                                 )
                             }
-                            .buttonStyle(CharkleTactileButtonStyle())
-                            .charkleTooltip(
-                                asset.pinnedOffline ? "取消本地保留" : "保留在本地",
-                                group: "inspector-preview",
-                                edge: .top
-                            )
                         }
                     }
                 }
@@ -1494,6 +1529,83 @@ public struct InspectorView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .buttonStyle(.charkle(isVideoLike ? .accent : .standard, size: .xs, fullWidth: true))
+                }
+            }
+        }
+    }
+
+    private func singleAssetVideoClipsSummarySection(_ asset: AssetRecord) -> some View {
+        let clips = asset.videoClipAnnotations
+        return CharkleInspectorSection(
+            "视频片段",
+            systemImage: nil,
+            showsTopDivider: true
+        ) {
+            Text("\(clips.count) 段")
+                .font(CharkleTheme.text(.caption, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(.tertiary)
+        } content: {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(clips) { clip in
+                    let rowShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+                    Button {
+                        if isQuickLookHosted && coordinator.quickLookAssetID == asset.id {
+                            coordinator.requestQuickLookSeek(
+                                assetID: asset.id,
+                                seconds: clip.startSeconds,
+                                autoPlay: true
+                            )
+                        } else {
+                            let playlist = library.assets.map(\.id)
+                            coordinator.openQuickLook(
+                                assetID: asset.id,
+                                playlist: playlist.contains(asset.id) ? playlist : [asset.id],
+                                seekToSeconds: clip.startSeconds,
+                                autoPlayOnSeek: true
+                            )
+                        }
+                    } label: {
+                        HStack(alignment: .top, spacing: 8) {
+                            RoundedRectangle(cornerRadius: CharkleTheme.Radius.xs, style: .continuous)
+                                .fill(Color(charkleHex: clip.colorHex ?? "#3B82F6"))
+                                .frame(width: 3, height: 28)
+                                .padding(.top, 2)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text("\(VideoClipAnnotationPanel.formatTimestamp(clip.startSeconds))–\(VideoClipAnnotationPanel.formatTimestamp(clip.endSeconds))")
+                                        .font(CharkleTheme.text(.caption, weight: .semibold, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(accentColor)
+                                    if let title = clip.title, !title.isEmpty {
+                                        Text(title)
+                                            .font(CharkleTheme.text(.caption, weight: .semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                if !clip.note.isEmpty {
+                                    Text(clip.note)
+                                        .font(CharkleTheme.text(.caption))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            Image(systemName: "play.circle")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 2)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(CharkleTheme.inspectorFieldSurface(for: colorScheme), in: rowShape)
+                        .contentShape(rowShape)
+                    }
+                    .buttonStyle(.plain)
+                    .charkleTooltip("点击定位播放该片段", group: "inspector-clips", edge: .leading)
                 }
             }
         }

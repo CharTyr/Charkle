@@ -19,6 +19,8 @@ public struct LibrarySettingsPane: View {
     @State private var wizardAction: LocationWizardAction = .migrate
     @State private var draftTargetConfig: DriveSyncConfig = DriveSyncConfig()
     @State private var migrationWebDAVPassword: String = ""
+    @State private var showDownloadedVideosList: Bool = false
+    @State private var activeVideoLoginPlatform: VideoAuthPlatform? = nil
 
     private enum LocationWizardAction: String, CaseIterable {
         case migrate
@@ -241,16 +243,171 @@ public struct LibrarySettingsPane: View {
                     .fixedSize()
                     .disabled(syncAndAI.isBusy)
                 }
+
+                SettingsCardDivider()
+
+                SettingsRow(
+                    title: "已下载视频缓存",
+                    subtitle: downloadedVideoCacheSubtitle(stats)
+                ) {
+                    Button("释放可回收视频") {
+                        Task { _ = await syncAndAI.releaseAllDownloadedVideoCache(includePinned: false) }
+                    }
+                    .buttonStyle(SettingsSecondaryButtonStyle())
+                    .fixedSize()
+                    .disabled(syncAndAI.isBusy || stats.reclaimableVideoCount == 0)
+                }
+
+                if !syncAndAI.downloadedVideoCacheItems.isEmpty {
+                    SettingsCardDivider()
+
+                    CharkleDisclosureGroup(isExpanded: $showDownloadedVideosList) {
+                        VStack(spacing: 6) {
+                            ForEach(syncAndAI.downloadedVideoCacheItems) { item in
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title)
+                                            .font(CharkleTheme.text(.caption, weight: .medium))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        HStack(spacing: 6) {
+                                            Text(ByteCountFormatter.string(fromByteCount: item.fileSizeBytes, countStyle: .file))
+                                                .font(CharkleTheme.text(.caption))
+                                                .monospacedDigit()
+                                                .foregroundStyle(.secondary)
+                                            Text(item.pinnedOffline ? "离线保留" : "临时缓存")
+                                                .font(CharkleTheme.text(.caption, weight: .medium))
+                                                .foregroundStyle(
+                                                    item.pinnedOffline
+                                                        ? SettingsPalette.positiveInk(for: colorScheme)
+                                                        : .secondary
+                                                )
+                                        }
+                                    }
+                                    Spacer(minLength: 8)
+                                    Button("释放") {
+                                        Task {
+                                            _ = await syncAndAI.releaseBookmarkLocalVideos(
+                                                assetIDs: [item.assetID],
+                                                forcePinned: true
+                                            )
+                                        }
+                                    }
+                                    .buttonStyle(SettingsSecondaryButtonStyle())
+                                    .fixedSize()
+                                    .disabled(syncAndAI.isBusy)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    SettingsPalette.subtleFill(for: colorScheme),
+                                    in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+                                )
+                            }
+                        }
+                        .padding(.top, 6)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text("查看已下载视频列表")
+                                .font(CharkleTheme.text(.body, weight: .medium))
+                            Spacer()
+                            Text("\(syncAndAI.downloadedVideoCacheItems.count) 项")
+                                .font(CharkleTheme.text(.caption))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                }
+            }
+
+            SettingsSection("视频平台账号与工具链") {
+                ForEach(Array(VideoAuthPlatform.allCases.enumerated()), id: \.element.id) { idx, platform in
+                    if idx > 0 {
+                        SettingsCardDivider()
+                    }
+                    let status = syncAndAI.videoAuthStatuses.first(where: { $0.platform == platform })
+                        ?? VideoPlatformAccountStatus(platform: platform)
+                    SettingsRow(
+                        title: platform.displayName,
+                        subtitle: videoAccountSubtitle(status),
+                        subtitleColor: status.signedIn ? SettingsPalette.positiveInk(for: colorScheme) : .secondary
+                    ) {
+                        HStack(spacing: 8) {
+                            if status.signedIn {
+                                Button("退出") {
+                                    Task { _ = await syncAndAI.signOutVideoPlatform(platform) }
+                                }
+                                .buttonStyle(SettingsSecondaryButtonStyle())
+                                .fixedSize()
+                                .disabled(syncAndAI.isBusy)
+                            }
+                            Button(status.signedIn ? "重新登录…" : "登录…") {
+                                activeVideoLoginPlatform = platform
+                            }
+                            .buttonStyle(SettingsPrimaryButtonStyle())
+                            .fixedSize()
+                            .disabled(syncAndAI.isBusy)
+                        }
+                    }
+                }
+
+                SettingsCardDivider()
+
+                SettingsRow(
+                    title: "高清下载工具链",
+                    subtitle: videoToolchainSubtitle(syncAndAI.videoToolchainStatus),
+                    subtitleColor: syncAndAI.videoToolchainStatus.readyForHighRes
+                        ? SettingsPalette.positiveInk(for: colorScheme)
+                        : .secondary
+                ) {
+                    HStack(spacing: 8) {
+                        Button("检测") {
+                            Task { await syncAndAI.probeVideoToolchain() }
+                        }
+                        .buttonStyle(SettingsSecondaryButtonStyle())
+                        .fixedSize()
+                        .disabled(syncAndAI.isBusy)
+
+                        Button {
+                            let needYt = !syncAndAI.videoToolchainStatus.ytDlpInstalled
+                            let needFF = !syncAndAI.videoToolchainStatus.ffmpegInstalled
+                            Task {
+                                _ = await syncAndAI.installVideoToolchain(
+                                    installYtDlp: needYt || !needFF,
+                                    installFFmpeg: needFF || !needYt
+                                )
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if syncAndAI.isInstallingVideoToolchain {
+                                    ProgressView().controlSize(.mini)
+                                }
+                                Text(syncAndAI.videoToolchainStatus.readyForHighRes ? "更新校验" : "安装工具链")
+                            }
+                        }
+                        .buttonStyle(SettingsPrimaryButtonStyle())
+                        .fixedSize()
+                        .disabled(syncAndAI.isBusy || syncAndAI.isInstallingVideoToolchain)
+                    }
+                }
             }
         }
         .onAppear {
             syncBudgetFromStoreIfNeeded()
+            Task { await syncAndAI.refreshVideoManagementState() }
         }
         .onChange(of: syncAndAI.cacheStats.budgetBytes) { _, _ in
             syncBudgetFromStoreIfNeeded(force: true)
         }
         .sheet(isPresented: $showLocationWizard) {
             storageLocationWizardSheet
+        }
+        .sheet(item: $activeVideoLoginPlatform) { platform in
+            VideoPlatformLoginSheet(platform: platform, syncAndAI: syncAndAI) { _ in
+                Task { await syncAndAI.refreshVideoManagementState() }
+            }
         }
     }
 
@@ -261,6 +418,39 @@ public struct LibrarySettingsPane: View {
             cacheBudgetGB = max(2, min(100, gb))
             didSyncInitialBudget = true
         }
+    }
+
+    private func downloadedVideoCacheSubtitle(_ stats: CacheStats) -> String {
+        guard stats.downloadedVideoCount > 0 else {
+            return "暂无已下载的视频书签原件"
+        }
+        let totalStr = ByteCountFormatter.string(fromByteCount: stats.downloadedVideoBytes, countStyle: .file)
+        let reclaimStr = ByteCountFormatter.string(fromByteCount: stats.reclaimableVideoBytes, countStyle: .file)
+        return "共 \(stats.downloadedVideoCount) 项（\(totalStr)），其中可自动回收 \(stats.reclaimableVideoCount) 项（\(reclaimStr)）"
+    }
+
+    private func videoAccountSubtitle(_ status: VideoPlatformAccountStatus) -> String {
+        guard status.signedIn else {
+            return "未登录（登录可解锁更高清晰度与受限视频）"
+        }
+        var parts: [String] = []
+        if let label = status.displayName, !label.isEmpty {
+            parts.append(label)
+        } else {
+            parts.append("已登录")
+        }
+        if status.isVIP {
+            parts.append(status.vipLabel ?? "大会员")
+        }
+        parts.append("钥匙串加密保存")
+        return parts.joined(separator: " / ")
+    }
+
+    private func videoToolchainSubtitle(_ status: VideoDownloadToolchainStatus) -> String {
+        let yt = status.ytDlpInstalled ? "yt-dlp 已就绪" : "缺少 yt-dlp"
+        let ff = status.ffmpegInstalled ? "FFmpeg 已就绪" : "缺少 FFmpeg"
+        let js = status.jsRuntime.map { "JS 运行时：\($0)" } ?? "未检测到 deno/node"
+        return "\(yt) / \(ff) / \(js)"
     }
 
     private func storageHeadline(for config: DriveSyncConfig) -> String {

@@ -59,6 +59,25 @@ public enum InspectorDetailTab: String, CaseIterable, Sendable {
     case similar = "类似项目"
 }
 
+public struct QuickLookSeekRequest: Equatable, Sendable {
+    public let nonce: UUID
+    public let assetID: UUID
+    public let seconds: Double
+    public let autoPlay: Bool
+
+    public init(
+        nonce: UUID = UUID(),
+        assetID: UUID,
+        seconds: Double,
+        autoPlay: Bool = true
+    ) {
+        self.nonce = nonce
+        self.assetID = assetID
+        self.seconds = max(0, seconds)
+        self.autoPlay = autoPlay
+    }
+}
+
 /// Top-level UI coordination store: navigation destination, active moodboard target,
 /// Quick Look target/playlist, modal presentations, column density, Notch Shelf preferences, and toast queue.
 @Observable
@@ -68,6 +87,7 @@ public final class AppCoordinatorStore {
 
     public var quickLookAssetID: UUID?
     public var quickLookPlaylist: [UUID] = []
+    public var quickLookSeekRequest: QuickLookSeekRequest? = nil
     public private(set) var quickLookDismissRequestToken: UInt64 = 0
     @ObservationIgnored public var focusedStageAssetID: UUID? = nil
     public var pendingGalleryReveal: MasonryRevealRequest?
@@ -303,6 +323,25 @@ public final class AppCoordinatorStore {
         }
     }
 
+    /// Quick Look preview layout (`fillLeft` / `cinema`), per-format rules, and default-paused video preference.
+    public var quickLookPreferences: QuickLookPreviewPreferences {
+        didSet {
+            guard quickLookPreferences != oldValue else { return }
+            if let encoded = try? JSONEncoder().encode(quickLookPreferences) {
+                UserDefaults.standard.set(encoded, forKey: Keys.quickLookPreviewPreferences)
+            }
+        }
+    }
+
+    public var autoPlayVideo: Bool {
+        get { quickLookPreferences.autoPlayVideo }
+        set { quickLookPreferences.autoPlayVideo = newValue }
+    }
+
+    public func resolvedQuickLookMode(for asset: AssetRecord) -> QuickLookPreviewMode {
+        quickLookPreferences.resolvedMode(for: asset)
+    }
+
     public var isInspectorSectionOrderCustomized: Bool {
         inspectorInfoSectionOrder != InspectorInfoSection.defaultOrder
     }
@@ -339,6 +378,7 @@ public final class AppCoordinatorStore {
         static let accentSource = "charkle.accentSource"
         static let hasCompletedOnboarding = "charkle.hasCompletedOnboarding"
         static let inspectorInfoSectionOrder = "charkle.inspectorInfoSectionOrder"
+        static let quickLookPreviewPreferences = "charkle.quickLookPreviewPreferences"
     }
 
     public init(defaults: UserDefaults = .standard) {
@@ -371,6 +411,12 @@ public final class AppCoordinatorStore {
         self.hasCompletedOnboarding = defaults.object(forKey: Keys.hasCompletedOnboarding) as? Bool ?? false
         let storedOrder = defaults.stringArray(forKey: Keys.inspectorInfoSectionOrder) ?? []
         self.inspectorInfoSectionOrder = InspectorInfoSection.normalizedOrder(from: storedOrder)
+        if let rawPrefs = defaults.data(forKey: Keys.quickLookPreviewPreferences),
+           let decodedPrefs = try? JSONDecoder().decode(QuickLookPreviewPreferences.self, from: rawPrefs) {
+            self.quickLookPreferences = decodedPrefs
+        } else {
+            self.quickLookPreferences = QuickLookPreviewPreferences()
+        }
     }
 
     public static func layoutDestinationKey(for destination: SidebarDestination) -> String? {
@@ -551,9 +597,31 @@ public final class AppCoordinatorStore {
         isMoodboardGeneratorPresented = true
     }
 
-    public func openQuickLook(assetID: UUID, playlist: [UUID]) {
+    public func openQuickLook(
+        assetID: UUID,
+        playlist: [UUID],
+        seekToSeconds: Double? = nil,
+        autoPlayOnSeek: Bool = true
+    ) {
+        if let seekToSeconds {
+            quickLookSeekRequest = QuickLookSeekRequest(
+                assetID: assetID,
+                seconds: seekToSeconds,
+                autoPlay: autoPlayOnSeek
+            )
+        } else {
+            quickLookSeekRequest = nil
+        }
         quickLookPlaylist = playlist
         quickLookAssetID = assetID
+    }
+
+    public func requestQuickLookSeek(assetID: UUID, seconds: Double, autoPlay: Bool = true) {
+        quickLookSeekRequest = QuickLookSeekRequest(
+            assetID: assetID,
+            seconds: seconds,
+            autoPlay: autoPlay
+        )
     }
 
     public func openQuickLookInDiff(
@@ -584,6 +652,7 @@ public final class AppCoordinatorStore {
             quickLookPlaylist.removeAll()
         }
         quickLookDiffRequest = nil
+        quickLookSeekRequest = nil
     }
 
     public func requestRevealAssetInGallery(_ assetID: UUID) {

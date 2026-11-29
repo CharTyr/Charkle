@@ -261,6 +261,16 @@ public final actor LibraryDatabase {
             let sheetsText = doc.sheetNames.joined(separator: " ")
             extraOCR = extraOCR.isEmpty ? sheetsText : (extraOCR + "\n" + sheetsText)
         }
+        if let clips = asset.richMetadata?.videoClipAnnotations, !clips.isEmpty {
+            let clipText = clips
+                .flatMap { [$0.title ?? "", $0.note] }
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            if !clipText.isEmpty {
+                extraOCR = extraOCR.isEmpty ? clipText : (extraOCR + "\n" + clipText)
+            }
+        }
         if let repo = asset.richMetadata?.githubRepo {
             let repoText = [
                 repo.fullName,

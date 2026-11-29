@@ -1,8 +1,9 @@
 # Cross-Platform Parity Handoff: Video Studio Enhancements, Non-Destructive Clip Annotations, High-Res Auth/Toolchain, Reclaimable Video Cache & Quick Look Cinema Mode
 
 > **Canonical Reference Implementation (Windows `dev`)**: `windows/crates/charkle-core/`, `windows/src-tauri/`, `windows/ui/`  
-> **Target Platforms**: macOS (`Sources/`, `Tests/`), iOS/iPadOS (`ios/`), Android (`android/`, consuming `windows/crates/charkle-core` via UniFFI), Web (`web/`)  
-> **Priority**: `P1` | **Status**: `planning` (Handoff — do not edit `windows/` when implementing other platforms)  
+> **macOS Implementation (`dev`)**: `Sources/CharkleCore/` (shared Apple Core), `Sources/CharkleApp/` (Quick Look Cinema/Clip Studio/Download Modal/Keychain WebView Login/Settings), `Tests/CharkleTests/VideoStudioClipsAuthCacheTests.swift` (**Completed**)  
+> **Remaining Target Platforms**: iOS/iPadOS (`ios/`, already inherits `Sources/CharkleCore` contracts), Android (`android/`, consuming `windows/crates/charkle-core` via UniFFI), Web (`web/`)  
+> **Priority**: `P1` | **Status**: `in-progress` (Windows & macOS landed on `dev`; iOS / Android / Web UI parity pending — do not edit `windows/` when implementing other platforms)  
 > **Wire Contract Authority**: [`.trellis/spec/cross-platform/index.md`](../../spec/cross-platform/index.md)
 
 ---
