@@ -920,6 +920,11 @@ public struct QuickLookOverlayView: View {
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fit)
                         .frame(width: targetWidth)
+                        .background {
+                            if AlphaTransparencyStage.shouldUseAlphaBackdrop(for: asset, nsImage: image) {
+                                CharkleAlphaBackdropView()
+                            }
+                        }
                         .clipShape(shape)
                         .overlay(
                             shape.strokeBorder(Color.white.opacity(0.10), lineWidth: CharkleTheme.hairlineWidth)
@@ -938,6 +943,11 @@ public struct QuickLookOverlayView: View {
                             .resizable()
                             .interpolation(.high)
                             .aspectRatio(contentMode: .fit)
+                            .background {
+                                if AlphaTransparencyStage.shouldUseAlphaBackdrop(for: asset, nsImage: image) {
+                                    CharkleAlphaBackdropView()
+                                }
+                            }
                             .clipShape(shape)
                     } else {
                         ProceduralMediaFallbackCard(asset: asset)

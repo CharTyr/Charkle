@@ -378,6 +378,41 @@ public final class AppCoordinatorStore {
         }
     }
 
+    public static let minInspectorPreviewHeight: CGFloat = 104
+    public static let maxInspectorPreviewHeight: CGFloat = 440
+
+    public static func clampedInspectorPreviewHeight(_ rawHeight: CGFloat) -> CGFloat {
+        min(maxInspectorPreviewHeight, max(minInspectorPreviewHeight, rawHeight.rounded()))
+    }
+
+    /// Optional user-resized preview card height in the right Inspector (`nil` = automatic natural ratio fit).
+    public var inspectorPreviewHeight: CGFloat? {
+        didSet {
+            if let height = inspectorPreviewHeight {
+                let clamped = Self.clampedInspectorPreviewHeight(height)
+                if abs(clamped - height) > 0.01 {
+                    inspectorPreviewHeight = clamped
+                    return
+                }
+                defaults.set(Double(clamped), forKey: Keys.inspectorPreviewHeight)
+            } else {
+                defaults.removeObject(forKey: Keys.inspectorPreviewHeight)
+            }
+        }
+    }
+
+    /// Persistent user-reordered left Sidebar major section sequence (`library`, `exploration`, `moodboards`, `smartFolders`, `folders`, `tags`).
+    public var sidebarSectionOrder: [SidebarSectionID] {
+        didSet {
+            guard sidebarSectionOrder != oldValue else { return }
+            defaults.set(sidebarSectionOrder.map(\.rawValue), forKey: Keys.sidebarSectionOrder)
+        }
+    }
+
+    public var isSidebarSectionOrderCustomized: Bool {
+        sidebarSectionOrder != SidebarSectionID.defaultOrder
+    }
+
     /// Quick Look preview layout (`fillLeft` / `cinema`), per-format rules, and default-paused video preference.
     public var quickLookPreferences: QuickLookPreviewPreferences {
         didSet {
@@ -408,6 +443,7 @@ public final class AppCoordinatorStore {
     public var isInspectorLayoutCustomized: Bool {
         isInspectorVisibilityOrOrderCustomized
             || collapsedInspectorSections != InspectorInfoSection.defaultCollapsedSections
+            || inspectorPreviewHeight != nil
     }
 
     public var toasts: [CharkleToast] = []
@@ -444,6 +480,8 @@ public final class AppCoordinatorStore {
         static let inspectorInfoSectionOrder = "charkle.inspectorInfoSectionOrder"
         static let inspectorHiddenSections = "charkle.inspectorHiddenSections"
         static let inspectorCollapsedSections = "charkle.inspectorCollapsedSections"
+        static let inspectorPreviewHeight = "charkle.inspectorPreviewHeight"
+        static let sidebarSectionOrder = "charkle.sidebarSectionOrder"
         static let recentFolderIDs = "charkle.recentFolderIDs"
         static let quickLookPreviewPreferences = "charkle.quickLookPreviewPreferences"
     }
@@ -486,6 +524,14 @@ public final class AppCoordinatorStore {
         } else {
             self.collapsedInspectorSections = InspectorInfoSection.defaultCollapsedSections
         }
+        if let storedPreviewHeight = defaults.object(forKey: Keys.inspectorPreviewHeight) as? Double,
+           storedPreviewHeight.isFinite, storedPreviewHeight > 0 {
+            self.inspectorPreviewHeight = Self.clampedInspectorPreviewHeight(CGFloat(storedPreviewHeight))
+        } else {
+            self.inspectorPreviewHeight = nil
+        }
+        let storedSidebarSections = defaults.stringArray(forKey: Keys.sidebarSectionOrder) ?? []
+        self.sidebarSectionOrder = SidebarSectionID.normalizedOrder(from: storedSidebarSections)
         let storedRecentFolders = defaults.stringArray(forKey: Keys.recentFolderIDs) ?? []
         self.recentFolderIDs = storedRecentFolders.compactMap(UUID.init(uuidString:))
         if let rawPrefs = defaults.data(forKey: Keys.quickLookPreviewPreferences),
@@ -654,6 +700,58 @@ public final class AppCoordinatorStore {
         }
         if collapsedInspectorSections != InspectorInfoSection.defaultCollapsedSections {
             collapsedInspectorSections = InspectorInfoSection.defaultCollapsedSections
+        }
+        if inspectorPreviewHeight != nil {
+            inspectorPreviewHeight = nil
+        }
+    }
+
+    public func setInspectorPreviewHeight(_ height: CGFloat?) {
+        if let height {
+            let clamped = Self.clampedInspectorPreviewHeight(height)
+            if inspectorPreviewHeight != clamped {
+                inspectorPreviewHeight = clamped
+            }
+        } else if inspectorPreviewHeight != nil {
+            inspectorPreviewHeight = nil
+        }
+    }
+
+    public func resetInspectorPreviewHeight() {
+        setInspectorPreviewHeight(nil)
+    }
+
+    public func moveSidebarSection(_ dragged: SidebarSectionID, toTarget target: SidebarSectionID) {
+        let updated = SidebarSectionID.moving(dragged, toTarget: target, in: sidebarSectionOrder)
+        if updated != sidebarSectionOrder {
+            sidebarSectionOrder = updated
+        }
+    }
+
+    public func stepSidebarSection(_ section: SidebarSectionID, delta: Int, visibleSections: [SidebarSectionID]) {
+        let updated = SidebarSectionID.stepping(section, delta: delta, visible: visibleSections, in: sidebarSectionOrder)
+        if updated != sidebarSectionOrder {
+            sidebarSectionOrder = updated
+        }
+    }
+
+    public func moveSidebarSectionToTop(_ section: SidebarSectionID) {
+        let updated = SidebarSectionID.movingToTop(section, in: sidebarSectionOrder)
+        if updated != sidebarSectionOrder {
+            sidebarSectionOrder = updated
+        }
+    }
+
+    public func moveSidebarSectionToBottom(_ section: SidebarSectionID) {
+        let updated = SidebarSectionID.movingToBottom(section, in: sidebarSectionOrder)
+        if updated != sidebarSectionOrder {
+            sidebarSectionOrder = updated
+        }
+    }
+
+    public func resetSidebarSectionOrder() {
+        if sidebarSectionOrder != SidebarSectionID.defaultOrder {
+            sidebarSectionOrder = SidebarSectionID.defaultOrder
         }
     }
 

@@ -9,7 +9,7 @@
 
 ## 1. Executive Summary & Post-`f20f238` Reconciliation
 
-> **Already Landed on Windows in `f20f238`**: Right Inspector category visibility/collapse customization and default-collapsed details (`inspectorCategories.ts` → `specsAndParams` containing `mediaSpecs`, `photoExif`, `aiGeneration` with `defaultExpanded: false`) plus Sidebar section drag-reordering (`sidebarSections.ts`) and resizable Inspector preview (`ResizableAssetPreview.tsx`) are **already implemented and tested** in `f20f238`. Do **NOT** re-implement or regress those.
+> **Already Landed on Both Windows (`f20f238`) & macOS**: Right Inspector category visibility/collapse customization and default-collapsed details (`inspectorCategories.ts` → `specsAndParams` containing `mediaSpecs`, `photoExif`, `aiGeneration` with `defaultExpanded: false`), resizable Inspector asset preview (`ResizableAssetPreview.tsx` / macOS `inspectorPreviewHeight`), drag-reorderable Sidebar sections (`sidebarSections.ts` / macOS `SidebarSectionID`), and dark-safe alpha-PNG sidecar previews (`MediaPipeline` + neutral checkerboard stage) are **already implemented on both platforms**. Do **NOT** re-implement or regress those.
 
 Four focused ergonomics and calm-UI items from macOS & iOS/iPadOS (PR #12 / PR #13) remain for 1:1 Windows Fluent 2 parity (all frontend-only inside `windows/ui/`, zero new dependencies, zero `/.charkle/` wire changes):
 

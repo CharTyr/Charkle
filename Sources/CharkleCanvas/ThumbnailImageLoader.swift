@@ -666,7 +666,8 @@ public final class ThumbnailImageLoader {
         let decoded: CGImage?
         if !Task.isCancelled {
             let url: URL?
-            if let direct = engine.cachedThumbnailURL(for: key.assetID, tier: key.tier) {
+            if !engine.needsLazyAlphaThumbnailUpgrade(for: key.assetID),
+               let direct = engine.cachedThumbnailURL(for: key.assetID, tier: key.tier) {
                 url = direct
             } else {
                 url = await engine.thumbnailURL(for: key.assetID, tier: key.tier)
@@ -818,7 +819,12 @@ public struct AssetThumbnailSurface: View {
         Color.clear
             .overlay {
                 if let image = displayImage {
-                    croppedImageView(image)
+                    ZStack {
+                        if AlphaTransparencyStage.shouldUseAlphaBackdrop(for: asset, nsImage: image) {
+                            CharkleAlphaBackdropView()
+                        }
+                        croppedImageView(image)
+                    }
                 } else {
                     ProceduralMediaFallbackCard(asset: asset, isHovered: !isOverlayInteractionSuspended && (isHovered || isPointerHovering))
                 }

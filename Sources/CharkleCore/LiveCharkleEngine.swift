@@ -3112,18 +3112,40 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     }
 
     public nonisolated func cachedThumbnailURL(for assetID: UUID, tier: ThumbnailTier) -> URL? {
-        if let direct = media.thumbnailURL(for: assetID, tier: tier) {
+        if let direct = media.displayThumbnailURL(for: assetID, tier: tier) {
             return direct
         }
-        return tier == .grid520 ? nil : media.thumbnailURL(for: assetID, tier: .grid520)
+        return tier == .grid520 ? nil : media.displayThumbnailURL(for: assetID, tier: .grid520)
+    }
+
+    public nonisolated func needsLazyAlphaThumbnailUpgrade(for assetID: UUID) -> Bool {
+        media.hasPotentiallyUncheckedAlphaOriginal(for: assetID)
     }
 
     public nonisolated func cachedOriginalURL(for asset: AssetRecord) -> URL? {
         media.cachedOriginal(for: asset)
     }
 
+    @concurrent
+    private static func ensureAlphaThumbnailOffActor(
+        media: MediaPipeline,
+        asset: AssetRecord,
+        tier: ThumbnailTier
+    ) async -> URL? {
+        media.ensureAlphaThumbnail(for: asset, tier: tier)
+    }
+
     public func thumbnailURL(for assetID: UUID, tier: ThumbnailTier) async -> URL? {
-        cachedThumbnailURL(for: assetID, tier: tier)
+        if let existingAlpha = media.alphaThumbnailURL(for: assetID, tier: tier) {
+            return existingAlpha
+        }
+        if media.hasPotentiallyUncheckedAlphaOriginal(for: assetID),
+           let asset = try? await database.asset(id: assetID),
+           MediaPipeline.mayHaveAlphaExtension(fileName: asset.fileName),
+           let upgraded = await Self.ensureAlphaThumbnailOffActor(media: media, asset: asset, tier: tier) {
+            return upgraded
+        }
+        return cachedThumbnailURL(for: assetID, tier: tier)
     }
 
     public func originalURL(for assetID: UUID) async throws -> URL {

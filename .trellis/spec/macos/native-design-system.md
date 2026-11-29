@@ -94,7 +94,7 @@ Charkle 在 macOS、Web、Windows 三端共享同一创作工具灵魂，但 mac
 1. **左侧全高原生侧栏（`SidebarView`）**
    - **宽度与固定内宽契约**：展开态固定 `232pt`，折叠图标窄轨固定 `76pt`（对称避开 macOS 交通灯）；`collapsedRailBody` 与 `expandedSidebarBody` 各自锁定 `76pt` / `232pt` 内部宽度，在统一 `CharkleMotion.drawerEase`（`0.30s`）动画槽内平滑裁切，彻底杜绝展开首帧文字挤压换行。
    - **材质**：承载于 `NSVisualEffectView(.sidebar, blendingMode: .behindWindow)`，右缘以单一 `1pt` `CharkleTheme.hairline` 分隔；Reduce Transparency 下回退为高纯度中性灰实色 `#F2F2F3` / `#16171A`。
-   - **导航行**：高度 `30pt`（左右内边距 `10pt`，连续圆角 `8pt`），选中项使用柔和中性高亮底 + 共享几何指示过渡 + 实心激活态图标；文件夹计数始终展示递归子树总数（`subtreeAssetCount`），标签区保持「Top 10 常用 + 最多 5 枚最近高频 + 可搜索全部标签 Popover」。
+   - **导航行与分组编排**：高度 `30pt`（左右内边距 `10pt`，连续圆角 `8pt`），选中项使用柔和中性高亮底 + 共享几何指示过渡 + 实心激活态图标；收件箱计数采用低焦虑中性等宽纯数字（无实心强调色气泡或收起态提示点）；支持 6 大分组（`SidebarSectionID`：`素材库` / `灵感发现` / `情绪板` / `智能文件夹` / `文件夹` / `标签`）标题拖拽与右键重排并同步至折叠窄轨；收起态悬停文件夹区即时滑出展开目录浮层（`160ms`/`110ms`），支持 `⌃Tab` 在最近双文件夹间往返；文件夹计数始终展示递归子树总数（`subtreeAssetCount`），标签区保持「Top 10 常用 + 最多 5 枚最近高频 + 可搜索全部标签 Popover」。
 
 2. **画廊顶部融合栏（收敛为最多 3 组液态玻璃岛）**
    - 全部悬浮控制放进单一 `CharkleGlassContainer`（macOS 26+ 原生 `GlassEffectContainer`），配合 `.charkleScrollEdgeSoft(for: .top)` 在画廊滚动时与下方图片自然柔化融合，不再形成生硬横条截断。
@@ -106,7 +106,7 @@ Charkle 在 macOS、Web、Windows 三端共享同一创作工具灵魂，但 mac
 3. **右侧 `300pt` 精密检查器（`InspectorView`）**
    - 保持 `300pt` 宽度并在主工作区与 Quick Look 之间 1:1 同步显隐与当前 Tab（`信息` / `相似`）。
    - **去卡片套卡片重构**：废除每个信息块各自套白底圆角框 + 描边的视觉冗余，改为统一沉静底面（`CharkleTheme.inspectorBackground`）+ 顶部极淡单图环境微晕（`ambientTint` `0.06` / `0.10`）+ **`0.5pt` Hairline 水平分区**；仅可编辑文本框、缩略图预览与色板条保留柔和内嵌底面（`CharkleTheme.inspectorFieldSurface`，连续圆角 `8pt`）。
-   - 保留 `InspectorInfoSection` 拖拽排序与上下微调菜单，保留 `resolvedImageMetadata(for:)` 同步缓存与 `AssetThumbnailSurface.loadedAssetID` 零闪烁契约。
+   - 保留 `InspectorInfoSection` 拖拽排序、显隐与折叠自定义（默认折叠 `详细信息` `.mediaSpecs`）及上下微调菜单；预览卡底部提供 `NSCursor.resizeUpDown` 拖拽调高与双击复位（持久化 `inspectorPreviewHeight`，`104...440pt`）；标签芯片支持点击复制纯文字；透明 PNG/SVG/WebP/GIF 走保真 Alpha-PNG 旁路与 `AlphaTransparencyStage` / `CharkleAlphaBackdropView` 暗色安全棋盘格底纹；保留 `resolvedImageMetadata(for:)` 同步缓存与 `AssetThumbnailSurface.loadedAssetID` 零闪烁契约。
 
 4. **居中设置浮窗（`SettingsOverlayView`）**
    - 保留居中独立浮窗形态（最大 `880 × 640pt`，连续圆角 `14pt`，柔光径向暗幕背板，无全屏毛玻璃卡顿）。

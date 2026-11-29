@@ -19,14 +19,57 @@ nonisolated enum MediaArtwork {
         }
     }
 
-    static func resize(_ source: CGImage, maxSide: Int) -> CGImage? {
+    /// Inspects the actual alpha channel of `image` (downsampled safely to at most 256px)
+    /// so PNGs saved with an all-255 opaque alpha channel are not misclassified as transparent.
+    static func hasTransparency(_ image: CGImage) -> Bool {
+        guard !isOpaque(image), image.width > 0, image.height > 0 else { return false }
+        let maxProbeSide = 256
+        let scale = min(1.0, Double(maxProbeSide) / Double(max(image.width, image.height)))
+        let width = max(1, Int((Double(image.width) * scale).rounded()))
+        let height = max(1, Int((Double(image.height) * scale).rounded()))
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let rendered: Bool = pixels.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: width,
+                      height: height,
+                      bitsPerComponent: 8,
+                      bytesPerRow: width * 4,
+                      space: sRGBColorSpace,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else {
+                return false
+            }
+            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+            ctx.clear(bounds)
+            ctx.interpolationQuality = .low
+            ctx.draw(image, in: bounds)
+            return true
+        }
+        guard rendered else { return false }
+        var i = 3
+        while i < pixels.count {
+            if pixels[i] < 250 {
+                return true
+            }
+            i += 4
+        }
+        return false
+    }
+
+    static func resize(_ source: CGImage, maxSide: Int, preserveAlpha: Bool = false) -> CGImage? {
         let scale = min(1, Double(maxSide) / Double(max(source.width, source.height)))
         let width = max(1, Int((Double(source.width) * scale).rounded()))
         let height = max(1, Int((Double(source.height) * scale).rounded()))
         guard let ctx = context(width: width, height: height) else { return nil }
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)
-        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
-        ctx.fill(bounds)
+        if preserveAlpha {
+            ctx.clear(bounds)
+        } else {
+            ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+            ctx.fill(bounds)
+        }
         ctx.interpolationQuality = .high
         ctx.draw(source, in: bounds)
         return ctx.makeImage()

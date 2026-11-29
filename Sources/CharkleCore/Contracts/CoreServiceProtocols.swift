@@ -109,6 +109,7 @@ public protocol CharkleEngineProtocol: Sendable {
 
     // MARK: - Media & Cache
     nonisolated func cachedThumbnailURL(for assetID: UUID, tier: ThumbnailTier) -> URL?
+    nonisolated func needsLazyAlphaThumbnailUpgrade(for assetID: UUID) -> Bool
     nonisolated func cachedOriginalURL(for asset: AssetRecord) -> URL?
     func thumbnailURL(for assetID: UUID, tier: ThumbnailTier) async -> URL?
     func originalURL(for assetID: UUID) async throws -> URL
@@ -282,6 +283,10 @@ public extension CharkleEngineProtocol {
 
     nonisolated func cachedThumbnailURL(for assetID: UUID, tier: ThumbnailTier) -> URL? {
         nil
+    }
+
+    nonisolated func needsLazyAlphaThumbnailUpgrade(for assetID: UUID) -> Bool {
+        false
     }
 
     nonisolated func cachedOriginalURL(for asset: AssetRecord) -> URL? {

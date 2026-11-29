@@ -9,6 +9,8 @@
 
 ## 1. Cross-Platform Parity Goal & Locked Decisions (1:1 macOS `dev`)
 
+> **Post-`f42f258`/`f20f238` Structural Note**: Windows chrome evolved after this PRD was drafted: `TopFilterCapsule.tsx` moved the 4-mode layout switcher & card-density slider into a `视图 ▾` popover; `InspectorView.tsx` reorganized into `inspectorCategories.ts` groups + `ResizableAssetPreview.tsx` with a single-row quick-action bar; `SidebarView.tsx` reorganized into `sidebarSections.ts`; and `WorkspaceSearch.tsx` + `WorkspaceStatusBar.tsx` + `WindowCaptionControls.tsx` were added. Re-scan native `title=` sites against current `windows/ui/src/` (including the newly added chrome/preview components) while implementing the locked `500ms` empty-cursor drop-shelf dwell and 3-tier hover timings below.
+
 Establish one deterministic, calm, low-noise **Unified Hover & Tooltip Interaction Standard** on **Charkle for Windows (Tauri v2 + Rust + WebView2 + React 19 + Fluent 2 + `@base-ui/react ^1.9.0`)** matching macOS `dev` millisecond-for-millisecond across all three hover tiers (**Label**, **Card**, **Preview**), while eliminating raw HTML browser `title="..."` tooltips, double-tooltip collisions, squeezed Inspector action buttons, and nested gray tracks inside floating Acrylic capsules.
 
 ### Strict Workspace & Dependency Guardrails

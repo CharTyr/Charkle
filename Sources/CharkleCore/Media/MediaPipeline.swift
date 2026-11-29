@@ -107,6 +107,34 @@ private nonisolated final class OriginalDirectoryIndex: Sendable {
     }
 }
 
+/// Bounded thread-safe cache of asset IDs verified to have opaque originals,
+/// preventing repeated disk decodes during lazy alpha-PNG sidecar probing.
+private nonisolated final class CheckedOpaqueAlphaCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ids: Set<UUID> = []
+
+    func contains(_ id: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return ids.contains(id)
+    }
+
+    func insert(_ id: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        if ids.count >= 4_096 {
+            ids.removeAll(keepingCapacity: true)
+        }
+        ids.insert(id)
+    }
+
+    func remove(_ id: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        ids.remove(id)
+    }
+}
+
 public nonisolated struct MediaPipeline: Sendable {
     public let directory: URL
     let originals: URL
@@ -115,6 +143,7 @@ public nonisolated struct MediaPipeline: Sendable {
     private let previews: URL
     private let clipThumbnails: URL
     private let originalIndex = OriginalDirectoryIndex()
+    private let checkedOpaqueAlpha = CheckedOpaqueAlphaCache()
 
     public init(directory: URL) throws {
         self.directory = directory
@@ -152,13 +181,124 @@ public nonisolated struct MediaPipeline: Sendable {
         originalIndex.invalidate()
     }
 
+    public static func mayHaveAlphaExtension(fileName: String) -> Bool {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        switch ext {
+        case "png", "svg", "webp", "gif", "apng", "ico", "tif", "tiff":
+            return true
+        default:
+            return false
+        }
+    }
+
     public func thumbnailURL(for id: UUID, tier: ThumbnailTier) -> URL? {
         let url = thumbnailPath(id, tier: tier)
         return Self.fileExistsFast(url) ? url : nil
     }
 
+    public func alphaThumbnailURL(for id: UUID, tier: ThumbnailTier) -> URL? {
+        let url = alphaThumbnailPath(id, tier: tier)
+        return Self.fileExistsFast(url) ? url : nil
+    }
+
+    /// O(1) memory-indexed check for legacy alpha-capable local originals that have not yet been
+    /// probed for transparency (avoids DB/disk overhead for JPEGs and already-verified opaque PNGs).
+    public func hasPotentiallyUncheckedAlphaOriginal(for id: UUID) -> Bool {
+        guard !checkedOpaqueAlpha.contains(id),
+              alphaThumbnailURL(for: id, tier: .grid520) == nil,
+              let orig = originalIndex.lookup(stem: id.uuidString, in: originals) else {
+            return false
+        }
+        return Self.mayHaveAlphaExtension(fileName: orig.lastPathComponent)
+    }
+
+    /// Preferred local display thumbnail URL: alpha-preserving `.png` sidecar when available,
+    /// falling back to the cross-platform wire `.jpg` thumbnail.
+    public func displayThumbnailURL(for id: UUID, tier: ThumbnailTier) -> URL? {
+        if let alpha = alphaThumbnailURL(for: id, tier: tier) {
+            return alpha
+        }
+        return thumbnailURL(for: id, tier: tier)
+    }
+
     func thumbnailPath(_ id: UUID, tier: ThumbnailTier = .grid520) -> URL {
         (tier == .grid520 ? thumbnails : previews).appending(path: id.uuidString + ".jpg")
+    }
+
+    func alphaThumbnailPath(_ id: UUID, tier: ThumbnailTier = .grid520) -> URL {
+        (tier == .grid520 ? thumbnails : previews).appending(path: id.uuidString + ".png")
+    }
+
+    /// Lazily generates alpha-preserving `.png` sidecar thumbnails for an already-imported local
+    /// asset when its original carries real transparency, recovering dark-mode alpha without re-import.
+    public func ensureAlphaThumbnail(for asset: AssetRecord, tier: ThumbnailTier) -> URL? {
+        if let existing = alphaThumbnailURL(for: asset.id, tier: tier) {
+            return existing
+        }
+        guard asset.mediaKind == .image || asset.mediaKind == .animatedImage || asset.mediaKind == .designFile,
+              Self.mayHaveAlphaExtension(fileName: asset.fileName),
+              !checkedOpaqueAlpha.contains(asset.id),
+              let original = cachedOriginal(for: asset) else {
+            return nil
+        }
+        let maxLazyBytes: Int64 = 20 * 1_024 * 1_024
+        guard Self.bytes(original) <= maxLazyBytes else {
+            checkedOpaqueAlpha.insert(asset.id)
+            return nil
+        }
+        let ext = (asset.fileName as NSString).pathExtension.lowercased()
+        let decoded: CGImage? = autoreleasepool {
+            if let raster = Self.raster(original)?.poster {
+                return raster
+            }
+            if ext == "svg" {
+                return SVGPreview.render(original)
+            }
+            return nil
+        }
+        guard let image = decoded, MediaArtwork.hasTransparency(image) else {
+            checkedOpaqueAlpha.insert(asset.id)
+            return nil
+        }
+        try? writeAlphaSidecars(for: image, assetID: asset.id)
+        if let ready = alphaThumbnailURL(for: asset.id, tier: tier) {
+            return ready
+        }
+        return tier == .grid520 ? nil : alphaThumbnailURL(for: asset.id, tier: .grid520)
+    }
+
+    private func writeAlphaSidecars(for image: CGImage, assetID: UUID) throws {
+        checkedOpaqueAlpha.remove(assetID)
+        try autoreleasepool {
+            if let alphaGrid = MediaArtwork.resize(image, maxSide: 520, preserveAlpha: true),
+               MediaArtwork.hasTransparency(alphaGrid),
+               let pngData = MediaArtwork.encode(alphaGrid, type: .png) {
+                try pngData.write(to: alphaThumbnailPath(assetID, tier: .grid520), options: .atomic)
+            } else {
+                try removeIfPresent(alphaThumbnailPath(assetID, tier: .grid520))
+            }
+
+            let previewAlphaPath = alphaThumbnailPath(assetID, tier: .preview1400)
+            if max(image.width, image.height) > 520 {
+                let alphaPreview = max(image.width, image.height) <= 1_400
+                    ? image
+                    : MediaArtwork.resize(image, maxSide: 1_400, preserveAlpha: true)
+                if let alphaPreview,
+                   MediaArtwork.hasTransparency(alphaPreview),
+                   let previewPNG = MediaArtwork.encode(alphaPreview, type: .png) {
+                    try previewPNG.write(to: previewAlphaPath, options: .atomic)
+                } else {
+                    try removeIfPresent(previewAlphaPath)
+                }
+            } else {
+                try removeIfPresent(previewAlphaPath)
+            }
+        }
+    }
+
+    private func removeAlphaSidecars(for assetID: UUID) throws {
+        try removeIfPresent(alphaThumbnailPath(assetID, tier: .grid520))
+        try removeIfPresent(alphaThumbnailPath(assetID, tier: .preview1400))
     }
 
     func clipThumbnailDirectory(for assetID: UUID) -> URL {
@@ -324,9 +464,16 @@ public nonisolated struct MediaPipeline: Sendable {
 
     func removeFiles(for asset: AssetRecord) {
         let orig = cachedOriginal(for: asset)
-        for url in [orig, thumbnailURL(for: asset.id, tier: .grid520), thumbnailURL(for: asset.id, tier: .preview1400)].compactMap({ $0 }) {
+        for url in [
+            orig,
+            thumbnailURL(for: asset.id, tier: .grid520),
+            thumbnailURL(for: asset.id, tier: .preview1400),
+            alphaThumbnailURL(for: asset.id, tier: .grid520),
+            alphaThumbnailURL(for: asset.id, tier: .preview1400)
+        ].compactMap({ $0 }) {
             try? FileManager.default.removeItem(at: url)
         }
+        checkedOpaqueAlpha.remove(asset.id)
         try? removeAllClipThumbnails(for: asset.id)
         if orig != nil { originalIndex.invalidate() }
     }
@@ -341,7 +488,9 @@ public nonisolated struct MediaPipeline: Sendable {
         for id in ids {
             for tier in [ThumbnailTier.grid520, .preview1400] {
                 try removeIfPresent(thumbnailPath(id, tier: tier))
+                try removeIfPresent(alphaThumbnailPath(id, tier: tier))
             }
+            checkedOpaqueAlpha.remove(id)
             try removeAllClipThumbnails(for: id)
         }
     }
@@ -706,6 +855,16 @@ public nonisolated struct MediaPipeline: Sendable {
             if asset.mediaKind != .audio {
                 asset.dominantColors = ColorExtractor.extractDominantColors(from: grid)
             }
+            let shouldCheckAlpha = (asset.mediaKind == .image || asset.mediaKind == .animatedImage || asset.mediaKind == .designFile)
+                && Self.mayHaveAlphaExtension(fileName: asset.fileName)
+            if shouldCheckAlpha, MediaArtwork.hasTransparency(image) {
+                try writeAlphaSidecars(for: image, assetID: asset.id)
+            } else {
+                if shouldCheckAlpha {
+                    checkedOpaqueAlpha.insert(asset.id)
+                }
+                try removeAlphaSidecars(for: asset.id)
+            }
         }
         return parsedDocument
     }
@@ -975,6 +1134,7 @@ public nonisolated struct MediaPipeline: Sendable {
                 try removeIfPresent(previewPath)
             }
             asset.dominantColors = ColorExtractor.extractDominantColors(from: grid)
+            try removeAlphaSidecars(for: asset.id)
         }
     }
 
