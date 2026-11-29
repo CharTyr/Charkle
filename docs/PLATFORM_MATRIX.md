@@ -27,7 +27,7 @@
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **纯图虚拟化瀑布流 & 锚定双指/滚轮缩放** | ✅ | ✅ | ✅ | 🚧 | ✅ |
 | **多画廊视图（瀑布流 / 等高 / 胶片 / 3D 环 / 紧凑索引）** | ✅（5 视图含 Metal 3D 环与紧凑索引） | ✅（瀑布流 + 预览胶片 + 紧凑索引） | ✅（4 视图含 3D 环；紧凑索引 📋） | 🚧（瀑布流 + 胶片条） | ✅（3 视图） |
-| **文档版本历史（`历史版本`）、原生 Office/PDF 解析与多模态差异/双向合并** | ✅ | ✅ | 📋（见 `WINDOWS_DOCUMENT_SYNC_SPEC`） | 📋 | 📋 |
+| **文档版本历史（`历史版本`）、原生 Office/PDF 解析与多模态差异/双向合并** | ✅ | ✅ | 🚧（已落地多格式 Office/ODF/`IFilter` 文本预览与文档元信息隔离；版本栈/差异合并 📋） | 📋 | 📋 |
 | **收件箱清理台（快捷键 / 逐张归档 / 推荐目录 / 版本栈原子性）** | ✅（`1–9` 闪电归档） | ✅（逐张归档 / 瀑布流双模） | ✅（`1–9` 闪电归档） | 🚧（手势归档 + 作品主色融合） | ✅ |
 | **统一搜图（FTS5 + 拼音 + 离线 OCR + CIELAB 筛色 + 相似图）** | ✅（Apple Vision） | ✅（Apple Vision） | ✅（WinRT OCR + 本地指纹） | 🚧（ML Kit + Rust 指纹） | ✅（FTS5 + 颜色） |
 | **Quick Look 全格式预览、左侧放大/影院模式与 8 类格式规则** | ✅（同步 300pt 检查器 + 影院隐藏栏） | ✅（原图缩放 + Office/差异预览） | ✅（同步 300px 检查器 + 影院隐藏栏） | 🚧（Zone B 作品主色 + 原色校对） | ✅（同步 300px 检查器） |
@@ -56,7 +56,7 @@
 | 修改路径 | 直接受影响端 | 必须遵守的兼容约束 |
 | :--- | :--- | :--- |
 | `Sources/CharkleCore/` | **macOS** + **iOS/iPadOS** | 平台条件编译 `#if os(macOS)` / `#if os(iOS)`、禁止 `import SwiftUI`、向后兼容 `Codable` |
-| `windows/crates/charkle-core/` | **Windows** + **Android** | 零 Win32/Tauri 依赖、通过 `traits/mod.rs` 注入平台能力、保持 UniFFI 导出兼容 |
+| `windows/crates/charkle-{types,media,core}/` | **Windows** + **Android** | 零 Win32/Tauri 依赖、通过 `traits/mod.rs` 注入平台能力、保持 `charkle-core` 对 `charkle-types` / `charkle-media` 的 `pub use` 兼容导出与 Android UniFFI 编译畅通 |
 | `/.charkle/` 线协议（`SyncOperations` / `swift_codec`） | **全部 5 端** | Cocoa Reference Epoch 秒数、大写 RFC-4122 UUID、未知字段/枚举值向后容错、不可删墓碑逻辑 |
 | `Resources/BrowserExtension/` | **macOS Safari/Chromium** + **Windows** + **Web** | 保持 MV3 零构建、Safari 经典兼容（`build-safari-extension.sh`）、通过 `extension.test.mjs` |
 | `Resources/FigmaPlugin/` | **macOS** + **Windows** + **iOS** + **Web** | 必须与 `web/figma-plugin/` 逐字节一致，且通过 `node scripts/test-figma-plugin.cjs` |
@@ -71,7 +71,8 @@
 ### 当前待推进 / 进行中重点任务
 | 任务目录 | 目标平台 | 状态 | 核心内容 |
 | :--- | :--- | :--- | :--- |
-| [`11-29-windows-hover-tooltip-standard`](../.trellis/tasks/11-29-windows-hover-tooltip-standard/prd.md) | Windows | **待落地（macOS 已合入 `main`）** | 统一悬停与提示标准（Label `500/0/400/140/60`、Card `700/300`、边缘浮窗空指针 `900/400`、画廊视频/GIF 悬停预览 `500/60/250/140` + 速度门控）、检查器 4 图标快捷行、无嵌套槽分段器与 0 原生 `title=` |
+| [`11-29-windows-workspace-crates-doc-preview-video-hardening-handoff`](../.trellis/tasks/11-29-windows-workspace-crates-doc-preview-video-hardening-handoff/prd.md) | Windows / Android / 全端参考 | **Windows `dev` 工作区改动交接（待验签提审）** | Rust Workspace 3-Crate 拆包（`charkle-types` / `charkle-media` / `charkle-core`）+ 单集成测试二进制 + Cargo/lld-link 调优 + `windows` 0.62 升级；Office/ODF/GB18030/`IFilter` 文档文本预览与元信息隔离；Fluent 2 标题栏搜索 + 底部状态栏 + 深青暗色壳层重整；视频工作台 SSRF/管道死锁/Cookie/缓存并发加固与 Quick Look/检查器精简 |
+| [`11-29-windows-hover-tooltip-standard`](../.trellis/tasks/11-29-windows-hover-tooltip-standard/prd.md) | Windows | **待落地（macOS 已合入 `main`）** | 统一悬停与提示标准（Label `500/0/400/140/60`、Card `700/300`、边缘浮窗空指针 `500/400`、画廊视频/GIF 悬停预览 `500/60/250/140` + 速度门控）、检查器 4 图标快捷行、无嵌套槽分段器与 0 原生 `title=` |
 | [`11-29-windows-context-menu-tag-autocomplete-sync-fastpath`](../.trellis/tasks/11-29-windows-context-menu-tag-autocomplete-sync-fastpath/prd.md) | Windows | **待落地（macOS 已合入 `main`）** | 全画廊/情绪板/侧栏右键菜单精简与去冗余文案、顶栏固定宽度同步胶囊、手动打标中英/拼音/首字母/逗号多标签实时联想、Google Drive 零变更单请求快速短路 + 后台静默巡检 + 统一冷却时钟与间隔设置 |
 | [`11-28-macos-ios-web-video-studio-clips-auth-cache-parity`](../.trellis/tasks/11-28-macos-ios-web-video-studio-clips-auth-cache-parity/prd.md) | macOS / iOS / Web / Android | **macOS 与 Windows 已完整合入 `main`（iOS UI / Web / Android 与[同步可靠性补充交接](../.trellis/tasks/11-28-macos-ios-web-video-studio-clips-auth-cache-parity/sync-reliability-handoff.md)待对齐）** | 视频书签原位合并与可回收临时缓存（含网页视频原位绑定）、非破坏性 NLE 视频片段打点（`videoClipAnnotations` + 区间回放 + 增量 HLC 合并）、B站（`qn=127`）/YouTube（`yt-dlp` + InnerTube）/抖音高清选择与 Vault 加密登录、托管 `yt-dlp`/`FFmpeg` 工具链、Quick Look 统一影院隐藏栏与按格式预览规则 |
 | [`11-27-macos-ios-web-douyin-sync-parity`](../.trellis/tasks/11-27-macos-ios-web-douyin-sync-parity/prd.md) | macOS / iOS / Web | **macOS / iOS / Safari 扩展已合入 `main`（Web 待对齐）** | `SocialPlatform.douyin` + `unknown(String)` 无损同步容错、`prefersZeroDownloadVideoBookmark`、`DouyinPostResolver`、900×1440 竖卡与 Safari 扩展脚本打包对齐 |

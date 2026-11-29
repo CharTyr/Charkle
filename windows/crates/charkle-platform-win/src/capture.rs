@@ -78,7 +78,8 @@ impl Drop for PerMonitorV2DpiGuard {
 #[cfg(target_os = "windows")]
 pub fn enumerate_monitors() -> Vec<MonitorCaptureInfo> {
     let _dpi_guard = PerMonitorV2DpiGuard::enter();
-    use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{LPARAM, RECT};
     use windows::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
     };
@@ -128,7 +129,7 @@ pub fn enumerate_monitors() -> Vec<MonitorCaptureInfo> {
     // SAFETY: `monitors` lives on the stack for the duration of synchronous `EnumDisplayMonitors`.
     let _ = unsafe {
         EnumDisplayMonitors(
-            HDC::default(),
+            None,
             None,
             Some(enum_proc),
             LPARAM(&mut monitors as *mut Vec<MonitorCaptureInfo> as isize),
@@ -224,7 +225,8 @@ const CAPTURE_SUBCLASS_ID: usize = 0x4348_4350; // "CHCP"
 pub fn configure_capture_window_physical(hwnd_raw: isize, bounds: VirtualDesktopBounds) {
     use std::ffi::c_void;
     use std::mem::size_of;
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
         DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
@@ -333,7 +335,7 @@ pub fn configure_capture_window_physical(hwnd_raw: isize, bounds: VirtualDesktop
 
         let _ = SetWindowPos(
             hwnd,
-            HWND_TOPMOST,
+            Some(HWND_TOPMOST),
             bounds.left,
             bounds.top,
             bounds.width as i32,
@@ -414,6 +416,7 @@ fn try_capture_dxgi_primary(
     }
 
     use windows::core::Interface;
+    use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -437,7 +440,7 @@ fn try_capture_dxgi_primary(
         D3D11CreateDevice(
             &adapter,
             D3D_DRIVER_TYPE_UNKNOWN,
-            None,
+            HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             Some(&feature_levels),
             D3D11_SDK_VERSION,
@@ -574,7 +577,6 @@ fn try_capture_dxgi_primary(
 #[cfg(target_os = "windows")]
 fn capture_gdi_virtual_desktop(bounds: &VirtualDesktopBounds) -> Result<Vec<u8>, String> {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDCW, DeleteDC, DeleteObject,
         GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -599,7 +601,7 @@ fn capture_gdi_virtual_desktop(bounds: &VirtualDesktopBounds) -> Result<Vec<u8>,
                     let _ = DeleteDC(*hdc);
                 },
                 SourceDC::Screen(hdc) if !hdc.is_invalid() => unsafe {
-                    let _ = ReleaseDC(HWND::default(), *hdc);
+                    let _ = ReleaseDC(None, *hdc);
                 },
                 _ => {}
             }
@@ -640,14 +642,14 @@ fn capture_gdi_virtual_desktop(bounds: &VirtualDesktopBounds) -> Result<Vec<u8>,
         let screen_dc = if !display_dc.is_invalid() {
             SourceDC::Display(display_dc)
         } else {
-            let fallback = GetDC(HWND::default());
+            let fallback = GetDC(None);
             if fallback.is_invalid() {
                 return Err("CreateDCW(DISPLAY) and GetDC(screen) both failed".to_string());
             }
             SourceDC::Screen(fallback)
         };
 
-        let mem_dc = MemDC(CreateCompatibleDC(screen_dc.raw()));
+        let mem_dc = MemDC(CreateCompatibleDC(Some(screen_dc.raw())));
         if mem_dc.0.is_invalid() {
             return Err("CreateCompatibleDC failed".to_string());
         }
@@ -667,7 +669,7 @@ fn capture_gdi_virtual_desktop(bounds: &VirtualDesktopBounds) -> Result<Vec<u8>,
             0,
             bounds.width as i32,
             bounds.height as i32,
-            screen_dc.raw(),
+            Some(screen_dc.raw()),
             bounds.left,
             bounds.top,
             SRCCOPY | CAPTUREBLT,
@@ -679,7 +681,7 @@ fn capture_gdi_virtual_desktop(bounds: &VirtualDesktopBounds) -> Result<Vec<u8>,
                 0,
                 bounds.width as i32,
                 bounds.height as i32,
-                screen_dc.raw(),
+                Some(screen_dc.raw()),
                 bounds.left,
                 bounds.top,
                 SRCCOPY,

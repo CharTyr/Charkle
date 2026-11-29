@@ -330,8 +330,8 @@ mod win32_impl {
     use std::ffi::c_void;
     use std::mem::size_of;
 
-    use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::core::{w, BOOL, PCWSTR};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
         DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMNCRENDERINGPOLICY, DWMNCRP_ENABLED,
         DWMSBT_MAINWINDOW, DWMSBT_TABBEDWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT,
@@ -387,10 +387,10 @@ mod win32_impl {
         if width <= 0 || height <= 0 {
             return;
         }
-        let hdc = GetDCEx(hwnd, None, DCX_WINDOW | DCX_CACHE);
+        let hdc = GetDCEx(Some(hwnd), None, DCX_WINDOW | DCX_CACHE);
         if !hdc.is_invalid() {
             let _ = PatBlt(hdc, 0, 0, width, height, BLACKNESS);
-            let _ = ReleaseDC(hwnd, hdc);
+            let _ = ReleaseDC(Some(hwnd), hdc);
         }
     }
 
@@ -690,14 +690,14 @@ mod win32_impl {
         let hwnd = HWND(hwnd_raw as *mut c_void);
         // SAFETY: Validates `hwnd` via `IsWindow` before posting standard `WM_NCLBUTTONDOWN`.
         unsafe {
-            if !IsWindow(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+            if !IsWindow(Some(hwnd)).as_bool() || IsZoomed(hwnd).as_bool() {
                 return false;
             }
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = ReleaseCapture();
             PostMessageW(
-                hwnd,
+                Some(hwnd),
                 WM_NCLBUTTONDOWN,
                 WPARAM(hit_test as usize),
                 LPARAM(pack_screen_point_lparam(pt.x, pt.y)),
@@ -797,12 +797,12 @@ mod win32_impl {
                     {
                         // Keep Alt+F4 working cleanly without WS_SYSMENU; WM_CLOSE routes through
                         // Tauri's CloseRequested handler (including Minimal Background Shelf Mode).
-                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                         return Some(LRESULT(0));
                     }
                     WM_SYSCOMMAND if (wparam.0 & 0xFFF0) == SC_CLOSE as usize => {
                         // Keep Taskbar Close working cleanly without WS_SYSMENU.
-                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                         return Some(LRESULT(0));
                     }
                     WM_SYSCOMMAND => {

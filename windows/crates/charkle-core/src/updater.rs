@@ -173,34 +173,9 @@ impl PartialOrd for CharkleSemanticVersion {
 // GitHub Release DTOs & Domain Models
 // =========================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GitHubReleaseAssetDto {
-    pub name: String,
-    pub browser_download_url: String,
-    pub size: u64,
-    #[serde(default)]
-    pub content_type: Option<String>,
-    #[serde(default)]
-    pub digest: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GitHubReleaseDto {
-    pub tag_name: String,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub body: Option<String>,
-    pub html_url: String,
-    #[serde(default)]
-    pub draft: bool,
-    #[serde(default)]
-    pub prerelease: bool,
-    #[serde(default)]
-    pub published_at: Option<String>,
-    #[serde(default)]
-    pub assets: Vec<GitHubReleaseAssetDto>,
-}
+pub use charkle_types::release_helpers::{
+    extract_sha256_from_asset_digest, GitHubReleaseAssetDto, GitHubReleaseDto,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -495,26 +470,6 @@ pub fn select_windows_installer_asset(
     }
 
     best.map(|(_, asset)| asset)
-}
-
-/// Extracts a 64-hex lowercase SHA-256 digest from GitHub Releases' native `asset.digest`
-/// field (typically formatted as `sha256:<64-hex>`).
-pub fn extract_sha256_from_asset_digest(digest: Option<&str>) -> Option<String> {
-    let raw = digest?.trim();
-    let candidate = raw
-        .strip_prefix("sha256:")
-        .or_else(|| raw.strip_prefix("SHA256:"))
-        .unwrap_or(raw)
-        .trim();
-    if is_sha256_hex(candidate) {
-        Some(candidate.to_ascii_lowercase())
-    } else {
-        None
-    }
-}
-
-fn is_sha256_hex(token: &str) -> bool {
-    token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn extract_first_sha256_in_text(text: &str) -> Option<String> {

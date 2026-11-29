@@ -192,6 +192,11 @@ const AssetCardContextMenu: React.FC<AssetCardContextMenuProps> = ({
   const menuTargetIds = menuState.targetIds;
   const menuCountSuffix = menuTargetIds.length > 1 ? ` (${menuTargetIds.length} 项)` : '';
   const releasableVideoIds = (() => {
+    if (menuTargetIds.length === 1 && menuTargetIds[0] === asset.id) {
+      return !asset.isTrashed && asset.mediaKind === 'webBookmark' && hasLocalVideoOriginal(asset)
+        ? [asset.id]
+        : [];
+    }
     const lib = useLibraryStore.getState();
     const byId = new Map<string, AssetRecord>();
     for (const item of lib.assets) byId.set(item.id, item);
@@ -1424,48 +1429,85 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
           {selected && <Checkmark16Regular className="w-3.5 h-3.5" />}
         </button>
 
-        {/* Top-right compact media & offline pin badges (hidden under active video muted pill) */}
+        {/* Top-right unified single badge (at most 1 compact pill; dot color differentiates cached vs online-only, detailed status in Tooltip) */}
         {!(
           canHoverLivePreview &&
           hoverMediaReady &&
           (asset.mediaKind === 'video' || hasBoundLocalVideo)
-        ) && (
-          <div className="pointer-events-none absolute top-1.5 right-1.5 flex items-center gap-1">
-            {hasBoundLocalVideo && (
-              <span
-                data-testid="asset-card-local-video-badge"
-                title="已下载本地视频并与来源网站合并"
-                className="h-5 px-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent)]/92 text-[var(--accent-text)] text-[10px] font-semibold inline-flex items-center gap-0.5 shadow-[0_1px_4px_rgba(0,0,0,0.3)]"
-              >
-                <Play16Filled className="w-2.5 h-2.5" />
-                <span>本地</span>
-              </span>
-            )}
-            {asset.pinnedOffline && (
-              <span
-                title="已始终保留在本地"
-                className="h-[18px] w-[18px] rounded-[var(--win-radius-control)] bg-black/52 border border-white/20 text-white/92 inline-flex items-center justify-center"
-              >
-                <ArrowDownload16Regular className="w-3 h-3" />
-              </span>
-            )}
-            {mediaBadge && (
-              <span
-                className={[
-                  'h-5 px-1.5 rounded-[var(--win-radius-control)] text-[10px] font-semibold charkle-tabular inline-flex items-center gap-0.5',
-                  isXiaohongshu
-                    ? 'bg-[#FF2442] text-white shadow-[0_1px_4px_rgba(255,36,66,0.35)]'
-                    : isDouyin
-                      ? 'bg-[#161823]/92 text-white border border-white/15 shadow-[0_1px_4px_rgba(0,0,0,0.32)]'
-                      : 'bg-black/56 text-white/95 charkle-mono',
-                ].join(' ')}
-              >
-                {asset.mediaKind === 'model3D' && <Cube16Regular className="w-2.5 h-2.5" />}
-                {mediaBadge}
-              </span>
-            )}
-          </div>
-        )}
+        ) &&
+          (() => {
+            const isOnlineBookmarkVideo =
+              !hasBoundLocalVideo &&
+              asset.mediaKind === 'webBookmark' &&
+              Boolean(social?.hasVideo || asset.richMetadata?.webPage?.hasVideo);
+            const badgeTooltip = hasBoundLocalVideo
+              ? `${mediaBadge ?? '视频'} · 已缓存本地视频（${asset.pinnedOffline ? '始终保留离线' : '按需缓存'}）`
+              : isOnlineBookmarkVideo
+                ? `${mediaBadge ?? '视频'} · 仅在线书签（未下载本地视频）`
+                : asset.pinnedOffline
+                  ? `${mediaBadge ? `${mediaBadge} · ` : ''}已始终保留在本地`
+                  : undefined;
+
+            if (mediaBadge) {
+              return (
+                <div className="pointer-events-none absolute top-1.5 right-1.5 flex items-center">
+                  <span
+                    data-testid={
+                      hasBoundLocalVideo
+                        ? 'asset-card-local-video-badge'
+                        : 'asset-card-media-badge'
+                    }
+                    title={badgeTooltip}
+                    className={[
+                      'pointer-events-auto h-5 px-1.5 rounded-[var(--win-radius-control)] text-[10px] font-semibold charkle-tabular inline-flex items-center gap-1',
+                      isXiaohongshu
+                        ? 'bg-[#FF2442] text-white shadow-[0_1px_4px_rgba(255,36,66,0.35)]'
+                        : isDouyin
+                          ? 'bg-[#161823]/92 text-white border border-white/15 shadow-[0_1px_4px_rgba(0,0,0,0.32)]'
+                          : 'bg-black/58 text-white/95 charkle-mono',
+                    ].join(' ')}
+                  >
+                    {hasBoundLocalVideo ? (
+                      <span
+                        aria-hidden="true"
+                        className={[
+                          'w-1.5 h-1.5 rounded-full shrink-0',
+                          asset.pinnedOffline ? 'bg-[#34D399]' : 'bg-[#60A5FA]',
+                        ].join(' ')}
+                      />
+                    ) : isOnlineBookmarkVideo ? (
+                      <span
+                        aria-hidden="true"
+                        className="w-1.5 h-1.5 rounded-full border border-white/60 shrink-0"
+                      />
+                    ) : asset.pinnedOffline ? (
+                      <span
+                        aria-hidden="true"
+                        className="w-1.5 h-1.5 rounded-full bg-[#34D399] shrink-0"
+                      />
+                    ) : null}
+                    {asset.mediaKind === 'model3D' && <Cube16Regular className="w-2.5 h-2.5" />}
+                    <span>{mediaBadge}</span>
+                  </span>
+                </div>
+              );
+            }
+
+            if (asset.pinnedOffline) {
+              return (
+                <div className="pointer-events-none absolute top-1.5 right-1.5 flex items-center">
+                  <span
+                    title="已始终保留在本地"
+                    className="pointer-events-auto h-[18px] w-[18px] rounded-[var(--win-radius-control)] bg-black/52 border border-white/20 text-white/92 inline-flex items-center justify-center"
+                  >
+                    <ArrowDownload16Regular className="w-3 h-3" />
+                  </span>
+                </div>
+              );
+            }
+
+            return null;
+          })()}
 
         {/* Bottom calm gradient title & star caption on hover (images, GIFs, videos) */}
         {showHoverCaption && (

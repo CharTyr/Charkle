@@ -7,7 +7,7 @@
 #![allow(unsafe_code)]
 
 use async_trait::async_trait;
-use charkle_core::traits::SecretVault;
+use charkle_types::traits::SecretVault;
 
 #[cfg(target_os = "windows")]
 use windows::core::{PCWSTR, PWSTR};
@@ -32,7 +32,7 @@ impl Drop for LocalMemGuard {
         if !self.0.is_null() {
             // SAFETY: Pointer was allocated by CryptProtectData / CryptUnprotectData via LocalAlloc.
             unsafe {
-                let _ = LocalFree(HLOCAL(self.0.cast()));
+                let _ = LocalFree(Some(HLOCAL(self.0.cast())));
             }
         }
     }
@@ -139,7 +139,7 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
 pub struct WinCredentialVault {
     target_prefix: String,
     #[cfg(not(target_os = "windows"))]
-    fallback: std::sync::Arc<charkle_core::traits::InMemorySecretVault>,
+    fallback: std::sync::Arc<charkle_types::traits::InMemorySecretVault>,
 }
 
 impl Default for WinCredentialVault {
@@ -157,7 +157,7 @@ impl WinCredentialVault {
         Self {
             target_prefix: prefix.into(),
             #[cfg(not(target_os = "windows"))]
-            fallback: std::sync::Arc::new(charkle_core::traits::InMemorySecretVault::new()),
+            fallback: std::sync::Arc::new(charkle_types::traits::InMemorySecretVault::new()),
         }
     }
 
@@ -257,7 +257,7 @@ fn read_raw_credential_blob(target: &str) -> Result<Option<Vec<u8>>, String> {
         CredReadW(
             PCWSTR(target_wide.as_ptr()),
             CRED_TYPE_GENERIC,
-            0,
+            None,
             &mut cred_ptr,
         )
     };
@@ -317,7 +317,7 @@ fn write_raw_credential_blob(target: &str, blob: &[u8]) -> Result<(), String> {
 fn delete_raw_credential_blob(target: &str) -> Result<(), String> {
     let target_wide = to_wide_null(target);
     // SAFETY: `target_wide` is a valid NUL-terminated UTF-16 string.
-    let res = unsafe { CredDeleteW(PCWSTR(target_wide.as_ptr()), CRED_TYPE_GENERIC, 0) };
+    let res = unsafe { CredDeleteW(PCWSTR(target_wide.as_ptr()), CRED_TYPE_GENERIC, None) };
     if let Err(err) = res {
         if err.code() == ERROR_NOT_FOUND.to_hresult() {
             return Ok(());

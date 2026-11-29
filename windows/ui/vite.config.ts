@@ -28,5 +28,7 @@ export default defineConfig({
     setupFiles: ['./src/test-setup.ts'],
     include: ['src/**/*.test.{ts,tsx}'],
     testTimeout: 20_000,
+    maxWorkers: 4,
+    minWorkers: 1,
   },
 });

@@ -3,6 +3,7 @@ import {
   Add16Regular,
   ArrowDownload16Regular,
   ArrowSort16Regular,
+  ChevronDown12Regular,
   Dismiss16Regular,
   Star16Filled,
   Star16Regular,
@@ -15,6 +16,7 @@ import {
   CharkleSlider,
   CustomSelect,
   FILTER_PRESET_COLORS,
+  Popover,
   SegmentedControl,
   Tooltip,
   m,
@@ -114,17 +116,13 @@ export interface TopFilterCapsuleProps {
   galleryViewportWidth?: number;
   /** Section heading displayed on the left side of the collapsible Fluent 2 gallery header. */
   sectionTitle?: string;
-  /** Total item count displayed beside the heading in tabular numerals. */
-  itemCount?: number;
   /** Live vertical scroll container driving zero-rerender scroll-linked sticky collapse (0px -> 48px). */
   scrollContainer?: HTMLDivElement | null;
 }
 
 /**
  * Windows 11 Fluent 2 Collapsible Sticky Gallery Header (`fluent2-design-system.md` §3.2 & §6.2):
- * - Expanded (`scrollTop = 0`): 24px SemiBold `.win-display-title` heading + tabular item count on left;
- *   crisp 32px-tall aligned Fluent toolbar on right (Filter, Sort, 4-mode layout SegmentedControl,
- *   Density slider with +/- steps, Quick Moodboard CTA). Search lives in Sidebar; Inspector toggle in Titlebar.
+ * - Expanded (`scrollTop = 0`): large section heading and aligned Fluent filter, sort and view controls.
  * - Scrolled (`0px -> 48px`): zero-rerender `useScroll` + `useTransform` glides out display heading,
  *   fades in compact sticky title, and reveals `.win-acrylic-header` + 1px bottom divider.
  * - Expandable Visual Filter card (`data-testid="visual-filter-bar"`) with 4px/8px Fluent geometry.
@@ -132,7 +130,6 @@ export interface TopFilterCapsuleProps {
 export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
   galleryViewportWidth = 960,
   sectionTitle,
-  itemCount,
   scrollContainer = null,
 }) => {
   const destination = useCoordinatorStore((s) => s.destination);
@@ -142,9 +139,10 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
   const setCardScale = useCoordinatorStore((s) => s.setCardScale);
   const filterOpen = useCoordinatorStore((s) => s.visualFilterBarOpen);
   const toggleFilterOpen = useCoordinatorStore((s) => s.toggleVisualFilterBar);
-  const setMoodboardGeneratorOpen = useCoordinatorStore((s) => s.setMoodboardGeneratorOpen);
 
-  const assetsLength = useLibraryStore((s) => s.assets.length);
+  const [viewMenuOpen, setViewMenuOpen] = useState(false);
+  const viewBtnRef = useRef<HTMLButtonElement | null>(null);
+
   const folders = useLibraryStore((s) => s.folders);
   const smartFolders = useLibraryStore((s) => s.smartFolders);
   const criteria = useLibraryStore((s) => s.criteria);
@@ -176,7 +174,6 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
     }
   }, [sectionTitle, destination, folders, smartFolders]);
 
-  const resolvedCount = itemCount ?? assetsLength;
   const visualFilterCount = countVisualFiltersOnly(criteria);
   const usableWidth = Math.max(240, galleryViewportWidth - 32);
 
@@ -261,14 +258,14 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
 
   // Progressive responsive widths so 251px ultra-narrow -> 800px -> 2560px wide never overflows or clips
   const supportsDensity = layoutMode !== 'galleryFilmstrip' && layoutMode !== 'ringGallery';
-  const showHeading = effectiveWidth <= 0 || effectiveWidth >= 480;
+  const activeLayoutMeta =
+    layoutModes.find((item) => item.mode === layoutMode) ?? layoutModes[0];
+  const showHeading = effectiveWidth <= 0 || effectiveWidth >= 420;
   const isTightHeader = !showHeading;
-  const showSortInRow = effectiveWidth <= 0 || effectiveWidth >= 340;
-  const compactSort = effectiveWidth > 0 && effectiveWidth < 430;
-  const showDensitySlider = supportsDensity && (effectiveWidth <= 0 || effectiveWidth >= 660);
-  const showFilterLabel = effectiveWidth <= 0 || effectiveWidth >= 740;
-  const showFullMoodboardLabel = effectiveWidth <= 0 || effectiveWidth >= 960;
-  const showCompactMoodboardLabel = !showFullMoodboardLabel && effectiveWidth >= 780;
+  const showSortInRow = effectiveWidth <= 0 || effectiveWidth >= 320;
+  const compactSort = effectiveWidth > 0 && effectiveWidth < 400;
+  const showFilterLabel = effectiveWidth <= 0 || effectiveWidth >= 460;
+  const showViewLabel = effectiveWidth <= 0 || effectiveWidth >= 460;
 
   const scrollBinderKey = useMemo(() => {
     const destId =
@@ -307,19 +304,16 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
             isTightHeader ? 'px-2.5 justify-between gap-1.5' : 'px-4 justify-between gap-3',
           ].join(' ')}
         >
-          {/* Left: Morphing Section Heading (24px Display -> 14px Compact Sticky Title) */}
+          {/* Left: Morphing Section Heading */}
           {showHeading ? (
             <div className="relative flex-1 min-w-0 h-full flex items-center overflow-hidden">
               <m.div
                 style={{ opacity: displayOpacity, y: displayY }}
-                className="flex items-baseline gap-2 min-w-0 max-w-full"
+                className="flex items-baseline min-w-0 max-w-full"
               >
-                <h1 className="win-display-title whitespace-nowrap text-[var(--text-primary)] truncate">
+                <h1 className="win-display-title text-[28px] whitespace-nowrap text-[var(--text-primary)] truncate">
                   {resolvedTitle}
                 </h1>
-                <span className="text-[12px] font-medium text-[var(--text-tertiary)] charkle-tabular shrink-0">
-                  {resolvedCount.toLocaleString()}
-                </span>
               </m.div>
 
               <m.div
@@ -329,9 +323,6 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
               >
                 <span className="text-[14px] font-semibold leading-[20px] whitespace-nowrap text-[var(--text-primary)] truncate">
                   {resolvedTitle}
-                </span>
-                <span className="text-[11.5px] font-medium text-[var(--text-tertiary)] charkle-tabular shrink-0">
-                  {resolvedCount.toLocaleString()}
                 </span>
               </m.div>
             </div>
@@ -399,14 +390,59 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
               </div>
             )}
 
-            {/* 3. 4-Mode View Switcher SegmentedControl */}
+            {/* 3. Consolidated "视图 ▾" Popover (4-Mode Layout Switcher + Card Density Slider) */}
+            <Tooltip content="切换布局模式与卡片密度" shortcut="Ctrl+1~4">
+              <Button
+                ref={viewBtnRef}
+                variant="standard"
+                size={showViewLabel ? 'sm' : 'icon'}
+                active={viewMenuOpen}
+                aria-expanded={viewMenuOpen}
+                aria-label="视图"
+                data-testid="gallery-view-menu-btn"
+                onClick={() => setViewMenuOpen((v) => !v)}
+                className="shrink-0"
+              >
+                <CharkleIcon
+                  name={activeLayoutMeta.icon}
+                  style="duotone"
+                  size={16}
+                  isActive={viewMenuOpen}
+                />
+                {showViewLabel && <span>视图</span>}
+                {showViewLabel && (
+                  <ChevronDown12Regular className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
+                )}
+              </Button>
+            </Tooltip>
+          </div>
+        </m.div>
+      </header>
+
+      <Popover
+        open={viewMenuOpen}
+        onOpenChange={setViewMenuOpen}
+        anchorEl={viewBtnRef.current}
+        placement="bottom-end"
+        className="w-[252px] p-3"
+      >
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                布局模式
+              </span>
+              <span className="text-[11px] text-[var(--text-tertiary)]">
+                {activeLayoutMeta.ariaLabel}
+              </span>
+            </div>
             <SegmentedControl<GalleryLayoutMode>
               value={layoutMode}
               onChange={setLayoutMode}
               size="xs"
               ariaLabel="画廊布局模式"
               layoutId="win-gallery-layout-mode"
-              className="h-8 shrink-0"
+              className="w-full grid grid-cols-4 h-8"
               options={layoutModes.map((item) => ({
                 value: item.mode,
                 label: '',
@@ -424,68 +460,58 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
                 ),
               }))}
             />
+          </div>
 
-            {/* 4. Density Slider + -/+ Step Buttons */}
-            {showDensitySlider && (
-              <div
-                title="支持按住 Ctrl + 滚轮缩放"
-                className="win-control-elevation h-8 px-1.5 inline-flex items-center gap-1 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] shrink-0"
-              >
-                <Tooltip content="缩小卡片、显示更多列" shortcut="Ctrl+滚轮">
+          {supportsDensity && (
+            <>
+              <div className="h-px bg-[var(--win-stroke-divider)]" />
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                    卡片大小
+                  </span>
+                  <span className="text-[10.5px] charkle-mono text-[var(--text-tertiary)]">
+                    Ctrl + 滚轮
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     aria-label="缩小卡片"
                     onClick={() =>
                       setCardScale(steppedColumnWidth(cardScale, -1, layoutMode, usableWidth, 12))
                     }
-                    className="charkle-pressable h-6 w-6 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] cursor-pointer"
+                    className="charkle-pressable h-6 w-6 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] cursor-pointer shrink-0"
                   >
                     <Subtract16Regular className="w-3.5 h-3.5" />
                   </button>
-                </Tooltip>
-                <CharkleSlider
-                  min={130}
-                  max={420}
-                  step={1}
-                  value={cardScale}
-                  onChange={(val) => setCardScale(val)}
-                  ariaLabel="卡片缩放尺寸"
-                  variant="standard"
-                  size="sm"
-                  className="w-[68px]"
-                />
-                <Tooltip content="放大卡片、清晰浏览细节" shortcut="Ctrl+滚轮">
+                  <CharkleSlider
+                    min={130}
+                    max={420}
+                    step={1}
+                    value={cardScale}
+                    onChange={(val) => setCardScale(val)}
+                    ariaLabel="卡片缩放尺寸"
+                    variant="standard"
+                    size="sm"
+                    className="flex-1 min-w-0"
+                  />
                   <button
                     type="button"
                     aria-label="放大卡片"
                     onClick={() =>
                       setCardScale(steppedColumnWidth(cardScale, 1, layoutMode, usableWidth, 12))
                     }
-                    className="charkle-pressable h-6 w-6 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] cursor-pointer"
+                    className="charkle-pressable h-6 w-6 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] cursor-pointer shrink-0"
                   >
                     <Add16Regular className="w-3.5 h-3.5" />
                   </button>
-                </Tooltip>
+                </div>
               </div>
-            )}
-
-            {/* 5. Quick Moodboard Generator CTA */}
-            <Tooltip content="快速生成情绪板">
-              <Button
-                variant="standard"
-                size={showFullMoodboardLabel || showCompactMoodboardLabel ? 'sm' : 'icon'}
-                aria-label="快速生成情绪板"
-                onClick={() => setMoodboardGeneratorOpen(true)}
-                className="shrink-0"
-              >
-                <CharkleIcon name="sparkle-board" style="duotone" size={16} isActive />
-                {showFullMoodboardLabel && <span>快速生成情绪板</span>}
-                {showCompactMoodboardLabel && <span>情绪板</span>}
-              </Button>
-            </Tooltip>
-          </div>
-        </m.div>
-      </header>
+            </>
+          )}
+        </div>
+      </Popover>
 
       {/* Expandable Fluent 2 Visual Filter Card (matching Sticky Header Acrylic glass) */}
       {filterOpen && (

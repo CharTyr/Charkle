@@ -8,12 +8,13 @@ import {
   CloudOff16Regular,
   Color16Regular,
   Delete16Regular,
+  DocumentCopy16Regular,
   Edit16Regular,
   FolderAdd16Regular,
+  FolderOpen16Regular,
   FolderProhibited16Regular,
   MoreHorizontal16Regular,
   Prohibited12Regular,
-  Sparkle16Regular,
 } from '@fluentui/react-icons';
 import {
   Button,
@@ -43,6 +44,7 @@ import {
   registerPointerDragHandlers,
   wasRecentPointerDrag,
 } from '../dnd/PointerDragContext';
+import { runMaterialPackageImport } from '../import/materialPackageImport';
 import { FolderCustomizationPopover } from './FolderCustomizationPopover';
 
 export const ASSET_DRAG_MIME = 'application/x-charkle-asset-ids';
@@ -279,7 +281,7 @@ const FolderRow: React.FC<FolderRowProps> = ({
           isMultiSelected
             ? 'bg-[var(--accent-soft)] ring-1 ring-[var(--accent-ring)] text-[var(--accent)] font-medium'
             : isDestinationSelected
-              ? 'bg-[var(--win-subtle-active)] text-[var(--text-primary)] font-medium'
+              ? 'bg-[var(--win-workspace-nav-selected)] text-[var(--text-primary)] font-medium'
               : 'text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)]',
           dropZone === 'inside' ? 'ring-2 ring-[var(--accent)] bg-[var(--accent-soft)]' : '',
         ].join(' ')}
@@ -478,7 +480,16 @@ const FolderRow: React.FC<FolderRowProps> = ({
               重命名…
             </MenuItem>
             <MenuItem
-              icon={<Sparkle16Regular className="w-4 h-4" />}
+              icon={<FolderOpen16Regular className="w-4 h-4" />}
+              onSelect={() => {
+                setMenuOpen(false);
+                void runMaterialPackageImport('files', folder.id);
+              }}
+            >
+              导入外部素材包至此…
+            </MenuItem>
+            <MenuItem
+              icon={<DocumentCopy16Regular className="w-4 h-4" />}
               onSelect={() => {
                 setMenuOpen(false);
                 openDeduplication({

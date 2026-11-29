@@ -25,7 +25,7 @@ import {
   buildFolderTree,
   createDefaultFilterCriteria,
   flattenFolderTree,
-  hasAttachedVideoFile,
+  isPlainWebBookmark,
   wireDateToMs,
   type AssetRecord,
   type ClipboardPreview,
@@ -170,22 +170,6 @@ function buildNotchRimPath(
     `L ${(w - topR).toFixed(2)} ${topR.toFixed(2)}`,
     `C ${(w - topR).toFixed(2)} ${(topR * (1 - k)).toFixed(2)} ${(w - topR * k).toFixed(2)} 0 ${(w - 0.5).toFixed(2)} 0`,
   ].join(' ');
-}
-
-function isPlainWebBookmark(asset: AssetRecord): boolean {
-  if (asset.mediaKind !== 'webBookmark') return false;
-  if (asset.richMetadata?.githubRepo || asset.richMetadata?.socialPost) return false;
-  if (hasAttachedVideoFile(asset)) return false;
-  const web = asset.richMetadata?.webPage;
-  if (
-    web &&
-    ((web.attachments && web.attachments.length > 0) ||
-      Boolean(web.summary?.trim()) ||
-      Boolean(web.hasVideo))
-  ) {
-    return false;
-  }
-  return Boolean(asset.sourceURL?.trim());
 }
 
 function formatClipboardUrlPrompt(clip: ClipboardPreview): string {

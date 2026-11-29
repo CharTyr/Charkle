@@ -20,13 +20,11 @@ use serde_json::Value;
 use url::Url;
 use uuid::Uuid;
 
+use crate::douyin::DouyinURLParser;
 use crate::error::{CoreError, CoreResult};
-use crate::media::douyin::DouyinURLParser;
-use crate::media::video_platform::{
-    VideoPlatformReference, VideoPlatformURLParser, STREAM_BROWSER_UA,
-};
 use crate::models::core::SocialPlatform;
 use crate::traits::SecretVault;
+use crate::video_platform::{VideoPlatformReference, VideoPlatformURLParser, STREAM_BROWSER_UA};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,9 +165,7 @@ pub struct StoredVideoPlatformSession {
 }
 
 fn sanitize_cookie_token(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| !matches!(c, '\r' | '\n' | '\t' | '\0'))
-        .collect()
+    raw.chars().filter(|&c| !c.is_control()).collect()
 }
 
 /// Checks whether a set of extracted cookies contains real authenticated session credentials
@@ -178,10 +174,16 @@ pub fn has_authenticated_cookies(
     platform: VideoAuthPlatform,
     cookies: &[VideoCookieEntry],
 ) -> bool {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     let has_non_empty = |target: &str| {
-        cookies
-            .iter()
-            .any(|c| c.name == target && !c.value.trim().is_empty())
+        cookies.iter().any(|c| {
+            c.name == target
+                && !c.value.trim().is_empty()
+                && (c.expires <= 0 || c.expires >= now_unix)
+        })
     };
     match platform {
         VideoAuthPlatform::Bilibili => has_non_empty("SESSDATA"),
@@ -202,23 +204,25 @@ pub fn has_authenticated_cookies(
     }
 }
 
-fn cookie_domain_matches_host(cookie_domain: &str, host: &str) -> bool {
-    let clean_domain = cookie_domain
-        .trim()
-        .trim_start_matches('.')
-        .to_ascii_lowercase();
+fn cookie_domain_matches_host(entry: &VideoCookieEntry, host: &str) -> bool {
+    let raw_domain = entry.domain.trim();
+    let allow_subdomains = entry.include_subdomains || raw_domain.starts_with('.');
+    let clean_domain = raw_domain.trim_start_matches('.').to_ascii_lowercase();
     let clean_host = host.trim().to_ascii_lowercase();
     if clean_domain.is_empty() || clean_host.is_empty() {
         return false;
     }
-    clean_host == clean_domain
-        || (clean_host.len() > clean_domain.len()
-            && clean_host.ends_with(&clean_domain)
-            && clean_host.as_bytes()[clean_host.len() - clean_domain.len() - 1] == b'.')
+    if clean_host == clean_domain {
+        return true;
+    }
+    allow_subdomains
+        && clean_host.len() > clean_domain.len()
+        && clean_host.ends_with(&clean_domain)
+        && clean_host.as_bytes()[clean_host.len() - clean_domain.len() - 1] == b'.'
 }
 
-/// Builds an in-memory HTTP `Cookie` request header for `host`, omitting expired entries and
-/// stripping any control characters.
+/// Builds an in-memory HTTP `Cookie` request header for an HTTPS `host`, respecting host-only vs.
+/// domain-wide scoping, omitting expired entries, and stripping any control characters.
 pub fn build_http_cookie_header(cookies: &[VideoCookieEntry], host: &str) -> Option<String> {
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -231,12 +235,22 @@ pub fn build_http_cookie_header(cookies: &[VideoCookieEntry], host: &str) -> Opt
         if entry.expires > 0 && entry.expires < now_unix {
             continue;
         }
-        if !cookie_domain_matches_host(&entry.domain, host) {
+        if !cookie_domain_matches_host(entry, host) {
+            continue;
+        }
+        // Only send root-scoped or broad-path cookies when calling arbitrary endpoints on `host`.
+        let path_trimmed = entry.path.trim();
+        if !path_trimmed.is_empty() && path_trimmed != "/" {
             continue;
         }
         let name = sanitize_cookie_token(&entry.name);
         let value = sanitize_cookie_token(&entry.value);
-        if name.is_empty() || value.is_empty() || name.contains(';') || value.contains(';') {
+        if name.is_empty()
+            || value.is_empty()
+            || name.contains(';')
+            || name.contains('=')
+            || value.contains(';')
+        {
             continue;
         }
         if seen_names.insert(name.clone()) {
@@ -252,10 +266,12 @@ pub fn format_netscape_cookies_txt(cookies: &[VideoCookieEntry]) -> String {
     let mut out =
         String::from("# Netscape HTTP Cookie File\n# Generated transiently by Charkle\n\n");
     for entry in cookies {
-        let domain = sanitize_cookie_token(entry.domain.trim());
+        let domain = sanitize_cookie_token(entry.domain.trim())
+            .trim_start_matches('#')
+            .to_string();
         let name = sanitize_cookie_token(entry.name.trim());
         let value = sanitize_cookie_token(entry.value.trim());
-        if domain.is_empty() || name.is_empty() {
+        if domain.is_empty() || domain.contains(char::is_whitespace) || name.is_empty() {
             continue;
         }
         let path_raw = sanitize_cookie_token(entry.path.trim());
@@ -289,10 +305,14 @@ impl EphemeralCookieFile {
         fs::create_dir_all(staging_dir)?;
         let path = staging_dir.join(format!("charkle-ck-{}.txt", Uuid::new_v4().simple()));
         let payload = format_netscape_cookies_txt(cookies);
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)?;
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path)?;
         file.write_all(payload.as_bytes())?;
         file.flush()?;
         Ok(Self { path })
@@ -303,48 +323,97 @@ impl EphemeralCookieFile {
     }
 }
 
+fn zero_and_remove_cookie_file(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        if let Ok(mut file) = OpenOptions::new().write(true).open(path) {
+            let len = meta.len().min(256 * 1024) as usize;
+            let _ = file.write_all(&vec![0u8; len]);
+            let _ = file.flush();
+        }
+    }
+    let _ = fs::remove_file(path);
+}
+
 impl Drop for EphemeralCookieFile {
     fn drop(&mut self) {
-        if let Ok(meta) = fs::metadata(&self.path) {
-            if let Ok(mut file) = OpenOptions::new().write(true).open(&self.path) {
-                let len = meta.len().min(256 * 1024) as usize;
-                let _ = file.write_all(&vec![0u8; len]);
-                let _ = file.flush();
-            }
-        }
-        let _ = fs::remove_file(&self.path);
+        zero_and_remove_cookie_file(&self.path);
     }
 }
 
-/// Verifies Bilibili cookies live against `/x/web-interface/nav` to fetch username, avatar,
-/// and VIP (`大会员`) status.
-pub async fn verify_bilibili_session_account(
+/// Zeroes and removes any leftover `charkle-ck-*.txt` files in `staging_dir` that may have been
+/// orphaned by an abnormal process termination or crash while a subprocess was running.
+pub fn sweep_stale_ephemeral_cookie_files(staging_dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return 0;
+    };
+    let mut swept = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("charkle-ck-") && name.ends_with(".txt") && path.is_file() {
+            zero_and_remove_cookie_file(&path);
+            swept += 1;
+        }
+    }
+    swept
+}
+
+/// Three-state outcome of verifying Bilibili session cookies against `/x/web-interface/nav`,
+/// separating explicit server-side expiry/revocation from transient network errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BilibiliSessionVerifyOutcome {
+    Authenticated(VideoPlatformAccountStatus),
+    Unauthenticated,
+    NetworkError,
+}
+
+/// Verifies Bilibili cookies live against `/x/web-interface/nav`, distinguishing expired/revoked
+/// sessions (`Unauthenticated`) from transient connectivity failures (`NetworkError`).
+pub async fn verify_bilibili_session_account_detailed(
     cookies: &[VideoCookieEntry],
-) -> Option<VideoPlatformAccountStatus> {
-    let cookie_header = build_http_cookie_header(cookies, "api.bilibili.com")?;
-    let client = Client::builder()
+) -> BilibiliSessionVerifyOutcome {
+    let Some(cookie_header) = build_http_cookie_header(cookies, "api.bilibili.com") else {
+        return BilibiliSessionVerifyOutcome::Unauthenticated;
+    };
+    let Ok(client) = Client::builder()
         .timeout(Duration::from_secs(10))
         .user_agent(STREAM_BROWSER_UA)
-        .redirect(crate::net_safety::public_redirect_policy(4, false))
+        .dns_resolver(crate::net_safety::public_dns_resolver())
+        .redirect(crate::net_safety::same_origin_no_downgrade_redirect_policy(
+            4,
+        ))
         .build()
-        .ok()?;
-    let resp = client
+    else {
+        return BilibiliSessionVerifyOutcome::NetworkError;
+    };
+    let Ok(mut resp) = client
         .get("https://api.bilibili.com/x/web-interface/nav")
         .header("Referer", "https://www.bilibili.com/")
         .header("Cookie", cookie_header)
         .send()
         .await
-        .ok()?;
+    else {
+        return BilibiliSessionVerifyOutcome::NetworkError;
+    };
     if !resp.status().is_success() {
-        return None;
+        return BilibiliSessionVerifyOutcome::NetworkError;
     }
-    let root: Value = resp.json().await.ok()?;
-    if root.get("code").and_then(Value::as_i64) != Some(0) {
-        return None;
+    let Ok(root) = crate::net_safety::read_bounded_json::<Value>(&mut resp, 512 * 1024).await
+    else {
+        return BilibiliSessionVerifyOutcome::NetworkError;
+    };
+    match root.get("code").and_then(Value::as_i64) {
+        Some(-101) => return BilibiliSessionVerifyOutcome::Unauthenticated,
+        Some(0) => {}
+        _ => return BilibiliSessionVerifyOutcome::NetworkError,
     }
-    let data = root.get("data")?.as_object()?;
+    let Some(data) = root.get("data").and_then(Value::as_object) else {
+        return BilibiliSessionVerifyOutcome::NetworkError;
+    };
     if data.get("isLogin").and_then(Value::as_bool) != Some(true) {
-        return None;
+        return BilibiliSessionVerifyOutcome::Unauthenticated;
     }
 
     let uname = data
@@ -380,7 +449,7 @@ pub async fn verify_bilibili_session_account(
         None
     };
 
-    Some(VideoPlatformAccountStatus {
+    BilibiliSessionVerifyOutcome::Authenticated(VideoPlatformAccountStatus {
         platform: VideoAuthPlatform::Bilibili,
         signed_in: true,
         display_name: uname.or_else(|| Some("Bilibili 账号".to_string())),
@@ -393,8 +462,20 @@ pub async fn verify_bilibili_session_account(
     })
 }
 
+/// Verifies Bilibili cookies live against `/x/web-interface/nav` to fetch username, avatar,
+/// and VIP (`大会员`) status.
+pub async fn verify_bilibili_session_account(
+    cookies: &[VideoCookieEntry],
+) -> Option<VideoPlatformAccountStatus> {
+    match verify_bilibili_session_account_detailed(cookies).await {
+        BilibiliSessionVerifyOutcome::Authenticated(status) => Some(status),
+        BilibiliSessionVerifyOutcome::Unauthenticated
+        | BilibiliSessionVerifyOutcome::NetworkError => None,
+    }
+}
+
 /// Builds a `VideoPlatformAccountStatus` from extracted cookies, enriching Bilibili with live
-/// account & VIP details when reachable.
+/// account & VIP details when reachable and rejecting explicitly expired/revoked Bilibili cookies.
 pub async fn build_verified_account_status(
     platform: VideoAuthPlatform,
     cookies: &[VideoCookieEntry],
@@ -405,8 +486,12 @@ pub async fn build_verified_account_status(
     }
 
     if platform == VideoAuthPlatform::Bilibili {
-        if let Some(live) = verify_bilibili_session_account(cookies).await {
-            return live;
+        match verify_bilibili_session_account_detailed(cookies).await {
+            BilibiliSessionVerifyOutcome::Authenticated(live) => return live,
+            BilibiliSessionVerifyOutcome::Unauthenticated => {
+                return VideoPlatformAccountStatus::signed_out(platform);
+            }
+            BilibiliSessionVerifyOutcome::NetworkError => {}
         }
     }
 
@@ -473,10 +558,19 @@ impl VideoAuthVaultStore {
     }
 
     pub async fn save_session(&self, session: &StoredVideoPlatformSession) -> CoreResult<()> {
-        let json_str = serde_json::to_string(session)
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mut pruned = session.clone();
+        pruned
+            .cookies
+            .retain(|c| c.expires <= 0 || c.expires >= now_unix);
+        pruned.status.cookie_count = pruned.cookies.len();
+        let json_str = serde_json::to_string(&pruned)
             .map_err(|e| CoreError::InvalidPayload(format!("序列化视频平台登录凭据失败：{e}")))?;
         self.vault
-            .set_secret(session.status.platform.vault_key(), &json_str)
+            .set_secret(pruned.status.platform.vault_key(), &json_str)
             .await
             .map_err(CoreError::InvalidOperation)
     }

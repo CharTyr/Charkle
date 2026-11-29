@@ -22,8 +22,10 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult};
-use crate::sync::gdirect::{default_charkle_bin_dir, extract_sha256_from_sums_file};
-use crate::updater::{extract_sha256_from_asset_digest, GitHubReleaseAssetDto, GitHubReleaseDto};
+use crate::release_helpers::{
+    default_charkle_bin_dir, extract_sha256_from_asset_digest, extract_sha256_from_sums_file,
+    GitHubReleaseAssetDto, GitHubReleaseDto,
+};
 
 pub const YT_DLP_GITHUB_OWNER: &str = "yt-dlp";
 pub const YT_DLP_GITHUB_REPO: &str = "yt-dlp";
@@ -73,8 +75,10 @@ fn is_https_url(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn find_binary_in_dir_and_path(names: &[&str]) -> Option<PathBuf> {
-    let bin_dir = default_charkle_bin_dir();
+fn find_binary_in_dir_and_path(preferred_dir: Option<&Path>, names: &[&str]) -> Option<PathBuf> {
+    let bin_dir = preferred_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_charkle_bin_dir);
     for name in names {
         let cand = bin_dir.join(name);
         if cand.is_file() {
@@ -96,33 +100,45 @@ fn find_binary_in_dir_and_path(names: &[&str]) -> Option<PathBuf> {
 
 /// Locates `yt-dlp` in `%LOCALAPPDATA%\Charkle\bin` first, falling back to `PATH`.
 pub fn find_yt_dlp_binary() -> Option<PathBuf> {
+    find_yt_dlp_binary_in(None)
+}
+
+fn find_yt_dlp_binary_in(preferred_dir: Option<&Path>) -> Option<PathBuf> {
     let names: &[&str] = if cfg!(target_os = "windows") {
         &["yt-dlp.exe", "yt-dlp"]
     } else {
         &["yt-dlp"]
     };
-    find_binary_in_dir_and_path(names)
+    find_binary_in_dir_and_path(preferred_dir, names)
 }
 
 /// Locates `ffmpeg` in `%LOCALAPPDATA%\Charkle\bin` first, falling back to `PATH`.
 pub fn find_ffmpeg_binary() -> Option<PathBuf> {
+    find_ffmpeg_binary_in(None)
+}
+
+fn find_ffmpeg_binary_in(preferred_dir: Option<&Path>) -> Option<PathBuf> {
     let names: &[&str] = if cfg!(target_os = "windows") {
         &["ffmpeg.exe", "ffmpeg"]
     } else {
         &["ffmpeg"]
     };
-    find_binary_in_dir_and_path(names)
+    find_binary_in_dir_and_path(preferred_dir, names)
 }
 
 /// Detects a supported JavaScript runtime (`deno` preferred, then `node`) for `yt-dlp`
 /// YouTube challenge evaluation.
 pub fn find_js_runtime() -> Option<(&'static str, PathBuf)> {
+    find_js_runtime_in(None)
+}
+
+fn find_js_runtime_in(preferred_dir: Option<&Path>) -> Option<(&'static str, PathBuf)> {
     let deno_names: &[&str] = if cfg!(target_os = "windows") {
         &["deno.exe", "deno"]
     } else {
         &["deno"]
     };
-    if let Some(p) = find_binary_in_dir_and_path(deno_names) {
+    if let Some(p) = find_binary_in_dir_and_path(preferred_dir, deno_names) {
         return Some(("deno", p));
     }
     let node_names: &[&str] = if cfg!(target_os = "windows") {
@@ -130,7 +146,7 @@ pub fn find_js_runtime() -> Option<(&'static str, PathBuf)> {
     } else {
         &["node"]
     };
-    if let Some(p) = find_binary_in_dir_and_path(node_names) {
+    if let Some(p) = find_binary_in_dir_and_path(preferred_dir, node_names) {
         return Some(("node", p));
     }
     None
@@ -149,11 +165,33 @@ fn run_version_probe(binary: &Path, args: &[&str]) -> Option<String> {
     }
 
     let mut child = cmd.spawn().ok()?;
+    // Drain stdout concurrently on a helper thread so verbose outputs (`ffmpeg -version`)
+    // can never fill the 4 KiB Windows pipe buffer and deadlock `try_wait()`.
+    let mut stdout_pipe = child.stdout.take()?;
+    let reader_handle = std::thread::spawn(move || {
+        const MAX_VERSION_STDOUT_BYTES: usize = 64 * 1024;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stdout_pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buf.len() < MAX_VERSION_STDOUT_BYTES {
+                        let keep = (MAX_VERSION_STDOUT_BYTES - buf.len()).min(n);
+                        buf.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+            }
+        }
+        buf
+    });
+
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
+                    let _ = reader_handle.join();
                     return None;
                 }
                 break;
@@ -162,6 +200,7 @@ fn run_version_probe(binary: &Path, args: &[&str]) -> Option<String> {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = reader_handle.join();
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -169,13 +208,14 @@ fn run_version_probe(binary: &Path, args: &[&str]) -> Option<String> {
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader_handle.join();
                 return None;
             }
         }
     }
 
-    let output = child.wait_with_output().ok()?;
-    let first_line = String::from_utf8_lossy(&output.stdout)
+    let stdout_bytes = reader_handle.join().ok()?;
+    let first_line = String::from_utf8_lossy(&stdout_bytes)
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())?
@@ -195,10 +235,18 @@ fn parse_ffmpeg_version_line(line: &str) -> String {
 
 /// Probes the local Windows environment for `yt-dlp`, `ffmpeg`, and JS runtimes without network calls.
 pub fn probe_video_download_toolchain() -> VideoDownloadToolchainStatus {
-    let install_dir = default_charkle_bin_dir().display().to_string();
-    let yt_dlp_bin = find_yt_dlp_binary();
-    let ffmpeg_bin = find_ffmpeg_binary();
-    let js_runtime = find_js_runtime().map(|(kind, _)| kind.to_string());
+    probe_video_download_toolchain_in(None)
+}
+
+fn probe_video_download_toolchain_in(preferred_dir: Option<&Path>) -> VideoDownloadToolchainStatus {
+    let install_dir = preferred_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_charkle_bin_dir)
+        .display()
+        .to_string();
+    let yt_dlp_bin = find_yt_dlp_binary_in(preferred_dir);
+    let ffmpeg_bin = find_ffmpeg_binary_in(preferred_dir);
+    let js_runtime = find_js_runtime_in(preferred_dir).map(|(kind, _)| kind.to_string());
 
     let yt_dlp_version = yt_dlp_bin
         .as_deref()
@@ -290,14 +338,30 @@ fn verify_pe_header(path: &Path, label: &str) -> CoreResult<()> {
 
 fn atomic_install_file(src_tmp: &Path, final_path: &Path, label: &str) -> CoreResult<()> {
     if let Err(rename_err) = fs::rename(src_tmp, final_path) {
-        if final_path.exists() {
-            let _ = fs::remove_file(final_path);
-        }
-        if let Err(retry_err) = fs::rename(src_tmp, final_path) {
-            let _ = fs::remove_file(src_tmp);
-            return Err(CoreError::Media(format!(
-                "替换 {label} 失败（可能正被占用）：{rename_err}; {retry_err}"
-            )));
+        let backup = final_path.with_file_name(format!(
+            "{}.{}.bak",
+            final_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(label),
+            Uuid::new_v4().simple()
+        ));
+        let moved_orig = fs::rename(final_path, &backup).is_ok();
+        match fs::rename(src_tmp, final_path) {
+            Ok(()) => {
+                if moved_orig {
+                    let _ = fs::remove_file(&backup);
+                }
+            }
+            Err(retry_err) => {
+                if moved_orig {
+                    let _ = fs::rename(&backup, final_path);
+                }
+                let _ = fs::remove_file(src_tmp);
+                return Err(CoreError::Media(format!(
+                    "替换 {label} 失败（可能正被占用）：{rename_err}; {retry_err}"
+                )));
+            }
         }
     }
     Ok(())
@@ -305,13 +369,19 @@ fn atomic_install_file(src_tmp: &Path, final_path: &Path, label: &str) -> CoreRe
 
 /// Extracts `ffmpeg.exe` (and optional `ffprobe.exe`) from an official `yt-dlp/FFmpeg-Builds` zip
 /// into `install_dir` with strict Zip-Slip protection, size bounds, PE `MZ` check, and atomic swap.
+/// Extracts and verifies every target binary before committing any swap into `install_dir`.
 pub fn extract_ffmpeg_zip_to_dir(zip_path: &Path, install_dir: &Path) -> CoreResult<PathBuf> {
     fs::create_dir_all(install_dir)?;
     let file = File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| CoreError::Media(format!("无法解压 FFmpeg 安装包：{e}")))?;
 
-    let mut installed_ffmpeg: Option<PathBuf> = None;
+    let mut staged_targets: Vec<(&'static str, PathBuf, PathBuf)> = Vec::new();
+    let cleanup_staged = |items: &[(&'static str, PathBuf, PathBuf)]| {
+        for (_, tmp, _) in items {
+            let _ = fs::remove_file(tmp);
+        }
+    };
 
     for idx in 0..archive.len() {
         let mut entry = archive
@@ -321,6 +391,7 @@ pub fn extract_ffmpeg_zip_to_dir(zip_path: &Path, install_dir: &Path) -> CoreRes
             continue;
         }
         let Some(enclosed) = entry.enclosed_name() else {
+            cleanup_staged(&staged_targets);
             return Err(CoreError::Media(
                 "FFmpeg 压缩包包含不安全的路径穿越条目，已中止安装。".to_string(),
             ));
@@ -329,22 +400,26 @@ pub fn extract_ffmpeg_zip_to_dir(zip_path: &Path, install_dir: &Path) -> CoreRes
             continue;
         };
         let lower = file_name.to_ascii_lowercase();
-        let is_ffmpeg = lower == "ffmpeg.exe";
-        let is_ffprobe = lower == "ffprobe.exe";
-        if !is_ffmpeg && !is_ffprobe {
+        let target_name: &'static str = if lower == "ffmpeg.exe" {
+            "ffmpeg.exe"
+        } else if lower == "ffprobe.exe" {
+            "ffprobe.exe"
+        } else {
+            continue;
+        };
+        if staged_targets
+            .iter()
+            .any(|(name, _, _)| *name == target_name)
+        {
             continue;
         }
         if entry.size() > MAX_FFMPEG_SINGLE_BINARY_BYTES {
+            cleanup_staged(&staged_targets);
             return Err(CoreError::Media(format!(
                 "{file_name} 超出安全体积上限，已中止安装。"
             )));
         }
 
-        let target_name = if is_ffmpeg {
-            "ffmpeg.exe"
-        } else {
-            "ffprobe.exe"
-        };
         let final_path = install_dir.join(target_name);
         let temp_path = install_dir.join(format!("{target_name}.{}.tmp", Uuid::new_v4().simple()));
 
@@ -363,17 +438,37 @@ pub fn extract_ffmpeg_zip_to_dir(zip_path: &Path, install_dir: &Path) -> CoreRes
 
         if let Err(err) = write_result {
             let _ = fs::remove_file(&temp_path);
+            cleanup_staged(&staged_targets);
             return Err(err);
         }
 
         if let Err(err) = verify_pe_header(&temp_path, target_name) {
             let _ = fs::remove_file(&temp_path);
+            cleanup_staged(&staged_targets);
             return Err(err);
         }
 
-        atomic_install_file(&temp_path, &final_path, target_name)?;
-        if is_ffmpeg {
-            installed_ffmpeg = Some(final_path);
+        staged_targets.push((target_name, temp_path, final_path));
+    }
+
+    if !staged_targets
+        .iter()
+        .any(|(name, _, _)| *name == "ffmpeg.exe")
+    {
+        cleanup_staged(&staged_targets);
+        return Err(CoreError::Media(
+            "FFmpeg 安装包中未找到 ffmpeg.exe 可执行文件。".to_string(),
+        ));
+    }
+
+    let mut installed_ffmpeg: Option<PathBuf> = None;
+    for (idx, (target_name, temp_path, final_path)) in staged_targets.iter().enumerate() {
+        if let Err(err) = atomic_install_file(temp_path, final_path, target_name) {
+            cleanup_staged(&staged_targets[idx + 1..]);
+            return Err(err);
+        }
+        if *target_name == "ffmpeg.exe" {
+            installed_ffmpeg = Some(final_path.clone());
         }
     }
 
@@ -473,7 +568,9 @@ where
         )));
     }
 
-    let mut out_file = File::create(dest_path)?;
+    use tokio::io::AsyncWriteExt;
+
+    let mut out_file = tokio::fs::File::create(dest_path).await?;
     let mut hasher = Sha256::new();
     let mut downloaded_bytes: u64 = 0;
     let mut last_emit: Option<Instant> = None;
@@ -481,13 +578,15 @@ where
     while let Some(chunk) = resp.chunk().await? {
         downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
         if downloaded_bytes > max_bytes {
+            drop(out_file);
+            let _ = tokio::fs::remove_file(dest_path).await;
             return Err(CoreError::Media(format!(
                 "{} 超出安全下载体积上限。",
                 asset.name
             )));
         }
         hasher.update(&chunk);
-        out_file.write_all(&chunk)?;
+        out_file.write_all(&chunk).await?;
 
         let now = Instant::now();
         if last_emit
@@ -511,7 +610,7 @@ where
             last_emit = Some(now);
         }
     }
-    out_file.flush()?;
+    out_file.flush().await?;
     drop(out_file);
 
     on_progress(VideoToolInstallProgress {
@@ -596,15 +695,25 @@ where
     let target_dir = install_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(default_charkle_bin_dir);
-    fs::create_dir_all(&target_dir)?;
+    tokio::fs::create_dir_all(&target_dir).await?;
 
-    let need_yt_dlp = force_reinstall || find_yt_dlp_binary().is_none();
-    let need_ffmpeg = force_reinstall || find_ffmpeg_binary().is_none();
+    let target_for_check = target_dir.clone();
+    let (need_yt_dlp, need_ffmpeg) = tokio::task::spawn_blocking(move || {
+        (
+            force_reinstall || find_yt_dlp_binary_in(Some(&target_for_check)).is_none(),
+            force_reinstall || find_ffmpeg_binary_in(Some(&target_for_check)).is_none(),
+        )
+    })
+    .await
+    .map_err(|e| CoreError::Media(format!("检测组件目录失败：{e}")))?;
 
     if !need_yt_dlp && !need_ffmpeg {
-        let toolchain = tokio::task::spawn_blocking(probe_video_download_toolchain)
-            .await
-            .unwrap_or_default();
+        let target_for_probe = target_dir.clone();
+        let toolchain = tokio::task::spawn_blocking(move || {
+            probe_video_download_toolchain_in(Some(&target_for_probe))
+        })
+        .await
+        .unwrap_or_default();
         on_progress(VideoToolInstallProgress {
             tool: "all".to_string(),
             phase: "done".to_string(),
@@ -623,12 +732,13 @@ where
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(360))
+        .dns_resolver(crate::net_safety::public_dns_resolver())
         .redirect(crate::net_safety::public_redirect_policy(8, true))
         .build()?;
 
     let staging_dir =
         std::env::temp_dir().join(format!("charkle-videotools-{}", Uuid::new_v4().simple()));
-    fs::create_dir_all(&staging_dir)?;
+    tokio::fs::create_dir_all(&staging_dir).await?;
 
     let install_result = async {
         // Step 1: yt-dlp.exe (weight 0.0 -> 0.45 when both needed, or 0.0 -> 0.95 alone)
@@ -686,11 +796,17 @@ where
                 &mut on_progress,
             )
             .await?;
-            verify_pe_header(&staged_exe, "yt-dlp.exe")?;
-
-            let dest_tmp = target_dir.join(format!("yt-dlp.exe.{}.tmp", Uuid::new_v4().simple()));
-            fs::copy(&staged_exe, &dest_tmp)?;
-            atomic_install_file(&dest_tmp, &target_dir.join("yt-dlp.exe"), "yt-dlp.exe")?;
+            let staged_for_install = staged_exe.clone();
+            let target_for_yt = target_dir.clone();
+            tokio::task::spawn_blocking(move || -> CoreResult<()> {
+                verify_pe_header(&staged_for_install, "yt-dlp.exe")?;
+                let dest_tmp =
+                    target_for_yt.join(format!("yt-dlp.exe.{}.tmp", Uuid::new_v4().simple()));
+                fs::copy(&staged_for_install, &dest_tmp)?;
+                atomic_install_file(&dest_tmp, &target_for_yt.join("yt-dlp.exe"), "yt-dlp.exe")
+            })
+            .await
+            .map_err(|e| CoreError::Media(format!("部署 yt-dlp 任务失败：{e}")))??;
         }
 
         // Step 2: FFmpeg Windows x64 static zip (weight 0.45 -> 0.96 when both needed, or 0.02 -> 0.96 alone)
@@ -773,12 +889,15 @@ where
     }
     .await;
 
-    let _ = fs::remove_dir_all(&staging_dir);
+    let _ = tokio::fs::remove_dir_all(&staging_dir).await;
     install_result?;
 
-    let toolchain = tokio::task::spawn_blocking(probe_video_download_toolchain)
-        .await
-        .unwrap_or_default();
+    let target_for_probe = target_dir.clone();
+    let toolchain = tokio::task::spawn_blocking(move || {
+        probe_video_download_toolchain_in(Some(&target_for_probe))
+    })
+    .await
+    .unwrap_or_default();
 
     on_progress(VideoToolInstallProgress {
         tool: "all".to_string(),

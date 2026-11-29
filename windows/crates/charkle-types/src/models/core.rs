@@ -1,6 +1,6 @@
 //! Core library domain models mirroring `Sources/CharkleCore/Contracts/CoreModels.swift`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -70,8 +70,12 @@ impl MediaKind {
             "jpg" | "jpeg" | "png" | "heic" | "heif" | "webp" | "tiff" | "tif" | "bmp" | "avif"
             | "jxl" => Self::Image,
             "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" => Self::Video,
-            "pdf" | "md" | "markdown" | "txt" | "rtf" | "docx" | "pptx" | "key" | "pages"
-            | "json" | "yaml" | "yml" | "toml" | "csv" => Self::Document,
+            "pdf" | "md" | "markdown" | "txt" | "rtf" | "doc" | "docx" | "docm" | "xls"
+            | "xlsx" | "xlsm" | "xlsb" | "ppt" | "pptx" | "pptm" | "pps" | "ppsx" | "wps"
+            | "et" | "dps" | "odt" | "ods" | "odp" | "key" | "pages" | "numbers" | "epub"
+            | "ofd" | "json" | "yaml" | "yml" | "toml" | "csv" | "tsv" | "log" | "xml" | "ini" => {
+                Self::Document
+            }
             "svg" | "psd" | "psb" | "sketch" | "fig" | "ai" | "eps" | "xd" | "afdesign"
             | "afphoto" => Self::DesignFile,
             "mp3" | "wav" | "m4a" | "aac" | "flac" | "ogg" | "aiff" | "aif" | "opus" | "caf"
@@ -579,7 +583,9 @@ impl SocialPostMetadata {
                 || lower.contains(".m3u8")
                 || lower.contains("/ext_tw_video/")
                 || lower.contains("/amplify_video/")
-                || lower.contains("video.twimg.com");
+                || lower.contains("video.twimg.com")
+                || lower.contains("douyinvod.com")
+                || lower.contains("/aweme/v1/play");
             let thumb = self.media_thumbnail_urls.get(idx).cloned();
             items.push(SocialMediaAttachment::new(
                 if is_vid {
@@ -869,6 +875,165 @@ pub struct VideoClipAnnotationInput {
     pub remove_thumbnail: bool,
 }
 
+fn default_version_one() -> i32 {
+    1
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn clamp_min_one<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
+    let raw = Option::<i32>::deserialize(deserializer)?.unwrap_or(1);
+    Ok(raw.max(1))
+}
+
+fn clamp_non_neg<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
+    let raw = Option::<i32>::deserialize(deserializer)?.unwrap_or(0);
+    Ok(raw.max(0))
+}
+
+/// Canonical wire-synced version stack metadata matching Swift `AssetVersionStackMetadata`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetVersionStackMetadata {
+    #[serde(rename = "groupID", with = "upper_uuid")]
+    pub group_id: Uuid,
+    #[serde(default = "default_version_one", deserialize_with = "clamp_min_one")]
+    pub version_number: i32,
+    #[serde(
+        rename = "parentAssetID",
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "upper_uuid_opt"
+    )]
+    pub parent_asset_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_note: Option<String>,
+    #[serde(default)]
+    pub is_pinned_primary: bool,
+}
+
+impl AssetVersionStackMetadata {
+    /// Orders stack siblings ascending by `(versionNumber, createdAt, id)` — 1:1 with Swift `sortedVersions(_:)`.
+    pub fn sorted_versions(siblings: &[AssetRecord]) -> Vec<AssetRecord> {
+        let mut ordered = siblings.to_vec();
+        ordered.sort_by(|lhs, rhs| {
+            let lv = lhs
+                .rich_metadata
+                .as_ref()
+                .and_then(|m| m.version_stack.as_ref())
+                .map_or(1, |s| s.version_number);
+            let rv = rhs
+                .rich_metadata
+                .as_ref()
+                .and_then(|m| m.version_stack.as_ref())
+                .map_or(1, |s| s.version_number);
+            lv.cmp(&rv)
+                .then_with(|| lhs.created_at.cmp(&rhs.created_at))
+                .then_with(|| {
+                    crate::wire::swift_codec::format_swift_uuid(&lhs.id)
+                        .cmp(&crate::wire::swift_codec::format_swift_uuid(&rhs.id))
+                })
+        });
+        ordered
+    }
+
+    /// Resolves canonical Primary Version: last pinned sibling, else highest `versionNumber` sibling.
+    pub fn resolve_primary_asset(siblings: &[AssetRecord]) -> Option<AssetRecord> {
+        let ordered = Self::sorted_versions(siblings);
+        ordered
+            .iter()
+            .rev()
+            .find(|a| {
+                a.rich_metadata
+                    .as_ref()
+                    .and_then(|m| m.version_stack.as_ref())
+                    .is_some_and(|s| s.is_pinned_primary)
+            })
+            .cloned()
+            .or_else(|| ordered.into_iter().last())
+    }
+}
+
+pub const MINIMAP_BUCKET_COUNT: usize = 12;
+
+pub fn normalize_minimap_buckets(raw: &[i32]) -> Vec<i32> {
+    if raw.is_empty() {
+        return vec![0; MINIMAP_BUCKET_COUNT];
+    }
+    if raw.len() == MINIMAP_BUCKET_COUNT {
+        return raw.iter().map(|&v| v.clamp(0, 2)).collect();
+    }
+    let mut out = vec![0; MINIMAP_BUCKET_COUNT];
+    let len = raw.len().max(1);
+    for (idx, &val) in raw.iter().enumerate() {
+        let clamped = val.clamp(0, 2);
+        let bucket = ((idx * MINIMAP_BUCKET_COUNT) / len).min(MINIMAP_BUCKET_COUNT - 1);
+        out[bucket] = out[bucket].max(clamped);
+    }
+    out
+}
+
+fn deserialize_buckets<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<i32>, D::Error> {
+    let raw = Option::<Vec<i32>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(normalize_minimap_buckets(&raw))
+}
+
+fn default_buckets() -> Vec<i32> {
+    vec![0; MINIMAP_BUCKET_COUNT]
+}
+
+/// Wire-synced document diff summary matching Swift `DocumentDiffSummary`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentDiffSummary {
+    #[serde(rename = "comparedToAssetID", with = "upper_uuid")]
+    pub compared_to_asset_id: Uuid,
+    #[serde(default, deserialize_with = "clamp_non_neg")]
+    pub added_blocks: i32,
+    #[serde(default, deserialize_with = "clamp_non_neg")]
+    pub removed_blocks: i32,
+    #[serde(default, deserialize_with = "clamp_non_neg")]
+    pub modified_blocks: i32,
+    #[serde(default, deserialize_with = "clamp_non_neg")]
+    pub moved_blocks: i32,
+    #[serde(default, deserialize_with = "clamp_non_neg")]
+    pub high_risk_number_changes: i32,
+    #[serde(default, deserialize_with = "clamp_non_neg")]
+    pub high_risk_date_changes: i32,
+    #[serde(default = "default_buckets", deserialize_with = "deserialize_buckets")]
+    pub minimap_buckets: Vec<i32>,
+}
+
+fn default_format_other() -> String {
+    "other".to_string()
+}
+
+/// Wire-synced document summary metadata matching Swift `DocumentRichMetadata`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentRichMetadata {
+    #[serde(default = "default_format_other")]
+    pub format_family: String,
+    #[serde(default, deserialize_with = "clamp_non_neg")]
+    pub word_count: i32,
+    #[serde(default, deserialize_with = "clamp_non_neg")]
+    pub page_count: i32,
+    #[serde(default)]
+    pub sheet_names: Vec<String>,
+    #[serde(default)]
+    pub has_native_revisions: bool,
+    #[serde(default = "default_true")]
+    pub has_text_layer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<DocumentDiffSummary>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetRichMetadata {
@@ -894,6 +1059,51 @@ pub struct AssetRichMetadata {
     pub model_3d_format: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub video_clip_annotations: Vec<VideoClipAnnotation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_stack: Option<AssetVersionStackMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<DocumentRichMetadata>,
+    /// Preserves unrecognized future cross-platform sibling metadata keys losslessly across
+    /// SQLite storage and `/.charkle/ops/*.jsonl` HLC round-trips.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_fields: BTreeMap<String, serde_json::Value>,
+}
+
+impl AssetRichMetadata {
+    /// Non-destructively overlays original-refresh-owned technical fields (`incoming`) onto the
+    /// latest committed record's metadata (`current`), preserving concurrent user edits to
+    /// `video_clip_annotations`, `version_stack`, `social_post`, `web_page`, `github_repo`,
+    /// `document.diff_summary`, and any unrecognized `extra_fields`.
+    pub fn merge_refreshed(current: Option<&Self>, incoming: &Self) -> Self {
+        let mut merged = current.cloned().unwrap_or_default();
+        if let Some(ref exif) = incoming.photo_exif {
+            merged.photo_exif = Some(exif.clone());
+        }
+        if let Some(ref ai_gen) = incoming.ai_generation {
+            merged.ai_generation = Some(ai_gen.clone());
+        }
+        if let Some(ref excerpt) = incoming.text_excerpt {
+            merged.text_excerpt = Some(excerpt.clone());
+        }
+        if incoming.is_markdown {
+            merged.is_markdown = true;
+        }
+        if let Some(ref format) = incoming.model_3d_format {
+            merged.model_3d_format = Some(format.clone());
+        }
+        if let Some(mut doc) = incoming.document.clone() {
+            if doc.diff_summary.is_none() {
+                if let Some(existing_summary) = current
+                    .and_then(|c| c.document.as_ref())
+                    .and_then(|d| d.diff_summary.clone())
+                {
+                    doc.diff_summary = Some(existing_summary);
+                }
+            }
+            merged.document = Some(doc);
+        }
+        merged
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1355,7 +1565,18 @@ impl AssetRecord {
         self.media_kind == MediaKind::Document
             && matches!(
                 ext.as_str(),
-                "txt" | "md" | "markdown" | "json" | "yaml" | "yml" | "toml" | "csv" | "rtf"
+                "txt"
+                    | "md"
+                    | "markdown"
+                    | "json"
+                    | "yaml"
+                    | "yml"
+                    | "toml"
+                    | "csv"
+                    | "tsv"
+                    | "log"
+                    | "xml"
+                    | "ini"
             )
     }
 }

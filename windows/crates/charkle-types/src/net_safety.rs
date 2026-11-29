@@ -1,13 +1,102 @@
 //! Shared network safety (SSRF/redirect validation), bounded HTTP streaming readers,
 //! and crash-safe atomic file persistence helpers for `charkle-core`.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
+use serde::de::DeserializeOwned;
 use url::{Host, Url};
 use uuid::Uuid;
+
+/// `reqwest` custom DNS resolver that validates every resolved IP address at connect time,
+/// blocking loopback, RFC1918 private, link-local/cloud metadata, CGNAT, and DNS-rebinding
+/// hops across both initial requests and redirects.
+#[derive(Debug, Default)]
+pub struct PublicDnsResolver;
+
+impl Resolve for PublicDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let trimmed = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            if trimmed.is_empty()
+                || trimmed == "localhost"
+                || trimmed.ends_with(".localhost")
+                || trimmed.ends_with(".local")
+                || trimmed.ends_with(".localdomain")
+                || trimmed.ends_with(".internal")
+                || trimmed.ends_with(".home.arpa")
+            {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Blocked non-public hostname: {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if let Ok(ip) = trimmed
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&trimmed)
+                .parse::<IpAddr>()
+            {
+                if !is_public_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("Blocked non-public IP literal: {ip}"),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                let addrs: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+            let lookup = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::lookup_host((host.as_str(), 0)),
+            )
+            .await
+            .map_err(|_| {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "DNS lookup timed out",
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+
+            let mut resolved = Vec::new();
+            for sock_addr in lookup {
+                if !is_public_ip(sock_addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "Blocked host resolving to non-public IP: {}",
+                            sock_addr.ip()
+                        ),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                resolved.push(sock_addr);
+            }
+            if resolved.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "DNS lookup returned no addresses",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Addrs = Box::new(resolved.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+/// Returns a shared `Arc<PublicDnsResolver>` suitable for `reqwest::ClientBuilder::dns_resolver`.
+pub fn public_dns_resolver() -> Arc<PublicDnsResolver> {
+    Arc::new(PublicDnsResolver)
+}
 
 /// Returns `true` strictly for globally routable public IP addresses.
 /// Rejects loopback, RFC1918 private, link-local (including cloud metadata 169.254.169.254),
@@ -251,6 +340,15 @@ pub async fn read_bounded_text(
 ) -> Result<String, String> {
     let bytes = read_bounded_bytes(resp, max_bytes).await?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Streams a `reqwest::Response` body up to `max_bytes` and deserializes JSON.
+pub async fn read_bounded_json<T: DeserializeOwned>(
+    resp: &mut reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, String> {
+    let bytes = read_bounded_bytes(resp, max_bytes).await?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("Failed decoding JSON response: {e}"))
 }
 
 /// Persists `bytes` to `path` via a unique sibling temporary file and safe swap so

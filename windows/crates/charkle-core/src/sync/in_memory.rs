@@ -118,6 +118,10 @@ impl DriveTransport for InMemoryDriveTransport {
         "In-memory Drive"
     }
 
+    fn supports_global_change_feed_fast_path(&self) -> bool {
+        true
+    }
+
     fn accepts_remote_id(&self, id: &str) -> bool {
         !id.is_empty()
             && !id.starts_with("mounted-")

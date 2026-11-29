@@ -5,7 +5,7 @@ import { BatchActionPill } from '../features/gallery/BatchActionPill';
 import { MoodboardsHome } from '../features/moodboard/MoodboardsHome';
 import { QuickLookOverlay } from '../features/quicklook/QuickLookOverlay';
 import { SocialPostViewer } from '../features/quicklook/SocialPostViewer';
-import { SidebarView } from '../features/sidebar/SidebarView';
+import { Titlebar } from '../features/chrome/Titlebar';
 import {
   isPlainWebBookmark,
   useCoordinatorStore,
@@ -97,8 +97,8 @@ describe('Charkle Windows v1.5.0 parity (unified search, video bookmarks, univer
     cleanup();
   });
 
-  it('removes split semantic toggle button and runs unified instant search in SidebarView', () => {
-    render(<SidebarView />);
+  it('runs unified instant search from the titlebar', () => {
+    render(<Titlebar />);
     expect(screen.queryByLabelText('语义搜图')).toBeNull();
     const input = screen.getByLabelText('搜索素材') as HTMLInputElement;
     expect(input.placeholder).toContain('搜索素材');

@@ -26,12 +26,16 @@ import {
   Code20Regular,
   Color20Filled,
   Color20Regular,
+  CompassNorthwest20Filled,
+  CompassNorthwest20Regular,
   Cube20Filled,
   Cube20Regular,
   Delete20Filled,
   Delete20Regular,
   Desktop20Filled,
   Desktop20Regular,
+  DocumentCopy20Filled,
+  DocumentCopy20Regular,
   DocumentText20Filled,
   DocumentText20Regular,
   Eye20Filled,
@@ -179,12 +183,17 @@ const ReadyIcon = bundleIcon(CheckmarkCircle20Filled, CheckmarkCircle20Regular);
 const SunIcon = bundleIcon(WeatherSunny20Filled, WeatherSunny20Regular);
 const MoonIcon = bundleIcon(WeatherMoon20Filled, WeatherMoon20Regular);
 const AddIcon = bundleIcon(Add20Filled, Add20Regular);
+const CompassIcon = bundleIcon(CompassNorthwest20Filled, CompassNorthwest20Regular);
+const DedupIcon = bundleIcon(DocumentCopy20Filled, DocumentCopy20Regular);
 
 const FLUENT_ICON_MAP: Record<string, FluentIcon> = {
   library: LibraryIcon,
   gallery: LibraryIcon,
   inbox: InboxIcon,
   moodboard: MoodboardIcon,
+  compass: CompassIcon,
+  explore: CompassIcon,
+  dedup: DedupIcon,
   folder: FolderFluentIcon,
   'smart-folder': SmartFolderIcon,
   untagged: TagIcon,

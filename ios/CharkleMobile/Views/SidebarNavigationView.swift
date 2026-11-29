@@ -405,13 +405,10 @@ struct SidebarNavigationView: View {
 
                 if let badge {
                     Text(badge > 999 ? "999+" : "\(badge)")
-                        .font(.system(size: 12, weight: .bold).monospacedDigit())
-                        .foregroundStyle(.white)
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 2)
-                        .background(MobileTheme.accent(for: colorScheme), in: Capsule())
                 }
             }
             .padding(.horizontal, 10)
@@ -461,13 +458,10 @@ struct SidebarNavigationView: View {
 
                 if let badge {
                     Text(badge > 99 ? "99+" : "\(badge)")
-                        .font(.system(size: 12, weight: .bold).monospacedDigit())
-                        .foregroundStyle(.white)
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(MobileTheme.accent(for: colorScheme), in: Capsule())
                 }
             }
             .padding(.horizontal, 10)
@@ -483,7 +477,7 @@ struct SidebarNavigationView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(
                         isSelected ? MobileTheme.accent(for: colorScheme).opacity(0.45) : MobileTheme.hairline(for: colorScheme),
-                        lineWidth: isSelected ? 1 : 0.75
+                        lineWidth: isSelected ? 1 : MobileTheme.hairlineWidth
                     )
             )
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -517,13 +511,10 @@ struct SidebarNavigationView: View {
                     .layoutPriority(1)
                 if let badge {
                     Text("\(badge)")
-                        .font(.system(size: 12, weight: .bold).monospacedDigit())
-                        .foregroundStyle(.white)
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 5.5)
-                        .padding(.vertical, 1)
-                        .background(MobileTheme.accent(for: colorScheme), in: Capsule())
                 }
                 Spacer(minLength: 0)
             }

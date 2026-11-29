@@ -33,9 +33,11 @@ public enum MediaKind: String, Codable, CaseIterable, Hashable, Sendable {
         case "mp4", "mov", "m4v", "webm", "mkv", "avi":
             return .video
         case "pdf", "md", "markdown", "txt", "rtf",
-             "doc", "docx", "wps", "et", "dps", "xlsx", "xls", "pptx", "ppt",
+             "doc", "docx", "docm", "wps", "et", "dps",
+             "xlsx", "xls", "xlsm", "xlsb", "pptx", "ppt", "pptm", "pps", "ppsx",
              "odt", "ods", "odp", "epub", "ofd",
-             "key", "pages", "numbers", "json", "yaml", "yml", "toml", "csv":
+             "key", "pages", "numbers",
+             "json", "yaml", "yml", "toml", "csv", "tsv", "log", "xml", "ini":
             return .document
         case "svg", "psd", "psb", "sketch", "fig", "ai", "eps", "xd", "afdesign", "afphoto":
             return .designFile
@@ -913,6 +915,9 @@ public struct VideoClipAnnotation: Codable, Hashable, Identifiable, Sendable {
         }
     }
 
+    /// Upper bound for video clip timestamps (7 days) preventing corrupted or absurd timecodes.
+    public static let maxTimestampSeconds: Double = 7 * 86_400
+
     public static func validated(
         from input: VideoClipAnnotationInput,
         existing: VideoClipAnnotation? = nil,
@@ -920,8 +925,9 @@ public struct VideoClipAnnotation: Codable, Hashable, Identifiable, Sendable {
         now: Date = Date()
     ) throws -> (clip: VideoClipAnnotation, uuid: UUID) {
         guard input.startSeconds.isFinite, input.endSeconds.isFinite,
-              input.startSeconds >= 0, input.endSeconds >= input.startSeconds else {
-            throw LibraryDatabaseError("片段起止时间无效（需满足 0 ≤ 开始时间 ≤ 结束时间）。")
+              input.startSeconds >= 0, input.endSeconds >= input.startSeconds,
+              input.endSeconds <= maxTimestampSeconds else {
+            throw LibraryDatabaseError("片段起止时间无效（需满足 0 ≤ 开始时间 ≤ 结束时间 ≤ 7 天）。")
         }
         let trimmedTitle = input.title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedTitle = (trimmedTitle?.isEmpty == false) ? trimmedTitle : nil
@@ -1678,7 +1684,7 @@ public struct AssetRecord: Codable, Hashable, Identifiable, Sendable {
 
     public var isPlainTextDocument: Bool {
         let ext = (fileName as NSString).pathExtension.lowercased()
-        return mediaKind == .document && ["txt", "md", "markdown", "json", "yaml", "yml", "toml", "csv", "rtf"].contains(ext)
+        return mediaKind == .document && ["txt", "md", "markdown", "json", "yaml", "yml", "toml", "csv", "tsv", "log", "xml", "ini"].contains(ext)
     }
 
     public var versionStack: AssetVersionStackMetadata? {

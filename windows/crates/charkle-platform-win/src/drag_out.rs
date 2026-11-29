@@ -152,10 +152,10 @@ mod win_ole {
         get_shelf_allow_activate, set_shelf_allow_activate, set_shelf_outbound_dragging,
     };
     use std::ffi::c_void;
-    use windows::core::{implement, HRESULT, PCWSTR};
+    use windows::core::{implement, BOOL, HRESULT, PCWSTR};
     use windows::Win32::Foundation::{
-        BOOL, COLORREF, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND,
-        LPARAM, POINT, SIZE, S_OK, WPARAM,
+        COLORREF, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND, LPARAM,
+        POINT, SIZE, S_OK, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
         CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -323,7 +323,7 @@ mod win_ole {
         }
         if bits_ptr.is_null() {
             unsafe {
-                let _ = DeleteObject(hbmp);
+                let _ = DeleteObject(hbmp.into());
             }
             return;
         }
@@ -363,12 +363,12 @@ mod win_ole {
             let ok = unsafe { helper.InitializeFromBitmap(&sdi, data_object) }.is_ok();
             if !ok {
                 unsafe {
-                    let _ = DeleteObject(hbmp);
+                    let _ = DeleteObject(hbmp.into());
                 }
             }
         } else {
             unsafe {
-                let _ = DeleteObject(hbmp);
+                let _ = DeleteObject(hbmp.into());
             }
         }
     }
@@ -402,7 +402,7 @@ mod win_ole {
             let hwnd = HWND(source_hwnd as *mut c_void);
             // SAFETY: Validating `hwnd` via `IsWindow` before reading/updating styles or enumerating children.
             unsafe {
-                if IsWindow(hwnd).as_bool() {
+                if IsWindow(Some(hwnd)).as_bool() {
                     if is_shelf_window {
                         let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                         shelf_guard.orig_ex_style = Some(cur_ex);
@@ -433,7 +433,7 @@ mod win_ole {
                         .unwrap_or(BOOL::from(false))
                     }
                     let _ = EnumChildWindows(
-                        hwnd,
+                        Some(hwnd),
                         Some(collect_child_hwnd),
                         LPARAM(&mut child_hwnds as *mut Vec<HWND> as isize),
                     );
@@ -480,9 +480,9 @@ mod win_ole {
                     }
 
                     // Inform root and WebView2 child HWNDs cleanly to cancel internal pointer capture
-                    let _ = PostMessageW(hwnd, WM_CANCELMODE, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
                     for child in child_hwnds {
-                        let _ = PostMessageW(child, WM_CANCELMODE, WPARAM(0), LPARAM(0));
+                        let _ = PostMessageW(Some(child), WM_CANCELMODE, WPARAM(0), LPARAM(0));
                     }
                 }
             }

@@ -9,9 +9,11 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use charkle_core::traits::ShellThumbnailProvider;
+use charkle_types::traits::ShellThumbnailProvider;
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(target_os = "windows")]
+use charkle_types::models::core::MediaKind;
 #[cfg(target_os = "windows")]
 use image::{DynamicImage, ImageFormat, RgbaImage};
 #[cfg(target_os = "windows")]
@@ -32,6 +34,7 @@ use windows::Win32::System::Com::{
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT,
+    SIIGBF_THUMBNAILONLY,
 };
 
 struct ThumbJob {
@@ -187,14 +190,17 @@ fn generate_thumbnail_on_sta(file_path: &Path, max_side: u32) -> Result<Option<V
         };
 
     let side = max_side.clamp(32, 2048) as i32;
+    let ext = file_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("");
+    let mut flags = SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK;
+    if MediaKind::detect(ext, None) == MediaKind::Document {
+        flags |= SIIGBF_THUMBNAILONLY;
+    }
     // SAFETY: `factory` is a valid COM interface on this STA thread; returned HBITMAP is
     // immediately wrapped in `OwnedHBitmap`.
-    let raw_hbitmap = match unsafe {
-        factory.GetImage(
-            SIZE { cx: side, cy: side },
-            SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK,
-        )
-    } {
+    let raw_hbitmap = match unsafe { factory.GetImage(SIZE { cx: side, cy: side }, flags) } {
         Ok(bmp) => bmp,
         Err(_) => return Ok(None),
     };
@@ -221,7 +227,7 @@ fn generate_thumbnail_on_sta(file_path: &Path, max_side: u32) -> Result<Option<V
         .ok_or_else(|| "Shell thumbnail dimensions overflow".to_string())?;
 
     // SAFETY: Compatible memory DC is immediately guarded by `OwnedDC`.
-    let hdc = OwnedDC(unsafe { CreateCompatibleDC(HDC::default()) });
+    let hdc = OwnedDC(unsafe { CreateCompatibleDC(None) });
     if hdc.0.is_invalid() {
         return Err("CreateCompatibleDC failed".to_string());
     }

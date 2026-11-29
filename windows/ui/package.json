@@ -9,7 +9,7 @@
     "preview": "vite preview --port 1420",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "tauri": "tauri"
+    "tauri": "cd .. && tauri"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",

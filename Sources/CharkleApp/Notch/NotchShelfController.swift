@@ -636,7 +636,7 @@ public final class NotchShelfController {
 
                 self.hoverVelocityTracker.record(loc, at: now)
                 // Moving swiftly across the menu bar / notch (> 0.1 pt/ms over 90ms window)
-                // continuously resets the 900ms empty-cursor dwell clock so pass-through sweeps never expand.
+                // continuously resets the 500ms empty-cursor dwell clock so pass-through sweeps never expand.
                 if self.hoverVelocityTracker.isFast(at: now) {
                     dwellAnchor = now
                     continue

@@ -5,11 +5,17 @@
 $ErrorActionPreference = "Stop"
 $WindowsRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+. (Join-Path $PSScriptRoot "tune-cargo-env.ps1")
 
 Push-Location $WindowsRoot
 try {
-    Write-Host "[1/3] Building release charkle-cli.exe..."
-    cargo build --release -p charkle-cli
+    Initialize-CharkleCargoBuildEnv
+
+    Write-Host "[1/3] Building release charkle-cli.exe (workspace-unified features)..."
+    # Use `--workspace --bin charkle-cli` so Cargo unifies features across the whole workspace
+    # (matching charkle-desktop's serde/serde_json/windows-sys feature set) and avoids recompiling
+    # charkle-core, charkle-platform-win, and all shared dependencies a second time during `tauri build`.
+    cargo build --release --workspace --bin charkle-cli
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $BinDir = Join-Path $WindowsRoot "src-tauri\binaries"

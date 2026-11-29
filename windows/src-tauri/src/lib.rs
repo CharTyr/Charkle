@@ -370,6 +370,7 @@ pub fn run() {
                 updater,
                 pinterest,
                 video_auth,
+                video_tools_install_lock: Arc::new(tokio::sync::Mutex::new(())),
                 pinterest_board_import_cancel,
                 data_dir,
                 usage_store,

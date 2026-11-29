@@ -255,6 +255,38 @@ fn rejects_invalid_video_clip_annotation_inputs() {
     );
     assert!(matches!(err_empty, Err(CoreError::InvalidPayload(_))));
 
+    // Contract alignment: empty title + empty note MUST be rejected even when end_seconds > start_seconds.
+    let err_empty_range = engine.upsert_video_clip_annotation(
+        asset.id,
+        VideoClipAnnotationInput {
+            id: None,
+            start_seconds: 5.0,
+            end_seconds: 18.0,
+            title: Some("   ".to_string()),
+            note: "   ".to_string(),
+            color_hex: None,
+            remove_thumbnail: false,
+        },
+        None,
+    );
+    assert!(matches!(err_empty_range, Err(CoreError::InvalidPayload(_))));
+
+    // Reject implausibly large timestamps beyond 7 days.
+    let err_huge_ts = engine.upsert_video_clip_annotation(
+        asset.id,
+        VideoClipAnnotationInput {
+            id: None,
+            start_seconds: 1.0,
+            end_seconds: 700_000.0,
+            title: Some("too long".to_string()),
+            note: String::new(),
+            color_hex: None,
+            remove_thumbnail: false,
+        },
+        None,
+    );
+    assert!(matches!(err_huge_ts, Err(CoreError::InvalidPayload(_))));
+
     let err_color = engine.upsert_video_clip_annotation(
         asset.id,
         VideoClipAnnotationInput {
@@ -395,16 +427,47 @@ async fn clip_annotations_support_fts5_pinyin_smart_folders_sync_and_dedup_prese
         1
     );
 
-    // Dedup merge preserves clip annotations from discarded duplicate onto keeper
+    // Dedup merge preserves clip annotations from discarded duplicate onto keeper,
+    // distinguishing same-timestamp clips that have different titles with empty notes.
     let keeper = engine
         .database()
         .save_asset_locally(&AssetRecord::new("Master Copy", "master.mp4"), false)
+        .unwrap();
+    let keeper = engine
+        .upsert_video_clip_annotation(
+            keeper.id,
+            VideoClipAnnotationInput {
+                id: None,
+                start_seconds: 12.0,
+                end_seconds: 26.0,
+                title: Some("镜头 A".to_string()),
+                note: String::new(),
+                color_hex: None,
+                remove_thumbnail: false,
+            },
+            None,
+        )
+        .unwrap();
+    let dup_titled = engine
+        .upsert_video_clip_annotation(
+            bound.id,
+            VideoClipAnnotationInput {
+                id: None,
+                start_seconds: 12.0,
+                end_seconds: 26.0,
+                title: Some("镜头 B".to_string()),
+                note: String::new(),
+                color_hex: None,
+                remove_thumbnail: false,
+            },
+            None,
+        )
         .unwrap();
     let cleanup = engine
         .resolve_duplicate_groups(
             &[DeduplicationResolutionPlan {
                 keep_asset_id: keeper.id,
-                remove_asset_ids: vec![bound.id],
+                remove_asset_ids: vec![dup_titled.id],
             }],
             DuplicateDisposalMode::MoveToTrash,
             true,
@@ -417,6 +480,14 @@ async fn clip_annotations_support_fts5_pinyin_smart_folders_sync_and_dedup_prese
         .as_ref()
         .unwrap()
         .video_clip_annotations;
-    assert_eq!(keeper_clips.len(), 1);
-    assert_eq!(keeper_clips[0].note, "赛博朋克霓虹打光参考");
+    assert_eq!(keeper_clips.len(), 3);
+    assert!(keeper_clips
+        .iter()
+        .any(|c| c.title.as_deref() == Some("镜头 A")));
+    assert!(keeper_clips
+        .iter()
+        .any(|c| c.title.as_deref() == Some("镜头 B")));
+    assert!(keeper_clips
+        .iter()
+        .any(|c| c.note == "赛博朋克霓虹打光参考"));
 }

@@ -60,10 +60,10 @@ struct HoverTooltipStandardTests {
         #expect(abs(CharkleHoverTimings.cardCrossFadeSeconds - 0.20) < 1e-9)
         #expect(CharkleHoverTimings.cardDropOffsetPt == 4.0)
 
-        // Tier 3 (1A): Preview Panel (Notch Shelf empty-cursor) — 900 / 400
-        #expect(CharkleHoverTimings.previewPanelOpenDelayMs == 900)
+        // Tier 3 (1A): Preview Panel (Notch Shelf empty-cursor) — 500 / 400
+        #expect(CharkleHoverTimings.previewPanelOpenDelayMs == 500)
         #expect(CharkleHoverTimings.previewPanelLeaveGraceMs == 400)
-        #expect(abs(CharkleHoverTimings.previewPanelOpenDelaySeconds - 0.9) < 1e-9)
+        #expect(abs(CharkleHoverTimings.previewPanelOpenDelaySeconds - 0.5) < 1e-9)
         #expect(abs(CharkleHoverTimings.previewPanelLeaveGraceSeconds - 0.4) < 1e-9)
 
         // Tier 3 (2A): Preview Media (Video / GIF card) — 500 / 60 / 250 / 140
@@ -515,7 +515,7 @@ struct HoverTooltipStandardTests {
         }
     }
 
-    @Test("NotchShelfController references canonical CharkleHoverTimings 900ms open dwell and 400ms leave grace")
+    @Test("NotchShelfController references canonical CharkleHoverTimings 500ms open dwell and 400ms leave grace")
     func notchShelfControllerTimingsContract() throws {
         let notch = try readSource("Sources/CharkleApp/Notch/NotchShelfController.swift")
 

@@ -23,7 +23,7 @@ Establish one deterministic, calm, low-noise **Unified Hover & Tooltip Interacti
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **1. Label (Tooltip)** | `Tooltip.tsx` (`@base-ui/react/tooltip`) + `tokens.css` (`.win-tooltip-popup`) | **`500ms`** (`Provider delay={500}`) | **`0ms`** (`closeDelay={0}` + `disableHoverablePopup`) | **`400ms`** warm window (`timeout={400}`); in-group neighbour **`0ms`** in-place move & text swap (`[data-instant]`, **zero** fade out/in) | N/A (500ms dwell filters sweeps) | **`140ms`** fade-in / **`60ms`** fade-out, pure opacity (zero scale jump, zero layout shift; fade-only under reduced motion) | **Press hides immediately & suppresses until pointer leaves**; keyboard `Tab` focus opens immediately + `aria-describedby`; `Esc` closes immediately; touch (`@media (hover: none)`) uses visible text or long-press, never sticky hover |
 | **2. Card (Hover Card / Cascading Submenu)** | `Menu.tsx` (`BaseMenu.SubmenuTrigger`) + `HoverCard.tsx` (`@base-ui/react/preview-card`) | **`700ms`** (Hover Card) / **`60ms`** slow-rest (cascading submenu with safe polygon) | **`300ms`** close grace (`closeDelay={300}`) | **`60ms`** slow-rest in-place swap when warm (`<= 0.1px/ms`) | **`90ms`** rolling window; **`> 0.1px/ms`** fast sweep ignored | **`200ms`** fade + `4px` drop in / **`120ms`** fade out (fade-only under reduced motion) | Invisible pointer bridge as wide as card across `sideOffset`; **`Esc` / outside click** instant close |
-| **3A. Preview — Drop Shelf (Decision 1A)** | `windows/crates/charkle-platform-win/src/shelf_win.rs` (`ShelfDropGeometry` + edge monitor) | **Drag-to-edge: instant (`0ms`, unchanged)**; **Empty-cursor hover: `900ms`** (was `180ms` at `L1594`) | Unpinned leave grace: **`400ms`** (was `320ms` at `L1689`); keeps **`24 DIP`** outward bridge (`L1656`) + **`8 DIP`** bezel grace (`L1657`) | Cooldown `500ms` after open; active drag-approach `0.45s` grace unchanged | **`90ms`** rolling DIP window; **`<= 0.1 DIP/ms`** (`100 DIP/s`) required to start/hold dwell | Existing `.charkle-shelf-shell` morph (`tokens.css:1158-1181`) | Respects `hoverTriggerEnabled`, fullscreen/Task View yield, pinned/busy/hold states, and `Esc` collapse |
+| **3A. Preview — Drop Shelf (Decision 1A)** | `windows/crates/charkle-platform-win/src/shelf_win.rs` (`ShelfDropGeometry` + edge monitor) | **Drag-to-edge: instant (`0ms`, unchanged)**; **Empty-cursor hover: `500ms`** (was `180ms` at `L1594`) | Unpinned leave grace: **`400ms`** (was `320ms` at `L1689`); keeps **`24 DIP`** outward bridge (`L1656`) + **`8 DIP`** bezel grace (`L1657`) | Cooldown `500ms` after open; active drag-approach `0.45s` grace unchanged | **`90ms`** rolling DIP window; **`<= 0.1 DIP/ms`** (`100 DIP/s`) required to start/hold dwell | Existing `.charkle-shelf-shell` morph (`tokens.css:1158-1181`) | Respects `hoverTriggerEnabled`, fullscreen/Task View yield, pinned/busy/hold states, and `Esc` collapse |
 | **3B. Preview — Gallery Video/GIF Card (Decision 2A)** | `windows/ui/src/features/gallery/AssetCard.tsx` + `windows/ui/src/design-system/hoverIntent.ts` | Initial dwell: **`500ms`** (was `140ms` at `L975`) | Normal hover leave: **`140ms`** opacity fade-out before unloading `<video>`/`<img>`; click/drag/scroll/Quick Look: **`0ms`** immediate cancel | Already previewing (within `300ms` warm window): sibling video/GIF swaps after **`60ms`** slow-rest (single active clock & decoder) | **`90ms`** rolling window; **`<= 0.1px/ms`** (`100px/s`) required | **`250ms`** fade-in / **`140ms`** fade-out; **skip live hover playback completely** under `isSystemMotionReduced()` | Cached-only (`cachedOnly: true`, `muted`, `playsInline`), zero black-frame flash, zero concurrent decoders |
 
 ### 1.2 macOS ↔ Windows Architectural Counterparts
@@ -229,7 +229,7 @@ export const HOVER_TIMINGS = {
 1. **Add Pure Cross-Platform Constants & `ShelfHoverIntentTracker` (Outside `#[cfg(target_os = "windows")]` so `cargo test` verifies every edge case on all hosts)**:
    ```rust
    impl ShelfDropGeometry {
-       pub const HOVER_TRIGGER_DWELL_MS: u64 = 900;
+       pub const HOVER_TRIGGER_DWELL_MS: u64 = 500;
        pub const HOVER_VELOCITY_WINDOW_SECS: f64 = 0.090;
        pub const HOVER_MAX_REST_SPEED_DIP_PER_MS: f64 = 0.10; // 100.0 DIP/s
        pub const UNPINNED_LEAVE_GRACE_MS: u64 = 400;
@@ -244,7 +244,7 @@ export const HOVER_TIMINGS = {
        - Always records `(pt_dip, now_secs)` when `in_hover_strip` (or resets `hover_started_secs = None` if `!in_hover_strip`).
        - If `!in_hover_strip`: resets `hover_started_secs = None`, returns `false`.
        - If `recent_speed_dip_per_ms(now_secs) > ShelfDropGeometry::HOVER_MAX_REST_SPEED_DIP_PER_MS`: resets `hover_started_secs = None` (fast sweep across top/side screen edge **never** starts or fires dwell!), returns `false`.
-       - Otherwise starts/keeps `hover_started_secs` and returns `(now_secs - started) * 1000.0 >= ShelfDropGeometry::HOVER_TRIGGER_DWELL_MS as f64` (`>= 900ms`).
+       - Otherwise starts/keeps `hover_started_secs` and returns `(now_secs - started) * 1000.0 >= ShelfDropGeometry::HOVER_TRIGGER_DWELL_MS as f64` (`>= 500ms`).
      - `evaluate_unpinned_leave(&mut self, inside_capsule_with_bridge: bool, now_secs: f64) -> bool`:
        - If `inside_capsule_with_bridge`: resets `outside_started_secs = None`, returns `false`.
        - Otherwise starts/keeps `outside_started_secs` and returns `(now_secs - started) * 1000.0 >= ShelfDropGeometry::UNPINNED_LEAVE_GRACE_MS as f64` (`>= 400ms`).
@@ -255,7 +255,7 @@ export const HOVER_TIMINGS = {
    - Replace `Duration::from_millis(320)` (`L1689`) with `hover_tracker.evaluate_unpinned_leave(inside_capsule, now_secs)` while keeping `24.0 DIP` bridge margin (`L1656`), `8.0 DIP` bezel grace (`L1657`), and drag-approach grace (`L1634-1651`) intact.
    - Reset `hover_tracker` on disabled config (`L1354`), monitor DPI change (`L1405`), system Task View / fullscreen yield (`L1491`), and expand/collapse transitions.
 3. **Copy Alignment (`windows/ui/src/features/settings/SettingsPanesCaptureSystem.tsx:183`)**:
-   - Change `"鼠标移至屏幕${activeEdgeZone}时轻滑唤出浮窗，快速查看最近素材或拖出使用"` → `"鼠标在屏幕${activeEdgeZone}停留片刻后自动展开，快速查看最近素材或拖出使用"` (removes misleading `"轻滑"` wording that contradicts the `900ms` calm-rest gate).
+   - Change `"鼠标移至屏幕${activeEdgeZone}时轻滑唤出浮窗，快速查看最近素材或拖出使用"` → `"鼠标在屏幕${activeEdgeZone}停留片刻后自动展开，快速查看最近素材或拖出使用"` (removes misleading `"轻滑"` wording that contradicts the `500ms` calm-rest gate).
 
 ---
 
@@ -393,9 +393,9 @@ To prevent accidental breakage when implementing or writing static lint checks, 
 ### 3.2 Native Rust Unit Tests (`windows/crates/charkle-platform-win/src/shelf_win.rs`)
 
 Add cross-platform deterministic unit tests inside `#[cfg(test)] mod tests` in `shelf_win.rs`:
-1. `hover_trigger_rejects_fast_sweep_and_requires_900ms_slow_rest`:
+1. `hover_trigger_rejects_fast_sweep_and_requires_500ms_slow_rest`:
    - Moving across the top/left/right hotstrip at `0.30 DIP/ms` (`> 0.10 DIP/ms`) over `1.2s` never opens the shelf.
-   - Slowing to `<= 0.10 DIP/ms` inside the hotstrip stays closed at `899ms` and opens at `900ms` across `Top`, `Left`, and `Right` dock edges.
+   - Slowing to `<= 0.10 DIP/ms` inside the hotstrip stays closed at `499ms` and opens at `500ms` across `Top`, `Left`, and `Right` dock edges.
 2. `unpinned_leave_grace_holds_400ms_and_resets_inside_24dip_bridge`:
    - Cursor inside the `24 DIP` outward bridge resets leave timer (`false` indefinitely).
    - Leaving beyond `24 DIP` stays open at `399ms` and triggers auto-collapse at `400ms`.

@@ -183,12 +183,17 @@ describe('Full macOS Parity Regressions (Inspector, Onboarding, Gallery Glass, M
       pixelWidth: 1600,
       pixelHeight: 900,
     });
-    rerender(<InspectorView pinnedAsset={landscape} isQuickLookHosted={true} />);
+    rerender(<InspectorView pinnedAsset={landscape} isQuickLookHosted={false} />);
     const landscapeImg = screen.getByAltText('Landscape Frame');
     expect(landscapeImg).toHaveClass('object-contain');
     const landscapeBtn = landscapeImg.closest('button') as HTMLButtonElement;
     expect(landscapeBtn.style.width).toBe('252px');
     expect(landscapeBtn.style.height).toBe('142px');
+
+    // When hosted inside Quick Look, omits duplicate top thumbnail preview while keeping editable title & rating at top
+    rerender(<InspectorView pinnedAsset={landscape} isQuickLookHosted={true} />);
+    expect(screen.queryByAltText('Landscape Frame')).toBeNull();
+    expect(screen.getByRole('textbox', { name: '素材标题' })).toHaveValue('Landscape Frame');
   });
 
   it('reorders Inspector cards cleanly both downward and upward with zero off-by-one bug & persists reset', () => {
@@ -675,12 +680,13 @@ describe('Full macOS Parity Regressions (Inspector, Onboarding, Gallery Glass, M
     fireEvent.keyDown(sliderRoot, { key: 'ArrowRight' });
     expect(onChange).not.toHaveBeenCalled();
 
-    // Gallery renders Fluent 2 CharkleSlider (role="slider") with zero unwrapped raw <input type="range">
+    // Gallery renders Fluent 2 CharkleSlider (role="slider") inside the consolidated "视图 ▾" popover with zero unwrapped raw <input type="range">
     render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId('gallery-stage')).toBeInTheDocument();
     });
-    const gallerySlider = screen.getByRole('slider', { name: '卡片缩放尺寸' });
+    fireEvent.click(screen.getByTestId('gallery-view-menu-btn'));
+    const gallerySlider = await screen.findByRole('slider', { name: '卡片缩放尺寸' });
     expect(gallerySlider).toBeInTheDocument();
     expect(gallerySlider.closest('.win-slider-root')).not.toBeNull();
     expect(

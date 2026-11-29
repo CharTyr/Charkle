@@ -23,6 +23,7 @@ export interface ModalShellProps {
   noPadding?: boolean;
   hideCloseButton?: boolean;
   closeOnBackdrop?: boolean;
+  closeOnEscape?: boolean;
   /** True for 0ms instant modals like Ctrl+J Jump Anywhere (fluent2-design-system.md §6.1). */
   instant?: boolean;
   /** Optional base z-index (default 100) so nested confirmation dialogs stay above higher-z overlays (e.g. Dedup z-[115]). */
@@ -58,6 +59,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   noPadding = false,
   hideCloseButton = false,
   closeOnBackdrop = true,
+  closeOnEscape = true,
   instant = false,
   zIndexBase,
   ariaLabel,
@@ -72,8 +74,9 @@ export const ModalShell: React.FC<ModalShellProps> = ({
       if (nextOpen) return;
       if (
         details.reason === 'escape-key' &&
-        typeof document !== 'undefined' &&
-        document.querySelector('[data-charkle-popover-open="true"]')
+        (!closeOnEscape ||
+          (typeof document !== 'undefined' &&
+            document.querySelector('[data-charkle-popover-open="true"]')))
       ) {
         details.cancel();
         return;
@@ -99,6 +102,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
         {...stopModalPropagation}
       >
         <BaseDialog.Popup
+          aria-modal="true"
           aria-label={!title ? ariaLabel : undefined}
           className={[
             instant ? '' : 'win-dialog-popup',

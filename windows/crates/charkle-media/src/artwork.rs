@@ -1164,7 +1164,7 @@ impl MediaArtwork {
     }
 }
 
-pub(crate) fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
+pub fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
     let cleaned = hex.trim().trim_start_matches('#');
     if cleaned.len() != 6 {
         return None;
@@ -1178,7 +1178,7 @@ pub(crate) fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
 }
 
 /// Parses CSS hex colors (`#RGB`, `#RRGGBB`, or `#RRGGBBAA`) from HTML `<meta name="theme-color">`.
-pub(crate) fn parse_css_hex_rgb(raw: &str) -> Option<[u8; 3]> {
+pub fn parse_css_hex_rgb(raw: &str) -> Option<[u8; 3]> {
     let cleaned = raw.trim().trim_start_matches('#');
     if !cleaned.is_ascii() {
         return None;
@@ -1197,7 +1197,7 @@ pub(crate) fn parse_css_hex_rgb(raw: &str) -> Option<[u8; 3]> {
     }
 }
 
-pub(crate) fn fill_rect(img: &mut RgbaImage, x: u32, y: u32, w: u32, h: u32, color: Rgba<u8>) {
+pub fn fill_rect(img: &mut RgbaImage, x: u32, y: u32, w: u32, h: u32, color: Rgba<u8>) {
     let (iw, ih) = img.dimensions();
     let x_end = x.saturating_add(w).min(iw);
     let y_end = y.saturating_add(h).min(ih);
@@ -1208,7 +1208,7 @@ pub(crate) fn fill_rect(img: &mut RgbaImage, x: u32, y: u32, w: u32, h: u32, col
     }
 }
 
-pub(crate) fn draw_rect_outline(
+pub fn draw_rect_outline(
     img: &mut RgbaImage,
     x: u32,
     y: u32,
@@ -1223,7 +1223,7 @@ pub(crate) fn draw_rect_outline(
     fill_rect(img, x + w.saturating_sub(thickness), y, thickness, h, color);
 }
 
-pub(crate) fn fill_circle(img: &mut RgbaImage, cx: u32, cy: u32, radius: u32, color: Rgba<u8>) {
+pub fn fill_circle(img: &mut RgbaImage, cx: u32, cy: u32, radius: u32, color: Rgba<u8>) {
     let (iw, ih) = img.dimensions();
     let r2 = (radius as i64) * (radius as i64);
     let min_x = cx.saturating_sub(radius);
@@ -1276,7 +1276,7 @@ fn cached_ui_fontdb() -> Arc<usvg::fontdb::Database> {
     }))
 }
 
-pub(crate) fn resolve_web_card_accent_hex(theme_color: Option<&str>, domain: &str) -> u32 {
+pub fn resolve_web_card_accent_hex(theme_color: Option<&str>, domain: &str) -> u32 {
     if let Some([r, g, b]) = theme_color.and_then(parse_css_hex_rgb) {
         let lum = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000;
         // Avoid near-white or near-black theme colors vanishing against the white paper card.

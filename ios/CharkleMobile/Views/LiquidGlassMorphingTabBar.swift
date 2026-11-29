@@ -268,21 +268,9 @@ struct LiquidGlassMorphingTabBar: View {
                     ForEach(MobilePrimaryTab.allCases, id: \.self) { tab in
                         let isHighlighted = highlightedTab == tab
                         VStack(spacing: 3) {
-                            ZStack(alignment: .topTrailing) {
-                                Image(systemName: isHighlighted ? tab.activeIcon : tab.icon)
-                                    .font(.system(size: 18, weight: .semibold))
-                                    .frame(height: 20)
-
-                                if tab == .inbox && store.inboxCount > 0 {
-                                    Text(store.inboxCount > 99 ? "99+" : "\(store.inboxCount)")
-                                        .font(.system(size: 12, weight: .bold).monospacedDigit())
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 5)
-                                        .frame(minWidth: 16, minHeight: 16)
-                                        .background(MobileTheme.accent(for: colorScheme, source: store.accentSource), in: Capsule())
-                                        .offset(x: 11, y: -5)
-                                }
-                            }
+                            Image(systemName: isHighlighted ? tab.activeIcon : tab.icon)
+                                .font(.system(size: 18, weight: .semibold))
+                                .frame(height: 20)
                             Text(tab.title)
                                 .font(.system(size: 12, weight: .semibold))
                                 .lineLimit(1)

@@ -8,9 +8,8 @@ import {
   Board16Regular,
   Camera16Regular,
   Checkmark16Regular,
-  ChevronLeft16Regular,
+  ChevronDown12Regular,
   ChevronLeft20Regular,
-  ChevronRight16Regular,
   ChevronRight20Regular,
   Cloud16Regular,
   Copy16Regular,
@@ -20,6 +19,7 @@ import {
   FlipHorizontal16Regular,
   FlipVertical16Regular,
   FolderOpen16Regular,
+  MoreHorizontal16Regular,
   Open16Regular,
   PanelRight16Filled,
   PanelRight16Regular,
@@ -36,6 +36,9 @@ import { getTransport } from '../../api/transport';
 import {
   AnimatePresence,
   Button,
+  DropdownMenu,
+  MenuItem,
+  MenuSeparator,
   Popover,
   Tooltip,
   WIN_EASE_OUT,
@@ -63,8 +66,11 @@ import {
 import {
   classifyQuickLookAssetFormat,
   formatVideoDurationText,
+  documentFormatLabel,
+  hasAssetPixelDimensions,
   hasExplicitQuickLookModePreference,
   hasPlayableBoundVideo,
+  isPdfDocument,
   isStreamableVideoUrl,
   mediaKindLabel,
   resolveQuickLookPreviewMode,
@@ -122,7 +128,7 @@ function formatQuickLookBookmarkDomain(
 }
 
 function isMediaOrSliderControl(target: EventTarget | null): boolean {
-  const el = target as HTMLElement | null;
+  const el = target instanceof HTMLElement ? target : null;
   if (!el) return false;
   if (el.tagName === 'VIDEO' || el.tagName === 'AUDIO') return true;
   if (el.tagName === 'INPUT' && (el as HTMLInputElement).type === 'range') return true;
@@ -247,39 +253,50 @@ const QuickLookVideoStage: React.FC<{
   const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
   const [failed, setFailed] = useState(false);
 
-  const handleVideoRef = useCallback((node: HTMLVideoElement | null) => {
-    videoRef.current = node;
-    if (videoElRefHolder.current) {
-      videoElRefHolder.current.current = node;
+  const teardownVideoElement = useCallback((el: HTMLVideoElement | null) => {
+    if (!el) return;
+    try {
+      el.pause();
+    } catch {
+      // Ignore in jsdom
     }
-    setVideoEl(node);
+    el.removeAttribute('src');
+    try {
+      el.load();
+    } catch {
+      // Ignore in jsdom
+    }
   }, []);
+
+  const handleVideoRef = useCallback(
+    (node: HTMLVideoElement | null) => {
+      const prev = videoRef.current;
+      if (prev && prev !== node) {
+        teardownVideoElement(prev);
+      }
+      videoRef.current = node;
+      if (videoElRefHolder.current) {
+        videoElRefHolder.current.current = node;
+      }
+      setVideoEl(node);
+    },
+    [teardownVideoElement],
+  );
 
   useEffect(() => {
     setFailed(false);
   }, [asset.id, src]);
 
   useEffect(() => {
-    const el = videoRef.current;
     return () => {
-      if (el) {
-        try {
-          el.pause();
-        } catch {
-          // Ignore in jsdom
-        }
-        el.removeAttribute('src');
-        try {
-          el.load();
-        } catch {
-          // Ignore in jsdom
-        }
-      }
+      const el = videoRef.current;
+      teardownVideoElement(el);
+      videoRef.current = null;
       if (videoElRefHolder.current && videoElRefHolder.current.current === el) {
         videoElRefHolder.current.current = null;
       }
     };
-  }, [asset.id, src, failed]);
+  }, [teardownVideoElement]);
 
   if (failed) {
     return (
@@ -315,6 +332,7 @@ const QuickLookVideoStage: React.FC<{
       ].join(' ')}
     >
       <video
+        key={src}
         ref={handleVideoRef}
         data-testid="quicklook-local-video"
         src={src}
@@ -384,6 +402,7 @@ export const QuickLookOverlay: React.FC = () => {
 
   const assets = useLibraryStore((s) => s.assets);
   const allAssets = useLibraryStore((s) => s.allAssets);
+  const mediaRevision = useLibraryStore((s) => s.mediaRevision);
   const thumbnailRevisions = useLibraryStore((s) => s.thumbnailRevisions);
   const bootstrapped = useLibraryStore((s) => s.bootstrapped);
   const updateAssets = useLibraryStore((s) => s.updateAssets);
@@ -408,6 +427,7 @@ export const QuickLookOverlay: React.FC = () => {
   const [isCapturingCoverFrame, setIsCapturingCoverFrame] = useState(false);
   const [webLocalVideoFailed, setWebLocalVideoFailed] = useState(false);
   const [webBoundVideoEl, setWebBoundVideoEl] = useState<HTMLVideoElement | null>(null);
+  const [webPlayerRemountNonce, setWebPlayerRemountNonce] = useState(0);
   const [downloadingWebVideo, setDownloadingWebVideo] = useState(false);
   const [releasingWebLocalVideo, setReleasingWebLocalVideo] = useState(false);
   const [sidebarOverrideState, setSidebarOverrideState] = useState<{
@@ -516,6 +536,11 @@ export const QuickLookOverlay: React.FC = () => {
           : null;
       activeEl?.blur?.();
     } else if (!isOpen && wasOpen) {
+      setSidebarOverrideState({ scopeKey: '', open: null });
+      setWebVideoDownloadTarget(null);
+      setWebBoundVideoEl(null);
+      setIsCapturingCoverFrame(false);
+      setWebPlayerRemountNonce(0);
       const prev = previousFocusRef.current;
       previousFocusRef.current = null;
       if (prev && prev.isConnected) {
@@ -538,7 +563,11 @@ export const QuickLookOverlay: React.FC = () => {
     setPausedAnim(false);
     setBoardMenuOpen(false);
     setConfirmDeleteOpen(false);
+    setIsCapturingCoverFrame(false);
     setWebLocalVideoFailed(false);
+    setWebBoundVideoEl(null);
+    setWebPlayerRemountNonce(0);
+    setWebVideoDownloadTarget(null);
     setDownloadingWebVideo(false);
     setReleasingWebLocalVideo(false);
     void markAssetOpened(asset.id);
@@ -611,16 +640,7 @@ export const QuickLookOverlay: React.FC = () => {
       const mod = e.ctrlKey || e.metaKey;
       const hasPrimaryModifiers = mod || e.altKey || e.shiftKey;
 
-      // Ctrl+I toggles Quick Look's collapsible hide bar (Fill-Left <-> Cinema Mode)
-      if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'i') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        handleToggleQuickLookHideBar();
-        return;
-      }
-
-      // Respect active text editing inside docked Inspector; Escape blurs field first
+      // Respect active text editing inside docked Inspector or clip editor; Escape blurs field first
       if (isTypingInsideQuickLook(e.target)) {
         if (e.key === 'Escape' && !hasPrimaryModifiers && !e.isComposing && e.keyCode !== 229) {
           e.preventDefault();
@@ -631,7 +651,22 @@ export const QuickLookOverlay: React.FC = () => {
         return;
       }
 
-      if (e.code === 'Space' && !hasPrimaryModifiers && isMediaPlaybackElement(e.target)) {
+      // Ctrl+I toggles Quick Look's collapsible hide bar (Fill-Left <-> Cinema Mode)
+      if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'i') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        handleToggleQuickLookHideBar();
+        return;
+      }
+
+      if (
+        e.code === 'Space' &&
+        !hasPrimaryModifiers &&
+        (isMediaPlaybackElement(e.target) ||
+          isMediaPlaybackElement(document.activeElement) ||
+          Boolean(document.querySelector('[data-clip-editor-open="true"]')))
+      ) {
         return;
       }
 
@@ -915,7 +950,12 @@ export const QuickLookOverlay: React.FC = () => {
           }
         }
         setWebBoundVideoEl(null);
-        await releaseBookmarkLocalVideos([active.id], destination, { allowPinned: true });
+        const report = await releaseBookmarkLocalVideos([active.id], destination, {
+          allowPinned: true,
+        });
+        if (!report || report.releasedAssetIds.length === 0) {
+          setWebPlayerRemountNonce((n) => n + 1);
+        }
       } finally {
         setReleasingWebLocalVideo(false);
       }
@@ -960,59 +1000,89 @@ export const QuickLookOverlay: React.FC = () => {
               </span>
             )}
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
             {hasBoundLocalVideo ? (
               <>
-                <span
-                  data-testid="web-bookmark-local-video-badge"
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold"
-                >
-                  <Checkmark16Regular className="w-3 h-3" />
-                  <span>
-                    已下载本地视频
-                    {active.fileSizeBytes > 0 ? ` (${formatBytes(active.fileSizeBytes)})` : ''}
-                    {active.pinnedOffline ? ' · 常驻' : ' · 临时缓存'}
-                  </span>
-                </span>
-                <Button
-                  variant="standard"
-                  size="xs"
-                  data-testid="web-bookmark-release-local"
-                  disabled={releasingWebLocalVideo}
-                  onClick={() => void handleReleaseWebLocalVideo()}
-                >
-                  <Cloud16Regular className="w-3.5 h-3.5" />
-                  {releasingWebLocalVideo ? '释放中…' : '释放本地空间'}
-                </Button>
-                <Button
-                  variant="standard"
-                  size="xs"
-                  data-testid="web-bookmark-redownload-quality"
-                  onClick={() => {
-                    if (primaryWebVideoAttachment) {
-                      setWebVideoDownloadTarget({
-                        asset: active,
-                        attachment: primaryWebVideoAttachment,
-                        index: firstVideoAttIdx >= 0 ? firstVideoAttIdx : 0,
-                      });
-                    }
-                  }}
-                >
-                  <ArrowDownload16Regular className="w-3.5 h-3.5" />
-                  切换清晰度
-                </Button>
-                <Button
-                  variant="standard"
-                  size="xs"
-                  onClick={() =>
-                    void transport.revealInExplorer(active.id).catch(() => {
-                      pushToast({ message: '无法定位本地视频文件', tone: 'error' });
-                    })
+                <DropdownMenu
+                  side="bottom"
+                  align="end"
+                  trigger={
+                    <button
+                      type="button"
+                      data-testid="web-bookmark-local-video-badge"
+                      className="charkle-pressable inline-flex items-center gap-1.5 h-[26px] px-2.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] hover:brightness-95 text-[var(--accent)] text-[11.5px] font-semibold cursor-pointer"
+                    >
+                      <Checkmark16Regular className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {active.pinnedOffline ? '常驻离线' : '本地缓存'}
+                        {active.fileSizeBytes > 0 ? ` ${formatBytes(active.fileSizeBytes)}` : ''}
+                      </span>
+                      <ChevronDown12Regular className="w-3 h-3 shrink-0 opacity-80" />
+                    </button>
                   }
                 >
-                  <FolderOpen16Regular className="w-3.5 h-3.5" />
-                  定位文件
-                </Button>
+                  <MenuItem
+                    checked={active.pinnedOffline}
+                    onSelect={() => {
+                      const nextPinned = !active.pinnedOffline;
+                      void updateAssets(
+                        { assetIDs: [active.id], pinnedOffline: nextPinned },
+                        destination,
+                      ).then(() =>
+                        pushToast({
+                          message: nextPinned
+                            ? '已设为始终保留离线'
+                            : '已切换为按需本地缓存',
+                          tone: 'info',
+                        }),
+                      );
+                    }}
+                  >
+                    始终保留离线
+                  </MenuItem>
+                  {primaryWebVideoAttachment && (
+                    <MenuItem
+                      icon={<ArrowDownload16Regular className="w-4 h-4" />}
+                      data-testid="web-bookmark-redownload-quality"
+                      onSelect={() =>
+                        setWebVideoDownloadTarget({
+                          asset: active,
+                          attachment: primaryWebVideoAttachment,
+                          index: firstVideoAttIdx >= 0 ? firstVideoAttIdx : 0,
+                        })
+                      }
+                    >
+                      切换清晰度 / 重新下载
+                    </MenuItem>
+                  )}
+                  <MenuItem
+                    icon={<FolderOpen16Regular className="w-4 h-4" />}
+                    onSelect={() =>
+                      void transport.revealInExplorer(active.id).catch(() => {
+                        pushToast({ message: '无法定位本地视频文件', tone: 'error' });
+                      })
+                    }
+                  >
+                    在资源管理器中显示
+                  </MenuItem>
+                  <MenuSeparator />
+                  <MenuItem
+                    tone="danger"
+                    disabled={releasingWebLocalVideo}
+                    icon={<Cloud16Regular className="w-4 h-4" />}
+                    data-testid="web-bookmark-release-local"
+                    onSelect={() => void handleReleaseWebLocalVideo()}
+                  >
+                    {releasingWebLocalVideo ? '释放中…' : '释放本地空间'}
+                  </MenuItem>
+                </DropdownMenu>
+
+                {active.sourceURL && (
+                  <Button variant="standard" size="xs" onClick={openWebExternal}>
+                    <Open16Regular className="w-3.5 h-3.5" />
+                    在默认浏览器中打开
+                  </Button>
+                )}
               </>
             ) : primaryWebVideoAttachment ? (
               <Button
@@ -1029,25 +1099,23 @@ export const QuickLookOverlay: React.FC = () => {
                 }
               >
                 <ArrowDownload16Regular className="w-3.5 h-3.5" />
-                {downloadingWebVideo ? '正在下载视频…' : '下载视频到本地'}
+                {downloadingWebVideo ? '正在下载视频…' : '下载到本地'}
               </Button>
-            ) : null}
-            {active.sourceURL && (
-              <Button
-                variant={!hasBoundLocalVideo && primaryWebVideoAttachment ? 'standard' : 'accent'}
-                size="xs"
-                onClick={openWebExternal}
-              >
+            ) : active.sourceURL ? (
+              <Button variant="accent" size="xs" onClick={openWebExternal}>
                 <Open16Regular className="w-3.5 h-3.5" />
                 在默认浏览器中打开
               </Button>
-            )}
+            ) : null}
           </div>
         </div>
 
         {hasBoundLocalVideo && !webLocalVideoFailed ? (
           <QuickLookBoundLocalVideoView
-            src={transport.originalUrl(active.id)}
+            src={withQuickLookThumbCacheBust(
+              transport.originalUrl(active.id),
+              `${active.contentHash || String(active.updatedAt ?? 0)}-${mediaRevision}-${webPlayerRemountNonce}`,
+            )}
             poster={previewUrl}
             testId="web-bound-local-video"
             previewMode={previewMode}
@@ -1092,9 +1160,11 @@ export const QuickLookOverlay: React.FC = () => {
           />
         )}
 
-        <h3 className="text-[18px] font-semibold text-[var(--text-primary)] charkle-heading">
-          {active.title}
-        </h3>
+        {!isVideoWebCard && (
+          <h3 className="text-[18px] font-semibold text-[var(--text-primary)] charkle-heading">
+            {active.title}
+          </h3>
+        )}
 
         {active.sourceURL && (
           <p className="text-[12px] charkle-mono text-[var(--text-secondary)] select-text break-all">
@@ -1292,16 +1362,15 @@ export const QuickLookOverlay: React.FC = () => {
       );
     }
     if (active.mediaKind === 'document') {
-      const isPdf = active.mimeType === 'application/pdf' || /\.pdf$/i.test(active.fileName);
       return (
         <div
           onClick={(e) => e.stopPropagation()}
           className="w-full h-full flex items-center justify-center"
         >
-          {isPdf ? (
+          {isPdfDocument(active) ? (
             <PdfDocumentViewer asset={active} />
           ) : (
-            <DocumentMarkdownViewer asset={active} previewMode={previewMode} />
+            <DocumentMarkdownViewer key={active.id} asset={active} previewMode={previewMode} />
           )}
         </div>
       );
@@ -1378,16 +1447,32 @@ export const QuickLookOverlay: React.FC = () => {
                 )}
                 <h2 className="text-[14px] font-semibold text-white/95 truncate">{asset.title}</h2>
                 <span className="text-[11.5px] charkle-mono text-white/62 charkle-tabular shrink-0">
-                  {asset.pixelWidth > 0 && asset.pixelHeight > 0
+                  {hasAssetPixelDimensions(asset)
                     ? `${asset.pixelWidth} × ${asset.pixelHeight} · `
                     : ''}
                   {asset.richMetadata?.socialPost?.platform === 'xiaohongshu'
                     ? '小红书笔记'
                     : asset.richMetadata?.socialPost?.platform === 'douyin'
                       ? '抖音作品'
-                      : asset.richMetadata?.githubRepo
-                        ? 'GitHub 仓库'
-                        : mediaKindLabel(asset.mediaKind)}
+                      : asset.richMetadata?.socialPost?.platform === 'bilibili'
+                        ? 'Bilibili'
+                        : asset.richMetadata?.socialPost?.platform === 'youtube'
+                          ? 'YouTube'
+                          : asset.richMetadata?.socialPost?.platform === 'pixiv'
+                            ? 'Pixiv'
+                            : asset.richMetadata?.socialPost?.platform === 'x'
+                              ? 'X'
+                              : asset.richMetadata?.socialPost?.platform === 'threads'
+                                ? 'Threads'
+                                : asset.richMetadata?.socialPost?.platform === 'bluesky'
+                                  ? 'Bluesky'
+                                  : asset.richMetadata?.socialPost?.platform === 'instagram'
+                                    ? 'Instagram'
+                                    : asset.richMetadata?.githubRepo
+                                      ? 'GitHub 仓库'
+                                      : asset.mediaKind === 'document'
+                                        ? documentFormatLabel(asset) || mediaKindLabel(asset.mediaKind)
+                                        : mediaKindLabel(asset.mediaKind)}
                   {canStep ? ` · ${activeIndex + 1} / ${assets.length}` : ''}
                 </span>
               </div>
@@ -1492,225 +1577,190 @@ export const QuickLookOverlay: React.FC = () => {
                         e.stopPropagation();
                         stepPlaylist(1);
                       }}
-                      className="charkle-pressable win-acrylic-dark absolute right-8 top-1/2 -translate-y-1/2 z-20 h-9 w-9 rounded-[var(--win-radius-overlay)] inline-flex items-center justify-center text-white/88 hover:text-white cursor-pointer"
+                      className="charkle-pressable win-acrylic-dark absolute right-2.5 top-1/2 -translate-y-1/2 z-20 h-9 w-9 rounded-[var(--win-radius-overlay)] inline-flex items-center justify-center text-white/88 hover:text-white cursor-pointer"
                     >
                       <ChevronRight20Regular className="w-5 h-5" />
                     </button>
                   </Tooltip>
                 </>
               )}
-
-              {/* Collapsible Right-Edge Hide Bar ("隐藏栏"): hides Inspector -> Cinema Mode; expands -> Fill-Left */}
-              <Tooltip
-                content={
-                  effectiveInspectorOpen
-                    ? '收起右侧详情栏，切换至影院模式'
-                    : '展开右侧详情栏，恢复占满左侧预览'
-                }
-                shortcut="Ctrl+I"
-              >
-                <button
-                  type="button"
-                  data-testid="quicklook-sidebar-hide-bar"
-                  aria-expanded={effectiveInspectorOpen}
-                  aria-label={
-                    effectiveInspectorOpen
-                      ? '隐藏右侧详情栏并进入影院模式'
-                      : '展开右侧详情栏并退出影院模式'
-                  }
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleToggleQuickLookHideBar();
-                  }}
-                  className={[
-                    'charkle-pressable win-acrylic-dark absolute right-0 top-1/2 -translate-y-1/2 z-30 rounded-l-[var(--win-radius-overlay)] border-r-0 inline-flex flex-col items-center justify-center gap-1 text-white/80 hover:text-white cursor-pointer',
-                    effectiveInspectorOpen ? 'w-5 h-16' : 'w-6 h-20',
-                  ].join(' ')}
-                >
-                  {effectiveInspectorOpen ? (
-                    <ChevronRight16Regular className="w-3.5 h-3.5" />
-                  ) : (
-                    <>
-                      <span className="w-1 h-1 rounded-full bg-[var(--accent)]" />
-                      <ChevronLeft16Regular className="w-3.5 h-3.5" />
-                    </>
-                  )}
-                </button>
-              </Tooltip>
             </div>
 
-            {/* Floating Fluent 2 Dark Acrylic Bottom HUD */}
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className={[
-                'shrink-0 flex justify-center z-20 px-4',
-                previewMode === 'cinema' ? 'pb-3 pt-1' : 'pb-3.5 pt-1.5',
-              ].join(' ')}
-            >
-              <div className="win-acrylic-dark rounded-[var(--win-radius-overlay)] px-2.5 py-1.5 flex items-center gap-1.5 flex-wrap justify-center">
-                {supportsVisualTransform && (
-                  <>
-                    {isTallStrip && (
-                      <>
+            {/* Floating Fluent 2 Dark Acrylic Bottom HUD:
+                - When Right Inspector is open: ONLY stage media viewing controls (hidden completely if none apply)
+                - In Cinema Mode (!effectiveInspectorOpen): supplements minimal high-frequency actions (Stars + Moodboard + ···) */}
+            {(supportsVisualTransform ||
+              (asset.mediaKind === 'video' && !asset.richMetadata?.socialPost) ||
+              !effectiveInspectorOpen) && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                data-testid="quicklook-bottom-hud"
+                className={[
+                  'shrink-0 flex justify-center z-20 px-4',
+                  previewMode === 'cinema' ? 'pb-3 pt-1' : 'pb-3.5 pt-1.5',
+                ].join(' ')}
+              >
+                <div className="win-acrylic-dark rounded-[var(--win-radius-overlay)] px-2.5 py-1.5 flex items-center gap-1.5 flex-wrap justify-center">
+                  {supportsVisualTransform && (
+                    <>
+                      {isTallStrip && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLongStripMode((v) => !v);
+                              setZoom(1);
+                            }}
+                            title="切换长图按宽滚动阅读 / 适应窗口缩放查看"
+                            className={[
+                              'charkle-pressable h-7 px-2.5 rounded-[var(--win-radius-control)] inline-flex items-center gap-1.5 text-[11.5px] font-medium cursor-pointer',
+                              longStripMode
+                                ? 'bg-[var(--accent)] text-[var(--accent-text)]'
+                                : 'bg-white/10 text-white/90 hover:bg-white/16',
+                            ].join(' ')}
+                          >
+                            {longStripMode ? (
+                              <DocumentBulletList16Regular className="w-3.5 h-3.5" />
+                            ) : (
+                              <ScaleFit16Regular className="w-3.5 h-3.5" />
+                            )}
+                            <span>{longStripMode ? '长图滚动' : '适应窗口'}</span>
+                          </button>
+                          <span className="w-px h-4 bg-white/15" />
+                        </>
+                      )}
+
+                      <div className="flex items-center gap-0.5">
                         <button
                           type="button"
+                          aria-label="缩小"
+                          title="缩小 (-)"
                           onClick={() => {
-                            setLongStripMode((v) => !v);
-                            setZoom(1);
+                            setLongStripMode(false);
+                            setZoom((z) => Math.max(0.5, Number((z * 0.8).toFixed(2))));
                           }}
-                          title="切换长图按宽滚动阅读 / 适应窗口缩放查看"
+                          className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/88 hover:bg-white/12 cursor-pointer"
+                        >
+                          <ZoomOut16Regular className="w-4 h-4" />
+                        </button>
+                        <span className="min-w-[42px] text-center text-[11.5px] charkle-mono font-semibold text-white/90 charkle-tabular">
+                          {Math.round(zoom * 100)}%
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="放大"
+                          title="放大 (+)"
+                          onClick={() => {
+                            setLongStripMode(false);
+                            setZoom((z) => Math.min(maxZoomLimit, Number((z * 1.25).toFixed(2))));
+                          }}
+                          className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/88 hover:bg-white/12 cursor-pointer"
+                        >
+                          <ZoomIn16Regular className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="重置缩放与变换"
+                          title="重置缩放与变换 (0)"
+                          onClick={() => resetTransforms(true)}
+                          className="charkle-pressable h-7 px-1.5 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[11px] charkle-mono text-white/80 hover:bg-white/12 cursor-pointer"
+                        >
+                          1:1
+                        </button>
+                      </div>
+
+                      <span className="w-px h-4 bg-white/15" />
+
+                      <div className="flex items-center gap-0.5">
+                        <button
+                          type="button"
+                          title="逆时针旋转 90° (Shift+R)"
+                          aria-label="逆时针旋转"
+                          onClick={() => rotateBy(-90)}
+                          className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/88 hover:bg-white/12 cursor-pointer"
+                        >
+                          <ArrowCounterclockwise16Regular className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          title="顺时针旋转 90° (R)"
+                          aria-label="顺时针旋转"
+                          onClick={() => rotateBy(90)}
+                          className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/88 hover:bg-white/12 cursor-pointer"
+                        >
+                          <ArrowClockwise16Regular className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          title="水平翻转 (Shift+H)"
+                          aria-label="水平翻转"
+                          onClick={() => {
+                            setLongStripMode(false);
+                            setFlipHorizontal((v) => !v);
+                          }}
                           className={[
-                            'charkle-pressable h-7 px-2.5 rounded-[var(--win-radius-control)] inline-flex items-center gap-1.5 text-[11.5px] font-medium cursor-pointer',
-                            longStripMode
+                            'charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
+                            flipHorizontal
                               ? 'bg-[var(--accent)] text-[var(--accent-text)]'
-                              : 'bg-white/10 text-white/90 hover:bg-white/16',
+                              : 'text-white/88 hover:bg-white/12',
                           ].join(' ')}
                         >
-                          {longStripMode ? (
-                            <DocumentBulletList16Regular className="w-3.5 h-3.5" />
-                          ) : (
-                            <ScaleFit16Regular className="w-3.5 h-3.5" />
-                          )}
-                          <span>{longStripMode ? '长图滚动' : '适应窗口'}</span>
+                          <FlipHorizontal16Regular className="w-4 h-4" />
                         </button>
-                        <span className="w-px h-4 bg-white/15" />
-                      </>
-                    )}
-
-                    <div className="flex items-center gap-0.5">
-                      <button
-                        type="button"
-                        aria-label="缩小"
-                        title="缩小 (-)"
-                        onClick={() => {
-                          setLongStripMode(false);
-                          setZoom((z) => Math.max(0.5, Number((z * 0.8).toFixed(2))));
-                        }}
-                        className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/88 hover:bg-white/12 cursor-pointer"
-                      >
-                        <ZoomOut16Regular className="w-4 h-4" />
-                      </button>
-                      <span className="min-w-[42px] text-center text-[11.5px] charkle-mono font-semibold text-white/90 charkle-tabular">
-                        {Math.round(zoom * 100)}%
-                      </span>
-                      <button
-                        type="button"
-                        aria-label="放大"
-                        title="放大 (+)"
-                        onClick={() => {
-                          setLongStripMode(false);
-                          setZoom((z) => Math.min(maxZoomLimit, Number((z * 1.25).toFixed(2))));
-                        }}
-                        className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/88 hover:bg-white/12 cursor-pointer"
-                      >
-                        <ZoomIn16Regular className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        aria-label="重置缩放与变换"
-                        title="重置缩放与变换 (0)"
-                        onClick={() => resetTransforms(true)}
-                        className="charkle-pressable h-7 px-1.5 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[11px] charkle-mono text-white/80 hover:bg-white/12 cursor-pointer"
-                      >
-                        1:1
-                      </button>
-                    </div>
-
-                    <span className="w-px h-4 bg-white/15" />
-
-                    <div className="flex items-center gap-0.5">
-                      <button
-                        type="button"
-                        title="逆时针旋转 90° (Shift+R)"
-                        aria-label="逆时针旋转"
-                        onClick={() => rotateBy(-90)}
-                        className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/88 hover:bg-white/12 cursor-pointer"
-                      >
-                        <ArrowCounterclockwise16Regular className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        title="顺时针旋转 90° (R)"
-                        aria-label="顺时针旋转"
-                        onClick={() => rotateBy(90)}
-                        className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/88 hover:bg-white/12 cursor-pointer"
-                      >
-                        <ArrowClockwise16Regular className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        title="水平翻转 (Shift+H)"
-                        aria-label="水平翻转"
-                        onClick={() => {
-                          setLongStripMode(false);
-                          setFlipHorizontal((v) => !v);
-                        }}
-                        className={[
-                          'charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
-                          flipHorizontal
-                            ? 'bg-[var(--accent)] text-[var(--accent-text)]'
-                            : 'text-white/88 hover:bg-white/12',
-                        ].join(' ')}
-                      >
-                        <FlipHorizontal16Regular className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        title="上下翻转 (Shift+V)"
-                        aria-label="上下翻转"
-                        onClick={() => {
-                          setLongStripMode(false);
-                          setFlipVertical((v) => !v);
-                        }}
-                        className={[
-                          'charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
-                          flipVertical
-                            ? 'bg-[var(--accent)] text-[var(--accent-text)]'
-                            : 'text-white/88 hover:bg-white/12',
-                        ].join(' ')}
-                      >
-                        <FlipVertical16Regular className="w-4 h-4" />
-                      </button>
-                      {hasActiveTransform && (
                         <button
                           type="button"
-                          title="还原旋转与翻转"
-                          onClick={() => resetTransforms(false)}
-                          className="charkle-pressable ml-0.5 h-6 px-2 rounded-[var(--win-radius-control)] bg-[var(--accent)] text-[var(--accent-text)] text-[11px] charkle-mono inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          {normalizedRot !== 0 && <span>{normalizedRot}°</span>}
-                          <ArrowCounterclockwise16Regular className="w-3 h-3" />
-                        </button>
-                      )}
-                    </div>
-
-                    {asset.mediaKind === 'animatedImage' && (
-                      <>
-                        <span className="w-px h-4 bg-white/15" />
-                        <button
-                          type="button"
+                          title="上下翻转 (Shift+V)"
+                          aria-label="上下翻转"
                           onClick={() => {
-                            if (!pausedAnim) freezeAnimRef.current?.();
-                            setPausedAnim((v) => !v);
+                            setLongStripMode(false);
+                            setFlipVertical((v) => !v);
                           }}
-                          className="charkle-pressable h-7 px-2.5 rounded-[var(--win-radius-control)] bg-white/10 hover:bg-white/18 text-white text-[11.5px] inline-flex items-center gap-1 cursor-pointer"
+                          className={[
+                            'charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
+                            flipVertical
+                              ? 'bg-[var(--accent)] text-[var(--accent-text)]'
+                              : 'text-white/88 hover:bg-white/12',
+                          ].join(' ')}
                         >
-                          {pausedAnim ? (
-                            <Play16Filled className="w-3.5 h-3.5" />
-                          ) : (
-                            <Pause16Regular className="w-3.5 h-3.5" />
-                          )}
-                          <span>{pausedAnim ? '播放' : '暂停'}</span>
+                          <FlipVertical16Regular className="w-4 h-4" />
                         </button>
-                      </>
-                    )}
+                        {hasActiveTransform && (
+                          <button
+                            type="button"
+                            title="还原旋转与翻转"
+                            onClick={() => resetTransforms(false)}
+                            className="charkle-pressable ml-0.5 h-6 px-2 rounded-[var(--win-radius-control)] bg-[var(--accent)] text-[var(--accent-text)] text-[11px] charkle-mono inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            {normalizedRot !== 0 && <span>{normalizedRot}°</span>}
+                            <ArrowCounterclockwise16Regular className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
 
-                    <span className="w-px h-4 bg-white/15" />
-                  </>
-                )}
+                      {asset.mediaKind === 'animatedImage' && (
+                        <>
+                          <span className="w-px h-4 bg-white/15" />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!pausedAnim) freezeAnimRef.current?.();
+                              setPausedAnim((v) => !v);
+                            }}
+                            className="charkle-pressable h-7 px-2.5 rounded-[var(--win-radius-control)] bg-white/10 hover:bg-white/18 text-white text-[11.5px] inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            {pausedAnim ? (
+                              <Play16Filled className="w-3.5 h-3.5" />
+                            ) : (
+                              <Pause16Regular className="w-3.5 h-3.5" />
+                            )}
+                            <span>{pausedAnim ? '播放' : '暂停'}</span>
+                          </button>
+                        </>
+                      )}
+                    </>
+                  )}
 
-                {asset.mediaKind === 'video' && !asset.richMetadata?.socialPost && (
-                  <>
+                  {asset.mediaKind === 'video' && !asset.richMetadata?.socialPost && (
                     <button
                       type="button"
                       data-testid="quicklook-set-cover-frame-btn"
@@ -1744,176 +1794,186 @@ export const QuickLookOverlay: React.FC = () => {
                       <Camera16Regular className="w-3.5 h-3.5" />
                       <span>{isCapturingCoverFrame ? '截取中…' : '设当前帧为封面'}</span>
                     </button>
-                    <span className="w-px h-4 bg-white/15" />
-                  </>
-                )}
+                  )}
 
-                {/* Rating Stars */}
-                <div className="flex items-center gap-0.5">
-                  {[1, 2, 3, 4, 5].map((star) => {
-                    const filled = asset.rating >= star;
-                    const isPeak = asset.rating === star;
-                    return (
-                      <button
-                        key={star}
-                        type="button"
-                        aria-label={`评为 ${star} 星`}
-                        onClick={() =>
-                          void updateAssets(
-                            { assetIDs: [asset.id], rating: asset.rating === star ? 0 : star },
-                            destination,
-                          )
-                        }
-                        className={[
-                          'charkle-pressable w-6 h-6 rounded-[var(--win-radius-control)] inline-flex items-center justify-center hover:bg-white/10 cursor-pointer',
-                          filled ? 'text-[#F2C14E]' : 'text-white/45 hover:text-white/85',
-                          isPeak ? 'charkle-micro-pop' : '',
-                        ].join(' ')}
-                      >
-                        {filled ? (
-                          <Star16Filled className="w-3.5 h-3.5" />
-                        ) : (
-                          <Star16Regular className="w-3.5 h-3.5" />
-                        )}
-                      </button>
-                    );
-                  })}
+                  {!effectiveInspectorOpen && (
+                    <>
+                      {(supportsVisualTransform ||
+                        (asset.mediaKind === 'video' && !asset.richMetadata?.socialPost)) && (
+                        <span className="w-px h-4 bg-white/15" />
+                      )}
+
+                      {/* Cinema Mode High-Frequency Actions: 5-Star Rating + Moodboard + ··· */}
+                      <div className="flex items-center gap-0.5">
+                        {[1, 2, 3, 4, 5].map((star) => {
+                          const filled = asset.rating >= star;
+                          const isPeak = asset.rating === star;
+                          return (
+                            <button
+                              key={star}
+                              type="button"
+                              aria-label={`评为 ${star} 星`}
+                              onClick={() =>
+                                void updateAssets(
+                                  { assetIDs: [asset.id], rating: asset.rating === star ? 0 : star },
+                                  destination,
+                                )
+                              }
+                              className={[
+                                'charkle-pressable w-6 h-6 rounded-[var(--win-radius-control)] inline-flex items-center justify-center hover:bg-white/10 cursor-pointer',
+                                filled ? 'text-[#F2C14E]' : 'text-white/45 hover:text-white/85',
+                                isPeak ? 'charkle-micro-pop' : '',
+                              ].join(' ')}
+                            >
+                              {filled ? (
+                                <Star16Filled className="w-3.5 h-3.5" />
+                              ) : (
+                                <Star16Regular className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <span className="w-px h-4 bg-white/15" />
+
+                      {asset.isTrashed ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const id = asset.id;
+                              void updateAssets({ assetIDs: [id], isTrashed: false }, destination).then(
+                                () => pushToast({ message: '已放回原处', tone: 'success' }),
+                              );
+                            }}
+                            className="charkle-pressable h-7 px-2.5 rounded-[var(--win-radius-control)] hover:bg-white/12 text-white text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <ArrowUndo16Regular className="w-3.5 h-3.5" />
+                            放回原处
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteOpen(true)}
+                            className="charkle-pressable h-7 px-2.5 rounded-[var(--win-radius-control)] hover:bg-red-500/20 text-[#FF6B6B] text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Delete16Regular className="w-3.5 h-3.5" />
+                            彻底删除
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            ref={boardBtnRef}
+                            type="button"
+                            aria-label="加入情绪板"
+                            title="加入情绪板"
+                            onClick={() => setBoardMenuOpen((v) => !v)}
+                            className="charkle-pressable h-7 px-2 rounded-[var(--win-radius-control)] inline-flex items-center gap-1 text-[11.5px] font-medium text-white/88 hover:bg-white/12 cursor-pointer"
+                          >
+                            <Board16Regular className="w-3.5 h-3.5" />
+                            <span>加入情绪板</span>
+                          </button>
+
+                          <DropdownMenu
+                            side="top"
+                            align="end"
+                            trigger={
+                              <button
+                                type="button"
+                                data-testid="quicklook-cinema-more-btn"
+                                aria-label="更多文件操作"
+                                title="更多操作"
+                                className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/85 hover:bg-white/12 cursor-pointer"
+                              >
+                                <MoreHorizontal16Regular className="w-4 h-4" />
+                              </button>
+                            }
+                          >
+                            <MenuItem
+                              checked={asset.pinnedOffline}
+                              onSelect={() => {
+                                const nextPinned = !asset.pinnedOffline;
+                                void updateAssets(
+                                  { assetIDs: [asset.id], pinnedOffline: nextPinned },
+                                  destination,
+                                ).then(() =>
+                                  pushToast({
+                                    message: nextPinned
+                                      ? '已设为始终保留在本地'
+                                      : '已切换为按需管理空间',
+                                    tone: 'info',
+                                  }),
+                                );
+                              }}
+                            >
+                              始终保留离线
+                            </MenuItem>
+                            <MenuItem
+                              icon={<Copy16Regular className="w-4 h-4" />}
+                              shortcut="Ctrl+C"
+                              onSelect={() =>
+                                void transport
+                                  .copyAssetsToClipboard([asset.id])
+                                  .then(() => pushToast({ message: '已拷贝到剪贴板', tone: 'success' }))
+                                  .catch((err) =>
+                                    pushToast({
+                                      message: err instanceof Error ? err.message : '无法拷贝文件',
+                                      tone: 'error',
+                                    }),
+                                  )
+                              }
+                            >
+                              拷贝文件
+                            </MenuItem>
+                            <MenuItem
+                              icon={<FolderOpen16Regular className="w-4 h-4" />}
+                              onSelect={() =>
+                                void transport.revealInExplorer(asset.id).catch(() => {
+                                  pushToast({ message: '无法定位本地文件', tone: 'error' });
+                                })
+                              }
+                            >
+                              在资源管理器中显示
+                            </MenuItem>
+                            {asset.sourceURL && (
+                              <MenuItem
+                                icon={<Open16Regular className="w-4 h-4" />}
+                                onSelect={() =>
+                                  void transport.openExternalUrl(asset.sourceURL!).catch(() => {
+                                    pushToast({
+                                      message: '无法在默认浏览器中打开链接',
+                                      tone: 'error',
+                                    });
+                                  })
+                                }
+                              >
+                                打开来源网页
+                              </MenuItem>
+                            )}
+                            <MenuSeparator />
+                            <MenuItem
+                              tone="danger"
+                              icon={<Delete16Regular className="w-4 h-4" />}
+                              shortcut="Del"
+                              onSelect={() => {
+                                const id = asset.id;
+                                void updateAssets({ assetIDs: [id], isTrashed: true }, destination, {
+                                  undoMessage: '已移至回收站',
+                                  undoPatch: { assetIDs: [id], isTrashed: false },
+                                });
+                              }}
+                            >
+                              移至回收站
+                            </MenuItem>
+                          </DropdownMenu>
+                        </>
+                      )}
+                    </>
+                  )}
                 </div>
-
-                <span className="w-px h-4 bg-white/15" />
-
-                {asset.isTrashed ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const id = asset.id;
-                        void updateAssets({ assetIDs: [id], isTrashed: false }, destination).then(
-                          () => pushToast({ message: '已放回原处', tone: 'success' }),
-                        );
-                      }}
-                      className="charkle-pressable h-7 px-2.5 rounded-[var(--win-radius-control)] hover:bg-white/12 text-white text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <ArrowUndo16Regular className="w-3.5 h-3.5" />
-                      放回原处
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteOpen(true)}
-                      className="charkle-pressable h-7 px-2.5 rounded-[var(--win-radius-control)] hover:bg-red-500/20 text-[#FF6B6B] text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Delete16Regular className="w-3.5 h-3.5" />
-                      彻底删除
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      aria-label={asset.pinnedOffline ? '取消始终保留在本地' : '始终保留在本地'}
-                      title={asset.pinnedOffline ? '取消始终保留在本地' : '始终保留在本地'}
-                      onClick={() => {
-                        const nextPinned = !asset.pinnedOffline;
-                        void updateAssets(
-                          { assetIDs: [asset.id], pinnedOffline: nextPinned },
-                          destination,
-                        ).then(() =>
-                          pushToast({
-                            message: nextPinned ? '已设为始终保留在本地' : '已取消始终保留在本地',
-                            tone: 'info',
-                          }),
-                        );
-                      }}
-                      className={[
-                        'charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
-                        asset.pinnedOffline
-                          ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                          : 'text-white/85 hover:bg-white/12',
-                      ].join(' ')}
-                    >
-                      <ArrowDownload16Regular className="w-4 h-4" />
-                    </button>
-
-                    <button
-                      ref={boardBtnRef}
-                      type="button"
-                      aria-label="加入情绪板"
-                      title="加入情绪板"
-                      onClick={() => setBoardMenuOpen((v) => !v)}
-                      className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/85 hover:bg-white/12 cursor-pointer"
-                    >
-                      <Board16Regular className="w-4 h-4" />
-                    </button>
-
-                    <button
-                      type="button"
-                      aria-label="在资源管理器中显示"
-                      title="在资源管理器中显示"
-                      onClick={() =>
-                        void transport.revealInExplorer(asset.id).catch(() => {
-                          pushToast({ message: '无法定位本地文件', tone: 'error' });
-                        })
-                      }
-                      className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/85 hover:bg-white/12 cursor-pointer"
-                    >
-                      <FolderOpen16Regular className="w-4 h-4" />
-                    </button>
-
-                    <button
-                      type="button"
-                      aria-label="拷贝文件"
-                      title="拷贝文件"
-                      onClick={() =>
-                        void transport
-                          .copyAssetsToClipboard([asset.id])
-                          .then(() => pushToast({ message: '已拷贝到剪贴板', tone: 'success' }))
-                          .catch((err) =>
-                            pushToast({
-                              message: err instanceof Error ? err.message : '无法拷贝文件',
-                              tone: 'error',
-                            }),
-                          )
-                      }
-                      className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/85 hover:bg-white/12 cursor-pointer"
-                    >
-                      <Copy16Regular className="w-4 h-4" />
-                    </button>
-
-                    {asset.sourceURL && (
-                      <button
-                        type="button"
-                        aria-label="打开来源网页"
-                        title="打开来源网页"
-                        onClick={() =>
-                          void transport.openExternalUrl(asset.sourceURL!).catch(() => {
-                            pushToast({ message: '无法在默认浏览器中打开链接', tone: 'error' });
-                          })
-                        }
-                        className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/85 hover:bg-white/12 cursor-pointer"
-                      >
-                        <Open16Regular className="w-4 h-4" />
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      title="移至回收站"
-                      aria-label="移至回收站"
-                      onClick={() => {
-                        const id = asset.id;
-                        void updateAssets({ assetIDs: [id], isTrashed: true }, destination, {
-                          undoMessage: '已移至回收站',
-                          undoPatch: { assetIDs: [id], isTrashed: false },
-                        });
-                      }}
-                      className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/85 hover:bg-red-500/20 hover:text-[#FF6B6B] cursor-pointer"
-                    >
-                      <Delete16Regular className="w-4 h-4" />
-                    </button>
-                  </>
-                )}
               </div>
-            </div>
+            )}
 
             {/* Add to Moodboard Popover (z-[170] above Quick Look z-[130]) */}
             <Popover
@@ -2067,6 +2127,7 @@ export const QuickLookOverlay: React.FC = () => {
               const qualityNote = chosenOption ? `（${chosenOption.label}）` : '';
               if (webVideoDownloadTarget && result.id === webVideoDownloadTarget.asset.id) {
                 setWebLocalVideoFailed(false);
+                setWebPlayerRemountNonce((n) => n + 1);
                 pushToast({
                   message: `已下载视频并与当前来源网页合并保存${qualityNote}`,
                   tone: 'success',

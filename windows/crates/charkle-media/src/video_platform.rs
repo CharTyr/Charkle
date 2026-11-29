@@ -16,20 +16,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
 
+use crate::douyin::{DouyinURLParser, DOUYIN_REFERER};
 use crate::error::{CoreError, CoreResult};
-use crate::media::douyin::{DouyinURLParser, DOUYIN_REFERER};
-use crate::media::resolvers::{ResolvedSocialPost, SocialPostResolver};
-use crate::media::video_auth::{
-    build_http_cookie_header, EphemeralCookieFile, VideoAuthPlatform, VideoCookieEntry,
-    VideoPlatformAccountStatus,
-};
-use crate::media::video_tools::{
-    find_ffmpeg_binary, find_js_runtime, find_yt_dlp_binary, probe_video_download_toolchain,
-    VideoDownloadToolchainStatus,
-};
 use crate::models::core::{
     SocialMediaAttachment, SocialMediaAttachmentKind, SocialPlatform, SocialPostMetadata,
     WebPageRichMetadata,
+};
+use crate::resolvers::{ResolvedSocialPost, SocialPostResolver};
+use crate::video_auth::{
+    build_http_cookie_header, EphemeralCookieFile, VideoAuthPlatform, VideoCookieEntry,
+    VideoPlatformAccountStatus,
+};
+use crate::video_tools::{
+    find_ffmpeg_binary, find_js_runtime, find_yt_dlp_binary, probe_video_download_toolchain,
+    VideoDownloadToolchainStatus,
 };
 
 pub const STREAM_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -468,25 +468,207 @@ impl YouTubeClientProfile {
     }
 }
 
+static API_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+static AUTH_API_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+static DOWNLOAD_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+static MANUAL_REDIRECT_DOWNLOAD_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+static STREAM_PROXY_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+
+struct BoundedCommandOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+#[derive(Debug)]
+enum BoundedCommandError {
+    Spawn(std::io::Error),
+    Timeout,
+    Wait(std::io::Error),
+}
+
+async fn drain_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::with_capacity(max_bytes.min(8192));
+    let mut chunk = vec![0u8; 8192].into_boxed_slice();
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < max_bytes {
+                    let keep = (max_bytes - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..keep]);
+                }
+            }
+        }
+    }
+    buf
+}
+
+async fn run_command_bounded(
+    mut cmd: tokio::process::Command,
+    timeout: Duration,
+    max_stdout_bytes: u64,
+    max_stderr_bytes: u64,
+) -> Result<BoundedCommandOutput, BoundedCommandError> {
+    cmd.kill_on_drop(true)
+        .stdout(if max_stdout_bytes > 0 {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stderr(if max_stderr_bytes > 0 {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        });
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().map_err(BoundedCommandError::Spawn)?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let max_out = usize::try_from(max_stdout_bytes).unwrap_or(usize::MAX);
+    let max_err = usize::try_from(max_stderr_bytes).unwrap_or(usize::MAX);
+
+    let read_stdout = async move {
+        match stdout_pipe {
+            Some(out) => drain_pipe_bounded(out, max_out).await,
+            None => Vec::new(),
+        }
+    };
+    let read_stderr = async move {
+        match stderr_pipe {
+            Some(err) => drain_pipe_bounded(err, max_err).await,
+            None => Vec::new(),
+        }
+    };
+
+    let io_and_wait = async {
+        let (stdout, stderr, status) = tokio::join!(read_stdout, read_stderr, child.wait());
+        status.map(|st| BoundedCommandOutput {
+            status: st,
+            stdout,
+            stderr,
+        })
+    };
+
+    match tokio::time::timeout(timeout, io_and_wait).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => Err(BoundedCommandError::Wait(e)),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(BoundedCommandError::Timeout)
+        }
+    }
+}
+
+fn is_valid_bilibili_video_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 12
+        && trimmed.len() <= 20
+        && (trimmed.starts_with("BV") || trimmed.starts_with("bv"))
+        && trimmed[2..].chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    if trimmed.len() >= 3
+        && trimmed.len() <= 20
+        && (trimmed.starts_with("av") || trimmed.starts_with("AV"))
+        && trimmed[2..].chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+fn apply_yt_dlp_js_runtime(cmd: &mut tokio::process::Command) {
+    if let Some((kind, path)) = find_js_runtime() {
+        cmd.arg("--js-runtimes")
+            .arg(format!("{kind}:{}", path.display()));
+    }
+}
+
 pub struct VideoPlatformResolver;
 
 impl VideoPlatformResolver {
-    fn api_client() -> Client {
-        Client::builder()
-            .timeout(Duration::from_secs(12))
-            .user_agent(BROWSER_UA)
-            .redirect(crate::net_safety::public_redirect_policy(8, false))
-            .build()
-            .unwrap_or_else(|_| Client::new())
+    fn api_client() -> Option<&'static Client> {
+        API_CLIENT
+            .get_or_init(|| {
+                Client::builder()
+                    .timeout(Duration::from_secs(12))
+                    .user_agent(BROWSER_UA)
+                    .dns_resolver(crate::net_safety::public_dns_resolver())
+                    .redirect(crate::net_safety::public_redirect_policy(8, false))
+                    .build()
+                    .ok()
+            })
+            .as_ref()
     }
 
-    fn download_client() -> Client {
-        Client::builder()
-            .timeout(Duration::from_secs(240))
-            .user_agent(BROWSER_UA)
-            .redirect(crate::net_safety::public_redirect_policy(8, false))
-            .build()
-            .unwrap_or_else(|_| Client::new())
+    fn authenticated_api_client() -> Option<&'static Client> {
+        AUTH_API_CLIENT
+            .get_or_init(|| {
+                Client::builder()
+                    .timeout(Duration::from_secs(12))
+                    .user_agent(BROWSER_UA)
+                    .dns_resolver(crate::net_safety::public_dns_resolver())
+                    .redirect(crate::net_safety::same_origin_no_downgrade_redirect_policy(
+                        4,
+                    ))
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    fn download_client() -> Option<&'static Client> {
+        DOWNLOAD_CLIENT
+            .get_or_init(|| {
+                Client::builder()
+                    .timeout(Duration::from_secs(240))
+                    .user_agent(BROWSER_UA)
+                    .dns_resolver(crate::net_safety::public_dns_resolver())
+                    .redirect(crate::net_safety::public_redirect_policy(8, false))
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    fn manual_redirect_download_client() -> Option<&'static Client> {
+        MANUAL_REDIRECT_DOWNLOAD_CLIENT
+            .get_or_init(|| {
+                Client::builder()
+                    .timeout(Duration::from_secs(240))
+                    .user_agent(BROWSER_UA)
+                    .dns_resolver(crate::net_safety::public_dns_resolver())
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    fn stream_proxy_client() -> Option<&'static Client> {
+        STREAM_PROXY_CLIENT
+            .get_or_init(|| {
+                Client::builder()
+                    .timeout(Duration::from_secs(20))
+                    .dns_resolver(crate::net_safety::public_dns_resolver())
+                    .redirect(crate::net_safety::public_redirect_policy(6, true))
+                    .build()
+                    .ok()
+            })
+            .as_ref()
     }
 
     // MARK: - 1. Default Metadata + Cover + Video Summary Resolution (ZERO Video Download)
@@ -538,7 +720,7 @@ impl VideoPlatformResolver {
             return None;
         }
 
-        let info = Self::fetch_bilibili_view_info(bvid.as_deref(), aid, page).await?;
+        let info = Self::fetch_bilibili_view_info(bvid.as_deref(), aid, page, None).await?;
         let suffix = page
             .filter(|&p| p > 1)
             .map(|p| format!("?p={p}"))
@@ -611,6 +793,7 @@ impl VideoPlatformResolver {
         bvid: Option<&str>,
         aid: Option<i64>,
         page: Option<u32>,
+        cookie_header: Option<&str>,
     ) -> Option<BilibiliViewInfo> {
         let mut url = Url::parse("https://api.bilibili.com/x/web-interface/view").ok()?;
         if let Some(bv) = bvid.filter(|s| !s.is_empty()) {
@@ -620,16 +803,24 @@ impl VideoPlatformResolver {
             url.query_pairs_mut().append_pair("aid", &a.to_string());
         }
 
-        let resp = Self::api_client()
+        let client = if cookie_header.is_some() {
+            Self::authenticated_api_client()?
+        } else {
+            Self::api_client()?
+        };
+        let mut req = client
             .get(url)
-            .header("Referer", "https://www.bilibili.com/")
-            .send()
-            .await
-            .ok()?;
+            .header("Referer", "https://www.bilibili.com/");
+        if let Some(ck) = cookie_header.filter(|s| !s.is_empty()) {
+            req = req.header("Cookie", ck);
+        }
+        let mut resp = req.send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
-        let root: Value = resp.json().await.ok()?;
+        let root: Value = crate::net_safety::read_bounded_json(&mut resp, 2 * 1024 * 1024)
+            .await
+            .ok()?;
         if root.get("code").and_then(Value::as_i64) != Some(0) {
             return None;
         }
@@ -732,7 +923,7 @@ impl VideoPlatformResolver {
             }
         }
 
-        let resp = Self::api_client()
+        let mut resp = Self::api_client()?
             .get("https://api.bilibili.com/x/web-interface/nav")
             .header("Referer", "https://www.bilibili.com/")
             .send()
@@ -741,7 +932,9 @@ impl VideoPlatformResolver {
         if !resp.status().is_success() {
             return None;
         }
-        let root: Value = resp.json().await.ok()?;
+        let root: Value = crate::net_safety::read_bounded_json(&mut resp, 512 * 1024)
+            .await
+            .ok()?;
         let wbi_img = root.get("data")?.get("wbi_img")?.as_object()?;
         let img_url = wbi_img.get("img_url")?.as_str()?;
         let sub_url = wbi_img.get("sub_url")?.as_str()?;
@@ -843,7 +1036,10 @@ impl VideoPlatformResolver {
             }
         }
 
-        let Ok(resp) = Self::api_client()
+        let Some(client) = Self::api_client() else {
+            return (None, Vec::new());
+        };
+        let Ok(mut resp) = client
             .get(url)
             .header("Referer", format!("https://www.bilibili.com/video/{bvid}"))
             .send()
@@ -854,7 +1050,8 @@ impl VideoPlatformResolver {
         if !resp.status().is_success() {
             return (None, Vec::new());
         }
-        let Ok(root) = resp.json::<Value>().await else {
+        let Ok(root) = crate::net_safety::read_bounded_json::<Value>(&mut resp, 1024 * 1024).await
+        else {
             return (None, Vec::new());
         };
         if root.get("code").and_then(Value::as_i64) != Some(0) {
@@ -979,8 +1176,16 @@ impl VideoPlatformResolver {
             .filter(|&d| d > 0.0);
         let view_count = video_details.and_then(|d| parse_i64(d.get("viewCount")));
         let publish_date = microformat
-            .and_then(|m| m.get("publishDate").or_else(|| m.get("uploadDate")))
-            .and_then(Value::as_str)
+            .and_then(|m| {
+                m.get("publishDate")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        m.get("uploadDate")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+            })
             .map(|s| s.chars().take(10).collect::<String>())
             .filter(|s| !s.is_empty());
 
@@ -1083,7 +1288,7 @@ impl VideoPlatformResolver {
             "contentCheckOk": true,
             "racyCheckOk": true
         });
-        let resp = Self::api_client()
+        let mut resp = Self::api_client()?
             .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .header("User-Agent", profile.user_agent())
             .header("Origin", "https://www.youtube.com")
@@ -1094,7 +1299,9 @@ impl VideoPlatformResolver {
         if !resp.status().is_success() {
             return None;
         }
-        resp.json::<Value>().await.ok()
+        crate::net_safety::read_bounded_json::<Value>(&mut resp, 4 * 1024 * 1024)
+            .await
+            .ok()
     }
 
     async fn fetch_youtube_oembed(canonical_url: &Url) -> Option<Value> {
@@ -1102,11 +1309,13 @@ impl VideoPlatformResolver {
         url.query_pairs_mut()
             .append_pair("url", canonical_url.as_str())
             .append_pair("format", "json");
-        let resp = Self::api_client().get(url).send().await.ok()?;
+        let mut resp = Self::api_client()?.get(url).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
-        resp.json::<Value>().await.ok()
+        crate::net_safety::read_bounded_json::<Value>(&mut resp, 256 * 1024)
+            .await
+            .ok()
     }
 
     async fn fetch_youtube_caption_summary(player_payload: Option<&Value>) -> Option<String> {
@@ -1147,12 +1356,14 @@ impl VideoPlatformResolver {
             caption_url.query_pairs_mut().append_pair("fmt", "json3");
         }
 
-        let resp = Self::api_client().get(caption_url).send().await.ok()?;
+        let mut resp = Self::api_client()?.get(caption_url).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
-        let bytes = resp.bytes().await.ok()?;
-        if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+        let bytes = crate::net_safety::read_bounded_bytes(&mut resp, 2 * 1024 * 1024)
+            .await
+            .ok()?;
+        if bytes.is_empty() {
             return None;
         }
 
@@ -1579,7 +1790,12 @@ impl VideoPlatformResolver {
     /// `strict-origin-when-cross-origin` Referer policy (prevents YouTube Error 153 and Bilibili
     /// Referer rejection in embedded WebViews).
     pub fn embed_html(embed_url: &str, referer: &str) -> (String, String) {
-        let escaped_src = embed_url
+        let safe_embed_url = Url::parse(embed_url.trim())
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| "about:blank".to_string());
+        let escaped_src = safe_embed_url
             .replace('&', "&amp;")
             .replace('"', "&quot;")
             .replace('<', "&lt;")
@@ -1665,7 +1881,7 @@ impl VideoPlatformResolver {
             .video_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_valid_bilibili_video_id(s))
             .map(str::to_string);
         let mut aid: Option<i64> = None;
         let mut cid = post.video_cid;
@@ -1706,7 +1922,9 @@ impl VideoPlatformResolver {
         }
 
         if cid.unwrap_or(0) <= 0 || bvid.is_none() {
-            if let Some(fresh) = Self::fetch_bilibili_view_info(bvid.as_deref(), aid, page).await {
+            if let Some(fresh) =
+                Self::fetch_bilibili_view_info(bvid.as_deref(), aid, page, None).await
+            {
                 bvid = Some(fresh.bvid);
                 cid = Some(fresh.cid);
             }
@@ -1900,85 +2118,57 @@ impl VideoPlatformResolver {
         page_url: &str,
     ) -> Option<VideoDirectStream> {
         let parsed = Url::parse(page_url.trim()).ok()?;
-        if !SocialPostResolver::is_safe_public_media_url(&parsed) {
+        if crate::net_safety::validate_public_url_with_dns(&parsed, false)
+            .await
+            .is_err()
+        {
             return None;
         }
-        let binary = find_yt_dlp_binary()?;
+        let binary = tokio::task::spawn_blocking(find_yt_dlp_binary)
+            .await
+            .ok()
+            .flatten()?;
         let url_owned = parsed.to_string();
         let referer = url_owned.clone();
 
-        let join = tokio::task::spawn_blocking(move || {
-            let mut cmd = std::process::Command::new(binary);
-            cmd.args([
-                "--no-playlist",
-                "--no-warnings",
-                "-g",
-                "-f",
-                "best[ext=mp4]/best[protocol*=m3u8]/best",
-                "--",
-                &url_owned,
-            ]);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            let mut child = cmd
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .ok()?;
+        let mut cmd = tokio::process::Command::new(binary);
+        cmd.args([
+            "--ignore-config",
+            "--proto",
+            "+https,+http",
+            "--no-playlist",
+            "--no-warnings",
+            "-g",
+            "-f",
+            "best[ext=mp4]/best[protocol*=m3u8]/best",
+        ]);
+        apply_yt_dlp_js_runtime(&mut cmd);
+        cmd.args(["--", &url_owned]);
 
-            let deadline = Instant::now() + Duration::from_secs(6);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        if !status.success() {
-                            return None;
-                        }
-                        break;
-                    }
-                    Ok(None) => {
-                        if Instant::now() >= deadline {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return None;
-                        }
-                        std::thread::sleep(Duration::from_millis(40));
-                    }
-                    Err(_) => {
-                        let _ = child.kill();
-                        return None;
-                    }
-                }
-            }
-
-            let output = child.wait_with_output().ok()?;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let first_line = stdout
-                .lines()
-                .map(str::trim)
-                .find(|line| line.starts_with("https://") || line.starts_with("http://"))?;
-            let stream_url = Url::parse(first_line).ok()?;
-            if !SocialPostResolver::is_safe_public_media_url(&stream_url) {
-                return None;
-            }
-            let is_hls = is_hls_url(&stream_url);
-            let mut headers = BTreeMap::new();
-            headers.insert("Referer".to_string(), referer);
-            headers.insert("User-Agent".to_string(), BROWSER_UA.to_string());
-            Some(VideoDirectStream {
-                url: stream_url.to_string(),
-                http_headers: headers,
-                is_hls,
-            })
-        });
-
-        tokio::time::timeout(Duration::from_secs(7), join)
+        let output = run_command_bounded(cmd, Duration::from_secs(7), 256 * 1024, 0)
             .await
-            .ok()?
-            .ok()?
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let first_line = stdout
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("https://") || line.starts_with("http://"))?;
+        let stream_url = Url::parse(first_line).ok()?;
+        if !SocialPostResolver::is_safe_public_media_url(&stream_url) {
+            return None;
+        }
+        let is_hls = is_hls_url(&stream_url);
+        let mut headers = BTreeMap::new();
+        headers.insert("Referer".to_string(), referer);
+        headers.insert("User-Agent".to_string(), BROWSER_UA.to_string());
+        Some(VideoDirectStream {
+            url: stream_url.to_string(),
+            http_headers: headers,
+            is_hls,
+        })
     }
 
     // MARK: - 2. Resolution Probing & Explicit On-Demand Video Download
@@ -2158,10 +2348,12 @@ impl VideoPlatformResolver {
         ffmpeg_installed: bool,
         cookies: &[VideoCookieEntry],
     ) -> Vec<VideoQualityOption> {
-        let Some((bvid, cid)) = Self::resolve_bilibili_bvid_cid(page_url, post).await else {
+        let cookie_header = build_http_cookie_header(cookies, "api.bilibili.com");
+        let Some((bvid, cid)) =
+            Self::resolve_bilibili_bvid_cid(page_url, post, cookie_header.as_deref()).await
+        else {
             return Vec::new();
         };
-        let cookie_header = build_http_cookie_header(cookies, "api.bilibili.com");
         let Some(playurl) =
             Self::fetch_bilibili_playurl_payload(&bvid, cid, 127, true, cookie_header.as_deref())
                 .await
@@ -2263,8 +2455,21 @@ impl VideoPlatformResolver {
         }
 
         if let Some(direct) = direct_stream_url {
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let is_douyin_stream = DouyinURLParser::is_douyin_video_host(direct.host_str())
+                && (DouyinURLParser::parse(direct).is_none()
+                    || direct
+                        .path()
+                        .to_ascii_lowercase()
+                        .contains("/aweme/v1/play"));
+            let douyin_expired =
+                is_douyin_stream && DouyinURLParser::is_stream_url_expired(direct, now_unix);
             if SocialPostResolver::is_safe_public_media_url(direct)
-                && Self::looks_like_direct_video_stream_url(direct)
+                && (Self::looks_like_direct_video_stream_url(direct) || is_douyin_stream)
+                && !douyin_expired
             {
                 let has_progressive = options.iter().any(|o| o.is_progressive);
                 if !has_progressive {
@@ -2301,73 +2506,55 @@ impl VideoPlatformResolver {
         staging_dir: &Path,
     ) -> Option<Value> {
         let parsed = Url::parse(page_url.trim()).ok()?;
-        if !SocialPostResolver::is_safe_public_media_url(&parsed) {
+        if crate::net_safety::validate_public_url_with_dns(&parsed, false)
+            .await
+            .is_err()
+        {
             return None;
         }
-        let binary = find_yt_dlp_binary()?;
+        let binary = tokio::task::spawn_blocking(find_yt_dlp_binary)
+            .await
+            .ok()
+            .flatten()?;
         let cookie_file = if !cookies.is_empty() {
-            EphemeralCookieFile::create(staging_dir, cookies).ok()
+            let dir_owned = staging_dir.to_path_buf();
+            let cookies_owned = cookies.to_vec();
+            tokio::task::spawn_blocking(move || {
+                EphemeralCookieFile::create(&dir_owned, &cookies_owned).ok()
+            })
+            .await
+            .ok()
+            .flatten()
         } else {
             None
         };
         let url_owned = parsed.to_string();
 
-        let join = tokio::task::spawn_blocking(move || {
-            let _cookie_guard = cookie_file;
-            let mut cmd = std::process::Command::new(binary);
-            cmd.args(["--no-playlist", "--no-warnings", "--dump-single-json"]);
-            if let Some(ref cf) = _cookie_guard {
-                cmd.arg("--cookies").arg(cf.path());
-            }
-            if let Some(("node", _)) = find_js_runtime() {
-                cmd.args(["--js-runtimes", "node"]);
-            }
-            cmd.args(["--", &url_owned]);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            let mut child = cmd
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .ok()?;
+        // Keep `_cookie_guard` alive until `run_command_bounded` finishes (including explicit
+        // `child.kill().await; child.wait().await;` on timeout) so Windows never locks removal.
+        let _cookie_guard = cookie_file;
+        let mut cmd = tokio::process::Command::new(binary);
+        cmd.args([
+            "--ignore-config",
+            "--proto",
+            "+https,+http",
+            "--no-playlist",
+            "--no-warnings",
+            "--dump-single-json",
+        ]);
+        if let Some(ref cf) = _cookie_guard {
+            cmd.arg("--cookies").arg(cf.path());
+        }
+        apply_yt_dlp_js_runtime(&mut cmd);
+        cmd.args(["--", &url_owned]);
 
-            let deadline = Instant::now() + Duration::from_secs(18);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        if !status.success() {
-                            return None;
-                        }
-                        break;
-                    }
-                    Ok(None) => {
-                        if Instant::now() >= deadline {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return None;
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(_) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return None;
-                    }
-                }
-            }
-
-            let output = child.wait_with_output().ok()?;
-            serde_json::from_slice::<Value>(&output.stdout).ok()
-        });
-
-        tokio::time::timeout(Duration::from_secs(20), join)
+        let output = run_command_bounded(cmd, Duration::from_secs(18), 16 * 1024 * 1024, 0)
             .await
-            .ok()?
-            .ok()?
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        serde_json::from_slice::<Value>(&output.stdout).ok()
     }
 
     pub async fn download_video(
@@ -2443,7 +2630,11 @@ impl VideoPlatformResolver {
                     .is_some_and(|id| id.starts_with("ytdlp:"))
         });
 
+        let mut attempted_yt_dlp = false;
+        let mut yt_dlp_err: Option<CoreError> = None;
+
         if prefer_yt_dlp_quality {
+            attempted_yt_dlp = true;
             match Self::download_via_yt_dlp_with_options(
                 page_url, directory, base_name, preference, cookies,
             )
@@ -2451,7 +2642,9 @@ impl VideoPlatformResolver {
             {
                 Ok(file) => return Ok(file),
                 Err(yt_err) if direct_stream_url.is_none() => return Err(yt_err),
-                Err(_) => {}
+                Err(yt_err) => {
+                    yt_dlp_err = Some(yt_err);
+                }
             }
         }
 
@@ -2467,22 +2660,18 @@ impl VideoPlatformResolver {
                     || lower.contains(".webm")
                     || lower.contains("video")
                     || is_douyin_stream;
+                let parsed_page_referer = Url::parse(page_url.trim())
+                    .ok()
+                    .filter(|u| matches!(u.scheme(), "http" | "https"))
+                    .map(|u| u.to_string());
                 let referer = if is_douyin_stream {
                     Some(DOUYIN_REFERER)
                 } else {
-                    Some(page_url)
+                    parsed_page_referer.as_deref()
                 };
-                let cookie_header = direct
-                    .host_str()
-                    .and_then(|h| build_http_cookie_header(cookies, h));
                 if looks_direct {
-                    if let Some(file) = Self::download_stream_file_with_cookie(
-                        direct,
-                        directory,
-                        base_name,
-                        BROWSER_UA,
-                        referer,
-                        cookie_header.as_deref(),
+                    if let Some(file) = Self::download_stream_file_with_cookies(
+                        direct, directory, base_name, BROWSER_UA, referer, cookies,
                     )
                     .await
                     {
@@ -2492,24 +2681,24 @@ impl VideoPlatformResolver {
             }
         }
 
-        match Self::download_via_yt_dlp_with_options(
-            page_url, directory, base_name, preference, cookies,
-        )
-        .await
-        {
-            Ok(file) => Ok(file),
-            Err(err) => Err(err),
+        if attempted_yt_dlp {
+            return Err(yt_dlp_err
+                .unwrap_or_else(|| CoreError::Media("视频下载失败，请稍后重试。".to_string())));
         }
+
+        Self::download_via_yt_dlp_with_options(page_url, directory, base_name, preference, cookies)
+            .await
     }
 
     async fn resolve_bilibili_bvid_cid(
         page_url: &str,
         post: Option<&SocialPostMetadata>,
+        cookie_header: Option<&str>,
     ) -> Option<(String, i64)> {
         let mut bvid = post
             .and_then(|p| p.video_id.as_deref())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_valid_bilibili_video_id(s))
             .map(str::to_string);
         let mut aid: Option<i64> = None;
         let mut cid = post.and_then(|p| p.video_cid);
@@ -2555,13 +2744,16 @@ impl VideoPlatformResolver {
         }
 
         if cid.unwrap_or(0) <= 0 || bvid.is_none() {
-            if let Some(fresh) = Self::fetch_bilibili_view_info(bvid.as_deref(), aid, page).await {
+            if let Some(fresh) =
+                Self::fetch_bilibili_view_info(bvid.as_deref(), aid, page, cookie_header).await
+            {
                 bvid = Some(fresh.bvid);
                 cid = Some(fresh.cid);
             }
         }
 
-        Some((bvid?, cid.filter(|&c| c > 0)?))
+        let valid_bvid = bvid.filter(|b| is_valid_bilibili_video_id(b))?;
+        Some((valid_bvid, cid.filter(|&c| c > 0)?))
     }
 
     async fn fetch_bilibili_playurl_payload(
@@ -2610,17 +2802,19 @@ impl VideoPlatformResolver {
             }
         }
 
-        let mut req = Self::api_client()
+        let mut req = Self::authenticated_api_client()?
             .get(url)
             .header("Referer", format!("https://www.bilibili.com/video/{bvid}"));
         if let Some(ck) = cookie_header.filter(|s| !s.is_empty()) {
             req = req.header("Cookie", ck);
         }
-        let resp = req.send().await.ok()?;
+        let mut resp = req.send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
-        let root: Value = resp.json().await.ok()?;
+        let root: Value = crate::net_safety::read_bounded_json(&mut resp, 4 * 1024 * 1024)
+            .await
+            .ok()?;
         if root.get("code").and_then(Value::as_i64) != Some(0) {
             return None;
         }
@@ -2634,21 +2828,37 @@ impl VideoPlatformResolver {
         preference: Option<&VideoDownloadPreference>,
         cookies: &[VideoCookieEntry],
     ) -> CoreResult<PathBuf> {
-        let Some((resolved_bvid, resolved_cid)) =
-            Self::resolve_bilibili_bvid_cid(&post.original_url, Some(post)).await
+        let cookie_header = build_http_cookie_header(cookies, "api.bilibili.com");
+        let Some((resolved_bvid, resolved_cid)) = Self::resolve_bilibili_bvid_cid(
+            &post.original_url,
+            Some(post),
+            cookie_header.as_deref(),
+        )
+        .await
         else {
             return Err(CoreError::Media(
                 "无法解析 B 站视频 BV 号或分 P CID".to_string(),
             ));
         };
 
-        let cookie_header = build_http_cookie_header(cookies, "api.bilibili.com");
         let referer = format!("https://www.bilibili.com/video/{resolved_bvid}");
         let requested_qn = preference.and_then(|p| p.bilibili_qn).or_else(|| {
             preference
                 .and_then(|p| p.max_height)
                 .map(height_to_bilibili_qn)
         });
+        let ffmpeg_bin = tokio::task::spawn_blocking(find_ffmpeg_binary)
+            .await
+            .ok()
+            .flatten();
+
+        // Refuse silent 360P/480P downgrade when user explicitly requested 1080P+ without FFmpeg.
+        if requested_qn.is_some_and(|qn| qn >= 80) && ffmpeg_bin.is_none() {
+            return Err(CoreError::Media(
+                "1080P 及以上 B 站高清视频为音视频分离流，请先点击「一键安装高清组件」安装 FFmpeg 后再下载。"
+                    .to_string(),
+            ));
+        }
 
         // 1. High-resolution DASH download + lossless FFmpeg muxing when ffmpeg is installed
         //    and user selected 1080P+ (or logged in with high-res preference / auto-best).
@@ -2656,7 +2866,7 @@ impl VideoPlatformResolver {
             .map(|qn| qn >= 80)
             .unwrap_or(!cookies.is_empty());
         if wants_dash {
-            if let Some(ffmpeg_bin) = find_ffmpeg_binary() {
+            if let Some(ref ffmpeg_path) = ffmpeg_bin {
                 let target_qn = requested_qn.unwrap_or(120);
                 if let Some(payload) = Self::fetch_bilibili_playurl_payload(
                     &resolved_bvid,
@@ -2670,14 +2880,15 @@ impl VideoPlatformResolver {
                     if let Some((video_urls, audio_urls)) =
                         select_bilibili_dash_pair(&payload, requested_qn)
                     {
+                        // NEVER forward Bilibili `SESSDATA` cookies to third-party media/PCDN hosts;
+                        // signed media URLs authenticate solely via query tokens + Referer.
                         if let Some(muxed) = Self::download_bilibili_dash_and_mux(
                             &video_urls,
                             &audio_urls,
                             directory,
                             base_name,
                             &referer,
-                            cookie_header.as_deref(),
-                            &ffmpeg_bin,
+                            ffmpeg_path,
                         )
                         .await
                         {
@@ -2702,12 +2913,6 @@ impl VideoPlatformResolver {
             {
                 return Ok(file);
             }
-            if find_ffmpeg_binary().is_none() {
-                return Err(CoreError::Media(
-                    "1080P 及以上 B 站高清视频为音视频分离流，请先点击「一键安装高清组件」安装 FFmpeg 后再下载。"
-                        .to_string(),
-                ));
-            }
         }
 
         // 3. Native progressive MP4 (`durl`) download matching requested qn (or descending fallback).
@@ -2719,13 +2924,14 @@ impl VideoPlatformResolver {
         )
         .await;
         for stream in streams {
-            if let Some(file) = Self::download_stream_file_with_cookie(
+            // Do not send SESSDATA cookies to third-party CDN hosts.
+            if let Some(file) = Self::download_stream_file_with_cookies(
                 &stream,
                 directory,
                 base_name,
                 BROWSER_UA,
                 Some(&referer),
-                cookie_header.as_deref(),
+                &[],
             )
             .await
             {
@@ -2760,23 +2966,17 @@ impl VideoPlatformResolver {
         directory: &Path,
         base_name: &str,
         referer: &str,
-        cookie_header: Option<&str>,
         ffmpeg_bin: &Path,
     ) -> Option<PathBuf> {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let video_tmp = directory.join(format!("bili-v-{token}.m4s"));
         let audio_tmp = directory.join(format!("bili-a-{token}.m4s"));
+        let has_audio = !audio_urls.is_empty();
 
         let v_fut = async {
             for u in video_urls {
-                if Self::download_raw_file_to_path(
-                    u,
-                    &video_tmp,
-                    BROWSER_UA,
-                    Some(referer),
-                    cookie_header,
-                )
-                .await
+                if Self::download_raw_file_to_path(u, &video_tmp, BROWSER_UA, Some(referer), &[])
+                    .await
                 {
                     return true;
                 }
@@ -2784,15 +2984,12 @@ impl VideoPlatformResolver {
             false
         };
         let a_fut = async {
+            if !has_audio {
+                return true;
+            }
             for u in audio_urls {
-                if Self::download_raw_file_to_path(
-                    u,
-                    &audio_tmp,
-                    BROWSER_UA,
-                    Some(referer),
-                    cookie_header,
-                )
-                .await
+                if Self::download_raw_file_to_path(u, &audio_tmp, BROWSER_UA, Some(referer), &[])
+                    .await
                 {
                     return true;
                 }
@@ -2808,41 +3005,26 @@ impl VideoPlatformResolver {
         }
 
         let safe_base = sanitized_file_name(base_name);
-        let final_mp4 = directory.join(format!("{safe_base}.mp4"));
+        let final_mp4 = directory.join(format!("{safe_base}-{token}.mp4"));
         let mux_tmp = directory.join(format!("{safe_base}.{token}.mux.mp4"));
-        let ffmpeg_owned = ffmpeg_bin.to_path_buf();
-        let v_path = video_tmp.clone();
-        let a_path = audio_tmp.clone();
-        let mux_out = mux_tmp.clone();
 
-        let mux_ok = tokio::task::spawn_blocking(move || {
-            let mut cmd = std::process::Command::new(ffmpeg_owned);
-            cmd.args(["-y", "-loglevel", "error", "-i"])
-                .arg(&v_path)
-                .arg("-i")
-                .arg(&a_path)
-                .args(["-c", "copy", "-movflags", "+faststart"])
-                .arg(&mux_out);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            let status = cmd
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .ok()?;
-            Some(status.success())
-        })
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(false);
+        let mut cmd = tokio::process::Command::new(ffmpeg_bin);
+        cmd.args(["-y", "-loglevel", "error", "-i"]).arg(&video_tmp);
+        if has_audio {
+            cmd.arg("-i").arg(&audio_tmp);
+        }
+        cmd.args(["-c", "copy", "-movflags", "+faststart"])
+            .arg(&mux_tmp);
+
+        let mux_ok = matches!(
+            run_command_bounded(cmd, Duration::from_secs(120), 0, 64 * 1024).await,
+            Ok(out) if out.status.success()
+        );
 
         let _ = tokio::fs::remove_file(&video_tmp).await;
-        let _ = tokio::fs::remove_file(&audio_tmp).await;
+        if has_audio {
+            let _ = tokio::fs::remove_file(&audio_tmp).await;
+        }
 
         if !mux_ok {
             let _ = tokio::fs::remove_file(&mux_tmp).await;
@@ -2926,15 +3108,37 @@ impl VideoPlatformResolver {
         preference: Option<&VideoDownloadPreference>,
         cookies: &[VideoCookieEntry],
     ) -> CoreResult<PathBuf> {
-        let wants_high_res_or_selected = preference.is_some_and(|p| {
-            p.max_height.is_some_and(|h| h > 720)
-                || p.format_selector
+        let (yt_dlp_available, ffmpeg_available) = tokio::task::spawn_blocking(|| {
+            (
+                find_yt_dlp_binary().is_some(),
+                find_ffmpeg_binary().is_some(),
+            )
+        })
+        .await
+        .unwrap_or((false, false));
+
+        let requested_high_res = preference
+            .and_then(|p| p.max_height)
+            .is_some_and(|h| h > 720);
+
+        // Refuse silent 360P/480P downgrade when user explicitly requested 1080P+ without toolchain.
+        if requested_high_res && (!yt_dlp_available || !ffmpeg_available) {
+            return Err(CoreError::Media(
+                "YouTube 1080P 及以上高清视频需要高清下载组件（yt-dlp + FFmpeg），请先在下载窗口中点击「一键安装高清组件」。"
+                    .to_string(),
+            ));
+        }
+
+        let wants_high_res_or_selected = requested_high_res
+            || preference.is_some_and(|p| {
+                p.format_selector
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty())
-        }) || find_yt_dlp_binary().is_some();
+            })
+            || yt_dlp_available;
 
         // 1. Prefer yt-dlp with user cookies & exact format selection whenever available or high-res requested
-        if wants_high_res_or_selected && find_yt_dlp_binary().is_some() {
+        if wants_high_res_or_selected && yt_dlp_available {
             match Self::download_via_yt_dlp_with_options(
                 &post.original_url,
                 directory,
@@ -2945,23 +3149,11 @@ impl VideoPlatformResolver {
             .await
             {
                 Ok(file) => return Ok(file),
-                Err(err)
-                    if preference
-                        .and_then(|p| p.max_height)
-                        .is_some_and(|h| h > 720) =>
-                {
+                Err(err) if requested_high_res => {
                     return Err(err);
                 }
                 Err(_) => {}
             }
-        } else if preference
-            .and_then(|p| p.max_height)
-            .is_some_and(|h| h > 720)
-        {
-            return Err(CoreError::Media(
-                "YouTube 1080P 及以上高清视频需要高清下载组件（yt-dlp + FFmpeg），请先在下载窗口中点击「一键安装高清组件」。"
-                    .to_string(),
-            ));
         }
 
         // 2. Fallback to native InnerTube progressive MP4 (<= 720p)
@@ -3035,13 +3227,13 @@ impl VideoPlatformResolver {
             progressive.sort_by_key(|(_, _, rank)| std::cmp::Reverse(*rank));
 
             for (stream_url, _, _) in progressive {
-                if let Some(file) = Self::download_stream_file_with_cookie(
+                if let Some(file) = Self::download_stream_file_with_cookies(
                     &stream_url,
                     directory,
                     base_name,
                     profile.user_agent(),
                     Some("https://www.youtube.com/"),
-                    None,
+                    &[],
                 )
                 .await
                 {
@@ -3062,26 +3254,85 @@ impl VideoPlatformResolver {
         dest_path: &Path,
         user_agent: &str,
         referer: Option<&str>,
-        cookie_header: Option<&str>,
+        cookies: &[VideoCookieEntry],
     ) -> bool {
         if !SocialPostResolver::is_safe_public_media_url(url) {
             return false;
         }
-        let mut req = Self::download_client()
-            .get(url.clone())
-            .header("User-Agent", user_agent)
-            .header("Accept", "*/*");
-        if let Some(r) = referer {
-            req = req.header("Referer", r);
-        }
-        if let Some(ck) = cookie_header.filter(|s| !s.is_empty()) {
-            req = req.header("Cookie", ck);
-        }
         const MIN_MEDIA_BYTES: u64 = 4 * 1024;
         const MAX_MEDIA_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-        let Ok(mut resp) = req.send().await else {
-            return false;
+
+        let mut resp = if cookies.is_empty() {
+            let Some(client) = Self::download_client() else {
+                return false;
+            };
+            let mut req = client
+                .get(url.clone())
+                .header("User-Agent", user_agent)
+                .header("Accept", "*/*");
+            if let Some(r) = referer {
+                req = req.header("Referer", r);
+            }
+            let Ok(r) = req.send().await else {
+                return false;
+            };
+            r
+        } else {
+            // Follow redirects manually so scoped `Cookie` headers are recomputed per HTTPS hop
+            // and NEVER leaked to third-party CDNs or plaintext HTTP downgrades.
+            let Some(client) = Self::manual_redirect_download_client() else {
+                return false;
+            };
+            let mut current_url = url.clone();
+            let mut final_resp = None;
+            for _hop in 0..8 {
+                if !SocialPostResolver::is_safe_public_media_url(&current_url) {
+                    return false;
+                }
+                let mut req = client
+                    .get(current_url.clone())
+                    .header("User-Agent", user_agent)
+                    .header("Accept", "*/*");
+                if let Some(r) = referer {
+                    req = req.header("Referer", r);
+                }
+                if current_url.scheme().eq_ignore_ascii_case("https") {
+                    if let Some(ck) = current_url
+                        .host_str()
+                        .and_then(|h| build_http_cookie_header(cookies, h))
+                    {
+                        req = req.header("Cookie", ck);
+                    }
+                }
+                let Ok(r) = req.send().await else {
+                    return false;
+                };
+                if r.status().is_redirection() {
+                    let Some(loc) = r
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| current_url.join(s).ok())
+                    else {
+                        return false;
+                    };
+                    if current_url.scheme().eq_ignore_ascii_case("https")
+                        && !loc.scheme().eq_ignore_ascii_case("https")
+                    {
+                        return false;
+                    }
+                    current_url = loc;
+                    continue;
+                }
+                final_resp = Some(r);
+                break;
+            }
+            let Some(r) = final_resp else {
+                return false;
+            };
+            r
         };
+
         if !resp.status().is_success() || !SocialPostResolver::is_safe_public_media_url(resp.url())
         {
             return false;
@@ -3132,23 +3383,19 @@ impl VideoPlatformResolver {
         true
     }
 
-    async fn download_stream_file_with_cookie(
+    async fn download_stream_file_with_cookies(
         url: &Url,
         directory: &Path,
         base_name: &str,
         user_agent: &str,
         referer: Option<&str>,
-        cookie_header: Option<&str>,
+        cookies: &[VideoCookieEntry],
     ) -> Option<PathBuf> {
         let safe_base = sanitized_file_name(base_name);
-        let dest = directory.join(format!("{safe_base}.mp4"));
-        let tmp_dest = directory.join(format!(
-            "{safe_base}.{}.part",
-            uuid::Uuid::new_v4().simple()
-        ));
-        if !Self::download_raw_file_to_path(url, &tmp_dest, user_agent, referer, cookie_header)
-            .await
-        {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let dest = directory.join(format!("{safe_base}-{token}.mp4"));
+        let tmp_dest = directory.join(format!("{safe_base}-{token}.part"));
+        if !Self::download_raw_file_to_path(url, &tmp_dest, user_agent, referer, cookies).await {
             return None;
         }
         if tokio::fs::rename(&tmp_dest, &dest).await.is_err() {
@@ -3170,96 +3417,119 @@ impl VideoPlatformResolver {
     ) -> CoreResult<PathBuf> {
         let parsed = Url::parse(page_url.trim())
             .map_err(|_| CoreError::Media("无效的视频链接。".to_string()))?;
-        if !SocialPostResolver::is_safe_public_media_url(&parsed) {
+        if crate::net_safety::validate_public_url_with_dns(&parsed, false)
+            .await
+            .is_err()
+        {
             return Err(CoreError::Media("已拒绝不安全的视频链接地址。".to_string()));
         }
-        let Some(binary) = find_yt_dlp_binary() else {
+        let (binary, ffmpeg_dir) = tokio::task::spawn_blocking(|| {
+            (
+                find_yt_dlp_binary(),
+                find_ffmpeg_binary().and_then(|p| p.parent().map(Path::to_path_buf)),
+            )
+        })
+        .await
+        .map_err(|e| CoreError::Media(format!("探测高清下载组件失败：{e}")))?;
+        let Some(binary) = binary else {
             return Err(CoreError::Media(
                 "尚未安装高清下载组件（yt-dlp + FFmpeg），请在下载窗口中点击「一键安装高清组件」。"
                     .to_string(),
             ));
         };
-        let ffmpeg_dir = find_ffmpeg_binary().and_then(|p| p.parent().map(Path::to_path_buf));
         let cookie_file = if !cookies.is_empty() {
-            Some(EphemeralCookieFile::create(directory, cookies)?)
+            let dir_owned = directory.to_path_buf();
+            let cookies_owned = cookies.to_vec();
+            let created = tokio::task::spawn_blocking(move || {
+                EphemeralCookieFile::create(&dir_owned, &cookies_owned)
+            })
+            .await
+            .map_err(|e| CoreError::Media(format!("创建临时会话凭据失败：{e}")))??;
+            Some(created)
         } else {
             None
         };
 
         let safe_base = sanitized_file_name(base_name);
         let unique_prefix = format!("{safe_base}-{}", uuid::Uuid::new_v4().simple());
-        let output_template = directory
-            .join(format!("{unique_prefix}.%(ext)s"))
-            .to_string_lossy()
-            .to_string();
+        let output_template = format!("{unique_prefix}.%(ext)s");
         let format_expr = build_yt_dlp_format_selector(preference, ffmpeg_dir.is_some());
-        let dir_owned = directory.to_path_buf();
         let url_owned = parsed.to_string();
         let had_cookies = !cookies.is_empty();
 
-        tokio::task::spawn_blocking(move || {
-            let _cookie_guard = cookie_file;
-            let mut cmd = std::process::Command::new(binary);
-            cmd.args([
-                "--no-playlist",
-                "--no-warnings",
-                "--max-filesize",
-                "2G",
-                "-f",
-                &format_expr,
-            ]);
-            if let Some(ref ff_dir) = ffmpeg_dir {
-                cmd.arg("--ffmpeg-location").arg(ff_dir);
-                cmd.args(["--merge-output-format", "mp4"]);
-            }
-            if let Some(ref cf) = _cookie_guard {
-                cmd.arg("--cookies").arg(cf.path());
-            }
-            if let Some(("node", _)) = find_js_runtime() {
-                cmd.args(["--js-runtimes", "node"]);
-            }
-            cmd.args(["-o", &output_template, "--", &url_owned]);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            let mut child = cmd
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| CoreError::Media(format!("启动 yt-dlp 失败：{e}")))?;
-            let deadline = Instant::now() + Duration::from_secs(420);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) => {
-                        if Instant::now() >= deadline {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Err(CoreError::Media("视频下载超时，请稍后重试。".to_string()));
+        // Keep `_cookie_guard` alive until `run_command_bounded` finishes & kills child on timeout.
+        let _cookie_guard = cookie_file;
+        let mut cmd = tokio::process::Command::new(binary);
+        cmd.args([
+            "--ignore-config",
+            "--proto",
+            "+https,+http",
+            "--no-playlist",
+            "--no-warnings",
+            "--max-filesize",
+            "2G",
+        ]);
+        cmd.arg(format!("--format={format_expr}"));
+        if let Some(ref ff_dir) = ffmpeg_dir {
+            cmd.arg("--ffmpeg-location").arg(ff_dir);
+            cmd.args(["--merge-output-format", "mp4"]);
+        }
+        if let Some(ref cf) = _cookie_guard {
+            cmd.arg("--cookies").arg(cf.path());
+        }
+        apply_yt_dlp_js_runtime(&mut cmd);
+        cmd.arg("-P")
+            .arg(directory)
+            .args(["-o", &output_template, "--", &url_owned]);
+
+        let cleanup_prefix_artifacts = |dir: PathBuf, prefix: String| async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_file()
+                            && p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with(&prefix))
+                        {
+                            let _ = std::fs::remove_file(&p);
                         }
-                        std::thread::sleep(Duration::from_millis(120));
-                    }
-                    Err(e) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(CoreError::Media(format!("等待视频下载进程失败：{e}")));
                     }
                 }
-            }
-            let output = child
-                .wait_with_output()
-                .map_err(|e| CoreError::Media(format!("读取下载结果失败：{e}")))?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(CoreError::Media(classify_yt_dlp_error(
-                    &stderr,
-                    had_cookies,
-                )));
-            }
-            let entries = std::fs::read_dir(&dir_owned)
+            })
+            .await;
+        };
+
+        let output =
+            match run_command_bounded(cmd, Duration::from_secs(420), 64 * 1024, 256 * 1024).await {
+                Ok(out) => out,
+                Err(BoundedCommandError::Spawn(e)) => {
+                    cleanup_prefix_artifacts(directory.to_path_buf(), unique_prefix).await;
+                    return Err(CoreError::Media(format!("启动 yt-dlp 失败：{e}")));
+                }
+                Err(BoundedCommandError::Timeout) => {
+                    cleanup_prefix_artifacts(directory.to_path_buf(), unique_prefix).await;
+                    return Err(CoreError::Media("视频下载超时，请稍后重试。".to_string()));
+                }
+                Err(BoundedCommandError::Wait(e)) => {
+                    cleanup_prefix_artifacts(directory.to_path_buf(), unique_prefix).await;
+                    return Err(CoreError::Media(format!("等待视频下载进程失败：{e}")));
+                }
+            };
+
+        if !output.status.success() {
+            cleanup_prefix_artifacts(directory.to_path_buf(), unique_prefix).await;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(CoreError::Media(classify_yt_dlp_error(
+                &stderr,
+                had_cookies,
+            )));
+        }
+
+        let dir_scan = directory.to_path_buf();
+        let prefix_scan = unique_prefix.clone();
+        let found = tokio::task::spawn_blocking(move || -> CoreResult<Option<PathBuf>> {
+            let entries = std::fs::read_dir(&dir_scan)
                 .map_err(|e| CoreError::Media(format!("读取下载目录失败：{e}")))?;
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -3273,17 +3543,37 @@ impl VideoPlatformResolver {
                     .to_ascii_lowercase();
                 let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
                 if matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "webm" | "mkv")
-                    && stem.starts_with(&unique_prefix)
+                    && stem.starts_with(&prefix_scan)
                 {
-                    return Ok(p);
+                    return Ok(Some(p));
                 }
             }
-            Err(CoreError::Media(
-                "下载已完成但未找到生成的视频文件。".to_string(),
-            ))
+            Ok(None)
         })
         .await
-        .map_err(|e| CoreError::Media(format!("视频下载任务异常终止：{e}")))?
+        .map_err(|e| CoreError::Media(format!("扫描下载目录失败：{e}")))??;
+
+        if let Some(p) = found {
+            return Ok(p);
+        }
+
+        cleanup_prefix_artifacts(directory.to_path_buf(), unique_prefix).await;
+        let combined_log = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .to_ascii_lowercase();
+        if combined_log.contains("larger than max-filesize")
+            || combined_log.contains("file is larger than max-filesize")
+        {
+            return Err(CoreError::Media(
+                "所选清晰度视频体积超过单文件 2 GB 安全上限，请尝试切换较低清晰度。".to_string(),
+            ));
+        }
+        Err(CoreError::Media(
+            "下载已完成但未找到生成的视频文件。".to_string(),
+        ))
     }
 
     // MARK: - Helpers
@@ -3346,7 +3636,7 @@ impl VideoPlatformResolver {
         if !SocialPostResolver::is_safe_public_media_url(short_url) {
             return None;
         }
-        let resp = Self::api_client()
+        let resp = Self::api_client()?
             .get(short_url.clone())
             .send()
             .await
@@ -3435,12 +3725,12 @@ fn select_bilibili_dash_pair(
 ) -> Option<(Vec<Url>, Vec<Url>)> {
     let dash = playurl_root.get("data")?.get("dash")?;
     let videos = dash.get("video")?.as_array()?;
-    let audios = dash.get("audio")?.as_array()?;
+    let audios = dash.get("audio").and_then(Value::as_array);
 
     let mut ranked_videos: Vec<(&Value, u32, u8, i64)> = videos
         .iter()
         .filter_map(|v| {
-            let id = parse_i64(v.get("id"))? as u32;
+            let id = parse_i64(v.get("id")).and_then(|n| u32::try_from(n).ok())?;
             let codecid = parse_i64(v.get("codecid")).unwrap_or(0);
             let bw = parse_i64(v.get("bandwidth")).unwrap_or(0);
             Some((v, id, bilibili_codecid_rank(codecid), bw))
@@ -3472,10 +3762,6 @@ fn select_bilibili_dash_pair(
         ranked_videos.first()?.0
     };
 
-    let chosen_audio = audios
-        .iter()
-        .max_by_key(|a| parse_i64(a.get("bandwidth")).unwrap_or(0))?;
-
     let collect_urls = |obj: &Value| -> Vec<Url> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -3501,10 +3787,17 @@ fn select_bilibili_dash_pair(
     };
 
     let v_urls = collect_urls(chosen_video);
-    let a_urls = collect_urls(chosen_audio);
-    if v_urls.is_empty() || a_urls.is_empty() {
+    if v_urls.is_empty() {
         return None;
     }
+    // Silent Bilibili clips omit or leave `dash.audio` empty; allow remuxing video-only `.m4s`.
+    let a_urls = audios
+        .and_then(|list| {
+            list.iter()
+                .max_by_key(|a| parse_i64(a.get("bandwidth")).unwrap_or(0))
+        })
+        .map(collect_urls)
+        .unwrap_or_default();
     Some((v_urls, a_urls))
 }
 
@@ -3597,7 +3890,7 @@ pub fn parse_bilibili_quality_options(
         let is_vip_tier = qn >= 112;
         let unlocked_now = dash_entry.is_some() || (!is_high_res);
 
-        let requires_login = !unlocked_now && !signed_in && is_high_res;
+        let requires_login = !unlocked_now && is_high_res && (!signed_in || !is_vip_tier);
         let requires_vip = !unlocked_now && is_vip_tier && !is_vip;
         let requires_ffmpeg = is_high_res;
         let is_progressive = !is_high_res;
@@ -3611,9 +3904,15 @@ pub fn parse_bilibili_quality_options(
             .filter(|&h| h > 0)
             .unwrap_or(default_height);
         let fps = dash_entry
-            .and_then(|v| v.get("frameRate").or_else(|| v.get("frame_rate")))
-            .and_then(Value::as_str)
-            .and_then(|s| s.trim().parse::<f64>().ok())
+            .and_then(|v| {
+                v.get("frameRate")
+                    .filter(|&x| !x.is_null())
+                    .or_else(|| v.get("frame_rate"))
+            })
+            .and_then(|val| {
+                val.as_f64()
+                    .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            })
             .map(|f| f.round() as u32)
             .filter(|&f| f > 0)
             .or(if qn == 116 { Some(60) } else { None });
@@ -3645,7 +3944,7 @@ pub fn parse_bilibili_quality_options(
             fps,
             codec,
             file_size_bytes,
-            format_selector: Some(build_height_format_selector(height, true)),
+            format_selector: Some(build_height_format_selector(height, is_high_res)),
             bilibili_qn: Some(qn),
             requires_login,
             requires_vip,
@@ -3670,7 +3969,16 @@ pub fn parse_youtube_innertube_quality_options(
     let Some(streaming) = payload.get("streamingData") else {
         return Vec::new();
     };
-    let mut best_by_height: BTreeMap<u32, VideoQualityOption> = BTreeMap::new();
+    let mut best_by_height: BTreeMap<u32, (VideoQualityOption, (u8, u32, i64))> = BTreeMap::new();
+
+    let codec_rank = |codec: Option<&str>| -> u8 {
+        match codec {
+            Some("H.264") => 3,
+            Some("HEVC") => 2,
+            Some("VP9") => 1,
+            _ => 0,
+        }
+    };
 
     let best_audio_size: u64 = streaming
         .get("adaptiveFormats")
@@ -3698,18 +4006,26 @@ pub fn parse_youtube_innertube_quality_options(
             }
             let width = parse_i64(f.get("width")).and_then(|n| u32::try_from(n).ok());
             let fps = parse_i64(f.get("fps")).and_then(|n| u32::try_from(n).ok());
+            let bitrate = parse_i64(f.get("bitrate")).unwrap_or(0);
+            let mime = f
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let codec = extract_codec_from_mime(&mime).or_else(|| Some("H.264".to_string()));
             let size = parse_i64(f.get("contentLength"))
-                .map(|v| v.max(0) as u64)
-                .filter(|&v| v > 0);
+                .filter(|&v| v > 0)
+                .map(|v| v as u64);
+            let rank = (codec_rank(codec.as_deref()), fps.unwrap_or(0), bitrate);
             let opt = VideoQualityOption {
                 id: format!("native:height:{height}"),
                 label: quality_label_for_height(height, fps),
                 height,
                 width,
                 fps,
-                codec: Some("H.264".to_string()),
+                codec,
                 file_size_bytes: size,
-                format_selector: Some(build_height_format_selector(height, true)),
+                format_selector: Some(build_height_format_selector(height, false)),
                 bilibili_qn: None,
                 requires_login: false,
                 requires_vip: false,
@@ -3718,7 +4034,15 @@ pub fn parse_youtube_innertube_quality_options(
                 is_progressive: true,
                 badge: Some("免组件直下".to_string()),
             };
-            best_by_height.insert(height, opt);
+            best_by_height
+                .entry(height)
+                .and_modify(|(existing, existing_rank)| {
+                    if rank > *existing_rank {
+                        *existing = opt.clone();
+                        *existing_rank = rank;
+                    }
+                })
+                .or_insert((opt, rank));
         }
     }
 
@@ -3739,16 +4063,18 @@ pub fn parse_youtube_innertube_quality_options(
             if height < 480
                 || best_by_height
                     .get(&height)
-                    .is_some_and(|e| e.is_progressive)
+                    .is_some_and(|(e, _)| e.is_progressive)
             {
                 continue;
             }
             let width = parse_i64(f.get("width")).and_then(|n| u32::try_from(n).ok());
             let fps = parse_i64(f.get("fps")).and_then(|n| u32::try_from(n).ok());
+            let bitrate = parse_i64(f.get("bitrate")).unwrap_or(0);
             let size = parse_i64(f.get("contentLength"))
-                .map(|v| v.max(0) as u64 + best_audio_size)
-                .filter(|&v| v > 0);
+                .filter(|&v| v > 0)
+                .map(|v| v as u64 + best_audio_size);
             let codec = extract_codec_from_mime(&mime);
+            let rank = (codec_rank(codec.as_deref()), fps.unwrap_or(0), bitrate);
             let badge = quality_badge_for_height(height, fps);
             let opt = VideoQualityOption {
                 id: format!("ytdlp:height:{height}"),
@@ -3769,19 +4095,68 @@ pub fn parse_youtube_innertube_quality_options(
             };
             best_by_height
                 .entry(height)
-                .and_modify(|existing| {
-                    if fps.unwrap_or(0) > existing.fps.unwrap_or(0)
-                        || (existing.codec.as_deref() != Some("H.264")
-                            && opt.codec.as_deref() == Some("H.264"))
-                    {
+                .and_modify(|(existing, existing_rank)| {
+                    if rank > *existing_rank {
                         *existing = opt.clone();
+                        *existing_rank = rank;
                     }
                 })
-                .or_insert(opt);
+                .or_insert((opt, rank));
         }
     }
 
-    best_by_height.into_values().rev().collect()
+    best_by_height
+        .into_values()
+        .rev()
+        .map(|(opt, _)| opt)
+        .collect()
+}
+
+fn is_safe_yt_dlp_format_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_safe_yt_dlp_format_selector(sel: &str) -> bool {
+    let trimmed = sel.trim();
+    if trimmed.is_empty() || trimmed.len() > 240 || trimmed.starts_with('-') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("~=")
+        || lower == "all"
+        || lower == "mergeall"
+        || lower.starts_with("all+")
+        || lower.starts_with("mergeall+")
+        || lower.contains("/all")
+        || lower.contains("/mergeall")
+    {
+        return false;
+    }
+    trimmed.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'_' | b'+'
+                    | b'/'
+                    | b'<'
+                    | b'>'
+                    | b'='
+                    | b'!'
+                    | b'['
+                    | b']'
+                    | b'.'
+                    | b'-'
+                    | b':'
+                    | b','
+            )
+    })
 }
 
 /// Parses `yt-dlp --dump-single-json` output into clean deduplicated resolution tiers sorted from
@@ -3800,15 +4175,20 @@ pub fn parse_yt_dlp_json_quality_options(
     let best_audio_bytes: u64 = formats
         .iter()
         .filter(|f| {
-            let vcodec = f.get("vcodec").and_then(Value::as_str).unwrap_or("none");
-            let acodec = f.get("acodec").and_then(Value::as_str).unwrap_or("none");
-            vcodec == "none" && acodec != "none"
+            let vcodec = f.get("vcodec").and_then(Value::as_str);
+            let acodec = f.get("acodec").and_then(Value::as_str);
+            vcodec.is_some_and(|v| v.eq_ignore_ascii_case("none"))
+                && !acodec.is_some_and(|a| a.eq_ignore_ascii_case("none"))
         })
         .filter_map(|f| {
-            parse_i64(f.get("filesize").or_else(|| f.get("filesize_approx")))
-                .map(|v| v.max(0) as u64)
+            parse_i64(f.get("filesize"))
+                .filter(|&v| v > 0)
+                .or_else(|| parse_i64(f.get("filesize_approx")).filter(|&v| v > 0))
+                .map(|v| v as u64)
                 .or_else(|| {
-                    let abr = parse_f64(f.get("abr").or_else(|| f.get("tbr")))?;
+                    let abr = parse_f64(f.get("abr"))
+                        .filter(|&v| v > 0.0)
+                        .or_else(|| parse_f64(f.get("tbr")).filter(|&v| v > 0.0))?;
                     let d = duration?;
                     Some((abr * 1000.0 * d / 8.0).round() as u64)
                 })
@@ -3816,12 +4196,23 @@ pub fn parse_yt_dlp_json_quality_options(
         .max()
         .unwrap_or(0);
 
-    // Group by canonical height bucket (2160, 1440, 1080, 720, 480, 360, etc.)
+    // Group by canonical short-edge bucket (2160, 1440, 1080, 720, 480, 360) so vertical
+    // 1080x1920 Douyin/Shorts videos are labeled accurately as 1080P and never filtered out.
     let mut best_by_height: BTreeMap<u32, (VideoQualityOption, i64)> = BTreeMap::new();
 
     for f in formats {
-        let vcodec = f.get("vcodec").and_then(Value::as_str).unwrap_or("none");
-        if vcodec == "none" {
+        let ext = f
+            .get("ext")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "mhtml" {
+            continue;
+        }
+        let vcodec_raw = f.get("vcodec").and_then(Value::as_str);
+        if vcodec_raw
+            .is_some_and(|v| v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("images"))
+        {
             continue;
         }
         let Some(raw_height) = parse_i64(f.get("height")).and_then(|n| u32::try_from(n).ok())
@@ -3831,27 +4222,30 @@ pub fn parse_yt_dlp_json_quality_options(
         if raw_height < 144 {
             continue;
         }
-        let height = canonical_resolution_bucket(raw_height);
         let width = parse_i64(f.get("width")).and_then(|n| u32::try_from(n).ok());
+        let short_edge = width
+            .filter(|&w| w >= 144)
+            .map_or(raw_height, |w| w.min(raw_height));
+        let height = canonical_resolution_bucket(short_edge);
         let fps = parse_f64(f.get("fps"))
             .map(|v| v.round() as u32)
             .filter(|&v| v > 0);
-        let acodec = f.get("acodec").and_then(Value::as_str).unwrap_or("none");
-        let is_progressive = acodec != "none";
-        let ext = f
-            .get("ext")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let codec = normalize_video_codec_label(vcodec);
-        let raw_size = parse_i64(f.get("filesize").or_else(|| f.get("filesize_approx")))
-            .map(|v| v.max(0) as u64)
+        // In yt-dlp JSON, explicit `"none"` means video-only; omitted/null means unknown (common on muxed MP4).
+        let acodec_raw = f.get("acodec").and_then(Value::as_str);
+        let is_progressive = !acodec_raw.is_some_and(|a| a.eq_ignore_ascii_case("none"));
+        let codec = vcodec_raw.and_then(normalize_video_codec_label);
+        let raw_size = parse_i64(f.get("filesize"))
+            .filter(|&v| v > 0)
+            .or_else(|| parse_i64(f.get("filesize_approx")).filter(|&v| v > 0))
+            .map(|v| v as u64)
             .or_else(|| {
-                let tbr = parse_f64(f.get("vbr").or_else(|| f.get("tbr")))?;
+                let tbr = parse_f64(f.get("vbr"))
+                    .filter(|&v| v > 0.0)
+                    .or_else(|| parse_f64(f.get("tbr")).filter(|&v| v > 0.0))?;
                 let d = duration?;
                 Some((tbr * 1000.0 * d / 8.0).round() as u64)
             });
-        let total_size = raw_size.map(|s| {
+        let total_size = raw_size.filter(|&s| s > 0).map(|s| {
             if is_progressive {
                 s
             } else {
@@ -3875,14 +4269,30 @@ pub fn parse_yt_dlp_json_quality_options(
         score += i64::from(fps.unwrap_or(30));
         score += parse_f64(f.get("tbr")).unwrap_or(0.0) as i64 / 200;
 
+        let valid_format_id = f
+            .get("format_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| is_safe_yt_dlp_format_id(id));
+        let selector_height = raw_height.max(height);
         let selector = if is_progressive {
-            f.get("format_id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.trim().is_empty())
-                .map(|id| format!("{id}/{}", build_height_format_selector(height, false)))
-                .unwrap_or_else(|| build_height_format_selector(height, false))
+            valid_format_id
+                .map(|id| {
+                    format!(
+                        "{id}/{}",
+                        build_height_format_selector(selector_height, false)
+                    )
+                })
+                .unwrap_or_else(|| build_height_format_selector(selector_height, false))
         } else {
-            build_height_format_selector(height, true)
+            valid_format_id
+                .map(|id| {
+                    format!(
+                        "{id}+bestaudio[ext=m4a]/{id}+bestaudio/{}",
+                        build_height_format_selector(selector_height, true)
+                    )
+                })
+                .unwrap_or_else(|| build_height_format_selector(selector_height, true))
         };
 
         let opt = VideoQualityOption {
@@ -3998,7 +4408,7 @@ fn build_yt_dlp_format_selector(
     if let Some(sel) = preference
         .and_then(|p| p.format_selector.as_deref())
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 240 && !s.contains('\n') && !s.contains('\r'))
+        .filter(|s| is_safe_yt_dlp_format_selector(s))
     {
         if ffmpeg_available || !sel.contains('+') {
             return sel.to_string();
@@ -4412,11 +4822,11 @@ pub async fn fetch_video_stream_chunk(
         _ => STREAM_BROWSER_UA,
     };
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(crate::net_safety::public_redirect_policy(6, true))
-        .build()
-        .unwrap_or_else(|_| Client::new());
+    let Some(client) = VideoPlatformResolver::stream_proxy_client() else {
+        return Err(VideoStreamProxyError::Upstream(
+            "Stream proxy HTTP client unavailable".to_string(),
+        ));
+    };
 
     let mut req = if is_head {
         client.head(parsed.clone())
@@ -4437,10 +4847,9 @@ pub async fn fetch_video_stream_chunk(
         }
     }
 
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| VideoStreamProxyError::Upstream(format!("Stream upstream failed: {e}")))?;
+    let mut resp = req.send().await.map_err(|e| {
+        VideoStreamProxyError::Upstream(format!("Stream upstream failed: {}", e.without_url()))
+    })?;
 
     if resp.url().scheme() != "https" || !SocialPostResolver::is_safe_public_media_url(resp.url()) {
         return Err(VideoStreamProxyError::Forbidden(
@@ -4460,6 +4869,11 @@ pub async fn fetch_video_stream_chunk(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    if !is_allowed_video_stream_content_type(raw_content_type.as_deref()) {
+        return Err(VideoStreamProxyError::Forbidden(
+            "Upstream returned disallowed non-media Content-Type",
+        ));
+    }
     let content_range = resp
         .headers()
         .get(reqwest::header::CONTENT_RANGE)
@@ -4487,21 +4901,19 @@ pub async fn fetch_video_stream_chunk(
     }
 
     if let Some(len) = content_length {
-        if len as usize > STREAM_PROXY_MAX_BODY_BYTES {
+        if len > STREAM_PROXY_MAX_BODY_BYTES as u64 {
             return Err(VideoStreamProxyError::TooLarge);
         }
     }
 
     let mut bytes = Vec::with_capacity(
         content_length
-            .map(|l| (l as usize).min(STREAM_PROXY_CHUNK_BYTES as usize))
+            .map(|l| l.min(STREAM_PROXY_CHUNK_BYTES) as usize)
             .unwrap_or(256 * 1024),
     );
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| VideoStreamProxyError::Upstream(format!("Stream read error: {e}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        VideoStreamProxyError::Upstream(format!("Stream read error: {}", e.without_url()))
+    })? {
         if bytes.len().saturating_add(chunk.len()) > STREAM_PROXY_MAX_BODY_BYTES {
             return Err(VideoStreamProxyError::TooLarge);
         }
@@ -4519,6 +4931,26 @@ pub async fn fetch_video_stream_chunk(
         accept_ranges,
         bytes,
     })
+}
+
+fn is_allowed_video_stream_content_type(upstream_ct: Option<&str>) -> bool {
+    let Some(base) = upstream_ct
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    base.starts_with("video/")
+        || base.starts_with("audio/")
+        || matches!(
+            base.as_str(),
+            "application/octet-stream"
+                | "binary/octet-stream"
+                | "application/vnd.apple.mpegurl"
+                | "application/x-mpegurl"
+                | "application/dash+xml"
+                | "application/mp4"
+        )
 }
 
 /// Normalizes video stream proxy `Content-Type` headers, upgrading generic
@@ -4543,6 +4975,17 @@ pub fn normalize_video_stream_content_type(
     }
     if is_hls_url(url) {
         return "application/vnd.apple.mpegurl".to_string();
+    }
+    let ext = Path::new(url.path())
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "webm" {
+        return "video/webm".to_string();
+    }
+    if ext == "mov" {
+        return "video/quicktime".to_string();
     }
     if (bytes.len() >= 12 && &bytes[4..8] == b"ftyp")
         || DouyinURLParser::is_douyin_video_host(url.host_str())
@@ -4590,11 +5033,11 @@ pub fn crop_png_region_to_jpeg(
 
     let cropped = decoded.crop_imm(rx, ry, rw, rh);
     let bounded = if cropped.width().max(cropped.height()) > 1_600 {
-        crate::media::MediaArtwork::resize(&cropped, 1_600)
+        crate::MediaArtwork::resize(&cropped, 1_600)
     } else {
         cropped
     };
-    crate::media::MediaArtwork::encode_jpeg(&bounded, 90)
+    crate::MediaArtwork::encode_jpeg(&bounded, 90)
 }
 
 fn is_hls_url(url: &Url) -> bool {
@@ -4622,6 +5065,7 @@ fn sanitized_file_name(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .map(|c| {
             if matches!(
                 c,
@@ -4633,10 +5077,143 @@ fn sanitized_file_name(raw: &str) -> String {
             }
         })
         .collect();
-    let trimmed = cleaned.trim();
+    let trimmed = cleaned
+        .trim()
+        .trim_start_matches(['-', '.'])
+        .trim_end_matches([' ', '.']);
     if trimmed.is_empty() {
-        "CharkleVideo".to_string()
+        return "CharkleVideo".to_string();
+    }
+    let truncated: String = trimmed
+        .chars()
+        .take(72)
+        .collect::<String>()
+        .trim_end_matches([' ', '.'])
+        .to_string();
+    if truncated.is_empty() {
+        return "CharkleVideo".to_string();
+    }
+    let upper = truncated.to_ascii_uppercase();
+    let stem_upper = upper.split('.').next().unwrap_or(&upper);
+    let is_win_reserved = matches!(
+        stem_upper,
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_win_reserved {
+        format!("video_{truncated}")
     } else {
-        trimmed.chars().take(72).collect()
+        truncated
+    }
+}
+
+#[cfg(test)]
+mod security_regression_tests {
+    use super::*;
+
+    #[test]
+    fn sanitized_file_name_blocks_windows_reserved_names_and_leading_dashes() {
+        assert_eq!(sanitized_file_name("CON"), "video_CON");
+        assert_eq!(sanitized_file_name("nul.mp4"), "video_nul.mp4");
+        assert_eq!(sanitized_file_name("-dangerous"), "dangerous");
+        assert_eq!(sanitized_file_name("...   "), "CharkleVideo");
+        assert_eq!(sanitized_file_name("normal_clip"), "normal_clip");
+    }
+
+    #[test]
+    fn stream_content_type_allowlist_rejects_html_and_normalizes_webm_mov() {
+        assert!(is_allowed_video_stream_content_type(Some("video/mp4")));
+        assert!(is_allowed_video_stream_content_type(Some(
+            "application/octet-stream"
+        )));
+        assert!(is_allowed_video_stream_content_type(Some(
+            "application/vnd.apple.mpegurl"
+        )));
+        assert!(!is_allowed_video_stream_content_type(Some(
+            "text/html; charset=utf-8"
+        )));
+        assert!(!is_allowed_video_stream_content_type(Some(
+            "application/json"
+        )));
+        assert!(!is_allowed_video_stream_content_type(Some("image/png")));
+
+        let webm_url = Url::parse("https://cdn.example.com/v.webm?x=1").unwrap();
+        let mov_url = Url::parse("https://cdn.example.com/v.mov").unwrap();
+        assert_eq!(
+            normalize_video_stream_content_type(None, &webm_url, &[]),
+            "video/webm"
+        );
+        assert_eq!(
+            normalize_video_stream_content_type(None, &mov_url, &[]),
+            "video/quicktime"
+        );
+    }
+
+    #[test]
+    fn yt_dlp_format_validators_and_bvid_guards_block_injection() {
+        assert!(is_safe_yt_dlp_format_id("137"));
+        assert!(is_safe_yt_dlp_format_id("hls-1080p_1"));
+        assert!(!is_safe_yt_dlp_format_id("-bad"));
+        assert!(!is_safe_yt_dlp_format_id("137;rm -rf /"));
+        assert!(!is_safe_yt_dlp_format_id("--exec cmd"));
+
+        assert!(is_safe_yt_dlp_format_selector(
+            "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best"
+        ));
+        assert!(!is_safe_yt_dlp_format_selector("-o /tmp/evil"));
+        assert!(!is_safe_yt_dlp_format_selector("best;echo hi"));
+
+        assert!(is_valid_bilibili_video_id("BV1GJ411x7h7"));
+        assert!(is_valid_bilibili_video_id("av170001"));
+        assert!(!is_valid_bilibili_video_id("BV1GJ411x7h7&evil=1"));
+        assert!(!is_valid_bilibili_video_id("../etc/passwd"));
+    }
+
+    #[test]
+    fn run_command_bounded_keeps_pipe_buffers_out_of_future() {
+        let command = tokio::process::Command::new("unused");
+        let future = run_command_bounded(command, Duration::from_secs(1), 8192, 8192);
+        let bytes = std::mem::size_of_val(&future);
+        assert!(
+            bytes < 8192,
+            "video subprocess future occupies {bytes} bytes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_bounded_drains_large_output_without_pipe_deadlock() {
+        let mut cmd = tokio::process::Command::new("sh");
+        // Emit 192 KiB of stdout (>64 KiB OS pipe buffer) and exit 0.
+        cmd.args([
+            "-c",
+            "dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\\0' 'A'",
+        ]);
+        let out = run_command_bounded(cmd, Duration::from_secs(5), 16 * 1024, 4 * 1024)
+            .await
+            .expect("must not deadlock or time out");
+        assert!(out.status.success());
+        // Output is capped at max_stdout_bytes while child completes cleanly.
+        assert_eq!(out.stdout.len(), 16 * 1024);
     }
 }

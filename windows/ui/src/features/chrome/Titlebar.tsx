@@ -2,57 +2,44 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft16Regular,
   ChevronRight12Regular,
-  Desktop20Regular,
   Dismiss16Regular,
   Maximize16Regular,
   PanelLeftExpand20Regular,
   PanelRight20Filled,
   PanelRight20Regular,
   Screenshot20Regular,
+  Settings20Regular,
   SquareMultiple16Regular,
   Subtract16Regular,
-  WeatherMoon20Regular,
-  WeatherSunny20Regular,
   WindowHeaderHorizontal20Filled,
   WindowHeaderHorizontal20Regular,
 } from '@fluentui/react-icons';
 import { getTransport } from '../../api/transport';
-import { CharkleFolderIcon, Tooltip, type ThemeMode } from '../../design-system';
+import { CharkleFolderIcon, Tooltip } from '../../design-system';
 import {
   getFolderBreadcrumbs,
   useCoordinatorStore,
   useLibraryStore,
   useMoodboardStore,
 } from '../../stores';
-
-const NEXT_THEME: Record<ThemeMode, ThemeMode> = {
-  system: 'light',
-  light: 'dark',
-  dark: 'system',
-};
-
-const THEME_LABEL: Record<ThemeMode, string> = {
-  system: '跟随系统主题',
-  light: '浅色主题',
-  dark: '深色主题',
-};
+import { WorkspaceSearch } from './WorkspaceSearch';
 
 /**
  * Slim 40px right-column-only transparent drag titlebar over Mica Alt:
- * - Left slot: folder breadcrumb trail, moodboard back + title, or clean drag region
- * - Right slot: 4 Fluent utility buttons (Region Capture, Top Drop Shelf, Theme Cycle, Inspector Toggle)
+ * - Left slot: folder or board context and workspace search
+ * - Right slot: capture, top drop shelf, inspector and settings
  *   + native 46x40px Win11 caption controls with HTMAXBUTTON Snap Layouts rect sync
  */
 export const Titlebar: React.FC = () => {
   const destination = useCoordinatorStore((s) => s.destination);
   const setDestination = useCoordinatorStore((s) => s.setDestination);
-  const themeMode = useCoordinatorStore((s) => s.themeMode);
-  const setThemeMode = useCoordinatorStore((s) => s.setThemeMode);
   const sidebarOpen = useCoordinatorStore((s) => s.sidebarOpen);
   const sidebarCollapsed = useCoordinatorStore((s) => s.sidebarCollapsed);
   const setSidebarOpen = useCoordinatorStore((s) => s.setSidebarOpen);
   const inspectorOpen = useCoordinatorStore((s) => s.inspectorOpen);
   const toggleInspector = useCoordinatorStore((s) => s.toggleInspector);
+  const settingsOpen = useCoordinatorStore((s) => s.settingsOpen);
+  const openSettings = useCoordinatorStore((s) => s.openSettings);
   const isMaximized = useCoordinatorStore((s) => s.windowMaximized);
   const setIsMaximized = useCoordinatorStore((s) => s.setWindowMaximized);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
@@ -238,10 +225,9 @@ export const Titlebar: React.FC = () => {
       }}
       className="charkle-mica-titlebar h-[40px] shrink-0 flex items-center justify-between pl-3 pr-0 bg-transparent select-none z-40"
     >
-      {/* Left slot: Lightweight context breadcrumb / moodboard back + title / clean drag area */}
       <div
         data-tauri-drag-region
-        className="flex-1 min-w-0 h-full flex items-center gap-1.5 pr-3 overflow-hidden"
+        className="flex-1 min-w-0 h-full flex items-center gap-2 pr-4"
       >
         {!sidebarOpen && (
           <Tooltip content="显示侧边栏" shortcut="Ctrl+\" side="bottom">
@@ -261,7 +247,7 @@ export const Titlebar: React.FC = () => {
           <nav
             aria-label="文件夹路径"
             data-tauri-drag-region="false"
-            className="flex items-center gap-1 min-w-0 overflow-hidden"
+            className="flex items-center gap-1 min-w-0 max-w-[50%] overflow-x-auto charkle-scroll-hidden"
           >
             {folderBreadcrumbs.map((crumb, idx) => {
               const isLast = idx === folderBreadcrumbs.length - 1;
@@ -285,7 +271,7 @@ export const Titlebar: React.FC = () => {
                       type="button"
                       data-tauri-drag-region="false"
                       onClick={() => setDestination({ type: 'folder', id: crumb.id })}
-                      className="charkle-pressable px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[12.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] truncate max-w-[160px] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
+                      className="charkle-pressable shrink-0 px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[12.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] truncate max-w-[160px] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
                     >
                       {crumb.name}
                     </button>
@@ -299,7 +285,7 @@ export const Titlebar: React.FC = () => {
         {destination.type === 'pinterest' && (
           <div
             data-tauri-drag-region="false"
-            className="flex items-center gap-1.5 min-w-0 overflow-hidden"
+            className="flex items-center gap-1.5 min-w-0 max-w-[50%] overflow-hidden"
           >
             <span className="text-[12.5px] font-medium text-[var(--text-primary)] truncate">
               Pinterest 空间
@@ -310,7 +296,7 @@ export const Titlebar: React.FC = () => {
         {destination.type === 'moodboard' && activeMoodboardTitle && (
           <div
             data-tauri-drag-region="false"
-            className="flex items-center gap-1 min-w-0 overflow-hidden"
+            className="flex items-center gap-1 min-w-0 max-w-[50%] overflow-hidden"
           >
             <Tooltip content="返回所有情绪板" side="bottom">
               <button
@@ -330,9 +316,9 @@ export const Titlebar: React.FC = () => {
             </span>
           </div>
         )}
+        <WorkspaceSearch />
       </div>
 
-      {/* Right slot: 4 Fluent Utility Buttons + Native 46x40px Win11 Caption Controls */}
       <div data-tauri-drag-region="false" className="flex items-center h-full shrink-0">
         <div data-tauri-drag-region="false" className="flex items-center gap-0.5 pr-1.5 shrink-0">
           <Tooltip content="区域截图采集" shortcut="Alt+Shift+A" side="bottom">
@@ -366,19 +352,10 @@ export const Titlebar: React.FC = () => {
             </button>
           </Tooltip>
 
-          <Tooltip content={`切换外观（当前：${THEME_LABEL[themeMode]}）`} side="bottom">
-            <button
-              type="button"
-              data-tauri-drag-region="false"
-              onClick={() => void setThemeMode(NEXT_THEME[themeMode])}
-              aria-label={THEME_LABEL[themeMode]}
-              className={utilBtnClass(false)}
-            >
-              {themeMode === 'light' && <WeatherSunny20Regular className="w-4 h-4" />}
-              {themeMode === 'dark' && <WeatherMoon20Regular className="w-4 h-4" />}
-              {themeMode === 'system' && <Desktop20Regular className="w-4 h-4" />}
-            </button>
-          </Tooltip>
+          <span
+            aria-hidden="true"
+            className="w-px h-3.5 bg-[var(--win-stroke-divider)] mx-1 shrink-0"
+          />
 
           <Tooltip
             content={inspectorOpen ? '隐藏右侧检查器' : '显示右侧检查器'}
@@ -398,6 +375,18 @@ export const Titlebar: React.FC = () => {
               ) : (
                 <PanelRight20Regular className="w-4 h-4" />
               )}
+            </button>
+          </Tooltip>
+
+          <Tooltip content="设置" shortcut="Ctrl+," side="bottom">
+            <button
+              type="button"
+              aria-label="打开设置中心"
+              aria-pressed={settingsOpen}
+              onClick={() => openSettings()}
+              className={utilBtnClass(settingsOpen)}
+            >
+              <Settings20Regular className="w-4 h-4" />
             </button>
           </Tooltip>
         </div>

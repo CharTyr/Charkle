@@ -1,0 +1,40 @@
+[package]
+name = "charkle-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64.workspace = true
+charkle-types = { path = "../charkle-types" }
+chrono.workspace = true
+encoding_rs = "0.8"
+fast_image_resize.workspace = true
+flate2.workspace = true
+hex.workspace = true
+image.workspace = true
+kamadak-exif.workspace = true
+md-5.workspace = true
+pulldown-cmark.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+resvg.workspace = true
+roxmltree = "0.20"
+scraper.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+symphonia.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

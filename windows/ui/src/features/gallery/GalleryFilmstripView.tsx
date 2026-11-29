@@ -39,7 +39,13 @@ import {
   useLibraryStore,
   useMoodboardStore,
 } from '../../stores';
-import { hasPlayableBoundVideo, type AssetRecord } from '../../types/domain';
+import {
+  documentFormatLabel,
+  hasAssetPixelDimensions,
+  hasPlayableBoundVideo,
+  isPdfDocument,
+  type AssetRecord,
+} from '../../types/domain';
 import { beginPointerDrag, wasRecentPointerDrag } from '../dnd/PointerDragContext';
 import { AudioStudioViewer } from '../quicklook/AudioStudioViewer';
 import { DocumentMarkdownViewer } from '../quicklook/DocumentMarkdownViewer';
@@ -522,14 +528,22 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
   // Keyboard navigation & transform shortcuts matching macOS GalleryFilmstripView.swift
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
+      const target = e.target instanceof HTMLElement ? e.target : null;
       if (
-        target?.tagName === 'INPUT' ||
-        target?.tagName === 'TEXTAREA' ||
-        target?.isContentEditable
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
       ) {
         return;
       }
+      const isMediaOrSlider =
+        target !== null &&
+        (target.tagName === 'VIDEO' ||
+          target.tagName === 'AUDIO' ||
+          target.getAttribute('role') === 'slider' ||
+          Boolean(target.closest('[role="slider"]')));
       const coord = useCoordinatorStore.getState();
       if (
         coord.quickLookAssetId ||
@@ -547,12 +561,12 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
       const isShiftOnly = e.shiftKey;
       const key = e.key.toLowerCase();
 
-      if (isUnmodified && e.key === 'ArrowLeft' && activeIndex > 0) {
+      if (!isMediaOrSlider && isUnmodified && e.key === 'ArrowLeft' && activeIndex > 0) {
         e.preventDefault();
         selectAsset(assets[activeIndex - 1].id, orderedIds);
         return;
       }
-      if (isUnmodified && e.key === 'ArrowRight' && activeIndex < assets.length - 1) {
+      if (!isMediaOrSlider && isUnmodified && e.key === 'ArrowRight' && activeIndex < assets.length - 1) {
         e.preventDefault();
         selectAsset(assets[activeIndex + 1].id, orderedIds);
         return;
@@ -688,7 +702,7 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
         return <Model3DViewer asset={activeAsset} />;
       case 'document': {
         const lowerName = activeAsset.fileName.toLowerCase();
-        if (lowerName.endsWith('.pdf')) {
+        if (isPdfDocument(activeAsset)) {
           return <PdfDocumentViewer asset={activeAsset} />;
         }
         if (lowerName.endsWith('.swatch')) {
@@ -717,7 +731,7 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
             </div>
           );
         }
-        return <DocumentMarkdownViewer asset={activeAsset} />;
+        return <DocumentMarkdownViewer key={activeAsset.id} asset={activeAsset} />;
       }
       case 'webBookmark': {
         const accentHex = activeAsset.dominantColors[0]?.hex ?? '#5C6B73';
@@ -1129,7 +1143,12 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
               {activeAsset.title}
             </span>
 
-            {activeAsset.pixelWidth > 0 && activeAsset.pixelHeight > 0 && (
+            {activeAsset.mediaKind === 'document' && documentFormatLabel(activeAsset) && (
+              <span className="text-[11px] charkle-mono text-[var(--text-secondary)]">
+                {documentFormatLabel(activeAsset)}
+              </span>
+            )}
+            {hasAssetPixelDimensions(activeAsset) && (
               <span className="text-[11px] charkle-mono charkle-tabular text-[var(--text-secondary)]">
                 {activeAsset.pixelWidth} × {activeAsset.pixelHeight}
               </span>

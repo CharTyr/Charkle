@@ -152,11 +152,12 @@ describe('Windows high-resolution video download, resolution picker & platform l
       bilibiliQn: 120,
     });
 
-    // Re-rendering merged bookmark exposes "切换清晰度" for upgrading resolution anytime
+    // Re-rendering merged bookmark exposes "切换清晰度 / 重新下载" inside the unified "本地缓存 ▾" status menu
     cleanup();
     const merged = useLibraryStore.getState().assets[0];
     render(<SocialPostViewer asset={merged} />);
-    expect(screen.getByTestId('video-bookmark-redownload-quality')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('video-bookmark-local-badge'));
+    expect(await screen.findByTestId('video-bookmark-redownload-quality')).toBeInTheDocument();
   });
 
   it('offers one-click yt-dlp + FFmpeg install when high-res toolchain is missing for YouTube 1080P/4K', async () => {
@@ -256,5 +257,41 @@ describe('Windows high-resolution video download, resolution picker & platform l
     await waitFor(() => {
       expect(mock.mockVideoAccounts.bilibili.signedIn).toBe(false);
     });
+  });
+
+  it('passes clearExisting=true and shows waiting status when switching to a VIP account from a regular signed-in Bilibili account', async () => {
+    mock.mockVideoAccounts.bilibili = {
+      platform: 'bilibili',
+      signedIn: true,
+      displayName: '普通B站用户',
+      handle: 'UID 10001',
+      avatarUrl: null,
+      isVip: false,
+      vipLabel: null,
+      cookieCount: 4,
+      updatedAt: '2026-11-28T00:00:00Z',
+    };
+
+    const biliAsset = makeVideoBookmark({ id: 'BILI-VIP-SWITCH' });
+    mock.seedAssets([biliAsset]);
+    useLibraryStore.setState({ assets: [biliAsset], allAssets: [biliAsset] });
+
+    render(<SocialPostViewer asset={biliAsset} />);
+    fireEvent.click(screen.getByTestId('video-bookmark-save-asset'));
+    expect(await screen.findByText('普通B站用户')).toBeInTheDocument();
+
+    // Select VIP-only 4K option -> CTA becomes "切换大会员账号"
+    fireEvent.click(await screen.findByTestId('video-quality-option-bili:qn:120'));
+    const cta = screen.getByTestId('video-download-confirm-btn');
+    expect(cta.textContent).toContain('切换大会员账号');
+
+    // Clicking "切换大会员账号" must clear existing session (clearExisting=true) and display waiting bar
+    fireEvent.click(cta);
+    await waitFor(() => {
+      expect(mock.mockOpenedVideoLoginCalls).toEqual([
+        { platform: 'bilibili', clearExisting: true },
+      ]);
+    });
+    expect(screen.getByTestId('video-download-check-auth-btn')).toBeInTheDocument();
   });
 });

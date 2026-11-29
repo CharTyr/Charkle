@@ -45,14 +45,7 @@ pub struct GDirectInstallResult {
     pub size_bytes: u64,
 }
 
-/// Default per-user writable install directory checked by `detect_gdirect_binary()`.
-pub fn default_charkle_bin_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Charkle")
-        .join("bin")
-}
+pub use charkle_types::release_helpers::{default_charkle_bin_dir, extract_sha256_from_sums_file};
 
 fn is_https_url(raw: &str) -> bool {
     Url::parse(raw.trim())
@@ -113,31 +106,6 @@ pub fn select_windows_gdirect_cli_asset(
     }
 
     best.map(|(_, asset)| asset)
-}
-
-/// Parses standard `SHA256SUMS` text (`<64-hex>  <filename>`) for the matching asset filename.
-pub fn extract_sha256_from_sums_file(sums_text: &str, asset_name: &str) -> Option<String> {
-    let target = asset_name.trim().to_ascii_lowercase();
-    if target.is_empty() {
-        return None;
-    }
-    for line in sums_text.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(hash) = parts.next() else {
-            continue;
-        };
-        let Some(raw_name) = parts.next() else {
-            continue;
-        };
-        let cleaned_name = raw_name.trim_start_matches('*').to_ascii_lowercase();
-        if (cleaned_name == target || cleaned_name.ends_with(&format!("/{target}")))
-            && hash.len() == 64
-            && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Some(hash.to_ascii_lowercase());
-        }
-    }
-    None
 }
 
 /// Extracts `gdirect.exe` (and any companion `.dll` in the same zip directory) into `install_dir`

@@ -94,7 +94,8 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
 
     return (
       <div
-        role="alert"
+        role={overlay ? 'alertdialog' : 'alert'}
+        aria-modal={overlay ? 'true' : undefined}
         className={[
           overlay
             ? 'fixed inset-0 z-[130]'

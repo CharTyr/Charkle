@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowDownload16Regular,
   ArrowSync16Regular,
@@ -55,12 +55,23 @@ const PLATFORM_META: Array<{
  * - Managed open-source high-res video tools (`yt-dlp` + `FFmpeg`) with SHA-256 verified install
  * - Native WebView2 platform login sessions stored in Windows Credential Manager (DPAPI)
  */
+function upsertVideoAccountStatus(
+  prev: VideoPlatformAccountStatus[],
+  next: VideoPlatformAccountStatus,
+): VideoPlatformAccountStatus[] {
+  const exists = prev.some((a) => a.platform === next.platform);
+  if (!exists) return [...prev, next];
+  return prev.map((a) => (a.platform === next.platform ? next : a));
+}
+
 export const VideoDownloadSettingsSection: React.FC = () => {
   const pushToast = useCoordinatorStore((s) => s.pushToast);
   const setSettingsTab = useCoordinatorStore((s) => s.setSettingsTab);
   const videoDownloadStoragePolicy = useCoordinatorStore((s) => s.videoDownloadStoragePolicy);
   const setVideoDownloadStoragePolicy = useCoordinatorStore((s) => s.setVideoDownloadStoragePolicy);
   const cacheStats = useSyncAIStore((s) => s.cacheStats);
+  const syncing = useSyncAIStore((s) => s.syncing);
+  const migrating = useSyncAIStore((s) => s.migrating);
   const refreshDownloadedVideoCache = useSyncAIStore((s) => s.refreshDownloadedVideoCache);
   const releaseAllDownloadedVideoCache = useLibraryStore((s) => s.releaseAllDownloadedVideoCache);
 
@@ -72,14 +83,27 @@ export const VideoDownloadSettingsSection: React.FC = () => {
   const [installingTools, setInstallingTools] = useState(false);
   const [installProgress, setInstallProgress] = useState<VideoToolInstallProgress | null>(null);
   const [busyPlatform, setBusyPlatform] = useState<VideoAuthPlatform | null>(null);
+  const [waitingLoginPlatform, setWaitingLoginPlatform] = useState<VideoAuthPlatform | null>(null);
   const [releasingVideos, setReleasingVideos] = useState(false);
 
+  const mountedRef = useRef(true);
+  const refreshSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const refreshState = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     try {
       const [tc, accs] = await Promise.all([
         getTransport().getVideoDownloadToolchainStatus(),
         getTransport().videoAuthListAccounts(),
       ]);
+      if (!mountedRef.current || seq !== refreshSeqRef.current) return;
       setToolchain(tc);
       setAccounts(accs);
       void refreshDownloadedVideoCache();
@@ -99,12 +123,9 @@ export const VideoDownloadSettingsSection: React.FC = () => {
       .subscribeEvents({
         onVideoAuthChanged: (evt) => {
           if (!active) return;
-          setAccounts((prev) => {
-            const exists = prev.some((a) => a.platform === evt.platform);
-            if (!exists) return [...prev, evt.status];
-            return prev.map((a) => (a.platform === evt.platform ? evt.status : a));
-          });
-          setBusyPlatform(null);
+          setAccounts((prev) => upsertVideoAccountStatus(prev, evt.status));
+          setWaitingLoginPlatform((cur) => (cur === evt.platform ? null : cur));
+          setBusyPlatform((cur) => (cur === evt.platform ? null : cur));
         },
         onVideoToolsInstallProgress: (progress) => {
           if (!active) return;
@@ -139,7 +160,9 @@ export const VideoDownloadSettingsSection: React.FC = () => {
     });
     try {
       const res = await getTransport().installVideoDownloadTools(forceReinstall);
-      setToolchain(res.toolchain);
+      if (mountedRef.current) {
+        setToolchain(res.toolchain);
+      }
       pushToast({
         message: '高清视频下载组件（yt-dlp + FFmpeg）已安装就绪',
         tone: 'success',
@@ -150,29 +173,44 @@ export const VideoDownloadSettingsSection: React.FC = () => {
         tone: 'error',
       });
     } finally {
-      setInstallingTools(false);
-      setInstallProgress(null);
+      if (mountedRef.current) {
+        setInstallingTools(false);
+        setInstallProgress(null);
+      }
     }
   };
 
   const handleLogin = async (platform: VideoAuthPlatform) => {
+    if (busyPlatform !== null) return;
     setBusyPlatform(platform);
     try {
       await getTransport().videoAuthOpenLogin(platform);
+      if (mountedRef.current) {
+        setWaitingLoginPlatform(platform);
+      }
     } catch (err) {
-      setBusyPlatform(null);
       pushToast({
         message: err instanceof Error ? err.message : '无法打开平台登录窗口',
         tone: 'error',
       });
+    } finally {
+      if (mountedRef.current) {
+        setBusyPlatform((cur) => (cur === platform ? null : cur));
+      }
     }
   };
 
   const handleRefreshAccount = async (platform: VideoAuthPlatform) => {
+    if (busyPlatform !== null) return;
     setBusyPlatform(platform);
     try {
       const status = await getTransport().videoAuthCheckSession(platform);
-      setAccounts((prev) => prev.map((a) => (a.platform === platform ? status : a)));
+      if (mountedRef.current) {
+        setAccounts((prev) => upsertVideoAccountStatus(prev, status));
+        if (status.signedIn) {
+          setWaitingLoginPlatform((cur) => (cur === platform ? null : cur));
+        }
+      }
       pushToast({
         message: status.signedIn
           ? `已确认登录：${status.displayName ?? platform}`
@@ -185,15 +223,21 @@ export const VideoDownloadSettingsSection: React.FC = () => {
         tone: 'error',
       });
     } finally {
-      setBusyPlatform(null);
+      if (mountedRef.current) {
+        setBusyPlatform((cur) => (cur === platform ? null : cur));
+      }
     }
   };
 
   const handleSignOut = async (platform: VideoAuthPlatform) => {
+    if (busyPlatform !== null) return;
     setBusyPlatform(platform);
     try {
       const status = await getTransport().videoAuthSignOut(platform);
-      setAccounts((prev) => prev.map((a) => (a.platform === platform ? status : a)));
+      if (mountedRef.current) {
+        setAccounts((prev) => upsertVideoAccountStatus(prev, status));
+        setWaitingLoginPlatform((cur) => (cur === platform ? null : cur));
+      }
       pushToast({ message: '已清除本机保存的平台登录态', tone: 'info' });
     } catch (err) {
       pushToast({
@@ -201,7 +245,9 @@ export const VideoDownloadSettingsSection: React.FC = () => {
         tone: 'error',
       });
     } finally {
-      setBusyPlatform(null);
+      if (mountedRef.current) {
+        setBusyPlatform((cur) => (cur === platform ? null : cur));
+      }
     }
   };
 
@@ -272,7 +318,7 @@ export const VideoDownloadSettingsSection: React.FC = () => {
             variant="standard"
             size="xs"
             loading={releasingVideos}
-            disabled={(cacheStats?.reclaimableVideoCount ?? 0) === 0}
+            disabled={(cacheStats?.reclaimableVideoCount ?? 0) === 0 || syncing || migrating}
             data-testid="video-settings-release-cache-btn"
             onClick={async () => {
               setReleasingVideos(true);
@@ -339,6 +385,8 @@ export const VideoDownloadSettingsSection: React.FC = () => {
           const acc = accountByPlatform(item.platform);
           const signedIn = Boolean(acc?.signedIn);
           const busy = busyPlatform === item.platform;
+          const anyBusy = busyPlatform !== null;
+          const waiting = waitingLoginPlatform === item.platform && !signedIn;
           return (
             <React.Fragment key={item.platform}>
               <SettingsCardDivider />
@@ -360,7 +408,7 @@ export const VideoDownloadSettingsSection: React.FC = () => {
                     <SettingsButton
                       variant="standard"
                       size="xs"
-                      disabled={busy}
+                      disabled={anyBusy}
                       onClick={() => void handleRefreshAccount(item.platform)}
                     >
                       <ArrowSync16Regular
@@ -371,7 +419,7 @@ export const VideoDownloadSettingsSection: React.FC = () => {
                     <SettingsButton
                       variant="standard"
                       size="xs"
-                      disabled={busy}
+                      disabled={anyBusy}
                       data-testid={`settings-video-signout-${item.platform}`}
                       onClick={() => void handleSignOut(item.platform)}
                     >
@@ -379,16 +427,31 @@ export const VideoDownloadSettingsSection: React.FC = () => {
                     </SettingsButton>
                   </>
                 ) : (
-                  <SettingsButton
-                    variant="standard"
-                    size="xs"
-                    disabled={busy}
-                    data-testid={`settings-video-login-${item.platform}`}
-                    onClick={() => void handleLogin(item.platform)}
-                  >
-                    <Person16Regular className="w-3.5 h-3.5 shrink-0" />
-                    前往登录
-                  </SettingsButton>
+                  <>
+                    {waiting && (
+                      <SettingsButton
+                        variant="standard"
+                        size="xs"
+                        disabled={anyBusy}
+                        onClick={() => void handleRefreshAccount(item.platform)}
+                      >
+                        <ArrowSync16Regular
+                          className={`w-3.5 h-3.5 shrink-0 ${busy ? 'animate-spin motion-reduce:animate-none' : ''}`}
+                        />
+                        刷新状态
+                      </SettingsButton>
+                    )}
+                    <SettingsButton
+                      variant="standard"
+                      size="xs"
+                      disabled={anyBusy}
+                      data-testid={`settings-video-login-${item.platform}`}
+                      onClick={() => void handleLogin(item.platform)}
+                    >
+                      <Person16Regular className="w-3.5 h-3.5 shrink-0" />
+                      {waiting ? '重新打开登录窗' : '前往登录'}
+                    </SettingsButton>
+                  </>
                 )}
               </SettingsRow>
             </React.Fragment>

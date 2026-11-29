@@ -101,9 +101,16 @@ fn is_windows_reserved_device_name(stem: &str) -> bool {
 pub trait DriveTransport: Send + Sync {
     fn display_name(&self) -> &str;
 
-    /// True for mounted drive/rclone transports that use local `mounted-` IDs and lower concurrency.
+    /// True for mounted drive/rclone transports that require a dedicated volume mount and lower concurrency.
     fn is_mounted_volume(&self) -> bool {
         false
+    }
+
+    /// True for filesystem transports (`LocalFolderTransport` & `MountedVolumeTransport`) that
+    /// emit `mounted-path:` local path bindings matching macOS `MountedVolumeTransport` (both
+    /// `requireDedicatedMount: true` and `false`).
+    fn uses_mounted_path_ids(&self) -> bool {
+        self.is_mounted_volume()
     }
 
     /// True for iCloud Drive filesystem-coordinated transports using `icloud-path:` IDs.
@@ -114,6 +121,12 @@ pub trait DriveTransport: Send + Sync {
     /// True for path-addressed transports (WebDAV, MountedVolume, LocalFolder, iCloudDrive)
     /// where renaming a folder changes descendant path IDs.
     fn is_path_based_transport(&self) -> bool {
+        false
+    }
+
+    /// True when the transport exposes a global `changes.list` feed across all directories
+    /// (Google Drive DirectAPI), allowing a single-request zero-change fast-path check.
+    fn supports_global_change_feed_fast_path(&self) -> bool {
         false
     }
 

@@ -106,15 +106,84 @@ public nonisolated enum VideoDownloadProber {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 20
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: SafeVideoRedirectDelegate.shared, delegateQueue: nil)
     }()
 
     private static let transferSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 600
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: SafeVideoRedirectDelegate.shared, delegateQueue: nil)
     }()
+
+    /// Validates Bilibili BV identifiers (`BV` + 10 ASCII alphanumerics) before embedding in URLs.
+    public static func isValidBilibiliVideoID(_ raw: String) -> Bool {
+        VideoPlatformURLParser.extractBVID(from: raw) != nil
+    }
+
+    /// Rejects shell/argument injection in `yt-dlp` format IDs.
+    public static func isSafeYtDlpFormatID(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 64, !trimmed.hasPrefix("-") else { return false }
+        return trimmed.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || v == 0x2D || v == 0x5F || v == 0x2E
+        }
+    }
+
+    /// Validates `yt-dlp -f` format selector expressions against argument injection and control characters.
+    public static func isSafeYtDlpFormatSelector(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 256, !trimmed.hasPrefix("-") else { return false }
+        return trimmed.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            guard v >= 0x21 && v <= 0x7E else { return false } // printable non-whitespace ASCII only
+            switch scalar {
+            case ";", "|", "&", "`", "$", "(", ")", "{", "}", "\\", "\"", "'":
+                return false
+            default:
+                return true
+            }
+        }
+    }
+
+    /// Rejects upstream HTML/JSON/text error pages disguised as 200 OK video streams.
+    public static func isAllowedVideoStreamContentType(_ contentType: String?) -> Bool {
+        guard let raw = contentType?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return true
+        }
+        let mime = raw.split(separator: ";").first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if mime.isEmpty { return true }
+        if mime.hasPrefix("video/")
+            || mime.hasPrefix("audio/")
+            || mime == "application/octet-stream"
+            || mime == "binary/octet-stream"
+            || mime == "application/mp4"
+            || mime == "application/x-mpegurl"
+            || mime == "application/vnd.apple.mpegurl" {
+            return true
+        }
+        return false
+    }
+
+    /// Classifies video quality using the short edge (`min(width, height)`) when both dimensions exist
+    /// so vertical portrait videos (`1080×1920`) resolve as `1080p` instead of `2160p`.
+    public static func resolutionShortEdgeBucket(
+        width: Int?,
+        height: Int,
+        standardBuckets: [Int] = [4320, 2160, 1440, 1080, 720, 480, 360, 240]
+    ) -> Int {
+        let shortEdge: Int = {
+            if let width, width > 0, height > 0 {
+                return min(width, height)
+            }
+            return height
+        }()
+        return standardBuckets.min(by: { abs($0 - shortEdge) < abs($1 - shortEdge) }) ?? shortEdge
+    }
 
     /// Pure Bilibili quality tier parser (directly unit-testable without network calls).
     /// Marks `qn >= 80` `requiresLogin` for guests, `qn >= 112` `requiresVIP` when unentitled,
@@ -194,7 +263,7 @@ public nonisolated enum VideoDownloadProber {
             options.append(VideoQualityOption(
                 id: "bili-qn-\(qn)",
                 label: label,
-                detail: detailParts.joined(separator: " · "),
+                detail: detailParts.joined(separator: " / "),
                 height: height,
                 fps: fps,
                 codec: codecName,
@@ -282,9 +351,9 @@ public nonisolated enum VideoDownloadProber {
         let standardBuckets = [4320, 2160, 1440, 1080, 720, 480, 360, 240]
         let bestAudio = ytDlpFormats
             .filter { f in
-                let vcodec = (f["vcodec"] as? String) ?? "none"
-                let acodec = (f["acodec"] as? String) ?? "none"
-                return vcodec == "none" && acodec != "none"
+                let vcodec = (f["vcodec"] as? String)?.lowercased() ?? "none"
+                let acodec = (f["acodec"] as? String)?.lowercased()
+                return vcodec == "none" && acodec != nil && acodec != "none"
             }
             .max { lhs, rhs in
                 ((lhs["abr"] as? Double) ?? 0) < ((rhs["abr"] as? Double) ?? 0)
@@ -300,12 +369,21 @@ public nonisolated enum VideoDownloadProber {
         var bestByBucket: [Int: (option: VideoQualityOption, score: Int)] = [:]
         for f in ytDlpFormats {
             let vcodec = (f["vcodec"] as? String) ?? "none"
-            guard vcodec != "none" else { continue }
+            guard vcodec.lowercased() != "none" else { continue }
             let rawHeight = (f["height"] as? Int) ?? 0
-            guard rawHeight >= 240 else { continue }
-            let bucket = standardBuckets.min(by: { abs($0 - rawHeight) < abs($1 - rawHeight) }) ?? rawHeight
-            let acodec = (f["acodec"] as? String) ?? "none"
-            let muxed = acodec != "none"
+            let rawWidth = f["width"] as? Int
+            let effectiveShortEdge = (rawWidth != nil && rawWidth! > 0 && rawHeight > 0) ? min(rawWidth!, rawHeight) : rawHeight
+            guard effectiveShortEdge >= 240 else { continue }
+            let bucket = resolutionShortEdgeBucket(width: rawWidth, height: rawHeight, standardBuckets: standardBuckets)
+            // Treat explicit `"none"` as video-only; missing/null `acodec` on non-DASH progressive MP4 streams
+            // with an audio bitrate or no explicit `"none"` is handled conservatively.
+            let rawAcodec = f["acodec"] as? String
+            let muxed: Bool = {
+                if let rawAcodec {
+                    return rawAcodec.lowercased() != "none"
+                }
+                return ((f["abr"] as? Double) ?? 0) > 0
+            }()
             let fps = (f["fps"] as? Double).map { Int($0.rounded()) } ?? (f["fps"] as? Int)
             let vBytes: Int64 = {
                 if let sz = f["filesize"] as? Int64 { return sz }
@@ -421,8 +499,10 @@ public nonisolated enum VideoDownloadProber {
             let mime = (item["mimeType"] as? String)?.lowercased() ?? ""
             guard mime.hasPrefix("video/") else { return }
             let rawHeight = (item["height"] as? Int) ?? 0
-            guard rawHeight >= 240 else { return }
-            let bucket = standardBuckets.min(by: { abs($0 - rawHeight) < abs($1 - rawHeight) }) ?? rawHeight
+            let rawWidth = item["width"] as? Int
+            let effectiveShortEdge = (rawWidth != nil && rawWidth! > 0 && rawHeight > 0) ? min(rawWidth!, rawHeight) : rawHeight
+            guard effectiveShortEdge >= 240 else { return }
+            let bucket = resolutionShortEdgeBucket(width: rawWidth, height: rawHeight, standardBuckets: standardBuckets)
             let fps = item["fps"] as? Int
             let isH264 = mime.contains("avc1")
             let isMP4 = mime.contains("video/mp4")
@@ -602,7 +682,7 @@ public nonisolated enum VideoDownloadProber {
         let isVIP = accountStatus?.isVIP == true
 
         // Resolve CID if missing
-        if let bv = bvid, (cid == nil || cid == 0),
+        if let bv = bvid, isValidBilibiliVideoID(bv), (cid == nil || cid == 0),
            let viewURL = URL(string: "https://api.bilibili.com/x/web-interface/view?bvid=\(bv)") {
             var req = URLRequest(url: viewURL, timeoutInterval: 10)
             req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
@@ -617,7 +697,7 @@ public nonisolated enum VideoDownloadProber {
         }
 
         var options: [VideoQualityOption] = []
-        if let bv = bvid, let resolvedCID = cid, resolvedCID > 0,
+        if let bv = bvid, isValidBilibiliVideoID(bv), let resolvedCID = cid, resolvedCID > 0,
            let playURL = URL(string: "https://api.bilibili.com/x/player/playurl?bvid=\(bv)&cid=\(resolvedCID)&qn=127&fnval=4048&fourk=1") {
             var req = URLRequest(url: playURL, timeoutInterval: 10)
             req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
@@ -783,30 +863,53 @@ public nonisolated enum VideoDownloadProber {
             return URL(string: watchURLStr).flatMap(VideoAuthPlatform.detect(from:))
         }()
 
+        // Fail explicitly rather than silently downgrading an explicit high-res choice to 360P/480P when toolchain is absent.
+        #if os(macOS)
+        if let option, option.height >= 1080 {
+            if option.requiresYtDlp && VideoToolchainManager.findYtDlpBinary(managedBinDir: managedBinDir) == nil {
+                throw VideoPlatformDownloadError.downloadFailed("下载 \(option.label) 需要 yt-dlp，请先在「设置 → 视频下载工具」完成安装。")
+            }
+            if option.requiresFFmpeg && VideoToolchainManager.findFFmpegBinary(managedBinDir: managedBinDir) == nil {
+                throw VideoPlatformDownloadError.downloadFailed("下载并合并 \(option.label) 需要 FFmpeg，请先在「设置 → 视频下载工具」完成安装。")
+            }
+        }
+        #endif
+
         // 1. Bilibili DASH direct download + FFmpeg lossless mux
         #if os(macOS)
         if platform == .bilibili,
            let option,
            let vURLStr = option.directVideoURL, let vURL = URL(string: vURLStr),
-           let aURLStr = option.directAudioURL, let aURL = URL(string: aURLStr),
            let ffmpegURL = VideoToolchainManager.findFFmpegBinary(managedBinDir: managedBinDir) {
             let cookieHeader = authStore.cookieHeader(for: .bilibili, host: vURL.host() ?? "bilivideo.com")
             let referer = watchURLStr.isEmpty ? "https://www.bilibili.com/" : watchURLStr
-            let vTmp = directory.appending(path: "dash-v-\(UUID().uuidString).m4s")
-            let aTmp = directory.appending(path: "dash-a-\(UUID().uuidString).m4s")
-            defer {
-                try? FileManager.default.removeItem(at: vTmp)
-                try? FileManager.default.removeItem(at: aTmp)
-            }
-            async let vTask: Void = downloadBinary(from: vURL, to: vTmp, referer: referer, cookie: cookieHeader)
-            async let aTask: Void = downloadBinary(from: aURL, to: aTmp, referer: referer, cookie: cookieHeader)
-            try await vTask
-            try await aTask
+            if let aURLStr = option.directAudioURL, let aURL = URL(string: aURLStr) {
+                let vTmp = directory.appending(path: "dash-v-\(UUID().uuidString).m4s")
+                let aTmp = directory.appending(path: "dash-a-\(UUID().uuidString).m4s")
+                defer {
+                    try? FileManager.default.removeItem(at: vTmp)
+                    try? FileManager.default.removeItem(at: aTmp)
+                }
+                async let vTask: Void = downloadBinary(from: vURL, to: vTmp, referer: referer, cookie: cookieHeader)
+                async let aTask: Void = downloadBinary(from: aURL, to: aTmp, referer: referer, cookie: cookieHeader)
+                try await vTask
+                try await aTask
 
-            let outURL = directory.appending(path: "muxed-\(UUID().uuidString).mp4")
-            try await runFFmpegMux(ffmpegURL: ffmpegURL, videoPath: vTmp, audioPath: aTmp, outputPath: outURL)
-            if FileManager.default.fileExists(atPath: outURL.path) {
-                return outURL
+                let outURL = directory.appending(path: "muxed-\(UUID().uuidString).mp4")
+                try await runFFmpegMux(ffmpegURL: ffmpegURL, videoPath: vTmp, audioPath: aTmp, outputPath: outURL)
+                if FileManager.default.fileExists(atPath: outURL.path) {
+                    return outURL
+                }
+            } else if !option.isAudioVideoMuxed {
+                // Video-only Bilibili DASH track (silent video with no audio stream) -> remux cleanly to MP4
+                let vTmp = directory.appending(path: "dash-v-\(UUID().uuidString).m4s")
+                defer { try? FileManager.default.removeItem(at: vTmp) }
+                try await downloadBinary(from: vURL, to: vTmp, referer: referer, cookie: cookieHeader)
+                let outURL = directory.appending(path: "remuxed-\(UUID().uuidString).mp4")
+                try await runFFmpegRemuxVideoOnly(ffmpegURL: ffmpegURL, videoPath: vTmp, outputPath: outURL)
+                if FileManager.default.fileExists(atPath: outURL.path) {
+                    return outURL
+                }
             }
         }
 
@@ -857,6 +960,9 @@ public nonisolated enum VideoDownloadProber {
     }
 
     private static func downloadBinary(from url: URL, to dest: URL, referer: String, cookie: String?) async throws {
+        guard VideoNetworkSafety.validatePublicURL(url) else {
+            throw VideoPlatformDownloadError.downloadFailed("已拦截非公网或无效的视频流地址。")
+        }
         var req = URLRequest(url: url, timeoutInterval: 30)
         req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
         req.setValue(referer, forHTTPHeaderField: "Referer")
@@ -867,6 +973,9 @@ public nonisolated enum VideoDownloadProber {
         defer { try? FileManager.default.removeItem(at: tmpURL) }
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw VideoPlatformDownloadError.downloadFailed("远端流服务器返回非 200 状态。")
+        }
+        guard isAllowedVideoStreamContentType(http.value(forHTTPHeaderField: "Content-Type")) else {
+            throw VideoPlatformDownloadError.downloadFailed("远端返回了非视频内容（可能是防盗链或错误页），已中止保存。")
         }
         if FileManager.default.fileExists(atPath: dest.path) {
             try FileManager.default.removeItem(at: dest)
@@ -886,18 +995,32 @@ public nonisolated enum VideoDownloadProber {
         }
     }
 
+    private static func runFFmpegRemuxVideoOnly(ffmpegURL: URL, videoPath: URL, outputPath: URL) async throws {
+        let result = try await runProcess(ffmpegURL, arguments: [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-i", videoPath.path,
+            "-c", "copy", "-movflags", "+faststart", outputPath.path
+        ], captureErrors: true)
+        guard result.status == 0 else {
+            throw VideoPlatformDownloadError.downloadFailed(result.outputText.isEmpty ? "FFmpeg 封装无音轨视频失败" : result.outputText)
+        }
+    }
+
     private static func probeFormatsViaYtDlp(
         ytDlpPath: String,
         pageURL: String,
         cookieFileURL: URL?,
         managedBinDir: URL
     ) async -> Data? {
+        guard let parsed = URL(string: pageURL), VideoNetworkSafety.isAllowedPublicURL(parsed) else {
+            return nil
+        }
         var args = ["-J", "--no-playlist", "--no-warnings"]
         if let js = VideoToolchainManager.findJSRuntime(managedBinDir: managedBinDir) {
             args += ["--js-runtimes", "\(js.kind):\(js.url.path)"]
         }
         if let cookieFileURL { args += ["--cookies", cookieFileURL.path] }
-        args.append(pageURL)
+        args += ["--", pageURL]
         guard let result = try? await runProcess(
             URL(fileURLWithPath: ytDlpPath), arguments: args, timeout: .seconds(15)
         ), result.status == 0 else {
@@ -915,14 +1038,22 @@ public nonisolated enum VideoDownloadProber {
         cookieFileURL: URL?,
         to directory: URL
     ) async throws -> URL? {
+        guard let parsed = URL(string: pageURL), VideoNetworkSafety.isAllowedPublicURL(parsed) else {
+            throw VideoPlatformDownloadError.downloadFailed("已拦截非公网或无效的视频页面链接。")
+        }
         let stem = "charkle-dl-\(UUID().uuidString)"
         let outTemplate = directory.appending(path: "\(stem).%(ext)s").path
         var args = ["--no-playlist", "--no-warnings", "--merge-output-format", "mp4", "-o", outTemplate]
-        if let selector = formatSelector, !selector.isEmpty { args += ["-f", selector] }
+        if let selector = formatSelector, !selector.isEmpty {
+            guard isSafeYtDlpFormatSelector(selector) else {
+                throw VideoPlatformDownloadError.downloadFailed("视频格式选择器包含不安全字符，已拒绝执行。")
+            }
+            args += ["-f", selector]
+        }
         if let ffmpegURL { args += ["--ffmpeg-location", ffmpegURL.deletingLastPathComponent().path] }
         if let jsRuntime { args += ["--js-runtimes", "\(jsRuntime.kind):\(jsRuntime.url.path)"] }
         if let cookieFileURL { args += ["--cookies", cookieFileURL.path] }
-        args.append(pageURL)
+        args += ["--", pageURL]
         let result = try await runProcess(ytDlpURL, arguments: args, captureErrors: true)
         guard result.status == 0 else {
             if !result.outputText.isEmpty { throw VideoPlatformDownloadError.downloadFailed(result.outputText) }
@@ -958,7 +1089,12 @@ public nonisolated enum VideoDownloadProber {
         process.standardError = captureErrors ? output : FileHandle.nullDevice
         try Task.checkCancellation()
         try process.run()
-        defer { if process.isRunning { process.terminate() } }
+        defer {
+            if process.isRunning {
+                process.terminate()
+                process.waitUntilExit()
+            }
+        }
         let deadline = timeout.map { ContinuousClock.now.advanced(by: $0) }
         while process.isRunning {
             if let deadline, ContinuousClock.now >= deadline { throw URLError(.timedOut) }

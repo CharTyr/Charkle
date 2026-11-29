@@ -35,8 +35,10 @@ pub async fn get_video_download_toolchain_status() -> IpcResult<VideoDownloadToo
 #[tauri::command]
 pub async fn install_video_download_tools(
     app: tauri::AppHandle,
+    state: State<'_, AppState>,
     force_reinstall: Option<bool>,
 ) -> IpcResult<VideoToolsInstallResult> {
+    let _install_guard = state.video_tools_install_lock.lock().await;
     let app_for_progress = app.clone();
     install_video_download_tools_windows(None, force_reinstall.unwrap_or(false), move |progress| {
         let _ = app_for_progress.emit("video-tools:install-progress", &progress);
@@ -56,10 +58,11 @@ pub async fn video_auth_list_accounts(
 pub async fn video_auth_open_login(
     state: State<'_, AppState>,
     platform: VideoAuthPlatform,
+    clear_existing: Option<bool>,
 ) -> IpcResult<()> {
     state
         .video_auth
-        .open_login_window(platform)
+        .open_login_window(platform, clear_existing.unwrap_or(false))
         .await
         .map_err(Into::into)
 }

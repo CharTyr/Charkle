@@ -5,7 +5,7 @@
 //! when optional Windows OCR language packs are not installed.
 
 use async_trait::async_trait;
-use charkle_core::traits::NativeOcrProvider;
+use charkle_types::traits::NativeOcrProvider;
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "windows")]
@@ -115,7 +115,7 @@ fn select_ocr_language_tag(available: &[String]) -> Option<String> {
     available.first().cloned()
 }
 
-/// Offline WinRT OCR provider implementing `charkle_core::traits::NativeOcrProvider`.
+/// Offline WinRT OCR provider implementing `charkle_types::traits::NativeOcrProvider`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WinRtOcrProvider;
 
@@ -179,12 +179,12 @@ fn recognize_text_blocking(image_bytes: &[u8]) -> Result<Option<String>, String>
     writer
         .StoreAsync()
         .map_err(|e| format!("DataWriter::StoreAsync failed: {e}"))?
-        .get()
+        .join()
         .map_err(|e| format!("DataWriter::StoreAsync wait failed: {e}"))?;
     writer
         .FlushAsync()
         .map_err(|e| format!("DataWriter::FlushAsync failed: {e}"))?
-        .get()
+        .join()
         .map_err(|e| format!("DataWriter::FlushAsync wait failed: {e}"))?;
     let _ = writer.DetachStream();
     stream
@@ -193,18 +193,18 @@ fn recognize_text_blocking(image_bytes: &[u8]) -> Result<Option<String>, String>
 
     let decoder = BitmapDecoder::CreateAsync(&stream)
         .map_err(|e| format!("BitmapDecoder::CreateAsync failed: {e}"))?
-        .get()
+        .join()
         .map_err(|e| format!("BitmapDecoder decode failed: {e}"))?;
     let bitmap = decoder
         .GetSoftwareBitmapAsync()
         .map_err(|e| format!("GetSoftwareBitmapAsync failed: {e}"))?
-        .get()
+        .join()
         .map_err(|e| format!("GetSoftwareBitmapAsync wait failed: {e}"))?;
 
     let result = engine
         .RecognizeAsync(&bitmap)
         .map_err(|e| format!("OcrEngine::RecognizeAsync failed: {e}"))?
-        .get()
+        .join()
         .map_err(|e| format!("OcrEngine::RecognizeAsync wait failed: {e}"))?;
 
     let lines = result

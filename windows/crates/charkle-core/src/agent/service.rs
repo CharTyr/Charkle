@@ -4919,7 +4919,7 @@ impl CharkleExternalAgentService {
             json!({ "type": "string", "enum": ["visual", "compact", "standard", "full"] });
         let sort_enum = json!({ "type": "string", "enum": ["newest", "oldest", "name_asc", "rating_desc", "file_size_desc", "relevance"] });
         let shape_enum =
-            json!({ "type": "string", "enum": ["portrait", "landscape", "square", "panoramic"] });
+            json!({ "type": "string", "enum": ["portrait", "landscape", "square", "ultrawide"] });
         let media_kind_arr = json!({
             "type": "array",
             "items": {

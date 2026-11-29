@@ -284,7 +284,7 @@ describe('Charkle Design System & Layout Algorithms', () => {
     expect(moreBtn.getAttribute('aria-expanded')).toBe('true');
 
     useCoordinatorStore.setState({ visualFilterBarOpen: true });
-    render(<TopFilterCapsule galleryViewportWidth={1100} sectionTitle="收件箱" itemCount={7} />);
+    render(<TopFilterCapsule galleryViewportWidth={1100} sectionTitle="收件箱" />);
     const filterBar = screen.getByTestId('visual-filter-bar');
     expect(filterBar.className).toContain('win-acrylic-bar');
     useCoordinatorStore.setState({ visualFilterBarOpen: false });

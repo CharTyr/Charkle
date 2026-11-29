@@ -38,6 +38,7 @@ pub struct AppState {
     pub updater: Arc<UpdaterRuntimeState>,
     pub pinterest: Arc<PinterestSessionBridge>,
     pub video_auth: Arc<VideoPlatformAuthBridge>,
+    pub video_tools_install_lock: Arc<tokio::sync::Mutex<()>>,
     pub pinterest_board_import_cancel: Arc<AtomicBool>,
     pub data_dir: PathBuf,
     pub usage_store: Arc<CloudAIUsageStore>,

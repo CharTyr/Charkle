@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUndo16Regular,
   ArrowUpload24Regular,
-  ChevronRight16Regular,
   Delete16Regular,
   FolderAdd16Regular,
 } from '@fluentui/react-icons';
@@ -164,19 +163,7 @@ export const GalleryView: React.FC = () => {
 
   const folderTree = useMemo(() => buildFolderTree(folders), [folders]);
 
-  const folderBreadcrumbs = useMemo<FolderRecord[]>(() => {
-    if (!activeFolderId) return [];
-    const byId = new Map(folders.map((f) => [f.id, f]));
-    const chain: FolderRecord[] = [];
-    const visited = new Set<string>();
-    let cur = byId.get(activeFolderId);
-    while (cur && !visited.has(cur.id)) {
-      visited.add(cur.id);
-      chain.unshift(cur);
-      cur = cur.parentID ? byId.get(cur.parentID) : undefined;
-    }
-    return chain;
-  }, [activeFolderId, folders]);
+  const hasActiveFolder = activeFolderId != null && folders.some((folder) => folder.id === activeFolderId);
 
   const childFolders = useMemo<FolderRecord[]>(() => {
     if (!activeFolderId) return [];
@@ -279,7 +266,7 @@ export const GalleryView: React.FC = () => {
   const hasSecondaryStrip =
     (isInbox && assets.length > 0) ||
     (isTrash && assets.length > 0) ||
-    Boolean(activeFolderId && folderBreadcrumbs.length > 0);
+    hasActiveFolder;
 
   const emptyMeta = useMemo<{
     kind: EmptyVignetteKind;
@@ -458,7 +445,6 @@ export const GalleryView: React.FC = () => {
         <TopFilterCapsule
           galleryViewportWidth={galleryWidth}
           sectionTitle={dropTargetTitle}
-          itemCount={assets.length}
           scrollContainer={scrollElement}
         />
 
@@ -510,82 +496,34 @@ export const GalleryView: React.FC = () => {
               </div>
             )}
 
-            {/* Single-row Fluent Folder Breadcrumb + Subfolders + Create-Subfolder Strip */}
-            {activeFolderId && folderBreadcrumbs.length > 0 && (
+            {hasActiveFolder && (
               <div
                 data-testid="folder-subfolders-bar"
-                className="pointer-events-auto charkle-reveal-top win-acrylic-bar min-h-[38px] px-3 py-1 rounded-[var(--win-radius-card)] flex items-center justify-between gap-2"
+                className="pointer-events-auto charkle-reveal-top win-acrylic-bar min-h-[40px] px-2 py-1 rounded-[var(--win-radius-card)] flex items-center justify-between gap-2"
               >
-                <div className="flex items-center gap-2 min-w-0 flex-1">
-                  {/* Breadcrumb path */}
-                  <nav aria-label="文件夹路径" className="flex items-center gap-1 shrink-0 min-w-0">
-                    {folderBreadcrumbs.map((crumb, index) => {
-                      const isCurrent = crumb.id === activeFolderId;
+                {childFolders.length > 0 && (
+                  <nav aria-label="子文件夹" className="min-w-0 flex-1 flex items-center gap-2 overflow-x-auto charkle-scroll-hidden">
+                    {childFolders.map((child) => {
+                      const count = Math.max(child.assetCount, findSubtreeCount(folderTree, child.id));
                       return (
-                        <React.Fragment key={crumb.id}>
-                          {index > 0 && (
-                            <ChevronRight16Regular className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
+                        <button
+                          key={child.id}
+                          type="button"
+                          onClick={() => setDestination({ type: 'folder', id: child.id })}
+                          className="charkle-pressable h-9 px-3 inline-flex items-center gap-2 rounded-[var(--win-radius-card)] border border-[var(--win-stroke-card)] bg-[var(--win-subtle-hover)] hover:bg-[var(--win-subtle-active)] text-[13px] font-medium text-[var(--text-primary)] cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)]"
+                        >
+                          <CharkleFolderIcon colorHex={child.colorHex} customSymbol={child.customSymbol} size={16} />
+                          <span className="max-w-[160px] truncate">{child.name}</span>
+                          {count > 0 && (
+                            <span className="text-[11px] text-[var(--text-secondary)] charkle-tabular">
+                              {count}
+                            </span>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => setDestination({ type: 'folder', id: crumb.id })}
-                            className={[
-                              'inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[12.5px] hover:bg-[var(--win-subtle-hover)] cursor-pointer max-w-[160px]',
-                              isCurrent
-                                ? 'font-semibold text-[var(--text-primary)]'
-                                : 'font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                            ].join(' ')}
-                          >
-                            {index === 0 && (
-                              <CharkleFolderIcon
-                                colorHex={crumb.colorHex}
-                                customSymbol={crumb.customSymbol}
-                                size={15}
-                                isActive
-                              />
-                            )}
-                            <span className="truncate">{crumb.name}</span>
-                          </button>
-                        </React.Fragment>
+                        </button>
                       );
                     })}
                   </nav>
-
-                  {/* Subfolder navigation chips */}
-                  {childFolders.length > 0 && (
-                    <>
-                      <div className="h-4 w-px bg-[var(--win-stroke-divider)] shrink-0" />
-                      <div className="min-w-0 flex items-center gap-1.5 overflow-x-auto charkle-scroll-hidden">
-                        {childFolders.map((child) => {
-                          const count = Math.max(
-                            child.assetCount,
-                            findSubtreeCount(folderTree, child.id),
-                          );
-                          return (
-                            <button
-                              key={child.id}
-                              type="button"
-                              onClick={() => setDestination({ type: 'folder', id: child.id })}
-                              className="charkle-pressable h-[26px] px-2 inline-flex items-center gap-1.5 rounded-[var(--win-radius-control)] bg-[var(--win-subtle-hover)] hover:bg-[var(--win-subtle-active)] text-[12px] font-medium text-[var(--text-primary)] cursor-pointer shrink-0 whitespace-nowrap"
-                            >
-                              <CharkleFolderIcon
-                                colorHex={child.colorHex}
-                                customSymbol={child.customSymbol}
-                                size={13}
-                              />
-                              <span className="max-w-[120px] truncate">{child.name}</span>
-                              {count > 0 && (
-                                <span className="text-[10.5px] text-[var(--text-tertiary)] charkle-tabular">
-                                  {count}
-                                </span>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </>
-                  )}
-                </div>
+                )}
 
                 {/* Right: Create Subfolder Fluent Action */}
                 <Button
@@ -596,7 +534,7 @@ export const GalleryView: React.FC = () => {
                     setSubfolderDraft('');
                     setCreateSubfolderOpen(true);
                   }}
-                  className="text-[var(--accent)] hover:text-[var(--accent)] shrink-0"
+                  className="ml-auto text-[var(--accent)] hover:text-[var(--accent)] shrink-0"
                 >
                   <FolderAdd16Regular className="w-3.5 h-3.5" />
                   <span>新建子文件夹</span>

@@ -5,8 +5,11 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
+use std::path::Path;
 
 use charkle_core::db::LibraryDatabase;
+use charkle_core::media::document::{DocumentTextFormat, DOCUMENT_PREVIEW_BYTES};
 use charkle_core::media::metadata::ImageMetadataExtractor;
 use charkle_core::media::resolvers::{
     GitHubRepoURLParser, SocialPostReference, SocialPostURLParser, WebBookmarkResolver,
@@ -20,6 +23,163 @@ use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use tempfile::tempdir;
 use url::Url;
 use uuid::Uuid;
+use zip::write::SimpleFileOptions;
+
+fn write_document_package(path: &Path, parts: &[(&str, &str)]) {
+    let mut archive = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    for (name, text) in parts {
+        archive
+            .start_file(
+                *name,
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        archive.write_all(text.as_bytes()).unwrap();
+    }
+    archive.finish().unwrap();
+}
+
+#[tokio::test]
+async fn document_import_keeps_poster_dimensions_out_of_file_metadata() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("风扇控制系统.DOCX");
+    write_document_package(
+        &path,
+        &[(
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+              <w:p><w:r><w:t>风扇控制</w:t></w:r><w:r><w:t> &amp; 温度</w:t></w:r></w:p>
+              <w:p><w:r><w:t>第二段</w:t></w:r></w:p>
+            </w:body></w:document>"#,
+        )],
+    );
+    let pipeline = MediaPipeline::new(directory.path()).unwrap();
+    let imported = pipeline
+        .ingest(CaptureInput::FilePath(path), None, None)
+        .await
+        .unwrap();
+    let asset = imported.asset;
+    assert_eq!(asset.media_kind, MediaKind::Document);
+    assert_eq!(
+        asset.mime_type,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    );
+    assert_eq!((asset.pixel_width, asset.pixel_height), (0, 0));
+    assert!(asset.dominant_colors.is_empty());
+    assert!(pipeline
+        .thumbnail_url(asset.id, ThumbnailTier::Grid520)
+        .is_some());
+    assert_eq!(
+        DocumentTextFormat::for_asset(&asset)
+            .unwrap()
+            .read(&imported.original_path, DOCUMENT_PREVIEW_BYTES)
+            .as_deref(),
+        Some("风扇控制 & 温度\n第二段")
+    );
+}
+
+#[test]
+fn document_preview_reads_spreadsheet_cells_and_rejects_binary_text() {
+    let directory = tempdir().unwrap();
+    let sheet = directory.path().join("预算.xlsx");
+    write_document_package(
+        &sheet,
+        &[
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="预算" r:id="rId3"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet2.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/sharedStrings.xml",
+                "<sst><si><r><t>零件</t></r><r><t>价格</t></r></si></sst>",
+            ),
+            (
+                "xl/worksheets/sheet2.xml",
+                r#"<worksheet><sheetData><row><c r="A1" t="s"><v>0</v></c><c r="C1"><v>42</v></c></row></sheetData></worksheet>"#,
+            ),
+        ],
+    );
+    assert_eq!(
+        DocumentTextFormat::Spreadsheet
+            .read(&sheet, DOCUMENT_PREVIEW_BYTES)
+            .as_deref(),
+        Some("预算\n零件价格\t\t42")
+    );
+    assert!(DocumentTextFormat::Plain
+        .read(&sheet, DOCUMENT_PREVIEW_BYTES)
+        .is_none());
+    assert!(DocumentTextFormat::Word
+        .read(&sheet, DOCUMENT_PREVIEW_BYTES)
+        .is_none());
+
+    let text = directory.path().join("说明.txt");
+    let (encoded, _, _) = encoding_rs::GB18030.encode("风扇控制");
+    fs::write(&text, encoded).unwrap();
+    assert_eq!(
+        DocumentTextFormat::Plain
+            .read(&text, DOCUMENT_PREVIEW_BYTES)
+            .as_deref(),
+        Some("风扇控制")
+    );
+    fs::write(&text, [0xFF, 0xFE, b'A', 0, b'\n', 0]).unwrap();
+    assert_eq!(
+        DocumentTextFormat::Plain
+            .read(&text, DOCUMENT_PREVIEW_BYTES)
+            .as_deref(),
+        Some("A\n")
+    );
+}
+
+#[test]
+fn document_preview_reads_presentation_order_and_open_document_paragraphs() {
+    let directory = tempdir().unwrap();
+    let presentation = directory.path().join("设计.pptx");
+    write_document_package(
+        &presentation,
+        &[
+            (
+                "ppt/presentation.xml",
+                r#"<presentation xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sldIdLst><sldId r:id="rId2"/><sldId r:id="rId1"/></sldIdLst></presentation>"#,
+            ),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                r#"<Relationships>
+                  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+                  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+                </Relationships>"#,
+            ),
+            ("ppt/slides/slide1.xml", "<sld><p><t>第二页</t></p></sld>"),
+            ("ppt/slides/slide2.xml", "<sld><p><t>第一页</t></p></sld>"),
+        ],
+    );
+    assert_eq!(
+        DocumentTextFormat::Presentation
+            .read(&presentation, DOCUMENT_PREVIEW_BYTES)
+            .as_deref(),
+        Some("幻灯片 1\n第一页\n幻灯片 2\n第二页")
+    );
+
+    let text = directory.path().join("设计.odt");
+    write_document_package(
+        &text,
+        &[(
+            "content.xml",
+            r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text>
+              <text:h>设计方案</text:h><text:p>第一段<text:s/><text:span>说明</text:span></text:p>
+            </office:text></office:body></office:document-content>"#,
+        )],
+    );
+    assert_eq!(
+        DocumentTextFormat::OpenDocument
+            .read(&text, DOCUMENT_PREVIEW_BYTES)
+            .as_deref(),
+        Some("设计方案\n第一段 说明")
+    );
+}
 
 fn make_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
     let img = RgbaImage::from_pixel(width, height, Rgba(rgba));

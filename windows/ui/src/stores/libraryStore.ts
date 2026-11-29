@@ -4,7 +4,8 @@ import {
   createDefaultFilterCriteria,
   formatSocialDisplayHandle,
   formatVideoTimestamp,
-  hasAttachedVideoFile,
+  hasLocalVideoOriginal,
+  isPlainWebBookmark,
   isVideoSocialPlatform,
   isZeroDownloadVideoBookmark,
   matchesSmartFolderRule,
@@ -190,21 +191,7 @@ export async function moveAssetsToFolderWithUndo(
   });
 }
 
-export function isPlainWebBookmark(asset: AssetRecord | null | undefined): boolean {
-  if (!asset || asset.mediaKind !== 'webBookmark') return false;
-  if (asset.richMetadata?.githubRepo || asset.richMetadata?.socialPost) return false;
-  if (hasAttachedVideoFile(asset)) return false;
-  const web = asset.richMetadata?.webPage;
-  if (
-    web &&
-    ((web.attachments && web.attachments.length > 0) ||
-      Boolean(web.summary?.trim()) ||
-      Boolean(web.hasVideo))
-  ) {
-    return false;
-  }
-  return Boolean(asset.sourceURL && asset.sourceURL.trim().length > 0);
-}
+export { isPlainWebBookmark };
 
 export function buildCriteriaForDestination(
   destination: SidebarDestination,
@@ -564,6 +551,7 @@ export interface LibraryState {
     index: number,
     destination: SidebarDestination,
     videoPreference?: import('../types/domain').VideoDownloadPreference | null,
+    opts?: { rethrow?: boolean; silentToast?: boolean },
   ) => Promise<AssetRecord | null>;
   extractAllSocialAttachments: (
     postAsset: AssetRecord,
@@ -575,6 +563,7 @@ export interface LibraryState {
     index: number,
     destination: SidebarDestination,
     videoPreference?: import('../types/domain').VideoDownloadPreference | null,
+    opts?: { rethrow?: boolean; silentToast?: boolean },
   ) => Promise<AssetRecord | null>;
   batchExtractLinkMedia: (
     assetIds: string[],
@@ -649,20 +638,27 @@ function computeLeavingAssetIds(
   return new Set();
 }
 
-function detachLiveVideoElementsForAssets(assetIds?: readonly string[]): void {
-  if (typeof document === 'undefined') return;
-  const targets =
-    assetIds && assetIds.length > 0
-      ? assetIds.map((id) => id.toLowerCase()).filter(Boolean)
-      : null;
+export function detachLiveVideoElementsForAssets(assetIds: readonly string[]): void {
+  if (typeof document === 'undefined' || assetIds.length === 0) return;
+  const targets = assetIds
+    .map((id) => id.trim().toLowerCase())
+    .filter(Boolean);
+  if (targets.length === 0) return;
   const videos = document.querySelectorAll<HTMLVideoElement>('video');
   for (const video of videos) {
     const src = (video.currentSrc || video.getAttribute('src') || '').toLowerCase();
     if (!src) continue;
-    const matchesTarget =
-      targets === null
-        ? src.includes('/original/')
-        : targets.some((id) => src.includes(`/original/${id}`) || src.includes(encodeURIComponent(id)));
+    const matchesTarget = targets.some((id) => {
+      const encoded = encodeURIComponent(id).toLowerCase();
+      return (
+        src.endsWith(`/original/${id}`) ||
+        src.includes(`/original/${id}?`) ||
+        src.includes(`/original/${id}#`) ||
+        src.endsWith(`/original/${encoded}`) ||
+        src.includes(`/original/${encoded}?`) ||
+        src.includes(`/original/${encoded}#`)
+      );
+    });
     if (!matchesTarget) continue;
     try {
       video.pause();
@@ -1268,7 +1264,14 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     return created;
   },
 
-  async extractSocialAttachment(postAsset, attachment, index, destination, videoPreference) {
+  async extractSocialAttachment(
+    postAsset,
+    attachment,
+    index,
+    destination,
+    videoPreference,
+    opts,
+  ) {
     const post = postAsset.richMetadata?.socialPost;
     if (!post || !attachment.url) return null;
     const isXiaohongshu = post.platform === 'xiaohongshu';
@@ -1328,6 +1331,11 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
 
     const initialCoordDest = useCoordinatorStore.getState().destination;
     const attachments = getEffectiveSocialAttachments(post);
+    const detachedExistingLocalVideo =
+      attachment.kind === 'video' && hasLocalVideoOriginal(postAsset);
+    if (detachedExistingLocalVideo) {
+      detachLiveVideoElementsForAssets([postAsset.id]);
+    }
     try {
       const result = videoPreference
         ? await getTransport().extractLinkMediaAttachment(
@@ -1343,15 +1351,20 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
             attachment.kind,
             attachments.length > 1 ? index : null,
           );
-      if (!result) return null;
+      if (!result) {
+        if (detachedExistingLocalVideo) get().bumpMediaRevision();
+        return null;
+      }
       if (result.id === postAsset.id) {
         // Video was downloaded and combined directly onto this source website/post asset.
         // Preserve the user's existing title/notes/tags without overwriting them.
         get().patchSingleAssetInMemory(result);
+        get().bumpMediaRevision();
         await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
         void useSyncAIStore.getState().refreshDownloadedVideoCache();
         return result;
       }
+      if (detachedExistingLocalVideo) get().bumpMediaRevision();
       await getTransport().updateAssets({
         assetIDs: [result.id],
         title: extractedTitle,
@@ -1361,10 +1374,14 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
       return { ...result, title: extractedTitle, notes: attributionNotes };
     } catch (err) {
-      useCoordinatorStore.getState().pushToast({
-        message: `提取${postNoun}媒体失败：${err instanceof Error ? err.message : String(err)}`,
-        tone: 'error',
-      });
+      if (detachedExistingLocalVideo) get().bumpMediaRevision();
+      if (!opts?.silentToast) {
+        useCoordinatorStore.getState().pushToast({
+          message: `提取${postNoun}媒体失败：${err instanceof Error ? err.message : String(err)}`,
+          tone: 'error',
+        });
+      }
+      if (opts?.rethrow) throw err;
       return null;
     }
   },
@@ -1374,10 +1391,22 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     return report.extractedAssets;
   },
 
-  async extractWebAttachment(webAsset, attachment, index, destination, videoPreference) {
+  async extractWebAttachment(
+    webAsset,
+    attachment,
+    index,
+    destination,
+    videoPreference,
+    opts,
+  ) {
     if (!attachment.url) return null;
     const initialCoordDest = useCoordinatorStore.getState().destination;
     const total = webAsset.richMetadata?.webPage?.attachments?.length ?? 1;
+    const detachedExistingLocalVideo =
+      attachment.kind === 'video' && hasLocalVideoOriginal(webAsset);
+    if (detachedExistingLocalVideo) {
+      detachLiveVideoElementsForAssets([webAsset.id]);
+    }
     try {
       const result = videoPreference
         ? await getTransport().extractLinkMediaAttachment(
@@ -1395,15 +1424,22 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
           );
       if (result && result.id === webAsset.id) {
         get().patchSingleAssetInMemory(result);
+        get().bumpMediaRevision();
+      } else if (detachedExistingLocalVideo) {
+        get().bumpMediaRevision();
       }
       await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
       void useSyncAIStore.getState().refreshDownloadedVideoCache();
       return result;
     } catch (err) {
-      useCoordinatorStore.getState().pushToast({
-        message: `提取网页媒体失败：${err instanceof Error ? err.message : String(err)}`,
-        tone: 'error',
-      });
+      if (detachedExistingLocalVideo) get().bumpMediaRevision();
+      if (!opts?.silentToast) {
+        useCoordinatorStore.getState().pushToast({
+          message: `提取网页媒体失败：${err instanceof Error ? err.message : String(err)}`,
+          tone: 'error',
+        });
+      }
+      if (opts?.rethrow) throw err;
       return null;
     }
   },
@@ -1424,16 +1460,31 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
 
   async releaseBookmarkLocalVideos(assetIds, destination, opts) {
     if (assetIds.length === 0) return null;
-    detachLiveVideoElementsForAssets(assetIds);
+    const allowPinned = opts?.allowPinned ?? true;
+    const state = get();
+    const byId = new Map<string, AssetRecord>();
+    for (const a of state.allAssets) byId.set(a.id, a);
+    for (const a of state.assets) byId.set(a.id, a);
+    const detachIds = assetIds.filter((id) => {
+      const rec = byId.get(id);
+      if (!rec) return true;
+      if (rec.mediaKind !== 'webBookmark') return false;
+      return allowPinned || !rec.pinnedOffline;
+    });
+    if (detachIds.length > 0) {
+      detachLiveVideoElementsForAssets(detachIds);
+    }
     const initialCoordDest = useCoordinatorStore.getState().destination;
     const targetDest = destination ?? initialCoordDest;
-    const allowPinned = opts?.allowPinned ?? true;
     try {
       const transport = getTransport();
       const report = await transport.releaseBookmarkLocalVideos(assetIds, allowPinned);
       const nextList = await transport.listDownloadedVideoCache().catch(() => undefined);
       useSyncAIStore.getState().applyCacheStatsSnapshot(report.cacheStats, nextList);
       await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, targetDest));
+      if (report.releasedAssetIds.length === 0 && detachIds.length > 0) {
+        get().bumpMediaRevision();
+      }
       if (!opts?.silentToast) {
         const count = report.releasedAssetIds.length;
         if (count > 0) {
@@ -1476,15 +1527,38 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   },
 
   async releaseAllDownloadedVideoCache(includePinned = false, destination) {
-    detachLiveVideoElementsForAssets();
+    const cachedVideoItems = useSyncAIStore.getState().downloadedVideoCache;
+    const targetIds = new Set<string>();
+    for (const item of cachedVideoItems) {
+      if (includePinned || !item.pinnedOffline) {
+        targetIds.add(item.assetId);
+      }
+    }
+    const libState = get();
+    for (const a of [...libState.allAssets, ...libState.assets]) {
+      if (
+        !a.isTrashed &&
+        a.mediaKind === 'webBookmark' &&
+        hasLocalVideoOriginal(a) &&
+        (includePinned || !a.pinnedOffline)
+      ) {
+        targetIds.add(a.id);
+      }
+    }
+    if (targetIds.size > 0) {
+      detachLiveVideoElementsForAssets([...targetIds]);
+    }
     const initialCoordDest = useCoordinatorStore.getState().destination;
     const targetDest = destination ?? initialCoordDest;
     try {
       const transport = getTransport();
       const report = await transport.releaseAllDownloadedVideoCache(includePinned);
-      const nextList = await transport.listDownloadedVideoCache().catch(() => []);
+      const nextList = await transport.listDownloadedVideoCache().catch(() => undefined);
       useSyncAIStore.getState().applyCacheStatsSnapshot(report.cacheStats, nextList);
       await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, targetDest));
+      if (report.releasedAssetIds.length === 0 && targetIds.size > 0) {
+        get().bumpMediaRevision();
+      }
       const count = report.releasedAssetIds.length;
       if (count > 0) {
         const mb =

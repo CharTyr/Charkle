@@ -1,78 +1,48 @@
 //! 8-kind media pipeline, EXIF/AI prompt metadata extractor, CIELAB color extraction,
 //! audio waveform analysis, native rich URL resolvers, LRU cache, and sample seeder.
 
-pub mod artwork;
-pub mod audio;
-pub mod color;
-pub mod dedup;
-pub mod douyin;
-pub mod eaglepack;
-pub mod metadata;
-pub mod pipeline;
-pub mod pureref;
-pub mod resolvers;
-pub mod video_auth;
-pub mod video_platform;
-pub mod video_tools;
-pub mod visual_fingerprint;
-pub mod xiaohongshu;
+pub use charkle_media::{
+    artwork, audio, color, dedup, document, douyin, eaglepack, metadata, pureref, resolvers,
+    video_auth, video_platform, video_tools, visual_fingerprint, xiaohongshu,
+};
 
-pub use artwork::MediaArtwork;
-pub use audio::{analyze_audio, AudioAnalysis, WAVEFORM_BARS};
-pub use color::ColorExtractor;
-pub use dedup::{
-    CachedDedupFingerprintEntry, ClassicalImageFingerprint, DeduplicationCleanupResult,
-    DeduplicationResolutionPlan, DeduplicationScanReport, DeduplicationScanScope,
-    DeduplicationSensitivity, DuplicateAssetCandidate, DuplicateDisposalMode, DuplicateGroup,
-    DuplicateMatchKind, IndexedMediaAsset, SmartDeduplicator,
+pub mod pipeline;
+
+pub use charkle_media::{
+    analyze_audio, build_http_cookie_header, build_verified_account_status, canonical_dedup_key,
+    compute_bounded_upstream_range, crop_png_region_to_jpeg, douyin_classification_tag,
+    extract_ffmpeg_zip_to_dir, fetch_or_cache_social_media, fetch_or_cache_xhs_media,
+    fetch_video_stream_chunk, find_ffmpeg_binary, find_js_runtime, find_yt_dlp_binary,
+    format_netscape_cookies_txt, has_authenticated_cookies, install_video_download_tools_windows,
+    normalize_video_stream_content_type, parse_bilibili_quality_options,
+    parse_youtube_innertube_quality_options, parse_yt_dlp_json_quality_options,
+    probe_video_download_toolchain, resolve_media_extension, select_windows_ffmpeg_asset,
+    select_windows_yt_dlp_asset, social_proxy_cache_key, sweep_stale_ephemeral_cookie_files,
+    validate_social_proxy_url, validate_xhs_proxy_url, verify_bilibili_session_account,
+    verify_bilibili_session_account_detailed, AudioAnalysis, BilibiliSessionVerifyOutcome,
+    CachedDedupFingerprintEntry, ClassicalImageFingerprint, ColorExtractor,
+    DeduplicationCleanupResult, DeduplicationResolutionPlan, DeduplicationScanReport,
+    DeduplicationScanScope, DeduplicationSensitivity, DouyinPostReference, DouyinPostResolver,
+    DouyinURLParser, DuplicateAssetCandidate, DuplicateDisposalMode, DuplicateGroup,
+    DuplicateMatchKind, EaglePackImporter, EphemeralCookieFile, ExtractedImageMetadata,
+    GitHubRepoReference, GitHubRepoResolver, GitHubRepoURLParser, ImageMetadataExtractor,
+    IndexedMediaAsset, LocalVisualDescriptor, MaterialPackageImportResult, MediaArtwork,
+    ParsedEagleAsset, ParsedEagleFolder, ParsedEaglePackage, ParsedWebHtml, PureRefAssetInput,
+    PureRefCodec, PureRefColor, PureRefExportReport, PureRefImageBlob, PureRefImageFormat,
+    PureRefImagePlacement, PureRefImportResult, PureRefScene, PureRefTextNote, ResolvedSocialPost,
+    ResolvedWebBookmark, SmartDeduplicator, SocialPostReference, SocialPostResolver,
+    SocialPostURLParser, StagingDirGuard, StoredVideoPlatformSession, VideoAuthPlatform,
+    VideoAuthVaultStore, VideoCookieEntry, VideoDirectStream, VideoDownloadPreference,
+    VideoDownloadProbeResult, VideoDownloadToolchainStatus, VideoEmbedPlayer,
+    VideoPlatformAccountStatus, VideoPlatformReference, VideoPlatformResolver,
+    VideoPlatformURLParser, VideoQualityOption, VideoStreamPlaybackPlan, VideoStreamProxyError,
+    VideoStreamProxyResponse, VideoToolInstallProgress, VideoToolsInstallResult,
+    WebBookmarkResolver, WebURLParser, XPostReference, XPostURLParser, XhsProxyError,
+    XhsProxyResponse, XiaohongshuNoteReference, XiaohongshuPostResolver, XiaohongshuURLParser,
+    DOUYIN_PHOTO_NOTE_TAG, DOUYIN_REFERER, DOUYIN_VIDEO_TAG, STREAM_ANDROID_YOUTUBE_UA,
+    STREAM_BROWSER_UA, STREAM_IOS_YOUTUBE_UA, WAVEFORM_BARS, XIAOHONGSHU_REFERER,
 };
-pub use douyin::{
-    douyin_classification_tag, DouyinPostReference, DouyinPostResolver, DouyinURLParser,
-    DOUYIN_PHOTO_NOTE_TAG, DOUYIN_REFERER, DOUYIN_VIDEO_TAG,
-};
-pub use eaglepack::{
-    EaglePackImporter, MaterialPackageImportResult, ParsedEagleAsset, ParsedEagleFolder,
-    ParsedEaglePackage, StagingDirGuard,
-};
-pub use metadata::{ExtractedImageMetadata, ImageMetadataExtractor};
 pub use pipeline::{
     FileDigests, MediaImportResult, MediaPipeline, OriginalEntry, SampleLibrarySeeder,
     MAX_CACHE_BUDGET_BYTES, MIN_CACHE_BUDGET_BYTES,
-};
-pub use pureref::{
-    PureRefAssetInput, PureRefCodec, PureRefColor, PureRefExportReport, PureRefImageBlob,
-    PureRefImageFormat, PureRefImagePlacement, PureRefImportResult, PureRefScene, PureRefTextNote,
-};
-pub use resolvers::{
-    canonical_dedup_key, fetch_or_cache_social_media, resolve_media_extension,
-    social_proxy_cache_key, validate_social_proxy_url, GitHubRepoReference, GitHubRepoResolver,
-    GitHubRepoURLParser, ParsedWebHtml, ResolvedSocialPost, ResolvedWebBookmark,
-    SocialPostReference, SocialPostResolver, SocialPostURLParser, WebBookmarkResolver,
-    WebURLParser, XPostReference, XPostURLParser,
-};
-pub use video_auth::{
-    build_http_cookie_header, build_verified_account_status, format_netscape_cookies_txt,
-    has_authenticated_cookies, verify_bilibili_session_account, EphemeralCookieFile,
-    StoredVideoPlatformSession, VideoAuthPlatform, VideoAuthVaultStore, VideoCookieEntry,
-    VideoPlatformAccountStatus,
-};
-pub use video_platform::{
-    compute_bounded_upstream_range, crop_png_region_to_jpeg, fetch_video_stream_chunk,
-    normalize_video_stream_content_type, parse_bilibili_quality_options,
-    parse_youtube_innertube_quality_options, parse_yt_dlp_json_quality_options, VideoDirectStream,
-    VideoDownloadPreference, VideoDownloadProbeResult, VideoEmbedPlayer, VideoPlatformReference,
-    VideoPlatformResolver, VideoPlatformURLParser, VideoQualityOption, VideoStreamPlaybackPlan,
-    VideoStreamProxyError, VideoStreamProxyResponse, STREAM_ANDROID_YOUTUBE_UA, STREAM_BROWSER_UA,
-    STREAM_IOS_YOUTUBE_UA,
-};
-pub use video_tools::{
-    extract_ffmpeg_zip_to_dir, find_ffmpeg_binary, find_js_runtime, find_yt_dlp_binary,
-    install_video_download_tools_windows, probe_video_download_toolchain,
-    select_windows_ffmpeg_asset, select_windows_yt_dlp_asset, VideoDownloadToolchainStatus,
-    VideoToolInstallProgress, VideoToolsInstallResult,
-};
-pub use visual_fingerprint::LocalVisualDescriptor;
-pub use xiaohongshu::{
-    fetch_or_cache_xhs_media, validate_xhs_proxy_url, XhsProxyError, XhsProxyResponse,
-    XiaohongshuNoteReference, XiaohongshuPostResolver, XiaohongshuURLParser, XIAOHONGSHU_REFERER,
 };

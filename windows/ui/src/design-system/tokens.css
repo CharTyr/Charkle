@@ -10,6 +10,12 @@
   --win-mica-tint: rgba(243, 243, 243, 0.16);
   --win-solid-base: #F3F3F3;
   --win-layer-default: rgba(255, 255, 255, 0.72);
+  --win-workspace-rail: var(--win-solid-base);
+  --win-workspace-top: var(--win-solid-base);
+  --win-workspace-mica-rail: var(--win-mica-tint);
+  --win-workspace-mica-top: var(--win-mica-tint);
+  --win-workspace-nav-selected: var(--win-subtle-active);
+  --win-workspace-search: var(--win-control-fill);
 
   /* Gallery-First Neutral Surfaces (DESIGN.md §2.1 & Fluent 2 §4.1) */
   --bg-gallery: #F6F6F5;
@@ -169,6 +175,12 @@
   --win-mica-tint: rgba(24, 25, 29, 0.24);
   --win-solid-base: #1C1D21;
   --win-layer-default: rgba(42, 44, 50, 0.42);
+  --win-workspace-rail: #102322;
+  --win-workspace-top: #142C2B;
+  --win-workspace-mica-rail: rgb(16 35 34 / 90%);
+  --win-workspace-mica-top: rgb(20 44 43 / 90%);
+  --win-workspace-nav-selected: #274441;
+  --win-workspace-search: #274441;
 
   --bg-gallery: #141517;
   --bg-elevated: #24262C;
@@ -354,14 +366,21 @@ textarea {
 /* =========================================================================
    Windows 11 Mica Alt Shell & Elevated Layer Surface (§3 & §4.1)
    ========================================================================= */
-.charkle-mica-chrome,
-.charkle-sidebar-surface {
-  background-color: var(--win-solid-base);
+.charkle-mica-chrome {
+  background-color: var(--win-workspace-top);
 }
 
-:root[data-backdrop="mica"] .charkle-mica-chrome,
+.charkle-sidebar-surface,
+.charkle-workspace-status {
+  background-color: var(--win-workspace-rail);
+}
+
+:root[data-backdrop="mica"] .charkle-mica-chrome {
+  background-color: var(--win-workspace-mica-top);
+}
+
 :root[data-backdrop="mica"] .charkle-sidebar-surface {
-  background-color: var(--win-mica-tint);
+  background-color: var(--win-workspace-mica-rail);
 }
 
 :root[data-backdrop="mica"] .charkle-mica-titlebar {
@@ -488,11 +507,12 @@ textarea {
    backdrop-filter and presents crisp opaque neutral surfaces.
    ========================================================================= */
 @media (prefers-reduced-transparency: reduce) {
-  .charkle-mica-chrome,
-  .charkle-sidebar-surface,
-  :root[data-backdrop="mica"] .charkle-mica-chrome,
+  :root[data-backdrop="mica"] .charkle-mica-chrome {
+    background-color: var(--win-workspace-top);
+  }
+
   :root[data-backdrop="mica"] .charkle-sidebar-surface {
-    background-color: var(--win-solid-base);
+    background-color: var(--win-workspace-rail);
   }
 
   .win-acrylic {
@@ -527,11 +547,6 @@ textarea {
       0 12px 32px rgba(0, 0, 0, 0.48),
       0 0 0 1px rgba(255, 255, 255, 0.16);
   }
-}
-
-:root[data-backdrop="solidFallback"] .charkle-mica-chrome,
-:root[data-backdrop="solidFallback"] .charkle-sidebar-surface {
-  background-color: var(--win-solid-base);
 }
 
 :root[data-backdrop="solidFallback"] .win-acrylic {

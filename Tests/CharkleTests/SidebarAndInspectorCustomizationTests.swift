@@ -120,5 +120,14 @@ struct SidebarAndInspectorCustomizationTests {
         // DESIGN.md synchronized
         #expect(designDoc.contains("详细信息"))
         #expect(designDoc.contains("⌃Tab"))
+        #expect(designDoc.contains("低焦虑收件箱计数"))
+
+        // Calm Inbox counts: zero unread-style solid accent bubbles or persistent notification dots
+        let iosTabBar = try readSource("ios/CharkleMobile/Views/LiquidGlassMorphingTabBar.swift")
+        let iosSidebar = try readSource("ios/CharkleMobile/Views/SidebarNavigationView.swift")
+        #expect(!macSidebar.contains("emphasizeBadge"))
+        #expect(!macSidebar.contains("showDot:"))
+        #expect(!iosTabBar.contains("store.inboxCount"))
+        #expect(!iosSidebar.contains("background(MobileTheme.accent(for: colorScheme), in: Capsule())"))
     }
 }
