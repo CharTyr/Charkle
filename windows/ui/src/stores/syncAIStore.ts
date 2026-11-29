@@ -652,17 +652,22 @@ export const useSyncAIStore = create<SyncAIState>((set, get) => ({
         getTransport().syncStatus(),
         getTransport().cacheStats(),
       ]);
-      const msg = `同步完成 · 上传 ${report.uploadedOps} / 拉取 ${report.downloadedOps} / 新发现 ${report.discoveredRemoteAssets} 项`;
+      const failedNames = report.failedBackendNames ?? [];
+      const isPartial = Boolean(report.isPartialSuccess || failedNames.length > 0);
+      const msg = isPartial
+        ? `部分同步失败（${failedNames.join('、') || '部分后端'}） · 上传 ${report.uploadedOps} / 拉取 ${report.downloadedOps}`
+        : `同步完成 · 上传 ${report.uploadedOps} / 拉取 ${report.downloadedOps} / 新发现 ${report.discoveredRemoteAssets} 项`;
       set({
         syncStatus,
         cacheStats,
         lastSyncReport: report,
         syncing: false,
         statusMessage: msg,
+        errorMessage: isPartial ? msg : null,
       });
       useCoordinatorStore.getState().pushToast({
         message: msg,
-        tone: 'success',
+        tone: isPartial ? 'error' : 'success',
       });
       return report;
     } catch (err) {

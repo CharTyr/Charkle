@@ -4,7 +4,7 @@
 //! `Sources/CharkleCore/Sync/SyncOperations.swift` 1:1 with schema `user_version = 2`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::{DateTime, TimeZone, Utc};
@@ -18,8 +18,9 @@ use uuid::Uuid;
 use crate::db::search_text;
 use crate::error::{CoreError, CoreResult};
 use crate::models::core::{
-    AssetBatchPatch, AssetRecord, FilterCriteria, FolderAssignment, FolderRecord, LabColor,
-    QuickJumpKind, QuickJumpMatch, SmartFolderRecord, SortOrder, TagCount,
+    AssetBatchPatch, AssetRecord, AssetRichMetadata, FilterCriteria, FolderAssignment,
+    FolderRecord, LabColor, MediaKind, QuickJumpKind, QuickJumpMatch, SmartFolderRecord, SortOrder,
+    TagCount,
 };
 use crate::models::media::{cosine_similarity, AssetVector, EmbeddingPrecision};
 use crate::models::moodboard::{BoardNodeKind, MoodboardDocument};
@@ -1977,6 +1978,10 @@ impl LibraryDatabase {
 
     pub fn touch_original(&self, id: Uuid, now: DateTime<Utc>) -> CoreResult<()> {
         let conn = self.lock_conn()?;
+        Self::touch_original_conn(&conn, id, now)
+    }
+
+    fn touch_original_conn(conn: &Connection, id: Uuid, now: DateTime<Utc>) -> CoreResult<()> {
         let ts = now.timestamp_millis() as f64 / 1000.0;
         conn.execute(
             "INSERT OR REPLACE INTO original_cache VALUES (?1, ?2)",
@@ -2281,11 +2286,228 @@ impl LibraryDatabase {
         if !delta.is_empty() {
             Self::record_conn(conn, SyncOperationChange::Asset(delta), project_location)?;
         }
-        let mut saved = Self::asset_by_id_conn(conn, value.id)?.unwrap_or_else(|| value.clone());
+        let saved = Self::asset_by_id_conn(conn, value.id)?.unwrap_or_else(|| value.clone());
+        let mut saved = saved;
         saved.is_local_original_cached = value.is_local_original_cached;
         saved.drive_file_id = value.drive_file_id.clone();
         Self::put_asset_conn(conn, &saved)?;
         Ok(saved)
+    }
+
+    /// Atomically persists a downloaded/refreshed remote original inside a single SQLite
+    /// transaction. Re-reads the latest committed row after async I/O and overlays ONLY
+    /// original-refresh-owned technical fields plus non-destructive `AssetRichMetadata::merge_refreshed`,
+    /// preserving concurrent user edits (`notes`, `tags`, `rating`, `videoClipAnnotations`,
+    /// `versionStack`, `document.diffSummary`, `extraFields`, `sourceURL`, `ocrText`, `pinnedOffline`,
+    /// `isTrashed`) and never clobbering `MediaKind::WebBookmark` identity.
+    pub fn persist_remote_media_tx<F>(
+        &self,
+        rendered: &AssetRecord,
+        matching: Option<&AssetRecord>,
+        sync_thumbnails: bool,
+        install_original: F,
+    ) -> CoreResult<Option<AssetRecord>>
+    where
+        F: FnOnce(&AssetRecord) -> CoreResult<bool>,
+    {
+        self.with_transaction(|conn| {
+            if Self::is_tombstoned_conn(conn, "asset", rendered.id)? {
+                return Ok(None);
+            }
+            let mut result = if let Some(current) = Self::asset_by_id_conn(conn, rendered.id)? {
+                if let Some(matched) = matching {
+                    if current.drive_file_id != matched.drive_file_id {
+                        return Ok(None);
+                    }
+                }
+                let mut merged = current.clone();
+                merged.drive_file_id = rendered.drive_file_id.clone();
+                merged.content_hash = rendered.content_hash.clone();
+                merged.file_size_bytes = rendered.file_size_bytes;
+                merged.mime_type = rendered.mime_type.clone();
+                merged.pixel_width = rendered.pixel_width;
+                merged.pixel_height = rendered.pixel_height;
+                if rendered.duration_seconds.is_some() {
+                    merged.duration_seconds = rendered.duration_seconds;
+                }
+                if !rendered.waveform_peaks.is_empty() {
+                    merged.waveform_peaks = rendered.waveform_peaks.clone();
+                }
+                if current.media_kind != MediaKind::WebBookmark {
+                    merged.media_kind = rendered.media_kind;
+                }
+                if !rendered.dominant_colors.is_empty() {
+                    merged.dominant_colors = rendered.dominant_colors.clone();
+                }
+                if matching.is_none_or(|m| current.title == m.title) {
+                    merged.title = rendered.title.clone();
+                }
+                if matching.is_none_or(|m| current.file_name == m.file_name) {
+                    merged.file_name = rendered.file_name.clone();
+                }
+                if !current.is_trashed && matching.is_none_or(|m| current.folder_id == m.folder_id)
+                {
+                    merged.folder_id = rendered.folder_id;
+                }
+                if let Some(ref incoming_meta) = rendered.rich_metadata {
+                    merged.rich_metadata = Some(AssetRichMetadata::merge_refreshed(
+                        current.rich_metadata.as_ref(),
+                        incoming_meta,
+                    ));
+                }
+                if merged.ocr_text.is_none() {
+                    merged.ocr_text = rendered.ocr_text.clone();
+                }
+                merged
+            } else {
+                rendered.clone()
+            };
+
+            if install_original(&result)? {
+                result.is_local_original_cached = true;
+            }
+            let saved = Self::save_asset_locally_conn(conn, &result, false)?;
+            if saved.is_local_original_cached {
+                Self::touch_original_conn(conn, saved.id, Utc::now())?;
+            }
+            if sync_thumbnails {
+                Self::mark_projection_conn(conn, "thumbnails", saved.id)?;
+            }
+            Ok(Some(saved))
+        })
+    }
+
+    /// Atomically installs a downloaded remote original and marks `is_local_original_cached = true`
+    /// on the latest committed `AssetRecord` inside a single SQLite transaction.
+    pub fn install_downloaded_original_tx<F>(
+        &self,
+        asset_id: Uuid,
+        remote_id: &str,
+        has_override: bool,
+        install_fn: F,
+    ) -> CoreResult<PathBuf>
+    where
+        F: FnOnce(&AssetRecord) -> CoreResult<PathBuf>,
+    {
+        self.with_transaction(|conn| {
+            let mut current = Self::asset_by_id_conn(conn, asset_id)?
+                .ok_or_else(|| CoreError::NotFound(format_swift_uuid(&asset_id)))?;
+            if !has_override && current.drive_file_id.as_deref() != Some(remote_id) {
+                return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
+            }
+            let path = install_fn(&current)?;
+            current.is_local_original_cached = true;
+            Self::put_asset_conn(conn, &current)?;
+            Self::touch_original_conn(conn, asset_id, Utc::now())?;
+            Ok(path)
+        })
+    }
+
+    /// Atomically binds an uploaded remote file to its local asset inside one SQLite transaction.
+    /// If the asset was permanently deleted in-flight, records a remote deletion marker and
+    /// `DeleteAsset` op and returns `true` so the caller trashes the uploaded remote file.
+    pub fn bind_uploaded_asset_tx(
+        &self,
+        asset_id: Uuid,
+        expected_file_name: &str,
+        uploaded_id: &str,
+        uploaded_name: &str,
+    ) -> CoreResult<bool> {
+        self.with_transaction(|conn| {
+            let Some(mut current) = Self::asset_by_id_conn(conn, asset_id)? else {
+                Self::set_state_conn(conn, &format!("deleted.drive.{uploaded_id}"), Some(&true))?;
+                Self::record_conn(
+                    conn,
+                    SyncOperationChange::DeleteAsset {
+                        id: asset_id,
+                        drive_id: Some(uploaded_id.to_string()),
+                    },
+                    true,
+                )?;
+                return Ok(true);
+            };
+            current.drive_file_id = Some(uploaded_id.to_string());
+            if current.file_name == expected_file_name {
+                current.file_name = uploaded_name.to_string();
+            }
+            let _ = Self::save_asset_locally_conn(conn, &current, false)?;
+            Ok(false)
+        })
+    }
+
+    /// Atomically persists a resolved remote folder ID and, when a path-based folder was renamed
+    /// or moved, rewrites all descendant `folders.drive_folder_id` and `assets.drive_file_id`
+    /// under `old_prefix/` to `new_prefix/`.
+    pub fn update_resolved_folder_and_descendants_tx(
+        &self,
+        folder_id: Uuid,
+        new_remote_id: &str,
+        renamed_prefix: Option<(&str, &str)>,
+    ) -> CoreResult<()> {
+        self.with_transaction(|conn| {
+            if let Some(mut current) = Self::folder_by_id_conn(conn, folder_id)? {
+                if current.drive_folder_id.as_deref() != Some(new_remote_id) {
+                    current.drive_folder_id = Some(new_remote_id.to_string());
+                    if !new_remote_id.starts_with("mounted-") {
+                        Self::record_conn(
+                            conn,
+                            SyncOperationChange::Folder(current.clone()),
+                            false,
+                        )?;
+                    }
+                    Self::put_folder_conn(conn, &current)?;
+                }
+            }
+            if let Some((old_prefix, new_prefix)) = renamed_prefix {
+                let old_slash = format!("{}/", old_prefix.trim_end_matches('/'));
+                let new_slash = format!("{}/", new_prefix.trim_end_matches('/'));
+                for mut descendant in Self::fetch_folders_conn(conn)? {
+                    if descendant.id == folder_id {
+                        continue;
+                    }
+                    let Some(existing_id) = descendant.drive_folder_id.as_deref() else {
+                        continue;
+                    };
+                    let Some(rest) = existing_id.strip_prefix(&old_slash) else {
+                        continue;
+                    };
+                    let rewritten = format!("{new_slash}{rest}");
+                    descendant.drive_folder_id = Some(rewritten.clone());
+                    if !rewritten.starts_with("mounted-") {
+                        Self::record_conn(
+                            conn,
+                            SyncOperationChange::Folder(descendant.clone()),
+                            false,
+                        )?;
+                    }
+                    Self::put_folder_conn(conn, &descendant)?;
+                }
+                let all_assets = Self::fetch_assets_conn(
+                    conn,
+                    &FilterCriteria {
+                        include_trashed: true,
+                        ..FilterCriteria::default()
+                    },
+                    None,
+                )?;
+                for mut child in all_assets {
+                    let Some(existing_id) = child.drive_file_id.as_deref() else {
+                        continue;
+                    };
+                    let Some(rest) = existing_id.strip_prefix(&old_slash) else {
+                        continue;
+                    };
+                    let rewritten = format!("{new_slash}{rest}");
+                    child.drive_file_id = Some(rewritten.clone());
+                    if rewritten.starts_with("mounted-") {
+                        Self::put_asset_conn(conn, &child)?;
+                    } else if !Self::is_tombstoned_conn(conn, "asset", child.id)? {
+                        let _ = Self::save_asset_locally_conn(conn, &child, false)?;
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Applies an `AssetBatchPatch` atomically across all deduplicated assets inside a single
@@ -2898,6 +3120,23 @@ impl LibraryDatabase {
                             true,
                         )?;
                     }
+                }
+            }
+
+            // Clear stale old-backend remote IDs on trashed assets too so restoring from Trash
+            // after migration never attempts to fetch an ID belonging to the retired backend.
+            let trashed_assets = Self::fetch_assets_conn(
+                conn,
+                &FilterCriteria {
+                    only_trashed: true,
+                    ..FilterCriteria::default()
+                },
+                None,
+            )?;
+            for mut trashed in trashed_assets {
+                if trashed.drive_file_id.is_some() {
+                    trashed.drive_file_id = None;
+                    Self::put_asset_conn(conn, &trashed)?;
                 }
             }
 

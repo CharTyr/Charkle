@@ -1234,7 +1234,11 @@ export interface SyncReport {
   discoveredAssetIDs: string[];
   updatedBoards: number;
   reconciledRenames: number;
+  downloadedThumbnails?: number;
   durationSeconds: number;
+  backendStatuses?: SyncBackendStatus[];
+  failedBackendNames?: string[];
+  isPartialSuccess?: boolean;
 }
 
 export interface CacheStats {

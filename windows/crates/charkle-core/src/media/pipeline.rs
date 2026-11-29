@@ -1534,6 +1534,29 @@ impl MediaPipeline {
         mut asset: AssetRecord,
         file: &Path,
     ) -> CoreResult<AssetRecord> {
+        if asset.media_kind == MediaKind::WebBookmark && asset.has_attached_video_file() {
+            // Preserve bookmark identity, title, excerpt, and custom cover when refreshing
+            // an in-place attached video original; only generate a video frame poster if missing.
+            if self
+                .thumbnail_url(asset.id, ThumbnailTier::Grid520)
+                .is_none()
+            {
+                if let Some(poster) = self.try_shell_thumbnail(file, 1400).await {
+                    self.write_custom_poster(&poster, &mut asset)?;
+                }
+            }
+            return Ok(asset);
+        }
+        if asset.media_kind == MediaKind::WebBookmark
+            && asset.source_url.is_some()
+            && self
+                .thumbnail_url(asset.id, ThumbnailTier::Grid520)
+                .is_some()
+        {
+            // Preserve existing bookmark cover & rich metadata when a released bookmark stub
+            // syncs across devices without triggering a network webpage re-fetch.
+            return Ok(asset);
+        }
         let preferred = asset.title.clone();
         self.render_and_write_thumbnails(file, &mut asset, Some(&preferred), None)
             .await?;
@@ -1875,7 +1898,9 @@ impl MediaPipeline {
                 if bookmark_video_ids.contains(&entry.id) {
                     if let Some(mut asset) = db.asset(entry.id)? {
                         if let Ok(freed) = self.revert_bookmark_video_original_to_stub(&mut asset) {
-                            asset.drive_file_id = None;
+                            // Keep existing `drive_file_id` intact so cloud sync replaces the
+                            // single remote video file in-place with the lightweight stub instead
+                            // of leaving an orphaned remote `.mp4` that respawns as a duplicate.
                             if let Err(err) = db.save_asset_locally(&asset, true) {
                                 tracing::warn!(
                                     asset_id = %entry.id,

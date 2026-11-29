@@ -212,12 +212,16 @@ impl FigmaBridgeExporter {
                     let archived_info = if let Some(existing) = archived_originals.get(asset_id) {
                         existing.clone()
                     } else {
-                        let raw_ext = asset
-                            .and_then(|a| Path::new(&a.file_name).extension())
-                            .or_else(|| source_path.extension())
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
+                        let raw_ext = if original_path.is_none() {
+                            "jpg".to_string()
+                        } else {
+                            asset
+                                .and_then(|a| Path::new(&a.file_name).extension())
+                                .or_else(|| source_path.extension())
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                        };
                         let safe_ext: String = raw_ext
                             .chars()
                             .filter(|c| c.is_ascii_alphanumeric())
@@ -230,8 +234,9 @@ impl FigmaBridgeExporter {
                         };
                         let rel_path = format!("originals/{file_name}");
                         let digest = sha256_hex(&file_data);
-                        let is_gif = safe_ext == "gif"
-                            || asset.is_some_and(|a| a.media_kind == MediaKind::AnimatedImage);
+                        let is_gif = original_path.is_some()
+                            && (safe_ext == "gif"
+                                || asset.is_some_and(|a| a.media_kind == MediaKind::AnimatedImage));
                         originals.push(json!({
                             "id": asset_uuid_str,
                             "name": asset.map(|a| a.file_name.as_str()).unwrap_or(&file_name),
@@ -486,7 +491,7 @@ impl FigmaBridgeExporter {
                 if !exported_ids.contains(&from_id) || !exported_ids.contains(&to_id) {
                     continue;
                 }
-                connector_jsons.push(json!({
+                let mut conn_obj = json!({
                     "id": format_swift_uuid(&conn.id),
                     "fromNodeID": from_id,
                     "fromAnchor": serde_json::to_value(conn.from_anchor).unwrap_or(json!("auto")),
@@ -496,18 +501,55 @@ impl FigmaBridgeExporter {
                     "colorHex": conn.color_hex,
                     "dashed": conn.dashed,
                     "label": conn.label.as_deref().unwrap_or("")
-                }));
+                });
+                if let Some(obj) = conn_obj.as_object_mut() {
+                    if let Some(pt) = conn
+                        .from_normalized_point
+                        .filter(|p| p.x.is_finite() && p.y.is_finite())
+                    {
+                        obj.insert(
+                            "fromNormalizedPoint".to_string(),
+                            json!({ "x": pt.x, "y": pt.y }),
+                        );
+                    }
+                    if let Some(pt) = conn
+                        .to_normalized_point
+                        .filter(|p| p.x.is_finite() && p.y.is_finite())
+                    {
+                        obj.insert(
+                            "toNormalizedPoint".to_string(),
+                            json!({ "x": pt.x, "y": pt.y }),
+                        );
+                    }
+                }
+                connector_jsons.push(conn_obj);
             }
             for stroke in &document.ink_strokes {
-                if stroke.points.len() < 2 {
+                let finite_points: Vec<Value> = stroke
+                    .points
+                    .iter()
+                    .filter(|p| p.x.is_finite() && p.y.is_finite())
+                    .map(|p| json!({ "x": p.x, "y": p.y }))
+                    .collect();
+                if finite_points.len() < 2 {
                     continue;
                 }
+                let safe_line_width = if stroke.line_width.is_finite() && stroke.line_width > 0.0 {
+                    stroke.line_width
+                } else {
+                    2.0
+                };
+                let safe_opacity = if stroke.opacity.is_finite() {
+                    stroke.opacity.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
                 stroke_jsons.push(json!({
                     "id": format_swift_uuid(&stroke.id),
-                    "points": stroke.points.iter().map(|p| json!({ "x": p.x, "y": p.y })).collect::<Vec<_>>(),
+                    "points": finite_points,
                     "colorHex": stroke.color_hex,
-                    "lineWidth": stroke.line_width,
-                    "opacity": stroke.opacity
+                    "lineWidth": safe_line_width,
+                    "opacity": safe_opacity
                 }));
             }
         }

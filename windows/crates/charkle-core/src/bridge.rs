@@ -954,12 +954,18 @@ async fn route_request(
 
     // 2. Pure MCP v2 Streamable HTTP endpoint (`POST /api/v1/mcp`)
     if path == "/api/v1/mcp" {
-        return handle_http_mcp_request(&req, bound_port, mcp_service, download_tickets).await;
+        let mut resp =
+            handle_http_mcp_request(&req, bound_port, mcp_service, download_tickets).await;
+        resp.headers.extend(cors_headers);
+        return resp;
     }
 
     // 3. Short-lived signed asset download endpoint (`GET /api/v1/mcp/download/<ticket>`)
     if let Some(ticket) = path.strip_prefix("/api/v1/mcp/download/") {
-        return handle_http_mcp_download(&req, ticket, engine, mcp_service, download_tickets);
+        let mut resp =
+            handle_http_mcp_download(&req, ticket, engine, mcp_service, download_tickets);
+        resp.headers.extend(cors_headers);
+        return resp;
     }
 
     // Security red line: EVERY browser-extension route (including `/api/v1/auth/local-pair`)
@@ -1178,10 +1184,23 @@ async fn handle_http_mcp_request(
         );
     };
 
+    let scheme_for_urls = req
+        .header("x-forwarded-proto")
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "http".to_string());
     let host_for_urls = req
-        .header("host")
+        .header("x-forwarded-host")
+        .and_then(|v| v.split(',').next())
         .map(str::trim)
         .filter(|h| is_safe_host_header(h))
+        .or_else(|| {
+            req.header("host")
+                .map(str::trim)
+                .filter(|h| is_safe_host_header(h))
+        })
         .map(str::to_string)
         .unwrap_or_else(|| format!("127.0.0.1:{bound_port}"));
 
@@ -1215,7 +1234,7 @@ async fn handle_http_mcp_request(
             },
         );
         Some(format!(
-            "http://{host_for_urls}/api/v1/mcp/download/{ticket}"
+            "{scheme_for_urls}://{host_for_urls}/api/v1/mcp/download/{ticket}"
         ))
     });
 
@@ -4546,6 +4565,43 @@ mod tests {
         );
         let dl_bytes = dl_res.bytes().await.unwrap();
         assert!(!dl_bytes.is_empty());
+
+        // 6b. Reverse-proxy X-Forwarded-Proto/Host mints https download URL + returns CORS headers
+        let proxy_res = client
+            .post(format!("{base}/api/v1/mcp"))
+            .header("Authorization", format!("Bearer {ro_plain}"))
+            .header("Origin", "https://agent.example.com")
+            .header("X-Forwarded-Proto", "https")
+            .header("X-Forwarded-Host", "charkle.example.com")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 55,
+                "method": "tools/call",
+                "params": {
+                    "name": "inspect_assets",
+                    "arguments": { "asset_ids": [asset_id], "include_download_url": true }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(proxy_res.status(), 200);
+        assert!(
+            proxy_res
+                .headers()
+                .contains_key("access-control-allow-methods"),
+            "Streamable HTTP MCP responses must include CORS headers"
+        );
+        let proxy_json: Value = proxy_res.json().await.unwrap();
+        let proxy_text = proxy_json["result"]["content"][0]["text"].as_str().unwrap();
+        let proxy_payload: Value = serde_json::from_str(proxy_text).unwrap();
+        let proxy_dl = proxy_payload["assets"][0]["downloadURL"]
+            .as_str()
+            .expect("downloadURL expected");
+        assert!(
+            proxy_dl.starts_with("https://charkle.example.com/api/v1/mcp/download/"),
+            "expected forwarded https host in downloadURL, got {proxy_dl}"
+        );
 
         // 7. JSON-RPC notification -> 204 No Content
         let notif_res = client

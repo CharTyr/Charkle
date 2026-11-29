@@ -212,4 +212,25 @@ describe('Charkle v1.4.0 Multi-Backend Sync & iCloud Drive UI', () => {
       expect(useSyncAIStore.getState().lastMigrationReport?.targetMode).toBe('iCloudDrive');
     });
   });
+
+  it('surfaces partial multi-backend sync failure warning instead of success toast', async () => {
+    const origSyncNow = mock.syncNow.bind(mock);
+    mock.syncNow = async () => {
+      const base = await origSyncNow();
+      return {
+        ...base,
+        uploadedOps: 2,
+        downloadedOps: 1,
+        isPartialSuccess: true,
+        failedBackendNames: ['WebDAV 备份'],
+      };
+    };
+
+    const report = await useSyncAIStore.getState().syncNow();
+    expect(report?.isPartialSuccess).toBe(true);
+    expect(useSyncAIStore.getState().errorMessage).toContain('WebDAV 备份');
+    const toasts = useCoordinatorStore.getState().toasts;
+    expect(toasts.at(-1)?.tone).toBe('error');
+    expect(toasts.at(-1)?.message).toContain('WebDAV 备份');
+  });
 });

@@ -52,11 +52,7 @@ impl FsTransportCore {
         if clean.is_empty() {
             return DRIVE_ROOT_ID.to_string();
         }
-        if self.mounted_mode {
-            format!("{MOUNTED_PATH_ID_PREFIX}{clean}")
-        } else {
-            clean.to_string()
-        }
+        format!("{MOUNTED_PATH_ID_PREFIX}{clean}")
     }
 
     fn strip_prefix<'a>(&self, id: &'a str) -> &'a str {
@@ -263,8 +259,16 @@ impl DriveTransport for LocalFolderTransport {
         true
     }
 
+    fn uses_mounted_path_ids(&self) -> bool {
+        true
+    }
+
     fn accepts_remote_id(&self, id: &str) -> bool {
-        !id.is_empty() && !id.starts_with("mounted-") && !id.starts_with("icloud-path:")
+        // Accept both canonical `mounted-path:<rel>` (matching macOS `MountedVolumeTransport`
+        // used for `localOnly` shared folders) and legacy unprefixed Windows `<rel>` IDs.
+        !id.is_empty()
+            && !id.starts_with("icloud-path:")
+            && (!id.starts_with("mounted-") || id.starts_with(MOUNTED_PATH_ID_PREFIX))
     }
 
     async fn account_info(&self) -> CoreResult<DriveAccountInfo> {

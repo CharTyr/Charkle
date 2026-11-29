@@ -364,9 +364,10 @@ async fn attach_video_file_to_bookmark_combines_video_with_source_website_in_pla
     assert_eq!(combined.mime_type, "video/mp4");
     assert_eq!(combined.file_size_bytes, fake_mp4_bytes.len() as i64);
     assert!(combined.has_local_video_original());
-    assert!(
-        combined.drive_file_id.is_none(),
-        "stale remote .md stub drive_file_id must reset so real MP4 uploads on next sync"
+    assert_eq!(
+        combined.drive_file_id.as_deref(),
+        Some("drive-md-stub-123"),
+        "existing remote drive_file_id must stay intact so DriveSyncEngine replaces the remote stub in-place without leaving an orphan"
     );
     assert!(
         !old_stub_path.exists(),

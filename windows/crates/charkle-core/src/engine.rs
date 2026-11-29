@@ -3761,33 +3761,12 @@ impl LiveCharkleEngine {
             .cache_stats_and_evict(&self.db, false, &HashSet::new(), None)
     }
 
-    fn cleanup_secondary_remote_bindings_for_asset(&self, asset_id: Uuid) {
-        let asset_id_str = format_swift_uuid(&asset_id);
-        for profile in self.sync_config().backends {
-            if profile.is_primary {
-                continue;
-            }
-            let key = crate::sync::DriveSyncEngine::active_secondary_remote_assets_key(
-                &self.db, profile.id,
-            );
-            if let Ok(Some(mut map)) = self
-                .db
-                .state::<HashMap<String, crate::models::sync::SecondaryAssetBinding>>(&key)
-            {
-                if map.remove(&asset_id_str).is_some() {
-                    let _ = self.db.set_state(&key, Some(&map));
-                }
-            }
-        }
-    }
-
     pub fn set_cache_budget_bytes(&self, bytes: i64) -> CoreResult<i64> {
         let clamped = MediaPipeline::set_cache_budget_bytes(&self.db, bytes)?;
         let (_, reverted_ids, evicted_other) =
             self.media
                 .cache_stats_and_evict_with_report(&self.db, true, &HashSet::new(), None)?;
         for &id in &reverted_ids {
-            self.cleanup_secondary_remote_bindings_for_asset(id);
             self.invalidate_dedup_fingerprint(id);
         }
         if !reverted_ids.is_empty() || evicted_other > 0 {
@@ -3804,7 +3783,6 @@ impl LiveCharkleEngine {
             Some(0),
         )?;
         for &id in &reverted_ids {
-            self.cleanup_secondary_remote_bindings_for_asset(id);
             self.invalidate_dedup_fingerprint(id);
         }
         if !reverted_ids.is_empty() || evicted_other > 0 {
@@ -3896,11 +3874,8 @@ impl LiveCharkleEngine {
             .media
             .revert_bookmark_video_original_to_stub(&mut asset)?;
 
-        // Clear stale remote `.mp4` binding so cloud sync treats the asset as a lightweight
-        // bookmark stub again rather than re-downloading the video file.
-        asset.drive_file_id = None;
-        self.cleanup_secondary_remote_bindings_for_asset(asset.id);
-
+        // Keep `drive_file_id` and secondary bindings intact so cloud sync replaces the single
+        // remote `.mp4` in-place with the lightweight stub instead of leaving an orphaned video.
         let saved = self.db.save_asset_locally(&asset, true)?;
         self.invalidate_dedup_fingerprint(saved.id);
         self.emit(EngineEvent::AssetEnriched(saved.id));
@@ -4368,6 +4343,7 @@ impl LiveCharkleEngine {
                     defer_op_pruning,
                     defer_projection_clearing,
                     progress_prefix,
+                    ..SyncExecutionOptions::default()
                 },
             )
             .await
@@ -4470,6 +4446,7 @@ impl LiveCharkleEngine {
         }
 
         let is_multi = enabled.len() > 1;
+        let previous_last_synced_at = self.sync.status().await.last_synced_at;
         // In multi-backend mode, snapshot dirty projection versions before syncing so primary
         // backend does not clear shared markers before secondary backends upload the same updates.
         let initial_boards_dirty: std::collections::BTreeMap<String, String> = if is_multi {
@@ -4647,23 +4624,54 @@ impl LiveCharkleEngine {
             }
         }
 
-        let partial_err = first_error.as_ref().map(ToString::to_string);
+        let failed_names: Vec<String> = statuses
+            .iter()
+            .filter(|s| s.last_error.is_some())
+            .map(|s| s.name.clone())
+            .collect();
+        let is_partial = !failed_names.is_empty();
+        let partial_summary = if is_partial {
+            let summary = format!("部分同步后端失败：{}", failed_names.join("、"));
+            match first_error.as_ref() {
+                Some(err) => Some(format!("{summary}（{err}）")),
+                None => Some(summary),
+            }
+        } else {
+            None
+        };
+        aggregated.backend_statuses = statuses.clone();
+        aggregated.failed_backend_names = failed_names;
+        aggregated.is_partial_success = is_partial;
+
+        if is_partial {
+            // Never advance global `last_synced_at` when any enabled backend failed.
+            self.sync
+                .restore_last_synced_at(previous_last_synced_at)
+                .await;
+        }
         self.sync
             .update_backend_statuses(
                 statuses,
                 Some(config.primary_backend().mode),
-                Some(SyncPhase::Idle),
+                Some(if is_partial {
+                    SyncPhase::Error(partial_summary.clone().unwrap_or_default())
+                } else {
+                    SyncPhase::Idle
+                }),
+                Some(partial_summary.clone()),
                 Some(None),
-                Some(None),
-                Some(partial_err),
-                true,
+                Some(partial_summary),
+                !is_partial,
             )
             .await;
 
         if !config.enabled_cloud_backends().is_empty() {
-            let _ = self
-                .media
-                .cache_stats_and_evict(&self.db, true, &HashSet::new(), None)?;
+            if let Err(err) =
+                self.media
+                    .cache_stats_and_evict(&self.db, true, &HashSet::new(), None)
+            {
+                tracing::warn!(error = %err, "Best-effort post-sync LRU eviction failed");
+            }
         }
 
         aggregated.duration_seconds = started.elapsed().as_secs_f64();
@@ -5220,12 +5228,10 @@ impl LiveCharkleEngine {
             let _ = self.media.write_custom_poster(&thumb, &mut asset);
         }
 
-        // Reset stale remote stub bindings so the next sync uploads the downloaded video file
-        // instead of renaming the previous `.md` / `.url` placeholder on Drive/WebDAV.
-        if content_changed {
-            asset.drive_file_id = None;
-            self.cleanup_secondary_remote_bindings_for_asset(asset.id);
-        }
+        // Keep existing `drive_file_id` and secondary bindings intact when `content_changed` so
+        // `DriveSyncEngine` replaces the remote bookmark stub in-place with the downloaded video
+        // (matching macOS `replaceOriginal`) without leaving orphaned duplicate files in the cloud.
+        let _ = content_changed;
 
         let saved = self.db.save_asset_locally(&asset, true)?;
         self.invalidate_dedup_fingerprint(saved.id);

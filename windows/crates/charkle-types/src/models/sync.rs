@@ -850,6 +850,12 @@ pub struct SyncReport {
     pub downloaded_thumbnails: usize,
     #[serde(default)]
     pub duration_seconds: f64,
+    #[serde(default)]
+    pub backend_statuses: Vec<SyncBackendStatus>,
+    #[serde(default)]
+    pub failed_backend_names: Vec<String>,
+    #[serde(default)]
+    pub is_partial_success: bool,
 }
 
 impl SyncReport {
@@ -1172,6 +1178,10 @@ impl AssetChanges {
 
     pub fn touches_location(&self) -> bool {
         self.fields.contains_key("folderID") || self.fields.contains_key("fileName")
+    }
+
+    pub fn touches_content(&self) -> bool {
+        self.fields.contains_key("contentHash")
     }
 }
 
