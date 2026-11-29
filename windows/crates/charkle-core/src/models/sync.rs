@@ -10,7 +10,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::error::CoreResult;
-use crate::models::core::{AssetRecord, FolderRecord};
+use crate::models::core::{AssetRecord, FolderRecord, VideoClipAnnotation};
 use crate::models::media::AssetVector;
 use crate::models::moodboard::{BoardConnector, BoardNode, InkStroke, MoodboardDocument};
 use crate::wire::swift_codec::{
@@ -943,8 +943,139 @@ impl SyncClocks {
         true
     }
 
+    pub fn contains(&self, key: &str) -> bool {
+        self.clocks.contains_key(key)
+    }
+
     pub fn deleted(&self) -> bool {
         self.clocks.contains_key("deleted")
+    }
+}
+
+/// Backward-compatible secondary backend remote binding storing both the remote ID and the verified
+/// local SHA-256 content hash. Deserializes seamlessly from legacy plain-string IDs (`content_hash: None`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecondaryAssetBinding {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for SecondaryAssetBinding {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawBinding {
+            LegacyId(String),
+            Structured {
+                id: String,
+                #[serde(default, rename = "contentHash")]
+                content_hash: Option<String>,
+            },
+        }
+        match RawBinding::deserialize(deserializer)? {
+            RawBinding::LegacyId(id) => Ok(Self {
+                id,
+                content_hash: None,
+            }),
+            RawBinding::Structured { id, content_hash } => Ok(Self { id, content_hash }),
+        }
+    }
+}
+
+/// Incremental HLC collection delta for `AssetRichMetadata.videoClipAnnotations`,
+/// wire-identical to Swift's `CollectionChanges<VideoClipAnnotation>`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoClipCollectionChanges {
+    #[serde(default)]
+    pub updated: Vec<VideoClipAnnotation>,
+    #[serde(default)]
+    pub removed: Vec<String>,
+}
+
+impl VideoClipCollectionChanges {
+    pub fn diff(values: &[VideoClipAnnotation], previous: &[VideoClipAnnotation]) -> Self {
+        let mut before: HashMap<String, &VideoClipAnnotation> = HashMap::new();
+        for item in previous {
+            before.insert(item.id.to_ascii_uppercase(), item);
+        }
+        let mut after: HashMap<String, &VideoClipAnnotation> = HashMap::new();
+        for item in values {
+            after.insert(item.id.to_ascii_uppercase(), item);
+        }
+
+        let mut updated: Vec<VideoClipAnnotation> = after
+            .iter()
+            .filter(|(id, item)| before.get(*id) != Some(*item))
+            .map(|(_, item)| (*item).clone())
+            .collect();
+        updated.sort_by_key(|a| a.id.to_ascii_uppercase());
+
+        let mut removed: Vec<String> = before
+            .keys()
+            .filter(|id| !after.contains_key(*id))
+            .cloned()
+            .collect();
+        removed.sort();
+
+        Self { updated, removed }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.updated.is_empty() && self.removed.is_empty()
+    }
+
+    pub fn sort_canonical(clips: &mut [VideoClipAnnotation]) {
+        clips.sort_by(|a, b| {
+            a.start_seconds
+                .total_cmp(&b.start_seconds)
+                .then_with(|| a.end_seconds.total_cmp(&b.end_seconds))
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    pub fn apply(
+        &self,
+        values: &[VideoClipAnnotation],
+        component: &str,
+        stamp: &SyncStamp,
+        clocks: &mut SyncClocks,
+    ) -> Vec<VideoClipAnnotation> {
+        let mut indexed: HashMap<String, VideoClipAnnotation> = HashMap::new();
+        for item in values {
+            indexed.insert(item.id.to_ascii_uppercase(), item.clone());
+        }
+        for id in &self.removed {
+            let norm = id.trim().to_ascii_uppercase();
+            if norm.is_empty() {
+                continue;
+            }
+            let key = format!("{component}{norm}");
+            if clocks.accept(stamp, &key) {
+                indexed.remove(&norm);
+            }
+        }
+        for item in &self.updated {
+            let norm = item.id.trim().to_ascii_uppercase();
+            if norm.is_empty() {
+                continue;
+            }
+            let key = format!("{component}{norm}");
+            if clocks.accept(stamp, &key) {
+                let mut normalized = item.clone();
+                normalized.id = norm.clone();
+                indexed.insert(norm, normalized);
+            }
+        }
+        let mut out: Vec<VideoClipAnnotation> = indexed.into_values().collect();
+        Self::sort_canonical(&mut out);
+        out
     }
 }
 
@@ -961,7 +1092,7 @@ pub fn tag_map(tags: &[String]) -> BTreeMap<String, String> {
     result
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetChanges {
     #[serde(with = "upper_uuid")]
@@ -972,6 +1103,8 @@ pub struct AssetChanges {
     pub tags_added: Vec<String>,
     #[serde(default)]
     pub tags_removed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_clip_annotations: Option<VideoClipCollectionChanges>,
 }
 
 impl AssetChanges {
@@ -985,6 +1118,20 @@ impl AssetChanges {
 
     pub fn diff(value: &AssetRecord, previous: Option<&AssetRecord>) -> CoreResult<Self> {
         let fields = SyncFields::diff(value, previous, Self::EXCLUDED)?;
+        let video_clip_annotations = if fields.contains_key("richMetadata") {
+            let value_clips = value
+                .rich_metadata
+                .as_ref()
+                .map(|r| r.video_clip_annotations.as_slice())
+                .unwrap_or(&[]);
+            let prev_clips = previous
+                .and_then(|p| p.rich_metadata.as_ref())
+                .map(|r| r.video_clip_annotations.as_slice())
+                .unwrap_or(&[]);
+            Some(VideoClipCollectionChanges::diff(value_clips, prev_clips))
+        } else {
+            None
+        };
         let old_tags = previous.map(|p| tag_map(&p.tags)).unwrap_or_default();
         let new_tags = tag_map(&value.tags);
 
@@ -1009,11 +1156,18 @@ impl AssetChanges {
             fields,
             tags_added,
             tags_removed,
+            video_clip_annotations,
         })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty() && self.tags_added.is_empty() && self.tags_removed.is_empty()
+        self.fields.is_empty()
+            && self.tags_added.is_empty()
+            && self.tags_removed.is_empty()
+            && self
+                .video_clip_annotations
+                .as_ref()
+                .is_none_or(|c| c.is_empty())
     }
 
     pub fn touches_location(&self) -> bool {

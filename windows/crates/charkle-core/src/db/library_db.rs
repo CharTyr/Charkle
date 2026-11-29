@@ -3018,6 +3018,62 @@ impl LibraryDatabase {
                 let mut merged =
                     SyncFields::merge(&delta.fields, &current, &excluded, stamp, &mut clocks)?;
 
+                // Apply incremental HLC videoClipAnnotations delta (or safely merge legacy richMetadata snapshots)
+                let clip_key = "videoClipAnnotations:";
+                let legacy_clips = merged
+                    .rich_metadata
+                    .as_ref()
+                    .map(|r| r.video_clip_annotations.clone())
+                    .unwrap_or_default();
+                let current_clips = current
+                    .rich_metadata
+                    .as_ref()
+                    .map(|r| r.video_clip_annotations.as_slice())
+                    .unwrap_or(&[]);
+                if let Some(changes) = &delta.video_clip_annotations {
+                    if !changes.is_empty() {
+                        let _ = clocks.accept(stamp, clip_key);
+                    }
+                    let clips = changes.apply(current_clips, clip_key, stamp, &mut clocks);
+                    if !clips.is_empty() || merged.rich_metadata.is_some() {
+                        let rich = merged
+                            .rich_metadata
+                            .get_or_insert_with(crate::models::core::AssetRichMetadata::default);
+                        rich.video_clip_annotations = clips;
+                    }
+                } else if delta.fields.contains_key("richMetadata") && clocks.contains(clip_key) {
+                    // A legacy snapshot cannot distinguish a deleted clip from a concurrent addition it never saw.
+                    let mut clips: HashMap<String, crate::models::core::VideoClipAnnotation> =
+                        current_clips
+                            .iter()
+                            .map(|c| (c.id.to_ascii_uppercase(), c.clone()))
+                            .collect();
+                    for clip in legacy_clips {
+                        let cid = clip.id.to_ascii_uppercase();
+                        if let Some(existing) = clips.get(&cid) {
+                            if clip.updated_at <= existing.updated_at {
+                                continue;
+                            }
+                        } else if clocks.contains(&format!("{clip_key}{cid}")) {
+                            continue;
+                        }
+                        if clocks.accept(stamp, &format!("{clip_key}{cid}")) {
+                            let mut normalized = clip;
+                            normalized.id = cid.clone();
+                            clips.insert(cid, normalized);
+                        }
+                    }
+                    let mut sorted: Vec<crate::models::core::VideoClipAnnotation> =
+                        clips.into_values().collect();
+                    crate::models::sync::VideoClipCollectionChanges::sort_canonical(&mut sorted);
+                    if !sorted.is_empty() || merged.rich_metadata.is_some() {
+                        let rich = merged
+                            .rich_metadata
+                            .get_or_insert_with(crate::models::core::AssetRichMetadata::default);
+                        rich.video_clip_annotations = sorted;
+                    }
+                }
+
                 let mut tags = tag_map(&current.tags);
                 for tag in &delta.tags_removed {
                     let normalized = search_text::normalize(tag);
