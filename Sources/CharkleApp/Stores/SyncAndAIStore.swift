@@ -469,7 +469,21 @@ public final class SyncAndAIStore {
             lastSyncReport = report
             syncStatus = await engine.syncStatus()
             cacheStats = await engine.cacheStats()
-            statusMessage = "同步完成：上传 \(report.uploadedOps) / 拉取 \(report.downloadedOps) / 新发现 \(report.discoveredRemoteAssets) 项"
+            if report.isPartialSuccess {
+                let failedNames = report.failedBackendNames.joined(separator: "、")
+                let enabledStatuses = report.backendStatuses.filter(\.isEnabled)
+                let failedSet = Set(report.failedBackendNames)
+                let succeededCount = enabledStatuses.filter { !failedSet.contains($0.name) }.count
+                let totalCount = max(enabledStatuses.count, succeededCount + report.failedBackendNames.count)
+                statusMessage = "部分同步完成（\(succeededCount)/\(totalCount)）：\(failedNames) 同步失败，请稍后重试"
+                let detail = enabledStatuses
+                    .filter { failedSet.contains($0.name) }
+                    .compactMap { s in s.lastError.map { "\(s.name)：\($0)" } }
+                    .joined(separator: "；")
+                errorMessage = detail.isEmpty ? "以下同步目标失败，请重试：\(failedNames)" : detail
+            } else {
+                statusMessage = "同步完成：上传 \(report.uploadedOps) / 拉取 \(report.downloadedOps) / 新发现 \(report.discoveredRemoteAssets) 项"
+            }
             return report
         } catch {
             statusMessage = nil

@@ -2991,14 +2991,20 @@ final class MobileAppStore {
                 await reloadAll()
             }
             if !quiet {
-                MobileHaptics.success()
-                let summary: String
-                if report.discoveredRemoteAssets > 0 || report.uploadedOps > 0 || report.downloadedOps > 0 {
-                    summary = "同步完成 · 拉取 \(report.discoveredRemoteAssets) 项，变更 \(report.uploadedOps + report.downloadedOps) 条"
+                if report.isPartialSuccess {
+                    MobileHaptics.error()
+                    let failed = report.failedBackendNames.joined(separator: "、")
+                    showToast("部分同步完成：\(failed) 同步失败，请重试", tone: .warning)
                 } else {
-                    summary = "已是最新状态"
+                    MobileHaptics.success()
+                    let summary: String
+                    if report.discoveredRemoteAssets > 0 || report.uploadedOps > 0 || report.downloadedOps > 0 {
+                        summary = "同步完成 · 拉取 \(report.discoveredRemoteAssets) 项，变更 \(report.uploadedOps + report.downloadedOps) 条"
+                    } else {
+                        summary = "已是最新状态"
+                    }
+                    showToast(summary, tone: .success)
                 }
-                showToast(summary, tone: .success)
             }
         } catch {
             await refreshSyncStatus()
