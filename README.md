@@ -31,13 +31,13 @@
 | 能干什么 | 怎么帮你省事 |
 | :--- | :--- |
 | **随手采集，不打断思路** | macOS 顶部刘海悬浮窗、Windows 屏幕顶边抽屉、iOS 系统分享扩展与 Android 分享接收/通知栏磁贴；把图片、文件夹或网页链接一拖就收，任意界面按快捷键即可区域截图或收藏剪贴板 |
-| **6 平台社媒批量采集与浏览器抓图** | 配套 Safari（macOS 内置）与 Chrome / Edge / Arc / Brave 扩展，同机免配置自动连接；支持 **X（推特）、Pixiv、Bluesky、Threads、Instagram 与小红书**作者画作与收藏夹增量批量采集、网页抓图与取色 |
-| **多视图挑图、统一检索与 Pinterest 空间探索** | 桌面端提供纵向瀑布流、横向等高、胶片挑图与 3D 环形画廊；支持按主色 / 吸管、评分、格式、中文拼音、离线 OCR 文字与视觉相似快速筛图；内置 **Pinterest 无限 2D 空间浏览器**、收藏托盘与按 Board 批量导入 |
-| **收件箱闪电归档与无 AI 智能去重** | 在「收件箱」按数字键 `1`–`9` 或移动端卡片手势一秒归档；内置**全 8 类媒体无 AI 智能去重**，自动保留最高画质版本、无损合并标签与情绪板引用，淘汰副本进入可恢复回收站 |
-| **全格式秒看、视频零下载流式播放与选帧设封面** | 选中素材按空格键即可全屏预览长图、GIF、视频、音频、PDF、Markdown、3D 模型、EXIF 与 AI 绘图提示词；收藏的 **YouTube / B站 / 视频网页书签**默认零下载占位，预览时直接内联流式播放并支持一键「设当前帧为封面」 |
+| **7 平台社媒批量采集与浏览器抓图** | 配套 Safari（macOS 内置）与 Chrome / Edge / Arc / Brave 扩展（`v1.4.0`），同机免配置自动连接；支持 **X（推特）、Pixiv、Bluesky、Threads、Instagram、小红书与抖音**作者画作、收藏夹/喜欢/合集增量批量采集、网页抓图与取色 |
+| **5 视图挑图、文档版本历史与 Pinterest 空间探索** | 桌面端提供纵向瀑布流、横向等高、胶片挑图、3D 环形与**紧凑索引视图（macOS / iOS）**；支持主色/吸管、评分、格式、中文拼音、离线 OCR、视觉相似检索与**手动打标中英/拼音实时联想**；内置**文档历史版本、原生 Office/PDF 解析、多模态差异对比与双向合并**，以及 **Pinterest 无限 2D 空间浏览器**与按 Board 批量导入 |
+| **收件箱闪电归档与无 AI 智能去重** | 在「收件箱」按数字键 `1`–`9` 或移动端卡片手势一秒归档；内置**全 8 类媒体无 AI 智能去重**，自动保留最高画质版本、无损合并标签、视频片段标注与情绪板引用，淘汰副本进入可恢复回收站 |
+| **全格式秒看、视频工作室与影院模式** | 选中素材按空格键即可全屏预览长图、GIF、视频、音频、PDF、Office、Markdown、3D 模型、EXIF 与 AI 绘图提示词；**YouTube / B站 / 抖音与视频网页书签**默认零下载流式播放，支持原位高清下载与可回收临时缓存、**非破坏性视频片段打点与区间回放**、系统加密库平台登录、托管 `yt-dlp`/`FFmpeg` 与 Quick Look **影院模式 / 按格式预览规则** |
 | **快速出情绪板，直通 Figma 与 PureRef** | 支持 AI 辅助生成与微调情绪板、自动排版与自由无限画布零跳变切换、自动提取板内色卡；成品可导出高清图片、无损 `.charkleboard`（导入 Figma / FigJam 保留可编辑图层），以及 **PureRef `.pur` 双向互通**与 **`.eaglepack` / `.library` 素材包无损导入** |
-| **数据归你，多后端无损双向同步** | 支持 **Google Drive**、**iCloud Drive**、**WebDAV** 与 **本地 / 挂载目录**多后端并行同步，全平台读写同一套开放 `/.charkle/` 文件结构，防删后复活，原图和整理记录始终掌握在自己手里 |
-| **多端原生体验与 AI Agent 开放接口** | macOS（SwiftUI + AppKit + Metal）、iOS/iPadOS（SwiftUI + Liquid Glass）、Windows（Tauri v2 + Rust + Fluent 2）、Android（Kotlin + Jetpack Compose M3 Expressive + Rust Core）、Web（Node.js / Cloudflare Workers）；桌面与 Web 端提供 `charkle-cli` 与低 Token 20 工具 MCP 服务 |
+| **数据归你，多后端无损双向同步** | 支持 **Google Drive**（含零变更单请求快速短路与静默巡检）、**iCloud Drive**、**WebDAV** 与 **本地 / 挂载目录**多后端并行同步，全平台读写开放 `/.charkle/` 协议，防删后复活、多设备片段增量 HLC 合并、未知平台向后容错，数据始终掌握在自己手里 |
+| **多端原生体验、闭集打标与 Pure MCP v2** | macOS（SwiftUI + AppKit + Metal）、iOS/iPadOS（SwiftUI + Liquid Glass）、Windows（Tauri v2 + Rust + Fluent 2）、Android（Kotlin + Jetpack Compose M3 Expressive + Rust Core）、Web（Node.js / Cloudflare Workers）；桌面端提供 **TypeSafe Jev 零幻觉闭集自动打标** 与 **Pure MCP v2 双通道服务（10 工具，stdio + Streamable HTTP + `rollback_run`）** |
 
 ---
 
@@ -105,11 +105,11 @@
 ## 云同步与扩展
 
 - **多后端跨设备无损同步**：在「设置 → 同步」中可选 **Google Drive**、**iCloud Drive**、**WebDAV** 或 **本地 / 挂载目录**（并支持多后端并行配置）。新设备登录已有 Google Drive 素材库时，会优先并行拉取目录结构与缩略图，几秒内即可先浏览全库，原图在后台按需补齐。
-- **浏览器扩展（`v1.3.0`）**：在「设置 → 插件与扩展」开启后，同机安装的浏览器扩展可自动免密配对，无需手填地址或令牌：
+- **浏览器扩展（`v1.4.0`）**：在「设置 → 插件与扩展」开启后，同机安装的浏览器扩展可自动免密配对，无需手填地址或令牌：
   - **Safari**（macOS）：正式版 `Charkle.app` 已内置原生扩展，在 Safari「设置 → 扩展」勾选启用即可。
   - **Chrome / Edge / Arc / Brave**（macOS & Windows）：在浏览器扩展页开启「开发者模式」，加载内置的 `BrowserExtension` 目录即可（详见 [浏览器扩展使用说明](Resources/BrowserExtension/README.md)）。
 - **Figma / FigJam 导入**：在情绪板点击「导出 → 导出至 Figma / FigJam」生成 `.charkleboard` 文件，按「设置 → 插件与扩展」内的首次指引加载插件即可无损导入可编辑图层。
-- **可选 AI 与外部工具**：AI 自动分类、打标与情绪板策展均为可选项（支持 ChatGPT 订阅账号、Gemini 与自定义兼容服务）；面向自动化与 AI Agent，桌面端与 Web 端提供 `charkle-cli` 与 20 工具 MCP 服务（详见 [Agent Skill 手册](Resources/AgentSkill/charkle/SKILL.md)）。
+- **可选 AI 与外部工具**：AI 自动分类、TypeSafe Jev 零幻觉闭集自动打标与情绪板策展均为可选项（支持 ChatGPT 订阅账号、Gemini 与自定义兼容服务）；面向自动化与 AI Agent，桌面端提供 **Pure MCP v2 双通道服务**（本机 `stdio` + 跨机 Streamable HTTP `/api/v1/mcp`，10 工具 + 作用域令牌 + `rollback_run` 回滚，详见 [Agent Skill 手册](Resources/AgentSkill/charkle/SKILL.md)）。
 
 ---
 
@@ -146,7 +146,7 @@ A：桌面端安装包都会发布在同一个 [GitHub Releases](https://github.
 | [**docs/RELEASE_AND_COLLABORATION.md**](docs/RELEASE_AND_COLLABORATION.md) | **多端协同发版规范**：版本号同步清单、预检打包与非破坏性 GitHub Release 协作流程 |
 | [DESIGN.md](DESIGN.md) | 全平台产品视觉体系、动效规范与核心交互语言（[动效与图标细则](docs/MOTION_AND_ICON_SPEC.md)） |
 | [AGENTS.md](AGENTS.md) | 五端总控工程护栏、仓库纯净度纪律与 macOS 原生 UI 不变量 |
-| [.trellis/spec/cross-platform/index.md](.trellis/spec/cross-platform/index.md) | 跨端 `/.charkle/` 同步线协议、`.charkleboard` 情绪板格式与 20 工具 MCP 安全契约 |
+| [.trellis/spec/cross-platform/index.md](.trellis/spec/cross-platform/index.md) | 跨端 `/.charkle/` 同步线协议、`.charkleboard` 情绪板格式与 Pure MCP v2（10 工具）安全契约 |
 | 各端专属入口 | [macOS 设计规范](.trellis/spec/macos/native-design-system.md) · [iOS/iPadOS](ios/README.md) · [Windows](windows/README.md)（[护栏](windows/AGENTS.md) / [Fluent 2](.trellis/spec/windows/fluent2-design-system.md)） · [Android](android/README.md)（[M3 Expressive](.trellis/spec/android/m3-expressive-design-system.md)） · [Web](web/README.md) · [浏览器扩展](Resources/BrowserExtension/README.md) |
 
 ---
