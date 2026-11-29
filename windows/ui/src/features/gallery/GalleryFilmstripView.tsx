@@ -46,6 +46,7 @@ import {
   isPdfDocument,
   type AssetRecord,
 } from '../../types/domain';
+import { useDndStore } from '../dnd/dndStore';
 import { beginPointerDrag, wasRecentPointerDrag } from '../dnd/PointerDragContext';
 import { AudioStudioViewer } from '../quicklook/AudioStudioViewer';
 import { DocumentMarkdownViewer } from '../quicklook/DocumentMarkdownViewer';
@@ -249,6 +250,13 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
 
   const boards = useMoodboardStore((s) => s.boards);
   const addAssetsToBoard = useMoodboardStore((s) => s.addAssetsToBoard);
+  const canReorder = destination.type === 'allItems';
+  const reorderTargetAssetId = useDndStore((s) =>
+    s.pointerTarget?.kind === 'assetReorder' ? s.pointerTarget.assetId : null,
+  );
+  const reorderTargetZone = useDndStore((s) =>
+    s.pointerTarget?.kind === 'assetReorder' ? s.pointerTarget.zone : null,
+  );
 
   const isDark = useResolvedIsDark();
 
@@ -1248,6 +1256,7 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
         className="relative z-20 shrink-0 h-[96px] border-t border-[var(--win-stroke-divider)] bg-[var(--bg-elevated)]/85 flex items-center overflow-x-auto charkle-scroll-hidden"
       >
         <div
+          data-gallery-reorder-surface={canReorder ? 'true' : undefined}
           className="relative shrink-0"
           style={{ width: stripLayout.totalWidth, height: 68 }}
         >
@@ -1256,6 +1265,8 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
             if (!item) return null;
             const isFocused = item.id === activeAsset.id;
             const isSelected = selectedSet.has(item.id);
+            const itemReorderZone =
+              canReorder && reorderTargetAssetId === item.id ? reorderTargetZone : null;
 
             return (
               <button
@@ -1263,6 +1274,11 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
                 type="button"
                 data-strip-id={item.id}
                 data-active={isFocused ? 'true' : undefined}
+                data-reorder-asset-id={canReorder ? item.id : undefined}
+                data-reorder-axis={canReorder ? 'horizontal' : undefined}
+                data-reorder-index={canReorder ? entry.index : undefined}
+                data-reorder-label={canReorder ? item.title : undefined}
+                data-reorder-drop-zone={itemReorderZone ?? undefined}
                 style={{
                   position: 'absolute',
                   top: 0,
@@ -1279,6 +1295,7 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
                     assetIds: dragIds,
                     previewAssetId: item.id,
                     title: item.title,
+                    sourceIndex: entry.index,
                   });
                 }}
                 onClick={(e) => {
@@ -1328,6 +1345,17 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
                       : item.updatedAt,
                   )}
                 />
+                {itemReorderZone && (
+                  <span
+                    aria-hidden="true"
+                    data-testid="asset-reorder-indicator"
+                    data-zone={itemReorderZone}
+                    className={[
+                      'pointer-events-none absolute top-1 bottom-1 z-20 w-[3px] rounded-full bg-[var(--accent)] shadow-[0_0_0_1px_rgba(255,255,255,0.85)] dark:shadow-[0_0_0_1px_rgba(0,0,0,0.65)]',
+                      itemReorderZone === 'before' ? 'left-[2px]' : 'right-[2px]',
+                    ].join(' ')}
+                  />
+                )}
               </button>
             );
           })}

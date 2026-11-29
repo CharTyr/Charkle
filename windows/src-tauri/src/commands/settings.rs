@@ -1116,11 +1116,13 @@ pub async fn run_storage_migration(
     target_config: DriveSyncConfig,
     webdav_password: Option<String>,
 ) -> IpcResult<StorageMigrationReport> {
-    state
+    let result = state
         .engine
         .migrate_storage(target_config, webdav_password.as_deref(), None, None)
         .await
-        .map_err(IpcError::from)
+        .map_err(IpcError::from);
+    state.engine.refresh_auto_sync();
+    result
 }
 
 #[tauri::command]

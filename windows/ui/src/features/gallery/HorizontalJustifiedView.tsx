@@ -20,6 +20,7 @@ import {
   type ZoomAnchorState,
 } from './masonryLayout';
 import type { AssetCardFrameOverridesMap } from './cardFrameOverrides';
+import { useGalleryDragAutoScroll } from './useGalleryDragAutoScroll';
 
 export interface JustifiedPlacedItem {
   asset: AssetRecord;
@@ -141,6 +142,11 @@ export const HorizontalJustifiedView: React.FC<HorizontalJustifiedViewProps> = (
   const prevOverridesRef = useRef<AssetCardFrameOverridesMap>(assetCardFrameOverrides);
 
   const refreshAll = useLibraryStore((s) => s.refreshAll);
+  const reorderAnimationNonce = useLibraryStore((s) => s.reorderAnimationNonce);
+  const prevReorderNonceRef = useRef<number>(reorderAnimationNonce);
+  const canReorder = destination.type === 'allItems';
+
+  useGalleryDragAutoScroll({ scrollRef, enabled: canReorder, topInset });
 
   const selectedSet = useMemo(() => new Set(selectedAssetIds), [selectedAssetIds]);
   const orderedIds = useMemo(() => assets.map((a) => a.id), [assets]);
@@ -434,18 +440,21 @@ export const HorizontalJustifiedView: React.FC<HorizontalJustifiedViewProps> = (
         ...pending,
       });
     } else if (
-      prevOverridesRef.current !== assetCardFrameOverrides &&
+      (prevOverridesRef.current !== assetCardFrameOverrides ||
+        prevReorderNonceRef.current !== reorderAnimationNonce) &&
       prevLayoutRef.current.size > 0
     ) {
       runCardResizeReflowAnimations({
         visibleItems,
         prevLayout: prevLayoutRef.current,
         cardElements: cardElementsRef.current,
-        activeResizingAssetId: resizingAssetCardId,
+        activeResizingAssetId:
+          prevOverridesRef.current !== assetCardFrameOverrides ? resizingAssetCardId : null,
       });
     }
 
     prevOverridesRef.current = assetCardFrameOverrides;
+    prevReorderNonceRef.current = reorderAnimationNonce;
     prevLayoutRef.current = layoutMap;
   }, [
     assetCardFrameOverrides,
@@ -453,6 +462,7 @@ export const HorizontalJustifiedView: React.FC<HorizontalJustifiedViewProps> = (
     layout.totalHeight,
     layout.columnWidth,
     layoutMap,
+    reorderAnimationNonce,
     resizingAssetCardId,
     selectedAssetIds,
     topInset,
@@ -657,6 +667,7 @@ export const HorizontalJustifiedView: React.FC<HorizontalJustifiedViewProps> = (
       >
         <div
           ref={contentRef}
+          data-gallery-reorder-surface={canReorder ? 'true' : undefined}
           className="relative w-full"
           style={{ height: Math.max(layout.totalHeight, 120) }}
         >
@@ -673,6 +684,9 @@ export const HorizontalJustifiedView: React.FC<HorizontalJustifiedViewProps> = (
                 width={item.width}
                 height={item.height}
                 isBeingResized={isBeingResized}
+                canReorder={canReorder}
+                reorderAxis="horizontal"
+                reorderIndex={item.index}
                 x={Math.round(item.x)}
                 y={Math.round(item.y)}
                 zIndex={isBeingResized ? 25 : isAnchor ? 20 : 1}

@@ -9,9 +9,14 @@ import {
   isVideoSocialPlatform,
   isZeroDownloadVideoBookmark,
   matchesSmartFolderRule,
+  newerThanPrimaryCount as computeNewerThanPrimaryCount,
+  resolvePrimaryVersionAsset,
+  sortedVersionStack,
   type AIProviderStateDto,
   type AssetBatchPatch,
   type AssetRecord,
+  type DocumentComparisonReport,
+  type DocumentMergeDecision,
   type FilterCriteria,
   type FolderRecord,
   type SidebarDestination,
@@ -19,9 +24,25 @@ import {
   type SmartFolderRule,
   type SocialMediaAttachment,
   type SocialPostMetadata,
+  type SortOrder,
+  type StructuredDocumentPayload,
+  type SynthesizeDocumentResult,
   type TagCount,
   type TypeSafeStateDto,
+  type VersionStackCandidate,
+  type VersionStackMutation,
 } from '../types/domain';
+import {
+  applyCustomAssetOrder,
+  computeReorderedAssetIds,
+  loadStoredCustomAssetOrder,
+  loadStoredSortOrder,
+  normalizeCustomAssetOrder,
+  persistCustomAssetOrder,
+  persistSortOrder,
+  sortAssetsByBuiltInOrder,
+  type AssetReorderZone,
+} from '../features/gallery/customAssetOrder';
 import { useCoordinatorStore } from './coordinatorStore';
 import { useSyncAIStore } from './syncAIStore';
 
@@ -443,9 +464,92 @@ function applyOptimisticPatch(assets: AssetRecord[], patch: AssetBatchPatch): As
   });
 }
 
+export function buildVersionStacksByGroupId(
+  pool: readonly AssetRecord[],
+): Record<string, AssetRecord[]> {
+  const map: Record<string, AssetRecord[]> = {};
+  for (const asset of pool) {
+    const gid = asset.richMetadata?.versionStack?.groupID;
+    if (!gid) continue;
+    (map[gid] ??= []).push(asset);
+  }
+  for (const gid of Object.keys(map)) {
+    map[gid] = sortedVersionStack(map[gid]!);
+  }
+  return map;
+}
+
+export function getVersionStackSiblingsFromPool(
+  pool: readonly AssetRecord[],
+  assetId: string,
+): AssetRecord[] {
+  const target = pool.find((a) => a.id === assetId);
+  if (!target) return [];
+  const gid = target.richMetadata?.versionStack?.groupID;
+  if (!gid) return [target];
+  const siblings = pool.filter(
+    (a) => a.richMetadata?.versionStack?.groupID === gid && a.isTrashed === target.isTrashed,
+  );
+  return siblings.length > 0 ? sortedVersionStack(siblings) : [target];
+}
+
+export function foldVersionStackedAssets(
+  rawAssets: readonly AssetRecord[],
+  allAssets: readonly AssetRecord[],
+  destination: SidebarDestination,
+): AssetRecord[] {
+  if (rawAssets.length === 0) return [];
+  const inListByGroup = new Map<string, AssetRecord[]>();
+  for (const item of rawAssets) {
+    const gid = item.richMetadata?.versionStack?.groupID;
+    if (!gid) continue;
+    const list = inListByGroup.get(gid) ?? [];
+    list.push(item);
+    inListByGroup.set(gid, list);
+  }
+  if (inListByGroup.size === 0) {
+    return [...rawAssets];
+  }
+
+  const allByGroup = buildVersionStacksByGroupId(allAssets.length > 0 ? allAssets : rawAssets);
+  const emittedGroups = new Set<string>();
+  const out: AssetRecord[] = [];
+
+  for (const item of rawAssets) {
+    const gid = item.richMetadata?.versionStack?.groupID;
+    if (!gid) {
+      out.push(item);
+      continue;
+    }
+    if (emittedGroups.has(gid)) {
+      continue;
+    }
+    emittedGroups.add(gid);
+
+    const inListMembers = inListByGroup.get(gid) ?? [item];
+    const allMembers = allByGroup[gid] ?? inListMembers;
+    const scopeCompatible = allMembers.filter((member) => {
+      if (destination.type === 'trash') return Boolean(member.isTrashed);
+      if (member.isTrashed) return false;
+      if (destination.type === 'inbox') return member.folderID == null;
+      return true;
+    });
+    const inListIds = new Set(inListMembers.map((m) => m.id));
+    const candidatePrimary = resolvePrimaryVersionAsset(scopeCompatible);
+    const chosen =
+      candidatePrimary && (destination.type === 'allItems' || destination.type === 'inbox' || inListIds.has(candidatePrimary.id))
+        ? candidatePrimary
+        : (resolvePrimaryVersionAsset(inListMembers) ?? item);
+    out.push(chosen);
+  }
+
+  return out;
+}
+
 export interface LibraryState {
   assets: AssetRecord[];
   allAssets: AssetRecord[];
+  versionStacksByGroupId: Record<string, AssetRecord[]>;
   folders: FolderRecord[];
   smartFolders: SmartFolderRecord[];
   tagCounts: TagCount[];
@@ -453,6 +557,8 @@ export interface LibraryState {
   cutAssetIds: string[];
   recentlyTouchedTags: string[];
   tagUsageFrequency: Record<string, number>;
+  customAssetOrder: string[];
+  reorderAnimationNonce: number;
   criteria: FilterCriteria;
   semanticSearch: boolean;
   loading: boolean;
@@ -472,6 +578,16 @@ export interface LibraryState {
   refreshSidebarMeta: () => Promise<void>;
   setCriteria: (patch: Partial<FilterCriteria>, destination: SidebarDestination) => Promise<void>;
   clearVisualFilters: (destination: SidebarDestination) => Promise<void>;
+  reorderCustomAssets: (
+    draggedIds: readonly string[],
+    targetAssetId: string,
+    zone: AssetReorderZone,
+  ) => { changed: boolean; previousSortBy: SortOrder; previousCustomOrder: string[] };
+  restoreCustomSortState: (
+    order: readonly string[],
+    sortBy: SortOrder,
+    destination: SidebarDestination,
+  ) => Promise<void>;
   setSemanticSearch: (enabled: boolean) => void;
   updateAssets: (
     patch: AssetBatchPatch,
@@ -603,6 +719,77 @@ export interface LibraryState {
   enrichAssets: (assetIds: string[], destination: SidebarDestination) => Promise<AssetRecord[]>;
   markAssetOpened: (id: string) => Promise<void>;
   patchSingleAssetInMemory: (asset: AssetRecord) => void;
+  // Universal File & Document Version Management
+  versionStackSiblings: (assetId: string) => AssetRecord[];
+  primaryVersionAsset: (assetId: string) => AssetRecord | null;
+  newerThanPrimaryCount: (assetId: string) => number;
+  detectVersionStackCandidate: (input: {
+    filePath?: string | null;
+    fileName?: string | null;
+    targetFolderId?: string | null;
+    assetId?: string | null;
+  }) => Promise<VersionStackCandidate | null>;
+  manageVersionStack: (
+    mutation: VersionStackMutation,
+    destination?: SidebarDestination,
+  ) => Promise<AssetRecord[]>;
+  joinVersionStack: (input: {
+    assetIds: string[];
+    targetAssetOrGroupId: string;
+    editorName?: string | null;
+    changeNote?: string | null;
+    versionLabel?: string | null;
+    pinAsPrimary?: boolean;
+    adoptTargetFolder?: boolean;
+    destination?: SidebarDestination;
+  }) => Promise<AssetRecord[]>;
+  createVersionStack: (input: {
+    assetIds: string[];
+    primaryAssetId?: string | null;
+    editorName?: string | null;
+    changeNote?: string | null;
+    destination?: SidebarDestination;
+  }) => Promise<AssetRecord[]>;
+  setPrimaryVersion: (
+    assetId: string,
+    destination?: SidebarDestination,
+  ) => Promise<AssetRecord[]>;
+  unstackVersion: (
+    assetId: string,
+    destination?: SidebarDestination,
+  ) => Promise<AssetRecord[]>;
+  updateVersionMetadata: (input: {
+    assetId: string;
+    versionLabel?: string | null;
+    editorName?: string | null;
+    changeNote?: string | null;
+    destination?: SidebarDestination;
+  }) => Promise<AssetRecord[]>;
+  importNewVersionForAsset: (input: {
+    targetAssetId: string;
+    filePaths: string[];
+    editorName?: string | null;
+    changeNote?: string | null;
+    pinAsPrimary?: boolean;
+    destination?: SidebarDestination;
+  }) => Promise<AssetRecord[]>;
+  readStructuredDocument: (assetId: string) => Promise<StructuredDocumentPayload>;
+  compareDocumentVersions: (input: {
+    baseAssetId: string;
+    targetAssetId: string;
+    sheetName?: string | null;
+    primaryKeyCol?: number | null;
+    useOcrIfScanned?: boolean;
+  }) => Promise<DocumentComparisonReport>;
+  synthesizeDocumentVersion: (input: {
+    baseAssetId: string;
+    targetAssetId: string;
+    preferTargetAsTemplate?: boolean;
+    decisions: DocumentMergeDecision[];
+    editorName?: string | null;
+    changeNote?: string | null;
+    destination?: SidebarDestination;
+  }) => Promise<SynthesizeDocumentResult>;
 }
 
 function computeLeavingAssetIds(
@@ -766,6 +953,7 @@ function resolvePostAwaitDestination(
 export const useLibraryStore = create<LibraryState>((set, get) => ({
   assets: [],
   allAssets: [],
+  versionStacksByGroupId: {},
   folders: [],
   smartFolders: [],
   tagCounts: [],
@@ -773,7 +961,9 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   cutAssetIds: [],
   recentlyTouchedTags: readStoredRecentTags(),
   tagUsageFrequency: readStoredTagFreq(),
-  criteria: createDefaultFilterCriteria(),
+  customAssetOrder: loadStoredCustomAssetOrder(),
+  reorderAnimationNonce: 0,
+  criteria: createDefaultFilterCriteria({ sortBy: loadStoredSortOrder() }),
   semanticSearch: false,
   loading: false,
   bootstrapped: false,
@@ -849,6 +1039,10 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
           fetched = fetched.filter((asset) => matchesSmartFolderRule(asset, sf.rule));
         }
       }
+      if (effectiveCriteria.sortBy === 'custom') {
+        fetched = applyCustomAssetOrder(fetched, get().customAssetOrder);
+      }
+      fetched = foldVersionStackedAssets(fetched, get().allAssets, destination);
       if (seq === fetchSeq) {
         set({ assets: fetched, loading: false });
         pruneGhostSelectionForDestination(destination, fetched, get().allAssets);
@@ -887,12 +1081,18 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
           assets = assets.filter((asset) => matchesSmartFolderRule(asset, sf.rule));
         }
       }
+      if (effectiveCriteria.sortBy === 'custom') {
+        assets = applyCustomAssetOrder(assets, get().customAssetOrder);
+      }
+      assets = foldVersionStackedAssets(assets, fetchedAll, destination);
+      const versionStacksByGroupId = buildVersionStacksByGroupId(fetchedAll);
 
       if (seq === fetchSeq) {
         set({
           ...(metaSeq === sidebarMetaSeq ? { folders, smartFolders, tagCounts, inboxCount } : {}),
           assets,
           allAssets: fetchedAll,
+          versionStacksByGroupId,
           loading: false,
         });
         pruneGhostSelectionForDestination(destination, assets, fetchedAll);
@@ -908,6 +1108,9 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   },
 
   async setCriteria(patch, destination) {
+    if (patch.sortBy !== undefined) {
+      persistSortOrder(patch.sortBy);
+    }
     set((s) => ({ criteria: { ...s.criteria, ...patch } }));
     await get().refreshAssets(destination);
   },
@@ -915,6 +1118,80 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   async clearVisualFilters(destination) {
     set((s) => ({
       criteria: createDefaultFilterCriteria({ sortBy: s.criteria.sortBy }),
+    }));
+    await get().refreshAssets(destination);
+  },
+
+  reorderCustomAssets(draggedIds, targetAssetId, zone) {
+    const state = get();
+    const previousSortBy = state.criteria.sortBy;
+    const previousCustomOrder = [...state.customAssetOrder];
+    const visibleAssets = state.assets;
+    if (visibleAssets.length < 2 || draggedIds.length === 0) {
+      return { changed: false, previousSortBy, previousCustomOrder };
+    }
+
+    const visibleIds = visibleAssets.map((a) => a.id);
+    const visibleSet = new Set(visibleIds);
+    const nonTrashedAll = state.allAssets.filter((a) => !a.isTrashed);
+
+    let fullBaselineIds: string[];
+    if (nonTrashedAll.length > visibleAssets.length) {
+      const sortedAll =
+        previousSortBy === 'custom'
+          ? applyCustomAssetOrder(nonTrashedAll, previousCustomOrder)
+          : sortAssetsByBuiltInOrder(nonTrashedAll, previousSortBy);
+      const merged: string[] = [];
+      let visCursor = 0;
+      for (const item of sortedAll) {
+        if (visibleSet.has(item.id)) {
+          if (visCursor < visibleIds.length) {
+            merged.push(visibleIds[visCursor++]);
+          }
+        } else {
+          merged.push(item.id);
+        }
+      }
+      while (visCursor < visibleIds.length) {
+        merged.push(visibleIds[visCursor++]);
+      }
+      fullBaselineIds = normalizeCustomAssetOrder(merged);
+    } else {
+      fullBaselineIds = visibleIds;
+    }
+
+    const { order: nextFullOrder, changed } = computeReorderedAssetIds(
+      fullBaselineIds,
+      draggedIds,
+      targetAssetId,
+      zone,
+    );
+    if (!changed) {
+      return { changed: false, previousSortBy, previousCustomOrder };
+    }
+
+    const nextVisibleAssets = applyCustomAssetOrder(visibleAssets, nextFullOrder);
+    persistCustomAssetOrder(nextFullOrder);
+    persistSortOrder('custom');
+    set((s) => ({
+      customAssetOrder: nextFullOrder,
+      assets: nextVisibleAssets,
+      criteria:
+        s.criteria.sortBy === 'custom' ? s.criteria : { ...s.criteria, sortBy: 'custom' },
+      reorderAnimationNonce: s.reorderAnimationNonce + 1,
+    }));
+
+    return { changed: true, previousSortBy, previousCustomOrder };
+  },
+
+  async restoreCustomSortState(order, sortBy, destination) {
+    const normalized = normalizeCustomAssetOrder(order);
+    persistCustomAssetOrder(normalized);
+    persistSortOrder(sortBy);
+    set((s) => ({
+      customAssetOrder: normalized,
+      criteria: { ...s.criteria, sortBy },
+      reorderAnimationNonce: s.reorderAnimationNonce + 1,
     }));
     await get().refreshAssets(destination);
   },
@@ -1031,6 +1308,12 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     const coord = useCoordinatorStore.getState();
     try {
       await getTransport().permanentlyDeleteAssets(ids);
+      const prunedCustomOrder = get().customAssetOrder.filter((id) => !delSet.has(id));
+      if (prunedCustomOrder.length !== get().customAssetOrder.length) {
+        persistCustomAssetOrder(prunedCustomOrder);
+        set({ customAssetOrder: prunedCustomOrder });
+      }
+      coord.pruneAssetCardFrameOverrides(ids);
       await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
       coord.pushToast({
         message: `已彻底删除 ${ids.length} 项素材`,
@@ -1780,13 +2063,182 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     set((s) => {
       const inAssets = s.assets.some((item) => item.id === asset.id);
       const inAllAssets = s.allAssets.some((item) => item.id === asset.id);
+      const nextAll = inAllAssets
+        ? s.allAssets.map((item) => (item.id === asset.id ? asset : item))
+        : [...s.allAssets, asset];
       return {
         assets: inAssets ? s.assets.map((item) => (item.id === asset.id ? asset : item)) : s.assets,
-        allAssets: inAllAssets
-          ? s.allAssets.map((item) => (item.id === asset.id ? asset : item))
-          : [...s.allAssets, asset],
+        allAssets: nextAll,
+        versionStacksByGroupId: buildVersionStacksByGroupId(nextAll),
       };
     });
+  },
+
+  versionStackSiblings(assetId) {
+    const state = get();
+    const pool = state.allAssets.length > 0 ? state.allAssets : state.assets;
+    return getVersionStackSiblingsFromPool(pool, assetId);
+  },
+
+  primaryVersionAsset(assetId) {
+    const siblings = get().versionStackSiblings(assetId);
+    return resolvePrimaryVersionAsset(siblings);
+  },
+
+  newerThanPrimaryCount(assetId) {
+    const siblings = get().versionStackSiblings(assetId);
+    return computeNewerThanPrimaryCount(siblings);
+  },
+
+  async detectVersionStackCandidate(input) {
+    return getTransport().detectVersionStackCandidate(input);
+  },
+
+  async manageVersionStack(mutation, destination) {
+    const coord = useCoordinatorStore.getState();
+    const initialCoordDest = coord.destination;
+    const updated = await getTransport().manageVersionStack(mutation);
+    for (const item of updated) {
+      get().patchSingleAssetInMemory(item);
+    }
+    await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
+    return updated;
+  },
+
+  async joinVersionStack({
+    assetIds,
+    targetAssetOrGroupId,
+    editorName = null,
+    changeNote = null,
+    versionLabel = null,
+    pinAsPrimary = false,
+    adoptTargetFolder = true,
+    destination,
+  }) {
+    return get().manageVersionStack(
+      {
+        action: 'join',
+        assetIDs: assetIds,
+        targetAssetOrGroupID: targetAssetOrGroupId,
+        editorName,
+        changeNote,
+        versionLabel,
+        pinAsPrimary,
+        adoptTargetFolder,
+      },
+      destination,
+    );
+  },
+
+  async createVersionStack({
+    assetIds,
+    primaryAssetId = null,
+    editorName = null,
+    changeNote = null,
+    destination,
+  }) {
+    return get().manageVersionStack(
+      {
+        action: 'create',
+        assetIDs: assetIds,
+        primaryAssetID: primaryAssetId,
+        editorName,
+        changeNote,
+        adoptTargetFolder: true,
+      },
+      destination,
+    );
+  },
+
+  async setPrimaryVersion(assetId, destination) {
+    return get().manageVersionStack(
+      {
+        action: 'setPrimary',
+        assetIDs: [assetId],
+        primaryAssetID: assetId,
+        pinAsPrimary: true,
+      },
+      destination,
+    );
+  },
+
+  async unstackVersion(assetId, destination) {
+    return get().manageVersionStack(
+      {
+        action: 'unstack',
+        assetIDs: [assetId],
+      },
+      destination,
+    );
+  },
+
+  async updateVersionMetadata({
+    assetId,
+    versionLabel = null,
+    editorName = null,
+    changeNote = null,
+    destination,
+  }) {
+    return get().manageVersionStack(
+      {
+        action: 'updateMeta',
+        assetIDs: [assetId],
+        versionLabel,
+        editorName,
+        changeNote,
+      },
+      destination,
+    );
+  },
+
+  async importNewVersionForAsset({
+    targetAssetId,
+    filePaths,
+    editorName = null,
+    changeNote = null,
+    pinAsPrimary = true,
+    destination,
+  }) {
+    if (filePaths.length === 0) return [];
+    const coord = useCoordinatorStore.getState();
+    const initialCoordDest = coord.destination;
+    const pool = get().allAssets.length > 0 ? get().allAssets : get().assets;
+    const targetAsset = pool.find((a) => a.id === targetAssetId) ?? null;
+    const targetFolderId = targetAsset?.folderID ?? null;
+    const ingested = await getTransport().ingestFiles(filePaths, targetFolderId, null);
+    if (ingested.length === 0) return [];
+    const targetGroupOrId = targetAsset?.richMetadata?.versionStack?.groupID ?? targetAssetId;
+    return get().manageVersionStack(
+      {
+        action: 'join',
+        assetIDs: ingested.map((a) => a.id),
+        targetAssetOrGroupID: targetGroupOrId,
+        editorName,
+        changeNote,
+        pinAsPrimary,
+        adoptTargetFolder: true,
+      },
+      resolvePostAwaitDestination(initialCoordDest, destination),
+    );
+  },
+
+  async readStructuredDocument(assetId) {
+    return getTransport().readStructuredDocument(assetId);
+  },
+
+  async compareDocumentVersions(input) {
+    return getTransport().compareDocumentVersions(input);
+  },
+
+  async synthesizeDocumentVersion({ destination, ...input }) {
+    const coord = useCoordinatorStore.getState();
+    const initialCoordDest = coord.destination;
+    const result = await getTransport().synthesizeDocumentVersion(input);
+    for (const item of result.updatedStackAssets) {
+      get().patchSingleAssetInMemory(item);
+    }
+    await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
+    return result;
   },
 }));
 

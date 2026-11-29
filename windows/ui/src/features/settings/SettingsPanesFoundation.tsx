@@ -30,6 +30,7 @@ import { getTransport } from '../../api/transport';
 import { runMaterialPackageImport } from '../import/materialPackageImport';
 import {
   CharkleSlider,
+  CustomSelect,
   DropdownMenu,
   MenuItem,
   MenuSeparator,
@@ -40,6 +41,7 @@ import {
 } from '../../design-system';
 import { useCoordinatorStore, useLibraryStore, useSyncAIStore } from '../../stores';
 import {
+  AUTO_SYNC_INTERVAL_OPTIONS,
   QUICKLOOK_ASSET_FORMAT_META,
   backendLocationSummary,
   backendModeLabel,
@@ -2996,6 +2998,40 @@ export const SyncSettingsPane: React.FC = () => {
 
       {/* 3. Sync Preferences */}
       <SettingsSection title="同步偏好">
+        <SettingsRow
+          title="自动同步间隔"
+          subtitle="应用运行期间在后台静默检查云端变更与待上传项；回到窗口时按冷却时间自动补齐"
+        >
+          <CustomSelect
+            ariaLabel="自动同步间隔"
+            size="sm"
+            className="min-w-[136px]"
+            disabled={isBusy}
+            value={String(Math.max(0, Math.round(draft.autoSyncIntervalSeconds ?? 120)))}
+            options={(() => {
+              const current = Math.max(0, Math.round(draft.autoSyncIntervalSeconds ?? 120));
+              const options = AUTO_SYNC_INTERVAL_OPTIONS.map((opt) => ({
+                value: String(opt.value),
+                label: opt.label,
+              }));
+              if (!AUTO_SYNC_INTERVAL_OPTIONS.some((opt) => opt.value === current)) {
+                options.unshift({
+                  value: String(current),
+                  label: `每 ${current} 秒`,
+                });
+              }
+              return options;
+            })()}
+            onChange={(val) => {
+              const parsed = Number(val);
+              if (!Number.isFinite(parsed) || parsed < 0) return;
+              persistQuiet({ ...draft, autoSyncIntervalSeconds: Math.round(parsed) });
+            }}
+          />
+        </SettingsRow>
+
+        <SettingsCardDivider />
+
         <SettingsRow
           title="同步轻量化预览图"
           subtitle="切换其他电脑时秒看完整画廊，无需等待下载原始大文件"

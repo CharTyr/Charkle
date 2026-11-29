@@ -233,4 +233,71 @@ describe('Charkle v1.4.0 Multi-Backend Sync & iCloud Drive UI', () => {
     expect(toasts.at(-1)?.tone).toBe('error');
     expect(toasts.at(-1)?.message).toContain('WebDAV 备份');
   });
+
+  it('renders Fluent 2 auto-sync interval picker (no native select) and enforces quiet background sync rules', async () => {
+    const { foregroundSyncCooldownMs } = await import('../types/domain');
+
+    expect(foregroundSyncCooldownMs(0)).toBeNull();
+    expect(foregroundSyncCooldownMs(120)).toBe(120_000);
+    expect(foregroundSyncCooldownMs(300)).toBe(180_000);
+    expect(foregroundSyncCooldownMs(600)).toBe(300_000);
+    expect(foregroundSyncCooldownMs(1800)).toBe(600_000);
+
+    const driveCfg: DriveSyncConfig = {
+      mode: 'directAPIWithGDirect',
+      rootFolderName: 'Charkle',
+      sharedFolderURLOrID: '',
+      mountPath: 'G:\\',
+      selectedGDirectAccount: null,
+      useGDirectIPAcceleration: true,
+      iCloudFolderName: 'Charkle',
+      iCloudCustomFolderPath: '',
+      webDAVServerURL: '',
+      webDAVUsername: '',
+      webDAVRemotePath: '/Charkle',
+      localLibraryPath: '',
+      autoSyncIntervalSeconds: 120,
+      syncThumbnails: true,
+      syncEmbeddings: true,
+      backends: [],
+    };
+    await mock.saveSyncConfig(driveCfg);
+    await useSyncAIStore.getState().refreshSyncAndCache();
+
+    const { container } = render(<SyncSettingsPane />);
+
+    expect(container.querySelectorAll('select')).toHaveLength(0);
+    const intervalTrigger = screen.getByRole('combobox', { name: '自动同步间隔' });
+    expect(intervalTrigger).toHaveTextContent('每 2 分钟');
+
+    // Manual-only interval (0) skips quiet sync cleanly without invoking transport.
+    let quietCalls = 0;
+    mock.syncQuietlyIfReady = async () => {
+      quietCalls += 1;
+      throw new Error('simulated transient offline');
+    };
+
+    const currentCfg = useSyncAIStore.getState().syncConfig!;
+    await act(async () => {
+      await useSyncAIStore
+        .getState()
+        .saveSyncConfig({ ...currentCfg, autoSyncIntervalSeconds: 0 }, undefined, { quiet: true });
+    });
+    const skipped = await useSyncAIStore.getState().syncQuietlyIfReady(true);
+    expect(skipped).toBeNull();
+    expect(quietCalls).toBe(0);
+
+    // Re-enable auto-sync -> transient network errors stay completely silent (no red error / toast).
+    await act(async () => {
+      await useSyncAIStore
+        .getState()
+        .saveSyncConfig({ ...currentCfg, autoSyncIntervalSeconds: 300 }, undefined, { quiet: true });
+    });
+    useCoordinatorStore.setState({ toasts: [] });
+    const quietFailed = await useSyncAIStore.getState().syncQuietlyIfReady(true);
+    expect(quietFailed).toBeNull();
+    expect(quietCalls).toBe(1);
+    expect(useSyncAIStore.getState().errorMessage).toBeNull();
+    expect(useCoordinatorStore.getState().toasts).toHaveLength(0);
+  });
 });

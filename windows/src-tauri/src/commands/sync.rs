@@ -43,8 +43,13 @@ pub fn sync_config(state: State<'_, AppState>) -> DriveSyncConfig {
 }
 
 #[tauri::command]
-pub fn save_sync_config(state: State<'_, AppState>, config: DriveSyncConfig) -> IpcResult<()> {
-    state.engine.save_sync_config(config).map_err(Into::into)
+pub async fn save_sync_config(
+    state: State<'_, AppState>,
+    config: DriveSyncConfig,
+) -> IpcResult<()> {
+    state.engine.save_sync_config(config)?;
+    state.engine.refresh_auto_sync();
+    Ok(())
 }
 
 #[tauri::command]
@@ -55,6 +60,18 @@ pub async fn sync_status(state: State<'_, AppState>) -> IpcResult<SyncStatus> {
 #[tauri::command]
 pub async fn sync_now(state: State<'_, AppState>) -> IpcResult<SyncReport> {
     state.engine.sync_now().await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn sync_quietly_if_ready(
+    state: State<'_, AppState>,
+    respect_auto_sync_enabled: Option<bool>,
+) -> IpcResult<Option<SyncReport>> {
+    state
+        .engine
+        .sync_quietly_if_ready(respect_auto_sync_enabled.unwrap_or(true))
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -155,6 +172,7 @@ pub async fn sign_in_google_drive(state: State<'_, AppState>) -> IpcResult<SyncS
             .update_signed_in_account(Some(info), sync_cfg.mode)
             .await;
     }
+    state.engine.refresh_auto_sync();
     Ok(state.engine.sync_status().await)
 }
 
@@ -176,6 +194,7 @@ pub async fn sign_out_google_drive(state: State<'_, AppState>) -> IpcResult<Sync
         .sync_engine()
         .update_signed_in_account(None, sync_cfg.mode)
         .await;
+    state.engine.refresh_auto_sync();
     Ok(state.engine.sync_status().await)
 }
 

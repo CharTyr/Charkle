@@ -1,6 +1,7 @@
 //! Typed Tauri v2 IPC command layer grouped by domain.
 
 pub mod assets;
+pub mod documents;
 pub mod folders;
 pub mod media;
 pub mod moodboard;

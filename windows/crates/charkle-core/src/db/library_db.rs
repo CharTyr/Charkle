@@ -22,6 +22,7 @@ use crate::models::core::{
     FolderRecord, LabColor, MediaKind, QuickJumpKind, QuickJumpMatch, SmartFolderRecord, SortOrder,
     TagCount,
 };
+use crate::models::document::StructuredDocumentPayload;
 use crate::models::media::{cosine_similarity, AssetVector, EmbeddingPrecision};
 use crate::models::moodboard::{BoardNodeKind, MoodboardDocument};
 use crate::models::sync::{
@@ -32,6 +33,7 @@ use crate::sync::MOUNTED_PATH_ID_PREFIX;
 use crate::wire::swift_codec::{canonical_json_bytes, format_swift_uuid, SyncFields};
 
 const SCHEMA_VERSION: i32 = 2;
+const DOCUMENT_CACHE_SCHEMA_VERSION: i32 = 1;
 const SMART_FOLDERS_STATE_KEY: &str = "smart_folders.v1";
 
 const INITIAL_SCHEMA: &str = r#"
@@ -186,6 +188,16 @@ impl LibraryDatabase {
                     fingerprint TEXT NOT NULL,
                     descriptor BLOB NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS document_content_cache (
+                    asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+                    content_hash TEXT NOT NULL,
+                    schema_version INTEGER NOT NULL DEFAULT 1,
+                    structured_json BLOB NOT NULL,
+                    plain_text TEXT NOT NULL,
+                    simhash64 INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS document_content_cache_hash ON document_content_cache(content_hash);
                 CREATE INDEX IF NOT EXISTS board_assets_asset_id ON board_assets(asset_id);
                 CREATE INDEX IF NOT EXISTS assets_pinned ON assets(pinned) WHERE pinned <> 0;",
             )?;
@@ -314,54 +326,103 @@ impl LibraryDatabase {
             }
         }
 
-        let fields = Self::search_fields(asset);
-        let old_fields = old.as_ref().map(Self::search_fields);
+        let cached_doc_text = Self::cached_plain_text_conn(conn, &id, &asset.content_hash)?;
+        let fields = Self::search_fields(asset, cached_doc_text.as_deref());
+        let old_fields = old
+            .as_ref()
+            .map(|o| Self::search_fields(o, cached_doc_text.as_deref()));
         if old_fields.as_ref() != Some(&fields) {
-            let row_id: i64 =
-                conn.query_row("SELECT rowid FROM assets WHERE id=?1", params![id], |r| {
-                    r.get(0)
-                })?;
-            if old.is_some() {
-                conn.execute("DELETE FROM assets_fts WHERE rowid=?1", params![row_id])?;
-            }
-            let pinyins: Vec<(String, String)> =
-                fields.iter().map(|f| search_text::pinyin(f)).collect();
-            let indexed: Vec<String> = fields.iter().map(|f| search_text::index(f)).collect();
-            let full_py = pinyins
-                .iter()
-                .map(|(f, _)| f.as_str())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let init_py = pinyins
-                .iter()
-                .map(|(_, i)| i.as_str())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-
-            conn.execute(
-                "INSERT INTO assets_fts(rowid,title,fileName,notes,tags,ocrText,aiDescription,sourceDomain,pinyin,initials)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                params![
-                    row_id,
-                    indexed[0],
-                    indexed[1],
-                    indexed[2],
-                    indexed[3],
-                    indexed[4],
-                    indexed[5],
-                    indexed[6],
-                    full_py,
-                    init_py,
-                ],
-            )?;
+            Self::rebuild_fts_row_conn(conn, &id, &fields, old.is_some())?;
         }
 
         Ok(())
     }
 
-    fn search_fields(asset: &AssetRecord) -> [String; 7] {
+    fn cached_plain_text_conn(
+        conn: &Connection,
+        asset_id_str: &str,
+        expected_content_hash: &str,
+    ) -> CoreResult<Option<String>> {
+        let row: Option<(String, i32, String)> = conn
+            .query_row(
+                "SELECT content_hash, schema_version, plain_text FROM document_content_cache WHERE asset_id=?1",
+                params![asset_id_str],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(hash, schema_ver, text)| {
+            if schema_ver == DOCUMENT_CACHE_SCHEMA_VERSION
+                && (expected_content_hash.is_empty() || hash == expected_content_hash)
+                && !text.is_empty()
+            {
+                Some(text)
+            } else {
+                None
+            }
+        }))
+    }
+
+    fn rebuild_fts_row_conn(
+        conn: &Connection,
+        asset_id_str: &str,
+        fields: &[String; 7],
+        delete_existing: bool,
+    ) -> CoreResult<()> {
+        let row_id: i64 = conn.query_row(
+            "SELECT rowid FROM assets WHERE id=?1",
+            params![asset_id_str],
+            |r| r.get(0),
+        )?;
+        if delete_existing {
+            conn.execute("DELETE FROM assets_fts WHERE rowid=?1", params![row_id])?;
+        }
+        let pinyins: Vec<(String, String)> = fields
+            .iter()
+            .map(|f| {
+                let bounded: String = f.chars().take(16_000).collect();
+                search_text::pinyin(&bounded)
+            })
+            .collect();
+        let indexed: Vec<String> = fields
+            .iter()
+            .map(|f| {
+                let bounded: String = f.chars().take(200_000).collect();
+                search_text::index(&bounded)
+            })
+            .collect();
+        let full_py = pinyins
+            .iter()
+            .map(|(f, _)| f.as_str())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let init_py = pinyins
+            .iter()
+            .map(|(_, i)| i.as_str())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        conn.execute(
+            "INSERT INTO assets_fts(rowid,title,fileName,notes,tags,ocrText,aiDescription,sourceDomain,pinyin,initials)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                row_id,
+                indexed[0],
+                indexed[1],
+                indexed[2],
+                indexed[3],
+                indexed[4],
+                indexed[5],
+                indexed[6],
+                full_py,
+                init_py,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn search_fields(asset: &AssetRecord, cached_document_text: Option<&str>) -> [String; 7] {
         let mut extra_ocr = asset.ocr_text.clone().unwrap_or_default();
         let append_block = |target: &mut String, block: String| {
             if !block.is_empty() {
@@ -495,6 +556,35 @@ impl LibraryDatabase {
                 .filter(|s| !s.is_empty())
                 .collect();
                 append_block(&mut extra_ocr, lines.join("\n"));
+            }
+
+            if let Some(ref stack) = rich.version_stack {
+                let stack_parts: Vec<&str> = [
+                    stack.version_label.as_deref().unwrap_or(""),
+                    stack.editor_name.as_deref().unwrap_or(""),
+                    stack.change_note.as_deref().unwrap_or(""),
+                ]
+                .into_iter()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+                if !stack_parts.is_empty() {
+                    append_block(&mut extra_ocr, stack_parts.join(" "));
+                }
+            }
+
+            if let Some(ref doc) = rich.document {
+                if !doc.sheet_names.is_empty() {
+                    append_block(&mut extra_ocr, doc.sheet_names.join(" "));
+                }
+            }
+        }
+
+        if let Some(doc_text) = cached_document_text {
+            let trimmed = doc_text.trim();
+            if !trimmed.is_empty() {
+                let bounded: String = trimmed.chars().take(64_000).collect();
+                append_block(&mut extra_ocr, bounded);
             }
         }
 
@@ -1524,11 +1614,157 @@ impl LibraryDatabase {
     pub fn inbox_count(&self) -> CoreResult<usize> {
         let conn = self.lock_conn()?;
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM assets WHERE folder_id IS NULL AND trashed=0",
+            "SELECT COUNT(DISTINCT COALESCE(json_extract(CAST(payload AS TEXT), '$.richMetadata.versionStack.groupID'), id))
+             FROM assets
+             WHERE folder_id IS NULL AND trashed=0",
             [],
             |r| r.get(0),
         )?;
         Ok(count.max(0) as usize)
+    }
+
+    // =========================================================================
+    // Local Derived Document Content Cache & Version Stack Queries
+    // =========================================================================
+
+    pub fn cached_structured_document(
+        &self,
+        asset_id: Uuid,
+        expected_content_hash: &str,
+    ) -> CoreResult<Option<(StructuredDocumentPayload, i64)>> {
+        let conn = self.lock_conn()?;
+        let id_str = format_swift_uuid(&asset_id);
+        let row: Option<(String, i32, Vec<u8>, i64)> = conn
+            .query_row(
+                "SELECT content_hash, schema_version, structured_json, simhash64
+                 FROM document_content_cache
+                 WHERE asset_id=?1",
+                params![id_str],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((hash, schema_ver, json_bytes, simhash64)) = row else {
+            return Ok(None);
+        };
+        if schema_ver != DOCUMENT_CACHE_SCHEMA_VERSION
+            || (!expected_content_hash.is_empty() && hash != expected_content_hash)
+        {
+            return Ok(None);
+        }
+        let payload: StructuredDocumentPayload = serde_json::from_slice(&json_bytes)?;
+        Ok(Some((payload, simhash64)))
+    }
+
+    pub fn upsert_document_content_cache(
+        &self,
+        asset_id: Uuid,
+        content_hash: &str,
+        payload: &StructuredDocumentPayload,
+        simhash64: i64,
+    ) -> CoreResult<()> {
+        let json_bytes = serde_json::to_vec(payload)?;
+        let updated_unix = Utc::now().timestamp_millis() as f64 / 1000.0;
+        let id_str = format_swift_uuid(&asset_id);
+        self.with_transaction(|conn| {
+            conn.execute(
+                "INSERT INTO document_content_cache (asset_id, content_hash, schema_version, structured_json, plain_text, simhash64, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(asset_id) DO UPDATE SET
+                    content_hash=excluded.content_hash,
+                    schema_version=excluded.schema_version,
+                    structured_json=excluded.structured_json,
+                    plain_text=excluded.plain_text,
+                    simhash64=excluded.simhash64,
+                    updated_at=excluded.updated_at",
+                params![
+                    id_str,
+                    content_hash,
+                    DOCUMENT_CACHE_SCHEMA_VERSION,
+                    json_bytes,
+                    payload.plain_text,
+                    simhash64,
+                    updated_unix,
+                ],
+            )?;
+            if let Some(asset) = Self::asset_by_id_conn(conn, asset_id)? {
+                let fields = Self::search_fields(&asset, Some(&payload.plain_text));
+                Self::rebuild_fts_row_conn(conn, &id_str, &fields, true)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn document_simhashes(
+        &self,
+        excluding_asset_id: Option<Uuid>,
+    ) -> CoreResult<HashMap<Uuid, i64>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT c.asset_id, c.simhash64
+             FROM document_content_cache c
+             JOIN assets a ON a.id = c.asset_id
+             WHERE a.trashed = 0 AND c.simhash64 <> 0",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id_str, hash) = row?;
+            if let Ok(uid) = Uuid::parse_str(&id_str) {
+                if excluding_asset_id != Some(uid) {
+                    out.insert(uid, hash);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn fetch_version_stack_siblings(&self, group_id: Uuid) -> CoreResult<Vec<AssetRecord>> {
+        let conn = self.lock_conn()?;
+        Self::fetch_version_stack_siblings_conn(&conn, group_id)
+    }
+
+    fn fetch_version_stack_siblings_conn(
+        conn: &Connection,
+        group_id: Uuid,
+    ) -> CoreResult<Vec<AssetRecord>> {
+        let gid_str = format_swift_uuid(&group_id);
+        let mut stmt = conn.prepare(
+            "SELECT payload FROM assets
+             WHERE json_extract(CAST(payload AS TEXT), '$.richMetadata.versionStack.groupID') = ?1",
+        )?;
+        let rows = stmt.query_map(params![gid_str], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let bytes = row?;
+            out.push(serde_json::from_slice::<AssetRecord>(&bytes)?);
+        }
+        Ok(crate::models::core::AssetVersionStackMetadata::sorted_versions(&out))
+    }
+
+    pub fn fetch_stacked_assets(&self) -> CoreResult<Vec<AssetRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT payload FROM assets
+             WHERE json_extract(CAST(payload AS TEXT), '$.richMetadata.versionStack.groupID') IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let bytes = row?;
+            out.push(serde_json::from_slice::<AssetRecord>(&bytes)?);
+        }
+        Ok(out)
+    }
+
+    pub fn fetch_assets_by_ids(&self, ids: &[Uuid]) -> CoreResult<Vec<AssetRecord>> {
+        let conn = self.lock_conn()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if let Some(asset) = Self::asset_by_id_conn(&conn, id)? {
+                out.push(asset);
+            }
+        }
+        Ok(out)
     }
 
     pub fn is_empty(&self) -> CoreResult<bool> {
@@ -2523,6 +2759,7 @@ impl LibraryDatabase {
 
             let mut seen = HashSet::with_capacity(patch.asset_ids.len());
             let mut changed = Vec::with_capacity(patch.asset_ids.len());
+            let mut touched_group_ids: HashSet<Uuid> = HashSet::new();
             for &id in &patch.asset_ids {
                 if !seen.insert(id) {
                     continue;
@@ -2530,6 +2767,9 @@ impl LibraryDatabase {
                 let Some(mut asset) = Self::asset_by_id_conn(conn, id)? else {
                     continue;
                 };
+                if let Some(gid) = asset.version_group_id() {
+                    touched_group_ids.insert(gid);
+                }
                 if let Some(ref title) = patch.title {
                     let clean = title.trim();
                     if !clean.is_empty() {
@@ -2616,6 +2856,48 @@ impl LibraryDatabase {
 
                 changed.push(Self::save_asset_locally_conn(conn, &asset, true)?);
             }
+
+            // Propagate folder assignment and trash state across remaining siblings sharing a version stack
+            let propagates_location_or_trash = patch.propagate_to_version_stack
+                && (patch.folder_assignment != FolderAssignment::Unchanged
+                    || patch.is_trashed.is_some());
+            if propagates_location_or_trash && !touched_group_ids.is_empty() {
+                for gid in touched_group_ids {
+                    let siblings = Self::fetch_version_stack_siblings_conn(conn, gid)?;
+                    for mut sibling in siblings {
+                        if seen.contains(&sibling.id) {
+                            continue;
+                        }
+                        let mut mutated = false;
+                        match patch.folder_assignment {
+                            FolderAssignment::Unchanged => {}
+                            FolderAssignment::Inbox => {
+                                if sibling.folder_id.is_some() {
+                                    sibling.folder_id = None;
+                                    mutated = true;
+                                }
+                            }
+                            FolderAssignment::Folder(fid) => {
+                                if sibling.folder_id != Some(fid) {
+                                    sibling.folder_id = Some(fid);
+                                    mutated = true;
+                                }
+                            }
+                        }
+                        if let Some(trashed) = patch.is_trashed {
+                            if sibling.is_trashed != trashed {
+                                sibling.is_trashed = trashed;
+                                mutated = true;
+                            }
+                        }
+                        if mutated {
+                            seen.insert(sibling.id);
+                            changed.push(Self::save_asset_locally_conn(conn, &sibling, true)?);
+                        }
+                    }
+                }
+            }
+
             Ok(changed)
         })
     }

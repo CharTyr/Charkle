@@ -37,6 +37,23 @@ pub trait VolumeMountInspector: Send + Sync {
     fn is_mount_available(&self, path: &Path) -> bool;
 }
 
+/// Legacy binary office document plain-text extraction seam (Win32 `IFilter` + OLE fallback on Windows).
+#[async_trait]
+pub trait LegacyDocumentTextProvider: Send + Sync {
+    async fn extract_plain_text(&self, file_path: &Path) -> Result<Option<String>, String>;
+}
+
+/// No-op legacy document text provider used in headless tests, CLI, and non-Windows targets.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopLegacyDocumentTextProvider;
+
+#[async_trait]
+impl LegacyDocumentTextProvider for NoopLegacyDocumentTextProvider {
+    async fn extract_plain_text(&self, _file_path: &Path) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+}
+
 /// Captured offscreen webpage screenshot + DOM metadata (Tier 2 / Layer 5 SPA web bookmark fallback).
 #[derive(Debug, Clone, Default)]
 pub struct WebPageSnapshot {

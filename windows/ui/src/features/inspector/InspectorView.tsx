@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom';
 import { Collapsible as BaseCollapsible } from '@base-ui/react/collapsible';
 import {
+  Add16Regular,
   AlignBottom16Regular,
   AlignTop16Regular,
   ArrowCircleDown16Regular,
@@ -25,15 +26,18 @@ import {
   Cut16Regular,
   Delete16Regular,
   Dismiss16Regular,
+  DocumentAdd16Regular,
   DocumentText16Regular,
   Filmstrip16Regular,
   Folder16Regular,
   FolderOpen16Regular,
   Grid16Regular,
+  History16Regular,
   Image16Regular,
   ImageMultiple16Regular,
   Info16Regular,
   LayerDiagonal16Regular,
+  Link16Regular,
   Location16Regular,
   MoreHorizontal16Regular,
   NumberSymbol16Regular,
@@ -75,6 +79,7 @@ import {
   INSPECTOR_GROUP_MAP,
   getEffectiveSocialAttachments,
   getFolderDisplayPath,
+  getVersionStackSiblingsFromPool,
   isInspectorExpandedGroupsCustomized,
   isInspectorGroupOrderCustomized,
   isPlainWebBookmark,
@@ -87,6 +92,7 @@ import {
   type InspectorGroupId,
 } from '../../stores';
 import {
+  areMediaKindsStackCompatible,
   documentFormatLabel,
   formatSocialDisplayHandle,
   formatVideoClipRange,
@@ -99,6 +105,8 @@ import {
   isVideoSocialPlatform,
   isZeroDownloadVideoBookmark,
   mediaKindLabel,
+  newerThanPrimaryCount,
+  resolvePrimaryVersionAsset,
   resolveSocialMediaUrl,
   sanitizeClipColorHex,
   type AIGenerationMetadata,
@@ -111,6 +119,7 @@ import { beginPointerDrag, wasRecentPointerDrag } from '../dnd/PointerDragContex
 import { FolderMoveMenu } from '../sidebar/FolderMoveMenu';
 import { VideoDownloadModal } from '../video/VideoDownloadModal';
 import { ResizableAssetPreview } from './ResizableAssetPreview';
+import { VersionHistorySection } from './VersionHistorySection';
 import {
   INSPECTOR_DRAG_THRESHOLD_PX,
   INSPECTOR_LONG_PRESS_MS,
@@ -666,6 +675,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
 
   const assets = useLibraryStore((s) => s.assets);
   const allAssets = useLibraryStore((s) => s.allAssets);
+  const versionStacksByGroupId = useLibraryStore((s) => s.versionStacksByGroupId);
   const thumbnailRevisions = useLibraryStore((s) => s.thumbnailRevisions);
   const folders = useLibraryStore((s) => s.folders);
   const updateAssets = useLibraryStore((s) => s.updateAssets);
@@ -683,6 +693,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const extractSocialAttachment = useLibraryStore((s) => s.extractSocialAttachment);
   const extractAllSocialAttachments = useLibraryStore((s) => s.extractAllSocialAttachments);
   const releaseBookmarkLocalVideos = useLibraryStore((s) => s.releaseBookmarkLocalVideos);
+  const createVersionStack = useLibraryStore((s) => s.createVersionStack);
 
   const aiState = useSyncAIStore((s) => s.aiState);
   const typesafeState = useSyncAIStore((s) => s.typesafeState);
@@ -882,10 +893,35 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     lastSwap: InspectorDragSwapRecord | null;
   } | null>(null);
 
+  const [versionImportNonce, setVersionImportNonce] = useState(0);
+  const [versionLinkNonce, setVersionLinkNonce] = useState(0);
+  const [quickLookVersionExpanded, setQuickLookVersionExpanded] = useState<boolean | null>(null);
+
   const expandedGroupSet = useMemo(
     () => new Set<InspectorGroupId>(inspectorExpandedGroups),
     [inspectorExpandedGroups],
   );
+
+  const isGroupExpanded = useCallback(
+    (groupId: InspectorGroupId): boolean => {
+      if (groupId === 'versionHistory' && isQuickLookHosted) {
+        return quickLookVersionExpanded ?? true;
+      }
+      return expandedGroupSet.has(groupId);
+    },
+    [expandedGroupSet, isQuickLookHosted, quickLookVersionExpanded],
+  );
+
+  const assetVersionSiblings = useMemo(() => {
+    if (!asset) return [];
+    const gid = asset.richMetadata?.versionStack?.groupID;
+    if (gid && versionStacksByGroupId[gid]?.length) {
+      return versionStacksByGroupId[gid];
+    }
+    const pool = allAssets.length > 0 ? allAssets : assets;
+    const resolved = getVersionStackSiblingsFromPool(pool, asset.id);
+    return resolved.length > 0 ? resolved : [asset];
+  }, [asset, versionStacksByGroupId, allAssets, assets]);
 
   const availableCardSet = useMemo<Set<InspectorCardId>>(() => {
     const set = new Set<InspectorCardId>();
@@ -895,6 +931,16 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     set.add('colorsAndTags');
     set.add('notesAndOCR');
     set.add('mediaSpecs');
+
+    const showVersionHistory =
+      !asset.isTrashed &&
+      ((isQuickLookHosted && asset.mediaKind !== 'webBookmark') ||
+        asset.mediaKind === 'document' ||
+        assetVersionSiblings.length > 1 ||
+        Boolean(asset.richMetadata?.versionStack));
+    if (showVersionHistory) {
+      set.add('versionHistory');
+    }
 
     const exif = asset.richMetadata?.photoExif;
     const aiGen = asset.richMetadata?.aiGeneration;
@@ -921,7 +967,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     if (asset.richMetadata?.githubRepo) set.add('githubRepo');
     if (hasSocialOrWebMedia) set.add('socialMediaExtract');
     return set;
-  }, [asset]);
+  }, [asset, isQuickLookHosted, assetVersionSiblings.length]);
 
   const visibleGroups = useMemo<InspectorGroupId[]>(() => {
     if (!asset) return [];
@@ -1400,9 +1446,12 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           flushPendingNotes();
         }
       }
+      if (groupId === 'versionHistory' && isQuickLookHosted) {
+        setQuickLookVersionExpanded(nextExpanded);
+      }
       setInspectorGroupExpanded(groupId, nextExpanded);
     },
-    [flushPendingNotes, flushPendingTitle, setInspectorGroupExpanded],
+    [flushPendingNotes, flushPendingTitle, isQuickLookHosted, setInspectorGroupExpanded],
   );
 
   // Lazy similar assets & EXIF hydration
@@ -3645,6 +3694,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     };
     return {
       overview: makeRef('overview'),
+      versionHistory: makeRef('versionHistory'),
       colorsAndTags: makeRef('colorsAndTags'),
       sourceMedia: makeRef('sourceMedia'),
       notesAndText: makeRef('notesAndText'),
@@ -3666,7 +3716,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     const def = INSPECTOR_GROUP_MAP[groupId];
     if (!def) return null;
 
-    const expanded = expandedGroupSet.has(groupId);
+    const expanded = isGroupExpanded(groupId);
     const isPressingSelf = pressingGroupId === groupId && activeGroupDragId === null;
     const isDraggingSelf = activeGroupDragId === groupId;
     const isAnyDragging = activeGroupDragId !== null;
@@ -3712,6 +3762,79 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           <InspectorInnerDivider />
           {renderSingleAssetCard('quickActions', targetAsset)}
         </>
+      );
+    } else if (groupId === 'versionHistory') {
+      icon = <History16Regular className="w-3.5 h-3.5" />;
+      const siblings = assetVersionSiblings.length > 0 ? assetVersionSiblings : [targetAsset];
+      const primaryVer = resolvePrimaryVersionAsset(siblings) ?? targetAsset;
+      const primaryVerIdx = siblings.findIndex((s) => s.id === primaryVer.id);
+      const primaryNum =
+        primaryVer.richMetadata?.versionStack?.versionNumber ??
+        (primaryVerIdx >= 0 ? primaryVerIdx + 1 : 1);
+      const newerCount = newerThanPrimaryCount(siblings);
+
+      if (siblings.length >= 2) {
+        summary = (
+          <>
+            <span className="text-[10.5px] text-[var(--text-tertiary)] charkle-tabular truncate">
+              {expanded ? `${siblings.length} 版` : `${siblings.length} 版 · 主版 v${primaryNum}`}
+            </span>
+            {newerCount > 0 && (
+              <span
+                title={`主版本之后还有 ${newerCount} 个更新版本`}
+                className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[9.5px] font-semibold charkle-tabular shrink-0"
+              >
+                +{newerCount}
+              </span>
+            )}
+          </>
+        );
+      } else {
+        summary = (
+          <span className="text-[10.5px] text-[var(--text-tertiary)] charkle-tabular shrink-0">
+            v1
+          </span>
+        );
+      }
+
+      expandedAction = (
+        <DropdownMenu
+          align="end"
+          side="bottom"
+          trigger={
+            <button
+              type="button"
+              data-testid="inspector-version-header-add-btn"
+              aria-label="添加版本"
+              className="charkle-pressable inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[10.5px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer"
+            >
+              <Add16Regular className="w-3 h-3" />
+              <span>添加</span>
+            </button>
+          }
+        >
+          <MenuItem
+            icon={<DocumentAdd16Regular className="w-3.5 h-3.5" />}
+            onSelect={() => setVersionImportNonce((n) => n + 1)}
+          >
+            导入新版本…
+          </MenuItem>
+          <MenuItem
+            icon={<Link16Regular className="w-3.5 h-3.5" />}
+            onSelect={() => setVersionLinkNonce((n) => n + 1)}
+          >
+            关联库内文件…
+          </MenuItem>
+        </DropdownMenu>
+      );
+
+      body = (
+        <VersionHistorySection
+          asset={targetAsset}
+          isQuickLookHosted={isQuickLookHosted}
+          importNewVersionNonce={versionImportNonce}
+          openLinkPopoverNonce={versionLinkNonce}
+        />
       );
     } else if (groupId === 'colorsAndTags') {
       icon = <Color16Regular className="w-3.5 h-3.5" />;
@@ -4328,6 +4451,48 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               icon={<Options16Regular className="w-3.5 h-3.5" />}
             >
               <div className="flex flex-col gap-2">
+                {(() => {
+                  const firstKind = selectedAssets[0]?.mediaKind;
+                  const canStackSelection =
+                    selectedAssets.length >= 2 &&
+                    Boolean(firstKind) &&
+                    selectedAssets.every(
+                      (item) =>
+                        !item.isTrashed &&
+                        areMediaKindsStackCompatible(firstKind!, item.mediaKind),
+                    );
+                  if (!canStackSelection) return null;
+                  return (
+                    <button
+                      type="button"
+                      data-testid="inspector-batch-merge-versions-btn"
+                      onClick={() => {
+                        void createVersionStack({ assetIds: ids, destination })
+                          .then((stack) => {
+                            const primaryItem = resolvePrimaryVersionAsset(stack) ?? stack[stack.length - 1];
+                            if (primaryItem) {
+                              setSelection([primaryItem.id], primaryItem.id);
+                            }
+                            pushToast({
+                              message: `已将 ${ids.length} 项合并为历史版本组（共 ${stack.length} 版）`,
+                              tone: 'success',
+                            });
+                          })
+                          .catch((err) =>
+                            pushToast({
+                              message: err instanceof Error ? err.message : '合并历史版本失败',
+                              tone: 'error',
+                            }),
+                          );
+                      }}
+                      className="charkle-pressable win-control-elevation w-full px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-2 cursor-pointer"
+                    >
+                      <History16Regular className="w-3.5 h-3.5 text-[var(--accent)]" />
+                      <span>合并为历史版本 ({ids.length} 项)</span>
+                    </button>
+                  );
+                })()}
+
                 <button
                   type="button"
                   onClick={() => {
@@ -4422,7 +4587,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const contextGroupIsLast =
     contextGroupIdx !== -1 && contextGroupIdx === visibleGroups.length - 1;
   const contextGroupExpanded = groupContextMenu
-    ? expandedGroupSet.has(groupContextMenu.groupId)
+    ? isGroupExpanded(groupContextMenu.groupId)
     : false;
 
   return (
@@ -4709,6 +4874,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             <button
               type="button"
               onClick={() => {
+                if (isQuickLookHosted) setQuickLookVersionExpanded(true);
                 setAllInspectorGroupsExpanded(true);
                 setGroupContextMenu(null);
               }}
@@ -4720,6 +4886,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             <button
               type="button"
               onClick={() => {
+                if (isQuickLookHosted) setQuickLookVersionExpanded(null);
                 resetInspectorExpandedGroups();
                 setGroupContextMenu(null);
               }}

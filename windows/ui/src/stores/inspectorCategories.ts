@@ -1,6 +1,7 @@
 export type InspectorCardId =
   | 'previewIdentity'
   | 'quickActions'
+  | 'versionHistory'
   | 'colorsAndTags'
   | 'notesAndOCR'
   | 'aiGeneration'
@@ -19,10 +20,12 @@ export const DEFAULT_INSPECTOR_CARD_ORDER: InspectorCardId[] = [
   'mediaSpecs',
   'githubRepo',
   'socialMediaExtract',
+  'versionHistory',
 ];
 
 export type InspectorGroupId =
   | 'overview'
+  | 'versionHistory'
   | 'colorsAndTags'
   | 'sourceMedia'
   | 'notesAndText'
@@ -53,6 +56,14 @@ export const INSPECTOR_GROUP_DEFINITIONS: readonly InspectorGroupDefinition[] = 
     description: '素材预览、标题评分、文件夹归属与常用快捷操作',
     defaultExpanded: true,
     cards: ['previewIdentity', 'quickActions'],
+  },
+  {
+    id: 'versionHistory',
+    title: '历史版本',
+    description: '文件与文档的历次修订版本、主版本锁定、差异对比与双向合并',
+    defaultExpanded: false,
+    cards: ['versionHistory'],
+    conditional: true,
   },
   {
     id: 'colorsAndTags',

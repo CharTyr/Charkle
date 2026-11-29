@@ -9,11 +9,15 @@ pub mod audio;
 pub mod color;
 pub mod dedup;
 pub mod document;
+pub mod document_diff;
+pub mod document_merge;
+pub mod document_parser;
 pub mod douyin;
 pub mod eaglepack;
 pub mod metadata;
 pub mod pureref;
 pub mod resolvers;
+pub mod version_stack;
 pub mod video_auth;
 pub mod video_platform;
 pub mod video_tools;
@@ -28,6 +32,12 @@ pub use dedup::{
     DeduplicationResolutionPlan, DeduplicationScanReport, DeduplicationScanScope,
     DeduplicationSensitivity, DuplicateAssetCandidate, DuplicateDisposalMode, DuplicateGroup,
     DuplicateMatchKind, IndexedMediaAsset, SmartDeduplicator,
+};
+pub use document_diff::{compare_documents, tokenize_inline_atoms};
+pub use document_merge::synthesize_merged_document_file;
+pub use document_parser::{
+    count_document_words, decode_multi_encoding_text, extract_ole_utf16_fallback,
+    parse_document_file, parse_docx, split_plain_paragraphs, ParsedDocumentBundle,
 };
 pub use douyin::{
     douyin_classification_tag, DouyinPostReference, DouyinPostResolver, DouyinURLParser,
@@ -48,6 +58,9 @@ pub use resolvers::{
     GitHubRepoURLParser, ParsedWebHtml, ResolvedSocialPost, ResolvedWebBookmark,
     SocialPostReference, SocialPostResolver, SocialPostURLParser, WebBookmarkResolver,
     WebURLParser, XPostReference, XPostURLParser,
+};
+pub use version_stack::{
+    are_media_kinds_stack_compatible, DocumentSimHash, NormalizedVersionStem, VersionStemNormalizer,
 };
 pub use video_auth::{
     build_http_cookie_header, build_verified_account_status, format_netscape_cookies_txt,

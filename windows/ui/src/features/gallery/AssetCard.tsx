@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowDownload16Regular,
+  ArrowSwap16Regular,
   ArrowUndo16Regular,
   ArrowUpRight16Regular,
   Board16Regular,
+  BranchFork16Regular,
   Chat16Regular,
   Checkmark16Regular,
   ChevronRight16Regular,
@@ -17,6 +19,7 @@ import {
   Eye16Regular,
   FolderArrowRight16Regular,
   FolderOpen16Regular,
+  History16Regular,
   Image20Regular,
   Open16Regular,
   Play16Filled,
@@ -44,8 +47,11 @@ import {
   useMoodboardStore,
 } from '../../stores';
 import {
+  areMediaKindsStackCompatible,
   formatSocialDisplayHandle,
   hasLocalVideoOriginal,
+  newerThanPrimaryCount,
+  resolvePrimaryVersionAsset,
   resolveSocialMediaUrl,
   type AssetRecord,
 } from '../../types/domain';
@@ -70,6 +76,9 @@ export interface AssetCardProps {
   height: number;
   colSpan?: number;
   isBeingResized?: boolean;
+  canReorder?: boolean;
+  reorderAxis?: 'masonry' | 'horizontal';
+  reorderIndex?: number;
   x?: number;
   y?: number;
   zIndex?: number;
@@ -188,6 +197,7 @@ const AssetCardContextMenu: React.FC<AssetCardContextMenuProps> = ({
   const destination = useCoordinatorStore((s) => s.destination);
   const setSelection = useCoordinatorStore((s) => s.setSelection);
   const clearSelection = useCoordinatorStore((s) => s.clearSelection);
+  const openQuickLookInDiff = useCoordinatorStore((s) => s.openQuickLookInDiff);
   const activeMoodboardId = useCoordinatorStore((s) => s.activeMoodboardId);
   const setMoodboardGeneratorOpen = useCoordinatorStore((s) => s.setMoodboardGeneratorOpen);
   const assetCardFrameOverrides = useCoordinatorStore((s) => s.assetCardFrameOverrides);
@@ -197,6 +207,8 @@ const AssetCardContextMenu: React.FC<AssetCardContextMenuProps> = ({
   const folders = useLibraryStore((s) => s.folders);
   const updateAssets = useLibraryStore((s) => s.updateAssets);
   const releaseBookmarkLocalVideos = useLibraryStore((s) => s.releaseBookmarkLocalVideos);
+  const createVersionStack = useLibraryStore((s) => s.createVersionStack);
+  const unstackVersion = useLibraryStore((s) => s.unstackVersion);
   const boards = useMoodboardStore((s) => s.boards);
   const addAssetsToBoard = useMoodboardStore((s) => s.addAssetsToBoard);
 
@@ -204,6 +216,30 @@ const AssetCardContextMenu: React.FC<AssetCardContextMenuProps> = ({
   const menuTargetIds = menuState.targetIds;
   const menuCountSuffix = menuTargetIds.length > 1 ? ` (${menuTargetIds.length} 项)` : '';
   const customFramedTargetIds = menuTargetIds.filter((id) => Boolean(assetCardFrameOverrides[id]));
+  const versionMenuContext = (() => {
+    const lib = useLibraryStore.getState();
+    const byId = new Map<string, AssetRecord>();
+    for (const item of lib.assets) byId.set(item.id, item);
+    for (const item of lib.allAssets) {
+      if (!byId.has(item.id)) byId.set(item.id, item);
+    }
+    byId.set(asset.id, asset);
+
+    const targets = menuTargetIds
+      .map((id) => byId.get(id))
+      .filter((item): item is AssetRecord => Boolean(item));
+    const canMergeStack =
+      targets.length >= 2 &&
+      targets.every(
+        (item) =>
+          !item.isTrashed && areMediaKindsStackCompatible(targets[0]!.mediaKind, item.mediaKind),
+      );
+
+    const gid = asset.richMetadata?.versionStack?.groupID;
+    const stackSiblings = gid ? (lib.versionStacksByGroupId[gid] ?? []) : [];
+    const hasSingleCardStack = menuTargetIds.length === 1 && stackSiblings.length >= 2;
+    return { canMergeStack, hasSingleCardStack, stackSiblings };
+  })();
   const releasableVideoIds = (() => {
     if (menuTargetIds.length === 1 && menuTargetIds[0] === asset.id) {
       return !asset.isTrashed && asset.mediaKind === 'webBookmark' && hasLocalVideoOriginal(asset)
@@ -602,6 +638,93 @@ const AssetCardContextMenu: React.FC<AssetCardContextMenuProps> = ({
               </button>
             )}
 
+            {versionMenuContext.canMergeStack && (
+              <button
+                type="button"
+                data-testid="asset-card-merge-version-stack"
+                onClick={() => {
+                  const ids = [...menuTargetIds];
+                  onClose();
+                  void createVersionStack({ assetIds: ids, destination })
+                    .then((stack) => {
+                      const primary = resolvePrimaryVersionAsset(stack) ?? stack[stack.length - 1];
+                      if (primary) {
+                        setSelection([primary.id], primary.id);
+                      }
+                      pushToast({
+                        message: `已合并为历史版本组（共 ${stack.length} 版）`,
+                        tone: 'success',
+                      });
+                    })
+                    .catch((err) =>
+                      pushToast({
+                        message: err instanceof Error ? err.message : '合并历史版本失败',
+                        tone: 'error',
+                      }),
+                    );
+                }}
+                className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
+              >
+                <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--accent)]">
+                  <History16Regular className="w-4 h-4" />
+                </span>
+                <span className="flex-1 min-w-0 truncate">合并为历史版本{menuCountSuffix}</span>
+              </button>
+            )}
+
+            {versionMenuContext.hasSingleCardStack && (
+              <>
+                <button
+                  type="button"
+                  data-testid="asset-card-compare-versions"
+                  onClick={() => {
+                    const sibs = versionMenuContext.stackSiblings;
+                    const base = sibs[sibs.length - 2] ?? sibs[0];
+                    const target = sibs[sibs.length - 1] ?? asset;
+                    onClose();
+                    openQuickLookInDiff({
+                      assetId: target.id,
+                      baseAssetId: base?.id ?? null,
+                      targetAssetId: target.id,
+                      mode: 'diff',
+                    });
+                  }}
+                  className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
+                >
+                  <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--accent)]">
+                    <ArrowSwap16Regular className="w-4 h-4" />
+                  </span>
+                  <span className="flex-1 min-w-0 truncate">
+                    对比历史版本 ({versionMenuContext.stackSiblings.length} 版)
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="asset-card-unstack-version"
+                  onClick={() => {
+                    const id = asset.id;
+                    onClose();
+                    void unstackVersion(id, destination)
+                      .then(() =>
+                        pushToast({ message: '已拆分为独立素材', tone: 'info' }),
+                      )
+                      .catch((err) =>
+                        pushToast({
+                          message: err instanceof Error ? err.message : '拆分版本失败',
+                          tone: 'error',
+                        }),
+                      );
+                  }}
+                  className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
+                >
+                  <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
+                    <BranchFork16Regular className="w-4 h-4" />
+                  </span>
+                  <span className="flex-1 min-w-0 truncate">拆分为独立素材</span>
+                </button>
+              </>
+            )}
+
             <div className="my-1 mx-2 h-px bg-[var(--win-stroke-divider)]" />
 
             <button
@@ -697,6 +820,9 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
   height,
   colSpan,
   isBeingResized = false,
+  canReorder = false,
+  reorderAxis = 'masonry',
+  reorderIndex,
   x,
   y,
   zIndex,
@@ -726,10 +852,24 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
 
   const mediaRevision = useLibraryStore((s) => s.mediaRevision);
   const cardThumbRevision = useLibraryStore((s) => s.thumbnailRevisions[asset.id] ?? 0);
+  const stackGroupId = asset.richMetadata?.versionStack?.groupID ?? null;
+  const versionStackCount = useLibraryStore((s) =>
+    stackGroupId ? (s.versionStacksByGroupId[stackGroupId]?.length ?? 1) : 1,
+  );
+  const versionStackNewerCount = useLibraryStore((s) => {
+    if (!stackGroupId) return 0;
+    const sibs = s.versionStacksByGroupId[stackGroupId];
+    return sibs && sibs.length >= 2 ? newerThanPrimaryCount(sibs) : 0;
+  });
   const effectiveThumbRev = mediaRevision + cardThumbRevision;
 
   const isBeingDragged = useDndStore(
     (s) => s.pointerDrag?.kind === 'assets' && s.pointerDrag.assetIds.includes(asset.id),
+  );
+  const reorderDropZone = useDndStore((s) =>
+    s.pointerTarget?.kind === 'assetReorder' && s.pointerTarget.assetId === asset.id
+      ? s.pointerTarget.zone
+      : null,
   );
 
   useEffect(() => {
@@ -1085,6 +1225,11 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
         data-asset-card-id={asset.id}
         data-card-col-span={colSpan ?? 1}
         data-card-resizing={isBeingResized ? 'true' : undefined}
+        data-reorder-asset-id={canReorder ? asset.id : undefined}
+        data-reorder-axis={canReorder ? reorderAxis : undefined}
+        data-reorder-index={canReorder && reorderIndex !== undefined ? reorderIndex : undefined}
+        data-reorder-label={canReorder ? asset.title : undefined}
+        data-reorder-drop-zone={reorderDropZone ?? undefined}
         data-asset-hex={cardBackdropHex}
         data-asset-colors={paletteHexes || undefined}
         onPointerDown={(e) => {
@@ -1095,6 +1240,7 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
             assetIds: resolveTargetIds(),
             previewAssetId: asset.id,
             title: asset.title,
+            sourceIndex: reorderIndex,
           });
         }}
         onMouseEnter={() => {
@@ -1173,6 +1319,8 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
           spotlighted ? 'charkle-spotlight-pulse' : '',
           isBeingResized
             ? 'ring-2 ring-[var(--accent)] shadow-[0_8px_22px_rgba(0,0,0,0.22)]'
+            : reorderDropZone
+              ? 'ring-2 ring-[var(--accent)]/80 shadow-[0_6px_18px_rgba(0,0,0,0.16)]'
             : selected
               ? 'ring-2 ring-[var(--accent)] shadow-[0_4px_14px_rgba(0,0,0,0.16)]'
             : isInlineDoc
@@ -1715,6 +1863,27 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
             return null;
           })()}
 
+        {/* Compact version stack badge (shown only when 2+ versions exist in this stack) */}
+        {versionStackCount >= 2 && (
+          <div className="pointer-events-none absolute bottom-1.5 left-1.5 z-10 flex items-center">
+            <span
+              data-testid="asset-card-version-badge"
+              title={`共 ${versionStackCount} 个历史版本${
+                versionStackNewerCount > 0
+                  ? ` · 主版本之后另有 ${versionStackNewerCount} 个更新版本`
+                  : ''
+              }`}
+              className="pointer-events-auto h-5 px-1.5 rounded-[var(--win-radius-control)] bg-black/62 border border-white/15 text-white/95 text-[10px] font-semibold charkle-mono charkle-tabular inline-flex items-center gap-1"
+            >
+              <History16Regular className="w-2.5 h-2.5 shrink-0" />
+              <span>v{asset.richMetadata?.versionStack?.versionNumber ?? versionStackCount}</span>
+              {versionStackNewerCount > 0 && (
+                <span className="text-amber-300">+{versionStackNewerCount}</span>
+              )}
+            </span>
+          </div>
+        )}
+
         {/* Bottom calm gradient title & star caption on hover (images, GIFs, videos) */}
         {showHoverCaption && (
           <div className="pointer-events-none absolute inset-x-0 bottom-0 px-2.5 pt-5 pb-1.5 bg-gradient-to-t from-black/65 via-black/22 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex items-end justify-between gap-2">
@@ -1725,6 +1894,21 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
                 {asset.rating}
               </span>
             )}
+          </div>
+        )}
+
+        {/* Fluent 2 drag-to-reorder insertion indicator bar (leading = before, trailing = after) */}
+        {reorderDropZone && (
+          <div
+            aria-hidden="true"
+            data-testid="asset-reorder-indicator"
+            data-zone={reorderDropZone}
+            className={[
+              'pointer-events-none absolute top-2 bottom-2 z-30 w-[3px] rounded-full bg-[var(--accent)] shadow-[0_0_0_1px_rgba(255,255,255,0.8)] dark:shadow-[0_0_0_1px_rgba(0,0,0,0.65)]',
+              reorderDropZone === 'before' ? 'left-[3px]' : 'right-[3px]',
+            ].join(' ')}
+          >
+            <span className="absolute -top-[3px] left-1/2 -translate-x-1/2 h-[7px] w-[7px] rounded-full bg-[var(--accent)] shadow-[0_0_0_1px_rgba(255,255,255,0.85)] dark:shadow-[0_0_0_1px_rgba(0,0,0,0.7)]" />
           </div>
         )}
       </div>

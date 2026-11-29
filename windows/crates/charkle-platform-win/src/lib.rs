@@ -17,6 +17,7 @@ pub mod clipboard;
 #[cfg(target_os = "windows")]
 pub mod document_filter;
 pub mod drag_out;
+pub mod ifilter;
 pub mod mount;
 pub mod ocr;
 pub mod shelf_win;
@@ -25,6 +26,7 @@ pub mod vault;
 pub mod wake;
 pub mod windowing;
 
+pub use ifilter::Win32IFilterDocumentProvider;
 pub use mount::WinVolumeMountInspector;
 pub use ocr::{probe_ocr_diagnostics, OcrDiagnostics, WinRtOcrProvider};
 pub use shell_thumb::WinShellThumbnailProvider;

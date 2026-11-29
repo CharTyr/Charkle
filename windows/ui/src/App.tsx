@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { getTransport, isTauriRuntime } from './api/transport';
 import { Button, ModalShell, ToastHost } from './design-system';
 import { ErrorBoundary } from './design-system/ErrorBoundary';
@@ -44,7 +44,12 @@ import {
   usePinterestStore,
   useSyncAIStore,
 } from './stores';
-import { buildFolderTree, flattenFolderTree } from './types/domain';
+import {
+  buildFolderTree,
+  flattenFolderTree,
+  foregroundSyncCooldownMs,
+  wireDateToMs,
+} from './types/domain';
 
 function findAssetCardOriginRect(assetId: string): QuickLookOriginRect | null {
   if (typeof document === 'undefined') return null;
@@ -671,10 +676,24 @@ export const App: React.FC = () => {
     return () => mq.removeEventListener?.('change', handler);
   }, [themeMode, syncWindowChrome]);
 
-  // Refresh Win11 Mica & OS transparency state when returning from Windows Settings
+  const lastForegroundSyncAtRef = useRef<number>(Date.now());
+
+  // Refresh Win11 Mica & OS transparency state when returning from Windows Settings,
+  // and trigger a quiet foreground sync once the auto-sync cooldown has elapsed.
   useEffect(() => {
     if (!isTauriRuntime() || typeof window === 'undefined') return;
-    const handleFocus = () => void syncWindowChrome();
+    const handleFocus = () => {
+      void syncWindowChrome();
+      const { syncConfig, syncStatus, syncQuietlyIfReady } = useSyncAIStore.getState();
+      const cooldownMs = foregroundSyncCooldownMs(syncConfig?.autoSyncIntervalSeconds ?? 0);
+      if (cooldownMs === null) return;
+      const lastSyncedMs = syncStatus?.lastSyncedAt ? wireDateToMs(syncStatus.lastSyncedAt) : 0;
+      const lastActivityMs = Math.max(lastForegroundSyncAtRef.current, lastSyncedMs);
+      const now = Date.now();
+      if (now - lastActivityMs < cooldownMs) return;
+      lastForegroundSyncAtRef.current = now;
+      void syncQuietlyIfReady(true);
+    };
     window.addEventListener('focus', handleFocus);
     return () => window.removeEventListener('focus', handleFocus);
   }, [syncWindowChrome]);

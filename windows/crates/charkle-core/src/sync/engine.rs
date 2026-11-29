@@ -134,6 +134,9 @@ pub struct SyncExecutionOptions {
     pub allow_fast_path_no_op: bool,
     /// When true, awaits an in-flight sync instead of failing immediately with a busy error.
     pub wait_for_active_sync: bool,
+    /// When true (background auto-sync), transient failures reset phase to `Idle` without
+    /// flashing `SyncPhase::Error` or overwriting `last_error`.
+    pub quiet_errors: bool,
 }
 
 impl Default for SyncExecutionOptions {
@@ -147,6 +150,7 @@ impl Default for SyncExecutionOptions {
             silent_until_activity: false,
             allow_fast_path_no_op: false,
             wait_for_active_sync: false,
+            quiet_errors: false,
         }
     }
 }
@@ -537,15 +541,28 @@ impl DriveSyncEngine {
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    let err_status = {
-                        let mut s = self.status.write().await;
-                        s.phase = SyncPhase::Error(msg.clone());
-                        s.last_error = Some(msg.clone());
-                        s.current_detail = Some(msg);
-                        s.progress_fraction = None;
-                        s.clone()
-                    };
-                    self.broadcast(&err_status);
+                    if options.quiet_errors {
+                        let pending = self.db.pending_op_count().unwrap_or(0);
+                        let idle_status = {
+                            let mut s = self.status.write().await;
+                            s.pending_op_count = pending;
+                            s.phase = SyncPhase::Idle;
+                            s.current_detail = None;
+                            s.progress_fraction = None;
+                            s.clone()
+                        };
+                        self.broadcast(&idle_status);
+                    } else {
+                        let err_status = {
+                            let mut s = self.status.write().await;
+                            s.phase = SyncPhase::Error(msg.clone());
+                            s.last_error = Some(msg.clone());
+                            s.current_detail = Some(msg);
+                            s.progress_fraction = None;
+                            s.clone()
+                        };
+                        self.broadcast(&err_status);
+                    }
                     Err(err)
                 }
             }
@@ -836,9 +853,14 @@ impl DriveSyncEngine {
             }
         }
 
-        // Physical uploads can enqueue Drive identity bindings (assets, collision-renamed assets,
-        // and resolved folders); publish all upload-generated bindings while excluding concurrent
-        // user mutations created after `cutoff`.
+        // `upload_physical` skips every `project_location == Some(false)` operation (such as
+        // reconcile metadata/location updates, Drive identity bindings, and AI/OCR/EXIF
+        // enrichment), and `Board` / `DeleteBoard` / `Vector` ops never require `upload_physical`
+        // projection (`write_boards` runs after `push_ops` using `changed_boards`). Only
+        // projecting `Asset` / `Folder` mutations (`project_location != Some(false)`) and
+        // physical deletes (`DeleteAsset` / `DeleteFolder`) must stop past `cutoff` so their
+        // files/folders are projected first on the follow-up sync pass before
+        // `acknowledge_ops(end_seq)` prunes `sync_ops <= end_seq`.
         let ready = if options.defer_op_pruning {
             self.db
                 .pending_ops_after::<SyncOperation>(cursor_seq, 10_000)?
@@ -849,26 +871,17 @@ impl DriveSyncEngine {
         let mut publishable = Vec::new();
         for row in ready {
             if row.0 > cutoff {
-                let is_upload_binding = match &row.1.change {
-                    SyncOperationChange::Asset(delta) => {
+                let is_safe_without_physical_projection = match &row.1.change {
+                    SyncOperationChange::Asset(_) | SyncOperationChange::Folder(_) => {
                         row.1.project_location == Some(false)
-                            && !delta.fields.is_empty()
-                            && delta.fields.contains_key("driveFileID")
-                            && delta
-                                .fields
-                                .keys()
-                                .all(|k| k == "driveFileID" || k == "fileName")
-                            && delta.tags_added.is_empty()
-                            && delta.tags_removed.is_empty()
-                            && delta
-                                .video_clip_annotations
-                                .as_ref()
-                                .is_none_or(|c| c.is_empty())
                     }
-                    SyncOperationChange::Folder(_) => row.1.project_location == Some(false),
-                    _ => false,
+                    SyncOperationChange::Board(_)
+                    | SyncOperationChange::DeleteBoard(_)
+                    | SyncOperationChange::Vector { .. } => true,
+                    SyncOperationChange::DeleteAsset { .. }
+                    | SyncOperationChange::DeleteFolder { .. } => false,
                 };
-                if !is_upload_binding {
+                if !is_safe_without_physical_projection {
                     break;
                 }
             }
@@ -1422,6 +1435,7 @@ impl DriveSyncEngine {
                 })
                 .collect();
             if !unmapped_cached.is_empty() {
+                self.reveal_progress_if_silent().await;
                 let total = unmapped_cached.len();
                 let mut uploads_since_checkpoint = 0usize;
                 for (index, asset) in unmapped_cached.into_iter().enumerate() {
@@ -1681,6 +1695,7 @@ impl DriveSyncEngine {
             .collect();
 
         if !secondary_ops.is_empty() {
+            self.reveal_progress_if_silent().await;
             self.update_progress(
                 Some(SyncPhase::Uploading {
                     completed: 0,
@@ -2205,6 +2220,7 @@ impl DriveSyncEngine {
         if missing.is_empty() {
             return Ok(());
         }
+        self.reveal_progress_if_silent().await;
         let total = missing.len();
         for (idx, id) in missing.into_iter().enumerate() {
             self.update_progress(
@@ -2499,6 +2515,7 @@ impl DriveSyncEngine {
         let mut changed_boards = HashSet::new();
 
         if !pending_entries.is_empty() {
+            self.reveal_progress_if_silent().await;
             let concurrency = concurrency_limit(transport, 10);
             let total_shards = pending_entries.len();
             let mut completed_shards = 0usize;
@@ -3350,6 +3367,7 @@ impl DriveSyncEngine {
 
         // Phase 2: bounded parallel remote download + thumbnail rendering (up to 6 concurrent)
         if !download_jobs.is_empty() {
+            self.reveal_progress_if_silent().await;
             let dl_concurrency = concurrency_limit(transport, 6);
             let total_downloads = download_jobs.len();
             self.update_progress(
@@ -4530,6 +4548,7 @@ impl DriveSyncEngine {
         let mut downloaded_count = 0usize;
 
         if total > 0 {
+            self.reveal_progress_if_silent().await;
             let concurrency = concurrency_limit(transport, 12);
             let mut completed = 0usize;
             let mut unsaved_count = 0usize;

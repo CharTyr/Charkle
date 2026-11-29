@@ -958,6 +958,109 @@ impl AssetVersionStackMetadata {
             .cloned()
             .or_else(|| ordered.into_iter().last())
     }
+
+    /// Number of newer versions stacked above the currently resolved Primary Version.
+    pub fn newer_than_primary_count(siblings: &[AssetRecord]) -> usize {
+        let Some(primary) = Self::resolve_primary_asset(siblings) else {
+            return 0;
+        };
+        let Some(primary_ver) = primary
+            .rich_metadata
+            .as_ref()
+            .and_then(|m| m.version_stack.as_ref())
+            .map(|s| s.version_number)
+        else {
+            return 0;
+        };
+        siblings
+            .iter()
+            .filter(|a| {
+                a.rich_metadata
+                    .as_ref()
+                    .and_then(|m| m.version_stack.as_ref())
+                    .map_or(0, |s| s.version_number)
+                    > primary_ver
+            })
+            .count()
+    }
+
+    pub fn display_version_tag(&self) -> String {
+        format!("v{}", self.version_number.max(1))
+    }
+
+    /// Strips redundant leading `v1`, `v2 · `, `ver 3 - ` prefixes so UI badges never render `"v1 v1"`.
+    pub fn stripping_redundant_version_prefix(raw: &str) -> String {
+        let mut current = raw.trim().to_string();
+        for _ in 0..4 {
+            if current.is_empty() {
+                break;
+            }
+            let lower = current.to_ascii_lowercase();
+            let rest_after_tag = if let Some(r) = lower.strip_prefix("version") {
+                Some(r)
+            } else if let Some(r) = lower.strip_prefix("ver") {
+                Some(r)
+            } else {
+                lower.strip_prefix('v')
+            };
+            let Some(after_tag) = rest_after_tag else {
+                break;
+            };
+            let prefix_len = lower.len() - after_tag.len();
+            let bytes = current.as_bytes();
+            let mut idx = prefix_len;
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            let digits_start = idx;
+            while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            if idx == digits_start {
+                break;
+            }
+            if idx + 1 < bytes.len() && bytes[idx] == b'.' && bytes[idx + 1].is_ascii_digit() {
+                idx += 1;
+                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                    idx += 1;
+                }
+            }
+            if idx < bytes.len() && bytes[idx].is_ascii_alphanumeric() {
+                break;
+            }
+            let tail = current[idx..].trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '·' | '•' | ':' | '：' | '-' | '—' | '_')
+            });
+            current = tail.trim().to_string();
+        }
+        current
+    }
+
+    pub fn display_badge_text(&self) -> String {
+        if let Some(ref label) = self.version_label {
+            let trimmed = label.trim();
+            if !trimmed.is_empty() {
+                let cleaned = Self::stripping_redundant_version_prefix(trimmed);
+                return if cleaned.is_empty() {
+                    self.display_version_tag()
+                } else {
+                    format!("{} · {}", self.display_version_tag(), cleaned)
+                };
+            }
+        }
+        if let Some(ref editor) = self.editor_name {
+            let trimmed = editor.trim();
+            if !trimmed.is_empty() {
+                let cleaned = Self::stripping_redundant_version_prefix(trimmed);
+                return if cleaned.is_empty() {
+                    self.display_version_tag()
+                } else {
+                    format!("{} · {}", self.display_version_tag(), cleaned)
+                };
+            }
+        }
+        self.display_version_tag()
+    }
 }
 
 pub const MINIMAP_BUCKET_COUNT: usize = 12;
@@ -1008,6 +1111,28 @@ pub struct DocumentDiffSummary {
     pub high_risk_date_changes: i32,
     #[serde(default = "default_buckets", deserialize_with = "deserialize_buckets")]
     pub minimap_buckets: Vec<i32>,
+}
+
+impl DocumentDiffSummary {
+    pub fn total_changed_blocks(&self) -> i32 {
+        self.added_blocks + self.removed_blocks + self.modified_blocks + self.moved_blocks
+    }
+
+    pub fn total_high_risk_changes(&self) -> i32 {
+        self.high_risk_number_changes + self.high_risk_date_changes
+    }
+
+    /// Matches Swift `DocumentDiffSummary.compactBridgeLabel` (`"Δ 6处 · 数字1 · 时间1"`).
+    pub fn compact_bridge_label(&self) -> String {
+        let mut parts = vec![format!("Δ {}处", self.total_changed_blocks())];
+        if self.high_risk_number_changes > 0 {
+            parts.push(format!("数字{}", self.high_risk_number_changes));
+        }
+        if self.high_risk_date_changes > 0 {
+            parts.push(format!("时间{}", self.high_risk_date_changes));
+        }
+        parts.join(" · ")
+    }
 }
 
 fn default_format_other() -> String {
@@ -1530,6 +1655,16 @@ impl AssetRecord {
             .is_some_and(|m| m.social_post.is_some())
     }
 
+    pub fn version_stack(&self) -> Option<&AssetVersionStackMetadata> {
+        self.rich_metadata
+            .as_ref()
+            .and_then(|m| m.version_stack.as_ref())
+    }
+
+    pub fn version_group_id(&self) -> Option<Uuid> {
+        self.version_stack().map(|s| s.group_id)
+    }
+
     pub fn display_type_label(&self) -> String {
         if let Some(post) = self
             .rich_metadata
@@ -1964,6 +2099,8 @@ pub enum GalleryLayoutMode {
     VerticalMasonry,
     HorizontalJustified,
     GalleryFilmstrip,
+    RingGallery,
+    CompactList,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2078,7 +2215,7 @@ pub enum FolderAssignment {
     Folder(#[serde(with = "upper_uuid")] Uuid),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetBatchPatch {
     #[serde(rename = "assetIDs", with = "crate::wire::swift_codec::upper_uuid_vec")]
@@ -2107,6 +2244,30 @@ pub struct AssetBatchPatch {
     pub pinned_offline: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_trashed: Option<bool>,
+    /// Propagate `folder_assignment` and `is_trashed` across sibling versions sharing the same `versionStack.groupID`.
+    #[serde(default = "default_true")]
+    pub propagate_to_version_stack: bool,
+}
+
+impl Default for AssetBatchPatch {
+    fn default() -> Self {
+        Self {
+            asset_ids: Vec::new(),
+            title: None,
+            notes: None,
+            ai_description: None,
+            source_url: None,
+            rating: None,
+            add_tags: Vec::new(),
+            remove_tags: Vec::new(),
+            accept_suggested_tags: false,
+            dismiss_suggested_tags: Vec::new(),
+            folder_assignment: FolderAssignment::Unchanged,
+            pinned_offline: None,
+            is_trashed: None,
+            propagate_to_version_stack: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

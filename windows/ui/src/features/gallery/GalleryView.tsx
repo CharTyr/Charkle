@@ -29,6 +29,7 @@ import {
   type FolderTreeNode,
 } from '../../types/domain';
 import { useDndStore } from '../dnd/dndStore';
+import { registerPointerDragHandlers } from '../dnd/PointerDragContext';
 import { BatchActionPill } from './BatchActionPill';
 import { GalleryFilmstripView } from './GalleryFilmstripView';
 import { GalleryRingView } from './GalleryRingView';
@@ -95,6 +96,39 @@ export const GalleryView: React.FC = () => {
 
   const handleScrollElementChange = useCallback((el: HTMLDivElement | null) => {
     setScrollElement(el);
+  }, []);
+
+  // Register gallery asset drag-to-reorder commit handler (active exclusively in "全部素材")
+  useEffect(() => {
+    return registerPointerDragHandlers({
+      onReorderAssets: (assetIds, targetAssetId, zone) => {
+        const coord = useCoordinatorStore.getState();
+        if (coord.destination.type !== 'allItems') return;
+        const lib = useLibraryStore.getState();
+        const result = lib.reorderCustomAssets(assetIds, targetAssetId, zone);
+        if (!result.changed) return;
+
+        if (result.previousSortBy !== 'custom') {
+          const prevOrder = result.previousCustomOrder;
+          const prevSortBy = result.previousSortBy;
+          coord.pushToast({
+            message: '已调整排序，已自动切换为「自定义」',
+            tone: 'info',
+            actionLabel: '撤销',
+            durationMs: 5000,
+            onAction: () => {
+              void useLibraryStore
+                .getState()
+                .restoreCustomSortState(
+                  prevOrder,
+                  prevSortBy,
+                  useCoordinatorStore.getState().destination,
+                );
+            },
+          });
+        }
+      },
+    });
   }, []);
 
   const destinationTransitionKey = useMemo(() => {
