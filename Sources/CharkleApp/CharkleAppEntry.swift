@@ -423,7 +423,15 @@ public final class CharkleRuntime {
                 let now = Date()
                 // Avoid poking network/NFS mounts immediately upon Mac sleep wake
                 guard now.timeIntervalSince(self.lastSystemWakeDate) >= 15 else { return }
-                guard now.timeIntervalSince(self.lastForegroundSyncDate) >= 60 else { return }
+                guard let cooldown = DriveSyncConfig.foregroundSyncCooldownSeconds(
+                    for: self.syncAndAI.syncConfig.autoSyncIntervalSeconds
+                ) else { return }
+                // Share a single cooldown clock with background and manual sync completions.
+                let lastSync = max(
+                    self.lastForegroundSyncDate,
+                    self.syncAndAI.syncStatus.lastSyncedAt ?? .distantPast
+                )
+                guard now.timeIntervalSince(lastSync) >= cooldown else { return }
                 self.lastForegroundSyncDate = now
                 _ = await self.syncAndAI.syncQuietlyIfReady()
             }

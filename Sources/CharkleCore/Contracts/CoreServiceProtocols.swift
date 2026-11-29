@@ -152,6 +152,7 @@ public protocol CharkleEngineProtocol: Sendable {
     func migrateLibraryStorage(to targetConfig: DriveSyncConfig, webDAVPassword: String?) async throws -> StorageMigrationReport
     func listGoogleDriveSharedFolders() async throws -> [RemoteDriveFile]
     func syncNow() async throws -> SyncReport
+    func syncNow(background: Bool) async throws -> SyncReport
     func syncBackend(id: UUID) async throws -> SyncReport
     func probeICloudDriveAvailability() async -> ICloudDriveAvailability
     func saveBackendWebDAVPassword(_ password: String, for backendID: UUID) async throws
@@ -317,6 +318,10 @@ public extension CharkleEngineProtocol {
         presentAuthSession: @Sendable (URL, String) async throws -> URL
     ) async throws -> DriveAccountInfo {
         try await signInGoogleDrive()
+    }
+
+    func syncNow(background: Bool) async throws -> SyncReport {
+        try await syncNow()
     }
 
     func syncBackend(id: UUID) async throws -> SyncReport {

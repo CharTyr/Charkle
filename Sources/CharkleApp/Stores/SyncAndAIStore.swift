@@ -470,18 +470,21 @@ public final class SyncAndAIStore {
         }
     }
 
-    /// Background sync on app launch / foreground return that discovers newly dropped files in Google Drive
-    /// without flashing noisy error banners when offline or not signed in yet.
+    /// Background sync on app launch / foreground return that quietly discovers remote changes
+    /// using the Drive fast-path without flashing noisy spinners or error banners on empty checks.
     @discardableResult
-    public func syncQuietlyIfReady() async -> SyncReport? {
+    public func syncQuietlyIfReady(respectAutoSyncEnabled: Bool = true) async -> SyncReport? {
         guard !isBusy, !isMigrating, !isSyncingNow, !isQuietSyncInFlight else { return nil }
         let cfg = await engine.syncConfig()
         guard !cfg.enabledCloudBackends.isEmpty else { return nil }
+        if respectAutoSyncEnabled && cfg.autoSyncIntervalSeconds <= 0 {
+            return nil
+        }
         isQuietSyncInFlight = true
         defer { isQuietSyncInFlight = false }
         let previousStatus = syncStatus
         do {
-            let report = try await engine.syncNow()
+            let report = try await engine.syncNow(background: true)
             lastSyncReport = report
             syncStatus = await engine.syncStatus()
             cacheStats = await engine.cacheStats()

@@ -768,7 +768,30 @@ public struct SyncSettingsPane: View {
     // MARK: - Sync Preferences
 
     private var syncPreferencesSection: some View {
-        SettingsSection("同步偏好") {
+        let presetValues = Set(DriveSyncConfig.autoSyncIntervalOptions.map(\.seconds))
+        return SettingsSection("同步偏好") {
+            SettingsRow(
+                title: "自动同步间隔"
+            ) {
+                Picker("自动同步间隔", selection: $draftConfig.autoSyncIntervalSeconds) {
+                    ForEach(DriveSyncConfig.autoSyncIntervalOptions, id: \.seconds) { option in
+                        Text(option.label).tag(option.seconds)
+                    }
+                    if !presetValues.contains(draftConfig.autoSyncIntervalSeconds) {
+                        Text("每 \(draftConfig.autoSyncIntervalSeconds) 秒")
+                            .tag(draftConfig.autoSyncIntervalSeconds)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 132)
+                .onChange(of: draftConfig.autoSyncIntervalSeconds) { _, _ in
+                    persistIfReady()
+                }
+            }
+
+            SettingsCardDivider()
+
             SettingsRow(
                 title: "同步预览图"
             ) {
