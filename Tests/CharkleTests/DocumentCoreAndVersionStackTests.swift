@@ -688,6 +688,98 @@ struct DocumentCoreAndVersionStackTests {
         #expect(secondUpgrade.isEmpty)
     }
 
+    @Test("DocumentParserEngine routes macro-enabled OOXML, OpenDocument ODS/ODP, legacy XLSB/PPS, and extended plain-text formats cleanly")
+    func extendedDocumentExtensionRouting() async throws {
+        let dir = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. .docm -> parseDOCX (not raw ZIP garbage)
+        let docmURL = dir.appending(path: "macro-report.docm")
+        try Self.makePlainParagraphDOCX(paragraphs: ["宏启用文档正文校验"], lastModifiedBy: "审计员").write(to: docmURL)
+        let docmParsed = try await DocumentParserEngine.parse(fileURL: docmURL)
+        #expect(docmParsed.payload.formatFamily == DocumentFormatFamily.docx.rawValue)
+        #expect(docmParsed.payload.plainText.contains("宏启用文档正文校验"))
+
+        // 2. .xlsm -> parseXLSX
+        let xlsmURL = dir.appending(path: "budget-macro.xlsm")
+        try Self.makeSampleXLSXData(
+            sheetName: "预算表",
+            rows: [
+                (cells: ["科目", "金额"], formulas: [:]),
+                (cells: ["场地租赁", "36000"], formulas: [:])
+            ],
+            lastModifiedBy: "财务"
+        ).write(to: xlsmURL)
+        let xlsmParsed = try await DocumentParserEngine.parse(fileURL: xlsmURL)
+        #expect(xlsmParsed.payload.formatFamily == DocumentFormatFamily.xlsx.rawValue)
+        #expect(xlsmParsed.payload.sheets.first?.name == "预算表")
+        #expect(xlsmParsed.payload.plainText.contains("场地租赁"))
+
+        // 3. .pptm & .ppsx -> parsePPTX
+        let slideXML = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+          <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>季度汇报幻灯片</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+        </p:sld>
+        """
+        for ext in ["pptm", "ppsx"] {
+            let url = dir.appending(path: "deck.\(ext)")
+            var writer = ZipArchiveWriter()
+            try writer.addEntry(name: "ppt/slides/slide1.xml", data: Data(slideXML.utf8))
+            try writer.finalize().write(to: url)
+            let parsed = try await DocumentParserEngine.parse(fileURL: url)
+            #expect(parsed.payload.formatFamily == DocumentFormatFamily.pptx.rawValue)
+            #expect(parsed.payload.plainText.contains("季度汇报幻灯片"))
+        }
+
+        // 4. .ods & .odp -> OpenDocument content.xml parser with proper formatFamily
+        let odfContentXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+          <office:body><text:h>开源文档标题</text:h><text:p>结构化正文段落</text:p></office:body>
+        </office:document-content>
+        """
+        for (ext, expectedFamily) in [("ods", DocumentFormatFamily.xlsx.rawValue), ("odp", DocumentFormatFamily.pptx.rawValue)] {
+            let url = dir.appending(path: "sample.\(ext)")
+            var writer = ZipArchiveWriter()
+            try writer.addEntry(name: "content.xml", data: Data(odfContentXML.utf8))
+            try writer.finalize().write(to: url)
+            let parsed = try await DocumentParserEngine.parse(fileURL: url)
+            #expect(parsed.payload.formatFamily == expectedFamily)
+            #expect(parsed.payload.plainText.contains("开源文档标题"))
+            #expect(parsed.payload.plainText.contains("结构化正文段落"))
+        }
+
+        // 5. .xlsb & .pps -> legacy Office / presentation fallback (never raw binary plain text)
+        for (ext, expectedFamily) in [
+            ("xlsb", DocumentFormatFamily.legacyOffice.rawValue),
+            ("pps", DocumentFormatFamily.pptx.rawValue)
+        ] {
+            let url = dir.appending(path: "legacy.\(ext)")
+            try Data([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]).write(to: url)
+            let parsed = try await DocumentParserEngine.parse(fileURL: url)
+            #expect(parsed.payload.formatFamily == expectedFamily)
+        }
+        #expect(DocumentFormatFamily.detect(fileExtension: "rtf") == .legacyOffice)
+        #expect(DocumentFormatFamily.detect(fileExtension: "docm") == .docx)
+        #expect(DocumentFormatFamily.detect(fileExtension: "xlsm") == .xlsx)
+        #expect(DocumentFormatFamily.detect(fileExtension: "ppsx") == .pptx)
+
+        // 6. Extended plain-text extensions (.tsv, .log, .xml, .ini)
+        for (ext, sample) in [
+            ("tsv", "name\tvalue\nCharkle\t100"),
+            ("log", "[INFO] sync completed"),
+            ("xml", "<config><mode>calm</mode></config>"),
+            ("ini", "[ui]\ncalm_inbox=true")
+        ] {
+            let url = dir.appending(path: "sample.\(ext)")
+            try Data(sample.utf8).write(to: url)
+            let parsed = try await DocumentParserEngine.parse(fileURL: url)
+            #expect(parsed.payload.formatFamily == DocumentFormatFamily.plainText.rawValue)
+            #expect(parsed.payload.plainText.contains(sample.split(separator: "\n").first.map(String.init) ?? sample))
+        }
+    }
+
     // MARK: - Test Fixture Builders
 
     private static func makePlainParagraphDOCX(
