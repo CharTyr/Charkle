@@ -11,6 +11,8 @@
 		A10000020000000000000001 /* MobileLibraryContainer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000020000000000000001 /* MobileLibraryContainer.swift */; };
 		A10000030000000000000001 /* GoogleAuthPresenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000030000000000000001 /* GoogleAuthPresenter.swift */; };
 		A10000040000000000000001 /* MobileTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000040000000000000001 /* MobileTheme.swift */; };
+		A10000210000000000000001 /* MobileControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000230000000000000001 /* MobileControls.swift */; };
+		A10000220000000000000001 /* MobileTagAutocompleteField.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000240000000000000001 /* MobileTagAutocompleteField.swift */; };
 		A10000050000000000000001 /* MobileEmptyStateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000050000000000000001 /* MobileEmptyStateView.swift */; };
 		A10000060000000000000001 /* MobileThumbnailCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000060000000000000001 /* MobileThumbnailCache.swift */; };
 		A10000070000000000000001 /* MobileAppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000070000000000000001 /* MobileAppStore.swift */; };
@@ -70,6 +72,8 @@
 		B10000020000000000000001 /* MobileLibraryContainer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileLibraryContainer.swift; sourceTree = "<group>"; };
 		B10000030000000000000001 /* GoogleAuthPresenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoogleAuthPresenter.swift; sourceTree = "<group>"; };
 		B10000040000000000000001 /* MobileTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileTheme.swift; sourceTree = "<group>"; };
+		B10000230000000000000001 /* MobileControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileControls.swift; sourceTree = "<group>"; };
+		B10000240000000000000001 /* MobileTagAutocompleteField.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileTagAutocompleteField.swift; sourceTree = "<group>"; };
 		B10000050000000000000001 /* MobileEmptyStateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileEmptyStateView.swift; sourceTree = "<group>"; };
 		B10000060000000000000001 /* MobileThumbnailCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileThumbnailCache.swift; sourceTree = "<group>"; };
 		B10000070000000000000001 /* MobileAppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileAppStore.swift; sourceTree = "<group>"; };
@@ -159,6 +163,8 @@
 			isa = PBXGroup;
 			children = (
 				B10000040000000000000001 /* MobileTheme.swift */,
+				B10000230000000000000001 /* MobileControls.swift */,
+				B10000240000000000000001 /* MobileTagAutocompleteField.swift */,
 				B10000050000000000000001 /* MobileEmptyStateView.swift */,
 			);
 			path = DesignSystem;
@@ -329,6 +335,8 @@
 				A10000020000000000000001 /* MobileLibraryContainer.swift in Sources */,
 				A10000030000000000000001 /* GoogleAuthPresenter.swift in Sources */,
 				A10000040000000000000001 /* MobileTheme.swift in Sources */,
+				A10000210000000000000001 /* MobileControls.swift in Sources */,
+				A10000220000000000000001 /* MobileTagAutocompleteField.swift in Sources */,
 				A10000050000000000000001 /* MobileEmptyStateView.swift in Sources */,
 				A10000060000000000000001 /* MobileThumbnailCache.swift in Sources */,
 				A10000070000000000000001 /* MobileAppStore.swift in Sources */,

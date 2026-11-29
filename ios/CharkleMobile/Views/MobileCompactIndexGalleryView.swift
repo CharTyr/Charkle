@@ -367,7 +367,7 @@ struct MobileCompactIndexGalleryView: View {
                 Text(cat.rawValue)
                     .font(.system(size: 12, weight: isOn ? .semibold : .medium))
                 Text("\(count)")
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
                     .foregroundStyle(isOn ? MobileTheme.secondaryInk(for: colorScheme) : MobileTheme.tertiaryInk(for: colorScheme))
             }
             .foregroundStyle(isOn ? .primary : MobileTheme.secondaryInk(for: colorScheme))
@@ -417,7 +417,7 @@ struct MobileCompactIndexGalleryView: View {
                 .lineLimit(1)
             Spacer()
             Text("\(Int((max(0, min(1, fraction)) * 100).rounded()))%")
-                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                .font(.system(size: 12, weight: .semibold).monospacedDigit())
                 .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
         }
         .padding(.horizontal, 12)
@@ -514,7 +514,7 @@ private struct CompactItemCellView: View {
     var body: some View {
         let accent = MobileTheme.accent(for: colorScheme)
         let cellShape = RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous)
-        let rowHighlightShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let rowHighlightShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         let thumbSize = primaryAsset.mediaKind == .document
             ? CGSize(width: 36, height: 46)
             : CGSize(width: 38, height: 44)
@@ -550,9 +550,9 @@ private struct CompactItemCellView: View {
                         HStack(spacing: 1.5) {
                             Image(systemName: "star.fill")
                                 .font(.system(size: 9.5))
-                                .foregroundStyle(Color(charkleHex: "#E5B243"))
+                                .foregroundStyle(MobileTheme.starGold)
                             Text("\(primaryAsset.rating)")
-                                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                .font(.system(size: 12, weight: .medium).monospacedDigit())
                                 .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                         }
                     }
@@ -560,7 +560,7 @@ private struct CompactItemCellView: View {
 
                 HStack(spacing: 5) {
                     Text(isBentoCell ? bentoSpecAndDateLine : conciseSpecLine)
-                        .font(.system(size: 11.5).monospacedDigit())
+                        .font(.system(size: 12).monospacedDigit())
                         .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                         .lineLimit(1)
 
@@ -568,7 +568,7 @@ private struct CompactItemCellView: View {
                         let maxTags = isCompactWidth ? 1 : 2
                         ForEach(primaryAsset.tags.prefix(maxTags), id: \.self) { tag in
                             Text("#\(tag)")
-                                .font(.system(size: 10.5, weight: .medium))
+                                .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                 .lineLimit(1)
                                 .padding(.horizontal, 5.5)
@@ -612,7 +612,7 @@ private struct CompactItemCellView: View {
 
                 if !isBentoCell {
                     Text(MobileFormatters.relativeDate(primaryAsset.updatedAt))
-                        .font(.system(size: 11.5).monospacedDigit())
+                        .font(.system(size: 12).monospacedDigit())
                         .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                         .lineLimit(1)
                         .frame(minWidth: 54, alignment: .trailing)
@@ -756,8 +756,8 @@ private struct CompactItemCellView: View {
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
 
-                Text("v\(primaryVersionNumber) · \(siblings.count)")
-                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                Text("v\(primaryVersionNumber)/\(siblings.count)")
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
                     .foregroundStyle(.primary)
 
                 if pendingNewerCount > 0 {
@@ -830,7 +830,7 @@ private struct CompactItemCellView: View {
             } else if primaryAsset.fileSizeBytes > 0 {
                 parts.append(MobileFormatters.byteCount(primaryAsset.fileSizeBytes))
             }
-            return parts.joined(separator: " · ")
+            return parts.joined(separator: "  ")
 
         case .image, .animatedImage, .designFile:
             var parts: [String] = []
@@ -841,7 +841,7 @@ private struct CompactItemCellView: View {
             } else if primaryAsset.fileSizeBytes > 0 {
                 parts.append(MobileFormatters.byteCount(primaryAsset.fileSizeBytes))
             }
-            return parts.isEmpty ? primaryAsset.displayTypeLabel : parts.joined(separator: " · ")
+            return parts.isEmpty ? primaryAsset.displayTypeLabel : parts.joined(separator: "  ")
 
         case .video, .audio:
             var parts: [String] = []
@@ -854,26 +854,26 @@ private struct CompactItemCellView: View {
             } else if primaryAsset.fileSizeBytes > 0 {
                 parts.append(MobileFormatters.byteCount(primaryAsset.fileSizeBytes))
             }
-            return parts.isEmpty ? primaryAsset.displayTypeLabel : parts.joined(separator: " · ")
+            return parts.isEmpty ? primaryAsset.displayTypeLabel : parts.joined(separator: "  ")
 
         case .webBookmark:
             if let post = primaryAsset.richMetadata?.socialPost {
-                return "\(post.platform.displayName) · \(post.displayAuthorName)"
+                return "\(post.platform.displayName)  \(post.displayAuthorName)"
             }
             if let repo = primaryAsset.richMetadata?.githubRepo {
-                return "GitHub · ★ \(repo.stars)"
+                return "GitHub ★ \(repo.stars)"
             }
             return primaryAsset.sourceDomain ?? "网页"
 
         case .model3D:
             let fmt = primaryAsset.richMetadata?.model3DFormat ?? (primaryAsset.fileName as NSString).pathExtension.uppercased()
-            return [fmt.isEmpty ? "3D" : fmt, MobileFormatters.byteCount(primaryAsset.fileSizeBytes)].joined(separator: " · ")
+            return [fmt.isEmpty ? "3D" : fmt, MobileFormatters.byteCount(primaryAsset.fileSizeBytes)].joined(separator: "  ")
         }
     }
 
     private var bentoSpecAndDateLine: String {
         let rel = MobileFormatters.relativeDate(primaryAsset.updatedAt)
-        return "\(conciseSpecLine) · \(rel)"
+        return "\(conciseSpecLine)  \(rel)"
     }
 
     // MARK: - Audio-Only Waveform Sparkbar
@@ -891,7 +891,7 @@ private struct CompactItemCellView: View {
         .padding(.vertical, 3.5)
         .background(
             MobileTheme.surfaceSubtle(for: colorScheme),
-            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
         )
         .accessibilityLabel("音频波形")
     }
@@ -903,7 +903,7 @@ private struct CompactItemCellView: View {
         return [5, 9, 7, 12, 13, 8, 11, 6, 10, 5]
     }
 
-    // MARK: - Context Menu
+    // MARK: - Unified Desktop-Parity Context Menu (DESIGN.md §7.7)
 
     @ViewBuilder
     private var compactCardContextMenu: some View {
@@ -911,111 +911,18 @@ private struct CompactItemCellView: View {
             onOpenAsset(primaryAsset)
         } label: {
             Label(
-                primaryAsset.isExternalWebLink ? "在浏览器打开" : (hasStack ? "打开主版本 (v\(primaryVersionNumber))" : "打开预览"),
+                primaryAsset.isExternalWebLink ? "在浏览器中打开" : "快速预览",
                 systemImage: primaryAsset.isExternalWebLink ? "safari" : "eye"
             )
         }
 
-        if hasStack, siblings.count >= 2 {
-            let pair = defaultComparePair
-            Button {
-                onOpenDiff(primaryAsset, pair.baseID, pair.targetID)
-            } label: {
-                Label("对比差异", systemImage: "arrow.left.arrow.right")
-            }
-        }
-
-        Divider()
-
-        Button {
-            onSharePrimary(primaryAsset)
-        } label: {
-            Label(
-                hasStack ? "分享主版本" : "分享原文件",
-                systemImage: "square.and.arrow.up"
-            )
-        }
-
-        Button {
-            Task { await store.copyAssetToPasteboard(primaryAsset) }
-        } label: {
-            Label(hasStack ? "拷贝主版本" : "拷贝", systemImage: "doc.on.doc")
-        }
-
-        Divider()
-
-        if hasStack {
-            Menu {
-                ForEach(Array(siblings.enumerated()).reversed(), id: \.element.id) { idx, member in
-                    let v = member.richMetadata?.versionStack?.versionNumber ?? (idx + 1)
-                    let isPrimary = member.id == primaryAsset.id
-                    let verMeta = member.richMetadata?.versionStack
-                    let desc = MobileVersionDisplayFormatting.cleanDescriptor(
-                        changeNote: verMeta?.changeNote,
-                        versionLabel: verMeta?.versionLabel,
-                        editorName: verMeta?.editorName
-                    )
-                    Button {
-                        Task { await store.setPrimaryVersion(assetID: member.id) }
-                    } label: {
-                        Label(
-                            "v\(v)" + (desc.map { " · \($0)" } ?? "") + (isPrimary ? "（当前主版）" : ""),
-                            systemImage: isPrimary ? "pin.fill" : "pin"
-                        )
-                    }
-                }
-            } label: {
-                Label("切换主版本…", systemImage: "pin")
-            }
-
-            Button {
-                onRequestMergeStack(primaryAsset)
-            } label: {
-                Label("归入历史版本…", systemImage: "arrow.triangle.merge")
-            }
-
-            Button {
-                Task { await store.unstackAsset(assetID: primaryAsset.id) }
-            } label: {
-                Label("拆分为独立素材", systemImage: "square.stack.3d.up.slash")
-            }
-        } else {
-            Button {
-                onRequestMergeStack(primaryAsset)
-            } label: {
-                Label("合并版本…", systemImage: "square.stack.3d.up")
-            }
-        }
-
-        Divider()
-
-        Button {
-            onRequestMoveFolder(primaryAsset)
-        } label: {
-            Label("移动到文件夹…", systemImage: "folder")
-        }
-
-        Button {
-            onFindSimilar(primaryAsset)
-        } label: {
-            Label("查找相似素材", systemImage: "sparkle.magnifyingglass")
-        }
-
-        Button {
-            store.isMultiSelectMode = true
-            store.selectedAssetIDs.insert(asset.id)
-        } label: {
-            Label("多选批处理", systemImage: "checkmark.circle")
-        }
-
-        Divider()
-
         if primaryAsset.isTrashed {
+            Divider()
             Button {
                 Task {
                     await store.patchAssets(
                         AssetBatchPatch(assetIDs: [primaryAsset.id], isTrashed: false),
-                        successToast: "已恢复素材"
+                        successToast: "已从回收站恢复"
                     )
                 }
             } label: {
@@ -1027,25 +934,228 @@ private struct CompactItemCellView: View {
                 Label("彻底删除", systemImage: "trash.slash")
             }
         } else {
+            Divider()
+
+            Button {
+                Task { await store.copyAssetToPasteboard(primaryAsset) }
+            } label: {
+                Label(hasStack ? "拷贝主版本" : "拷贝", systemImage: "doc.on.doc")
+            }
+
+            Button {
+                onSharePrimary(primaryAsset)
+            } label: {
+                Label(hasStack ? "分享主版本" : "分享原文件", systemImage: "square.and.arrow.up")
+            }
+
+            Divider()
+
+            Menu {
+                Button {
+                    Task {
+                        await store.patchAssets(
+                            AssetBatchPatch(assetIDs: siblings.map(\.id), folderAssignment: .inbox),
+                            successToast: "已移回收件箱"
+                        )
+                    }
+                } label: {
+                    Label(
+                        primaryAsset.folderID == nil ? "收件箱  ✓" : "收件箱",
+                        systemImage: "tray"
+                    )
+                }
+                if !store.folderTree.isEmpty {
+                    Divider()
+                    HierarchicalFolderMenuContent(
+                        nodes: store.folderTree,
+                        currentFolderID: primaryAsset.folderID
+                    ) { folderID, folderName in
+                        Task {
+                            await store.patchAssets(
+                                AssetBatchPatch(assetIDs: siblings.map(\.id), folderAssignment: .folder(folderID)),
+                                successToast: "已归档到「\(folderName)」"
+                            )
+                        }
+                    }
+                    Divider()
+                    Button {
+                        onRequestMoveFolder(primaryAsset)
+                    } label: {
+                        Label("按层级浏览并搜索…", systemImage: "list.bullet.indent")
+                    }
+                }
+            } label: {
+                Label("移动到", systemImage: "folder")
+            }
+
+            Menu {
+                ForEach(store.boards) { board in
+                    Button(board.title) {
+                        Task { await store.addAssets([primaryAsset.id], toBoard: board.id) }
+                    }
+                }
+                if !store.boards.isEmpty {
+                    Divider()
+                }
+                Button {
+                    let id = primaryAsset.id
+                    let title = primaryAsset.title
+                    Task { _ = await store.createMoodboard(title: title, seedAssetIDs: [id]) }
+                } label: {
+                    Label("新建情绪板并加入", systemImage: "plus")
+                }
+            } label: {
+                Label("加入情绪板", systemImage: "rectangle.3.group")
+            }
+
+            Menu {
+                ForEach((1...5).reversed(), id: \.self) { stars in
+                    Button {
+                        Task {
+                            await store.patchAssets(
+                                AssetBatchPatch(assetIDs: [primaryAsset.id], rating: stars),
+                                successToast: "已评为 \(stars) 星"
+                            )
+                        }
+                    } label: {
+                        Label(
+                            String(repeating: "★", count: stars) + (primaryAsset.rating == stars ? "  ✓" : ""),
+                            systemImage: primaryAsset.rating == stars ? "star.fill" : "star"
+                        )
+                    }
+                }
+                if primaryAsset.rating > 0 {
+                    Divider()
+                    Button("清除评分") {
+                        Task {
+                            await store.patchAssets(AssetBatchPatch(assetIDs: [primaryAsset.id], rating: 0))
+                        }
+                    }
+                }
+            } label: {
+                Label(
+                    primaryAsset.rating > 0 ? "评分（\(primaryAsset.rating)★）" : "评分",
+                    systemImage: primaryAsset.rating > 0 ? "star.fill" : "star"
+                )
+            }
+
+            Divider()
+
+            if hasStack {
+                if siblings.count >= 2 {
+                    let pair = defaultComparePair
+                    Button {
+                        onOpenDiff(primaryAsset, pair.baseID, pair.targetID)
+                    } label: {
+                        Label("对比差异", systemImage: "arrow.left.arrow.right")
+                    }
+                }
+
+                Menu {
+                    ForEach(Array(siblings.enumerated()).reversed(), id: \.element.id) { idx, member in
+                        let v = member.richMetadata?.versionStack?.versionNumber ?? (idx + 1)
+                        let isPrimary = member.id == primaryAsset.id
+                        let verMeta = member.richMetadata?.versionStack
+                        let desc = MobileVersionDisplayFormatting.cleanDescriptor(
+                            changeNote: verMeta?.changeNote,
+                            versionLabel: verMeta?.versionLabel,
+                            editorName: verMeta?.editorName
+                        )
+                        Button {
+                            Task { await store.setPrimaryVersion(assetID: member.id) }
+                        } label: {
+                            Label(
+                                "v\(v)" + (desc.map { "  \($0)" } ?? "") + (isPrimary ? "（当前主版）" : ""),
+                                systemImage: isPrimary ? "pin.fill" : "pin"
+                            )
+                        }
+                    }
+                } label: {
+                    Label("切换主版本…", systemImage: "pin")
+                }
+
+                Button {
+                    onRequestMergeStack(primaryAsset)
+                } label: {
+                    Label("合并版本…", systemImage: "arrow.triangle.merge")
+                }
+
+                Button {
+                    Task { await store.unstackAsset(assetID: primaryAsset.id) }
+                } label: {
+                    Label("拆分为独立素材", systemImage: "square.stack.3d.up.slash")
+                }
+            } else {
+                Button {
+                    onRequestMergeStack(primaryAsset)
+                } label: {
+                    Label("合并版本…", systemImage: "square.stack.3d.up")
+                }
+            }
+
+            Divider()
+
+            Menu {
+                Button {
+                    onFindSimilar(primaryAsset)
+                } label: {
+                    Label("查找相似素材", systemImage: "sparkle.magnifyingglass")
+                }
+
+                Button {
+                    Task { await store.retagAssets([primaryAsset.id]) }
+                } label: {
+                    Label("AI 重新打标", systemImage: "sparkles")
+                }
+
+                Button {
+                    let next = !primaryAsset.pinnedOffline
+                    Task {
+                        await store.patchAssets(
+                            AssetBatchPatch(assetIDs: [primaryAsset.id], pinnedOffline: next),
+                            successToast: next ? "已始终保留在本地" : "已取消始终保留在本地"
+                        )
+                    }
+                } label: {
+                    Label(
+                        primaryAsset.pinnedOffline ? "取消始终保留在本地" : "始终保留在本地",
+                        systemImage: primaryAsset.pinnedOffline ? "icloud" : "arrow.down.circle"
+                    )
+                }
+
+                Divider()
+
+                Button {
+                    store.isMultiSelectMode = true
+                    store.selectedAssetIDs.insert(asset.id)
+                } label: {
+                    Label("多选批处理", systemImage: "checkmark.circle")
+                }
+            } label: {
+                Label("更多操作", systemImage: "ellipsis.circle")
+            }
+
+            Divider()
+
             Button(role: .destructive) {
                 let ids = siblings.map(\.id)
                 Task {
                     await store.patchAssets(
                         AssetBatchPatch(assetIDs: ids, isTrashed: true),
-                        successToast: "已移入回收站",
+                        successToast: "已移至回收站",
                         actionTitle: "撤销",
                         onAction: {
                             Task {
                                 await store.patchAssets(
                                     AssetBatchPatch(assetIDs: ids, isTrashed: false),
-                                    successToast: "已撤销移入回收站"
+                                    successToast: "已撤销移至回收站"
                                 )
                             }
                         }
                     )
                 }
             } label: {
-                Label(hasStack ? "移入回收站（全部版本）" : "移入回收站", systemImage: "trash")
+                Label(hasStack ? "移至回收站（全部版本）" : "移至回收站", systemImage: "trash")
             }
         }
     }
@@ -1098,7 +1208,7 @@ private struct MobileVersionTimelinePopover: View {
                             Image(systemName: "arrow.left.arrow.right")
                                 .font(.system(size: 10.5, weight: .semibold))
                             Text("对比差异")
-                                .font(.system(size: 11.5, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                         }
                         .foregroundStyle(.primary)
                         .padding(.horizontal, 8.5)
@@ -1203,7 +1313,7 @@ private struct MobileVersionTimelinePopover: View {
 
                                             if isPrimary {
                                                 Text("主版")
-                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .font(.system(size: 12, weight: .semibold))
                                                     .foregroundStyle(pos)
                                                     .padding(.horizontal, 5)
                                                     .padding(.vertical, 1)
@@ -1213,12 +1323,12 @@ private struct MobileVersionTimelinePopover: View {
 
                                         HStack(spacing: 4) {
                                             Text(MobileFormatters.relativeDate(member.updatedAt))
-                                                .font(.system(size: 11).monospacedDigit())
+                                                .font(.system(size: 12).monospacedDigit())
                                                 .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
 
                                             if let cleanEditor {
-                                                Text("· \(cleanEditor)")
-                                                    .font(.system(size: 11))
+                                                Text(cleanEditor)
+                                                    .font(.system(size: 12))
                                                     .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                                     .lineLimit(1)
                                             }
@@ -1235,7 +1345,7 @@ private struct MobileVersionTimelinePopover: View {
                                         onOpenDiffPair(member, prevMember.id, member.id)
                                     } label: {
                                         Text("Δ \(changedBlocks)")
-                                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                             .foregroundStyle(hasHighRisk ? danger : MobileTheme.secondaryInk(for: colorScheme))
                                             .padding(.horizontal, 6.5)
                                             .padding(.vertical, 3)
@@ -1377,9 +1487,10 @@ private struct CompactMiniatureSheetThumb: View {
                 }
                 Spacer(minLength: 0)
                 Text(extText)
-                    .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.6)
             }
             .padding(3)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1411,10 +1522,10 @@ private struct CompactMiniatureSheetThumb: View {
         VStack(spacing: 0) {
             Spacer(minLength: 0)
             Text(extText)
-                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
                 .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .minimumScaleFactor(0.6)
                 .padding(.bottom, 5)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

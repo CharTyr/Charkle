@@ -166,8 +166,8 @@ struct InboxTriageView: View {
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
-                            Text("\(asset.displayTypeLabel) · \(asset.pixelWidth) × \(asset.pixelHeight)")
-                                .font(.system(size: 11.5).monospacedDigit())
+                            Text("\(asset.displayTypeLabel)  \(asset.pixelWidth) × \(asset.pixelHeight)")
+                                .font(.system(size: 12).monospacedDigit())
                                 .foregroundStyle(.white.opacity(0.82))
                         }
                         .padding(14)
@@ -175,7 +175,7 @@ struct InboxTriageView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                            .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
                     )
                     .overlay(alignment: swipeDragX >= 0 ? .topLeading : .topTrailing) {
                         if abs(swipeDragX) > 26 {
@@ -276,8 +276,8 @@ struct InboxTriageView: View {
                                     .font(.system(size: 13.5, weight: .semibold).monospacedDigit())
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
-                                Text("\(stackCandidate.matchReason.localizedLabel) · 归入历史版本并同步至对应目录")
-                                    .font(.system(size: 11.5))
+                                Text("\(stackCandidate.matchReason.localizedLabel)，归入历史版本并同步至对应目录")
+                                    .font(.system(size: 12))
                                     .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                     .lineLimit(1)
                             }
@@ -311,7 +311,7 @@ struct InboxTriageView: View {
                                     .font(.system(size: 13.5, weight: .semibold))
                                     .foregroundStyle(.primary)
                                 Text(suggestion.reason)
-                                    .font(.system(size: 11.5))
+                                    .font(.system(size: 12))
                                     .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                     .lineLimit(1)
                             }
@@ -373,7 +373,7 @@ struct InboxTriageView: View {
                                         Spacer(minLength: 0)
                                         if node.hasChildren {
                                             Text("+\(node.children.count)")
-                                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                                 .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                                         }
                                     }
@@ -385,7 +385,7 @@ struct InboxTriageView: View {
                                     )
                                     .overlay(
                                         RoundedRectangle(cornerRadius: MobileTheme.Radius.chip + 2, style: .continuous)
-                                            .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                                            .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
                                     )
                                 }
                                 .buttonStyle(MobileTactileButtonStyle())

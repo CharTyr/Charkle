@@ -79,7 +79,7 @@ struct MobileEmptyStateView: View {
 
     private var vignetteCanvas: some View {
         let isDark = colorScheme == .dark
-        let plateFill = isDark ? Color(charkleHex: "#23252A") : Color(charkleHex: "#FAFAFA")
+        let plateFill = MobileTheme.vignettePlate(for: colorScheme)
         let hatchColor = isDark ? Color.white.opacity(0.038) : Color.black.opacity(0.045)
         let cardFill = MobileTheme.surfaceElevated(for: colorScheme)
         let strokeColor = MobileTheme.borderStrong(for: colorScheme)

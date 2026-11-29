@@ -279,7 +279,7 @@ struct MoodboardStudioView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 Text("主色板")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                 ForEach(colors.prefix(8), id: \.hex) { swatch in
                     Button {
@@ -293,7 +293,7 @@ struct MoodboardStudioView: View {
                                 .frame(width: 14, height: 14)
                                 .overlay(Circle().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.6))
                             Text(swatch.hex)
-                                .font(.system(size: 11, design: .monospaced))
+                                .font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(.primary)
                         }
                         .padding(.horizontal, 8)
@@ -1292,7 +1292,7 @@ private struct MoodboardNodeTile: View {
                 .background(colors.bg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
                 )
 
             case .groupFrame(let title, let tint):

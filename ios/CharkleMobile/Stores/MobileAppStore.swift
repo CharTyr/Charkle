@@ -61,7 +61,13 @@ final class MobileAppStore {
     private let authPresenter = GoogleAuthPresenter()
 
     // MARK: - Navigation & Library State
-    var scope: MobileScope = .allItems
+    var scope: MobileScope = .allItems {
+        didSet {
+            if case .folder(let folderID) = scope {
+                recordFolderVisit(folderID)
+            }
+        }
+    }
     var assets: [AssetRecord] = [] {
         didSet { assetsMutationVersion &+= 1 }
     }
@@ -75,6 +81,12 @@ final class MobileAppStore {
     var defaultGalleryLayoutMode: GalleryLayoutMode = .verticalMasonry
     var scopeLayoutOverrides: [String: GalleryLayoutMode] = [:]
     var compactBentoColumnOverride: Int? = nil
+    var accentSource: MobileAccentSource = .studio
+    var recentManualTagNames: [String] = []
+    var tagUsageFrequency: [String: Int] = [:]
+    var hiddenInspectorSections: Set<InspectorInfoSection> = InspectorInfoSection.defaultHiddenSections
+    var collapsedInspectorSections: Set<InspectorInfoSection> = InspectorInfoSection.defaultCollapsedSections
+    private(set) var recentFolderIDs: [UUID] = []
     var folders: [FolderRecord] = [] {
         didSet { rebuildFolderCaches() }
     }
@@ -103,6 +115,12 @@ final class MobileAppStore {
     private static let defaultLayoutDefaultsKey = "com.charkle.mobile.defaultGalleryLayoutMode"
     private static let scopeLayoutDefaultsKey = "com.charkle.mobile.scopeGalleryLayoutOverrides"
     private static let compactColsDefaultsKey = "com.charkle.mobile.compactBentoColumnOverride"
+    private static let accentSourceDefaultsKey = "com.charkle.mobile.accentSource"
+    private static let recentTagsDefaultsKey = "com.charkle.mobile.recentManualTagNames"
+    private static let tagFrequencyDefaultsKey = "com.charkle.mobile.tagUsageFrequency"
+    private static let inspectorHiddenSectionsDefaultsKey = "com.charkle.mobile.inspectorHiddenSections"
+    private static let inspectorCollapsedSectionsDefaultsKey = "com.charkle.mobile.inspectorCollapsedSections"
+    private static let recentFoldersDefaultsKey = "com.charkle.mobile.recentFolderIDs"
 
     // MARK: - Search & Filter State
     var criteria: FilterCriteria = FilterCriteria(includeSubfolders: true)
@@ -187,6 +205,27 @@ final class MobileAppStore {
         let savedCols = defaults.integer(forKey: Self.compactColsDefaultsKey)
         if savedCols == 1 || savedCols == 2 {
             self.compactBentoColumnOverride = savedCols
+        }
+        if let rawAccent = defaults.string(forKey: Self.accentSourceDefaultsKey),
+           let parsedAccent = MobileAccentSource(rawValue: rawAccent) {
+            self.accentSource = parsedAccent
+        }
+        if let savedRecent = defaults.stringArray(forKey: Self.recentTagsDefaultsKey) {
+            self.recentManualTagNames = savedRecent
+        }
+        if let savedFreq = defaults.dictionary(forKey: Self.tagFrequencyDefaultsKey) as? [String: Int] {
+            self.tagUsageFrequency = savedFreq
+        }
+        if let savedHidden = defaults.stringArray(forKey: Self.inspectorHiddenSectionsDefaultsKey) {
+            self.hiddenInspectorSections = InspectorInfoSection.normalizedSectionSet(from: savedHidden)
+        }
+        if let savedCollapsed = defaults.stringArray(forKey: Self.inspectorCollapsedSectionsDefaultsKey) {
+            self.collapsedInspectorSections = InspectorInfoSection.normalizedSectionSet(from: savedCollapsed)
+        } else {
+            self.collapsedInspectorSections = InspectorInfoSection.defaultCollapsedSections
+        }
+        if let savedRecentFolders = defaults.stringArray(forKey: Self.recentFoldersDefaultsKey) {
+            self.recentFolderIDs = savedRecentFolders.compactMap(UUID.init(uuidString:))
         }
         registerNotifications()
     }
@@ -1563,7 +1602,7 @@ final class MobileAppStore {
                 return post.displayAuthorName
             }()
             var noteParts: [String] = [
-                "来源\(post.platform.postNoun)：\(authorAttribution) · \(post.platform.displayName)"
+                "来源\(post.platform.postNoun)：\(authorAttribution)（\(post.platform.displayName)）"
             ]
             if let summary = post.videoSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
                 noteParts.append("视频摘要：\n\(summary)")
@@ -1893,6 +1932,191 @@ final class MobileAppStore {
         }
     }
 
+    // MARK: - Appearance, Tag Autocomplete History & Video Clips
+
+    func setAccentSource(_ source: MobileAccentSource) {
+        guard accentSource != source else { return }
+        accentSource = source
+        UserDefaults.standard.set(source.rawValue, forKey: Self.accentSourceDefaultsKey)
+        MobileHaptics.selection()
+    }
+
+    var isInspectorVisibilityCustomized: Bool {
+        hiddenInspectorSections != InspectorInfoSection.defaultHiddenSections
+    }
+
+    var isInspectorLayoutCustomized: Bool {
+        isInspectorVisibilityCustomized
+            || collapsedInspectorSections != InspectorInfoSection.defaultCollapsedSections
+    }
+
+    func isInspectorSectionHidden(_ section: InspectorInfoSection) -> Bool {
+        hiddenInspectorSections.contains(section)
+    }
+
+    func setInspectorSectionHidden(_ section: InspectorInfoSection, hidden: Bool) {
+        var next = hiddenInspectorSections
+        if hidden {
+            next.insert(section)
+        } else {
+            next.remove(section)
+        }
+        guard next != hiddenInspectorSections else { return }
+        hiddenInspectorSections = next
+        UserDefaults.standard.set(
+            next.map(\.rawValue).sorted(),
+            forKey: Self.inspectorHiddenSectionsDefaultsKey
+        )
+    }
+
+    func toggleInspectorSectionHidden(_ section: InspectorInfoSection) {
+        setInspectorSectionHidden(section, hidden: !isInspectorSectionHidden(section))
+    }
+
+    func isInspectorSectionCollapsed(_ section: InspectorInfoSection) -> Bool {
+        collapsedInspectorSections.contains(section)
+    }
+
+    func setInspectorSectionCollapsed(_ section: InspectorInfoSection, collapsed: Bool) {
+        var next = collapsedInspectorSections
+        if collapsed {
+            next.insert(section)
+        } else {
+            next.remove(section)
+        }
+        guard next != collapsedInspectorSections else { return }
+        collapsedInspectorSections = next
+        UserDefaults.standard.set(
+            next.map(\.rawValue).sorted(),
+            forKey: Self.inspectorCollapsedSectionsDefaultsKey
+        )
+    }
+
+    func toggleInspectorSectionCollapsed(_ section: InspectorInfoSection) {
+        setInspectorSectionCollapsed(section, collapsed: !isInspectorSectionCollapsed(section))
+    }
+
+    func expandAllInspectorSections() {
+        guard !collapsedInspectorSections.isEmpty else { return }
+        collapsedInspectorSections = []
+        UserDefaults.standard.set([String](), forKey: Self.inspectorCollapsedSectionsDefaultsKey)
+    }
+
+    func resetInspectorCustomization() {
+        hiddenInspectorSections = InspectorInfoSection.defaultHiddenSections
+        collapsedInspectorSections = InspectorInfoSection.defaultCollapsedSections
+        UserDefaults.standard.set(
+            hiddenInspectorSections.map(\.rawValue).sorted(),
+            forKey: Self.inspectorHiddenSectionsDefaultsKey
+        )
+        UserDefaults.standard.set(
+            collapsedInspectorSections.map(\.rawValue).sorted(),
+            forKey: Self.inspectorCollapsedSectionsDefaultsKey
+        )
+    }
+
+    func recordFolderVisit(_ folderID: UUID) {
+        var history = RecentFolderHistory(folderIDs: recentFolderIDs)
+        history.recordVisit(folderID)
+        guard history.folderIDs != recentFolderIDs else { return }
+        recentFolderIDs = history.folderIDs
+        UserDefaults.standard.set(history.folderIDs.map(\.uuidString), forKey: Self.recentFoldersDefaultsKey)
+    }
+
+    func nextRecentFolderTarget() -> UUID? {
+        let validIDs = Set(folders.map(\.id))
+        let activeFolderID: UUID? = if case .folder(let currentID) = scope { currentID } else { nil }
+        return RecentFolderHistory(folderIDs: recentFolderIDs)
+            .nextToggleTarget(activeFolderID: activeFolderID, validFolderIDs: validIDs)
+    }
+
+    private static func normalizedTagHistoryKey(_ raw: String) -> String {
+        TagAutocomplete.cleanToken(raw)
+            .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func recordManualTagUsage(_ tags: [String]) {
+        guard !tags.isEmpty else { return }
+        var recent = recentManualTagNames
+        var freq = tagUsageFrequency
+        for raw in tags {
+            let cleaned = TagAutocomplete.cleanToken(raw)
+            guard !cleaned.isEmpty else { continue }
+            let key = Self.normalizedTagHistoryKey(cleaned)
+            guard !key.isEmpty else { continue }
+            recent.removeAll { Self.normalizedTagHistoryKey($0) == key }
+            recent.insert(cleaned, at: 0)
+            freq[key, default: 0] += 1
+        }
+        if recent.count > 40 {
+            recent = Array(recent.prefix(40))
+        }
+        recentManualTagNames = recent
+        tagUsageFrequency = freq
+        UserDefaults.standard.set(recent, forKey: Self.recentTagsDefaultsKey)
+        UserDefaults.standard.set(freq, forKey: Self.tagFrequencyDefaultsKey)
+    }
+
+    @discardableResult
+    func upsertVideoClipAnnotation(
+        assetID: UUID,
+        input: VideoClipAnnotationInput,
+        thumbnailData: Data? = nil
+    ) async -> AssetRecord? {
+        do {
+            let updated = try await engine.upsertVideoClipAnnotation(
+                assetID: assetID,
+                input: input,
+                thumbnailData: thumbnailData
+            )
+            replaceCachedAsset(updated)
+            MobileHaptics.success()
+            showToast(input.id == nil ? "已添加视频片段标注" : "已更新片段标注", tone: .success)
+            if hasConnectedCloudBackend {
+                Task { await self.syncNow(quiet: true) }
+            }
+            return updated
+        } catch {
+            MobileHaptics.error()
+            showToast("保存片段失败：\(error.localizedDescription)", tone: .error)
+            return nil
+        }
+    }
+
+    @discardableResult
+    func deleteVideoClipAnnotation(assetID: UUID, clipID: UUID) async -> AssetRecord? {
+        do {
+            let updated = try await engine.deleteVideoClipAnnotation(assetID: assetID, clipID: clipID)
+            replaceCachedAsset(updated)
+            MobileHaptics.light()
+            showToast("已删除片段标注", tone: .info)
+            if hasConnectedCloudBackend {
+                Task { await self.syncNow(quiet: true) }
+            }
+            return updated
+        } catch {
+            MobileHaptics.error()
+            showToast("删除片段失败：\(error.localizedDescription)", tone: .error)
+            return nil
+        }
+    }
+
+    private func replaceCachedAsset(_ fresh: AssetRecord) {
+        for idx in assets.indices where assets[idx].id == fresh.id {
+            assets[idx] = fresh
+        }
+        for idx in unfoldedAssets.indices where unfoldedAssets[idx].id == fresh.id {
+            unfoldedAssets[idx] = fresh
+        }
+        for idx in inboxAssets.indices where inboxAssets[idx].id == fresh.id {
+            inboxAssets[idx] = fresh
+        }
+        for idx in unfoldedInboxAssets.indices where unfoldedInboxAssets[idx].id == fresh.id {
+            unfoldedInboxAssets[idx] = fresh
+        }
+    }
+
     // MARK: - Organize & Edit
 
     func patchAssets(
@@ -1903,6 +2127,9 @@ final class MobileAppStore {
     ) async {
         do {
             let updated = try await engine.updateAssets(patch)
+            if !patch.addTags.isEmpty {
+                recordManualTagUsage(patch.addTags)
+            }
             let updatedByID = Dictionary(uniqueKeysWithValues: updated.map { ($0.id, $0) })
             if patch.isTrashed != nil {
                 let affectedIDs = Set(updated.map(\.id)).union(patch.assetIDs)
@@ -2958,7 +3185,7 @@ final class MobileAppStore {
                 await reloadAll()
             }
             MobileHaptics.success()
-            showToast("后端同步完成 · ↑ \(report.uploadedOps) / ↓ \(report.downloadedOps)", tone: .success)
+            showToast("后端同步完成（↑ \(report.uploadedOps) / ↓ \(report.downloadedOps)）", tone: .success)
         } catch {
             await refreshSyncStatus()
             MobileHaptics.error()
@@ -2999,7 +3226,7 @@ final class MobileAppStore {
                     MobileHaptics.success()
                     let summary: String
                     if report.discoveredRemoteAssets > 0 || report.uploadedOps > 0 || report.downloadedOps > 0 {
-                        summary = "同步完成 · 拉取 \(report.discoveredRemoteAssets) 项，变更 \(report.uploadedOps + report.downloadedOps) 条"
+                        summary = "同步完成，拉取 \(report.discoveredRemoteAssets) 项，变更 \(report.uploadedOps + report.downloadedOps) 条"
                     } else {
                         summary = "已是最新状态"
                     }

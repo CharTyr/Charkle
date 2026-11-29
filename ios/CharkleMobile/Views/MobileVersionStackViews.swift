@@ -106,7 +106,7 @@ struct MobileVersionStackPromptBanner: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(MobileTheme.accentSoft(for: colorScheme))
                         .frame(width: 34, height: 34)
                     Image(systemName: "square.stack.3d.up.fill")
@@ -122,7 +122,7 @@ struct MobileVersionStackPromptBanner: View {
                             .lineLimit(2)
                         if store.pendingStackPrompts.count > 1 {
                             Text("1/\(store.pendingStackPrompts.count)")
-                                .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                                .font(.system(size: 12, weight: .bold).monospacedDigit())
                                 .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -132,11 +132,11 @@ struct MobileVersionStackPromptBanner: View {
 
                     HStack(spacing: 6) {
                         Text(prompt.candidate.matchReason.localizedLabel)
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                         if let folderLabel {
-                            Text("· 归入「\(folderLabel)」")
-                                .font(.system(size: 11.5, weight: .medium))
+                            Text("归入「\(folderLabel)」")
+                                .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(MobileTheme.positive(for: colorScheme))
                                 .lineLimit(1)
                         }
@@ -273,7 +273,7 @@ struct MobileVersionStackPromptBanner: View {
         let trimmedEditor = editorDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedNote = changeNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedEditor.isEmpty && !trimmedNote.isEmpty {
-            return "\(trimmedEditor) · \(trimmedNote)"
+            return "\(trimmedEditor)  \(trimmedNote)"
         }
         if !trimmedEditor.isEmpty {
             return trimmedEditor
@@ -427,17 +427,17 @@ struct MergeIntoVersionStackSheet: View {
                                         .lineLimit(1)
                                     Text(
                                         siblings.count > 1
-                                            ? "已有 \(siblings.count) 版 · 归入为 v\(nextVer)"
-                                            : "\(target.displayTypeLabel) · 合并为 v2"
+                                            ? "已有 \(siblings.count) 版，归入为 v\(nextVer)"
+                                            : "\(target.displayTypeLabel)，合并为 v2"
                                     )
-                                    .font(.system(size: 11.5).monospacedDigit())
+                                    .font(.system(size: 12).monospacedDigit())
                                     .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                 }
 
                                 Spacer()
 
                                 Text("v\(nextVer)")
-                                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                     .foregroundStyle(.primary)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
@@ -503,122 +503,71 @@ struct InspectorVersionStackCard: View {
         let danger = MobileTheme.destructive(for: colorScheme)
         let hasStack = siblings.count > 1 || asset.richMetadata?.versionStack != nil
 
-        VStack(alignment: .leading, spacing: 10) {
-            Button {
-                MobileHaptics.light()
-                withAnimation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion)) {
-                    isExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Text(hasStack ? "历史版本 · 共 \(siblings.count) 版 · 主版 v\(primaryVersionNumber)" : "历史版本")
-                        .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    if hasStack {
-                        let pending = store.newerThanPrimaryCount(for: asset)
-                        if pending > 0 {
-                            Text("+\(pending)")
-                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(warn)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(warn.opacity(0.14), in: Capsule())
-                        }
+        MobileInspectorSection(
+            hasStack ? "历史版本（共 \(siblings.count) 版，主版 v\(primaryVersionNumber)）" : "历史版本",
+            isExpanded: $isExpanded,
+            headerTrailing: {
+                if hasStack {
+                    let pending = store.newerThanPrimaryCount(for: asset)
+                    if pending > 0 {
+                        Text("+\(pending)")
+                            .font(MobileTheme.text(.caption, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(warn)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(warn.opacity(0.14), in: Capsule())
                     }
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+        ) {
+            if !hasStack {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("合并同一文档或设计稿的历次修改")
+                        .font(MobileTheme.text(.caption))
+                        .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
 
-            if isExpanded {
-                if !hasStack {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("合并同一文档或设计稿的历次修改")
-                            .font(.system(size: 12))
-                            .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                    Button {
+                        MobileHaptics.light()
+                        onRequestMergeSheet()
+                    } label: {
+                        Label("合并版本…", systemImage: "arrow.triangle.merge")
+                    }
+                    .buttonStyle(MobileButtonStyle(.standard, size: .sm, fullWidth: true))
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    // Top Compact Action Row
+                    HStack(spacing: 6) {
+                        if siblings.count >= 2 {
+                            let lastTwo = Array(siblings.suffix(2))
+                            Button {
+                                MobileHaptics.light()
+                                onOpenDiff(lastTwo[0].id, lastTwo[1].id)
+                            } label: {
+                                Label("对比差异", systemImage: "arrow.left.arrow.right")
+                            }
+                            .buttonStyle(MobileButtonStyle(.standard, size: .xs, fullWidth: true))
+                        }
+
+                        if asset.id != primaryAsset.id {
+                            Button {
+                                MobileHaptics.success()
+                                Task { await store.setPrimaryVersion(assetID: asset.id) }
+                            } label: {
+                                Label("设为主版", systemImage: "pin")
+                            }
+                            .buttonStyle(MobileButtonStyle(.accent, size: .xs))
+                        }
 
                         Button {
                             MobileHaptics.light()
                             onRequestMergeSheet()
                         } label: {
-                            Label("合并版本…", systemImage: "arrow.triangle.merge")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(.primary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 7.5)
-                                .background(
-                                    MobileTheme.inspectorFieldSurface(for: colorScheme),
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                )
+                            Image(systemName: "plus")
                         }
-                        .buttonStyle(MobileTactileButtonStyle())
+                        .buttonStyle(MobileButtonStyle(.standard, size: .icon, iconDimension: 28))
+                        .accessibilityLabel("合并更多历史版本")
                     }
-                } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        // Top Compact Action Row
-                        HStack(spacing: 6) {
-                            if siblings.count >= 2 {
-                                let lastTwo = Array(siblings.suffix(2))
-                                Button {
-                                    MobileHaptics.light()
-                                    onOpenDiff(lastTwo[0].id, lastTwo[1].id)
-                                } label: {
-                                    Label("对比差异", systemImage: "arrow.left.arrow.right")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(.primary)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 6.5)
-                                        .background(
-                                            MobileTheme.inspectorFieldSurface(for: colorScheme),
-                                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.5)
-                                        )
-                                }
-                                .buttonStyle(MobileTactileButtonStyle())
-                            }
-
-                            if asset.id != primaryAsset.id {
-                                Button {
-                                    MobileHaptics.success()
-                                    Task { await store.setPrimaryVersion(assetID: asset.id) }
-                                } label: {
-                                    Label("设为主版", systemImage: "pin")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(accent)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6.5)
-                                        .background(
-                                            MobileTheme.accentSoft(for: colorScheme),
-                                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        )
-                                }
-                                .buttonStyle(MobileTactileButtonStyle())
-                            }
-
-                            Button {
-                                MobileHaptics.light()
-                                onRequestMergeSheet()
-                            } label: {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(accent)
-                                    .frame(width: 30, height: 29)
-                                    .background(
-                                        MobileTheme.accentSoft(for: colorScheme),
-                                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    )
-                            }
-                            .buttonStyle(MobileTactileButtonStyle())
-                            .accessibilityLabel("合并更多历史版本")
-                        }
 
                         // Newest-First Vertical Timeline (`vN → v1`)
                         let reversedItems = Array(siblings.enumerated().reversed())
@@ -709,7 +658,7 @@ struct InspectorVersionStackCard: View {
 
                                                         if isPrimary {
                                                             Text("主版")
-                                                                .font(.system(size: 10, weight: .semibold))
+                                                                .font(.system(size: 12, weight: .semibold))
                                                                 .foregroundStyle(pos)
                                                                 .padding(.horizontal, 5)
                                                                 .padding(.vertical, 1)
@@ -722,12 +671,12 @@ struct InspectorVersionStackCard: View {
 
                                                     HStack(spacing: 4) {
                                                         Text(MobileFormatters.relativeDate(member.updatedAt))
-                                                            .font(.system(size: 11).monospacedDigit())
+                                                            .font(.system(size: 12).monospacedDigit())
                                                             .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
 
                                                         if let cleanEditor {
-                                                            Text("· \(cleanEditor)")
-                                                                .font(.system(size: 11))
+                                                            Text(cleanEditor)
+                                                                .font(.system(size: 12))
                                                                 .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                                                 .lineLimit(1)
                                                         }
@@ -744,7 +693,7 @@ struct InspectorVersionStackCard: View {
                                                     onOpenDiff(prevMember.id, member.id)
                                                 } label: {
                                                     Text("Δ \(changedBlocks)")
-                                                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                                         .foregroundStyle(hasHighRisk ? danger : MobileTheme.secondaryInk(for: colorScheme))
                                                         .padding(.horizontal, 6)
                                                         .padding(.vertical, 3)
@@ -817,7 +766,7 @@ struct InspectorVersionStackCard: View {
                                         .padding(.vertical, 6)
                                         .background(
                                             isCurrent ? MobileTheme.accentSoft(for: colorScheme) : .clear,
-                                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                         )
                                     }
 
@@ -845,7 +794,7 @@ struct InspectorVersionStackCard: View {
                                                 Button("取消") {
                                                     editingVersionID = nil
                                                 }
-                                                .font(.system(size: 11.5))
+                                                .font(.system(size: 12))
                                                 .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
 
                                                 Button("保存") {
@@ -863,7 +812,7 @@ struct InspectorVersionStackCard: View {
                                                         )
                                                     }
                                                 }
-                                                .font(.system(size: 11.5, weight: .semibold))
+                                                .font(.system(size: 12, weight: .semibold))
                                                 .foregroundStyle(accent)
                                             }
                                         }
@@ -876,16 +825,5 @@ struct InspectorVersionStackCard: View {
                     }
                 }
             }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            MobileTheme.surfaceElevated(for: colorScheme),
-            in: RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous)
-                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.5)
-        )
     }
 }

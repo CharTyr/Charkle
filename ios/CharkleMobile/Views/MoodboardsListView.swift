@@ -30,7 +30,7 @@ struct MoodboardsListView: View {
                 MobileEmptyStateView(
                     kind: .emptyLibrary,
                     title: "还没有情绪板",
-                    subtitle: "把零散灵感拼成视觉方案，支持自由画布、自动排版、手绘批注，并与 Mac / Windows 双向同步。",
+                    subtitle: "把零散灵感拼成视觉方案，支持自由画布、自动排版与多端同步。",
                     primaryActionTitle: "新建情绪板",
                     primaryAction: { isCreateSheetPresented = true }
                 )
@@ -177,29 +177,28 @@ private struct MoodboardSummaryCard: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
 
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Text("\(board.itemCount) 项")
-                            .font(.system(size: 11.5).monospacedDigit())
-                        Text("·")
+                            .font(MobileTheme.text(.caption).monospacedDigit())
                         Text(board.mode.isAutoEditorial ? "自动排版" : "自由画布")
-                            .font(.system(size: 11.5))
+                            .font(MobileTheme.text(.caption))
                         Spacer(minLength: 2)
                         Text(MobileFormatters.relativeDate(board.updatedAt))
-                            .font(.system(size: 11))
+                            .font(MobileTheme.text(.caption))
                     }
                     .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                 }
-                .padding(11)
+                .padding(12)
             }
             .background(
                 MobileTheme.surfaceElevated(for: colorScheme),
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                in: RoundedRectangle(cornerRadius: MobileTheme.Radius.settingsOuter, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: MobileTheme.Radius.settingsOuter, style: .continuous)
+                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
             )
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.settingsOuter, style: .continuous))
         }
         .buttonStyle(MobileTactileButtonStyle())
     }

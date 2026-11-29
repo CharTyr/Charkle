@@ -216,11 +216,11 @@ struct HierarchicalFolderPickerSheet: View {
                 isSelected
                     ? MobileTheme.accentSoft(for: colorScheme)
                     : MobileTheme.surfaceElevated(for: colorScheme),
-                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
             )
             .contentShape(Rectangle())
         }
@@ -238,7 +238,7 @@ struct HierarchicalFolderPickerSheet: View {
                     .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                 if totalFolderCount > 0 {
                     Text("\(totalFolderCount)")
-                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
                         .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1.5)
@@ -278,11 +278,11 @@ struct HierarchicalFolderPickerSheet: View {
                 .padding(.vertical, 28)
                 .background(
                     MobileTheme.surfaceElevated(for: colorScheme),
-                    in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 13, style: .continuous)
-                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
                 )
             } else {
                 VStack(spacing: 0) {
@@ -296,11 +296,11 @@ struct HierarchicalFolderPickerSheet: View {
                 }
                 .background(
                     MobileTheme.surfaceElevated(for: colorScheme),
-                    in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 13, style: .continuous)
-                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
                 )
             }
         }
@@ -359,7 +359,7 @@ struct HierarchicalFolderPickerSheet: View {
                     Spacer(minLength: 4)
                     if node.hasChildren && !isExpanded {
                         Text("\(node.children.count) 子目录")
-                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
                             .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                             .padding(.horizontal, 6.5)
                             .padding(.vertical, 2)

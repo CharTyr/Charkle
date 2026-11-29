@@ -93,7 +93,7 @@ struct GoogleDriveSyncSettingsView: View {
 
                             if let derivedScheme = GoogleOAuthClientConfig(clientID: clientIDInput).reversedClientIDScheme {
                                 Text("自动回调 Scheme：\(derivedScheme)")
-                                    .font(.system(size: 11, design: .monospaced))
+                                    .font(.system(size: 12, design: .monospaced))
                                     .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                     .lineLimit(1)
                             }
@@ -328,10 +328,10 @@ struct GoogleDriveSyncSettingsView: View {
         }()
 
         let subtitle: String = {
-            if !profile.isEnabled { return "已暂停 · \(profile.locationSummary)" }
+            if !profile.isEnabled { return "已暂停，\(profile.locationSummary)" }
             if let err = status?.lastError, !err.isEmpty { return "异常：\(err)" }
             if let syncedAt = status?.lastSyncedAt {
-                return "\(profile.locationSummary) · \(MobileFormatters.relativeDate(syncedAt))"
+                return "\(profile.locationSummary)  \(MobileFormatters.relativeDate(syncedAt))"
             }
             return profile.locationSummary
         }()
@@ -355,7 +355,7 @@ struct GoogleDriveSyncSettingsView: View {
                             .lineLimit(1)
                         if profile.isPrimary {
                             Text("主后端")
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(MobileTheme.accent(for: colorScheme))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -521,9 +521,9 @@ struct GoogleDriveSyncSettingsView: View {
         if let syncedAt = store.syncStatus.lastSyncedAt {
             let pending = store.syncStatus.pendingOpCount
             if pending > 0 {
-                return "上次同步 \(MobileFormatters.relativeDate(syncedAt)) · \(pending) 条待上传"
+                return "上次同步 \(MobileFormatters.relativeDate(syncedAt))，\(pending) 条待上传"
             }
-            return "上次同步 \(MobileFormatters.relativeDate(syncedAt)) · \(store.syncConfig.activeStorageLocationSummary)"
+            return "上次同步 \(MobileFormatters.relativeDate(syncedAt))，\(store.syncConfig.activeStorageLocationSummary)"
         }
         return store.syncConfig.activeStorageLocationSummary
     }

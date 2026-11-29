@@ -1,0 +1,160 @@
+import Foundation
+import Testing
+
+@Suite("iOS / iPadOS Desktop-Parity UI Polish Regression Tests")
+struct MobileUIParityRegressionTests {
+
+    private static var repoRoot: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // CharkleTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // repo root
+    }
+
+    private func readSource(_ relativePath: String) throws -> String {
+        let url = Self.repoRoot.appendingPathComponent(relativePath)
+        return try String(contentsOf: url, encoding: .utf8)
+    }
+
+    private func allMobileSwiftFiles() throws -> [URL] {
+        let root = Self.repoRoot.appendingPathComponent("ios/CharkleMobile", isDirectory: true)
+        guard let enumerator = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        var files: [URL] = []
+        for case let url as URL in enumerator where url.pathExtension == "swift" {
+            files.append(url)
+        }
+        return files.sorted { $0.path < $1.path }
+    }
+
+    @Test("iOS/iPadOS enforces zero middle-dot separators, zero violet/warm-paper hues, and >=12pt readable text floor")
+    func mobileTypographyPaletteAndCopyHygiene() throws {
+        let files = try allMobileSwiftFiles()
+        #expect(files.count >= 25, "Expected all CharkleMobile Swift files to be scanned")
+
+        let bannedLegacyHexes = [
+            "#F7F6F3", "#FAFAF8", "#F3F2EE", "#EEEDE8",
+            "#6366F1", "#7C3AED", "#8B5CF6", "#A855F7", "#9333EA", "#5856D6", "#AF52DE"
+        ]
+        let sizeRegex = try NSRegularExpression(pattern: #"size:\s*(\d+(?:\.\d+)?)"#)
+        let radiusRegex = try NSRegularExpression(pattern: #"cornerRadius:\s*(\d+)"#)
+        let allowedGridRadii: Set<Int> = [0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 32]
+
+        for url in files {
+            let rel = url.path.replacingOccurrences(of: Self.repoRoot.path + "/", with: "")
+            let lines = try String(contentsOf: url, encoding: .utf8).components(separatedBy: .newlines)
+
+            for (index, rawLine) in lines.enumerated() {
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("//") { continue }
+
+                #expect(!rawLine.contains("·"), "\(rel):\(index + 1) must not use middle-dot '·' separator")
+                #expect(!rawLine.contains("Color.purple") && !rawLine.contains("Color.indigo"),
+                        "\(rel):\(index + 1) must not use violet/indigo hues")
+                for badHex in bannedLegacyHexes {
+                    #expect(!rawLine.localizedCaseInsensitiveContains(badHex),
+                            "\(rel):\(index + 1) must not use banned/legacy hex \(badHex)")
+                }
+
+                // Readable UI text floor >= 12pt (matching desktop CharkleTextStyle)
+                if rawLine.contains(".font(.system(size:") {
+                    let windowStart = max(0, index - 3)
+                    let window = lines[windowStart...index].joined(separator: "\n")
+                    let isIconOnly = window.contains("Image(systemName:")
+                        && !window.contains("Text(")
+                        && !window.contains("Label(")
+                    if !isIconOnly {
+                        let nsRange = NSRange(rawLine.startIndex..<rawLine.endIndex, in: rawLine)
+                        for match in sizeRegex.matches(in: rawLine, range: nsRange) {
+                            if let range = Range(match.range(at: 1), in: rawLine),
+                               let val = Double(rawLine[range]) {
+                                #expect(val >= 12.0, "\(rel):\(index + 1) readable text font \(val)pt must be >= 12pt")
+                            }
+                        }
+                    }
+                }
+
+                // Concentric 4pt radius grid outside miniature Canvas artwork
+                if !rel.hasSuffix("MobileEmptyStateView.swift") {
+                    let nsRange = NSRange(rawLine.startIndex..<rawLine.endIndex, in: rawLine)
+                    for match in radiusRegex.matches(in: rawLine, range: nsRange) {
+                        if let range = Range(match.range(at: 1), in: rawLine),
+                           let r = Int(rawLine[range]) {
+                            #expect(allowedGridRadii.contains(r),
+                                    "\(rel):\(index + 1) cornerRadius \(r) must snap to concentric grid")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("iOS/iPadOS gallery context menus match unified desktop labels and retire bloated legacy copy")
+    func mobileGalleryContextMenuParity() throws {
+        let galleryFiles = [
+            "ios/CharkleMobile/Views/MasonryGalleryView.swift",
+            "ios/CharkleMobile/Views/MobileCompactIndexGalleryView.swift"
+        ]
+        let requiredLabels = ["快速预览", "移动到", "加入情绪板", "更多操作", "移至回收站"]
+        let retiredLabels = ["分享主版本（防误发）", "对比版本差异与合成", "打开预览"]
+
+        for path in galleryFiles {
+            let src = try readSource(path)
+            for label in requiredLabels {
+                #expect(src.contains(label), "\(path) must contain unified context menu item \"\(label)\"")
+            }
+            for retired in retiredLabels {
+                #expect(!src.contains(retired), "\(path) must not contain retired copy \"\(retired)\"")
+            }
+        }
+
+        let sidebar = try readSource("ios/CharkleMobile/Views/SidebarNavigationView.swift")
+        #expect(sidebar.contains("仅删除文件夹"))
+    }
+
+    @Test("iOS/iPadOS wires hairline de-carded Inspector, TagAutocomplete, VideoClipAnnotations, and dual accent source")
+    func mobileDesignSystemAndFeatureParity() throws {
+        let theme = try readSource("ios/CharkleMobile/DesignSystem/MobileTheme.swift")
+        let controls = try readSource("ios/CharkleMobile/DesignSystem/MobileControls.swift")
+        let tagField = try readSource("ios/CharkleMobile/DesignSystem/MobileTagAutocompleteField.swift")
+        let detail = try readSource("ios/CharkleMobile/Views/AssetDetailView.swift")
+        let capture = try readSource("ios/CharkleMobile/Views/CaptureSheetView.swift")
+        let settings = try readSource("ios/CharkleMobile/Views/MobileSettingsView.swift")
+        let app = try readSource("ios/CharkleMobile/App/CharkleMobileApp.swift")
+        let store = try readSource("ios/CharkleMobile/Stores/MobileAppStore.swift")
+        let designDoc = try readSource("DESIGN.md")
+
+        // Design system primitives & dual accent
+        #expect(theme.contains("enum MobileAccentSource"))
+        #expect(theme.contains("enum MobileTextStyle"))
+        #expect(theme.contains("static let hairlineWidth: CGFloat = 0.5"))
+        #expect(controls.contains("struct MobileButtonStyle"))
+        #expect(controls.contains("struct MobileInspectorSection"))
+        #expect(controls.contains("struct MobileMenuTriggerLabel"))
+        #expect(app.contains(".environment(\\.mobileAccentSource, store.accentSource)"))
+        #expect(settings.contains("ForEach(MobileAccentSource.allCases)"))
+
+        // De-carded Inspector (no legacy inspectorCard shell) + TagAutocomplete + VideoClipAnnotations
+        #expect(!detail.contains("private func inspectorCard"))
+        #expect(detail.contains("MobileInspectorSection("))
+        #expect(detail.contains("MobileTagAutocompleteField("))
+        #expect(detail.contains("videoClipAnnotationsSection"))
+        #expect(detail.contains("MobileTheme.ambientTint("))
+        #expect(capture.contains("MobileTagAutocompleteField("))
+        #expect(tagField.contains("TagAutocomplete.suggest("))
+        #expect(store.contains("func upsertVideoClipAnnotation("))
+        #expect(store.contains("func deleteVideoClipAnnotation("))
+        #expect(store.contains("func recordManualTagUsage("))
+
+        // Root DESIGN.md stays synchronized with five-platform & >=12pt contracts
+        #expect(designDoc.contains("iOS / iPadOS 原生"))
+        #expect(designDoc.contains("4 阶 ≥12pt 工作室字阶"))
+        #expect(designDoc.contains("手动打标拼音联想"))
+        #expect(designDoc.contains("videoClipAnnotations"))
+    }
+}

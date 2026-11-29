@@ -24,7 +24,8 @@ struct CharkleMobileApp: App {
     var body: some Scene {
         WindowGroup {
             RootShellView(store: store)
-                .tint(Color("AccentColor"))
+                .environment(\.mobileAccentSource, store.accentSource)
+                .tint(store.accentSource == .studio ? Color("AccentColor") : nil)
                 .task {
                     await store.bootstrap()
                 }

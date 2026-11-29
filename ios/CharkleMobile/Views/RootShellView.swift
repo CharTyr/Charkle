@@ -175,7 +175,7 @@ struct RootShellView: View {
                         Task { await store.createFolder(name: name, parentID: parentID) }
                     }
                 } message: {
-                    Text("新建文件夹将通过已连接的云端后端双向同步到 Mac 与 Windows。")
+                    Text("新建文件夹将同步到已连接的云端后端。")
                 }
             }
             .presentationDetents([.medium, .large])
@@ -363,6 +363,17 @@ struct RootShellView: View {
                         }
                     }
                     .keyboardShortcut("s", modifiers: [.command, .option])
+
+                    Button("") {
+                        if let targetID = store.nextRecentFolderTarget(),
+                           let folder = store.folders.first(where: { $0.id == targetID }) {
+                            store.selectScope(.folder(targetID))
+                            store.showToast("已切换到「\(folder.name)」", tone: .info)
+                        } else {
+                            store.showToast("打开过至少两个文件夹后，可用 ⌃Tab 快速来回切换", tone: .info)
+                        }
+                    }
+                    .keyboardShortcut(.tab, modifiers: .control)
 
                     Button("") {
                         store.setGalleryLayoutMode(.verticalMasonry, rememberForCurrentScope: true)
