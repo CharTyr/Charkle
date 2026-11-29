@@ -3,13 +3,9 @@ import CharkleCanvas
 import CharkleCore
 import SwiftUI
 
-/// High-craft first-launch & re-runnable onboarding studio for Charkle,
-/// visually and functionally aligned with Charkle's modular 9-pane Settings overlay:
-/// - Warm neutral `SettingsPalette` & `SettingsChrome` surfaces, hairline borders, and calm typography
-/// - Bespoke layered hero icons (`layered-notch`, `layered-ai-spark`, `layered-gallery`, `layered-ready`)
-/// - Live macOS Screen Recording permission check (`ScreenCapturePermissionChecker`) & default Notch target
-/// - Google Drive OAuth setup sheet reuse (`GoogleOAuthSetupSheet`), WebDAV, ChatGPT & AI presets
-/// - Every individual step and the entire onboarding flow are explicitly skippable at any time
+/// First-launch and re-runnable onboarding studio for Charkle.
+/// Preserves every real setup flow (storage, capture/permissions, optional AI, workspace appearance)
+/// with serene, visual, prose-free studio controls.
 public struct OnboardingView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -35,9 +31,9 @@ public struct OnboardingView: View {
         var shortTitle: String {
             switch self {
             case .welcome: "欢迎"
-            case .storage: "素材库"
+            case .storage: "存储"
             case .capture: "采集"
-            case .intelligence: "AI 智能"
+            case .intelligence: "AI"
             case .workspace: "外观"
             case .ready: "完成"
             }
@@ -110,9 +106,6 @@ public struct OnboardingView: View {
     @State private var stepDirection: CGFloat = 1
     @State private var skippedSteps: Set<Step> = []
     @State private var heroEntered: Bool = false
-    @State private var welcomeCardsAppeared: Bool = false
-    @State private var readyShockwaveExpanded: Bool = false
-    @State private var hoveredPillarIndex: Int?
     @State private var isSkipButtonHovered: Bool = false
 
     // Live animated mini-notch preview state on Step 2
@@ -163,12 +156,16 @@ public struct OnboardingView: View {
         SettingsPalette.cardBackground(for: colorScheme)
     }
 
+    private var activeAccent: Color {
+        CharkleTheme.accent(for: colorScheme, source: coordinator.accentSource)
+    }
+
     private var selectedStrokeColor: Color {
-        Color.primary.opacity(colorScheme == .dark ? 0.50 : 0.42)
+        CharkleTheme.accentBorder(for: colorScheme, source: coordinator.accentSource)
     }
 
     private var selectedFillColor: Color {
-        Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.045)
+        CharkleTheme.accentSoft(for: colorScheme, source: coordinator.accentSource)
     }
 
     public var body: some View {
@@ -180,18 +177,16 @@ public struct OnboardingView: View {
             GeometryReader { geo in
                 let maxAvailableWidth = max(360, geo.size.width - 24)
                 let maxAvailableHeight = max(320, geo.size.height - 24)
-                let modalWidth = min(max(620, geo.size.width - 72), min(840, maxAvailableWidth))
-                let modalHeight = min(max(460, geo.size.height - 64), min(636, maxAvailableHeight))
+                let modalWidth = min(max(620, geo.size.width - 72), min(820, maxAvailableWidth))
+                let modalHeight = min(max(440, geo.size.height - 64), min(600, maxAvailableHeight))
 
                 VStack(spacing: 0) {
                     headerBar
                         .padding(.horizontal, 22)
-                        .padding(.top, 16)
-                        .padding(.bottom, 13)
+                        .padding(.top, 15)
+                        .padding(.bottom, 12)
 
-                    Rectangle()
-                        .fill(SettingsPalette.border(for: colorScheme))
-                        .frame(height: 0.75)
+                    CharkleHairlineDivider()
 
                     ZStack {
                         stepContent(for: currentStep)
@@ -201,13 +196,11 @@ public struct OnboardingView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
 
-                    Rectangle()
-                        .fill(SettingsPalette.border(for: colorScheme))
-                        .frame(height: 0.75)
+                    CharkleHairlineDivider()
 
                     footerBar
                         .padding(.horizontal, 22)
-                        .padding(.vertical, 14)
+                        .padding(.vertical, 13)
                 }
                 .frame(width: modalWidth, height: modalHeight)
                 .clipShape(outerShape)
@@ -229,27 +222,22 @@ public struct OnboardingView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .environment(\.charkleAccentSource, coordinator.accentSource)
+        .tint(activeAccent)
         .ignoresSafeArea(.all)
         .sheet(isPresented: $showOAuthSetupSheet) {
             GoogleOAuthSetupSheet(syncAndAI: syncAndAI, autoSignInAfterSave: true) {
                 localActionIsError = false
-                localActionHint = "凭据已导入，正在前往浏览器完成 Google 登录"
+                localActionHint = "凭据已导入，正在前往登录"
             }
         }
         .onAppear {
             heroEntered = true
-            if reduceMotion {
-                welcomeCardsAppeared = true
-            }
         }
         .task(id: coordinator.onboardingRunID) {
             draftSyncConfig = syncAndAI.syncConfig
             draftAIConfig = syncAndAI.aiConfig
             hasScreenCapturePermission = ScreenCapturePermissionChecker.hasScreenRecordingAccess()
-            if !reduceMotion {
-                try? await Task.sleep(for: .milliseconds(90))
-                welcomeCardsAppeared = true
-            }
             await syncAndAI.loadAll()
             draftSyncConfig = syncAndAI.syncConfig
             draftAIConfig = syncAndAI.aiConfig
@@ -273,11 +261,6 @@ public struct OnboardingView: View {
             if next == .capture {
                 hasScreenCapturePermission = ScreenCapturePermissionChecker.hasScreenRecordingAccess()
             }
-            if next == .ready {
-                triggerReadyShockwave()
-            } else {
-                readyShockwaveExpanded = false
-            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if currentStep == .capture || currentStep == .ready {
@@ -293,34 +276,29 @@ public struct OnboardingView: View {
 
     private var stepTransition: AnyTransition {
         guard !reduceMotion else { return .opacity }
-        let enterOffset = stepDirection * 24
-        let exitOffset = -stepDirection * 20
+        let enterOffset = stepDirection * 20
+        let exitOffset = -stepDirection * 16
         return .asymmetric(
-            insertion: .opacity
-                .combined(with: .offset(x: enterOffset))
-                .combined(with: .scale(scale: 0.985)),
-            removal: .opacity
-                .combined(with: .offset(x: exitOffset))
-                .combined(with: .scale(scale: 0.99))
+            insertion: .opacity.combined(with: .offset(x: enterOffset)),
+            removal: .opacity.combined(with: .offset(x: exitOffset))
         )
     }
 
-    // MARK: - Header & Interactive Progress Rail
+    // MARK: - Header
 
     private var headerBar: some View {
         HStack(spacing: 12) {
-            HStack(spacing: 9) {
-                CharkleBrandMark(size: 22)
+            HStack(spacing: 8) {
+                CharkleBrandMark(size: 20)
                 Text("Charkle")
                     .font(CharkleTheme.text(.body, weight: .semibold))
                     .foregroundStyle(.primary)
             }
-            .frame(width: 112, alignment: .leading)
+            .frame(width: 96, alignment: .leading)
 
             Spacer(minLength: 8)
 
-            // Travelling active capsule indicator (moveOnScreen continuity)
-            HStack(spacing: 2.5) {
+            HStack(spacing: 2) {
                 ForEach(Step.allCases) { step in
                     let isActive = currentStep == step
                     let isPast = step.rawValue < currentStep.rawValue
@@ -328,19 +306,15 @@ public struct OnboardingView: View {
                     Button {
                         navigate(to: step)
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4.5) {
                             if isPast && !wasSkipped {
                                 Image(systemName: "checkmark")
-                                    .font(.system(size: 8.5, weight: .bold))
+                                    .font(.system(size: 8, weight: .bold))
                                     .foregroundStyle(SettingsPalette.positiveInk(for: colorScheme))
-                            } else if isPast && wasSkipped {
-                                Circle()
-                                    .strokeBorder(Color.primary.opacity(0.28), lineWidth: 1.2)
-                                    .frame(width: 6, height: 6)
                             } else {
                                 Circle()
-                                    .fill(isActive ? Color.primary : Color.primary.opacity(0.22))
-                                    .frame(width: 5.5, height: 5.5)
+                                    .fill(isActive ? activeAccent : Color.primary.opacity(0.20))
+                                    .frame(width: 5, height: 5)
                             }
                             Text(step.shortTitle)
                                 .font(CharkleTheme.text(.caption, weight: isActive ? .semibold : .medium))
@@ -356,7 +330,6 @@ public struct OnboardingView: View {
                                         Capsule(style: .continuous)
                                             .strokeBorder(SettingsPalette.border(for: colorScheme), lineWidth: CharkleTheme.hairlineWidth)
                                     )
-                                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.06), radius: 3, y: 1)
                                     .matchedGeometryEffect(id: "onboarding-step-pill", in: stepPillNamespace)
                             }
                         }
@@ -378,7 +351,7 @@ public struct OnboardingView: View {
                         skipEntireOnboarding()
                     } label: {
                         HStack(spacing: 4) {
-                            Text("跳过引导")
+                            Text("跳过")
                                 .font(CharkleTheme.text(.caption, weight: .medium))
                             Image(systemName: "xmark")
                                 .font(.system(size: 9.5, weight: .semibold))
@@ -394,14 +367,13 @@ public struct OnboardingView: View {
                     }
                     .buttonStyle(.plain)
                     .onHover { isSkipButtonHovered = $0 }
-                    .help("直接跳过全部引导 (Esc)，随时可在「设置 → 通用」重新查看")
                 }
             }
-            .frame(width: 112)
+            .frame(width: 96)
         }
     }
 
-    // MARK: - Footer Navigation Bar (Always Skippable + Tactile Primary CTA)
+    // MARK: - Footer
 
     private var footerBar: some View {
         HStack(spacing: 10) {
@@ -417,7 +389,7 @@ public struct OnboardingView: View {
                 }
                 .buttonStyle(SettingsSecondaryButtonStyle())
             } else {
-                Text("每一步均可跳过，随时可在「设置 (⌘,) → 通用」重新查看")
+                Text("随时可跳过")
                     .font(CharkleTheme.text(.caption))
                     .foregroundStyle(.secondary)
             }
@@ -432,7 +404,7 @@ public struct OnboardingView: View {
 
             switch currentStep {
             case .welcome:
-                Button("跳过，直接使用") {
+                Button("跳过") {
                     skipEntireOnboarding()
                 }
                 .buttonStyle(SettingsSecondaryButtonStyle())
@@ -440,34 +412,33 @@ public struct OnboardingView: View {
                 Button {
                     goNext(skipped: false)
                 } label: {
-                    HStack(spacing: 6) {
-                        Text("开始快速配置")
+                    HStack(spacing: 5) {
+                        Text("开始体验")
                         Image(systemName: "arrow.right")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold))
                     }
                 }
-                .buttonStyle(CharkleSkeuoButtonStyle(.primary))
+                .buttonStyle(SettingsPrimaryButtonStyle())
 
             case .storage, .capture, .intelligence, .workspace:
-                Button("跳过此步") {
+                Button("跳过") {
                     goNext(skipped: true)
                 }
                 .buttonStyle(SettingsSecondaryButtonStyle())
-                .help("保持当前默认设置，稍后再在「设置」中按需配置")
 
                 Button {
                     goNext(skipped: false)
                 } label: {
-                    HStack(spacing: 6) {
-                        Text(currentStep == .workspace ? "查看配置摘要" : "下一步")
+                    HStack(spacing: 5) {
+                        Text("下一步")
                         Image(systemName: "arrow.right")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold))
                     }
                 }
-                .buttonStyle(CharkleSkeuoButtonStyle(.primary))
+                .buttonStyle(SettingsPrimaryButtonStyle())
 
             case .ready:
-                Button("打开完整设置 (⌘,)") {
+                Button("打开设置") {
                     finishAndOpenSettings(.general)
                 }
                 .buttonStyle(SettingsSecondaryButtonStyle())
@@ -475,13 +446,13 @@ public struct OnboardingView: View {
                 Button {
                     finishOnboarding()
                 } label: {
-                    HStack(spacing: 6) {
-                        Text("进入 Charkle 工作台")
+                    HStack(spacing: 5) {
+                        Text("开始体验")
                         Image(systemName: "arrow.right")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold))
                     }
                 }
-                .buttonStyle(CharkleSkeuoButtonStyle(.primary))
+                .buttonStyle(SettingsPrimaryButtonStyle())
             }
         }
     }
@@ -509,160 +480,67 @@ public struct OnboardingView: View {
     // MARK: - Step 0: Welcome
 
     private var welcomeStep: some View {
-        VStack(spacing: 22) {
-            Spacer(minLength: 6)
+        VStack(spacing: 28) {
+            Spacer(minLength: 10)
 
-            VStack(spacing: 12) {
-                ZStack {
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                colors: [
-                                    Color(charkleHex: "#3B74E8").opacity(colorScheme == .dark ? 0.20 : 0.11),
-                                    .clear
-                                ],
-                                center: .center,
-                                startRadius: 6,
-                                endRadius: 56
-                            )
-                        )
-                        .frame(width: 110, height: 110)
+            VStack(spacing: 14) {
+                CharkleBrandMark(size: 64)
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.12), radius: 12, y: 6)
 
-                    CharkleBrandMark(size: 62)
-                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.42 : 0.15), radius: 14, y: 7)
-                }
-                .scaleEffect(welcomeCardsAppeared ? 1.0 : (reduceMotion ? 1.0 : 0.90))
-                .opacity(welcomeCardsAppeared ? 1.0 : 0.0)
-                .animation(CharkleMotion.accessible(CharkleMotion.onboardingDelightSpring, reduced: reduceMotion), value: welcomeCardsAppeared)
-
-                VStack(spacing: 6) {
+                VStack(spacing: 5) {
                     Text("欢迎使用 Charkle")
                         .font(CharkleTheme.text(.title, weight: .bold))
-                        .tracking(-0.45)
+                        .tracking(-0.4)
                         .foregroundStyle(.primary)
 
-                    Text("macOS 视觉灵感库与情绪板工作台，按需配置或直接开始。")
+                    Text("视觉素材库与情绪板工作台")
                         .font(CharkleTheme.text(.body))
                         .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 540)
                 }
             }
 
-            // 4 staggered pillars showcasing our layered icons
-            HStack(spacing: 12) {
-                welcomePillarCard(
-                    index: 0,
-                    iconName: "notch",
-                    accentHex: "#3B74E8",
-                    title: "顶部刘海收纳",
-                    subtitle: "跨应用拖入即存，不抢焦点，支持反向拖出复用",
-                    targetStep: .capture
-                )
-                welcomePillarCard(
-                    index: 1,
-                    iconName: "library",
-                    accentHex: "#D96B43",
-                    title: "本地与云端无损互迁",
-                    subtitle: "支持本地目录、Google Drive 与 WebDAV 同步",
-                    targetStep: .storage
-                )
-                welcomePillarCard(
-                    index: 2,
-                    iconName: "ai-spark",
-                    accentHex: "#2A8F9D",
-                    title: "离线视觉 + 可选云 AI",
-                    subtitle: "内置配色提取、OCR 与相似检索，按需接入云端",
-                    targetStep: .intelligence
-                )
-                welcomePillarCard(
-                    index: 3,
-                    iconName: "moodboard",
-                    accentHex: "#3D9970",
-                    title: "自由画布与 Figma 桥接",
-                    subtitle: "自由拼板推演灵感，支持导出可编辑 Figma 包",
-                    targetStep: .workspace
-                )
+            HStack(spacing: 10) {
+                welcomeQuickTile(iconName: "library", title: "存储位置", targetStep: .storage)
+                welcomeQuickTile(iconName: "notch", title: "刘海采集", targetStep: .capture)
+                welcomeQuickTile(iconName: "ai-spark", title: "AI 智能", targetStep: .intelligence)
+                welcomeQuickTile(iconName: "gallery", title: "外观排布", targetStep: .workspace)
             }
-            .padding(.horizontal, 26)
+            .padding(.horizontal, 48)
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 10)
         }
     }
 
-    private func welcomePillarCard(
-        index: Int,
-        iconName: String,
-        accentHex: String,
-        title: String,
-        subtitle: String,
-        targetStep: Step
-    ) -> some View {
-        let hovered = hoveredPillarIndex == index
-        return Button {
+    private func welcomeQuickTile(iconName: String, title: String, targetStep: Step) -> some View {
+        Button {
             navigate(to: targetStep)
         } label: {
-            VStack(alignment: .leading, spacing: 11) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsInner, style: .continuous)
-                        .fill(Color(charkleHex: accentHex).opacity(colorScheme == .dark ? 0.14 : 0.08))
-                        .frame(width: 54, height: 54)
-                    CharkleIcon(iconName, style: .layered, size: 40)
-                        .scaleEffect(hovered && !reduceMotion ? 1.07 : 1.0)
-                        .offset(y: hovered && !reduceMotion ? -2 : 0)
-                        .animation(CharkleMotion.accessible(CharkleMotion.hoverPress, reduced: reduceMotion), value: hovered)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title)
-                        .font(CharkleTheme.text(.body, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(.secondary)
-                        .lineSpacing(2.2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Spacer(minLength: 0)
+            VStack(spacing: 10) {
+                CharkleIcon(iconName, style: .layered, size: 36)
+                Text(title)
+                    .font(CharkleTheme.text(.body, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, minHeight: 162, alignment: .topLeading)
+            .padding(.vertical, 16)
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity)
             .background(cardBackground, in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous)
-                    .strokeBorder(
-                        hovered ? selectedStrokeColor : SettingsPalette.border(for: colorScheme),
-                        lineWidth: hovered ? 1.5 : CharkleTheme.hairlineWidth
-                    )
+                    .strokeBorder(SettingsPalette.border(for: colorScheme), lineWidth: CharkleTheme.hairlineWidth)
             )
-            .shadow(
-                color: Color.black.opacity(hovered ? (colorScheme == .dark ? 0.28 : 0.07) : (colorScheme == .dark ? 0.12 : 0.03)),
-                radius: hovered ? 10 : 4,
-                y: hovered ? 4 : 2
-            )
-            .offset(y: welcomeCardsAppeared ? (hovered && !reduceMotion ? -2 : 0) : (reduceMotion ? 0 : 12))
-            .opacity(welcomeCardsAppeared ? 1.0 : 0.0)
-            .animation(
-                reduceMotion
-                    ? CharkleMotion.reducedMotionFade
-                    : CharkleMotion.enterMd.delay(Double(index) * 0.05),
-                value: welcomeCardsAppeared
-            )
-            .animation(CharkleMotion.accessible(CharkleMotion.hoverPress, reduced: reduceMotion), value: hovered)
+            .contentShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous))
         }
-        .buttonStyle(.plain)
-        .onHover { isOver in
-            hoveredPillarIndex = isOver ? index : (hoveredPillarIndex == index ? nil : hoveredPillarIndex)
-        }
+        .buttonStyle(CharkleTactileButtonStyle())
     }
 
-    // MARK: - Step 1: Library Storage & Cloud Sync
+    // MARK: - Step 1: Storage
 
     private var storageStep: some View {
         let activeMode: DriveTransportMode = draftSyncConfig.mode == .gdirectMount ? .directAPIWithGDirect : draftSyncConfig.mode
         let isLocal = activeMode == .localOnly
+        let isICloud = activeMode == .iCloudDrive
         let isGoogle = activeMode == .directAPIWithGDirect
         let isWebDAV = activeMode == .webDAV
         let hasGDirect = syncAndAI.gdirectSnapshot.cliPath != nil
@@ -673,31 +551,28 @@ public struct OnboardingView: View {
             return acc
         }()
 
+        let pedestalLabel: String = switch activeMode {
+        case .localOnly: "本地存储"
+        case .iCloudDrive: "iCloud Drive"
+        case .directAPIWithGDirect, .gdirectMount: "Google Drive"
+        case .webDAV: "WebDAV"
+        }
+
         return twoColumnStepLayout(
             hero: {
                 stepHeroPedestal(
                     iconName: isLocal ? "folder" : "drive",
-                    accentHex: isLocal ? "#D96B43" : "#3B74E8",
-                    badgeText: isLocal ? "本机隐私优先" : (directAccount != nil ? "已连接云端" : "多机自动同步"),
-                    caption: isLocal
-                        ? "素材原件与索引保存在本机目录，无需账号即可使用。"
-                        : "目录、原图与情绪板自动增量同步，随时可在设置中无损迁移。"
+                    label: pedestalLabel
                 )
             },
             content: {
-                stepHeading(
-                    title: "素材库保存在哪里？",
-                    subtitle: "默认使用本地目录，也可按需接入云盘同步。",
-                    optionalTag: "可选"
-                )
+                stepHeading(title: "素材库位置")
 
-                VStack(spacing: 10) {
-                    // Option 1: Pure Local Folder
+                VStack(spacing: 9) {
                     radioChoiceCard(
-                        title: "纯本地文件夹",
-                        badge: "默认推荐",
+                        title: "本地文件夹",
+                        badge: nil,
                         badgeTint: SettingsPalette.positiveInk(for: colorScheme),
-                        subtitle: "文件完整保存在本机指定目录，离线可用",
                         iconName: "library",
                         isSelected: isLocal
                     ) {
@@ -710,7 +585,7 @@ public struct OnboardingView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Spacer()
-                            Button("选择文件夹…") {
+                            Button("选择目录…") {
                                 pickLocalFolder()
                             }
                             .buttonStyle(SettingsSecondaryButtonStyle())
@@ -718,100 +593,114 @@ public struct OnboardingView: View {
                         }
                     }
 
-                    // Option 2: Google Drive Direct Sync (aligned with SyncSettingsPane + GoogleOAuthSetupSheet)
+                    radioChoiceCardCustomIcon(
+                        title: "iCloud Drive",
+                        badge: nil,
+                        badgeTint: SettingsPalette.positiveInk(for: colorScheme),
+                        isSelected: isICloud,
+                        icon: {
+                            Image(systemName: "icloud")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(isICloud ? .primary : .secondary)
+                        }
+                    ) {
+                        selectStorageMode(.iCloudDrive)
+                    } detail: {
+                        HStack(spacing: 8) {
+                            Text("目录")
+                                .font(CharkleTheme.text(.caption))
+                                .foregroundStyle(.secondary)
+                            TextField("Charkle", text: $draftSyncConfig.iCloudFolderName)
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                                .onSubmit {
+                                    selectStorageMode(.iCloudDrive)
+                                }
+                        }
+                    }
+
                     radioChoiceCard(
-                        title: "Google Drive 云端直连",
+                        title: "Google Drive",
                         badge: directAccount != nil ? "已连接" : nil,
                         badgeTint: SettingsPalette.positiveInk(for: colorScheme),
-                        subtitle: "不经第三方中转，支持多设备同步与共享协作",
                         iconName: "drive-sync",
                         isSelected: isGoogle
                     ) {
                         selectStorageMode(.directAPIWithGDirect)
                     } detail: {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                if let account = directAccount {
-                                    SettingsStatusBadge(account.email, tint: SettingsPalette.positiveInk(for: colorScheme))
-                                    Spacer()
-                                } else if syncAndAI.hasGoogleOAuthClient {
-                                    Text("点击后在浏览器中安全完成 OAuth 登录")
-                                        .font(CharkleTheme.text(.caption))
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                    Button {
+                        HStack(spacing: 8) {
+                            if let account = directAccount {
+                                SettingsStatusBadge(account.email, tint: SettingsPalette.positiveInk(for: colorScheme))
+                                Spacer()
+                            } else if syncAndAI.hasGoogleOAuthClient {
+                                Spacer()
+                                Button {
+                                    Task {
+                                        let ok = await syncAndAI.signInGoogleDrive()
+                                        localActionIsError = !ok
+                                        localActionHint = ok
+                                            ? "已连接 Google Drive"
+                                            : (syncAndAI.errorMessage ?? "登录未完成")
+                                    }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        if syncAndAI.isBusy { ProgressView().controlSize(.mini) }
+                                        Text("登录账号")
+                                    }
+                                }
+                                .buttonStyle(SettingsPrimaryButtonStyle())
+                                .fixedSize()
+                                .disabled(syncAndAI.isBusy)
+                            } else {
+                                Spacer()
+                                if hasGDirect {
+                                    Button("导入并登录") {
                                         Task {
-                                            let ok = await syncAndAI.signInGoogleDrive()
-                                            localActionIsError = !ok
-                                            localActionHint = ok
-                                                ? "Google 账号登录成功，同步已就绪"
-                                                : (syncAndAI.errorMessage ?? "登录未完成，可稍后在「设置 → 云同步」重试")
-                                        }
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            if syncAndAI.isBusy { ProgressView().controlSize(.mini) }
-                                            Text("使用 Google 登录")
+                                            if await syncAndAI.importGoogleOAuthFromGDirect() {
+                                                let ok = await syncAndAI.signInGoogleDrive()
+                                                localActionIsError = !ok
+                                                localActionHint = ok ? "已连接 Google Drive" : (syncAndAI.errorMessage ?? "登录未完成")
+                                            }
                                         }
                                     }
                                     .buttonStyle(SettingsPrimaryButtonStyle())
                                     .fixedSize()
                                     .disabled(syncAndAI.isBusy)
-                                } else {
-                                    Text(hasGDirect ? "检测到本机 gdirect，可直接导入凭据" : "首次连接需配置个人桌面端 OAuth 凭据")
-                                        .font(CharkleTheme.text(.caption))
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                    if hasGDirect {
-                                        Button("从 gdirect 导入并登录") {
-                                            Task {
-                                                if await syncAndAI.importGoogleOAuthFromGDirect() {
-                                                    let ok = await syncAndAI.signInGoogleDrive()
-                                                    localActionIsError = !ok
-                                                    localActionHint = ok ? "已通过 gdirect 凭据完成登录" : (syncAndAI.errorMessage ?? "登录未完成")
-                                                }
-                                            }
-                                        }
-                                        .buttonStyle(SettingsPrimaryButtonStyle())
-                                        .fixedSize()
-                                        .disabled(syncAndAI.isBusy)
 
-                                        Button("手动配置…") {
-                                            showOAuthSetupSheet = true
-                                        }
-                                        .buttonStyle(SettingsSecondaryButtonStyle())
-                                        .fixedSize()
-                                    } else {
-                                        Button("配置凭据并登录…") {
-                                            showOAuthSetupSheet = true
-                                        }
-                                        .buttonStyle(SettingsPrimaryButtonStyle())
-                                        .fixedSize()
+                                    Button("配置凭据…") {
+                                        showOAuthSetupSheet = true
                                     }
+                                    .buttonStyle(SettingsSecondaryButtonStyle())
+                                    .fixedSize()
+                                } else {
+                                    Button("配置凭据…") {
+                                        showOAuthSetupSheet = true
+                                    }
+                                    .buttonStyle(SettingsPrimaryButtonStyle())
+                                    .fixedSize()
                                 }
                             }
                         }
                     }
 
-                    // Option 3: WebDAV / NAS
                     radioChoiceCard(
-                        title: "WebDAV 云盘 / 自建 NAS",
+                        title: "WebDAV",
                         badge: (isWebDAV && !draftSyncConfig.webDAVServerURL.isEmpty && syncAndAI.hasWebDAVPassword) ? "已保存" : nil,
                         badgeTint: SettingsPalette.positiveInk(for: colorScheme),
-                        subtitle: "兼容坚果云、Nextcloud、群晖与 Alist 等服务",
                         iconName: "drive-sync",
                         isSelected: isWebDAV
                     ) {
                         selectStorageMode(.webDAV)
                     } detail: {
                         VStack(spacing: 8) {
-                            TextField("服务器地址（如 https://dav.jianguoyun.com/dav/）", text: $draftSyncConfig.webDAVServerURL)
+                            TextField("服务器地址", text: $draftSyncConfig.webDAVServerURL)
                                 .textFieldStyle(.roundedBorder)
                                 .controlSize(.small)
                             HStack(spacing: 8) {
                                 TextField("用户名", text: $draftSyncConfig.webDAVUsername)
                                     .textFieldStyle(.roundedBorder)
                                     .controlSize(.small)
-                                SecureField(syncAndAI.hasWebDAVPassword ? "已保存密码（留空保持）" : "应用专用密码", text: $webDAVPasswordDraft)
+                                SecureField(syncAndAI.hasWebDAVPassword ? "留空保持密码" : "应用密码", text: $webDAVPasswordDraft)
                                     .textFieldStyle(.roundedBorder)
                                     .controlSize(.small)
                                 Button("测试并保存") {
@@ -822,8 +711,8 @@ public struct OnboardingView: View {
                                         )
                                         localActionIsError = !ok
                                         localActionHint = ok
-                                            ? "WebDAV 连接验证通过并已保存"
-                                            : (syncAndAI.errorMessage ?? "连接失败，请核对地址或应用密码")
+                                            ? "WebDAV 已保存"
+                                            : (syncAndAI.errorMessage ?? "连接失败")
                                     }
                                 }
                                 .buttonStyle(SettingsPrimaryButtonStyle())
@@ -839,12 +728,17 @@ public struct OnboardingView: View {
         )
     }
 
-    // MARK: - Step 2: Notch Shelf, Screen Recording Permission & Shortcuts
+    // MARK: - Step 2: Capture & Shortcuts
 
     private var captureStep: some View {
-        twoColumnStepLayout(
+        let captureKey = GlobalHotkeyManager.displayString(for: .captureArea, fallback: "⌥⇧A")
+        let clipboardKey = GlobalHotkeyManager.displayString(for: .collectClipboard, fallback: "⌥⇧V")
+        let notchKey = GlobalHotkeyManager.displayString(for: .toggleNotchShelf, fallback: "⌥⇧S")
+
+        return twoColumnStepLayout(
             hero: {
                 VStack(spacing: 14) {
+                    Spacer(minLength: 4)
                     miniNotchAnimatedDemo
 
                     Button {
@@ -852,13 +746,14 @@ public struct OnboardingView: View {
                     } label: {
                         HStack(spacing: 6) {
                             CharkleIcon("notch", style: .duotone, size: 15)
-                            Text("预览顶部真刘海 (\(GlobalHotkeyManager.displayString(for: .toggleNotchShelf, fallback: "⌥⇧S")))")
+                            Text("预览刘海 (\(notchKey))")
                                 .font(CharkleTheme.text(.caption, weight: .semibold))
                         }
                         .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(SettingsSecondaryButtonStyle())
                     .disabled(!coordinator.notchShelfEnabled)
+                    Spacer(minLength: 4)
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -869,79 +764,54 @@ public struct OnboardingView: View {
                 )
             },
             content: {
-                stepHeading(
-                    title: "刘海浮窗、截图权限与快捷键",
-                    subtitle: "跨应用拖拽至屏幕顶部即可收纳，以下开关即时生效。",
-                    optionalTag: "可选"
-                )
+                stepHeading(title: "采集与快捷键")
 
-                // 1. Live macOS Screen Recording Permission Card (aligned with CaptureShortcutsSettingsPane)
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(alignment: .center, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 7) {
-                                Text("屏幕录制权限（区域截图）")
-                                    .font(CharkleTheme.text(.body, weight: .medium))
-                                    .foregroundStyle(.primary)
-                                SettingsStatusBadge(
-                                    hasScreenCapturePermission ? "已授权" : "暂未开启",
-                                    tint: hasScreenCapturePermission
-                                        ? SettingsPalette.positiveInk(for: colorScheme)
-                                        : SettingsPalette.warningInk(for: colorScheme)
-                                )
-                            }
-                            let captureKey = GlobalHotkeyManager.displayString(for: .captureArea, fallback: "⌥⇧A")
-                            Text(
-                                hasScreenCapturePermission
-                                    ? "已就绪，按 \(captureKey) 可在任意应用中框选截图"
-                                    : "仅区域截图（\(captureKey)）需要，拖拽或剪贴板收藏无需此权限"
-                            )
-                            .font(CharkleTheme.text(.caption))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        Spacer(minLength: 8)
-
-                        HStack(spacing: 6) {
-                            Button("重新检测") {
-                                hasScreenCapturePermission = ScreenCapturePermissionChecker.hasScreenRecordingAccess()
-                            }
-                            .buttonStyle(SettingsSecondaryButtonStyle())
-                            .fixedSize()
-
-                            if !hasScreenCapturePermission {
-                                Button("打开系统设置") {
-                                    _ = ScreenCapturePermissionChecker.requestAccessPromptIfNeeded()
-                                    ScreenCapturePermissionChecker.openSystemSettings()
-                                }
-                                .buttonStyle(SettingsPrimaryButtonStyle())
-                                .fixedSize()
-                            }
-                        }
+                // Live macOS Screen Recording Permission
+                HStack(alignment: .center, spacing: 12) {
+                    HStack(spacing: 7) {
+                        Text("屏幕录制权限")
+                            .font(CharkleTheme.text(.body, weight: .medium))
+                            .foregroundStyle(.primary)
+                        SettingsStatusBadge(
+                            hasScreenCapturePermission ? "已授权" : "未授权",
+                            tint: hasScreenCapturePermission
+                                ? SettingsPalette.positiveInk(for: colorScheme)
+                                : SettingsPalette.warningInk(for: colorScheme)
+                        )
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
 
-                    if !hasScreenCapturePermission {
-                        InlineGuideDisclosure("如何开启屏幕录制权限（可稍后再开）") {
-                            SettingsGuideStep("1", title: "点击「打开系统设置」直达「隐私与安全性 → 录屏与系统录音」")
-                            SettingsGuideStep("2", title: "打开列表中 Charkle 的开关（若未出现可点左下角 + 选择 Charkle.app）")
-                            SettingsGuideStep("3", title: "返回 Charkle 点击「重新检测」确认状态")
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 6) {
+                        Button("重新检测") {
+                            hasScreenCapturePermission = ScreenCapturePermissionChecker.hasScreenRecordingAccess()
+                        }
+                        .buttonStyle(SettingsSecondaryButtonStyle())
+                        .fixedSize()
+
+                        if !hasScreenCapturePermission {
+                            Button("打开系统设置") {
+                                _ = ScreenCapturePermissionChecker.requestAccessPromptIfNeeded()
+                                ScreenCapturePermissionChecker.openSystemSettings()
+                            }
+                            .buttonStyle(SettingsPrimaryButtonStyle())
+                            .fixedSize()
                         }
                     }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
                 .background(cardBackground, in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous)
                         .strokeBorder(SettingsPalette.border(for: colorScheme), lineWidth: CharkleTheme.hairlineWidth)
                 )
 
-                // 2. Notch Shelf & Default Target & Hotkeys Card (aligned with NotchShelfSettingsPane)
+                // Notch Shelf & Hotkeys
                 VStack(spacing: 0) {
                     instantSwitchRow(
-                        title: "启用屏幕顶部灵感浮窗",
-                        subtitle: "拖起图片、链接或文件靠近顶边时自动滑出收纳区",
+                        title: "启用刘海浮窗",
+                        subtitle: nil,
                         isOn: Binding(
                             get: { coordinator.notchShelfEnabled },
                             set: { coordinator.notchShelfEnabled = $0 }
@@ -949,8 +819,8 @@ public struct OnboardingView: View {
                     )
                     SettingsCardDivider()
                     instantSwitchRow(
-                        title: "悬停顶部中央自动展开",
-                        subtitle: "鼠标停留在刘海区域片刻即可浏览最近素材或反向拖出",
+                        title: "悬停顶部自动展开",
+                        subtitle: nil,
                         isOn: Binding(
                             get: { coordinator.notchHoverTriggerEnabled },
                             set: { coordinator.notchHoverTriggerEnabled = $0 }
@@ -959,14 +829,9 @@ public struct OnboardingView: View {
                     )
                     SettingsCardDivider()
                     HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("默认收纳目标")
-                                .font(CharkleTheme.text(.body, weight: .medium))
-                                .foregroundStyle(coordinator.notchShelfEnabled ? .primary : .secondary)
-                            Text("拖入浮窗或快捷键采集的新灵感默认落入位置")
-                                .font(CharkleTheme.text(.caption))
-                                .foregroundStyle(.secondary)
-                        }
+                        Text("默认收纳目标")
+                            .font(CharkleTheme.text(.body, weight: .medium))
+                            .foregroundStyle(coordinator.notchShelfEnabled ? .primary : .secondary)
                         Spacer(minLength: 8)
                         Picker("", selection: Binding(
                             get: { coordinator.defaultNotchTargetMode },
@@ -988,12 +853,9 @@ public struct OnboardingView: View {
                     .opacity(coordinator.notchShelfEnabled ? 1.0 : 0.55)
 
                     SettingsCardDivider()
-                    let captureKey = GlobalHotkeyManager.displayString(for: .captureArea, fallback: "⌥⇧A")
-                    let clipboardKey = GlobalHotkeyManager.displayString(for: .collectClipboard, fallback: "⌥⇧V")
-                    let notchKey = GlobalHotkeyManager.displayString(for: .toggleNotchShelf, fallback: "⌥⇧S")
                     instantSwitchRow(
-                        title: "启用系统全局快捷键",
-                        subtitle: "\(captureKey) 截图、\(clipboardKey) 收藏剪贴板、\(notchKey) 呼出浮窗",
+                        title: "全局快捷键",
+                        subtitle: "\(captureKey) / \(clipboardKey) / \(notchKey)",
                         isOn: Binding(
                             get: { coordinator.globalHotkeysEnabled },
                             set: { newVal in
@@ -1044,94 +906,84 @@ public struct OnboardingView: View {
 
     private var miniNotchAnimatedDemo: some View {
         let targetText = coordinator.defaultNotchTargetMode.localizedTitle
-        return VStack(spacing: 10) {
-            ZStack(alignment: .top) {
-                RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsInner, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: colorScheme == .dark
-                                ? [Color(charkleHex: "#242730"), Color(charkleHex: "#181A20")]
-                                : [Color(charkleHex: "#E7EAEF"), Color(charkleHex: "#F3F4F6")],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsInner, style: .continuous)
-                            .strokeBorder(SettingsPalette.border(for: colorScheme), lineWidth: CharkleTheme.hairlineWidth)
-                    )
-
-                VStack(spacing: 6) {
-                    Capsule(style: .continuous)
-                        .fill(Color.white.opacity(0.20))
-                        .frame(width: 26, height: 3.5)
-                        .padding(.top, 5)
-
-                    if demoNotchExpanded {
-                        HStack(spacing: 6) {
-                            Image(systemName: demoConfirmed ? "checkmark.circle.fill" : "arrow.down.doc.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(demoConfirmed ? Color(charkleHex: "#4ADE80") : Color(charkleHex: "#60A5FA"))
-                            Text(demoConfirmed ? "已收入\(targetText)" : "松手即存")
-                                .font(CharkleTheme.text(.caption, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.92))
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            (demoConfirmed ? Color(charkleHex: "#3D9970") : Color(charkleHex: "#3B82F6")).opacity(0.22),
-                            in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous)
-                        )
-                        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .top)))
-                    }
-                }
-                .frame(width: demoNotchExpanded ? 162 : 64, height: demoNotchExpanded ? 64 : 16, alignment: .top)
-                .background(
-                    Color.black,
-                    in: UnevenRoundedRectangle(
-                        topLeadingRadius: 0,
-                        bottomLeadingRadius: demoNotchExpanded ? CharkleTheme.Radius.cardOuter : CharkleTheme.Radius.sm,
-                        bottomTrailingRadius: demoNotchExpanded ? CharkleTheme.Radius.cardOuter : CharkleTheme.Radius.sm,
-                        topTrailingRadius: 0,
-                        style: .continuous
+        return ZStack(alignment: .top) {
+            RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsInner, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: colorScheme == .dark
+                            ? [Color(charkleHex: "#242730"), Color(charkleHex: "#181A20")]
+                            : [Color(charkleHex: "#E7EAEF"), Color(charkleHex: "#F3F4F6")],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
                     )
                 )
-                .shadow(color: Color.black.opacity(0.26), radius: 8, y: 4)
+                .overlay(
+                    RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsInner, style: .continuous)
+                        .strokeBorder(SettingsPalette.border(for: colorScheme), lineWidth: CharkleTheme.hairlineWidth)
+                )
 
-                RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color(charkleHex: "#3B74E8"), Color(charkleHex: "#2A8F9D")],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: 34, height: 24)
-                    .overlay(
-                        Image(systemName: "photo")
-                            .font(.system(size: 10, weight: .semibold))
+            VStack(spacing: 6) {
+                Capsule(style: .continuous)
+                    .fill(Color.white.opacity(0.20))
+                    .frame(width: 26, height: 3.5)
+                    .padding(.top, 5)
+
+                if demoNotchExpanded {
+                    HStack(spacing: 6) {
+                        Image(systemName: demoConfirmed ? "checkmark.circle.fill" : "arrow.down.doc.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(demoConfirmed ? Color(charkleHex: "#4ADE80") : Color(charkleHex: "#60A5FA"))
+                        Text(demoConfirmed ? "已收入\(targetText)" : "松手即存")
+                            .font(CharkleTheme.text(.caption, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.92))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        (demoConfirmed ? Color(charkleHex: "#3D9970") : Color(charkleHex: "#3B82F6")).opacity(0.22),
+                        in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous)
                     )
-                    .shadow(color: Color.black.opacity(0.18), radius: 6, y: 3)
-                    .offset(y: demoCardDropped ? 28 : 96)
-                    .scaleEffect(demoConfirmed ? 0.65 : (demoCardDropped ? 0.92 : 1.0))
-                    .opacity(demoConfirmed ? 0.0 : 1.0)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .top)))
+                }
             }
-            .frame(height: 146)
-            .clipShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsInner, style: .continuous))
+            .frame(width: demoNotchExpanded ? 162 : 64, height: demoNotchExpanded ? 64 : 16, alignment: .top)
+            .background(
+                Color.black,
+                in: UnevenRoundedRectangle(
+                    topLeadingRadius: 0,
+                    bottomLeadingRadius: demoNotchExpanded ? CharkleTheme.Radius.cardOuter : CharkleTheme.Radius.sm,
+                    bottomTrailingRadius: demoNotchExpanded ? CharkleTheme.Radius.cardOuter : CharkleTheme.Radius.sm,
+                    topTrailingRadius: 0,
+                    style: .continuous
+                )
+            )
+            .shadow(color: Color.black.opacity(0.26), radius: 8, y: 4)
 
-            HStack(spacing: 8) {
-                CharkleIcon("notch", style: .layered, size: 32)
-                Text("拖起素材靠近屏幕顶边即展，不抢焦点、不切桌面。")
-                    .font(CharkleTheme.text(.caption))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color(charkleHex: "#3B74E8"), Color(charkleHex: "#2A8F9D")],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .frame(width: 34, height: 24)
+                .overlay(
+                    Image(systemName: "photo")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                )
+                .shadow(color: Color.black.opacity(0.18), radius: 6, y: 3)
+                .offset(y: demoCardDropped ? 28 : 96)
+                .scaleEffect(demoConfirmed ? 0.65 : (demoCardDropped ? 0.92 : 1.0))
+                .opacity(demoConfirmed ? 0.0 : 1.0)
         }
+        .frame(height: 152)
+        .clipShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsInner, style: .continuous))
     }
 
-    // MARK: - Step 3: Local Vision + Optional Cloud AI (Aligned with AISettingsPane)
+    // MARK: - Step 3: Intelligence
 
     private var intelligenceStep: some View {
         let isLocalOnly = draftAIConfig.provider == .disabled
@@ -1140,53 +992,28 @@ public struct OnboardingView: View {
         let isLocalOllama = draftAIConfig.provider == .openAICompatible &&
             (draftAIConfig.baseURL.lowercased().contains("localhost") || draftAIConfig.baseURL.contains("127.0.0.1"))
 
+        let pedestalLabel: String = switch draftAIConfig.provider {
+        case .disabled: "本机离线"
+        case .chatGPTSubscription: "ChatGPT"
+        case .gemini: "Gemini"
+        case .openAICompatible: "自定义 API"
+        }
+
         return twoColumnStepLayout(
             hero: {
-                VStack(spacing: 14) {
-                    stepHeroIconDisc(iconName: "ai-spark", accentHex: "#2A8F9D")
-
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text("基础离线能力免费内置")
-                            .font(CharkleTheme.text(.caption, weight: .semibold))
-                            .foregroundStyle(.primary)
-                        Text("无需下载模型，数据仅留本机")
-                            .font(CharkleTheme.text(.caption))
-                            .foregroundStyle(.secondary)
-                            .padding(.bottom, 2)
-                        offlineFeatureBullet("自动配色提取与相近色筛选")
-                        offlineFeatureBullet("视觉相似推荐（Apple Vision）")
-                        offlineFeatureBullet("图内文字 OCR 识别")
-                        offlineFeatureBullet("中文与拼音首字母快搜")
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                    .background(cardBackground, in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsInner, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsInner, style: .continuous)
-                            .strokeBorder(SettingsPalette.border(for: colorScheme), lineWidth: CharkleTheme.hairlineWidth)
-                    )
-                }
-                .padding(16)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(pedestalBackground, in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous)
-                        .strokeBorder(SettingsPalette.border(for: colorScheme), lineWidth: CharkleTheme.hairlineWidth)
+                stepHeroPedestal(
+                    iconName: "ai-spark",
+                    label: pedestalLabel
                 )
             },
             content: {
-                stepHeading(
-                    title: "需要云端 AI 自动打标与生板吗？",
-                    subtitle: "可选增强能力，随时可在「设置 → AI 智能」配置。",
-                    optionalTag: "可选"
-                )
+                stepHeading(title: "AI 智能")
 
-                VStack(spacing: 10) {
+                VStack(spacing: 9) {
                     radioChoiceCard(
-                        title: "仅使用内置离线能力",
-                        badge: "默认",
+                        title: "仅本机离线",
+                        badge: nil,
                         badgeTint: SettingsPalette.positiveInk(for: colorScheme),
-                        subtitle: "无需账号，内置配色、OCR、相似检索与拼音快搜",
                         iconName: "similar",
                         isSelected: isLocalOnly
                     ) {
@@ -1195,12 +1022,10 @@ public struct OnboardingView: View {
                         EmptyView()
                     }
 
-                    // ChatGPT Subscription Option with official mark from SettingsHelpers
                     radioChoiceCardCustomIcon(
-                        title: "连接 ChatGPT 订阅账号",
+                        title: "ChatGPT 订阅",
                         badge: syncAndAI.chatGPTSession.status == .connected ? "已连接" : nil,
                         badgeTint: SettingsPalette.positiveInk(for: colorScheme),
-                        subtitle: "复用 Plus / Pro 订阅额度，无需单独配置 API Key",
                         isSelected: isChatGPT,
                         icon: {
                             SettingsHelpers.chatGPTBrandMark(size: 17, color: isChatGPT ? .primary : .secondary)
@@ -1216,17 +1041,14 @@ public struct OnboardingView: View {
                                 )
                                 Spacer()
                             } else {
-                                Text("通过官方 OAuth 登录，凭据仅存于系统钥匙串")
-                                    .font(CharkleTheme.text(.caption))
-                                    .foregroundStyle(.secondary)
                                 Spacer()
                                 Button {
                                     Task {
                                         let ok = await syncAndAI.signInWithChatGPT()
                                         localActionIsError = !ok
                                         localActionHint = ok
-                                            ? "已连接 ChatGPT 账号，云端打标与策展已就绪"
-                                            : (syncAndAI.errorMessage ?? "连接未完成，可稍后在「设置 → AI 智能」重试")
+                                            ? "已连接 ChatGPT"
+                                            : (syncAndAI.errorMessage ?? "连接未完成")
                                     }
                                 } label: {
                                     HStack(spacing: 5) {
@@ -1241,12 +1063,10 @@ public struct OnboardingView: View {
                         }
                     }
 
-                    // Gemini / Custom API with presets aligned with AISettingsPane
                     radioChoiceCard(
-                        title: "Google Gemini 或自定义 API",
+                        title: "Gemini / 自定义 API",
                         badge: (isAPI && (syncAndAI.hasStoredAIKey || isLocalOllama)) ? "已配置" : nil,
                         badgeTint: SettingsPalette.positiveInk(for: colorScheme),
-                        subtitle: "内置 OpenAI、Claude、DeepSeek 与本地 Ollama 预设",
                         iconName: "sparkle-board",
                         isSelected: isAPI
                     ) {
@@ -1255,7 +1075,6 @@ public struct OnboardingView: View {
                         }
                     } detail: {
                         VStack(alignment: .leading, spacing: 8) {
-                            // Quick preset pills
                             HStack(spacing: 6) {
                                 ForEach(Self.aiPresets) { preset in
                                     let active = isPresetActive(preset)
@@ -1263,12 +1082,16 @@ public struct OnboardingView: View {
                                         applyAIPreset(preset)
                                     }
                                     .font(CharkleTheme.text(.caption, weight: active ? .semibold : .medium))
-                                    .foregroundStyle(active ? (colorScheme == .dark ? Color.black : Color.white) : Color.primary.opacity(0.82))
+                                    .foregroundStyle(
+                                        active
+                                            ? CharkleTheme.accentButtonForeground(for: colorScheme, source: coordinator.accentSource)
+                                            : Color.primary.opacity(0.82)
+                                    )
                                     .padding(.horizontal, 9)
                                     .padding(.vertical, 4)
                                     .background(
                                         active
-                                            ? (colorScheme == .dark ? Color.white : Color(charkleHex: "#18191D"))
+                                            ? CharkleTheme.accentButtonFill(for: colorScheme, source: coordinator.accentSource)
                                             : SettingsPalette.subtleFill(for: colorScheme),
                                         in: Capsule(style: .continuous)
                                     )
@@ -1277,12 +1100,12 @@ public struct OnboardingView: View {
                             }
 
                             HStack(spacing: 8) {
-                                TextField("模型名（如 gemini-2.5-flash）", text: $draftAIConfig.chatModel)
+                                TextField("模型名称", text: $draftAIConfig.chatModel)
                                     .textFieldStyle(.roundedBorder)
                                     .controlSize(.small)
 
                                 if draftAIConfig.provider == .openAICompatible {
-                                    TextField("接口地址", text: $draftAIConfig.baseURL)
+                                    TextField("服务地址", text: $draftAIConfig.baseURL)
                                         .textFieldStyle(.roundedBorder)
                                         .controlSize(.small)
                                 }
@@ -1291,8 +1114,8 @@ public struct OnboardingView: View {
                             HStack(spacing: 8) {
                                 SecureField(
                                     isLocalOllama
-                                        ? "本机 Ollama 无需 API Key（可直接保存）"
-                                        : (syncAndAI.hasStoredAIKey ? "钥匙串已存有密钥（留空保持）" : "粘贴 API Key（仅存本机钥匙串）"),
+                                        ? "本地 Ollama 可留空"
+                                        : (syncAndAI.hasStoredAIKey ? "留空保持密钥" : "API Key"),
                                     text: $aiAPIKeyDraft
                                 )
                                 .textFieldStyle(.roundedBorder)
@@ -1304,7 +1127,7 @@ public struct OnboardingView: View {
                                         await syncAndAI.saveAIConfig(draftAIConfig, apiKey: trimmedKey.isEmpty ? nil : trimmedKey, quiet: false)
                                         aiAPIKeyDraft = ""
                                         localActionIsError = syncAndAI.errorMessage != nil
-                                        localActionHint = syncAndAI.errorMessage ?? "AI 配置已保存至 macOS 钥匙串"
+                                        localActionHint = syncAndAI.errorMessage ?? "已保存"
                                     }
                                 }
                                 .buttonStyle(SettingsPrimaryButtonStyle())
@@ -1314,22 +1137,22 @@ public struct OnboardingView: View {
                     }
                 }
 
-                Text("视觉定位增强与外部 MCP 集成可在「设置」中按需开启。")
-                    .font(CharkleTheme.text(.caption))
-                    .foregroundStyle(.tertiary)
-
                 inlineFeedbackPill
             }
         )
     }
 
-    // MARK: - Step 4: Appearance, App Icon & Default Gallery Layout (Aligned with GeneralSettingsPane)
+    // MARK: - Step 4: Workspace Appearance
 
     private var workspaceStep: some View {
-        twoColumnStepLayout(
+        let accentFill = CharkleTheme.accentButtonFill(for: colorScheme, source: coordinator.accentSource)
+        let accentInk = CharkleTheme.accentButtonForeground(for: colorScheme, source: coordinator.accentSource)
+
+        return twoColumnStepLayout(
             hero: {
                 VStack(spacing: 14) {
-                    stepHeroIconDisc(iconName: "gallery", accentHex: "#D96B43")
+                    Spacer(minLength: 4)
+                    CharkleIcon("gallery", style: .layered, size: 54)
 
                     galleryLayoutMiniPreview(mode: coordinator.galleryLayoutMode)
                         .padding(12)
@@ -1339,6 +1162,7 @@ public struct OnboardingView: View {
                                 .strokeBorder(SettingsPalette.border(for: colorScheme), lineWidth: CharkleTheme.hairlineWidth)
                         )
                         .animation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion), value: coordinator.galleryLayoutMode)
+                    Spacer(minLength: 4)
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1349,15 +1173,10 @@ public struct OnboardingView: View {
                 )
             },
             content: {
-                stepHeading(
-                    title: "选择应用图标与画廊排布",
-                    subtitle: "点选后即时生效，之后可在设置中随时更改。",
-                    optionalTag: "可选"
-                )
+                stepHeading(title: "外观与排布")
 
-                // 1. App Icon Variant Choice Cards (matching GeneralSettingsPane)
                 VStack(alignment: .leading, spacing: 7) {
-                    Text("应用与程序坞图标")
+                    Text("应用图标")
                         .font(CharkleTheme.text(.caption, weight: .medium))
                         .foregroundStyle(SettingsPalette.sectionLabel(for: colorScheme))
 
@@ -1376,31 +1195,23 @@ public struct OnboardingView: View {
                                                 .resizable()
                                                 .interpolation(.high)
                                                 .aspectRatio(contentMode: .fit)
-                                                .frame(width: 46, height: 46)
+                                                .frame(width: 44, height: 44)
                                                 .clipShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.popoverInner, style: .continuous))
                                                 .shadow(color: Color.black.opacity(0.15), radius: 5, y: 2)
                                         }
                                         if selected {
                                             Image(systemName: "checkmark.circle.fill")
                                                 .font(.system(size: 14, weight: .semibold))
-                                                .foregroundStyle(
-                                                    colorScheme == .dark ? Color.black : Color.white,
-                                                    colorScheme == .dark ? Color.white : Color(charkleHex: "#18191D")
-                                                )
+                                                .foregroundStyle(accentInk, accentFill)
                                                 .offset(x: 4, y: -4)
                                         }
                                     }
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(variant.title)
-                                            .font(CharkleTheme.text(.body, weight: selected ? .semibold : .medium))
-                                            .foregroundStyle(.primary)
-                                        Text(variant.subtitle)
-                                            .font(CharkleTheme.text(.caption))
-                                            .foregroundStyle(.secondary)
-                                    }
+                                    Text(variant.title)
+                                        .font(CharkleTheme.text(.body, weight: selected ? .semibold : .medium))
+                                        .foregroundStyle(.primary)
                                     Spacer(minLength: 0)
                                 }
-                                .padding(12)
+                                .padding(11)
                                 .background(
                                     selected ? selectedFillColor : cardBackground,
                                     in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous)
@@ -1418,47 +1229,33 @@ public struct OnboardingView: View {
                     }
                 }
 
-                // 2. Default Gallery Layout Choice Cards
                 VStack(alignment: .leading, spacing: 7) {
-                    Text("画廊默认排布")
+                    Text("默认画廊排布")
                         .font(CharkleTheme.text(.caption, weight: .medium))
                         .foregroundStyle(SettingsPalette.sectionLabel(for: colorScheme))
 
-                    HStack(spacing: 8) {
-                        galleryModeCard(
-                            mode: .verticalMasonry,
-                            title: "纵向瀑布流",
-                            subtitle: "保留比例高密扫图",
-                            iconName: "masonry-vertical"
-                        )
-                        galleryModeCard(
-                            mode: .horizontalJustified,
-                            title: "横向等高行",
-                            subtitle: "行高齐平节奏工整",
-                            iconName: "masonry-horizontal"
-                        )
-                        galleryModeCard(
-                            mode: .galleryFilmstrip,
-                            title: "画廊视图",
-                            subtitle: "大图直览底部胶片",
-                            iconName: "quicklook"
-                        )
-                        galleryModeCard(
-                            mode: .compactList,
-                            title: "紧凑视图",
-                            subtitle: "紧凑列表与历史版本",
-                            iconName: "compact-list"
-                        )
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 8),
+                            GridItem(.flexible(), spacing: 8),
+                            GridItem(.flexible(), spacing: 8)
+                        ],
+                        spacing: 8
+                    ) {
+                        galleryModeCard(mode: .verticalMasonry, title: "纵向瀑布流", iconName: "masonry-vertical")
+                        galleryModeCard(mode: .horizontalJustified, title: "横向等高", iconName: "masonry-horizontal")
+                        galleryModeCard(mode: .galleryFilmstrip, title: "画廊视图", iconName: "quicklook")
+                        galleryModeCard(mode: .ringGallery, title: "3D 环幕", iconName: "gallery-ring")
+                        galleryModeCard(mode: .compactList, title: "紧凑视图", iconName: "compact-list")
                     }
                 }
 
-                // 3. Compact Sidebar Option
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("启动时默认收起侧边栏为精简图标栏")
+                        Text("启动时收起侧边栏")
                             .font(CharkleTheme.text(.body, weight: .medium))
-                        Text("随时可按 ⌘\\ 切换侧边栏展开或收起")
-                            .font(CharkleTheme.text(.caption))
+                        Text("⌘\\")
+                            .font(CharkleTheme.text(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -1471,7 +1268,7 @@ public struct OnboardingView: View {
                     .controlSize(.small)
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 11)
+                .padding(.vertical, 10)
                 .background(cardBackground, in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous)
@@ -1484,7 +1281,6 @@ public struct OnboardingView: View {
     private func galleryModeCard(
         mode: GalleryLayoutMode,
         title: String,
-        subtitle: String,
         iconName: String
     ) -> some View {
         let selected = coordinator.defaultGalleryLayoutMode == mode
@@ -1493,24 +1289,17 @@ public struct OnboardingView: View {
                 coordinator.setDefaultGalleryLayoutMode(mode)
             }
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    CharkleIcon(iconName, style: .duotone, size: 17, isActive: selected)
-                    Spacer()
-                    radioIndicator(isSelected: selected)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(CharkleTheme.text(.body, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    Text(subtitle)
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            HStack(spacing: 8) {
+                CharkleIcon(iconName, style: .duotone, size: 16, isActive: selected)
+                Text(title)
+                    .font(CharkleTheme.text(.caption, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                radioIndicator(isSelected: selected)
             }
-            .padding(12)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(selected ? selectedFillColor : cardBackground, in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous))
             .overlay(
@@ -1525,10 +1314,10 @@ public struct OnboardingView: View {
     }
 
     private func galleryLayoutMiniPreview(mode: GalleryLayoutMode) -> some View {
-        let accent = Color(charkleHex: "#D96B43")
+        let accent = activeAccent
         let tile = Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09)
         return VStack(alignment: .leading, spacing: 7) {
-            Text("视图预览：\(mode.localizedLabel)")
+            Text(mode.localizedLabel)
                 .font(CharkleTheme.text(.caption, weight: .semibold))
                 .foregroundStyle(.secondary)
 
@@ -1621,102 +1410,73 @@ public struct OnboardingView: View {
         }
     }
 
-    // MARK: - Step 5: Ready Summary & Completion Shockwave Glow
+    // MARK: - Step 5: Ready
 
     private var readyStep: some View {
         let storageSummary: String = switch draftSyncConfig.mode {
-        case .localOnly: "纯本地文件夹"
+        case .localOnly: "本地文件夹"
         case .iCloudDrive: "iCloud Drive"
         case .directAPIWithGDirect, .gdirectMount:
-            syncAndAI.syncStatus.account?.email ?? "Google Drive（待登录）"
+            syncAndAI.syncStatus.account?.email ?? "Google Drive"
         case .webDAV:
-            draftSyncConfig.webDAVServerURL.isEmpty ? "WebDAV（待填写）" : "WebDAV 云盘"
+            draftSyncConfig.webDAVServerURL.isEmpty ? "WebDAV" : "WebDAV"
         }
 
         let captureSummary: String = {
             let notchPart = coordinator.notchShelfEnabled
                 ? "刘海 → \(coordinator.defaultNotchTargetMode.localizedTitle)"
-                : "刘海已关闭"
-            let permPart = hasScreenCapturePermission ? "录屏已授权" : "录屏未开启"
+                : "刘海关闭"
+            let permPart = hasScreenCapturePermission ? "录屏已授权" : "录屏未授权"
             return "\(notchPart) / \(permPart)"
         }()
 
         let aiSummary: String = switch draftAIConfig.provider {
-        case .disabled: "内置离线 Apple Vision"
+        case .disabled: "本机离线"
         case .chatGPTSubscription:
-            syncAndAI.chatGPTSession.status == .connected ? "ChatGPT 已连接" : "ChatGPT（待登录）"
+            syncAndAI.chatGPTSession.status == .connected ? "ChatGPT" : "ChatGPT（未登录）"
         case .gemini:
-            syncAndAI.hasStoredAIKey ? "Google Gemini 已就绪" : "Gemini（待填密钥）"
+            syncAndAI.hasStoredAIKey ? "Gemini" : "Gemini（未填密钥）"
         case .openAICompatible:
-            (syncAndAI.hasStoredAIKey || draftAIConfig.baseURL.contains("localhost") || draftAIConfig.baseURL.contains("127.0.0.1"))
-                ? "\(draftAIConfig.chatModel.isEmpty ? "自定义 API" : draftAIConfig.chatModel) 已就绪"
-                : "自定义 API（待填密钥）"
+            draftAIConfig.chatModel.isEmpty ? "自定义 API" : draftAIConfig.chatModel
         }
 
-        let workspaceSummary = "\(appIconManager.currentVariant.title)图标 / \(coordinator.galleryLayoutMode.localizedLabel)"
+        let workspaceSummary = "\(appIconManager.currentVariant.title) / \(coordinator.galleryLayoutMode.localizedLabel)"
 
-        return VStack(spacing: 20) {
-            Spacer(minLength: 4)
+        return VStack(spacing: 22) {
+            Spacer(minLength: 6)
 
-            // Hero Ready Seal with radial shockwave ring (one-shot GPU burst)
-            ZStack {
-                if !reduceMotion {
-                    Circle()
-                        .strokeBorder(Color(charkleHex: "#3D9970").opacity(readyShockwaveExpanded ? 0.0 : 0.45), lineWidth: 2.5)
-                        .frame(width: 78, height: 78)
-                        .scaleEffect(readyShockwaveExpanded ? 1.85 : 0.88)
-                        .animation(CharkleMotion.onboardingShockwave, value: readyShockwaveExpanded)
-
-                    Circle()
-                        .strokeBorder(Color(charkleHex: "#3B74E8").opacity(readyShockwaveExpanded ? 0.0 : 0.25), lineWidth: 1.5)
-                        .frame(width: 78, height: 78)
-                        .scaleEffect(readyShockwaveExpanded ? 2.25 : 0.92)
-                        .animation(CharkleMotion.onboardingShockwave.delay(0.08), value: readyShockwaveExpanded)
-                }
-
-                Circle()
-                    .fill(Color(charkleHex: "#3D9970").opacity(colorScheme == .dark ? 0.16 : 0.10))
-                    .frame(width: 88, height: 88)
-
-                CharkleIcon("ready", style: .layered, size: 64)
-                    .scaleEffect(readyShockwaveExpanded || reduceMotion ? 1.0 : 0.88)
-                    .animation(CharkleMotion.accessible(CharkleMotion.onboardingDelightSpring, reduced: reduceMotion), value: readyShockwaveExpanded)
-            }
-
-            VStack(spacing: 6) {
-                Text("一切准备就绪")
+            VStack(spacing: 12) {
+                CharkleIcon("ready", style: .layered, size: 58)
+                Text("准备就绪")
                     .font(CharkleTheme.text(.title, weight: .bold))
                     .tracking(-0.35)
-                Text("点击卡片可返回调整，或按 ⌘, 打开完整设置。")
-                    .font(CharkleTheme.text(.body))
-                    .foregroundStyle(.secondary)
             }
 
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
                 readySummaryCard(
                     icon: "library",
-                    title: "素材库与云同步",
+                    title: "存储",
                     value: storageSummary,
                     skipped: skippedSteps.contains(.storage),
                     targetStep: .storage
                 )
                 readySummaryCard(
                     icon: "notch",
-                    title: "刘海浮窗与采集",
+                    title: "采集",
                     value: captureSummary,
                     skipped: skippedSteps.contains(.capture),
                     targetStep: .capture
                 )
                 readySummaryCard(
                     icon: "ai-spark",
-                    title: "AI 智能",
+                    title: "AI",
                     value: aiSummary,
                     skipped: skippedSteps.contains(.intelligence),
                     targetStep: .intelligence
                 )
                 readySummaryCard(
                     icon: "gallery",
-                    title: "外观与画廊排布",
+                    title: "外观",
                     value: workspaceSummary,
                     skipped: skippedSteps.contains(.workspace),
                     targetStep: .workspace
@@ -1724,7 +1484,7 @@ public struct OnboardingView: View {
             }
             .padding(.horizontal, 44)
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 6)
         }
     }
 
@@ -1742,23 +1502,13 @@ public struct OnboardingView: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsInner, style: .continuous)
                         .fill(SettingsPalette.subtleFill(for: colorScheme))
-                        .frame(width: 36, height: 36)
-                    CharkleIcon(icon, style: .duotone, size: 19, isActive: !skipped)
+                        .frame(width: 34, height: 34)
+                    CharkleIcon(icon, style: .duotone, size: 18, isActive: !skipped)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(title)
-                            .font(CharkleTheme.text(.caption, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        if skipped {
-                            Text("已跳过")
-                                .font(CharkleTheme.text(.caption, weight: .medium))
-                                .foregroundStyle(.tertiary)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(SettingsPalette.subtleFill(for: colorScheme), in: Capsule(style: .continuous))
-                        }
-                    }
+                    Text(title)
+                        .font(CharkleTheme.text(.caption, weight: .medium))
+                        .foregroundStyle(.secondary)
                     Text(value)
                         .font(CharkleTheme.text(.body, weight: .semibold))
                         .foregroundStyle(.primary)
@@ -1769,7 +1519,7 @@ public struct OnboardingView: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.tertiary)
             }
-            .padding(13)
+            .padding(12)
             .background(cardBackground, in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous)
@@ -1785,9 +1535,9 @@ public struct OnboardingView: View {
         @ViewBuilder hero: () -> Hero,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        HStack(alignment: .top, spacing: 22) {
+        HStack(alignment: .top, spacing: 20) {
             hero()
-                .frame(width: 234)
+                .frame(width: 218)
                 .frame(maxHeight: .infinity)
 
             ScrollView(.vertical, showsIndicators: false) {
@@ -1804,29 +1554,17 @@ public struct OnboardingView: View {
         .padding(22)
     }
 
-    private func stepHeroPedestal(
-        iconName: String,
-        accentHex: String,
-        badgeText: String,
-        caption: String
-    ) -> some View {
-        VStack(spacing: 16) {
+    private func stepHeroPedestal(iconName: String, label: String) -> some View {
+        VStack(spacing: 14) {
             Spacer(minLength: 6)
-            stepHeroIconDisc(iconName: iconName, accentHex: accentHex)
+            CharkleIcon(iconName, style: .layered, size: 62)
+                .id(iconName)
+                .transition(CharkleMotion.originTransition(anchor: .center, scale: 0.92, reduced: reduceMotion))
+                .animation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion), value: iconName)
 
-            Text(badgeText)
-                .font(CharkleTheme.text(.caption, weight: .semibold))
-                .foregroundStyle(Color(charkleHex: accentHex))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(Color(charkleHex: accentHex).opacity(colorScheme == .dark ? 0.18 : 0.10), in: Capsule(style: .continuous))
-
-            Text(caption)
-                .font(CharkleTheme.text(.caption))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
+            Text(label)
+                .font(CharkleTheme.text(.body, weight: .semibold))
+                .foregroundStyle(.primary)
             Spacer(minLength: 6)
         }
         .padding(18)
@@ -1838,56 +1576,16 @@ public struct OnboardingView: View {
         )
     }
 
-    private func stepHeroIconDisc(iconName: String, accentHex: String) -> some View {
-        ZStack {
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [
-                            Color(charkleHex: accentHex).opacity(colorScheme == .dark ? 0.22 : 0.12),
-                            .clear
-                        ],
-                        center: .center,
-                        startRadius: 6,
-                        endRadius: 52
-                    )
-                )
-                .frame(width: 102, height: 102)
-
-            CharkleIcon(iconName, style: .layered, size: 66)
-                .id(iconName)
-                .transition(CharkleMotion.originTransition(anchor: .center, scale: 0.92, reduced: reduceMotion))
-        }
-        .animation(CharkleMotion.accessible(CharkleMotion.onboardingDelightSpring, reduced: reduceMotion), value: iconName)
-    }
-
-    private func stepHeading(title: String, subtitle: String, optionalTag: String? = nil) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .center, spacing: 8) {
-                Text(title)
-                    .font(CharkleTheme.text(.title, weight: .bold))
-                    .tracking(-0.3)
-                if let optionalTag {
-                    Text(optionalTag)
-                        .font(CharkleTheme.text(.caption, weight: .medium))
-                        .foregroundStyle(SettingsPalette.sectionLabel(for: colorScheme))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2.5)
-                        .background(SettingsPalette.subtleFill(for: colorScheme), in: Capsule(style: .continuous))
-                }
-            }
-            Text(subtitle)
-                .font(CharkleTheme.text(.body))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
+    private func stepHeading(title: String) -> some View {
+        Text(title)
+            .font(CharkleTheme.text(.title, weight: .bold))
+            .tracking(-0.3)
     }
 
     private func radioChoiceCard<Detail: View>(
         title: String,
         badge: String?,
         badgeTint: Color,
-        subtitle: String,
         iconName: String,
         isSelected: Bool,
         action: @escaping () -> Void,
@@ -1897,7 +1595,6 @@ public struct OnboardingView: View {
             title: title,
             badge: badge,
             badgeTint: badgeTint,
-            subtitle: subtitle,
             isSelected: isSelected,
             icon: {
                 CharkleIcon(iconName, style: .duotone, size: 17, color: isSelected ? .primary : .secondary, isActive: isSelected)
@@ -1911,7 +1608,6 @@ public struct OnboardingView: View {
         title: String,
         badge: String?,
         badgeTint: Color,
-        subtitle: String,
         isSelected: Bool,
         @ViewBuilder icon: () -> Icon,
         action: @escaping () -> Void,
@@ -1919,27 +1615,21 @@ public struct OnboardingView: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Button(action: action) {
-                HStack(alignment: .center, spacing: 12) {
+                HStack(alignment: .center, spacing: 11) {
                     ZStack {
                         RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsInner, style: .continuous)
                             .fill(SettingsPalette.subtleFill(for: colorScheme))
-                            .frame(width: 34, height: 34)
+                            .frame(width: 32, height: 32)
                         icon()
                     }
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(title)
-                                .font(CharkleTheme.text(.body, weight: .semibold))
-                                .foregroundStyle(.primary)
-                            if let badge {
-                                SettingsStatusBadge(badge, tint: badgeTint)
-                            }
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(CharkleTheme.text(.body, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        if let badge {
+                            SettingsStatusBadge(badge, tint: badgeTint)
                         }
-                        Text(subtitle)
-                            .font(CharkleTheme.text(.caption))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     Spacer(minLength: 6)
@@ -1951,11 +1641,11 @@ public struct OnboardingView: View {
 
             if isSelected {
                 detail()
-                    .padding(.leading, 46)
+                    .padding(.leading, 43)
                     .transition(.opacity.combined(with: .offset(y: reduceMotion ? 0 : -4)))
             }
         }
-        .padding(13)
+        .padding(12)
         .background(isSelected ? selectedFillColor : cardBackground, in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous)
@@ -1971,14 +1661,14 @@ public struct OnboardingView: View {
         ZStack {
             Circle()
                 .strokeBorder(
-                    isSelected ? Color.primary : Color.primary.opacity(0.24),
+                    isSelected ? activeAccent : Color.primary.opacity(0.24),
                     lineWidth: isSelected ? 2 : 1.25
                 )
-                .frame(width: 17, height: 17)
+                .frame(width: 16, height: 16)
             if isSelected {
                 Circle()
-                    .fill(Color.primary)
-                    .frame(width: 7.5, height: 7.5)
+                    .fill(activeAccent)
+                    .frame(width: 7, height: 7)
                     .transition(CharkleMotion.originTransition(anchor: .center, scale: 0.86, reduced: reduceMotion))
             }
         }
@@ -1986,7 +1676,7 @@ public struct OnboardingView: View {
 
     private func instantSwitchRow(
         title: String,
-        subtitle: String,
+        subtitle: String?,
         isOn: Binding<Bool>,
         disabled: Bool = false
     ) -> some View {
@@ -1995,10 +1685,11 @@ public struct OnboardingView: View {
                 Text(title)
                     .font(CharkleTheme.text(.body, weight: .medium))
                     .foregroundStyle(disabled ? .secondary : .primary)
-                Text(subtitle)
-                    .font(CharkleTheme.text(.caption))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(CharkleTheme.text(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer(minLength: 8)
             Toggle("", isOn: isOn)
@@ -2008,20 +1699,8 @@ public struct OnboardingView: View {
                 .disabled(disabled)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 11)
+        .padding(.vertical, 10.5)
         .opacity(disabled ? 0.55 : 1.0)
-    }
-
-    private func offlineFeatureBullet(_ text: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 11))
-                .foregroundStyle(SettingsPalette.positiveInk(for: colorScheme))
-            Text(text)
-                .font(CharkleTheme.text(.caption))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
     }
 
     @ViewBuilder
@@ -2079,7 +1758,7 @@ public struct OnboardingView: View {
     }
 
     private func skipEntireOnboarding() {
-        coordinator.showToast("已跳过首次引导，随时可在「设置 → 通用」重新查看", icon: "forward.end.fill")
+        coordinator.showToast("已跳过引导", icon: "forward.end.fill")
         onFinish()
     }
 
@@ -2092,21 +1771,24 @@ public struct OnboardingView: View {
         onOpenSettings(tab)
     }
 
-    private func triggerReadyShockwave() {
-        readyShockwaveExpanded = false
-        guard !reduceMotion else {
-            readyShockwaveExpanded = true
-            return
-        }
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(60))
-            readyShockwaveExpanded = true
-        }
-    }
-
     private func selectStorageMode(_ mode: DriveTransportMode) {
         skippedSteps.remove(.storage)
         draftSyncConfig.mode = mode
+        if mode == .iCloudDrive {
+            draftSyncConfig.backends = [
+                SyncBackendProfile(
+                    id: SyncBackendProfile.legacyPrimaryID,
+                    name: "iCloud Drive",
+                    mode: .iCloudDrive,
+                    isEnabled: true,
+                    isPrimary: true,
+                    iCloudFolderName: draftSyncConfig.iCloudFolderName
+                )
+            ]
+            draftSyncConfig.synchronizePrimaryFields()
+        } else if !draftSyncConfig.backends.isEmpty {
+            draftSyncConfig.backends = []
+        }
         Task {
             await syncAndAI.saveSyncConfig(draftSyncConfig, quiet: true)
         }
@@ -2117,10 +1799,13 @@ public struct OnboardingView: View {
             skippedSteps.remove(.storage)
             draftSyncConfig.mode = .localOnly
             draftSyncConfig.localLibraryPath = picked
+            if !draftSyncConfig.backends.isEmpty {
+                draftSyncConfig.backends = []
+            }
             Task {
                 await syncAndAI.saveSyncConfig(draftSyncConfig, quiet: true)
                 localActionIsError = false
-                localActionHint = "已将本地存储目录设为：\((picked as NSString).lastPathComponent)"
+                localActionHint = "已选择：\((picked as NSString).lastPathComponent)"
             }
         }
     }

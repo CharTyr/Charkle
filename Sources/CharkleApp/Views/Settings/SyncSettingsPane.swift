@@ -91,12 +91,12 @@ public struct SyncSettingsPane: View {
     // MARK: - State A: Local-Only Guidance
 
     private var localOnboardingSection: some View {
-        SettingsSection("云端同步服务") {
+        SettingsSection("云同步") {
             SettingsRow(
-                title: "当前素材库仅保存在本机",
-                subtitle: "路径：\(draftConfig.localLibraryPath)（启用云同步可跨设备同步）"
+                title: "仅本地存储",
+                subtitle: draftConfig.localLibraryPath
             ) {
-                Button("管理素材库位置") {
+                Button("存储设置") {
                     coordinator.selectedSettingsTab = .library
                 }
                 .buttonStyle(SettingsSecondaryButtonStyle())
@@ -106,10 +106,9 @@ public struct SyncSettingsPane: View {
             SettingsCardDivider()
 
             SettingsRow(
-                title: "Google Drive 云端直连",
-                subtitle: "推荐：按可读目录同步至 Google Drive，支持共享协作"
+                title: "Google Drive"
             ) {
-                Button("启用 Google 同步") {
+                Button("启用") {
                     draftConfig.mode = .directAPIWithGDirect
                     persistIfReady()
                 }
@@ -117,31 +116,12 @@ public struct SyncSettingsPane: View {
                 .fixedSize()
             }
 
-            InlineGuideDisclosure("开始前需要准备什么（首次需配置 OAuth 凭据）") {
-                SettingsGuideStep(
-                    "1",
-                    title: "直连个人 Google Drive，不经第三方中转服务器",
-                    detail: "首次登录需配置个人桌面端 OAuth 凭据（client_secret.json）。"
-                )
-                SettingsGuideStep(
-                    "2",
-                    title: "本机已安装 gdirect 时可直接导入凭据",
-                    detail: "启用 Google 同步后会自动检测本机 gdirect 并支持直接导入。"
-                )
-                SettingsGuideStep(
-                    "3",
-                    title: "想把已有本地素材一并迁上云盘？",
-                    detail: "可在「素材库 → 更改或转移…」执行完整无损迁移。"
-                )
-            }
-
             SettingsCardDivider()
 
             SettingsRow(
-                title: "iCloud Drive 云同步",
-                subtitle: "无需配置 OAuth，通过 iCloud Drive 在 Apple 设备间自动同步"
+                title: "iCloud Drive"
             ) {
-                Button("启用 iCloud Drive") {
+                Button("启用") {
                     draftConfig.mode = .iCloudDrive
                     draftConfig.backends = [
                         SyncBackendProfile(
@@ -163,10 +143,9 @@ public struct SyncSettingsPane: View {
             SettingsCardDivider()
 
             SettingsRow(
-                title: "WebDAV 云盘",
-                subtitle: "兼容坚果云、Nextcloud、群晖 NAS、Alist 等任意标准 WebDAV 服务"
+                title: "WebDAV"
             ) {
-                Button("配置 WebDAV…") {
+                Button("配置…") {
                     openWebDAVEditor()
                 }
                 .buttonStyle(SettingsSecondaryButtonStyle())
@@ -181,7 +160,7 @@ public struct SyncSettingsPane: View {
         let profiles = draftConfig.resolvedBackends
         let statusByID = Dictionary(uniqueKeysWithValues: syncAndAI.syncStatus.backendStatuses.map { ($0.backendID, $0) })
 
-        return SettingsSection("已连接的同步后端（支持同时连接多个）") {
+        return SettingsSection("同步后端") {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(profiles.enumerated()), id: \.element.id) { idx, profile in
                     if idx > 0 {
@@ -200,10 +179,10 @@ public struct SyncSettingsPane: View {
                         Button("Google Drive", systemImage: "externaldrive.badge.icloud") {
                             openNewBackendSheet(mode: .directAPIWithGDirect)
                         }
-                        Button("WebDAV 云盘", systemImage: "server.rack") {
+                        Button("WebDAV", systemImage: "server.rack") {
                             openNewBackendSheet(mode: .webDAV)
                         }
-                        Button("本地镜像文件夹", systemImage: "folder") {
+                        Button("本地镜像", systemImage: "folder") {
                             openNewBackendSheet(mode: .localOnly)
                         }
                     } label: {
@@ -211,7 +190,7 @@ public struct SyncSettingsPane: View {
                             Image(systemName: "plus.circle.fill")
                                 .font(.system(size: 13))
                                 .foregroundStyle(CharkleTheme.accent(for: colorScheme, source: coordinator.accentSource))
-                            Text("添加同步后端…")
+                            Text("添加后端…")
                                 .font(CharkleTheme.text(.body, weight: .semibold))
                             CharkleDropdownChevron(size: 8.5)
                         }
@@ -222,11 +201,6 @@ public struct SyncSettingsPane: View {
                     .fixedSize()
 
                     Spacer()
-
-                    Text("启用多个后端时，素材、文件夹与情绪板会自动双向镜像。")
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
@@ -272,7 +246,7 @@ public struct SyncSettingsPane: View {
                     if profile.isPrimary {
                         SettingsStatusBadge("主后端", tint: SettingsPalette.positiveInk(for: colorScheme))
                     } else {
-                        SettingsStatusBadge("并行镜像", tint: .secondary)
+                        SettingsStatusBadge("镜像", tint: .secondary)
                     }
                 }
                 Text(subtitle)
@@ -303,7 +277,7 @@ public struct SyncSettingsPane: View {
             .fixedSize()
 
             Menu {
-                Button("立即同步此后端", systemImage: "arrow.triangle.2.circlepath") {
+                Button("立即同步", systemImage: "arrow.triangle.2.circlepath") {
                     Task { _ = await syncAndAI.syncBackend(id: profile.id) }
                 }
                 .disabled(!profile.isEnabled || isBusy)
@@ -316,7 +290,7 @@ public struct SyncSettingsPane: View {
 
                 if totalCount > 1 {
                     Divider()
-                    Button("移除此后端", systemImage: "trash", role: .destructive) {
+                    Button("移除", systemImage: "trash", role: .destructive) {
                         Task { await syncAndAI.removeBackend(id: profile.id) }
                     }
                 }
@@ -336,14 +310,15 @@ public struct SyncSettingsPane: View {
 
     private var iCloudDriveInfoSection: some View {
         let avail = syncAndAI.iCloudAvailability
-        return SettingsSection("iCloud Drive 状态") {
+        return SettingsSection("iCloud Drive") {
             SettingsRow(
-                title: avail.hasAutomaticPath ? "本机 iCloud Drive 已就绪" : "请确认系统已开启 iCloud Drive",
-                subtitle: avail.systemCloudDocsPath.map { "目录：\($0)（与 iPhone / iPad「文件」互通）" }
-                    ?? (avail.ubiquityDocumentsPath ?? "请在系统设置中开启 iCloud 云盘，或手动指定目录")
+                title: avail.hasAutomaticPath ? "iCloud Drive 已就绪" : "未开启 iCloud Drive",
+                subtitle: avail.systemCloudDocsPath
+                    ?? avail.ubiquityDocumentsPath
+                    ?? "请在系统设置开启 iCloud 云盘"
             ) {
                 if let primaryICloud = draftConfig.resolvedBackends.first(where: { $0.mode == .iCloudDrive }) {
-                    Button("测试 iCloud") {
+                    Button("测试连接") {
                         Task { _ = await syncAndAI.testBackendConnection(primaryICloud) }
                     }
                     .buttonStyle(SettingsSecondaryButtonStyle())
@@ -506,16 +481,14 @@ public struct SyncSettingsPane: View {
         return SettingsSection("Google Drive 账号") {
             if isMountMode {
                 SettingsRow(
-                    title: gdirectEmail ?? "当前处于 gdirect 本地挂载模式",
-                    subtitle: snap.isMountActive
-                        ? "已挂载至 \(draftConfig.mountPath)，可在「高级与关于」切换直连"
-                        : "挂载卷未激活，可在「高级与关于」挂载或切回标准直连",
+                    title: gdirectEmail ?? "本地挂载模式",
+                    subtitle: snap.isMountActive ? draftConfig.mountPath : "挂载卷未激活",
                     subtitleColor: snap.isMountActive
                         ? SettingsPalette.positiveInk(for: colorScheme)
                         : SettingsPalette.warningInk(for: colorScheme)
                 ) {
                     HStack(spacing: 8) {
-                        Button("切回标准直连") {
+                        Button("切回直连") {
                             draftConfig.mode = .directAPIWithGDirect
                             persistIfReady()
                         }
@@ -546,9 +519,9 @@ public struct SyncSettingsPane: View {
                                 Text(activeAccount?.displayName ?? activeAccount?.email ?? "未登录 Google 账号")
                                     .font(CharkleTheme.text(.body, weight: .semibold))
                                 if directAccount != nil {
-                                    SettingsStatusBadge("已直连", tint: SettingsPalette.positiveInk(for: colorScheme))
+                                    SettingsStatusBadge("已连接", tint: SettingsPalette.positiveInk(for: colorScheme))
                                 } else if isUsingGDirectFallback {
-                                    SettingsStatusBadge("gdirect 兜底", tint: SettingsPalette.warningInk(for: colorScheme))
+                                    SettingsStatusBadge("备用通道", tint: SettingsPalette.warningInk(for: colorScheme))
                                 }
                             }
 
@@ -556,11 +529,14 @@ public struct SyncSettingsPane: View {
                                 Text(account.email)
                                     .font(CharkleTheme.text(.caption))
                                     .foregroundStyle(.secondary)
-                            } else {
-                                Text(googleAccountHint(hasOAuth: syncAndAI.hasGoogleOAuthClient, hasGDirect: snap.cliPath != nil, isFallback: isUsingGDirectFallback))
+                            } else if let hint = googleAccountHint(
+                                hasOAuth: syncAndAI.hasGoogleOAuthClient,
+                                hasGDirect: snap.cliPath != nil,
+                                isFallback: isUsingGDirectFallback
+                            ) {
+                                Text(hint)
                                     .font(CharkleTheme.text(.caption))
                                     .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
 
@@ -575,7 +551,7 @@ public struct SyncSettingsPane: View {
                                 .fixedSize()
                                 .disabled(syncAndAI.isBusy)
 
-                                Button("退出") {
+                                Button("断开连接") {
                                     Task { await syncAndAI.signOutGoogleDrive() }
                                 }
                                 .buttonStyle(SettingsDestructiveButtonStyle())
@@ -584,7 +560,7 @@ public struct SyncSettingsPane: View {
                             }
                         } else if !syncAndAI.hasGoogleOAuthClient && snap.cliPath != nil {
                             HStack(spacing: 8) {
-                                Button("从 gdirect 导入并登录") {
+                                Button("导入并登录") {
                                     Task {
                                         if await syncAndAI.importGoogleOAuthFromGDirect() {
                                             _ = await syncAndAI.signInGoogleDrive()
@@ -595,14 +571,14 @@ public struct SyncSettingsPane: View {
                                 .fixedSize()
                                 .disabled(syncAndAI.isBusy)
 
-                                Button("手动配置…") {
+                                Button("配置凭据…") {
                                     showOAuthSetupSheet = true
                                 }
                                 .buttonStyle(SettingsSecondaryButtonStyle())
                                 .fixedSize()
                             }
                         } else {
-                            Button(syncAndAI.hasGoogleOAuthClient ? "使用 Google 登录" : "配置凭据并登录") {
+                            Button(syncAndAI.hasGoogleOAuthClient ? "登录账号" : "配置凭据…") {
                                 triggerGoogleSignIn()
                             }
                             .buttonStyle(SettingsSecondaryButtonStyle())
@@ -618,7 +594,7 @@ public struct SyncSettingsPane: View {
                         let ratio = min(1.0, max(0.0, Double(used) / Double(limit)))
                         VStack(alignment: .leading, spacing: 5) {
                             HStack {
-                                Text("Google Drive 云端空间")
+                                Text("云端空间")
                                     .font(CharkleTheme.text(.caption))
                                     .foregroundStyle(.secondary)
                                 Spacer()
@@ -633,31 +609,14 @@ public struct SyncSettingsPane: View {
                         .padding(.horizontal, 14)
                         .padding(.bottom, 11)
                     }
-
-                    if !syncAndAI.hasGoogleOAuthClient && directAccount == nil {
-                        InlineGuideDisclosure("为什么首次登录需要配置一次凭据？") {
-                            SettingsGuideStep(
-                                "1",
-                                title: "直连个人 Google Drive，无第三方中转",
-                                detail: "所有原图与情绪板均直接读写个人网盘，不经代理服务器。"
-                            )
-                            SettingsGuideStep(
-                                "2",
-                                title: "按教程创建一次桌面端 OAuth 凭据即可长期使用",
-                                detail: "点击「配置凭据并登录」查看教程，支持导入 client_secret.json。"
-                            )
-                        }
-                    }
                 }
             }
 
             SettingsCardDivider()
 
             SettingsRow(
-                title: "云端保存路径",
-                subtitle: draftConfig.resolvedSharedFolderID != nil
-                    ? "当前已绑定下方共享协作目录；清除后将恢复使用此路径"
-                    : "支持单级目录（Charkle）或多级路径（Design/Charkle）"
+                title: "云端目录",
+                subtitle: draftConfig.resolvedSharedFolderID != nil ? "已绑定下方共享目录" : nil
             ) {
                 TextField("Charkle", text: $draftConfig.rootFolderName)
                     .textFieldStyle(.roundedBorder)
@@ -665,13 +624,11 @@ public struct SyncSettingsPane: View {
                     .disabled(draftConfig.resolvedSharedFolderID != nil)
                     .focused($isRootFolderFieldFocused)
                     .onSubmit {
-                        let path = draftConfig.rootFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        persistIfReady(message: path.isEmpty ? "已更新云端保存路径" : "云端保存路径已更新为「\(path)」")
+                        persistIfReady()
                     }
                     .onChange(of: isRootFolderFieldFocused) { wasFocused, nowFocused in
                         if wasFocused && !nowFocused {
-                            let path = draftConfig.rootFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
-                            persistIfReady(message: path.isEmpty ? "已更新云端保存路径" : "云端保存路径已更新为「\(path)」")
+                            persistIfReady()
                         }
                     }
             }
@@ -688,38 +645,34 @@ public struct SyncSettingsPane: View {
             && syncAndAI.syncStatus.account?.source != "gdirect mount"
         let trimmed = draftConfig.sharedFolderURLOrID.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        return SettingsSection("团队共享协作（可选）") {
+        return SettingsSection("团队共享") {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("共享协作目录")
+                        Text("共享目录")
                             .font(CharkleTheme.text(.body, weight: .medium))
                         if let sharedID = draftConfig.resolvedSharedFolderID {
-                            Text("已启用协作模式（目录 ID：\(String(sharedID.prefix(12)))…）")
+                            Text("ID：\(String(sharedID.prefix(12)))…")
                                 .font(CharkleTheme.text(.caption))
                                 .foregroundStyle(SettingsPalette.positiveInk(for: colorScheme))
                         } else if !trimmed.isEmpty {
-                            Text("链接或 ID 格式无效，请检查是否包含 /folders/…")
+                            Text("链接或 ID 格式无效")
                                 .font(CharkleTheme.text(.caption))
                                 .foregroundStyle(SettingsPalette.warningInk(for: colorScheme))
-                        } else {
-                            Text("粘贴 Google Drive「与我共享」目录链接或 ID，多人可共同整理与浏览")
-                                .font(CharkleTheme.text(.caption))
-                                .foregroundStyle(.secondary)
                         }
                     }
                     Spacer(minLength: 8)
                     if isSignedIn {
                         Menu {
                             if syncAndAI.sharedFolders.isEmpty {
-                                Button("加载「与我共享」目录列表…") {
+                                Button("加载共享目录…") {
                                     Task { await syncAndAI.loadSharedFolders() }
                                 }
                             } else {
                                 ForEach(syncAndAI.sharedFolders, id: \.id) { folder in
                                     Button {
                                         draftConfig.sharedFolderURLOrID = folder.webViewLink ?? folder.id
-                                        persistIfReady(message: "已绑定共享协作目录「\(folder.name)」")
+                                        persistIfReady(message: "已绑定「\(folder.name)」")
                                     } label: {
                                         Label(folder.name, systemImage: "folder.badge.person.crop")
                                     }
@@ -734,7 +687,7 @@ public struct SyncSettingsPane: View {
                                 if syncAndAI.isLoadingSharedFolders {
                                     ProgressView().controlSize(.mini)
                                 }
-                                Text("选择与我共享")
+                                Text("与我共享")
                                     .font(CharkleTheme.text(.body, weight: .medium))
                                 CharkleDropdownChevron(size: 8.5)
                             }
@@ -752,24 +705,22 @@ public struct SyncSettingsPane: View {
                 }
 
                 HStack(spacing: 8) {
-                    TextField("https://drive.google.com/drive/folders/… 或目录 ID", text: $draftConfig.sharedFolderURLOrID)
+                    TextField("文件夹链接或 ID", text: $draftConfig.sharedFolderURLOrID)
                         .textFieldStyle(.roundedBorder)
                         .focused($isSharedFolderFieldFocused)
                         .onSubmit {
-                            let val = draftConfig.sharedFolderURLOrID.trimmingCharacters(in: .whitespacesAndNewlines)
-                            persistIfReady(message: val.isEmpty ? "已清除团队共享协作目录" : "已更新团队共享协作目录")
+                            persistIfReady()
                         }
                         .onChange(of: isSharedFolderFieldFocused) { wasFocused, nowFocused in
                             if wasFocused && !nowFocused {
-                                let val = draftConfig.sharedFolderURLOrID.trimmingCharacters(in: .whitespacesAndNewlines)
-                                persistIfReady(message: val.isEmpty ? "已清除团队共享协作目录" : "已更新团队共享协作目录")
+                                persistIfReady()
                             }
                         }
 
                     if !trimmed.isEmpty {
                         Button("清除") {
                             draftConfig.sharedFolderURLOrID = ""
-                            persistIfReady(message: "已清除团队共享协作目录")
+                            persistIfReady()
                         }
                         .buttonStyle(SettingsSecondaryButtonStyle())
                         .fixedSize()
@@ -778,18 +729,6 @@ public struct SyncSettingsPane: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
-
-            InlineGuideDisclosure("如何与团队成员共享同一个素材库") {
-                SettingsGuideStep(
-                    "1",
-                    title: "在 Google Drive 网页端将 Charkle 文件夹共享给协作者（编辑者权限）"
-                )
-                SettingsGuideStep(
-                    "2",
-                    title: "协作者登录 Charkle 后，点击上方「选择与我共享」或直接粘贴目录链接",
-                    detail: "所有成员对标签、文件夹与情绪板的编辑都会通过增量日志安全合并，互不覆盖。"
-                )
-            }
         }
     }
 
@@ -799,12 +738,12 @@ public struct SyncSettingsPane: View {
         let isConnected = syncAndAI.syncStatus.account?.source == "WebDAV"
         let host = URL(string: draftConfig.webDAVServerURL)?.host() ?? draftConfig.webDAVServerURL
 
-        return SettingsSection("WebDAV 服务") {
+        return SettingsSection("WebDAV") {
             SettingsRow(
-                title: host.isEmpty ? "尚未配置 WebDAV 服务器" : host,
+                title: host.isEmpty ? "未配置服务器" : host,
                 subtitle: host.isEmpty
-                    ? "支持坚果云、Nextcloud、群晖 NAS、Alist 等标准 WebDAV 服务"
-                    : "账号：\(draftConfig.webDAVUsername.isEmpty ? "未填写" : draftConfig.webDAVUsername)，路径：\(draftConfig.webDAVRemotePath)",
+                    ? nil
+                    : "\(draftConfig.webDAVUsername.isEmpty ? "—" : draftConfig.webDAVUsername)，\(draftConfig.webDAVRemotePath)",
                 subtitleColor: isConnected ? SettingsPalette.positiveInk(for: colorScheme) : .secondary
             ) {
                 HStack(spacing: 8) {
@@ -816,25 +755,12 @@ public struct SyncSettingsPane: View {
                     .fixedSize()
                     .disabled(draftConfig.webDAVServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || syncAndAI.isBusy)
 
-                    Button("编辑配置…") {
+                    Button("编辑…") {
                         openWebDAVEditor()
                     }
                     .buttonStyle(SettingsSecondaryButtonStyle())
                     .fixedSize()
                 }
-            }
-
-            InlineGuideDisclosure("坚果云 / 群晖 NAS 如何获取应用密码") {
-                SettingsGuideStep(
-                    "1",
-                    title: "坚果云用户请使用「第三方应用管理」生成的专用密码",
-                    detail: "服务器地址一般为 https://dav.jianguoyun.com/dav/，不要直接使用网页登录密码。"
-                )
-                SettingsGuideStep(
-                    "2",
-                    title: "密码仅加密保存于 macOS 钥匙串",
-                    detail: "不会明文写入任何配置文件。"
-                )
             }
         }
     }
@@ -844,30 +770,28 @@ public struct SyncSettingsPane: View {
     private var syncPreferencesSection: some View {
         SettingsSection("同步偏好") {
             SettingsRow(
-                title: "同步轻量化预览图",
-                subtitle: "跨设备浏览时直接显示预览图，无需先下载原始大文件"
+                title: "同步预览图"
             ) {
                 Toggle("", isOn: $draftConfig.syncThumbnails)
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
-                    .onChange(of: draftConfig.syncThumbnails) { _, newVal in
-                        persistIfReady(message: newVal ? "已开启同步轻量化预览图" : "已关闭同步轻量化预览图")
+                    .onChange(of: draftConfig.syncThumbnails) { _, _ in
+                        persistIfReady()
                     }
             }
 
             SettingsCardDivider()
 
             SettingsRow(
-                title: "同步智能搜索索引",
-                subtitle: "在多台设备间同步搜索索引，保持一致的检索体验"
+                title: "同步搜索索引"
             ) {
                 Toggle("", isOn: $draftConfig.syncEmbeddings)
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
-                    .onChange(of: draftConfig.syncEmbeddings) { _, newVal in
-                        persistIfReady(message: newVal ? "已开启同步智能搜索索引" : "已关闭同步智能搜索索引")
+                    .onChange(of: draftConfig.syncEmbeddings) { _, _ in
+                        persistIfReady()
                     }
             }
         }
@@ -880,13 +804,8 @@ public struct SyncSettingsPane: View {
             HStack(spacing: 10) {
                 Image(systemName: "externaldrive.connected.to.line.below.fill")
                     .font(.system(size: 18))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("配置 WebDAV 云盘")
-                        .font(CharkleTheme.text(.headline, weight: .semibold))
-                    Text("兼容坚果云、Nextcloud、群晖 NAS、Alist 等任意标准 WebDAV 服务")
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(.secondary)
-                }
+                Text("WebDAV 配置")
+                    .font(CharkleTheme.text(.headline, weight: .semibold))
                 Spacer()
             }
 
@@ -897,15 +816,15 @@ public struct SyncSettingsPane: View {
                     TextField("https://dav.jianguoyun.com/dav/", text: $webDAVDraftURL)
                         .textFieldStyle(.roundedBorder)
                 }
-                fieldRow("账号 / 用户名") {
+                fieldRow("用户名") {
                     TextField("邮箱或用户名", text: $webDAVDraftUsername)
                         .textFieldStyle(.roundedBorder)
                 }
-                fieldRow("应用密码（保存至 macOS 钥匙串）") {
-                    SecureField(syncAndAI.hasWebDAVPassword ? "••••••••（留空保持不变）" : "输入密码或应用授权码", text: $webDAVPasswordInput)
+                fieldRow("应用密码") {
+                    SecureField(syncAndAI.hasWebDAVPassword ? "••••••••（留空不变）" : "密码或应用授权码", text: $webDAVPasswordInput)
                         .textFieldStyle(.roundedBorder)
                 }
-                fieldRow("云端保存路径") {
+                fieldRow("远端路径") {
                     TextField("/Charkle", text: $webDAVDraftRemotePath)
                         .textFieldStyle(.roundedBorder)
                 }
@@ -938,7 +857,7 @@ public struct SyncSettingsPane: View {
                 .buttonStyle(SettingsSecondaryButtonStyle())
                 .disabled(webDAVDraftURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || syncAndAI.isBusy)
 
-                Button("保存配置") {
+                Button("保存") {
                     var updated = draftConfig
                     updated.mode = .webDAV
                     updated.webDAVServerURL = webDAVDraftURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1008,16 +927,14 @@ public struct SyncSettingsPane: View {
         }
     }
 
-    private func googleAccountHint(hasOAuth: Bool, hasGDirect: Bool, isFallback: Bool) -> String {
+    private func googleAccountHint(hasOAuth: Bool, hasGDirect: Bool, isFallback: Bool) -> String? {
         if isFallback {
-            return "当前使用本机 gdirect 兜底，登录 Google 账号后可启用直连"
+            return "当前使用本机备用通道"
         }
         if !hasOAuth {
-            return hasGDirect
-                ? "检测到本机 gdirect，可直接导入凭据并登录"
-                : "首次登录需配置 Google 桌面端 OAuth 凭据"
+            return hasGDirect ? "已检测到本机凭据" : "需先配置 OAuth 凭据"
         }
-        return "登录 Google 账号后，素材与情绪板将自动直连同步"
+        return nil
     }
 
     private func syncIndicatorColor(_ status: SyncStatus) -> Color {
@@ -1031,18 +948,18 @@ public struct SyncSettingsPane: View {
     }
 
     private func syncIdleHeadline(_ status: SyncStatus) -> String {
-        if case .error = status.phase { return "上次同步遇到异常" }
-        if status.pendingOpCount > 0 { return "有 \(status.pendingOpCount) 项本地变更待同步" }
-        return status.lastSyncedAt != nil ? "已与云端保持同步" : "等待首次同步"
+        if case .error = status.phase { return "同步异常" }
+        if status.pendingOpCount > 0 { return "待同步 \(status.pendingOpCount) 项" }
+        return status.lastSyncedAt != nil ? "已同步" : "等待同步"
     }
 
     private func syncSubheadline(status: SyncStatus, isSyncing: Bool) -> String {
         if isSyncing {
             if let detail = status.currentDetail, !detail.isEmpty { return detail }
-            return "正在与 \(draftConfig.activeStorageLocationSummary) 同步…"
+            return draftConfig.activeStorageLocationSummary
         }
         if let err = status.lastError, !err.isEmpty { return err }
-        return "目标：\(draftConfig.activeStorageLocationSummary)"
+        return draftConfig.activeStorageLocationSummary
     }
 }
 
@@ -1066,13 +983,8 @@ private struct DesktopBackendEditorSheetView: View {
             HStack(spacing: 10) {
                 Image(systemName: draft.mode == .iCloudDrive ? "icloud" : "externaldrive.connected.to.line.below")
                     .font(.system(size: 18))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(isNew ? "添加同步后端" : "编辑同步后端")
-                        .font(CharkleTheme.text(.headline, weight: .semibold))
-                    Text("所有已启用的后端会在同步时并行镜像文件夹、原图、缩略图与情绪板")
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(.secondary)
-                }
+                Text(isNew ? "添加同步后端" : "编辑同步后端")
+                    .font(CharkleTheme.text(.headline, weight: .semibold))
                 Spacer()
             }
 
@@ -1080,16 +992,16 @@ private struct DesktopBackendEditorSheetView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("后端名称")
+                    Text("名称")
                         .font(CharkleTheme.text(.caption, weight: .medium))
                         .foregroundStyle(.secondary)
-                    TextField("例如：iCloud Drive / 家庭 NAS", text: $draft.name)
+                    TextField("iCloud Drive / NAS", text: $draft.name)
                         .textFieldStyle(.roundedBorder)
                 }
 
                 if isNew {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("后端类型")
+                        Text("类型")
                             .font(CharkleTheme.text(.caption, weight: .medium))
                             .foregroundStyle(.secondary)
                         Picker("", selection: $draft.mode) {
@@ -1106,17 +1018,17 @@ private struct DesktopBackendEditorSheetView: View {
                 switch draft.mode {
                 case .iCloudDrive:
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("iCloud Drive 文件夹名（自动映射至 iCloud Drive / 目录名）")
+                        Text("目录名称")
                             .font(CharkleTheme.text(.caption, weight: .medium))
                             .foregroundStyle(.secondary)
                         TextField("Charkle", text: $draft.iCloudFolderName)
                             .textFieldStyle(.roundedBorder)
 
-                        Text("或指定自定义 iCloud Drive 文件夹路径（可选）")
+                        Text("自定义路径（可选）")
                             .font(CharkleTheme.text(.caption, weight: .medium))
                             .foregroundStyle(.secondary)
                         HStack(spacing: 8) {
-                            TextField("留空自动使用系统 iCloud Drive / \(draft.iCloudFolderName.isEmpty ? "Charkle" : draft.iCloudFolderName)", text: $draft.iCloudCustomFolderPath)
+                            TextField("默认 iCloud Drive/\(draft.iCloudFolderName.isEmpty ? "Charkle" : draft.iCloudFolderName)", text: $draft.iCloudCustomFolderPath)
                                 .textFieldStyle(.roundedBorder)
                             Button("选择…") {
                                 let initial = draft.iCloudCustomFolderPath.isEmpty
@@ -1133,26 +1045,26 @@ private struct DesktopBackendEditorSheetView: View {
 
                 case .directAPIWithGDirect, .gdirectMount:
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Google Drive 目录路径")
+                        Text("云端路径")
                             .font(CharkleTheme.text(.caption, weight: .medium))
                             .foregroundStyle(.secondary)
-                        TextField("Charkle 或 Design/Charkle", text: $draft.rootFolderName)
+                        TextField("Charkle", text: $draft.rootFolderName)
                             .textFieldStyle(.roundedBorder)
-                        Text("共享目录链接 / ID（可选）")
+                        Text("共享目录（可选）")
                             .font(CharkleTheme.text(.caption, weight: .medium))
                             .foregroundStyle(.secondary)
-                        TextField("https://drive.google.com/drive/folders/…", text: $draft.sharedFolderURLOrID)
+                        TextField("文件夹链接或 ID", text: $draft.sharedFolderURLOrID)
                             .textFieldStyle(.roundedBorder)
                     }
 
                 case .webDAV:
                     VStack(alignment: .leading, spacing: 8) {
-                        TextField("服务器地址（https://dav.jianguoyun.com/dav/）", text: $draft.webDAVServerURL)
+                        TextField("服务器地址", text: $draft.webDAVServerURL)
                             .textFieldStyle(.roundedBorder)
                         HStack(spacing: 8) {
                             TextField("用户名", text: $draft.webDAVUsername)
                                 .textFieldStyle(.roundedBorder)
-                            SecureField("密码（留空保持不变）", text: $webDAVPassword)
+                            SecureField("密码（留空不变）", text: $webDAVPassword)
                                 .textFieldStyle(.roundedBorder)
                         }
                         TextField("远端路径（/Charkle）", text: $draft.webDAVRemotePath)
@@ -1161,7 +1073,7 @@ private struct DesktopBackendEditorSheetView: View {
 
                 case .localOnly:
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("本地镜像文件夹路径")
+                        Text("本地目录")
                             .font(CharkleTheme.text(.caption, weight: .medium))
                             .foregroundStyle(.secondary)
                         HStack(spacing: 8) {
@@ -1196,7 +1108,7 @@ private struct DesktopBackendEditorSheetView: View {
                 .buttonStyle(SettingsSecondaryButtonStyle())
                 .disabled(syncAndAI.isBusy)
 
-                Button(isNew ? "添加并保存" : "保存修改") {
+                Button("保存") {
                     var finalProfile = draft
                     if finalProfile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         finalProfile.name = finalProfile.mode.localizedLabel

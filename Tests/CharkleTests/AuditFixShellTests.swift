@@ -175,7 +175,7 @@ struct AuditFixShellTests {
         #expect(coordinator.contains("public func dismissAllToasts()"))
     }
 
-    @Test("All Settings panes and SyncAndAIStore feedback route through the Toast notification system")
+    @Test("Settings feedback routes real actions to Toast while direct switches persist cleanly without echo-toasts")
     func settingsFeedbackRoutesToToastContracts() throws {
         let syncAndAI = try readSource("Sources/CharkleApp/Stores/SyncAndAIStore.swift")
         let settingsOverlay = try readSource("Sources/CharkleApp/Views/Settings/SettingsOverlayView.swift")
@@ -193,14 +193,34 @@ struct AuditFixShellTests {
         #expect(settingsOverlay.contains("coordinator.showToast("))
         #expect(!settingsOverlay.contains("private func feedbackBanner("))
 
-        // Direct interactive controls across all Settings panes emit clear toast / feedback messages
-        #expect(general.contains("coordinator.showToast("))
-        #expect(notch.contains("coordinator.showToast("))
-        #expect(capture.contains("已启用系统全局快捷键"))
-        #expect(extensions.contains("已开启浏览器扩展本地桥接"))
-        #expect(advanced.contains("已开启启动时自动检查更新"))
-        #expect(syncPane.contains("已开启同步轻量化预览图"))
-        #expect(aiPane.contains("已开启导入时自动 AI 分析"))
+        // Simple Settings switches/pickers persist cleanly without nagging echo-toasts
+        #expect(general.contains("coordinator.accentSource = newSource"))
+        #expect(general.contains("coordinator.setDefaultGalleryLayoutMode(newMode)"))
+        #expect(!general.contains("coordinator.showToast("))
+
+        #expect(notch.contains("coordinator.notchShelfEnabled = newVal"))
+        #expect(notch.contains("coordinator.defaultNotchTargetMode = newMode"))
+        #expect(!notch.contains("coordinator.showToast("))
+
+        #expect(capture.contains("coordinator.globalHotkeysEnabled = newVal"))
+        #expect(capture.contains("onSyncHotkeysEnabled(newVal)"))
+        #expect(capture.contains("已恢复默认快捷键"))
+        #expect(!capture.contains("已启用系统全局快捷键"))
+
+        #expect(extensions.contains("bridge.isEnabled = newVal"))
+        #expect(extensions.contains("SettingsHelpers.copyToClipboard("))
+        #expect(!extensions.contains("已开启浏览器扩展本地桥接"))
+
+        #expect(advanced.contains("updater.autoCheckUpdates = newVal"))
+        #expect(!advanced.contains("已开启启动时自动检查更新"))
+
+        #expect(syncPane.contains("draftConfig.syncThumbnails"))
+        #expect(syncPane.contains("persistIfReady()"))
+        #expect(!syncPane.contains("已开启同步轻量化预览图"))
+
+        #expect(aiPane.contains("draftAIConfig.autoAnalyzeOnImport"))
+        #expect(aiPane.contains("persistAIConfigIfReady()"))
+        #expect(!aiPane.contains("已开启导入时自动 AI 分析"))
     }
 
     @Test("Sidebar continuous nearest-row hover eliminates inter-row dead zones and wires GPU gliding pill")

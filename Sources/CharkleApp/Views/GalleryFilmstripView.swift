@@ -40,6 +40,15 @@ public struct GalleryFilmstripView: View {
     public let onExtractAllSocialMedia: (AssetRecord) -> Void
     public let onRefreshRichAsset: (UUID) -> Void
     public let onFocusedAssetChanged: ((UUID?) -> Void)?
+    public let onOpenSourceURL: ((URL) -> Void)?
+    public let onCreateMoodboardWithAssets: (([UUID]) -> Void)?
+    public let onCopyColorHex: ((String) -> Void)?
+    public let onOpenInPureRef: (([UUID]) -> Void)?
+    public let onExportToPureRef: (([UUID]) -> Void)?
+    public let onMergeIntoVersionStack: (([UUID], UUID?) -> Void)?
+    public let onOpenVersionDiff: ((AssetRecord) -> Void)?
+    public let onSetPrimaryVersion: ((UUID) -> Void)?
+    public let onUnstackVersion: ((UUID) -> Void)?
 
     @State private var focusedAssetID: UUID?
     @State private var previewImage: NSImage?
@@ -83,7 +92,16 @@ public struct GalleryFilmstripView: View {
         onExtractSocialMedia: @escaping (AssetRecord, SocialMediaAttachment, Int) -> Void = { _, _, _ in },
         onExtractAllSocialMedia: @escaping (AssetRecord) -> Void = { _ in },
         onRefreshRichAsset: @escaping (UUID) -> Void = { _ in },
-        onFocusedAssetChanged: ((UUID?) -> Void)? = nil
+        onFocusedAssetChanged: ((UUID?) -> Void)? = nil,
+        onOpenSourceURL: ((URL) -> Void)? = nil,
+        onCreateMoodboardWithAssets: (([UUID]) -> Void)? = nil,
+        onCopyColorHex: ((String) -> Void)? = nil,
+        onOpenInPureRef: (([UUID]) -> Void)? = nil,
+        onExportToPureRef: (([UUID]) -> Void)? = nil,
+        onMergeIntoVersionStack: (([UUID], UUID?) -> Void)? = nil,
+        onOpenVersionDiff: ((AssetRecord) -> Void)? = nil,
+        onSetPrimaryVersion: ((UUID) -> Void)? = nil,
+        onUnstackVersion: ((UUID) -> Void)? = nil
     ) {
         self.assets = assets
         self.folders = folders
@@ -111,6 +129,15 @@ public struct GalleryFilmstripView: View {
         self.onExtractAllSocialMedia = onExtractAllSocialMedia
         self.onRefreshRichAsset = onRefreshRichAsset
         self.onFocusedAssetChanged = onFocusedAssetChanged
+        self.onOpenSourceURL = onOpenSourceURL
+        self.onCreateMoodboardWithAssets = onCreateMoodboardWithAssets
+        self.onCopyColorHex = onCopyColorHex
+        self.onOpenInPureRef = onOpenInPureRef
+        self.onExportToPureRef = onExportToPureRef
+        self.onMergeIntoVersionStack = onMergeIntoVersionStack
+        self.onOpenVersionDiff = onOpenVersionDiff
+        self.onSetPrimaryVersion = onSetPrimaryVersion
+        self.onUnstackVersion = onUnstackVersion
     }
 
     private func resolveActiveSelection() -> (asset: AssetRecord, index: Int)? {
@@ -547,7 +574,7 @@ public struct GalleryFilmstripView: View {
                         ?? loader.cachedImage(for: asset.id, tier: .grid520),
                     durationText: formattedDur,
                     watchURL: externalURL,
-                    openActionLabel: "在默认浏览器中打开",
+                    openActionLabel: "在浏览器中打开",
                     isPlaybackSuspended: isQuickLookPresented,
                     resolvePlan: {
                         if let webMeta {
@@ -592,7 +619,7 @@ public struct GalleryFilmstripView: View {
                         Button {
                             onOpenQuickLook(asset)
                         } label: {
-                            Label("在默认浏览器中打开", systemImage: "safari")
+                            Label("在浏览器中打开", systemImage: "safari")
                                 .font(CharkleTheme.text(.caption, weight: .semibold))
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
@@ -657,7 +684,7 @@ public struct GalleryFilmstripView: View {
                     HStack(spacing: 6) {
                         // Zoom Controls
                         HStack(spacing: 2) {
-                            controlIconButton("minus.magnifyingglass", help: "缩小 (-)") {
+                            controlIconButton("minus.magnifyingglass", help: "缩小") {
                                 stepZoom(by: 0.8)
                             }
                             Button {
@@ -672,12 +699,12 @@ public struct GalleryFilmstripView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .help("点击复位到 100% (0)")
+                            .help("重置缩放")
 
-                            controlIconButton("plus.magnifyingglass", help: "放大 (+)") {
+                            controlIconButton("plus.magnifyingglass", help: "放大") {
                                 stepZoom(by: 1.25)
                             }
-                            controlIconButton("1.magnifyingglass", help: "重置缩放与变换 (0)") {
+                            controlIconButton("1.magnifyingglass", help: "重置视图") {
                                 resetViewTransform(animated: true)
                             }
                         }
@@ -686,22 +713,22 @@ public struct GalleryFilmstripView: View {
 
                         // Rotate & Flip Controls
                         HStack(spacing: 2) {
-                            controlIconButton("rotate.left", help: "逆时针旋转 90° (⇧R)") {
+                            controlIconButton("rotate.left", help: "逆时针旋转 90°") {
                                 rotatePreview(by: -90)
                             }
-                            controlIconButton("rotate.right", help: "顺时针旋转 90° (R)") {
+                            controlIconButton("rotate.right", help: "顺时针旋转 90°") {
                                 rotatePreview(by: 90)
                             }
                             controlIconButton(
                                 "arrow.left.and.right.righttriangle.left.righttriangle.right",
-                                help: "水平翻转 (⇧H)",
+                                help: "水平翻转",
                                 isActive: flipHorizontal
                             ) {
                                 toggleFlip(horizontal: true)
                             }
                             controlIconButton(
                                 "arrow.up.and.down.righttriangle.up.righttriangle.down",
-                                help: "上下翻转 (⇧V)",
+                                help: "垂直翻转",
                                 isActive: flipVertical
                             ) {
                                 toggleFlip(horizontal: false)
@@ -726,7 +753,7 @@ public struct GalleryFilmstripView: View {
                                     .background(Color.accentColor, in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
                                 }
                                 .buttonStyle(CharkleTactileButtonStyle())
-                                .help("还原全部视图变换 (0)")
+                                .help("重置视图")
                                 .transition(CharkleMotion.originTransition(anchor: .trailing, scale: 0.94, reduced: reduceMotion))
                             }
                         }
@@ -739,7 +766,7 @@ public struct GalleryFilmstripView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 CharkleIcon("quicklook", style: .duotone, size: 13.5)
-                                Text("沉浸预览")
+                                Text("快速预览")
                                     .font(CharkleTheme.text(.caption, weight: .medium))
                             }
                             .padding(.horizontal, 8)
@@ -747,7 +774,7 @@ public struct GalleryFilmstripView: View {
                             .contentShape(Capsule())
                         }
                         .buttonStyle(CharkleTactileButtonStyle())
-                        .help("全屏沉浸预览 (Space)")
+                        .help("快速预览")
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
@@ -801,7 +828,7 @@ public struct GalleryFilmstripView: View {
                     } label: {
                         HStack(spacing: 4) {
                             CharkleIcon("quicklook", style: .duotone, size: 13.5)
-                            Text("沉浸预览")
+                            Text("快速预览")
                                 .font(CharkleTheme.text(.caption, weight: .medium))
                         }
                         .padding(.horizontal, 9)
@@ -859,43 +886,35 @@ public struct GalleryFilmstripView: View {
     @ViewBuilder
     private func assetContextMenu(for item: AssetRecord) -> some View {
         let targetIDs = effectiveTargetIDs(for: item)
-        let countSuffix = targetIDs.count > 1 ? " (\(targetIDs.count) 项)" : ""
+        let isMulti = targetIDs.count > 1
 
+        // 1. Primary Viewing Group
         if item.isExternalWebLink {
             Button {
                 onOpenQuickLook(item)
             } label: {
-                Label("在默认浏览器中打开", systemImage: "safari")
+                Label("在浏览器中打开", systemImage: "safari")
             }
         } else {
             Button {
                 onOpenQuickLook(item)
             } label: {
-                Label("沉浸预览", systemImage: "eye")
+                Label("快速预览", systemImage: "eye")
             }
 
-            if let urlStr = item.sourceURL, let webURL = URL(string: urlStr) {
+            if let rawURL = item.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawURL.isEmpty,
+               let webURL = URL(string: rawURL),
+               webURL.scheme != nil {
                 Button {
-                    NSWorkspace.shared.open(webURL)
+                    if let onOpenSourceURL {
+                        onOpenSourceURL(webURL)
+                    } else {
+                        NSWorkspace.shared.open(webURL)
+                    }
                 } label: {
                     Label("打开来源网页", systemImage: "safari")
                 }
-            }
-        }
-
-        Divider()
-
-        Button {
-            onCopyAssets(targetIDs)
-        } label: {
-            Label("拷贝\(countSuffix)", systemImage: "doc.on.doc")
-        }
-
-        if !item.isTrashed {
-            Button {
-                onCutAssets(targetIDs)
-            } label: {
-                Label("剪切\(countSuffix)", systemImage: "scissors")
             }
         }
 
@@ -905,28 +924,45 @@ public struct GalleryFilmstripView: View {
             Label("在访达中显示", systemImage: "folder")
         }
 
-        Divider()
+        // 2. Trashed vs Active Operations
+        if item.isTrashed {
+            Divider()
 
-        if !item.isTrashed {
-            if let activeID = activeMoodboardID ?? boards.first?.id {
-                Button {
-                    onAddToMoodboard(targetIDs, activeID)
-                } label: {
-                    Label("加入活跃情绪板\(countSuffix)", systemImage: "rectangle.stack.badge.plus")
-                }
+            Button {
+                onRestoreAssets(targetIDs)
+            } label: {
+                Label(
+                    isMulti ? "放回原处（\(targetIDs.count) 项）" : "放回原处",
+                    systemImage: "arrow.uturn.backward"
+                )
             }
 
-            if !boards.isEmpty {
-                Menu {
-                    ForEach(boards) { board in
-                        Button(board.title) {
-                            onAddToMoodboard(targetIDs, board.id)
-                        }
-                    }
-                } label: {
-                    Label("加入指定情绪板", systemImage: "rectangle.3.group")
-                }
+            Button(role: .destructive) {
+                onPermanentlyDeleteAssets(targetIDs)
+            } label: {
+                Label(
+                    isMulti ? "彻底删除（\(targetIDs.count) 项）…" : "彻底删除…",
+                    systemImage: "trash.slash"
+                )
             }
+        } else {
+            // Clipboard Group
+            Divider()
+
+            Button {
+                onCopyAssets(targetIDs)
+            } label: {
+                Label(isMulti ? "拷贝 \(targetIDs.count) 项" : "拷贝", systemImage: "doc.on.doc")
+            }
+
+            Button {
+                onCutAssets(targetIDs)
+            } label: {
+                Label(isMulti ? "剪切 \(targetIDs.count) 项" : "剪切", systemImage: "scissors")
+            }
+
+            // Organization & Actions Group
+            Divider()
 
             Menu {
                 CharkleHierarchicalFolderMenuContent(
@@ -939,22 +975,144 @@ public struct GalleryFilmstripView: View {
                     onMoveToFolder(targetIDs, folderID)
                 }
             } label: {
-                Label("移动到文件夹\(countSuffix)", systemImage: "folder.badge.plus")
+                Label("移动到", systemImage: "folder.badge.plus")
             }
 
-            Button {
-                onTogglePinOffline(targetIDs, !item.pinnedOffline)
+            Menu {
+                let activeBoard = activeMoodboardID.flatMap { activeID in
+                    boards.first(where: { $0.id == activeID })
+                }
+                let otherBoards = boards.filter { $0.id != activeBoard?.id }
+                if let activeBoard {
+                    Button {
+                        onAddToMoodboard(targetIDs, activeBoard.id)
+                    } label: {
+                        Label(activeBoard.title, systemImage: "star.fill")
+                    }
+                }
+                ForEach(otherBoards) { board in
+                    Button(board.title) {
+                        onAddToMoodboard(targetIDs, board.id)
+                    }
+                }
+                if !boards.isEmpty {
+                    Divider()
+                }
+                Button {
+                    if let onCreateMoodboardWithAssets {
+                        onCreateMoodboardWithAssets(targetIDs)
+                    } else {
+                        onAddToMoodboard(targetIDs, nil)
+                    }
+                } label: {
+                    Label("新建情绪板…", systemImage: "plus")
+                }
             } label: {
-                Label(
-                    item.pinnedOffline ? "取消始终保留在本地\(countSuffix)" : "始终保留在本地\(countSuffix)",
-                    systemImage: item.pinnedOffline ? "icloud" : "arrow.down.circle"
-                )
+                Label("加入情绪板", systemImage: "rectangle.3.group")
             }
 
-            Button {
-                onRetagAssets(targetIDs)
+            if targetIDs.count >= 2, let onMergeIntoVersionStack {
+                Menu {
+                    Button {
+                        onMergeIntoVersionStack(targetIDs, item.id)
+                    } label: {
+                        Label("合并版本（\(targetIDs.count) 项）", systemImage: "square.stack.3d.up")
+                    }
+                } label: {
+                    Label("版本", systemImage: "square.stack.3d.up")
+                }
+            } else if targetIDs.count == 1,
+                      let stack = item.richMetadata?.versionStack,
+                      (onOpenVersionDiff != nil || onSetPrimaryVersion != nil || onUnstackVersion != nil) {
+                Menu {
+                    if let onOpenVersionDiff {
+                        Button {
+                            onOpenVersionDiff(item)
+                        } label: {
+                            Label("对比差异", systemImage: "arrow.left.arrow.right")
+                        }
+                    }
+                    if let onSetPrimaryVersion {
+                        if stack.isPinnedPrimary {
+                            Button {} label: {
+                                Label("设为主版本", systemImage: "checkmark")
+                            }
+                            .disabled(true)
+                        } else {
+                            Button {
+                                onSetPrimaryVersion(item.id)
+                            } label: {
+                                Label("设为主版本", systemImage: "pin")
+                            }
+                        }
+                    }
+                    if let onUnstackVersion {
+                        Button {
+                            onUnstackVersion(item.id)
+                        } label: {
+                            Label("拆分为独立素材", systemImage: "rectangle.portrait.and.arrow.right")
+                        }
+                    }
+                } label: {
+                    Label("版本", systemImage: "square.stack.3d.up")
+                }
+            }
+
+            Menu {
+                Button {
+                    onRetagAssets(targetIDs)
+                } label: {
+                    Label(
+                        isMulti ? "AI 重新打标（\(targetIDs.count) 项）" : "AI 重新打标",
+                        systemImage: "sparkles"
+                    )
+                }
+
+                if let rawHex = item.dominantColors.first?.hex.uppercased(), !rawHex.isEmpty {
+                    let displayHex = rawHex.hasPrefix("#") ? rawHex : "#\(rawHex)"
+                    Button {
+                        if let onCopyColorHex {
+                            onCopyColorHex(displayHex)
+                        } else {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(displayHex, forType: .string)
+                        }
+                    } label: {
+                        Label("复制主色 \(displayHex)", systemImage: "paintpalette")
+                    }
+                }
+
+                Button {
+                    onTogglePinOffline(targetIDs, !item.pinnedOffline)
+                } label: {
+                    Label(
+                        item.pinnedOffline ? "取消保留在本地" : "保留在本地",
+                        systemImage: item.pinnedOffline ? "icloud" : "arrow.down.circle"
+                    )
+                }
+
+                if onOpenInPureRef != nil || onExportToPureRef != nil {
+                    Menu {
+                        if let onOpenInPureRef {
+                            Button {
+                                onOpenInPureRef(targetIDs)
+                            } label: {
+                                Label("在 PureRef 中打开", systemImage: "arrow.up.forward.app")
+                            }
+                        }
+                        if let onExportToPureRef {
+                            Button {
+                                onExportToPureRef(targetIDs)
+                            } label: {
+                                Label("导出为 .pur…", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                    } label: {
+                        Label("发送到 PureRef", systemImage: "square.grid.2x2")
+                    }
+                }
             } label: {
-                Label("AI 重新打标\(countSuffix)", systemImage: "sparkles")
+                Label("更多操作", systemImage: "ellipsis.circle")
             }
 
             Divider()
@@ -962,19 +1120,10 @@ public struct GalleryFilmstripView: View {
             Button(role: .destructive) {
                 onTrashAssets(targetIDs)
             } label: {
-                Label("移至废纸篓\(countSuffix)", systemImage: "trash")
-            }
-        } else {
-            Button {
-                onRestoreAssets(targetIDs)
-            } label: {
-                Label("放回原处\(countSuffix)", systemImage: "arrow.uturn.backward")
-            }
-
-            Button(role: .destructive) {
-                onPermanentlyDeleteAssets(targetIDs)
-            } label: {
-                Label("彻底删除\(countSuffix)", systemImage: "trash.slash")
+                Label(
+                    isMulti ? "移至废纸篓（\(targetIDs.count) 项）" : "移至废纸篓",
+                    systemImage: "trash"
+                )
             }
         }
     }

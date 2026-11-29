@@ -135,10 +135,18 @@ public struct BoardPaletteHeaderStrip: View {
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
-                        Button("复制 HEX \(hex)") { onCopyHex(hex) }
-                        Button("以此色筛选素材库") { onSearchColor(hex) }
+                        Button {
+                            onCopyHex(hex)
+                        } label: {
+                            Label("复制 \(hex)", systemImage: "doc.on.doc")
+                        }
+                        Button {
+                            onSearchColor(hex)
+                        } label: {
+                            Label("按此色筛选", systemImage: "line.3.horizontal.decrease.circle")
+                        }
                     }
-                    .help("点击复制 \(hex)，右键以此色检索素材库")
+                    .help("复制 \(hex)")
                 }
             }
             .padding(.horizontal, 12)
@@ -265,7 +273,7 @@ struct BoardAssetNodeView: View {
                                 )
                             }
                             .buttonStyle(.plain)
-                            .help("切换 2× 跨列主图权重")
+                            .help("主图 2× 权重")
                         }
 
                         Spacer(minLength: 4)
@@ -274,7 +282,7 @@ struct BoardAssetNodeView: View {
                             HStack(spacing: 3) {
                                 Image(systemName: "arrow.triangle.2.circlepath")
                                     .font(.system(size: 9.5, weight: .semibold))
-                                Text("换一张")
+                                Text("替换")
                                     .font(CanvasSurface.text(.caption, weight: .semibold))
                             }
                             .foregroundStyle(.white)
@@ -286,7 +294,7 @@ struct BoardAssetNodeView: View {
                             )
                         }
                         .buttonStyle(.plain)
-                        .help("打开右侧候选池原地替换这张图")
+                        .help("替换素材")
                     }
                     .padding(badgeInset)
 
@@ -314,7 +322,7 @@ struct BoardAssetNodeView: View {
                                 .background(Color.black.opacity(0.58), in: RoundedRectangle(cornerRadius: innerBadgeRadius, style: .continuous))
                             }
                             .buttonStyle(.plain)
-                            .help("点击还原完整画面（非破坏性裁切）")
+                            .help("还原完整画面")
                         }
                         Spacer()
                         if asset != nil {
@@ -326,7 +334,7 @@ struct BoardAssetNodeView: View {
                                     .background(Color.black.opacity(0.54), in: RoundedRectangle(cornerRadius: innerBadgeRadius, style: .continuous))
                             }
                             .buttonStyle(.plain)
-                            .help(asset?.isExternalWebLink == true ? "在默认浏览器中打开 (Space)" : "快速预览 (Space)")
+                            .help(asset?.isExternalWebLink == true ? "在浏览器中打开" : "快速预览")
                         }
                     }
                     .padding(badgeInset)
@@ -363,8 +371,15 @@ struct BoardAssetNodeView: View {
             }
         }
         .contextMenu {
-            if asset != nil {
-                Button(asset?.isExternalWebLink == true ? "在默认浏览器中打开 (Space)" : "快速预览 (Space)") { onOpenQuickLook() }
+            if let asset {
+                Button {
+                    onOpenQuickLook()
+                } label: {
+                    Label(
+                        asset.isExternalWebLink ? "在浏览器中打开" : "快速预览",
+                        systemImage: asset.isExternalWebLink ? "safari" : "eye"
+                    )
+                }
                 Button {
                     onRevealInLibrary()
                 } label: {
@@ -375,35 +390,42 @@ struct BoardAssetNodeView: View {
                 } label: {
                     Label("在访达中显示", systemImage: "folder")
                 }
+                Divider()
             }
-            Button("从候选池换一张…") { onTriggerSwap() }
+
+            Button {
+                onTriggerSwap()
+            } label: {
+                Label("替换素材…", systemImage: "arrow.triangle.2.circlepath")
+            }
+
             if asset != nil {
                 Menu {
                     Button {
                         onSmartFocusSubject()
                     } label: {
-                        Label("聚焦画面主体", systemImage: "viewfinder")
+                        Label("聚焦主体", systemImage: "viewfinder")
                     }
                     Button {
                         onSemanticCropPrompt()
                     } label: {
-                        Label("一句话语义裁切…", systemImage: "text.viewfinder")
+                        Label("语义裁切…", systemImage: "text.viewfinder")
                     }
                     Button {
                         onVisualMatchCrop()
                     } label: {
-                        Label("以图找局部（按参考图裁切）…", systemImage: "photo.on.rectangle.angled")
+                        Label("按参考图裁切…", systemImage: "photo.on.rectangle.angled")
                     }
                     Button {
                         onCleanContentCrop()
                     } label: {
-                        Label("自动去噪裁净", systemImage: "crop")
+                        Label("自动裁净", systemImage: "crop")
                     }
                     Divider()
                     Button {
                         onPinpointAnnotate()
                     } label: {
-                        Label("指物批注（定位 + 箭头便签）…", systemImage: "scope")
+                        Label("指向批注…", systemImage: "scope")
                     }
                     if let crop, crop != .full {
                         Divider()
@@ -417,7 +439,52 @@ struct BoardAssetNodeView: View {
                     Label("智能取景与标注", systemImage: "viewfinder.circle")
                 }
             }
+
+            Menu {
+                Button {
+                    onRotateBy(90)
+                } label: {
+                    Label("顺时针旋转 90°", systemImage: "rotate.right")
+                }
+                Button {
+                    onRotateBy(-90)
+                } label: {
+                    Label("逆时针旋转 90°", systemImage: "rotate.left")
+                }
+                if abs(node.rotationDegrees) > 0.1 {
+                    Button {
+                        onResetRotation()
+                    } label: {
+                        Label("重置角度", systemImage: "arrow.counterclockwise")
+                    }
+                }
+                Divider()
+                Button {
+                    onFlipHorizontal()
+                } label: {
+                    Label(
+                        "水平翻转",
+                        systemImage: node.flipHorizontal
+                            ? "checkmark"
+                            : "arrow.left.and.right.righttriangle.left.righttriangle.right"
+                    )
+                }
+                Button {
+                    onFlipVertical()
+                } label: {
+                    Label(
+                        "垂直翻转",
+                        systemImage: node.flipVertical
+                            ? "checkmark"
+                            : "arrow.up.and.down.righttriangle.up.righttriangle.down"
+                    )
+                }
+            } label: {
+                Label("变换", systemImage: "rotate.right")
+            }
+
             Divider()
+
             if asset != nil {
                 Button {
                     onCopy()
@@ -433,21 +500,29 @@ struct BoardAssetNodeView: View {
             Button {
                 onPaste()
             } label: {
-                Label("粘贴到情绪板", systemImage: "doc.on.clipboard")
+                Label("粘贴", systemImage: "doc.on.clipboard")
             }
+
             Divider()
-            Button("顺时针旋转 90° (R)") { onRotateBy(90) }
-            Button("逆时针旋转 90° (⇧R)") { onRotateBy(-90) }
-            if abs(node.rotationDegrees) > 0.1 {
-                Button("重置旋转角度 (0°)") { onResetRotation() }
+
+            Button {
+                onToggleHero()
+            } label: {
+                Label("主图 2× 权重", systemImage: weight >= 2 ? "checkmark" : "star")
             }
-            Button(node.flipHorizontal ? "取消水平翻转 (⇧H)" : "水平翻转 (⇧H)") { onFlipHorizontal() }
-            Button(node.flipVertical ? "取消上下翻转 (⇧V)" : "上下翻转 (⇧V)") { onFlipVertical() }
+            Button {
+                onToggleLock()
+            } label: {
+                Label(node.isLocked ? "解锁位置" : "锁定位置", systemImage: node.isLocked ? "lock.open" : "lock")
+            }
+
             Divider()
-            Button(weight >= 2 ? "取消主图 2× 权重" : "设为主图 2× 权重") { onToggleHero() }
-            Button(node.isLocked ? "解锁位置" : "锁定位置") { onToggleLock() }
-            Divider()
-            Button("从情绪板移除", role: .destructive) { onDelete() }
+
+            Button(role: .destructive) {
+                onDelete()
+            } label: {
+                Label("从情绪板移除", systemImage: "trash")
+            }
         }
     }
 }
@@ -520,7 +595,7 @@ struct BoardNoteNodeView: View {
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                TextField("标题 / 氛围词", text: $draftTitle)
+                TextField("标题", text: $draftTitle)
                     .textFieldStyle(.plain)
                     .focused($focusedField, equals: .title)
                     .font(.system(size: max(13, fontSize), weight: .semibold))
@@ -637,25 +712,43 @@ struct BoardNoteNodeView: View {
             }
         }
         .contextMenu {
-            Menu("便签主题") {
+            Menu {
                 ForEach(NoteStyle.allCases, id: \.self) { s in
-                    Button(NoteStylePalette.label(for: s)) {
+                    Button {
                         commitStyleChange(style: s, fontSize: fontSize)
+                    } label: {
+                        if s == style {
+                            Label(NoteStylePalette.label(for: s), systemImage: "checkmark")
+                        } else {
+                            Text(NoteStylePalette.label(for: s))
+                        }
                     }
                 }
+            } label: {
+                Label("主题", systemImage: "paintpalette")
             }
-            Menu("字号") {
+            Menu {
                 ForEach([12.0, 14.0, 16.0, 20.0], id: \.self) { size in
-                    Button("\(Int(size)) pt") {
+                    Button {
                         commitStyleChange(style: style, fontSize: size)
+                    } label: {
+                        if abs(fontSize - size) < 0.5 {
+                            Label("\(Int(size)) pt", systemImage: "checkmark")
+                        } else {
+                            Text("\(Int(size)) pt")
+                        }
                     }
                 }
+            } label: {
+                Label("字号", systemImage: "textformat.size")
             }
             Divider()
-            Button("删除便签", role: .destructive) {
+            Button(role: .destructive) {
                 commitTask?.cancel()
                 commitTask = nil
                 onDelete()
+            } label: {
+                Label("删除便签", systemImage: "trash")
             }
         }
     }
@@ -750,7 +843,7 @@ struct BoardGroupFrameView: View {
                                 HStack(spacing: 3) {
                                     Image(systemName: "rectangle.3.group")
                                         .font(.system(size: 9.5, weight: .semibold))
-                                    Text("自适应排布")
+                                    Text("整理")
                                         .font(CanvasSurface.text(.caption, weight: .semibold))
                                 }
                                 .foregroundStyle(accent)
@@ -759,7 +852,7 @@ struct BoardGroupFrameView: View {
                                 .background(accent.opacity(0.14), in: Capsule(style: .continuous))
                             }
                             .buttonStyle(.plain)
-                            .help("按当前框尺寸实时缩放并重排框内所有素材")
+                            .help("整理框内素材")
                         }
 
                         HStack(spacing: 4) {
@@ -831,20 +924,31 @@ struct BoardGroupFrameView: View {
                 Button {
                     onReflowInside()
                 } label: {
-                    Label("自适应缩放排布框内素材", systemImage: "rectangle.3.group")
+                    Label("整理框内素材", systemImage: "rectangle.3.group")
                 }
-                Divider()
             }
-            Menu("分组色标") {
+            Menu {
                 ForEach(GroupTint.allCases, id: \.self) { t in
-                    Button(GroupTintPalette.label(for: t)) { commitTintChange(t) }
+                    Button {
+                        commitTintChange(t)
+                    } label: {
+                        if t == tint {
+                            Label(GroupTintPalette.label(for: t), systemImage: "checkmark")
+                        } else {
+                            Text(GroupTintPalette.label(for: t))
+                        }
+                    }
                 }
+            } label: {
+                Label("分组颜色", systemImage: "paintpalette")
             }
             Divider()
-            Button("删除分组框（保留内部元素）", role: .destructive) {
+            Button(role: .destructive) {
                 commitTask?.cancel()
                 commitTask = nil
                 onDelete()
+            } label: {
+                Label("解散分组框", systemImage: "trash")
             }
         }
     }
@@ -885,14 +989,34 @@ struct BoardPaletteStripNodeView: View {
                 }
                 .buttonStyle(.plain)
                 .contextMenu {
-                    Button("复制 \(hex)") { onCopyHex(hex) }
-                    Button("以此色筛选素材库") { onSearchColor(hex) }
+                    Button {
+                        onCopyHex(hex)
+                    } label: {
+                        Label("复制 \(hex)", systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        onSearchColor(hex)
+                    } label: {
+                        Label("按此色筛选", systemImage: "line.3.horizontal.decrease.circle")
+                    }
                     Divider()
-                    Button(autoSync ? "关闭自动同步板内色板" : "开启自动同步板内色板") { onToggleAutoSync() }
+                    Button {
+                        onToggleAutoSync()
+                    } label: {
+                        if autoSync {
+                            Label("自动同步画板配色", systemImage: "checkmark")
+                        } else {
+                            Text("自动同步画板配色")
+                        }
+                    }
                     Divider()
-                    Button("移除色卡条", role: .destructive) { onDelete() }
+                    Button(role: .destructive) {
+                        onDelete()
+                    } label: {
+                        Label("移除色卡条", systemImage: "trash")
+                    }
                 }
-                .help("点击复制 \(hex)")
+                .help("复制 \(hex)")
             }
         }
         .clipShape(shape)
@@ -904,9 +1028,21 @@ struct BoardPaletteStripNodeView: View {
         )
         .shadow(color: Color.black.opacity(0.08), radius: 8, y: 3)
         .contextMenu {
-            Button(autoSync ? "关闭自动同步板内色板" : "开启自动同步板内色板") { onToggleAutoSync() }
+            Button {
+                onToggleAutoSync()
+            } label: {
+                if autoSync {
+                    Label("自动同步画板配色", systemImage: "checkmark")
+                } else {
+                    Text("自动同步画板配色")
+                }
+            }
             Divider()
-            Button("移除色卡条", role: .destructive) { onDelete() }
+            Button(role: .destructive) {
+                onDelete()
+            } label: {
+                Label("移除色卡条", systemImage: "trash")
+            }
         }
     }
 }

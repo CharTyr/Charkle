@@ -7,7 +7,12 @@ import SwiftUI
 /// and Assets (zh/en/pinyin) with full keyboard navigation (`↑` / `↓` / `Return` / `Esc`).
 public struct JumpAnywhereView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.charkleAccentSource) private var accentSource
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var activeAccent: Color {
+        CharkleTheme.accent(for: colorScheme, source: accentSource)
+    }
 
     public let coordinator: AppCoordinatorStore
     public let library: LibraryStore
@@ -26,11 +31,21 @@ public struct JumpAnywhereView: View {
 
         public var title: String {
             switch self {
-            case .newMoodboard: "快速生成情绪板…"
-            case .openInbox: "前往收件箱清理台"
-            case .smartDeduplicate: "智能去重（全媒体，保留最高质量）… (⌘⇧D)"
-            case .toggleNotch: "展开 / 收起刘海浮窗 (⌥⇧S)"
-            case .captureArea: "交互式区域截图 (⌥⇧A)"
+            case .newMoodboard: "新建情绪板"
+            case .openInbox: "打开收件箱"
+            case .smartDeduplicate: "智能去重"
+            case .toggleNotch: "刘海浮窗"
+            case .captureArea: "区域截图"
+            }
+        }
+
+        public var shortcutLabel: String? {
+            switch self {
+            case .newMoodboard: "⌘N"
+            case .openInbox: nil
+            case .smartDeduplicate: "⇧⌘D"
+            case .toggleNotch: "⌥⇧S"
+            case .captureArea: "⌥⇧A"
             }
         }
 
@@ -82,7 +97,7 @@ public struct JumpAnywhereView: View {
                 // Search Input Header
                 HStack(spacing: 10) {
                     CharkleIcon("search", style: .duotone, size: 17, color: .secondary)
-                    TextField("快速跳转情绪板、文件夹、标签或素材（支持拼音）…", text: $query)
+                    TextField("跳转或执行命令…", text: $query)
                         .textFieldStyle(.plain)
                         .font(CharkleTheme.text(.headline, weight: .regular))
                         .focused($isSearchFocused)
@@ -125,13 +140,26 @@ public struct JumpAnywhereView: View {
 
                                 ForEach(Array(QuickCommand.allCases.enumerated()), id: \.element.id) { idx, cmd in
                                     rowShell(isSelected: selectedIndex == idx) {
-                                        CharkleIcon(cmd.icon, style: .duotone, size: 15, color: selectedIndex == idx ? Color.accentColor : .secondary)
+                                        CharkleIcon(cmd.icon, style: .duotone, size: 15, color: selectedIndex == idx ? activeAccent : .secondary)
                                         Text(cmd.title)
                                             .font(CharkleTheme.text(.body, weight: .medium))
                                         Spacer()
-                                        Text("↵")
-                                            .font(CharkleTheme.text(.caption, design: .monospaced))
-                                            .foregroundStyle(.tertiary)
+                                        if let shortcut = cmd.shortcutLabel {
+                                            Text(shortcut)
+                                                .font(CharkleTheme.text(.caption, weight: .medium, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(
+                                                    Color.primary.opacity(0.06),
+                                                    in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.xs, style: .continuous)
+                                                )
+                                        }
+                                        if selectedIndex == idx {
+                                            Text("↵")
+                                                .font(CharkleTheme.text(.caption, design: .monospaced))
+                                                .foregroundStyle(.tertiary)
+                                        }
                                     }
                                     .id(idx)
                                     .onTapGesture {
@@ -142,20 +170,15 @@ public struct JumpAnywhereView: View {
                                     }
                                 }
                             } else if matches.isEmpty {
-                                VStack(spacing: 6) {
-                                    Text("未找到与「\(query)」匹配的内容")
-                                        .font(CharkleTheme.text(.body, weight: .medium))
-                                        .foregroundStyle(.secondary)
-                                    Text("试试搜索文件夹名、情绪板标题、标签或拼音首字母")
-                                        .font(CharkleTheme.text(.caption))
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 32)
+                                Text("无匹配结果")
+                                    .font(CharkleTheme.text(.body, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 32)
                             } else {
                                 ForEach(Array(matches.enumerated()), id: \.element.id) { idx, match in
                                     rowShell(isSelected: selectedIndex == idx) {
-                                        CharkleIcon(iconName(for: match.kind), style: .duotone, size: 15, color: selectedIndex == idx ? Color.accentColor : .secondary)
+                                        CharkleIcon(iconName(for: match.kind), style: .duotone, size: 15, color: selectedIndex == idx ? activeAccent : .secondary)
                                         VStack(alignment: .leading, spacing: 1) {
                                             Text(match.title)
                                                 .font(CharkleTheme.text(.body, weight: .medium))
@@ -173,21 +196,21 @@ public struct JumpAnywhereView: View {
                                                 HStack(spacing: 3) {
                                                     Image(systemName: "doc.on.doc")
                                                         .font(.system(size: 10, weight: .semibold))
-                                                    Text(selectedIndex == idx ? "拷贝文件 ⌘C" : "⌘C")
+                                                    Text(selectedIndex == idx ? "拷贝原文件 ⌘C" : "⌘C")
                                                         .font(CharkleTheme.text(.caption, weight: .medium))
                                                 }
-                                                .foregroundStyle(selectedIndex == idx ? Color.accentColor : .secondary)
+                                                .foregroundStyle(selectedIndex == idx ? activeAccent : .secondary)
                                                 .padding(.horizontal, 7)
                                                 .padding(.vertical, 2.5)
                                                 .background(
                                                     selectedIndex == idx
-                                                        ? Color.accentColor.opacity(0.14)
+                                                        ? activeAccent.opacity(0.14)
                                                         : Color.primary.opacity(0.05),
                                                     in: Capsule(style: .continuous)
                                                 )
                                             }
                                             .buttonStyle(.plain)
-                                            .help("直接将原文件（多版本素材默认取主版本）拷入剪贴板，切微信直接 ⌘V 发送")
+                                            .help("拷贝原文件 (⌘C)")
                                         }
                                         Text(kindLabel(for: match.kind))
                                             .font(CharkleTheme.text(.caption, weight: .medium))
@@ -288,7 +311,7 @@ public struct JumpAnywhereView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(
-            isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
+            isSelected ? activeAccent.opacity(0.14) : Color.clear,
             in: RoundedRectangle(
                 cornerRadius: CharkleTheme.Radius.concentricInner(
                     outer: CharkleTheme.Radius.popoverOuter,
@@ -352,7 +375,7 @@ public struct JumpAnywhereView: View {
     ) async -> Int {
         let count = await library.copyAssetsToPasteboard([assetID], preferStackPrimary: true)
         guard count > 0 else {
-            coordinator.showToast("尚未找到「\(fallbackTitle)」的本地原文件", icon: "exclamationmark.triangle", tone: .warning)
+            coordinator.showToast("未找到「\(fallbackTitle)」本地原文件", icon: "exclamationmark.triangle", tone: .warning)
             return 0
         }
         let siblings = library.versionStackSiblings(for: assetID)
@@ -364,7 +387,7 @@ public struct JumpAnywhereView: View {
             return " (主版 v\(vNum))"
         }()
         coordinator.showToast(
-            "已拷贝「\(displayTitle)\(suffix)」原文件实体，切微信直接 ⌘V 发送",
+            "已拷贝原文件「\(displayTitle)\(suffix)」",
             icon: "doc.on.doc.fill",
             tone: .success
         )

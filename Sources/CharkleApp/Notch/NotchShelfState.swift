@@ -35,11 +35,11 @@ public enum NotchShelfPresentationMode: String, CaseIterable, Hashable, Sendable
     public var settingsSubtitle: String {
         switch self {
         case .alwaysShowRecent:
-            "拖放、悬停或快捷键唤出时，均直接显示收集区与最近素材横条"
+            "始终展开最近素材"
         case .dropOnlyOnDrag:
-            "拖入文件或链接时仅弹出轻巧收集窗；无拖放悬停或快捷键唤出时完整展示最近素材"
+            "拖放精简，手动完整"
         case .alwaysDropOnlyUntilExpanded:
-            "常规触发默认只显示简洁收集窗，点击窗内「展开最近素材」后再展开浏览"
+            "仅收集窗，按需展开"
         }
     }
 }

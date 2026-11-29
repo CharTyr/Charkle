@@ -29,6 +29,18 @@ public struct GalleryRingView: View {
     public let onTrashAssets: ([UUID]) -> Void
     public let onRestoreAssets: ([UUID]) -> Void
     public let onFocusedAssetChanged: ((UUID?) -> Void)?
+    public let folderIconProvider: ((String?, Bool) -> NSImage)?
+    public let onOpenSourceURL: ((URL) -> Void)?
+    public let onCutAssets: (([UUID]) -> Void)?
+    public let onCreateMoodboardWithAssets: (([UUID]) -> Void)?
+    public let onCopyColorHex: ((String) -> Void)?
+    public let onRetagAssets: (([UUID]) -> Void)?
+    public let onPermanentlyDeleteAssets: (([UUID]) -> Void)?
+    public let onOpenInPureRef: (([UUID]) -> Void)?
+    public let onExportToPureRef: (([UUID]) -> Void)?
+    public let onOpenVersionDiff: ((AssetRecord) -> Void)?
+    public let onSetPrimaryVersion: ((UUID) -> Void)?
+    public let onUnstackVersion: ((UUID) -> Void)?
 
     @State private var params: RingGalleryParameters = .default
     @State private var isTuningPanelExpanded: Bool = false
@@ -75,7 +87,19 @@ public struct GalleryRingView: View {
         onTogglePinOffline: @escaping ([UUID], Bool) -> Void,
         onTrashAssets: @escaping ([UUID]) -> Void,
         onRestoreAssets: @escaping ([UUID]) -> Void,
-        onFocusedAssetChanged: ((UUID?) -> Void)? = nil
+        onFocusedAssetChanged: ((UUID?) -> Void)? = nil,
+        folderIconProvider: ((String?, Bool) -> NSImage)? = nil,
+        onOpenSourceURL: ((URL) -> Void)? = nil,
+        onCutAssets: (([UUID]) -> Void)? = nil,
+        onCreateMoodboardWithAssets: (([UUID]) -> Void)? = nil,
+        onCopyColorHex: ((String) -> Void)? = nil,
+        onRetagAssets: (([UUID]) -> Void)? = nil,
+        onPermanentlyDeleteAssets: (([UUID]) -> Void)? = nil,
+        onOpenInPureRef: (([UUID]) -> Void)? = nil,
+        onExportToPureRef: (([UUID]) -> Void)? = nil,
+        onOpenVersionDiff: ((AssetRecord) -> Void)? = nil,
+        onSetPrimaryVersion: ((UUID) -> Void)? = nil,
+        onUnstackVersion: ((UUID) -> Void)? = nil
     ) {
         self.assets = assets
         self.folders = folders
@@ -95,6 +119,18 @@ public struct GalleryRingView: View {
         self.onTrashAssets = onTrashAssets
         self.onRestoreAssets = onRestoreAssets
         self.onFocusedAssetChanged = onFocusedAssetChanged
+        self.folderIconProvider = folderIconProvider
+        self.onOpenSourceURL = onOpenSourceURL
+        self.onCutAssets = onCutAssets
+        self.onCreateMoodboardWithAssets = onCreateMoodboardWithAssets
+        self.onCopyColorHex = onCopyColorHex
+        self.onRetagAssets = onRetagAssets
+        self.onPermanentlyDeleteAssets = onPermanentlyDeleteAssets
+        self.onOpenInPureRef = onOpenInPureRef
+        self.onExportToPureRef = onExportToPureRef
+        self.onOpenVersionDiff = onOpenVersionDiff
+        self.onSetPrimaryVersion = onSetPrimaryVersion
+        self.onUnstackVersion = onUnstackVersion
     }
 
     public var body: some View {
@@ -203,7 +239,7 @@ public struct GalleryRingView: View {
                             .charkleLiquidGlass(.regular, in: Capsule(style: .continuous), interactive: true)
                         }
                         .buttonStyle(CharkleTactileButtonStyle())
-                        .help("调整环形透视、景深模糊、远端淡出与圆角参数")
+                        .help("视图参数")
                     }
                 }
                 .padding(.horizontal, 18)
@@ -261,7 +297,7 @@ public struct GalleryRingView: View {
             }
             .buttonStyle(CharkleTactileButtonStyle())
             .disabled(assets.count <= 1)
-            .help("上一张 (←)")
+            .help("上一张")
 
             VStack(spacing: 1) {
                 Text(asset.title)
@@ -289,7 +325,7 @@ public struct GalleryRingView: View {
             }
             .buttonStyle(CharkleTactileButtonStyle())
             .disabled(assets.count <= 1)
-            .help("下一张 (→)")
+            .help("下一张")
 
             Rectangle()
                 .fill(CharkleTheme.hairline(for: colorScheme))
@@ -307,7 +343,7 @@ public struct GalleryRingView: View {
                             .lineLimit(1)
                     } else {
                         CharkleIcon("quicklook", style: .duotone, size: 13)
-                        Text("沉浸预览")
+                        Text("快速预览")
                             .font(CharkleTheme.text(.caption, weight: .medium))
                             .lineLimit(1)
                     }
@@ -317,7 +353,7 @@ public struct GalleryRingView: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(CharkleTactileButtonStyle())
-            .help(asset.isExternalWebLink ? "在默认浏览器中打开 (Space)" : "全屏沉浸预览 (Space)")
+            .help(asset.isExternalWebLink ? "在浏览器中打开" : "快速预览")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -330,11 +366,11 @@ public struct GalleryRingView: View {
         let isModified = params != .default
         return VStack(alignment: .leading, spacing: 11) {
             HStack {
-                Text("环形画廊参数")
+                Text("视图参数")
                     .font(CharkleTheme.text(.caption, weight: .semibold))
                     .foregroundStyle(.primary)
                 Spacer()
-                Button("重置默认") {
+                Button("重置") {
                     params = .default
                 }
                 .font(CharkleTheme.text(.caption, weight: .medium))
@@ -428,81 +464,211 @@ public struct GalleryRingView: View {
 
     private func presentContextMenu(for asset: AssetRecord, in view: NSView, at point: NSPoint) {
         let menu = NSMenu()
-        let addAction: (String, String?, @escaping () -> Void) -> NSMenuItem = { title, symbol, handler in
+        let isDark = colorScheme == .dark
+        let targets = [asset.id]
+
+        let addActionImage: (String, NSImage?, @escaping () -> Void) -> NSMenuItem = { title, image, handler in
             let target = RingMenuActionTarget(handler: handler)
             let item = NSMenuItem(title: title, action: #selector(RingMenuActionTarget.invokeHandler), keyEquivalent: "")
             item.target = target
             item.representedObject = target
-            if let symbol {
-                item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            }
+            item.image = image
             return item
         }
-
-        if asset.isExternalWebLink {
-            menu.addItem(addAction("在默认浏览器中打开 (Space)", "safari") {
-                onOpenQuickLook(asset)
-            })
-        } else {
-            menu.addItem(addAction("沉浸预览 (Space)", "eye") {
-                onOpenQuickLook(asset)
-            })
+        let addAction: (String, String?, @escaping () -> Void) -> NSMenuItem = { title, symbol, handler in
+            let img = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+            return addActionImage(title, img, handler)
         }
-        menu.addItem(.separator())
 
-        if asset.isTrashed {
-            menu.addItem(addAction("放回原处", "arrow.uturn.backward") {
-                onRestoreAssets([asset.id])
+        // 1. Primary Viewing Group
+        if asset.isExternalWebLink {
+            menu.addItem(addAction("在浏览器中打开", "safari") {
+                onOpenQuickLook(asset)
             })
         } else {
-            // Add to Moodboard submenu
+            menu.addItem(addAction("快速预览", "eye") {
+                onOpenQuickLook(asset)
+            })
+            if let rawURL = asset.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawURL.isEmpty,
+               let webURL = URL(string: rawURL),
+               webURL.scheme != nil {
+                menu.addItem(addAction("打开来源网页", "safari") {
+                    if let onOpenSourceURL {
+                        onOpenSourceURL(webURL)
+                    } else {
+                        NSWorkspace.shared.open(webURL)
+                    }
+                })
+            }
+        }
+        menu.addItem(addAction("在访达中显示", "folder") {
+            onRevealInFinder(asset.id)
+        })
+
+        // 2. Trashed vs Active Operations
+        if asset.isTrashed {
+            menu.addItem(.separator())
+            menu.addItem(addAction("放回原处", "arrow.uturn.backward") {
+                onRestoreAssets(targets)
+            })
+            if let onPermanentlyDeleteAssets {
+                menu.addItem(addAction("彻底删除…", "trash.slash") {
+                    onPermanentlyDeleteAssets(targets)
+                })
+            }
+        } else {
+            // Clipboard Group
+            menu.addItem(.separator())
+            menu.addItem(addAction("拷贝", "doc.on.doc") {
+                onCopyAssets(targets)
+            })
+            if let onCutAssets {
+                menu.addItem(addAction("剪切", "scissors") {
+                    onCutAssets(targets)
+                })
+            }
+
+            // Organization & Actions Group
+            menu.addItem(.separator())
+
+            // 移动到 ▸
+            let folderItem = NSMenuItem(title: "移动到", action: nil, keyEquivalent: "")
+            folderItem.image = NSImage(systemSymbolName: "folder.badge.plus", accessibilityDescription: nil)
+            let folderSub = NSMenu()
+            CharkleAppKitFolderMenuBuilder.populate(
+                folderSub,
+                folders: folders,
+                currentFolderID: asset.folderID,
+                highlightCurrent: true,
+                isDark: isDark,
+                iconProvider: folderIconProvider,
+                makeActionItem: addActionImage,
+                onSelectFolder: { folderID in
+                    onMoveToFolder(targets, folderID)
+                }
+            )
+            folderItem.submenu = folderSub
+            menu.addItem(folderItem)
+
+            // 加入情绪板 ▸
             let boardItem = NSMenuItem(title: "加入情绪板", action: nil, keyEquivalent: "")
             boardItem.image = NSImage(systemSymbolName: "rectangle.3.group", accessibilityDescription: nil)
             let boardSub = NSMenu()
-            for board in boards {
-                boardSub.addItem(addAction(board.title, nil) {
-                    onAddToMoodboard([asset.id], board.id)
+            let activeBoard = activeMoodboardID.flatMap { activeID in
+                boards.first(where: { $0.id == activeID })
+            }
+            let otherBoards = boards.filter { $0.id != activeBoard?.id }
+            if let activeBoard {
+                boardSub.addItem(addAction(activeBoard.title, "star.fill") {
+                    onAddToMoodboard(targets, activeBoard.id)
                 })
             }
-            if !boards.isEmpty { boardSub.addItem(.separator()) }
-            boardSub.addItem(addAction("用此素材创建新情绪板…", "sparkles") {
-                onAddToMoodboard([asset.id], nil)
+            for board in otherBoards {
+                boardSub.addItem(addAction(board.title, nil) {
+                    onAddToMoodboard(targets, board.id)
+                })
+            }
+            if !boards.isEmpty {
+                boardSub.addItem(.separator())
+            }
+            boardSub.addItem(addAction("新建情绪板…", "plus") {
+                if let onCreateMoodboardWithAssets {
+                    onCreateMoodboardWithAssets(targets)
+                } else {
+                    onAddToMoodboard(targets, nil)
+                }
             })
             boardItem.submenu = boardSub
             menu.addItem(boardItem)
 
-            // Move to Folder submenu
-            let folderItem = NSMenuItem(title: "移动到文件夹", action: nil, keyEquivalent: "")
-            folderItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
-            let folderSub = NSMenu()
-            folderSub.addItem(addAction("收件箱", "tray") {
-                onMoveToFolder([asset.id], nil)
-            })
-            if !folders.isEmpty {
-                folderSub.addItem(.separator())
-                for node in FolderHierarchyNode.flattened(from: folders) {
-                    let prefix = node.depth > 0 ? String(repeating: "  ", count: node.depth) + "↳ " : ""
-                    folderSub.addItem(addAction("\(prefix)\(node.folder.name)", nil) {
-                        onMoveToFolder([asset.id], node.folder.id)
+            // 版本 ▸ (only when asset is in a version stack and callbacks are available)
+            if let stack = asset.richMetadata?.versionStack,
+               (onOpenVersionDiff != nil || onSetPrimaryVersion != nil || onUnstackVersion != nil) {
+                let versionItem = NSMenuItem(title: "版本", action: nil, keyEquivalent: "")
+                versionItem.image = NSImage(systemSymbolName: "square.stack.3d.up", accessibilityDescription: nil)
+                let versionSub = NSMenu()
+                if let onOpenVersionDiff {
+                    versionSub.addItem(addAction("对比差异", "arrow.left.arrow.right") {
+                        onOpenVersionDiff(asset)
                     })
                 }
+                if let onSetPrimaryVersion {
+                    if stack.isPinnedPrimary {
+                        let primaryItem = NSMenuItem(title: "设为主版本", action: nil, keyEquivalent: "")
+                        primaryItem.state = .on
+                        primaryItem.isEnabled = false
+                        versionSub.addItem(primaryItem)
+                    } else {
+                        versionSub.addItem(addAction("设为主版本", "pin") {
+                            onSetPrimaryVersion(asset.id)
+                        })
+                    }
+                }
+                if let onUnstackVersion {
+                    versionSub.addItem(addAction("拆分为独立素材", "rectangle.portrait.and.arrow.right") {
+                        onUnstackVersion(asset.id)
+                    })
+                }
+                versionItem.submenu = versionSub
+                menu.addItem(versionItem)
             }
-            folderItem.submenu = folderSub
-            menu.addItem(folderItem)
 
-            menu.addItem(.separator())
-            menu.addItem(addAction("拷贝素材", "doc.on.doc") {
-                onCopyAssets([asset.id])
+            // 更多操作 ▸
+            let moreItem = NSMenuItem(title: "更多操作", action: nil, keyEquivalent: "")
+            moreItem.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: nil)
+            let moreSub = NSMenu()
+
+            if let onRetagAssets {
+                moreSub.addItem(addAction("AI 重新打标", "sparkles") {
+                    onRetagAssets(targets)
+                })
+            }
+
+            if let rawHex = asset.dominantColors.first?.hex.uppercased(), !rawHex.isEmpty {
+                let displayHex = rawHex.hasPrefix("#") ? rawHex : "#\(rawHex)"
+                moreSub.addItem(addAction("复制主色 \(displayHex)", "paintpalette") {
+                    if let onCopyColorHex {
+                        onCopyColorHex(displayHex)
+                    } else {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(displayHex, forType: .string)
+                    }
+                })
+            }
+
+            moreSub.addItem(addAction(
+                asset.pinnedOffline ? "取消保留在本地" : "保留在本地",
+                asset.pinnedOffline ? "icloud" : "arrow.down.circle"
+            ) {
+                onTogglePinOffline(targets, !asset.pinnedOffline)
             })
-            menu.addItem(addAction("在访达中显示", "folder") {
-                onRevealInFinder(asset.id)
-            })
-            menu.addItem(addAction(asset.pinnedOffline ? "取消始终保留在本地" : "始终保留在本地", asset.pinnedOffline ? "icloud" : "arrow.down.circle") {
-                onTogglePinOffline([asset.id], !asset.pinnedOffline)
-            })
+
+            if onOpenInPureRef != nil || onExportToPureRef != nil {
+                let pureRefItem = NSMenuItem(title: "发送到 PureRef", action: nil, keyEquivalent: "")
+                pureRefItem.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil)
+                let pureRefSub = NSMenu()
+                if let onOpenInPureRef {
+                    pureRefSub.addItem(addAction("在 PureRef 中打开", "arrow.up.forward.app") {
+                        onOpenInPureRef(targets)
+                    })
+                }
+                if let onExportToPureRef {
+                    pureRefSub.addItem(addAction("导出为 .pur…", "square.and.arrow.up") {
+                        onExportToPureRef(targets)
+                    })
+                }
+                pureRefItem.submenu = pureRefSub
+                moreSub.addItem(pureRefItem)
+            }
+
+            moreItem.submenu = moreSub
+            menu.addItem(moreItem)
+
+            // Destructive Group
             menu.addItem(.separator())
             menu.addItem(addAction("移至废纸篓", "trash") {
-                onTrashAssets([asset.id])
+                onTrashAssets(targets)
             })
         }
 

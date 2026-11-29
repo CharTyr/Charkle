@@ -130,7 +130,7 @@ struct InboxDeleteUIRegressionTests {
         // 2. MainWindowView: window-wide Delete + Inbox Triage Bar trailing Trash button + Undo helper
         #expect(mainWindow.contains("trashGalleryAssetsWithUndo("))
         #expect(mainWindow.contains("trashQuickLookAssetWithUndo("))
-        #expect(mainWindow.contains("将当前选中或首项移至废纸篓 (Delete)"))
+        #expect(mainWindow.contains("移至废纸篓 (⌫)"))
 
         // 3. InspectorView: single-asset Quick Actions 4th subtle segment Delete button
         #expect(inspector.contains("Label(\"删除\", systemImage: \"trash\")"))

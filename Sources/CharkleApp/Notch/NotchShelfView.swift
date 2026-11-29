@@ -311,7 +311,7 @@ public struct NotchShelfView: View {
                             .background(Color.white.opacity(shelfState.isPinnedOpen ? 0.16 : 0.08), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help(shelfState.isPinnedOpen ? "取消固定展开" : "固定展开托盘")
+                    .help(shelfState.isPinnedOpen ? "取消固定" : "固定展开")
 
                     Button(action: onOpenMainWindow) {
                         Image(systemName: "arrow.up.right.square")
@@ -321,7 +321,7 @@ public struct NotchShelfView: View {
                             .background(Color.white.opacity(0.08), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("打开 Charkle 主窗口")
+                    .help("打开主窗口")
 
                     Button(action: onClose) {
                         Image(systemName: "xmark")
@@ -331,7 +331,7 @@ public struct NotchShelfView: View {
                             .background(Color.white.opacity(0.10), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("收起刘海收纳栏")
+                    .help("收起")
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
@@ -416,11 +416,6 @@ public struct NotchShelfView: View {
                             .padding(.vertical, 3.5)
                             .background(Color.white.opacity(0.14), in: Capsule(style: .continuous))
 
-                        Text("最近保存与查看，可拖入其他应用、情绪板或文件夹")
-                            .font(CharkleTheme.text(.caption))
-                            .foregroundStyle(.white.opacity(0.48))
-                            .lineLimit(1)
-
                         Spacer()
 
                         Button {
@@ -439,14 +434,14 @@ public struct NotchShelfView: View {
                             .background(Color.white.opacity(0.08), in: Capsule(style: .continuous))
                         }
                         .buttonStyle(.plain)
-                        .help("收起最近素材，仅保留简洁收集窗")
+                        .help("仅保留收集窗")
 
                         if shelfState.isMinimalCaptureOnly {
                             Button {
                                 onOpenMainWindow()
                             } label: {
                                 HStack(spacing: 4) {
-                                    Text("恢复主窗看全部")
+                                    Text("打开主窗")
                                         .font(CharkleTheme.text(.caption, weight: .semibold))
                                         .lineLimit(1)
                                     Image(systemName: "arrow.up.forward.app")
@@ -458,7 +453,7 @@ public struct NotchShelfView: View {
                                 .background(Color.white.opacity(0.09), in: Capsule(style: .continuous))
                             }
                             .buttonStyle(.plain)
-                            .help("退出极简模式并打开主窗口浏览全部素材")
+                            .help("退出极简模式")
                         } else {
                             Button {
                                 onToggleFullGallery(true)
@@ -477,14 +472,14 @@ public struct NotchShelfView: View {
                                 .background(Color.white.opacity(0.10), in: Capsule(style: .continuous))
                             }
                             .buttonStyle(.plain)
-                            .help("展开全画面瀑布流浏览最近素材（支持框选多选）")
+                            .help("展开瀑布流")
                         }
                     }
 
                     if recentAssets.isEmpty {
                         HStack {
                             Spacer()
-                            Text("暂无最近素材，拖入文件或按 ⌥⇧V 粘贴收藏")
+                            Text("暂无最近素材")
                                 .font(CharkleTheme.text(.caption))
                                 .foregroundStyle(.white.opacity(0.45))
                             Spacer()
@@ -538,7 +533,7 @@ public struct NotchShelfView: View {
                         .background(Color.white.opacity(0.11), in: Capsule(style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .help("展开最近素材横条，快速预览或拖出到其他应用")
+                    .help("展开最近素材")
                 }
                 .frame(height: 26)
                 .transition(.opacity)
@@ -596,16 +591,18 @@ public struct NotchShelfView: View {
                 .background(Color.white.opacity(0.09), in: Capsule(style: .continuous))
 
                 if !notchSelectedIDs.isEmpty {
-                    Text("已框选 \(notchSelectedIDs.count) 项，可直接拖出")
+                    Text("已选 \(notchSelectedIDs.count) 项")
                         .font(CharkleTheme.text(.caption, weight: .semibold))
+                        .monospacedDigit()
                         .lineLimit(1)
                         .foregroundStyle(activeBlue)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
                         .background(activeBlue.opacity(0.18), in: Capsule(style: .continuous))
                 } else {
-                    Text("拖拽空白处可框选多张，支持拖入其他应用或画板")
+                    Text("共 \(recentAssets.count) 项")
                         .font(CharkleTheme.text(.caption))
+                        .monospacedDigit()
                         .foregroundStyle(.white.opacity(0.48))
                         .lineLimit(1)
                 }
@@ -646,6 +643,16 @@ public struct NotchShelfView: View {
                 bottomContentInset: 18,
                 heroNamespace: notchHeroNamespace,
                 backgroundOverride: Color.black,
+                moodboardMenuItems: moodboards.boards.map { board in
+                    ContextMenuMoodboardItem(
+                        id: board.id,
+                        title: board.title,
+                        isActive: coordinator.activeMoodboardID == board.id
+                    )
+                },
+                folderIconProvider: { hex, isDark in
+                    CharkleIconCache.shared.menuFolderIcon(colorHex: hex, isDark: isDark)
+                },
                 callbacks: MasonryCallbacks(
                     onOpenQuickLook: { asset in
                         onOpenAssetInQuickLook(asset)
@@ -690,7 +697,7 @@ public struct NotchShelfView: View {
                         Task {
                             await library.togglePinOffline(ids: ids, pinned: pinned)
                             coordinator.showToast(
-                                pinned ? "已设为始终保留在本地" : "已取消始终保留，将按需管理空间",
+                                pinned ? "已保留在本地" : "已取消本地保留",
                                 icon: pinned ? "arrow.down.circle.fill" : "icloud"
                             )
                         }
@@ -750,7 +757,24 @@ public struct NotchShelfView: View {
                             coordinator.showToast("已彻底删除 \(ids.count) 项素材", icon: "trash.slash")
                         }
                     },
-                    onResolveDragFileURL: onResolveDragFileURL
+                    onResolveDragFileURL: onResolveDragFileURL,
+                    onOpenSourceURL: { url in
+                        NSWorkspace.shared.open(url)
+                    },
+                    onAddToSpecificMoodboard: { ids, boardID in
+                        let items = ids.compactMap { library.allAssetsByID[$0] }
+                        guard !items.isEmpty else { return }
+                        let title = moodboards.boards.first(where: { $0.id == boardID })?.title ?? "情绪板"
+                        Task {
+                            await moodboards.addAssetsToSpecificBoard(boardID: boardID, assets: items)
+                            coordinator.showToast("已加入「\(title)」(\(items.count) 项)", icon: "rectangle.3.group")
+                        }
+                    },
+                    onCreateMoodboardWithAssets: { ids in
+                        onOpenMainWindow()
+                        library.selectedAssetIDs = Set(ids)
+                        coordinator.presentMoodboardGenerator(entry: ids.count >= 2 ? .selection : .seedAssets)
+                    }
                 )
             )
             .clipShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous))
@@ -836,7 +860,7 @@ public struct NotchShelfView: View {
                         Image(systemName: "square.and.arrow.down.on.square")
                             .font(.system(size: 15, weight: .light))
                             .foregroundStyle(.white.opacity(0.72))
-                        Text("拖入文件、整个文件夹或任意网页链接，或按 ⌘V 粘贴")
+                        Text("拖入文件或链接")
                             .font(CharkleTheme.text(.caption, weight: .medium))
                             .foregroundStyle(.white.opacity(0.84))
                             .lineLimit(1)
@@ -1096,9 +1120,9 @@ public struct NotchShelfView: View {
 
     private var targetDropHint: String {
         switch shelfState.targetMode {
-        case .inbox: "将存入收件箱待整理"
-        case .folder: "将直接存入「\(selectedFolderName)」"
-        case .activeMoodboard: "将收录素材并直接加入「\(activeBoardTitle)」"
+        case .inbox: "存入收件箱"
+        case .folder: "存入「\(selectedFolderName)」"
+        case .activeMoodboard: "加入「\(activeBoardTitle)」"
         }
     }
 }
@@ -1146,7 +1170,7 @@ private struct NotchRecentFilmstripCard: View {
                                 .background(Color.black.opacity(0.72), in: Circle())
                         }
                         .buttonStyle(.plain)
-                        .help("拷贝到剪贴板")
+                        .help("拷贝")
 
                         Button(action: onOpenAssetInQuickLook) {
                             Image(systemName: asset.isExternalWebLink ? "safari" : "eye")
@@ -1156,7 +1180,7 @@ private struct NotchRecentFilmstripCard: View {
                                 .background(Color.black.opacity(0.72), in: Circle())
                         }
                         .buttonStyle(.plain)
-                        .help(asset.isExternalWebLink ? "在默认浏览器中打开" : "在主窗中沉浸预览")
+                        .help(asset.isExternalWebLink ? "在浏览器中打开" : "快速预览")
                     }
                     .padding(5)
                     .transition(.opacity)

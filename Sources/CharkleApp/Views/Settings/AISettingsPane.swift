@@ -98,7 +98,6 @@ public struct AISettingsPane: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            offlineCapabilitiesSection
             cloudIntelligenceSection
             visualEnhancementSection
             usageSummarySection
@@ -143,53 +142,17 @@ public struct AISettingsPane: View {
         }
     }
 
-    // MARK: - Built-in Offline Capabilities Strip
-
-    private var offlineCapabilitiesSection: some View {
-        SettingsSection("基础离线能力", caption: "全部 Mac 本机内置，无需下载，数据留在本地") {
-            HStack(spacing: 0) {
-                offlineBadge(icon: "paintpalette", label: "自动配色提取")
-                CharkleHairlineDivider(axis: .vertical)
-                    .frame(height: 18)
-                offlineBadge(icon: "sparkles.rectangle.stack", label: "视觉相似推荐")
-                CharkleHairlineDivider(axis: .vertical)
-                    .frame(height: 18)
-                offlineBadge(icon: "text.viewfinder", label: "图内文字 OCR")
-                CharkleHairlineDivider(axis: .vertical)
-                    .frame(height: 18)
-                offlineBadge(icon: "magnifyingglass", label: "中文与拼音快搜")
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 10)
-        }
-    }
-
-    private func offlineBadge(icon: String, label: String) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(SettingsPalette.positiveInk(for: colorScheme))
-            Text(label)
-                .font(CharkleTheme.text(.caption, weight: .medium))
-                .foregroundStyle(.primary.opacity(0.88))
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 8)
-        .frame(maxWidth: .infinity, minHeight: 24)
-    }
-
     // MARK: - Cloud AI Section
 
     private var cloudIntelligenceSection: some View {
-        SettingsSection("云端增强智能") {
+        SettingsSection("云端模型") {
             if !isCloudProviderReady {
                 SettingsRow(
                     title: cloudDisconnectedTitle,
-                    subtitle: cloudDisconnectedSubtitle,
                     subtitleColor: draftAIConfig.provider == .disabled ? .secondary : SettingsPalette.warningInk(for: colorScheme)
                 ) {
                     HStack(spacing: 8) {
-                        Button("Gemini / 自定义 API…") {
+                        Button("配置 API…") {
                             if draftAIConfig.provider == .disabled || draftAIConfig.provider == .chatGPTSubscription {
                                 draftAIConfig.provider = .gemini
                                 applySmartAIDefaults(for: .gemini, format: draftAIConfig.customEndpointFormat)
@@ -217,31 +180,13 @@ public struct AISettingsPane: View {
                                         color: CharkleTheme.accentButtonForeground(for: colorScheme, source: accentSource)
                                     )
                                 }
-                                Text(syncAndAI.isSigningInChatGPT ? "等待授权…" : "使用 ChatGPT 登录")
+                                Text(syncAndAI.isSigningInChatGPT ? "授权中…" : "ChatGPT 登录")
                             }
                         }
                         .buttonStyle(SettingsPrimaryButtonStyle())
                         .fixedSize()
                         .disabled(syncAndAI.isSigningInChatGPT)
                     }
-                }
-
-                InlineGuideDisclosure("各方案怎么选？如何获取 API 密钥") {
-                    SettingsGuideStep(
-                        "1",
-                        title: "ChatGPT 订阅账号（免配置密钥）",
-                        detail: "使用已有 ChatGPT Plus / Pro 订阅授权，无需申请 API Key。"
-                    )
-                    SettingsGuideStep(
-                        "2",
-                        title: "Google Gemini（支持多模态与向量检索）",
-                        detail: "在 Google AI Studio 创建 API Key 后，填入「Gemini / 自定义 API…」。"
-                    )
-                    SettingsGuideStep(
-                        "3",
-                        title: "自定义 API（支持 Claude / OpenRouter / DeepSeek / 本机 Ollama）",
-                        detail: "支持填充常用服务商预设，也可连接本机 Ollama 多模态模型。"
-                    )
                 }
             } else {
                 SettingsRow(
@@ -277,37 +222,35 @@ public struct AISettingsPane: View {
                 SettingsCardDivider()
 
                 SettingsRow(
-                    title: "导入时自动分析",
-                    subtitle: "导入素材后自动生成画面描述与标签，提升检索与生板准确度"
+                    title: "导入时自动分析"
                 ) {
                     Toggle("", isOn: $draftAIConfig.autoAnalyzeOnImport)
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
-                        .onChange(of: draftAIConfig.autoAnalyzeOnImport) { _, newVal in
-                            persistAIConfigIfReady(message: newVal ? "已开启导入时自动 AI 分析" : "已关闭导入时自动 AI 分析")
+                        .onChange(of: draftAIConfig.autoAnalyzeOnImport) { _, _ in
+                            persistAIConfigIfReady()
                         }
                 }
 
                 SettingsCardDivider()
 
                 SettingsRow(
-                    title: "仅上传轻量化预览图",
-                    subtitle: "发送缩略图而非原始大图，节省网络流量"
+                    title: "仅上传预览图"
                 ) {
                     Toggle("", isOn: $draftAIConfig.sendThumbnailsToCloud)
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
-                        .onChange(of: draftAIConfig.sendThumbnailsToCloud) { _, newVal in
-                            persistAIConfigIfReady(message: newVal ? "已开启仅上传轻量化预览图" : "已切换为允许上传原图分析")
+                        .onChange(of: draftAIConfig.sendThumbnailsToCloud) { _, _ in
+                            persistAIConfigIfReady()
                         }
                 }
             }
         }
     }
 
-    // MARK: - Visual Enhancement Section (Human-Labeled TypeSafe)
+    // MARK: - Visual Enhancement Section (TypeSafe)
 
     private var visualEnhancementSection: some View {
         let enabledCapabilitiesCount = [
@@ -320,17 +263,16 @@ public struct AISettingsPane: View {
             draftTypeSafeConfig.enableClosedSetTagging
         ].filter { $0 }.count
 
-        return SettingsSection("进阶视觉定位（实验性）") {
+        return SettingsSection("视觉定位") {
             SettingsRow(
-                title: "精准画面定位与智能分拣",
-                subtitle: "用于语义裁切、截图去噪、收件箱归类与闭集自动打标，未开启时回退 Apple Vision"
+                title: "启用视觉定位"
             ) {
                 Toggle("", isOn: $draftTypeSafeConfig.enabled)
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
-                    .onChange(of: draftTypeSafeConfig.enabled) { _, newVal in
-                        persistTypeSafeConfigIfReady(message: newVal ? "已启用进阶视觉定位（TypeSafe）" : "已关闭进阶视觉定位（TypeSafe）")
+                    .onChange(of: draftTypeSafeConfig.enabled) { _, _ in
+                        persistTypeSafeConfigIfReady()
                     }
             }
 
@@ -338,10 +280,10 @@ public struct AISettingsPane: View {
                 SettingsCardDivider()
 
                 SettingsRow(
-                    title: "TypeSafe 视觉定位引擎",
+                    title: "TypeSafe",
                     subtitle: syncAndAI.hasStoredTypeSafeKey
-                        ? "已配置密钥，模型 \(draftTypeSafeConfig.model)（已启用 \(enabledCapabilitiesCount)/7 项）"
-                        : "尚未配置 TypeSafe API 密钥，填写后启用视觉定位、精排与闭集打标",
+                        ? "\(draftTypeSafeConfig.model)，已启用 \(enabledCapabilitiesCount)/7 项"
+                        : "未配置密钥",
                     subtitleColor: syncAndAI.hasStoredTypeSafeKey
                         ? SettingsPalette.positiveInk(for: colorScheme)
                         : SettingsPalette.warningInk(for: colorScheme)
@@ -362,7 +304,7 @@ public struct AISettingsPane: View {
                             .disabled(syncAndAI.isTestingTypeSafe)
                         }
 
-                        Button("密钥与功能开关…") {
+                        Button("配置…") {
                             typeSafeKeyInput = ""
                             showTypeSafeSheet = true
                         }
@@ -370,19 +312,6 @@ public struct AISettingsPane: View {
                         .fixedSize()
                     }
                 }
-            }
-
-            InlineGuideDisclosure("与上方云端 AI 的区别") {
-                SettingsGuideStep(
-                    "1",
-                    title: "专注画面坐标定位与视觉评分，与通用大模型互补",
-                    detail: "用于定位主体坐标、裁除截图边框与候选素材评分，与画面描述互补。"
-                )
-                SettingsGuideStep(
-                    "2",
-                    title: "按需启用，不影响基础功能",
-                    detail: "关闭时主体聚焦与视觉相似自动回退至系统 Apple Vision。"
-                )
             }
         }
     }
@@ -397,11 +326,13 @@ public struct AISettingsPane: View {
         return SettingsSection("用量统计") {
             SettingsRow(
                 title: usage.totalRequests > 0
-                    ? "今日 \(todayTotal) 次，累计 \(usage.totalRequests) 次（\(CloudAIUsageSummary.formatTokenCount(allTotalTokens)) tokens）"
-                    : "暂无云端调用记录",
-                subtitle: "统计本机云端模型与视觉定位引擎的调用次数和 Token 消耗"
+                    ? "今日 \(todayTotal) 次，累计 \(usage.totalRequests) 次"
+                    : "暂无调用记录",
+                subtitle: usage.totalRequests > 0
+                    ? "\(CloudAIUsageSummary.formatTokenCount(allTotalTokens)) tokens"
+                    : nil
             ) {
-                Button("查看明细…") {
+                Button("查看明细") {
                     syncAndAI.refreshAIUsage()
                     showUsageSheet = true
                 }
@@ -415,24 +346,16 @@ public struct AISettingsPane: View {
 
     private var cloudAIConfigSheet: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("配置云端 AI 服务")
-                        .font(CharkleTheme.text(.headline, weight: .semibold))
-                    Text("所有 API 密钥与登录令牌均加密保存于本机 macOS 钥匙串。")
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
+            Text("云端模型配置")
+                .font(CharkleTheme.text(.headline, weight: .semibold))
 
             SettingsSheetFeedbackBanner(syncAndAI: syncAndAI)
 
             Picker("服务商", selection: $draftAIConfig.provider) {
-                Text("关闭（仅本机）").tag(CloudAIProviderKind.disabled)
-                Text("ChatGPT 订阅账号").tag(CloudAIProviderKind.chatGPTSubscription)
-                Text("Google Gemini").tag(CloudAIProviderKind.gemini)
-                Text("自定义兼容 API").tag(CloudAIProviderKind.openAICompatible)
+                Text("关闭").tag(CloudAIProviderKind.disabled)
+                Text("ChatGPT").tag(CloudAIProviderKind.chatGPTSubscription)
+                Text("Gemini").tag(CloudAIProviderKind.gemini)
+                Text("自定义 API").tag(CloudAIProviderKind.openAICompatible)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -445,15 +368,9 @@ public struct AISettingsPane: View {
 
             switch draftAIConfig.provider {
             case .disabled:
-                Text("关闭云端 AI 后，Charkle 仍会使用本机 Apple Vision 完成配色提取、OCR 文字识别、相似推荐与拼音搜索。")
+                Text("仅使用本机离线能力")
                     .font(CharkleTheme.text(.caption))
                     .foregroundStyle(.secondary)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        SettingsPalette.subtleFill(for: colorScheme),
-                        in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsInner, style: .continuous)
-                    )
 
             case .chatGPTSubscription:
                 chatGPTConfigContent
@@ -466,7 +383,7 @@ public struct AISettingsPane: View {
             }
 
             HStack {
-                Button("关闭") {
+                Button("取消") {
                     draftAIConfig = syncAndAI.aiConfig
                     apiKeyInput = ""
                     showCloudConfigSheet = false
@@ -496,7 +413,7 @@ public struct AISettingsPane: View {
                     .disabled(syncAndAI.isTestingAI)
                 }
 
-                Button("保存配置") {
+                Button("保存") {
                     let cfg = draftAIConfig
                     let keyToSave = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {
@@ -530,7 +447,7 @@ public struct AISettingsPane: View {
                             Text(session.displayName)
                                 .font(CharkleTheme.text(.body, weight: .semibold))
                             SettingsStatusBadge(
-                                session.sharingEnabled ? "已授权" : "需授权共享",
+                                session.sharingEnabled ? "已授权" : "待授权",
                                 tint: session.sharingEnabled
                                     ? SettingsPalette.positiveInk(for: colorScheme)
                                     : SettingsPalette.warningInk(for: colorScheme)
@@ -545,7 +462,7 @@ public struct AISettingsPane: View {
                     Spacer()
 
                     if !session.sharingEnabled {
-                        Button("授权额度共享") {
+                        Button("重新授权") {
                             Task {
                                 if await syncAndAI.signInWithChatGPT(reconsent: true, switchAccount: false) {
                                     draftAIConfig = syncAndAI.aiConfig
@@ -555,13 +472,13 @@ public struct AISettingsPane: View {
                         .buttonStyle(SettingsPrimaryButtonStyle())
                         .disabled(syncAndAI.isSigningInChatGPT)
                     } else {
-                        Button("管理用量") {
+                        Button("用量") {
                             NSWorkspace.shared.open(ChatGPTSignInClient.usageSettingsURL)
                         }
                         .buttonStyle(SettingsSecondaryButtonStyle())
                     }
 
-                    Button("退出") {
+                    Button("断开连接") {
                         Task { await syncAndAI.disconnectChatGPT(resetRegistration: false) }
                     }
                     .buttonStyle(SettingsDestructiveButtonStyle())
@@ -571,7 +488,7 @@ public struct AISettingsPane: View {
 
                 if session.sharingEnabled {
                     HStack(spacing: 8) {
-                        Text("理解模型")
+                        Text("模型")
                             .font(CharkleTheme.text(.caption, weight: .medium))
                         Spacer()
                         if !syncAndAI.chatGPTModels.isEmpty {
@@ -608,7 +525,7 @@ public struct AISettingsPane: View {
 
                     HStack {
                         Spacer()
-                        Button("切换其他 ChatGPT 账号…") {
+                        Button("切换账号…") {
                             Task {
                                 if await syncAndAI.signInWithChatGPT(reconsent: false, switchAccount: true) {
                                     draftAIConfig = syncAndAI.aiConfig
@@ -623,15 +540,10 @@ public struct AISettingsPane: View {
             } else {
                 HStack(spacing: 12) {
                     SettingsHelpers.chatGPTBrandMark(size: 20, color: .primary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(session.status == .reauthRequired ? "ChatGPT 登录已过期" : "直接登录你的 ChatGPT 账号")
-                            .font(CharkleTheme.text(.body, weight: .semibold))
-                        Text("无需申请 API 密钥，支持 Plus / Pro 等订阅额度，凭证仅保存在本机钥匙串。")
-                            .font(CharkleTheme.text(.caption))
-                            .foregroundStyle(.secondary)
-                    }
+                    Text(session.status == .reauthRequired ? "ChatGPT 登录已过期" : "ChatGPT 订阅账号")
+                        .font(CharkleTheme.text(.body, weight: .semibold))
                     Spacer()
-                    Button(syncAndAI.isSigningInChatGPT ? "等待授权…" : "前往登录") {
+                    Button(syncAndAI.isSigningInChatGPT ? "授权中…" : "登录") {
                         Task {
                             if await syncAndAI.signInWithChatGPT(reconsent: false, switchAccount: false) {
                                 draftAIConfig = syncAndAI.aiConfig
@@ -651,13 +563,13 @@ public struct AISettingsPane: View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    Text("Gemini API 密钥")
+                    Text("API 密钥")
                         .font(CharkleTheme.text(.caption, weight: .medium))
                         .foregroundStyle(.secondary)
                     Spacer()
                     Link(destination: SettingsHelpers.geminiKeyURL) {
                         HStack(spacing: 3) {
-                            Text("前往 Google AI Studio 获取")
+                            Text("获取密钥")
                             Image(systemName: "arrow.up.right")
                                 .font(.system(size: 9.5, weight: .semibold))
                         }
@@ -665,7 +577,7 @@ public struct AISettingsPane: View {
                     }
                 }
                 SecureField(
-                    syncAndAI.hasStoredAIKey ? "••••••••（已存钥匙串，留空不变）" : "粘贴 AIza… 密钥",
+                    syncAndAI.hasStoredAIKey ? "••••••••（留空不变）" : "AIza…",
                     text: $apiKeyInput
                 )
                 .textFieldStyle(.roundedBorder)
@@ -677,18 +589,18 @@ public struct AISettingsPane: View {
                         TextField("https://generativelanguage.googleapis.com", text: $draftAIConfig.baseURL)
                             .textFieldStyle(.roundedBorder)
                     }
-                    sheetField("理解模型") {
+                    sheetField("模型") {
                         TextField("gemini-2.5-flash", text: $draftAIConfig.chatModel)
                             .textFieldStyle(.roundedBorder)
                     }
-                    sheetField("搜索向量模型") {
+                    sheetField("向量模型") {
                         TextField("gemini-embedding-001", text: $draftAIConfig.embeddingModel)
                             .textFieldStyle(.roundedBorder)
                     }
                 }
                 .padding(.top, 8)
             } label: {
-                Text("高级模型与地址参数（可选）")
+                Text("高级参数")
                     .font(CharkleTheme.text(.caption, weight: .medium))
                     .foregroundStyle(.secondary)
             }
@@ -698,7 +610,7 @@ public struct AISettingsPane: View {
     private var customAPIConfigContent: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 5) {
-                Text("填充常用服务商预设")
+                Text("预设")
                     .font(CharkleTheme.text(.caption, weight: .medium))
                     .foregroundStyle(.secondary)
                 HStack(spacing: 6) {
@@ -714,7 +626,7 @@ public struct AISettingsPane: View {
                 }
             }
 
-            sheetField("端点格式") {
+            sheetField("接口格式") {
                 Picker("", selection: $draftAIConfig.customEndpointFormat) {
                     ForEach(CustomAIEndpointFormat.allCases, id: \.self) { fmt in
                         Text(fmt.localizedLabel).tag(fmt)
@@ -726,21 +638,21 @@ public struct AISettingsPane: View {
                 }
             }
 
-            sheetField("服务地址（自动补全 /v1）") {
+            sheetField("服务地址") {
                 TextField(draftAIConfig.customEndpointFormat.defaultBaseURL, text: $draftAIConfig.baseURL)
                     .textFieldStyle(.roundedBorder)
             }
 
-            sheetField("API 密钥（Ollama 本地可留空）") {
+            sheetField("API 密钥") {
                 SecureField(
-                    syncAndAI.hasStoredAIKey ? "••••••••（已存钥匙串，留空不变）" : "粘贴 API 密钥…",
+                    syncAndAI.hasStoredAIKey ? "••••••••（留空不变）" : "可选（本地 Ollama 留空）",
                     text: $apiKeyInput
                 )
                 .textFieldStyle(.roundedBorder)
             }
 
             HStack(spacing: 10) {
-                sheetField("理解模型") {
+                sheetField("模型") {
                     TextField(draftAIConfig.customEndpointFormat.defaultChatModel, text: $draftAIConfig.chatModel)
                         .textFieldStyle(.roundedBorder)
                 }
@@ -759,13 +671,8 @@ public struct AISettingsPane: View {
     private var typeSafeConfigSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("进阶视觉定位引擎配置")
-                        .font(CharkleTheme.text(.headline, weight: .semibold))
-                    Text("配置 TypeSafe 密钥并按需勾选视觉定位场景，密钥安全保存于 macOS 钥匙串。")
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(.secondary)
-                }
+                Text("视觉定位配置")
+                    .font(CharkleTheme.text(.headline, weight: .semibold))
                 Spacer()
                 Link(destination: SettingsHelpers.typeSafeHomeURL) {
                     HStack(spacing: 3) {
@@ -779,16 +686,16 @@ public struct AISettingsPane: View {
 
             SettingsSheetFeedbackBanner(syncAndAI: syncAndAI)
 
-            sheetField("TypeSafe API 密钥") {
+            sheetField("API 密钥") {
                 SecureField(
-                    syncAndAI.hasStoredTypeSafeKey ? "••••••••（已存钥匙串，留空不变）" : "粘贴 apikey_…",
+                    syncAndAI.hasStoredTypeSafeKey ? "••••••••（留空不变）" : "apikey_…",
                     text: $typeSafeKeyInput
                 )
                 .textFieldStyle(.roundedBorder)
             }
 
             HStack(spacing: 12) {
-                sheetField("视觉定位模型") {
+                sheetField("模型") {
                     HStack(spacing: 6) {
                         TextField("jev-latest", text: $draftTypeSafeConfig.model)
                             .textFieldStyle(.roundedBorder)
@@ -812,7 +719,7 @@ public struct AISettingsPane: View {
                     }
                 }
 
-                sheetField("低置信度防切边阈值（\(Int((draftTypeSafeConfig.minConfidence * 100).rounded()))%）") {
+                sheetField("切边保护（\(Int((draftTypeSafeConfig.minConfidence * 100).rounded()))%）") {
                     Slider(value: $draftTypeSafeConfig.minConfidence, in: 0.30...0.90, step: 0.05)
                 }
             }
@@ -820,20 +727,17 @@ public struct AISettingsPane: View {
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 0) {
                     scenarioToggle(
-                        title: "情绪板语义局部裁切",
-                        subtitle: "右键支持「聚焦主体」与「一句话语义裁切」，非破坏性保留原图",
+                        title: "情绪板语义裁切",
                         isOn: $draftTypeSafeConfig.enableMoodboardFocusCrop
                     )
                     SettingsCardDivider()
                     scenarioToggle(
-                        title: "截图与网页自动去噪裁净",
-                        subtitle: "自动识别浏览器外壳、状态栏与白边并裁净核心作品",
+                        title: "截图自动去边",
                         isOn: $draftTypeSafeConfig.enableAutoCleanCrop
                     )
                     SettingsCardDivider()
                     scenarioToggle(
-                        title: "主体色板提取与指物批注",
-                        subtitle: "过滤背景干扰色提取主体色卡，批注箭头自动指向目标物体",
+                        title: "主体取色与指物批注",
                         isOn: Binding(
                             get: { draftTypeSafeConfig.enableSubjectPalette },
                             set: { newVal in
@@ -844,38 +748,33 @@ public struct AISettingsPane: View {
                     )
                     SettingsCardDivider()
                     scenarioToggle(
-                        title: "自然语言看图语义搜索",
-                        subtitle: "在搜索栏输入描述时自动融合视觉语义精排，未打标素材也能直接命中",
+                        title: "语义搜索精排",
                         isOn: $draftTypeSafeConfig.enableSemanticSearch
                     )
                     SettingsCardDivider()
                     scenarioToggle(
-                        title: "收件箱智能归档分拣",
-                        subtitle: "将待整理素材精准推荐到最匹配的已有文件夹",
+                        title: "收件箱自动分类",
                         isOn: $draftTypeSafeConfig.enableInboxSmartTriage
                     )
                     SettingsCardDivider()
                     scenarioToggle(
-                        title: "情绪板策展视觉精排",
-                        subtitle: "对候选池进行视觉相关度精排，并支持细节特写生板模式",
+                        title: "情绪板候选精排",
                         isOn: $draftTypeSafeConfig.enableCuratorVisualRerank
                     )
                     SettingsCardDivider()
                     scenarioToggle(
-                        title: "零幻觉闭集自动打标",
-                        subtitle: "单次看图并行核对你已有的规范标签词表（过滤一次性孤儿词），杜绝 AI 编造同义新词",
+                        title: "自动打标",
                         isOn: $draftTypeSafeConfig.enableClosedSetTagging
                     )
                     if draftTypeSafeConfig.enableClosedSetTagging {
                         SettingsCardDivider()
                         scenarioToggle(
-                            title: "高置信闭集标签自动落库（≥ \(Int((draftTypeSafeConfig.highConfidenceTagThreshold * 100).rounded()))%）",
-                            subtitle: "开启后高置信命中直接写入正式标签并跨设备同步，边界命中继续留在建议标签中待确认",
+                            title: "高置信度自动应用",
                             isOn: $draftTypeSafeConfig.autoApplyHighConfidenceTags
                         )
                         if draftTypeSafeConfig.autoApplyHighConfidenceTags {
                             HStack(spacing: 10) {
-                                Text("自动落库概率门槛")
+                                Text("标签置信度")
                                     .font(CharkleTheme.text(.caption))
                                     .foregroundStyle(.secondary)
                                 Slider(value: $draftTypeSafeConfig.highConfidenceTagThreshold, in: 0.70...0.95, step: 0.02)
@@ -898,16 +797,16 @@ public struct AISettingsPane: View {
                 )
                 .charkleCleanScrollbars(hidden: false)
             }
-            .frame(maxHeight: 290)
+            .frame(maxHeight: 280)
 
             CharkleDisclosureGroup(isExpanded: $showTypeSafeEndpoint) {
-                sheetField("自定义服务地址（默认 https://api.typesafe.ai）") {
+                sheetField("服务地址") {
                     TextField("https://api.typesafe.ai", text: $draftTypeSafeConfig.baseURL)
                         .textFieldStyle(.roundedBorder)
                 }
                 .padding(.top, 6)
             } label: {
-                Text("自定义服务地址（可选）")
+                Text("自定义地址")
                     .font(CharkleTheme.text(.caption, weight: .medium))
                     .foregroundStyle(.secondary)
             }
@@ -941,7 +840,7 @@ public struct AISettingsPane: View {
                 .buttonStyle(SettingsSecondaryButtonStyle())
                 .disabled(syncAndAI.isTestingTypeSafe)
 
-                Button("保存配置") {
+                Button("保存") {
                     let keyDraft = typeSafeKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     let cfg = draftTypeSafeConfig
                     Task {
@@ -955,20 +854,15 @@ public struct AISettingsPane: View {
             }
         }
         .padding(22)
-        .frame(width: 540)
+        .frame(width: 520)
     }
 
-    private func scenarioToggle(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+    private func scenarioToggle(title: String, isOn: Binding<Bool>) -> some View {
         Toggle(isOn: isOn) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(CharkleTheme.text(.body, weight: .medium))
-                Text(subtitle)
-                    .font(CharkleTheme.text(.caption))
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
+            Text(title)
+                .font(CharkleTheme.text(.body, weight: .medium))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
         }
         .toggleStyle(.checkbox)
         .padding(.horizontal, 12)
@@ -981,13 +875,8 @@ public struct AISettingsPane: View {
         let usage = syncAndAI.aiUsage
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("云端 AI 用量明细")
-                        .font(CharkleTheme.text(.headline, weight: .semibold))
-                    Text("记录保存于本机，分别统计普通云端模型与视觉定位引擎的调用消耗。")
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(.secondary)
-                }
+                Text("用量明细")
+                    .font(CharkleTheme.text(.headline, weight: .semibold))
                 Spacer()
                 if usage.totalRequests > 0 {
                     Button("全部清零") {
@@ -998,18 +887,14 @@ public struct AISettingsPane: View {
             }
 
             usageBucketCard(
-                title: "普通云端模型",
-                subtitle: "画面理解、标签建议与情绪板策展",
+                title: "云端模型",
                 bucket: usage.standard,
-                emptyHint: "调用 ChatGPT / Gemini / 自定义模型后将记录在此。",
                 onReset: { syncAndAI.resetAIUsage(category: .standard) }
             )
 
             usageBucketCard(
-                title: "视觉定位引擎（TypeSafe）",
-                subtitle: "语义局部裁切、去噪、视觉评分与智能分拣",
+                title: "视觉定位（TypeSafe）",
                 bucket: usage.jev,
-                emptyHint: "开启并调用视觉定位引擎后将单独记录在此。",
                 onReset: { syncAndAI.resetAIUsage(category: .jev) }
             )
 
@@ -1023,26 +908,19 @@ public struct AISettingsPane: View {
             }
         }
         .padding(22)
-        .frame(width: 520)
+        .frame(width: 500)
     }
 
     private func usageBucketCard(
         title: String,
-        subtitle: String,
         bucket: CloudAIUsageBucket,
-        emptyHint: String,
         onReset: @escaping () -> Void
     ) -> some View {
         SettingsCard {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        Text(title)
-                            .font(CharkleTheme.text(.body, weight: .semibold))
-                        Text(subtitle)
-                            .font(CharkleTheme.text(.caption))
-                            .foregroundStyle(.secondary)
-                    }
+                    Text(title)
+                        .font(CharkleTheme.text(.body, weight: .semibold))
                     Spacer()
                     if bucket.totalRequests > 0 {
                         Button("清零", action: onReset)
@@ -1055,13 +933,13 @@ public struct AISettingsPane: View {
                 SettingsCardDivider()
 
                 HStack(spacing: 0) {
-                    metricCell("今日调用", value: "\(bucket.todayRequests) 次", detail: "Token \(CloudAIUsageSummary.formatTokenCount(bucket.todayTotalTokens))")
+                    metricCell("今日", value: "\(bucket.todayRequests) 次", detail: "Token \(CloudAIUsageSummary.formatTokenCount(bucket.todayTotalTokens))")
                     CharkleHairlineDivider(axis: .vertical)
                         .frame(height: 40)
-                    metricCell("累计调用", value: "\(bucket.totalRequests) 次", detail: bucket.lastModel ?? "尚未调用")
+                    metricCell("累计", value: "\(bucket.totalRequests) 次", detail: bucket.lastModel ?? "—")
                     CharkleHairlineDivider(axis: .vertical)
                         .frame(height: 40)
-                    metricCell("累计 Token", value: CloudAIUsageSummary.formatTokenCount(bucket.totalTokens), detail: "入 \(CloudAIUsageSummary.formatTokenCount(bucket.totalInputTokens)) / 出 \(CloudAIUsageSummary.formatTokenCount(bucket.totalOutputTokens))")
+                    metricCell("Tokens", value: CloudAIUsageSummary.formatTokenCount(bucket.totalTokens), detail: "入 \(CloudAIUsageSummary.formatTokenCount(bucket.totalInputTokens)) / 出 \(CloudAIUsageSummary.formatTokenCount(bucket.totalOutputTokens))")
                 }
                 .padding(.vertical, 10)
 
@@ -1071,9 +949,9 @@ public struct AISettingsPane: View {
                     if let usedAt = bucket.lastUsedAt {
                         let provider = bucket.lastProviderLabel ?? title
                         let modelPart = bucket.lastModel.map { " (\($0))" } ?? ""
-                        Text("最近调用：\(provider)\(modelPart)，\(SettingsHelpers.relativeTimeText(usedAt))")
+                        Text("最近：\(provider)\(modelPart)，\(SettingsHelpers.relativeTimeText(usedAt))")
                     } else {
-                        Text(emptyHint)
+                        Text("暂无调用记录")
                     }
                 }
                 .font(CharkleTheme.text(.caption))
@@ -1106,31 +984,18 @@ public struct AISettingsPane: View {
 
     private var cloudDisconnectedTitle: String {
         switch draftAIConfig.provider {
-        case .disabled: "尚未开启云端增强智能"
+        case .disabled: "未连接云端模型"
         case .chatGPTSubscription:
-            syncAndAI.chatGPTSession.status == .reauthRequired ? "ChatGPT 登录已过期" : "ChatGPT 订阅尚未完成授权"
-        case .gemini: "Google Gemini 尚未配置密钥"
-        case .openAICompatible: "自定义 API 尚未配置完成"
-        }
-    }
-
-    private var cloudDisconnectedSubtitle: String {
-        switch draftAIConfig.provider {
-        case .disabled:
-            "连接后支持自动生成画面描述、建议标签与灵感词生板"
-        case .chatGPTSubscription:
-            "登录 ChatGPT Plus / Pro 账号即可使用，无需 API 密钥"
-        case .gemini:
-            "前往「Gemini / 自定义 API…」粘贴 Google AI Studio 密钥并测试连接"
-        case .openAICompatible:
-            "前往「Gemini / 自定义 API…」填写服务地址、模型与密钥"
+            syncAndAI.chatGPTSession.status == .reauthRequired ? "ChatGPT 登录已过期" : "ChatGPT 未授权"
+        case .gemini: "Gemini 未配置密钥"
+        case .openAICompatible: "自定义 API 未配置"
         }
     }
 
     private var cloudConnectedTitle: String {
         switch draftAIConfig.provider {
         case .disabled: "已关闭"
-        case .chatGPTSubscription: "ChatGPT 订阅账号"
+        case .chatGPTSubscription: "ChatGPT"
         case .gemini: "Google Gemini"
         case .openAICompatible: draftAIConfig.customEndpointFormat.localizedLabel
         }
@@ -1140,15 +1005,15 @@ public struct AISettingsPane: View {
         let model = draftAIConfig.chatModel.isEmpty ? "默认模型" : draftAIConfig.chatModel
         switch draftAIConfig.provider {
         case .disabled:
-            return "仅使用本机离线能力"
+            return "仅本机离线"
         case .chatGPTSubscription:
             let account = syncAndAI.chatGPTSession.email ?? syncAndAI.chatGPTSession.displayName
-            return "已连接（\(account)），模型：\(model)"
+            return "\(account)（\(model)）"
         case .gemini:
-            return "已连接，模型：\(model)"
+            return model
         case .openAICompatible:
             let host = URL(string: draftAIConfig.baseURL)?.host() ?? draftAIConfig.baseURL
-            return "已连接（\(host)），模型：\(model)"
+            return "\(host)（\(model)）"
         }
     }
 

@@ -7,10 +7,21 @@ import SwiftUI
 public struct SmartFolderEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.charkleAccentSource) private var accentSource
 
     public let library: LibraryStore
     public let existing: SmartFolderRecord?
     public let onSave: (SmartFolderRecord) -> Void
+
+    private var activeAccent: Color {
+        CharkleTheme.accent(for: colorScheme, source: accentSource)
+    }
+
+    private var colorToleranceLabel: String {
+        if colorTolerance <= 18 { return "精准" }
+        if colorTolerance <= 32 { return "适中" }
+        return "宽松"
+    }
 
     @State private var name: String
     @State private var matchMode: SmartFolderRule.MatchMode
@@ -69,22 +80,17 @@ public struct SmartFolderEditorSheet: View {
             // Header
             HStack(spacing: 10) {
                 CharkleIcon("smart-folder", style: .duotone, size: 22, isActive: true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(existing == nil ? "新建智能文件夹" : "编辑智能文件夹")
-                        .font(CharkleTheme.text(.headline, weight: .semibold))
-                    Text("符合规则的新老素材都会自动实时归入")
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(.secondary)
-                }
+                Text(existing == nil ? "新建智能文件夹" : "编辑智能文件夹")
+                    .font(CharkleTheme.text(.headline, weight: .semibold))
                 Spacer()
-                Text("当前匹配 \(cachedLiveMatchCount) 项")
+                Text("匹配 \(cachedLiveMatchCount) 项")
                     .font(CharkleTheme.text(.caption, weight: .semibold, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(cachedLiveMatchCount > 0 ? Color.accentColor : .secondary)
+                    .foregroundStyle(cachedLiveMatchCount > 0 ? activeAccent : .secondary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
                     .background(
-                        (cachedLiveMatchCount > 0 ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.06)),
+                        (cachedLiveMatchCount > 0 ? activeAccent.opacity(0.12) : Color.primary.opacity(0.06)),
                         in: Capsule(style: .continuous)
                     )
             }
@@ -98,13 +104,13 @@ public struct SmartFolderEditorSheet: View {
                     // Name + Match Mode
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 5) {
-                            fieldLabel("文件夹名称")
-                            TextField("例如：蓝色系夏日插画 / GitHub 灵感", text: $name)
+                            fieldLabel("名称")
+                            TextField("输入名称…", text: $name)
                                 .textFieldStyle(.roundedBorder)
                                 .font(CharkleTheme.text(.body))
                         }
                         VStack(alignment: .leading, spacing: 5) {
-                            fieldLabel("规则匹配方式")
+                            fieldLabel("匹配方式")
                             Picker("", selection: $matchMode) {
                                 ForEach(SmartFolderRule.MatchMode.allCases, id: \.self) { mode in
                                     Text(mode.localizedLabel).tag(mode)
@@ -117,10 +123,10 @@ public struct SmartFolderEditorSheet: View {
                     }
 
                     // Condition 1: Tags
-                    ruleCard(title: "符合标签", subtitle: "选择已有标签或手动输入") {
+                    ruleCard(title: "标签") {
                         VStack(alignment: .leading, spacing: 10) {
                             if !selectedTags.isEmpty {
-                                SmartFolderFlowLayout(spacing: 6) {
+                                CharkleFlowLayout(spacing: 6, lineSpacing: 6) {
                                     ForEach(selectedTags, id: \.self) { tag in
                                         HStack(spacing: 4) {
                                             Text("#\(tag)")
@@ -136,19 +142,18 @@ public struct SmartFolderEditorSheet: View {
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 4)
-                                        .background(Color.accentColor, in: Capsule(style: .continuous))
+                                        .background(activeAccent, in: Capsule(style: .continuous))
                                     }
                                 }
                             }
 
                             HStack(spacing: 8) {
-                                TextField("输入标签后回车添加…", text: $customTagInput)
+                                TextField("输入标签后回车…", text: $customTagInput)
                                     .textFieldStyle(.roundedBorder)
                                     .font(CharkleTheme.text(.caption))
                                     .onSubmit { addCustomTag() }
                                 Button("添加") { addCustomTag() }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
+                                    .buttonStyle(.charkle(.standard, size: .xs))
                                     .disabled(customTagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             }
 
@@ -156,7 +161,7 @@ public struct SmartFolderEditorSheet: View {
                                 !selectedTags.contains { $0.caseInsensitiveCompare(tc.name) == .orderedSame }
                             }
                             if !quickTags.isEmpty {
-                                SmartFolderFlowLayout(spacing: 5) {
+                                CharkleFlowLayout(spacing: 5, lineSpacing: 5) {
                                     ForEach(quickTags) { tc in
                                         Button {
                                             selectedTags.append(tc.name)
@@ -176,14 +181,14 @@ public struct SmartFolderEditorSheet: View {
                     }
 
                     // Condition 2: Description / Keywords
-                    ruleCard(title: "符合描述 / 关键词", subtitle: "匹配标题、AI 描述、备注、OCR 文本、推文正文与 README") {
-                        TextField("输入多个关键词用空格分隔，例如：极简 建筑 海报", text: $descriptionQuery)
+                    ruleCard(title: "关键词") {
+                        TextField("输入关键词，空格分隔…", text: $descriptionQuery)
                             .textFieldStyle(.roundedBorder)
                             .font(CharkleTheme.text(.body))
                     }
 
                     // Condition 3: Specific Colors
-                    ruleCard(title: "特定颜色", subtitle: "匹配任意已选色值的相近主色素材（支持色彩匹配范围调节）") {
+                    ruleCard(title: "颜色") {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 7) {
                                 ForEach(quickPalette, id: \.self) { hex in
@@ -197,7 +202,7 @@ public struct SmartFolderEditorSheet: View {
                                             .overlay(
                                                 Circle()
                                                     .strokeBorder(
-                                                        active ? Color.accentColor : Color.primary.opacity(0.18),
+                                                        active ? activeAccent : Color.primary.opacity(0.18),
                                                         lineWidth: active ? 2 : CharkleTheme.hairlineWidth
                                                     )
                                             )
@@ -217,19 +222,18 @@ public struct SmartFolderEditorSheet: View {
 
                                 ColorPicker("", selection: $customPickerColor, supportsOpacity: false)
                                     .labelsHidden()
-                                Button("加入此色") {
+                                Button("添加") {
                                     if let hex = customPickerColor.charkleHexString {
                                         if !selectedColorHexes.contains(where: { $0.caseInsensitiveCompare(hex) == .orderedSame }) {
                                             selectedColorHexes.append(hex)
                                         }
                                     }
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                                .buttonStyle(.charkle(.standard, size: .xs))
                             }
 
                             if !selectedColorHexes.isEmpty {
-                                SmartFolderFlowLayout(spacing: 6) {
+                                CharkleFlowLayout(spacing: 6, lineSpacing: 6) {
                                     ForEach(selectedColorHexes, id: \.self) { hex in
                                         HStack(spacing: 5) {
                                             Circle()
@@ -257,7 +261,7 @@ public struct SmartFolderEditorSheet: View {
                                         .foregroundStyle(.secondary)
                                     Slider(value: $colorTolerance, in: 10...48, step: 2)
                                         .frame(width: 180)
-                                    Text("ΔE ≤ \(Int(colorTolerance))")
+                                    Text("\(colorToleranceLabel) \(Int(colorTolerance))")
                                         .font(CharkleTheme.text(.caption))
                                         .monospacedDigit()
                                         .foregroundStyle(.secondary)
@@ -267,8 +271,8 @@ public struct SmartFolderEditorSheet: View {
                     }
 
                     // Condition 4: Media Kinds
-                    ruleCard(title: "素材类型", subtitle: "不选则不限制类型") {
-                        SmartFolderFlowLayout(spacing: 7) {
+                    ruleCard(title: "素材类型") {
+                        CharkleFlowLayout(spacing: 7, lineSpacing: 7) {
                             ForEach(MediaKind.allCases, id: \.self) { kind in
                                 let active = selectedKinds.contains(kind)
                                 Button {
@@ -280,7 +284,7 @@ public struct SmartFolderEditorSheet: View {
                                         .padding(.horizontal, 11)
                                         .padding(.vertical, 5)
                                         .background(
-                                            active ? Color.accentColor : Color.primary.opacity(0.06),
+                                            active ? activeAccent : Color.primary.opacity(0.06),
                                             in: Capsule(style: .continuous)
                                         )
                                 }
@@ -291,7 +295,7 @@ public struct SmartFolderEditorSheet: View {
 
                     // Condition 5: Minimum Rating
                     HStack(spacing: 10) {
-                        fieldLabel("最低星级（可选）")
+                        fieldLabel("最低星级")
                         HStack(spacing: 4) {
                             ForEach(0...5, id: \.self) { star in
                                 Button {
@@ -303,7 +307,7 @@ public struct SmartFolderEditorSheet: View {
                                         .padding(.horizontal, 9)
                                         .padding(.vertical, 4)
                                         .background(
-                                            minRating == star ? Color.accentColor : Color.primary.opacity(0.06),
+                                            minRating == star ? activeAccent : Color.primary.opacity(0.06),
                                             in: Capsule(style: .continuous)
                                         )
                                 }
@@ -318,13 +322,16 @@ public struct SmartFolderEditorSheet: View {
             Divider()
 
             HStack {
-                Text(draftRule.hasAnyCondition ? "规则就绪" : "请至少设置一个筛选条件")
-                    .font(CharkleTheme.text(.caption))
-                    .foregroundStyle(draftRule.hasAnyCondition ? Color.secondary : Color.orange)
+                if !draftRule.hasAnyCondition {
+                    Text("请至少设置一项条件")
+                        .font(CharkleTheme.text(.caption))
+                        .foregroundStyle(Color.orange)
+                }
                 Spacer()
                 Button("取消") { dismiss() }
+                    .buttonStyle(.charkle(.standard, size: .sm))
                     .keyboardShortcut(.cancelAction)
-                Button(existing == nil ? "创建智能文件夹" : "保存规则") {
+                Button(existing == nil ? "创建" : "保存") {
                     let finalName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ? "智能文件夹"
                         : name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -340,7 +347,7 @@ public struct SmartFolderEditorSheet: View {
                     onSave(record)
                     dismiss()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.charkle(.accent, size: .sm))
                 .keyboardShortcut(.defaultAction)
                 .disabled(!draftRule.hasAnyCondition)
             }
@@ -365,17 +372,11 @@ public struct SmartFolderEditorSheet: View {
 
     private func ruleCard<Content: View>(
         title: String,
-        subtitle: String,
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(title)
-                    .font(CharkleTheme.text(.body, weight: .semibold))
-                Text(subtitle)
-                    .font(CharkleTheme.text(.caption))
-                    .foregroundStyle(.secondary)
-            }
+            Text(title)
+                .font(CharkleTheme.text(.body, weight: .semibold))
             content()
         }
         .padding(12)
@@ -404,48 +405,6 @@ public struct SmartFolderEditorSheet: View {
             selectedColorHexes.remove(at: idx)
         } else {
             selectedColorHexes.append(hex)
-        }
-    }
-}
-
-private struct SmartFolderFlowLayout: Layout {
-    var spacing: CGFloat = 6
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxW = max(1, proposal.width ?? 480)
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var lineH: CGFloat = 0
-        for view in subviews {
-            let raw = view.sizeThatFits(ProposedViewSize(width: maxW, height: nil))
-            let size = CGSize(width: min(raw.width, maxW), height: raw.height)
-            if x + size.width > maxW, x > 0 {
-                x = 0
-                y += lineH + spacing
-                lineH = 0
-            }
-            lineH = max(lineH, size.height)
-            x += size.width + spacing
-        }
-        return CGSize(width: maxW, height: y + lineH)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let maxW = max(1, bounds.width)
-        var x = bounds.minX
-        var y = bounds.minY
-        var lineH: CGFloat = 0
-        for view in subviews {
-            let raw = view.sizeThatFits(ProposedViewSize(width: maxW, height: nil))
-            let size = CGSize(width: min(raw.width, maxW), height: raw.height)
-            if x + size.width > bounds.maxX, x > bounds.minX {
-                x = bounds.minX
-                y += lineH + spacing
-                lineH = 0
-            }
-            view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-            lineH = max(lineH, size.height)
-            x += size.width + spacing
         }
     }
 }

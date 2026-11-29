@@ -35,6 +35,7 @@ public struct MainWindowView: View {
     @State private var quickBatchTagDraft: String = ""
     @State private var showBatchTagPopover: Bool = false
     @State private var pendingPermanentDeleteIDs: [UUID] = []
+    @State private var pendingPermanentDeleteIsEmptyTrash: Bool = false
     @State private var showCreateSubfolderPopover: Bool = false
     @State private var subfolderNameDraft: String = ""
     @State private var showInboxBatchTriageSheet: Bool = false
@@ -149,6 +150,9 @@ public struct MainWindowView: View {
                         withAnimation(CharkleMotion.accessible(CharkleMotion.enterMd, reduced: reduceMotion)) {
                             coordinator.presentSmartDeduplication(folderID: folderID)
                         }
+                    },
+                    onRequestEmptyTrash: {
+                        requestEmptyTrash()
                     },
                     onSelectDestination: { dest in
                         navigate(to: dest)
@@ -494,27 +498,34 @@ public struct MainWindowView: View {
             .tint(activeAccent)
         }
         .alert(
-            pendingPermanentDeleteIDs.count == library.assets.count && coordinator.selectedDestination == .trash && pendingPermanentDeleteIDs.count > 1
+            (pendingPermanentDeleteIsEmptyTrash || (pendingPermanentDeleteIDs.count == library.assets.count && coordinator.selectedDestination == .trash && pendingPermanentDeleteIDs.count > 1))
                 ? "清空废纸篓（共 \(pendingPermanentDeleteIDs.count) 项）？"
                 : "彻底删除 \(pendingPermanentDeleteIDs.count) 项素材？",
             isPresented: Binding(
                 get: { !pendingPermanentDeleteIDs.isEmpty },
-                set: { if !$0 { pendingPermanentDeleteIDs = [] } }
+                set: {
+                    if !$0 {
+                        pendingPermanentDeleteIDs = []
+                        pendingPermanentDeleteIsEmptyTrash = false
+                    }
+                }
             )
         ) {
             Button("取消", role: .cancel) {
                 pendingPermanentDeleteIDs = []
+                pendingPermanentDeleteIsEmptyTrash = false
             }
             Button("彻底删除", role: .destructive) {
                 let ids = pendingPermanentDeleteIDs
                 pendingPermanentDeleteIDs = []
+                pendingPermanentDeleteIsEmptyTrash = false
                 Task {
                     await library.permanentlyDeleteAssets(ids)
                     coordinator.showToast("已彻底删除 \(ids.count) 项素材", icon: "trash.slash")
                 }
             }
         } message: {
-            Text("彻底删除后将无法从废纸篓恢复。")
+            Text("彻底删除后无法恢复。")
         }
         .alert(
             "素材库数据库初始化失败",
@@ -695,7 +706,7 @@ public struct MainWindowView: View {
                         Task {
                             await library.togglePinOffline(ids: ids, pinned: pinned)
                             coordinator.showToast(
-                                pinned ? "已设为始终保留在本地" : "已取消始终保留，将按需管理空间",
+                                pinned ? "已保留在本地" : "已取消本地保留",
                                 icon: pinned ? "arrow.down.circle.fill" : "icloud"
                             )
                         }
@@ -715,6 +726,52 @@ public struct MainWindowView: View {
                     },
                     onFocusedAssetChanged: { focusedID in
                         coordinator.focusedStageAssetID = focusedID
+                    },
+                    folderIconProvider: { hex, isDark in
+                        CharkleIconCache.shared.menuFolderIcon(colorHex: hex, isDark: isDark)
+                    },
+                    onOpenSourceURL: { url in
+                        NSWorkspace.shared.open(url)
+                    },
+                    onCutAssets: { ids in
+                        Task {
+                            let count = await library.cutAssets(ids)
+                            coordinator.showToast("已剪切 \(count) 项素材", icon: "scissors")
+                        }
+                    },
+                    onCreateMoodboardWithAssets: { ids in
+                        library.selectedAssetIDs = Set(ids)
+                        coordinator.presentMoodboardGenerator(entry: ids.count >= 2 ? .selection : .seedAssets)
+                    },
+                    onCopyColorHex: { copyColorHex($0) },
+                    onRetagAssets: { ids in
+                        triggerAIRetagging(for: ids)
+                    },
+                    onPermanentlyDeleteAssets: { ids in
+                        pendingPermanentDeleteIsEmptyTrash = false
+                        pendingPermanentDeleteIDs = ids
+                    },
+                    onOpenInPureRef: { ids in
+                        exportAssetsToPureRef(ids, suggestedTitle: nil, openInPureRef: true)
+                    },
+                    onExportToPureRef: { ids in
+                        exportAssetsToPureRef(ids, suggestedTitle: nil, openInPureRef: false)
+                    },
+                    onOpenVersionDiff: { asset in
+                        openVersionDiff(for: asset)
+                    },
+                    onSetPrimaryVersion: { assetID in
+                        Task {
+                            _ = await library.setPrimaryVersion(assetID)
+                            let vNum = library.allAssetsByID[assetID]?.richMetadata?.versionStack?.versionNumber ?? 1
+                            coordinator.showToast("已将 v\(vNum) 设为主版本", icon: "pin.fill", tone: .success)
+                        }
+                    },
+                    onUnstackVersion: { assetID in
+                        Task {
+                            _ = await library.unstackVersion(assetID)
+                            coordinator.showToast("已拆分为独立素材", icon: "rectangle.portrait.and.arrow.right")
+                        }
                     }
                 )
             } else if coordinator.galleryLayoutMode == .galleryFilmstrip {
@@ -783,7 +840,7 @@ public struct MainWindowView: View {
                         Task {
                             await library.togglePinOffline(ids: ids, pinned: pinned)
                             coordinator.showToast(
-                                pinned ? "已设为始终保留在本地" : "已取消始终保留，将按需管理空间",
+                                pinned ? "已保留在本地" : "已取消本地保留",
                                 icon: pinned ? "arrow.down.circle.fill" : "icloud"
                             )
                         }
@@ -839,6 +896,39 @@ public struct MainWindowView: View {
                     },
                     onFocusedAssetChanged: { focusedID in
                         coordinator.focusedStageAssetID = focusedID
+                    },
+                    onOpenSourceURL: { url in
+                        NSWorkspace.shared.open(url)
+                    },
+                    onCreateMoodboardWithAssets: { ids in
+                        library.selectedAssetIDs = Set(ids)
+                        coordinator.presentMoodboardGenerator(entry: ids.count >= 2 ? .selection : .seedAssets)
+                    },
+                    onCopyColorHex: { copyColorHex($0) },
+                    onOpenInPureRef: { ids in
+                        exportAssetsToPureRef(ids, suggestedTitle: nil, openInPureRef: true)
+                    },
+                    onExportToPureRef: { ids in
+                        exportAssetsToPureRef(ids, suggestedTitle: nil, openInPureRef: false)
+                    },
+                    onMergeIntoVersionStack: { ids, anchorID in
+                        mergeSelectedAssetsIntoStack(ids, anchorID: anchorID)
+                    },
+                    onOpenVersionDiff: { asset in
+                        openVersionDiff(for: asset)
+                    },
+                    onSetPrimaryVersion: { assetID in
+                        Task {
+                            _ = await library.setPrimaryVersion(assetID)
+                            let vNum = library.allAssetsByID[assetID]?.richMetadata?.versionStack?.versionNumber ?? 1
+                            coordinator.showToast("已将 v\(vNum) 设为主版本", icon: "pin.fill", tone: .success)
+                        }
+                    },
+                    onUnstackVersion: { assetID in
+                        Task {
+                            _ = await library.unstackVersion(assetID)
+                            coordinator.showToast("已拆分为独立素材", icon: "rectangle.portrait.and.arrow.right")
+                        }
                     }
                 )
             } else if coordinator.galleryLayoutMode == .compactList {
@@ -880,7 +970,7 @@ public struct MainWindowView: View {
                             _ = await library.setPrimaryVersion(assetID)
                             let vNum = library.allAssetsByID[assetID]?.richMetadata?.versionStack?.versionNumber ?? 1
                             coordinator.showToast(
-                                "已将 v\(vNum) 锁定为主版本，直接拖拽/拷贝均指向此版",
+                                "已将 v\(vNum) 设为主版本",
                                 icon: "pin.fill",
                                 tone: .success
                             )
@@ -900,6 +990,16 @@ public struct MainWindowView: View {
                     },
                     onPasteIntoCurrentFolder: {
                         pasteIntoCurrentGalleryFolder()
+                    },
+                    onOpenSourceURL: { url in
+                        NSWorkspace.shared.open(url)
+                    },
+                    onCopyColorHex: { copyColorHex($0) },
+                    onOpenInPureRef: { ids in
+                        exportAssetsToPureRef(ids, suggestedTitle: nil, openInPureRef: true)
+                    },
+                    onExportToPureRef: { ids in
+                        exportAssetsToPureRef(ids, suggestedTitle: nil, openInPureRef: false)
                     }
                 )
             } else {
@@ -926,6 +1026,16 @@ public struct MainWindowView: View {
                     activeQuickLookID: coordinator.quickLookAssetID,
                     isOverlayPresented: coordinator.isModalOverlayPresented || showInboxBatchTriageSheet,
                     revealRequest: coordinator.pendingGalleryReveal,
+                    moodboardMenuItems: moodboards.boards.map { board in
+                        ContextMenuMoodboardItem(
+                            id: board.id,
+                            title: board.title,
+                            isActive: coordinator.activeMoodboardID == board.id
+                        )
+                    },
+                    folderIconProvider: { hex, isDark in
+                        CharkleIconCache.shared.menuFolderIcon(colorHex: hex, isDark: isDark)
+                    },
                     callbacks: MasonryCallbacks(
                         onOpenQuickLook: { asset in openQuickLook(asset) },
                         onDropExternalInputs: { inputs in
@@ -955,7 +1065,7 @@ public struct MainWindowView: View {
                             Task {
                                 await library.togglePinOffline(ids: ids, pinned: pinned)
                                 coordinator.showToast(
-                                    pinned ? "已设为始终保留在本地" : "已取消始终保留，将按需管理空间",
+                                    pinned ? "已保留在本地" : "已取消本地保留",
                                     icon: pinned ? "arrow.down.circle.fill" : "icloud"
                                 )
                             }
@@ -1042,18 +1152,23 @@ public struct MainWindowView: View {
                             }
                         },
                         onOpenVersionDiff: { asset in
-                            let siblings = library.versionStackSiblings(for: asset.id)
-                            let baseID = siblings.count >= 2 ? siblings[siblings.count - 2].id : siblings.first?.id
-                            let targetID = siblings.last?.id ?? asset.id
-                            let playlist = library.assets.map(\.id)
-                            withAnimation(CharkleMotion.accessible(CharkleMotion.enterMd, reduced: reduceMotion)) {
-                                coordinator.openQuickLookInDiff(
-                                    assetID: targetID,
-                                    baseAssetID: baseID,
-                                    targetAssetID: targetID,
-                                    playlist: playlist
-                                )
+                            openVersionDiff(for: asset)
+                        },
+                        onOpenSourceURL: { url in
+                            NSWorkspace.shared.open(url)
+                        },
+                        onAddToSpecificMoodboard: { ids, boardID in
+                            let items = ids.compactMap { library.allAssetsByID[$0] }
+                            guard !items.isEmpty else { return }
+                            let title = moodboards.boards.first(where: { $0.id == boardID })?.title ?? "情绪板"
+                            Task {
+                                await moodboards.addAssetsToSpecificBoard(boardID: boardID, assets: items)
+                                coordinator.showToast("已加入「\(title)」(\(items.count) 项)", icon: "rectangle.3.group")
                             }
+                        },
+                        onCreateMoodboardWithAssets: { ids in
+                            library.selectedAssetIDs = Set(ids)
+                            coordinator.presentMoodboardGenerator(entry: ids.count >= 2 ? .selection : .seedAssets)
                         }
                     )
                 )
@@ -1245,7 +1360,7 @@ public struct MainWindowView: View {
                             .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                     }
                     .buttonStyle(CharkleButtonStyle(.subtle, size: .icon, iconDimension: 24))
-                    .help("在此文件夹内新建子文件夹")
+                    .help("新建子文件夹")
                     .popover(isPresented: $showCreateSubfolderPopover, arrowEdge: .bottom) {
                         createSubfolderPopoverContent(parentID: folderID)
                             .environment(\.charkleAccentSource, coordinator.accentSource)
@@ -1360,7 +1475,7 @@ public struct MainWindowView: View {
         .buttonStyle(CharkleMenuTriggerButtonStyle())
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("上级路径：\(fullAncestorPath)")
+        .help(fullAncestorPath)
     }
 
     private func parentFolderCrumbButton(_ crumb: FolderRecord, maxWidth: CGFloat?) -> some View {
@@ -1473,7 +1588,7 @@ public struct MainWindowView: View {
             text: $searchDraft,
             tokens: tokens,
             onRemoveToken: removeFilterToken,
-            placeholder: isUltraCompact ? "搜索素材或描述画面…" : "搜索素材、描述画面、标签或颜色…",
+            placeholder: isUltraCompact ? "搜索素材…" : "搜索素材、标签或颜色…",
             isRefiningSearch: library.isRunningSemanticSearch,
             compact: galleryViewportWidth < 960,
             wrapsInGlassIsland: true,
@@ -1516,7 +1631,7 @@ public struct MainWindowView: View {
             }
             .buttonStyle(CharkleTactileButtonStyle())
             .fixedSize(horizontal: true, vertical: false)
-            .help("色彩、媒体与评分筛选 (⇧⌘S)")
+            .help("筛选 (⇧⌘S)")
             .popover(
                 isPresented: Binding(
                     get: { coordinator.isVisualFilterBarPresented },
@@ -1589,7 +1704,7 @@ public struct MainWindowView: View {
                 .buttonStyle(CharkleMenuTriggerButtonStyle())
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help("切换视图与缩放密度（也支持双指捏合或 ⌘+滚轮）")
+                .help("视图与缩放")
             } else {
                 CharkleSegmentedControl(
                     selection: Binding(
@@ -1650,7 +1765,7 @@ public struct MainWindowView: View {
             .buttonStyle(CharkleMenuTriggerButtonStyle())
             .menuIndicator(.hidden)
             .fixedSize()
-            .help("排序方式：\(library.filter.sortBy.localizedLabel)")
+            .help("排序：\(library.filter.sortBy.localizedLabel)")
 
             // Compact Density Control (inline slider >= 840pt; compact menu on 600..<840pt)
             if supportsDensity && !isUltraCompact {
@@ -1669,7 +1784,7 @@ public struct MainWindowView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("缩小卡片、显示更多列（也支持双指捏合或 ⌘+滚轮）")
+                        .help("缩小卡片")
 
                         Slider(
                             value: Binding(
@@ -1691,10 +1806,10 @@ public struct MainWindowView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("放大卡片、更清晰浏览细节（也支持双指捏合或 ⌘+滚轮）")
+                        .help("放大卡片")
                     }
                     .fixedSize(horizontal: true, vertical: false)
-                    .help("支持触控板双指捏合缩放或按住 ⌘+滚轮缩放")
+                    .help("卡片密度")
                 } else {
                     Menu {
                         Button("放大卡片") {
@@ -1718,7 +1833,7 @@ public struct MainWindowView: View {
                     .buttonStyle(CharkleMenuTriggerButtonStyle())
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .help("调整卡片密度（也支持双指捏合或 ⌘+滚轮）")
+                    .help("卡片密度")
                 }
             }
         }
@@ -1729,12 +1844,10 @@ public struct MainWindowView: View {
     }
 
     private func actionSyncInspectorIsland(isUltraCompact: Bool, showFullSyncLabel: Bool) -> some View {
-        let ctaLabel: String? = if galleryViewportWidth >= 1360 {
-            "快速生成情绪板"
-        } else if galleryViewportWidth >= 1180 {
-            "生成情绪板"
+        let ctaLabel: String? = if galleryViewportWidth >= 1180 {
+            "新建情绪板"
         } else if galleryViewportWidth >= 900 {
-            "生成"
+            "新建"
         } else {
             nil
         }
@@ -1764,7 +1877,7 @@ public struct MainWindowView: View {
             }
             .buttonStyle(CharkleTactileButtonStyle())
             .fixedSize(horizontal: true, vertical: false)
-            .help("快速生成情绪板 (⌘N)")
+            .help("新建情绪板 (⌘N)")
 
             CharkleHairlineDivider(axis: .vertical)
                 .frame(height: 15)
@@ -1798,7 +1911,7 @@ public struct MainWindowView: View {
                     .contentShape(Circle())
             }
             .buttonStyle(CharkleTactileButtonStyle())
-            .help("显示 / 隐藏右侧检查器 (⌘⌥I)")
+            .help("检查器 (⌥⌘I)")
         }
         .padding(.horizontal, isUltraCompact ? 6 : 8)
         .frame(height: 34)
@@ -1961,7 +2074,7 @@ public struct MainWindowView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("筛选 \(star) 星及以上素材")
+                        .help("\(star) 星及以上")
                     }
                 }
 
@@ -2009,10 +2122,10 @@ public struct MainWindowView: View {
     private static func layoutModeHelpText(for mode: GalleryLayoutMode) -> String {
         switch mode {
         case .verticalMasonry: "纵向瀑布流 (1)"
-        case .horizontalJustified: "横向等高瀑布流（竖图自动对齐，2）"
-        case .galleryFilmstrip: "画廊视图（底部胶片挑图，3）"
-        case .ringGallery: "环形画廊（3D 外圈景深浏览，4）"
-        case .compactList: "紧凑视图（单列列表 / 双列网格，5）"
+        case .horizontalJustified: "横向等高流 (2)"
+        case .galleryFilmstrip: "画廊胶片 (3)"
+        case .ringGallery: "环形画廊 (4)"
+        case .compactList: "紧凑列表 (5)"
         }
     }
 
@@ -2056,17 +2169,18 @@ public struct MainWindowView: View {
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(activeAccent)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("收件箱智能分拣预览")
+                    Text("智能分拣")
                         .font(CharkleTheme.text(.headline, weight: .semibold))
-                    Text("共分析 \(recs.count) 项待整理素材，其中 \(actionable.count) 项匹配到已有目录；高置信度项已默认勾选。")
+                    Text("\(actionable.count)/\(recs.count) 项匹配已有文件夹")
                         .font(CharkleTheme.text(.caption))
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
                 Spacer()
             }
 
             if recs.isEmpty {
-                Text("收件箱暂无可分拣素材。")
+                Text("暂无可分拣素材")
                     .font(CharkleTheme.text(.caption))
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 32)
@@ -2154,7 +2268,7 @@ public struct MainWindowView: View {
 
             HStack {
                 if !actionable.isEmpty {
-                    Button(selectedRecs.count == actionable.count ? "取消全选" : "全选推荐项") {
+                    Button(selectedRecs.count == actionable.count ? "取消全选" : "全选") {
                         if selectedRecs.count == actionable.count {
                             selectedTriageIDs.removeAll()
                         } else {
@@ -2172,7 +2286,7 @@ public struct MainWindowView: View {
                 .buttonStyle(CharkleButtonStyle(.standard, size: .sm))
                 .keyboardShortcut(.cancelAction)
 
-                Button("归档已勾选 (\(selectedRecs.count) 项)") {
+                Button("归档 (\(selectedRecs.count))") {
                     let batch = selectedRecs
                     showInboxBatchTriageSheet = false
                     Task {
@@ -2268,7 +2382,7 @@ public struct MainWindowView: View {
                 }
                 .buttonStyle(CharkleTactileButtonStyle())
                 .disabled(library.isRunningInboxTriage)
-                .help("批量识别收件箱素材并推荐归档目录")
+                .help("智能分拣")
             }
 
             // Quick 1–9 Folder Archive Chips (in deterministic tree order + full hierarchical menu)
@@ -2351,7 +2465,7 @@ public struct MainWindowView: View {
                     }
                 }
                 Divider()
-                Button("用当前收件箱创建新情绪板…") {
+                Button("新建情绪板…") {
                     library.selectedAssetIDs = Set(library.assets.prefix(16).map(\.id))
                     coordinator.presentMoodboardGenerator(entry: .selection)
                 }
@@ -2361,7 +2475,7 @@ public struct MainWindowView: View {
                         .font(.system(size: 12, weight: .medium))
                         .symbolVariant(.fill)
                         .foregroundStyle(activeAccent)
-                    Text(isNarrowBar ? "收入板" : "收入情绪板")
+                    Text(isNarrowBar ? "情绪板" : "加入情绪板")
                         .font(CharkleTheme.text(.caption, weight: .semibold))
                         .foregroundStyle(.primary.opacity(0.90))
                         .lineLimit(1)
@@ -2412,7 +2526,7 @@ public struct MainWindowView: View {
                     isInboxTrashHovered = hovering
                 }
             }
-            .help("将当前选中或首项移至废纸篓 (Delete)")
+            .help("移至废纸篓 (⌫)")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, barVerticalPadding)
@@ -2438,14 +2552,15 @@ public struct MainWindowView: View {
             Button {
                 Task {
                     await library.restoreAssets(allIDs)
-                    coordinator.showToast("已将 \(allIDs.count) 项全部放回原处", icon: "arrow.uturn.backward")
+                    coordinator.showToast("已将 \(allIDs.count) 项放回原处", icon: "arrow.uturn.backward")
                 }
             } label: {
-                Label("全部放回原处", systemImage: "arrow.uturn.backward")
+                Label("全部放回", systemImage: "arrow.uturn.backward")
             }
             .buttonStyle(CharkleButtonStyle(.standard, size: .xs, cornerRadius: 999))
 
             Button(role: .destructive) {
+                pendingPermanentDeleteIsEmptyTrash = true
                 pendingPermanentDeleteIDs = allIDs
             } label: {
                 Label("清空废纸篓…", systemImage: "trash.slash")
@@ -2590,7 +2705,7 @@ public struct MainWindowView: View {
             let outcome = await library.retagAssetsWithCloudAI(ids: ids)
             switch outcome {
             case .aiDisabled:
-                coordinator.showToast("请先在「设置 → 智能与搜索」中开启云端增强智能或进阶视觉定位闭集打标", icon: "sparkles", tone: .warning)
+                coordinator.showToast("请先在「设置 → AI 智能」中开启 AI 打标", icon: "sparkles", tone: .warning)
             case .cancelled(let completed, let total):
                 coordinator.showToast("已停止重新打标（已完成 \(completed)/\(total) 项）", icon: "stop.circle")
             case .finished(let succeeded, let failed, let total, let firstError):
@@ -2607,7 +2722,7 @@ public struct MainWindowView: View {
                     )
                 } else {
                     coordinator.showToast(
-                        firstError ?? "重新打标失败，请检查云端增强智能或 TypeSafe 配置",
+                        firstError ?? "重新打标失败，请检查 AI 配置",
                         icon: "exclamationmark.triangle",
                         tone: .warning
                     )
@@ -2645,41 +2760,29 @@ public struct MainWindowView: View {
         return VStack(spacing: 14) {
             if isTrash && !isFiltered {
                 CharkleEmptyStateVignette(.emptyTrash)
-                Text("废纸篓是空的")
+                Text("废纸篓为空")
                     .font(CharkleTheme.text(.headline, weight: .semibold))
-                Text("已移至废纸篓的素材会暂存在此，可随时恢复或彻底删除。")
-                    .font(CharkleTheme.text(.body))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 380)
-            } else {
-                CharkleEmptyStateVignette(
-                    isFiltered ? .noFilterResults : (isFolder ? .emptyFolder : .emptyLibrary)
-                )
-                Text(isFiltered ? "没有符合筛选条件的素材" : (isFolder ? "当前文件夹还没有素材" : "这里还没有素材"))
+            } else if isFiltered {
+                CharkleEmptyStateVignette(.noFilterResults)
+                Text("暂无匹配结果")
                     .font(CharkleTheme.text(.headline, weight: .semibold))
-                Text("拖入图片、视频、文档、设计文件或网页链接，或按 ⌥⇧V 采集剪贴板。")
-                    .font(CharkleTheme.text(.body))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 400)
-                HStack(spacing: 10) {
-                    if isFiltered {
-                        Button("清除筛选条件") {
-                            searchDebounceTask?.cancel()
-                            library.filter.searchQuery = ""
-                            searchDraft = ""
-                            library.filter.clearVisualFilters()
-                            if case .tag = coordinator.selectedDestination {
-                                coordinator.selectedDestination = .allItems
-                            }
-                            Task { await library.refreshAssets(semanticEnhancementDelayMs: nil) }
-                        }
-                        .buttonStyle(CharkleButtonStyle(.standard, size: .md))
+                Button("清除筛选") {
+                    searchDebounceTask?.cancel()
+                    library.filter.searchQuery = ""
+                    searchDraft = ""
+                    library.filter.clearVisualFilters()
+                    if case .tag = coordinator.selectedDestination {
+                        coordinator.selectedDestination = .allItems
                     }
-                    Button("采集剪贴板 (⌥⇧V)") { onCollectClipboard() }
-                        .buttonStyle(CharkleButtonStyle(.accent, size: .md))
+                    Task { await library.refreshAssets(semanticEnhancementDelayMs: nil) }
                 }
+                .buttonStyle(CharkleButtonStyle(.standard, size: .md))
+            } else {
+                CharkleEmptyStateVignette(isFolder ? .emptyFolder : .emptyLibrary)
+                Text(isFolder ? "文件夹为空" : "暂无素材")
+                    .font(CharkleTheme.text(.headline, weight: .semibold))
+                Button("采集剪贴板") { onCollectClipboard() }
+                    .buttonStyle(CharkleButtonStyle(.accent, size: .md))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2736,7 +2839,7 @@ public struct MainWindowView: View {
                             Image(systemName: "sparkles.rectangle.stack")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .symbolVariant(.fill)
-                            Text(isCompactPill ? "生成板" : "生成情绪板")
+                            Text(isCompactPill ? "情绪板" : "新建情绪板")
                                 .lineLimit(1)
                         }
                     }
@@ -2757,7 +2860,7 @@ public struct MainWindowView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .help("将所选素材合并为历史版本")
+                    .help("合并为版本")
 
                     Menu {
                         CharkleHierarchicalFolderMenuContent(
@@ -2804,7 +2907,7 @@ public struct MainWindowView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .help("批量添加标签")
+                    .help("添加标签")
                     .popover(isPresented: $showBatchTagPopover) {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("为 \(ids.count) 项素材添加标签")
@@ -2853,7 +2956,7 @@ public struct MainWindowView: View {
                         .padding(.vertical, isCompactPill && !library.isEnrichingTags ? 0 : 5)
                     }
                     .buttonStyle(.plain)
-                    .help(library.isEnrichingTags ? "点击停止批量重新打标" : "按当前语言格式重新生成建议标签并优先合并已有标签")
+                    .help(library.isEnrichingTags ? "停止打标" : "AI 重新打标")
 
                     let extractableLinkAssets = selectedAssets.filter(\.hasExtractableLinkMedia)
                     if !extractableLinkAssets.isEmpty {
@@ -2890,7 +2993,7 @@ public struct MainWindowView: View {
                             }
                         }
                         .buttonStyle(.plain)
-                        .help("将所选 YouTube / B站 / X / 小红书及网页链接中的视频与图片批量保存为独立素材")
+                        .help("提取链接媒体")
                     }
 
                     Menu {
@@ -2902,7 +3005,7 @@ public struct MainWindowView: View {
                         Button {
                             exportAssetsToPureRef(ids, suggestedTitle: nil, openInPureRef: false)
                         } label: {
-                            Label("导出为 PureRef (.pur)…", systemImage: "square.and.arrow.up")
+                            Label("导出为 .pur…", systemImage: "square.and.arrow.up")
                         }
                     } label: {
                         if isCompactPill {
@@ -2920,7 +3023,7 @@ public struct MainWindowView: View {
                     .buttonStyle(CharkleMenuTriggerButtonStyle())
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .help("将所选素材自动排板并在 PureRef 中打开或导出为 .pur 文件")
+                    .help("发送到 PureRef")
 
                     Menu {
                         ForEach(1...5, id: \.self) { star in
@@ -2945,14 +3048,14 @@ public struct MainWindowView: View {
                     .buttonStyle(CharkleMenuTriggerButtonStyle())
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .help("批量评分")
+                    .help("评分")
 
                     Button {
                         let nextPinned = !allKeptLocally
                         Task {
                             await library.togglePinOffline(ids: ids, pinned: nextPinned)
                             coordinator.showToast(
-                                nextPinned ? "已将 \(ids.count) 项设为始终保留在本地" : "已取消 \(ids.count) 项的始终保留",
+                                nextPinned ? "已将 \(ids.count) 项保留在本地" : "已取消 \(ids.count) 项本地保留",
                                 icon: nextPinned ? "arrow.down.circle.fill" : "icloud"
                             )
                         }
@@ -2964,7 +3067,7 @@ public struct MainWindowView: View {
                             .frame(width: 26, height: 26)
                     }
                     .buttonStyle(.plain)
-                    .help(allKeptLocally ? "取消全部保留在本地" : "全部始终保留在本地")
+                    .help(allKeptLocally ? "取消本地保留" : "保留在本地")
 
                     Button(role: .destructive) {
                         Task {
@@ -3014,14 +3117,9 @@ public struct MainWindowView: View {
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 20) {
                 HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("情绪板创作台")
-                            .font(CharkleTheme.text(.title, weight: .semibold))
-                            .tracking(-0.3)
-                        Text("本地优先素材库与自由情绪板画布")
-                            .font(CharkleTheme.text(.body))
-                            .foregroundStyle(.secondary)
-                    }
+                    Text("情绪板")
+                        .font(CharkleTheme.text(.title, weight: .semibold))
+                        .tracking(-0.3)
                     Spacer()
                     Button {
                         onImportPureRef()
@@ -3029,7 +3127,7 @@ public struct MainWindowView: View {
                         Label("导入 PureRef", systemImage: "square.grid.2x2")
                     }
                     .buttonStyle(CharkleButtonStyle(.standard, size: .sm))
-                    .help("导入 PureRef (.pur) 场景并还原为可编辑情绪板")
+                    .help("导入 PureRef (.pur)")
 
                     Button {
                         Task {
@@ -3038,7 +3136,7 @@ public struct MainWindowView: View {
                             }
                         }
                     } label: {
-                        Text("新建空白板")
+                        Text("空白画布")
                     }
                     .buttonStyle(CharkleButtonStyle(.standard, size: .sm))
 
@@ -3049,7 +3147,7 @@ public struct MainWindowView: View {
                             Image(systemName: "sparkles.rectangle.stack")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .symbolVariant(.fill)
-                            Text("快速生成情绪板")
+                            Text("新建情绪板")
                         }
                     }
                     .buttonStyle(CharkleButtonStyle(.accent, size: .sm))
@@ -3058,15 +3156,10 @@ public struct MainWindowView: View {
                 if moodboards.boards.isEmpty {
                     VStack(spacing: 14) {
                         CharkleEmptyStateVignette(.emptyMoodboard)
-                        Text("还没有情绪板")
+                        Text("暂无情绪板")
                             .font(CharkleTheme.text(.headline, weight: .semibold))
-                        Text("通过灵感词、种子图、主色板或框选素材，快速生成可编辑情绪板。")
-                            .font(CharkleTheme.text(.body))
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: 400)
                         HStack(spacing: 10) {
-                            Button("新建空白板") {
+                            Button("空白画布") {
                                 Task {
                                     if let blank = await moodboards.createBlankBoard(title: "新情绪板") {
                                         coordinator.openMoodboard(blank.id)
@@ -3075,7 +3168,7 @@ public struct MainWindowView: View {
                             }
                             .buttonStyle(CharkleButtonStyle(.standard, size: .md))
 
-                            Button("快速生成情绪板") {
+                            Button("新建情绪板") {
                                 coordinator.presentMoodboardGenerator(entry: .prompt)
                             }
                             .buttonStyle(CharkleButtonStyle(.accent, size: .md))
@@ -3096,12 +3189,8 @@ public struct MainWindowView: View {
                                     .font(.system(size: 28, weight: .medium))
                                     .symbolVariant(.fill)
                                     .foregroundStyle(activeAccent)
-                                Text("新建灵感情绪板")
+                                Text("新建情绪板")
                                     .font(CharkleTheme.text(.body, weight: .semibold))
-                                Text("支持灵感词 / 种子图 / 配色定调 / 框选成板")
-                                    .font(CharkleTheme.text(.caption))
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
                             }
                             .frame(maxWidth: .infinity, minHeight: 220)
                             .padding(18)
@@ -3208,7 +3297,7 @@ public struct MainWindowView: View {
                         Image(systemName: "arrow.down.circle.fill")
                             .font(.system(size: 11))
                             .foregroundStyle(activeAccent)
-                            .help("已始终保留在本地")
+                            .help("已保留在本地")
                     }
                 }
 
@@ -3477,7 +3566,7 @@ public struct MainWindowView: View {
                             .symbolVariant(coordinator.isInspectorVisible ? .fill : .none)
                             .foregroundStyle(coordinator.isInspectorVisible ? activeAccent : CharkleTheme.secondaryInk(for: colorScheme))
                         if galleryViewportWidth >= 520 {
-                            Text(coordinator.isInspectorVisible ? "收起候选栏" : "候选替换池")
+                            Text(coordinator.isInspectorVisible ? "收起面板" : "画板面板")
                                 .font(CharkleTheme.text(.caption, weight: .medium))
                                 .lineLimit(1)
                         }
@@ -3487,7 +3576,7 @@ public struct MainWindowView: View {
                     .charkleLiquidGlass(.regular, in: Capsule(style: .continuous), interactive: true)
                 }
                 .buttonStyle(CharkleTactileButtonStyle())
-                .help(coordinator.isInspectorVisible ? "收起候选栏" : "候选替换池")
+                .help(coordinator.isInspectorVisible ? "收起面板 (⌥⌘I)" : "画板面板 (⌥⌘I)")
                 .padding(.top, 10)
                 .padding(.trailing, 14)
             }
@@ -4123,8 +4212,8 @@ public struct MainWindowView: View {
     private func exportCurrentBoardToFigmaBundle(options: MoodboardExportOptions) {
         guard let board = moodboards.activeBoard else { return }
         let panel = NSSavePanel()
-        panel.title = "导出到 Figma / FigJam（可编辑独立图层）"
-        panel.message = "保存为 .charkleboard 文件后，在 Figma / FigJam 中运行「Charkle → Figma Bridge」插件导入，即可保留独立图片、原图像素、便签、分组、色卡与连线。"
+        panel.title = "导出到 Figma / FigJam"
+        panel.message = "导出为 .charkleboard 文件，可在 Figma / FigJam 插件中导入。"
         let safeTitle = board.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Charkle情绪板" : board.title
         panel.nameFieldStringValue = "\(safeTitle).charkleboard"
         panel.allowedContentTypes = [UTType(filenameExtension: "charkleboard") ?? .zip]
@@ -4247,6 +4336,37 @@ public struct MainWindowView: View {
             let merged = await library.mergeAssetsIntoVersionStack(ids, targetAssetID: anchorID)
             if !merged.isEmpty {
                 coordinator.showToast("已将 \(ids.count) 项合并为历史版本", icon: "square.stack.3d.up.fill", tone: .success)
+            }
+        }
+    }
+
+    private func openVersionDiff(for asset: AssetRecord) {
+        let siblings = library.versionStackSiblings(for: asset.id)
+        let baseID = siblings.count >= 2 ? siblings[siblings.count - 2].id : siblings.first?.id
+        let targetID = siblings.last?.id ?? asset.id
+        let playlist = library.assets.map(\.id)
+        withAnimation(CharkleMotion.accessible(CharkleMotion.enterMd, reduced: reduceMotion)) {
+            coordinator.openQuickLookInDiff(
+                assetID: targetID,
+                baseAssetID: baseID,
+                targetAssetID: targetID,
+                playlist: playlist
+            )
+        }
+    }
+
+    private func requestEmptyTrash() {
+        let trashedIDs = library.allAssetsByID.values.filter(\.isTrashed).map(\.id)
+        if !trashedIDs.isEmpty {
+            pendingPermanentDeleteIsEmptyTrash = true
+            pendingPermanentDeleteIDs = trashedIDs
+        } else {
+            Task {
+                let fetched = (try? await library.engine.fetchAssets(matching: FilterCriteria(onlyTrashed: true))) ?? []
+                if !fetched.isEmpty {
+                    pendingPermanentDeleteIsEmptyTrash = true
+                    pendingPermanentDeleteIDs = fetched.map(\.id)
+                }
             }
         }
     }
@@ -4414,8 +4534,8 @@ public struct MainWindowView: View {
         }
 
         let panel = NSSavePanel()
-        panel.title = openInPureRef ? "本机未检测到 PureRef，另存为 .pur 场景" : "导出为 PureRef 场景 (.pur)"
-        panel.message = "将所选 \(ids.count) 项素材按比例整齐排板并打包为标准 .pur 场景文件（兼容 PureRef 1.x 与 2.x）。"
+        panel.title = openInPureRef ? "未检测到 PureRef，另存为 .pur" : "导出为 PureRef (.pur)"
+        panel.message = "将所选 \(ids.count) 项素材导出为 .pur 场景文件。"
         panel.nameFieldStringValue = "\(defaultTitle).pur"
         panel.allowedContentTypes = [UTType(filenameExtension: "pur") ?? .data]
         panel.allowsOtherFileTypes = true
@@ -4471,8 +4591,8 @@ public struct MainWindowView: View {
         }
 
         let panel = NSSavePanel()
-        panel.title = openInPureRef ? "本机未检测到 PureRef，另存为 .pur 场景" : "导出情绪板为 PureRef 场景 (.pur)"
-        panel.message = "保留当前情绪板的图片位置、尺寸、旋转、裁切、层级与文字便签，生成标准 .pur 文件（兼容 PureRef 1.x 与 2.x）。"
+        panel.title = openInPureRef ? "未检测到 PureRef，另存为 .pur" : "导出情绪板为 PureRef (.pur)"
+        panel.message = "导出当前情绪板为 .pur 场景文件。"
         panel.nameFieldStringValue = "\(safeTitle).pur"
         panel.allowedContentTypes = [UTType(filenameExtension: "pur") ?? .data]
         panel.allowsOtherFileTypes = true
@@ -4652,14 +4772,20 @@ private struct FloatingSyncStatusPill: View {
         }
         .contextMenu {
             if syncAndAI.syncConfig.mode != .localOnly {
-                Button("立即同步") {
+                Button {
                     onTriggerManualSync()
+                } label: {
+                    Label("立即同步", systemImage: "arrow.triangle.2.circlepath")
                 }
                 Divider()
             }
-            Button("打开存储与同步设置…") { onOpenSettings() }
+            Button {
+                onOpenSettings()
+            } label: {
+                Label("同步设置…", systemImage: "gearshape")
+            }
         }
-        .help(syncAndAI.syncConfig.mode == .localOnly ? "\(syncPillLabel)（点击打开存储设置）" : "\(syncPillLabel)（点击查看同步状态）")
+        .help(syncPillLabel)
     }
 
     private var syncDotColor: Color {
@@ -4861,15 +4987,10 @@ private struct InboxZeroCelebrationView: View {
                 Text("收件箱已清空")
                     .font(CharkleTheme.text(.title, weight: .semibold))
                     .tracking(-0.2)
-                Text("素材已全部整理完成。拖入文件到顶部刘海或按 \(GlobalHotkeyManager.displayString(for: .captureArea, fallback: "⌥⇧A")) 可随时采集。")
-                    .font(CharkleTheme.text(.body))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 420)
                 HStack(spacing: 10) {
-                    Button("浏览全部素材", action: onBrowseAll)
+                    Button("全部素材", action: onBrowseAll)
                         .buttonStyle(CharkleButtonStyle(.standard, size: .md))
-                    Button("生成情绪板", action: onGenerateBoard)
+                    Button("新建情绪板", action: onGenerateBoard)
                         .buttonStyle(CharkleButtonStyle(.accent, size: .md))
                 }
                 .padding(.top, 4)

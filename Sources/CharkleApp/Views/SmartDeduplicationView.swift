@@ -214,7 +214,7 @@ public struct SmartDeduplicationView: View {
             return .handled
         }
         .alert(
-            "确认彻底删除 \(pendingPermanentCleanupPlans?.reduce(0) { $0 + $1.removeAssetIDs.count } ?? 0) 项重复素材？",
+            "确认彻底删除 \(pendingPermanentCleanupPlans?.reduce(0) { $0 + $1.removeAssetIDs.count } ?? 0) 项重复？",
             isPresented: Binding(
                 get: { pendingPermanentCleanupPlans != nil },
                 set: { if !$0 { pendingPermanentCleanupPlans = nil } }
@@ -223,14 +223,14 @@ public struct SmartDeduplicationView: View {
             Button("取消", role: .cancel) {
                 pendingPermanentCleanupPlans = nil
             }
-            Button("彻底删除并保留最高质量版本", role: .destructive) {
+            Button("彻底删除", role: .destructive) {
                 if let plans = pendingPermanentCleanupPlans {
                     pendingPermanentCleanupPlans = nil
                     executeCleanup(plans: plans, disposal: .permanentlyDelete)
                 }
             }
         } message: {
-            Text("彻底删除不可撤销；若已勾选合并选项，重复项中的标签、评分、备注与情绪板引用将在删除前无损合并到保留的高质量版本。")
+            Text("此操作不可撤销。已开启合并时，标签与画板引用将保留至留存项。")
         }
     }
 
@@ -246,26 +246,13 @@ public struct SmartDeduplicationView: View {
                 .font(CharkleTheme.text(.headline, weight: .semibold))
                 .foregroundStyle(.primary)
 
-            Text("本地离线分析")
-                .font(CharkleTheme.text(.caption, weight: .medium))
-                .foregroundStyle(activeAccent)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(activeAccent.opacity(colorScheme == .dark ? 0.18 : 0.10), in: Capsule(style: .continuous))
-
             Spacer()
 
             if let report, !isScanning {
-                Text(
-                    String(
-                        format: "已扫描 %d 项（%.2fs）",
-                        report.scannedAssetCount,
-                        max(0.01, report.durationSeconds)
-                    )
-                )
-                .font(CharkleTheme.text(.caption))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
+                Text("已扫描 \(report.scannedAssetCount) 项")
+                    .font(CharkleTheme.text(.caption))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
             }
 
             Button {
@@ -344,7 +331,7 @@ public struct SmartDeduplicationView: View {
                         Text("重新扫描")
                     }
                 }
-                .buttonStyle(SettingsSecondaryButtonStyle())
+                .buttonStyle(.charkle(.standard, size: .sm))
                 .disabled(isScanning || isCleaning)
                 .fixedSize()
             }
@@ -387,31 +374,27 @@ public struct SmartDeduplicationView: View {
 
     private var scopeLabel: String {
         switch selectedScope {
-        case .allActive: "范围：全部素材"
-        case .inbox: "范围：收件箱"
-        case .folder(let id): "范围：\(library.folder(byID: id)?.name ?? "指定文件夹")"
+        case .allActive: "全部素材"
+        case .inbox: "收件箱"
+        case .folder(let id): library.folder(byID: id)?.name ?? "指定文件夹"
         }
     }
 
     // MARK: - Scanning & Empty States
 
     private var scanningBody: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
             Spacer()
             ProgressView(
                 value: Double(max(0, scanProgress.completed)),
                 total: Double(max(1, scanProgress.total))
             )
             .progressViewStyle(.linear)
-            .frame(width: 280)
+            .frame(width: 260)
 
-            Text(scanProgress.phase)
+            Text("正在扫描重复项…")
                 .font(CharkleTheme.text(.body, weight: .medium))
                 .foregroundStyle(.primary)
-
-            Text("纯本地比对文件内容、画面相似度、音频波形与来源链接，不消耗 AI 额度且不上传任何文件")
-                .font(CharkleTheme.text(.caption))
-                .foregroundStyle(.secondary)
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -421,21 +404,22 @@ public struct SmartDeduplicationView: View {
         VStack(spacing: 12) {
             Spacer()
             Image(systemName: "checkmark.seal.fill")
-                .font(.system(size: 40))
+                .font(.system(size: 38))
                 .foregroundStyle(SettingsPalette.positiveInk(for: colorScheme))
 
-            Text("素材库很整洁，未发现重复项")
+            Text("未发现重复项")
                 .font(CharkleTheme.text(.headline, weight: .semibold))
 
-            Text("已使用「\(sensitivity.localizedLabel)」精度校验 \(report.scannedAssetCount) 项素材（耗时 \(String(format: "%.2fs", max(0.01, report.durationSeconds)))）。")
-                .font(CharkleTheme.text(.body))
+            Text("已校验 \(report.scannedAssetCount) 项")
+                .font(CharkleTheme.text(.caption))
+                .monospacedDigit()
                 .foregroundStyle(.secondary)
 
             if sensitivity != .relaxed {
-                Button("切换至「宽松」模式再检一次") {
+                Button("宽松模式重扫") {
                     sensitivity = .relaxed
                 }
-                .buttonStyle(SettingsSecondaryButtonStyle())
+                .buttonStyle(.charkle(.standard, size: .sm))
                 .padding(.top, 4)
             }
             Spacer()
@@ -593,8 +577,9 @@ public struct SmartDeduplicationView: View {
                                 .background(activeAccent.opacity(0.12), in: Capsule(style: .continuous))
                         }
                     }
-                    Text("默认保留综合质量最高的 1 项，其余 \(removeCount) 项可清理（预计释放 \(ByteCountFormatter.string(fromByteCount: savedBytes, countStyle: .file))）")
+                    Text("可清理 \(removeCount) 项，释放 \(ByteCountFormatter.string(fromByteCount: savedBytes, countStyle: .file))")
                         .font(CharkleTheme.text(.caption))
+                        .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
 
@@ -607,9 +592,9 @@ public struct SmartDeduplicationView: View {
                     )
                     requestCleanup(plans: [plan])
                 } label: {
-                    Text("仅清理本组")
+                    Text("清理本组")
                 }
-                .buttonStyle(SettingsSecondaryButtonStyle())
+                .buttonStyle(.charkle(.standard, size: .sm))
                 .disabled(isCleaning)
                 .fixedSize()
             }
@@ -657,14 +642,14 @@ public struct SmartDeduplicationView: View {
             HStack(spacing: 6) {
                 if isKept {
                     Label(
-                        candidate.isRecommendedKeep ? "推荐保留（质量最高）" : "已手动指定保留",
+                        candidate.isRecommendedKeep ? "推荐保留" : "手动保留",
                         systemImage: "crown.fill"
                     )
                     .font(CharkleTheme.text(.caption, weight: .semibold))
                     .foregroundStyle(positiveTint)
                 } else {
                     Label(
-                        disposalMode == .moveToTrash ? "将移至废纸篓" : "将彻底删除",
+                        disposalMode == .moveToTrash ? "移至废纸篓" : "彻底删除",
                         systemImage: "trash"
                     )
                     .font(CharkleTheme.text(.caption, weight: .medium))
@@ -683,10 +668,10 @@ public struct SmartDeduplicationView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("全屏预览对比")
+                .help("快速预览")
 
                 if !isKept {
-                    Button("改为保留") {
+                    Button("保留此项") {
                         keeperOverrides[group.id] = asset.id
                     }
                     .buttonStyle(CharkleButtonStyle(.subtle, size: .xs))
@@ -800,12 +785,19 @@ public struct SmartDeduplicationView: View {
     private var footerActionBar: some View {
         HStack(spacing: 12) {
             Toggle(isOn: $mergeMetadata) {
-                Label("合并标签、评分、备注并自动迁移情绪板引用", systemImage: "arrow.triangle.merge")
+                Label("合并标签与画板引用", systemImage: "arrow.triangle.merge")
                     .font(CharkleTheme.text(.caption, weight: .medium))
             }
             .toggleStyle(.checkbox)
 
             Spacer()
+
+            if !selectedGroups.isEmpty {
+                Text("释放 \(ByteCountFormatter.string(fromByteCount: selectedReclaimableBytes, countStyle: .file))")
+                    .font(CharkleTheme.text(.caption))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
 
             Picker("清理方式", selection: $disposalMode) {
                 ForEach(DuplicateDisposalMode.allCases, id: \.self) { mode in
@@ -813,7 +805,7 @@ public struct SmartDeduplicationView: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 170)
+            .frame(width: 156)
 
             Button {
                 let plans: [DeduplicationResolutionPlan] = selectedGroups.map { group in
@@ -831,12 +823,12 @@ public struct SmartDeduplicationView: View {
                     }
                     Text(
                         selectedGroups.isEmpty
-                            ? "请先勾选重复组"
-                            : "清理已选 \(selectedRemovableCount) 项（释放 \(ByteCountFormatter.string(fromByteCount: selectedReclaimableBytes, countStyle: .file))）"
+                            ? "清理重复"
+                            : "清理 \(selectedRemovableCount) 项重复"
                     )
                 }
             }
-            .buttonStyle(SettingsPrimaryButtonStyle())
+            .buttonStyle(.charkle(.accent, size: .sm))
             .disabled(selectedGroups.isEmpty || isCleaning || isScanning)
             .fixedSize()
         }
@@ -920,10 +912,9 @@ public struct SmartDeduplicationView: View {
                     }
                 }
                 let sizeStr = ByteCountFormatter.string(fromByteCount: result.reclaimedBytes, countStyle: .file)
-                let verb = disposal == .permanentlyDelete ? "已彻底清理" : "已移至废纸篓"
-                let boardNote = result.updatedBoardCount > 0 ? "，已自动迁移 \(result.updatedBoardCount) 个情绪板引用" : ""
+                let verb = disposal == .permanentlyDelete ? "已删除" : "已移至废纸篓"
                 coordinator.showToast(
-                    "\(verb) \(result.removedAssetCount) 项重复素材（释放 \(sizeStr)）\(boardNote)",
+                    "\(verb) \(result.removedAssetCount) 项（释放 \(sizeStr)）",
                     icon: "checkmark.seal.fill",
                     tone: .success
                 )

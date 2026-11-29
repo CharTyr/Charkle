@@ -338,7 +338,7 @@ public struct QuickLookOverlayView: View {
                                 .charkleLiquidGlass(.darkNotch, in: Circle(), interactive: true)
                         }
                         .buttonStyle(CharkleTactileButtonStyle())
-                        .help("显示 / 隐藏右侧详情栏 (⌘⌥I)")
+                        .help("切换详情栏 (⌘⌥I)")
 
                         Button(action: performDismiss) {
                             Image(systemName: "xmark")
@@ -348,7 +348,7 @@ public struct QuickLookOverlayView: View {
                                 .charkleLiquidGlass(.darkNotch, in: Circle(), interactive: true)
                         }
                         .buttonStyle(CharkleTactileButtonStyle())
-                        .help("关闭预览 (Space / Esc)")
+                        .help("关闭 (Space)")
                     }
                     .padding(.leading, 88)
                     .padding(.trailing, 20)
@@ -881,7 +881,7 @@ public struct QuickLookOverlayView: View {
                         Button {
                             NSWorkspace.shared.open(url)
                         } label: {
-                            Label("在默认浏览器中打开", systemImage: "safari")
+                            Label("在浏览器中打开", systemImage: "safari")
                         }
                         .buttonStyle(.charkle(.accent, size: .sm))
                         .padding(16)
@@ -910,13 +910,13 @@ public struct QuickLookOverlayView: View {
                             Task {
                                 let extracted = await library.extractAllMediaFromLinkAsset(target)
                                 if !extracted.isEmpty {
-                                    coordinator.showToast("已保存网页视频为独立素材", icon: "film.stack")
+                                    coordinator.showToast("已保存到本地", icon: "film.stack")
                                 } else if let err = library.lastError {
                                     coordinator.showToast(err, icon: "exclamationmark.triangle", tone: .warning)
                                 }
                             }
                         } label: {
-                            Label("保存视频为独立素材", systemImage: "film.stack")
+                            Label("保存到本地", systemImage: "film.stack")
                         }
                         .buttonStyle(.charkle(.accent, size: .sm))
                     }
@@ -998,7 +998,7 @@ public struct QuickLookOverlayView: View {
                             )
                         }
                         .buttonStyle(CharkleTactileButtonStyle())
-                        .help("切换长图按宽滚动阅读 / 适应窗口缩放查看")
+                        .help("长图滚动 / 适应窗口")
 
                         hudDivider
                     }
@@ -1015,7 +1015,7 @@ public struct QuickLookOverlayView: View {
                         hudIconButton("plus.magnifyingglass", help: "放大") {
                             stepZoom(by: 1.25)
                         }
-                        hudIconButton("1.magnifyingglass", help: "重置缩放与变换 (0)") {
+                        hudIconButton("1.magnifyingglass", help: "重置缩放 (0)") {
                             resetViewTransform()
                         }
                     }
@@ -1023,10 +1023,10 @@ public struct QuickLookOverlayView: View {
                     hudDivider
 
                     HStack(spacing: 2) {
-                        hudIconButton("rotate.left", help: "逆时针旋转 90° (⇧R)") {
+                        hudIconButton("rotate.left", help: "左旋 90° (⇧R)") {
                             rotatePreview(by: -90)
                         }
-                        hudIconButton("rotate.right", help: "顺时针旋转 90° (R)") {
+                        hudIconButton("rotate.right", help: "右旋 90° (R)") {
                             rotatePreview(by: 90)
                         }
                         hudIconButton(
@@ -1066,7 +1066,7 @@ public struct QuickLookOverlayView: View {
                                 )
                             }
                             .buttonStyle(CharkleTactileButtonStyle())
-                            .help("还原旋转与翻转")
+                            .help("还原变换")
                             .transition(CharkleMotion.originTransition(anchor: .trailing, scale: 0.94, reduced: reduceMotion))
                         }
                     }
@@ -1087,7 +1087,7 @@ public struct QuickLookOverlayView: View {
                                     timestampSeconds: captured.timestampSeconds
                                 )
                             } else {
-                                coordinator.showToast("视频尚未就绪，请稍后再截取封面", icon: "exclamationmark.triangle", tone: .warning)
+                                coordinator.showToast("视频尚未就绪，请稍后再试", icon: "exclamationmark.triangle", tone: .warning)
                             }
                         }
                     } label: {
@@ -1108,7 +1108,7 @@ public struct QuickLookOverlayView: View {
                     }
                     .buttonStyle(CharkleTactileButtonStyle())
                     .disabled(isCapturingCoverFrame)
-                    .help("将当前播放位置的视频画面设为素材封面")
+                    .help("设当前帧为封面")
 
                     hudDivider
                 }
@@ -1176,13 +1176,13 @@ public struct QuickLookOverlayView: View {
                 } else {
                     hudIconButton(
                         asset.pinnedOffline ? "arrow.down.circle.fill" : "arrow.down.circle",
-                        help: asset.pinnedOffline ? "取消始终保留在本地" : "始终保留在本地"
+                        help: asset.pinnedOffline ? "取消保留本地" : "保留在本地"
                     ) {
                         let nextPinned = !asset.pinnedOffline
                         Task {
                             await library.togglePinOffline(ids: [asset.id], pinned: nextPinned)
                             coordinator.showToast(
-                                nextPinned ? "已设为始终保留在本地" : "已取消始终保留在本地",
+                                nextPinned ? "已保留在本地" : "已取消保留本地",
                                 icon: nextPinned ? "arrow.down.circle.fill" : "icloud"
                             )
                         }
@@ -1193,12 +1193,12 @@ public struct QuickLookOverlayView: View {
                             Button(board.title) {
                                 Task {
                                     await moodboards.addAssetsToSpecificBoard(boardID: board.id, assets: [asset])
-                                    coordinator.showToast("已加入情绪板「\(board.title)」", icon: "rectangle.3.group")
+                                    coordinator.showToast("已加入「\(board.title)」", icon: "rectangle.3.group")
                                 }
                             }
                         }
                         if moodboards.boards.isEmpty {
-                            Button("新建情绪板并加入…") {
+                            Button("新建情绪板…") {
                                 library.selectedAssetIDs = [asset.id]
                                 onClose()
                                 coordinator.presentMoodboardGenerator(entry: .selection)
@@ -1223,14 +1223,14 @@ public struct QuickLookOverlayView: View {
                         Task { _ = await library.revealInFinder(assetID: asset.id) }
                     }
                     if !asset.isTrashed {
-                        hudIconButton("doc.on.doc", help: "拷贝文件") {
+                        hudIconButton("doc.on.doc", help: "拷贝") {
                             Task {
                                 _ = await library.copyAssetsToPasteboard([asset.id])
                                 coordinator.showToast("已拷贝到剪贴板", icon: "doc.on.doc")
                             }
                         }
                     }
-                    hudIconButton("arrow.up.forward.app", help: "使用默认应用打开") {
+                    hudIconButton("arrow.up.forward.app", help: "默认应用打开") {
                         if let url = originalURL { NSWorkspace.shared.open(url) }
                     }
                 } else if let urlStr = asset.sourceURL, let webURL = URL(string: urlStr) {
@@ -1862,7 +1862,7 @@ struct QuickLookAudioStudioCard: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(asset.title)
                         .font(CharkleTheme.text(.headline, weight: .semibold))
-                    Text(fileURL != nil ? "音频原文件就绪，点击波形可跳转" : "音频波形预览（原文件按需下载后可播放）")
+                    Text(fileURL != nil ? "点击波形跳转" : "波形预览（待下载）")
                         .font(CharkleTheme.text(.caption))
                         .foregroundStyle(.secondary)
                 }

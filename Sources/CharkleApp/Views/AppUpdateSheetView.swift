@@ -103,23 +103,23 @@ public struct AppUpdateSheetView: View {
     private var headerTitle: String {
         switch appUpdater.state {
         case .idle, .checking:
-            return "检查 Charkle 更新"
+            return "检查更新"
         case .upToDate:
-            return "Charkle 已是最新版本"
+            return "已是最新版本"
         case .available:
-            return "发现 Charkle 新版本"
+            return "发现新版本"
         case .downloading:
-            return "正在下载更新"
+            return "正在下载"
         case .verifying:
-            return "正在校验安装包"
+            return "正在校验"
         case .readyToInstall:
-            return "更新已准备就绪"
+            return "准备安装"
         case .installing:
-            return "正在安装更新并重启"
+            return "正在安装"
         case .manualInstallRequired:
-            return "请手动完成安装"
+            return "手动安装"
         case .failed:
-            return "更新未能完成"
+            return "更新失败"
         }
     }
 
@@ -218,7 +218,7 @@ public struct AppUpdateSheetView: View {
     private func releaseNotesView(for update: AppReleaseUpdate) -> some View {
         let trimmed = update.releaseNotes.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            Text("本次更新包含稳定性与性能优化，完整变更日志可在 GitHub Release 页面查看。")
+            Text("暂无更新说明")
                 .font(CharkleTheme.text(.body))
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -250,7 +250,7 @@ public struct AppUpdateSheetView: View {
         case .downloading(_, let progress, let downloadedBytes, let totalBytes):
             VStack(alignment: .leading, spacing: 7) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("正在下载安装包…")
+                    Text("正在下载…")
                         .font(CharkleTheme.text(.body, weight: .medium))
                         .foregroundStyle(.primary)
                     Spacer()
@@ -264,20 +264,13 @@ public struct AppUpdateSheetView: View {
                     .tint(activeAccent)
             }
 
-        case .verifying(let update):
+        case .verifying:
             HStack(spacing: 10) {
                 ProgressView()
                     .controlSize(.small)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("正在校验完整性与签名…")
-                        .font(CharkleTheme.text(.body, weight: .medium))
-                        .foregroundStyle(.primary)
-                    Text(update.expectedSHA256 != nil
-                        ? "核对 SHA-256 校验和、应用标识与严格代码签名"
-                        : "核对应用标识与严格代码签名")
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
-                }
+                Text("正在校验安装包…")
+                    .font(CharkleTheme.text(.body, weight: .medium))
+                    .foregroundStyle(.primary)
                 Spacer()
             }
 
@@ -286,15 +279,9 @@ public struct AppUpdateSheetView: View {
                 Image(systemName: "checkmark.seal.fill")
                     .font(.system(size: 16))
                     .foregroundStyle(CharkleTheme.positive(for: colorScheme))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("SHA-256 校验与代码签名验证通过")
-                        .font(CharkleTheme.text(.body, weight: .semibold))
-                        .foregroundStyle(CharkleTheme.positive(for: colorScheme))
-                    Text("点击「重启并安装更新」后，Charkle 将保存当前数据、替换应用包并自动重新打开。")
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                Text("安装包已就绪，重启后生效")
+                    .font(CharkleTheme.text(.body, weight: .medium))
+                    .foregroundStyle(CharkleTheme.positive(for: colorScheme))
                 Spacer(minLength: 0)
             }
 
@@ -302,7 +289,7 @@ public struct AppUpdateSheetView: View {
             HStack(spacing: 10) {
                 ProgressView()
                     .controlSize(.small)
-                Text("正在保存情绪板数据并替换应用包，即将自动重启…")
+                Text("正在安装并重启…")
                     .font(CharkleTheme.text(.body, weight: .medium))
                     .foregroundStyle(.primary)
                 Spacer()
@@ -315,11 +302,11 @@ public struct AppUpdateSheetView: View {
                     .foregroundStyle(CharkleTheme.warning(for: colorScheme))
                     .padding(.top, 1)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(appUpdater.manualInstallReason ?? "当前运行位置不支持原地替换，请打开已校验的安装包手动拖拽安装。")
+                    Text(appUpdater.manualInstallReason ?? "请打开安装包手动完成安装")
                         .font(CharkleTheme.text(.caption, weight: .medium))
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("已验证安装包：\(dmgURL.lastPathComponent)")
+                    Text(dmgURL.lastPathComponent)
                         .font(CharkleTheme.text(.caption, design: .monospaced))
                         .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                 }
@@ -338,13 +325,9 @@ public struct AppUpdateSheetView: View {
             VStack(spacing: 10) {
                 ProgressView()
                     .controlSize(.regular)
-                Text("正在连接 GitHub Releases 获取最新版本…")
+                Text("正在检查更新…")
                     .font(CharkleTheme.text(.body, weight: .medium))
                     .foregroundStyle(.primary)
-                Text("校验来源：github.com/CharTyr/Charkle")
-                    .font(CharkleTheme.text(.caption))
-                    .monospacedDigit()
-                    .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
             }
 
         case .upToDate(let checkedAt):
@@ -352,7 +335,7 @@ public struct AppUpdateSheetView: View {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 28))
                     .foregroundStyle(CharkleTheme.positive(for: colorScheme))
-                Text("当前已是最新稳定版本")
+                Text("已是最新版本")
                     .font(CharkleTheme.text(.body, weight: .semibold))
                     .foregroundStyle(.primary)
                 Text("上次检查：\(SettingsHelpers.relativeTimeText(checkedAt))")
@@ -371,9 +354,6 @@ public struct AppUpdateSheetView: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
-                Text("请检查网络连接，或直接前往 GitHub Releases 页面手动下载。")
-                    .font(CharkleTheme.text(.caption))
-                    .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
             }
 
         default:
@@ -413,7 +393,7 @@ public struct AppUpdateSheetView: View {
                 appUpdater.openReleasePage()
             } label: {
                 HStack(spacing: 4) {
-                    Text("在 GitHub 查看")
+                    Text("GitHub")
                     Image(systemName: "arrow.up.right")
                         .font(.system(size: 10, weight: .semibold))
                 }
@@ -425,7 +405,7 @@ public struct AppUpdateSheetView: View {
                 appUpdater.openReleasePage()
             } label: {
                 HStack(spacing: 4) {
-                    Text("在 GitHub 查看")
+                    Text("GitHub")
                     Image(systemName: "arrow.up.right")
                         .font(.system(size: 10, weight: .semibold))
                 }
@@ -453,14 +433,14 @@ public struct AppUpdateSheetView: View {
             }
             .buttonStyle(.charkle(.standard, size: .sm))
 
-            Button("好") {
+            Button("完成") {
                 closeSheet()
             }
             .buttonStyle(.charkle(.accent, size: .sm))
             .keyboardShortcut(.defaultAction)
 
         case .available:
-            Button("稍后提醒") {
+            Button("稍后") {
                 closeSheet()
             }
             .buttonStyle(.charkle(.standard, size: .sm))
@@ -472,14 +452,14 @@ public struct AppUpdateSheetView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.down.circle.fill")
                         .font(.system(size: 12))
-                    Text("立即下载并更新")
+                    Text("下载更新")
                 }
             }
             .buttonStyle(.charkle(.accent, size: .sm))
             .keyboardShortcut(.defaultAction)
 
         case .downloading:
-            Button("取消下载") {
+            Button("取消") {
                 appUpdater.cancelDownload()
             }
             .buttonStyle(.charkle(.standard, size: .sm))
@@ -491,12 +471,12 @@ public struct AppUpdateSheetView: View {
             }
             .buttonStyle(.charkle(.standard, size: .sm))
 
-            Button("正在校验…") {}
+            Button("校验中…") {}
                 .buttonStyle(.charkle(.accent, size: .sm))
                 .disabled(true)
 
         case .readyToInstall:
-            Button("稍后再说") {
+            Button("稍后") {
                 closeSheet()
             }
             .buttonStyle(.charkle(.standard, size: .sm))
@@ -508,19 +488,19 @@ public struct AppUpdateSheetView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11.5, weight: .semibold))
-                    Text("重启并安装更新")
+                    Text("安装并重启")
                 }
             }
             .buttonStyle(.charkle(.accent, size: .sm))
             .keyboardShortcut(.defaultAction)
 
         case .installing:
-            Button("正在安装…") {}
+            Button("安装中…") {}
                 .buttonStyle(.charkle(.accent, size: .sm))
                 .disabled(true)
 
         case .manualInstallRequired:
-            Button("在访达中显示") {
+            Button("访达显示") {
                 appUpdater.revealDownloadedDMG()
             }
             .buttonStyle(.charkle(.standard, size: .sm))

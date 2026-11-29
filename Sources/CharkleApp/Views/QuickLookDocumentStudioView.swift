@@ -609,7 +609,7 @@ public struct QuickLookDocumentStudioView: View {
             }
             .buttonStyle(.charkle(.standard, size: .xs))
             .fixedSize()
-            .help("使用系统默认应用打开")
+            .help("默认应用打开")
         }
         .padding(.horizontal, 16)
         .frame(height: 46)
@@ -690,10 +690,10 @@ public struct QuickLookDocumentStudioView: View {
             structuredDocumentReaderView(p)
         } else {
             VStack(spacing: 8) {
-                Text("暂无可预览的文档内容")
+                Text("暂无可预览内容")
                     .font(CharkleTheme.text(.body, weight: .medium))
                     .foregroundStyle(.secondary)
-                Button("使用系统默认应用打开") {
+                Button("用默认应用打开") {
                     openAssetInDefaultApplication(assetID: asset.id)
                 }
                 .buttonStyle(.charkle(.standard, size: .sm))
@@ -2224,16 +2224,19 @@ public struct QuickLookDocumentStudioView: View {
         return VStack(alignment: .leading, spacing: 0) {
             if let report, !report.canSynthesizeTwoWay {
                 VStack(spacing: 14) {
-                    Image(systemName: "lock.shield")
-                        .font(.system(size: 32, weight: .regular))
-                        .foregroundStyle(activeAccent)
-                    Text("受保护文档结构（只读对比）")
+                    HStack(spacing: 6) {
+                        Image(systemName: "lock.shield")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("只读对比")
+                            .font(CharkleTheme.text(.caption, weight: .semibold))
+                    }
+                    .foregroundStyle(activeAccent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(activeAccent.opacity(0.12), in: Capsule(style: .continuous))
+
+                    Text("该格式不支持自动合并")
                         .font(CharkleTheme.text(.headline, weight: .semibold))
-                    Text(report.synthesisUnavailableReason ?? "Excel 公式工作簿与 PDF 签批件保持只读对比，避免破坏原格式；请在「对比」核查后用默认应用修改保存。")
-                        .font(CharkleTheme.text(.body))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 500)
 
                     HStack(spacing: 10) {
                         Button("返回对比") {
@@ -2241,7 +2244,7 @@ public struct QuickLookDocumentStudioView: View {
                         }
                         .buttonStyle(.charkle(.standard, size: .sm))
 
-                        Button("使用默认应用打开") {
+                        Button("用默认应用打开") {
                             openAssetInDefaultApplication(assetID: report.targetAssetID)
                         }
                         .buttonStyle(.charkle(.accent, size: .sm))
@@ -2283,7 +2286,7 @@ public struct QuickLookDocumentStudioView: View {
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 0) {
                         if changedHunksForMerge.isEmpty {
-                            Text("两版内容无差异，可直接生成或返回阅读")
+                            Text("两版无差异")
                                 .font(CharkleTheme.text(.body))
                                 .foregroundStyle(.secondary)
                                 .padding(.vertical, 24)
@@ -2437,7 +2440,7 @@ public struct QuickLookDocumentStudioView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "lock.shield")
                             .font(.system(size: 10.5, weight: .semibold))
-                        Text("受保护结构")
+                        Text("只读对比")
                             .font(CharkleTheme.text(.caption, weight: .medium))
                     }
                     .foregroundStyle(warnColor)
@@ -2464,9 +2467,16 @@ public struct QuickLookDocumentStudioView: View {
             }
 
             if hunk.isProtectedComplex {
-                Text(hunk.protectionReason ?? "涉及复杂跨行表格或嵌套域，已自动保留底稿原节点以确保格式完整。")
-                    .font(CharkleTheme.text(.caption))
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Text("已保留原结构")
+                        .font(CharkleTheme.text(.caption))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("用默认应用打开") {
+                        openAssetInDefaultApplication(assetID: compareTargetAssetID ?? asset.id)
+                    }
+                    .buttonStyle(.charkle(.subtle, size: .xs))
+                }
             } else if activeChoice == .customText {
                 TextField(
                     "微调合成后的段落文本…",

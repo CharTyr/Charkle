@@ -32,6 +32,10 @@ public struct CompactIndexGalleryView: View {
     public let onRetagAssets: ([UUID]) -> Void
     public let onRequestPermanentDelete: ([UUID]) -> Void
     public let onPasteIntoCurrentFolder: () -> Void
+    public let onOpenSourceURL: ((URL) -> Void)?
+    public let onCopyColorHex: ((String) -> Void)?
+    public let onOpenInPureRef: (([UUID]) -> Void)?
+    public let onExportToPureRef: (([UUID]) -> Void)?
 
     public enum QuickMediaScope: String, CaseIterable, Identifiable, Sendable {
         case all
@@ -94,7 +98,11 @@ public struct CompactIndexGalleryView: View {
         onUnstackVersion: @escaping (UUID) -> Void,
         onRetagAssets: @escaping ([UUID]) -> Void,
         onRequestPermanentDelete: @escaping ([UUID]) -> Void,
-        onPasteIntoCurrentFolder: @escaping () -> Void
+        onPasteIntoCurrentFolder: @escaping () -> Void,
+        onOpenSourceURL: ((URL) -> Void)? = nil,
+        onCopyColorHex: ((String) -> Void)? = nil,
+        onOpenInPureRef: (([UUID]) -> Void)? = nil,
+        onExportToPureRef: (([UUID]) -> Void)? = nil
     ) {
         self.assets = assets
         self.coordinator = coordinator
@@ -114,6 +122,10 @@ public struct CompactIndexGalleryView: View {
         self.onRetagAssets = onRetagAssets
         self.onRequestPermanentDelete = onRequestPermanentDelete
         self.onPasteIntoCurrentFolder = onPasteIntoCurrentFolder
+        self.onOpenSourceURL = onOpenSourceURL
+        self.onCopyColorHex = onCopyColorHex
+        self.onOpenInPureRef = onOpenInPureRef
+        self.onExportToPureRef = onExportToPureRef
     }
 
     private var activeAccent: Color {
@@ -368,10 +380,10 @@ public struct CompactIndexGalleryView: View {
 
     private var emptyFilteredScopePlaceholder: some View {
         VStack(spacing: 8) {
-            Text(quickScope == .docAndStacks ? "当前范围暂无文档" : "当前范围暂无媒体素材")
+            Text(quickScope == .docAndStacks ? "暂无文档" : "暂无媒体")
                 .font(CharkleTheme.text(.body, weight: .medium))
                 .foregroundStyle(.secondary)
-            Button("查看全部 \(assets.count) 项") {
+            Button("查看全部") {
                 withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
                     quickScope = .all
                 }
@@ -684,14 +696,36 @@ public struct CompactIndexGalleryView: View {
     @ViewBuilder
     private func compactCardContextMenu(for asset: AssetRecord, siblings: [AssetRecord]) -> some View {
         let targets = effectiveSelectionIDs(including: asset.id)
+        let isMulti = targets.count > 1
 
-        Button {
-            onOpenQuickLook(asset)
-        } label: {
-            Label(
-                asset.isExternalWebLink ? "在默认浏览器中打开 (Space)" : "快速预览 (Space)",
-                systemImage: asset.isExternalWebLink ? "safari" : "eye"
-            )
+        // 1. Primary Viewing Group
+        if asset.isExternalWebLink {
+            Button {
+                onOpenQuickLook(asset)
+            } label: {
+                Label("在浏览器中打开", systemImage: "safari")
+            }
+        } else {
+            Button {
+                onOpenQuickLook(asset)
+            } label: {
+                Label("快速预览", systemImage: "eye")
+            }
+
+            if let rawURL = asset.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawURL.isEmpty,
+               let webURL = URL(string: rawURL),
+               webURL.scheme != nil {
+                Button {
+                    if let onOpenSourceURL {
+                        onOpenSourceURL(webURL)
+                    } else {
+                        NSWorkspace.shared.open(webURL)
+                    }
+                } label: {
+                    Label("打开来源网页", systemImage: "safari")
+                }
+            }
         }
 
         Button {
@@ -705,6 +739,7 @@ public struct CompactIndexGalleryView: View {
             Label("在访达中显示", systemImage: "folder")
         }
 
+        // 2. Trashed vs Active Operations
         if asset.isTrashed {
             Divider()
             Button {
@@ -713,15 +748,22 @@ public struct CompactIndexGalleryView: View {
                     coordinator.showToast("已放回原处 (\(targets.count) 项)", icon: "arrow.uturn.backward")
                 }
             } label: {
-                Label("放回原处", systemImage: "arrow.uturn.backward")
+                Label(
+                    isMulti ? "放回原处（\(targets.count) 项）" : "放回原处",
+                    systemImage: "arrow.uturn.backward"
+                )
             }
 
             Button(role: .destructive) {
                 onRequestPermanentDelete(targets)
             } label: {
-                Label("彻底删除", systemImage: "trash.slash")
+                Label(
+                    isMulti ? "彻底删除（\(targets.count) 项）…" : "彻底删除…",
+                    systemImage: "trash.slash"
+                )
             }
         } else {
+            // Clipboard Group
             Divider()
 
             Button {
@@ -734,7 +776,7 @@ public struct CompactIndexGalleryView: View {
                     }
                 }
             } label: {
-                Label(siblings.count > 1 ? "拷贝主版本原文件 (⌘C)" : "拷贝原文件 (⌘C)", systemImage: "doc.on.doc")
+                Label(isMulti ? "拷贝 \(targets.count) 项" : "拷贝", systemImage: "doc.on.doc")
             }
 
             Button {
@@ -743,84 +785,11 @@ public struct CompactIndexGalleryView: View {
                     coordinator.showToast("已剪切 \(count) 项素材", icon: "scissors")
                 }
             } label: {
-                Label("剪切 (⌘X)", systemImage: "scissors")
+                Label(isMulti ? "剪切 \(targets.count) 项" : "剪切", systemImage: "scissors")
             }
 
-            if targets.count >= 2 {
-                Divider()
-                Button {
-                    onMergeIntoVersionStack(targets, asset.id)
-                } label: {
-                    Label("合并版本（\(targets.count) 项）", systemImage: "square.stack.3d.up")
-                }
-            } else if siblings.count > 1 {
-                Divider()
-                Button {
-                    if let gid = asset.richMetadata?.versionStack?.groupID {
-                        activePopoverGroupID = gid
-                    }
-                } label: {
-                    Label("历史版本（\(siblings.count)）", systemImage: "square.stack.3d.up")
-                }
-
-                Button {
-                    let baseID = siblings.count >= 2 ? siblings[siblings.count - 2].id : siblings.first?.id
-                    let targetID = siblings.last?.id
-                    onOpenDiff(asset, baseID, targetID)
-                } label: {
-                    Label("对比差异", systemImage: "arrow.left.arrow.right")
-                }
-
-                Menu("设为主版本") {
-                    ForEach(siblings.reversed()) { ver in
-                        let vMeta = ver.richMetadata?.versionStack
-                        let vNum = vMeta?.versionNumber ?? 1
-                        let isPrimary = ver.id == asset.id
-                        let descriptor = AssetVersionStackMetadata.cleanDisplayDescriptor(
-                            changeNote: vMeta?.changeNote,
-                            versionLabel: vMeta?.versionLabel,
-                            editorName: nil
-                        )
-                        let itemTitle = descriptor.map { "v\(vNum)  \($0)" } ?? "v\(vNum)"
-                        Button {
-                            onSetPrimaryVersion(ver.id)
-                        } label: {
-                            if isPrimary {
-                                Label(itemTitle, systemImage: "checkmark")
-                            } else {
-                                Text(itemTitle)
-                            }
-                        }
-                    }
-                }
-
-                Button {
-                    onUnstackVersion(asset.id)
-                } label: {
-                    Label("拆分为独立素材", systemImage: "rectangle.portrait.and.arrow.right")
-                }
-            }
-
+            // Organization & Actions Group
             Divider()
-
-            Menu {
-                ForEach(moodboards.boards) { board in
-                    Button(board.title) {
-                        let resolved = targets.compactMap { library.allAssetsByID[$0] }
-                        Task {
-                            await moodboards.addAssetsToSpecificBoard(boardID: board.id, assets: resolved)
-                            coordinator.showToast("已加入情绪板「\(board.title)」", icon: "rectangle.3.group")
-                        }
-                    }
-                }
-                Divider()
-                Button("以此新建情绪板…") {
-                    library.selectedAssetIDs = Set(targets)
-                    coordinator.presentMoodboardGenerator(entry: .selection)
-                }
-            } label: {
-                Label("加入情绪板", systemImage: "rectangle.3.group")
-            }
 
             Menu {
                 CharkleHierarchicalFolderMenuContent(
@@ -837,29 +806,173 @@ public struct CompactIndexGalleryView: View {
                     }
                 }
             } label: {
-                Label("移动到文件夹", systemImage: "folder.badge.plus")
+                Label("移动到", systemImage: "folder.badge.plus")
             }
 
-            Button {
-                let nextPinned = !asset.pinnedOffline
-                Task {
-                    await library.togglePinOffline(ids: targets, pinned: nextPinned)
-                    coordinator.showToast(
-                        nextPinned ? "已设为始终保留在本地" : "已取消始终保留，将按需管理空间",
-                        icon: nextPinned ? "arrow.down.circle.fill" : "icloud"
-                    )
+            Menu {
+                let activeBoard = coordinator.activeMoodboardID.flatMap { activeID in
+                    moodboards.boards.first(where: { $0.id == activeID })
+                }
+                let otherBoards = moodboards.boards.filter { $0.id != activeBoard?.id }
+                if let activeBoard {
+                    Button {
+                        let resolved = targets.compactMap { library.allAssetsByID[$0] }
+                        Task {
+                            await moodboards.addAssetsToSpecificBoard(boardID: activeBoard.id, assets: resolved)
+                            coordinator.showToast("已加入情绪板「\(activeBoard.title)」", icon: "rectangle.3.group")
+                        }
+                    } label: {
+                        Label(activeBoard.title, systemImage: "star.fill")
+                    }
+                }
+                ForEach(otherBoards) { board in
+                    Button(board.title) {
+                        let resolved = targets.compactMap { library.allAssetsByID[$0] }
+                        Task {
+                            await moodboards.addAssetsToSpecificBoard(boardID: board.id, assets: resolved)
+                            coordinator.showToast("已加入情绪板「\(board.title)」", icon: "rectangle.3.group")
+                        }
+                    }
+                }
+                if !moodboards.boards.isEmpty {
+                    Divider()
+                }
+                Button {
+                    library.selectedAssetIDs = Set(targets)
+                    coordinator.presentMoodboardGenerator(entry: .selection)
+                } label: {
+                    Label("新建情绪板…", systemImage: "plus")
                 }
             } label: {
-                Label(
-                    asset.pinnedOffline ? "取消始终保留在本地" : "始终保留在本地",
-                    systemImage: asset.pinnedOffline ? "icloud" : "arrow.down.circle"
-                )
+                Label("加入情绪板", systemImage: "rectangle.3.group")
             }
 
-            Button {
-                onRetagAssets(targets)
+            if targets.count >= 2 {
+                Menu {
+                    Button {
+                        onMergeIntoVersionStack(targets, asset.id)
+                    } label: {
+                        Label("合并版本（\(targets.count) 项）", systemImage: "square.stack.3d.up")
+                    }
+                } label: {
+                    Label("版本", systemImage: "square.stack.3d.up")
+                }
+            } else if siblings.count > 1 {
+                Menu {
+                    Button {
+                        let baseID = siblings.count >= 2 ? siblings[siblings.count - 2].id : siblings.first?.id
+                        let targetID = siblings.last?.id
+                        onOpenDiff(asset, baseID, targetID)
+                    } label: {
+                        Label("对比差异", systemImage: "arrow.left.arrow.right")
+                    }
+
+                    Button {
+                        if let gid = asset.richMetadata?.versionStack?.groupID {
+                            activePopoverGroupID = gid
+                        }
+                    } label: {
+                        Label("历史版本（\(siblings.count)）", systemImage: "clock.arrow.circlepath")
+                    }
+
+                    Menu {
+                        ForEach(siblings.reversed()) { ver in
+                            let vMeta = ver.richMetadata?.versionStack
+                            let vNum = vMeta?.versionNumber ?? 1
+                            let isPrimary = ver.id == asset.id
+                            let descriptor = AssetVersionStackMetadata.cleanDisplayDescriptor(
+                                changeNote: vMeta?.changeNote,
+                                versionLabel: vMeta?.versionLabel,
+                                editorName: nil
+                            )
+                            let itemTitle = descriptor.map { "v\(vNum)  \($0)" } ?? "v\(vNum)"
+                            Button {
+                                onSetPrimaryVersion(ver.id)
+                            } label: {
+                                if isPrimary {
+                                    Label(itemTitle, systemImage: "checkmark")
+                                } else {
+                                    Text(itemTitle)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("设为主版本", systemImage: "pin")
+                    }
+
+                    Button {
+                        onUnstackVersion(asset.id)
+                    } label: {
+                        Label("拆分为独立素材", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
+                } label: {
+                    Label("版本", systemImage: "square.stack.3d.up")
+                }
+            }
+
+            Menu {
+                Button {
+                    onRetagAssets(targets)
+                } label: {
+                    Label(
+                        isMulti ? "AI 重新打标（\(targets.count) 项）" : "AI 重新打标",
+                        systemImage: "sparkles"
+                    )
+                }
+
+                if let rawHex = asset.dominantColors.first?.hex.uppercased(), !rawHex.isEmpty {
+                    let displayHex = rawHex.hasPrefix("#") ? rawHex : "#\(rawHex)"
+                    Button {
+                        if let onCopyColorHex {
+                            onCopyColorHex(displayHex)
+                        } else {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(displayHex, forType: .string)
+                            coordinator.showToast("已复制 \(displayHex)", icon: "paintpalette")
+                        }
+                    } label: {
+                        Label("复制主色 \(displayHex)", systemImage: "paintpalette")
+                    }
+                }
+
+                Button {
+                    let nextPinned = !asset.pinnedOffline
+                    Task {
+                        await library.togglePinOffline(ids: targets, pinned: nextPinned)
+                        coordinator.showToast(
+                            nextPinned ? "已保留在本地" : "已取消保留在本地",
+                            icon: nextPinned ? "arrow.down.circle.fill" : "icloud"
+                        )
+                    }
+                } label: {
+                    Label(
+                        asset.pinnedOffline ? "取消保留在本地" : "保留在本地",
+                        systemImage: asset.pinnedOffline ? "icloud" : "arrow.down.circle"
+                    )
+                }
+
+                if onOpenInPureRef != nil || onExportToPureRef != nil {
+                    Menu {
+                        if let onOpenInPureRef {
+                            Button {
+                                onOpenInPureRef(targets)
+                            } label: {
+                                Label("在 PureRef 中打开", systemImage: "arrow.up.forward.app")
+                            }
+                        }
+                        if let onExportToPureRef {
+                            Button {
+                                onExportToPureRef(targets)
+                            } label: {
+                                Label("导出为 .pur…", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                    } label: {
+                        Label("发送到 PureRef", systemImage: "square.grid.2x2")
+                    }
+                }
             } label: {
-                Label(targets.count > 1 ? "AI 批量重新打标（\(targets.count) 项）" : "AI 重新打标", systemImage: "sparkles")
+                Label("更多操作", systemImage: "ellipsis.circle")
             }
 
             Divider()
@@ -871,7 +984,10 @@ public struct CompactIndexGalleryView: View {
                 )
                 trashCompactAssetsWithUndo(targets, nextFocusID: nextID)
             } label: {
-                Label("移至废纸篓", systemImage: "trash")
+                Label(
+                    isMulti ? "移至废纸篓（\(targets.count) 项）" : "移至废纸篓",
+                    systemImage: "trash"
+                )
             }
         }
     }
@@ -1266,7 +1382,7 @@ private struct CompactPrecisionItemCell: View {
                         Image(systemName: "arrow.down.circle.fill")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.tertiary)
-                            .help("已始终保留在本地")
+                            .help("已保留在本地")
                     }
 
                     ForEach(asset.tags.prefix(2), id: \.self) { tag in
@@ -1480,7 +1596,7 @@ private struct CompactPrecisionItemCell: View {
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .buttonStyle(.charkle(.subtle, size: .icon, iconDimension: 24))
-                .help(hasStack ? "拷贝主版本原文件 (⌘C)" : "拷贝原文件 (⌘C)")
+                .help("拷贝")
                 .opacity(isHovered ? 1 : 0)
                 .allowsHitTesting(isHovered)
 

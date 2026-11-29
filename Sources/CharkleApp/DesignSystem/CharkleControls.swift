@@ -720,16 +720,38 @@ public struct CharkleInspectorSection<HeaderTrailing: View, Content: View>: View
                 CharkleHairlineDivider()
             }
 
-            VStack(alignment: .leading, spacing: effectivelyExpanded ? contentSpacing : 0) {
-                sectionHeader
-
-                if effectivelyExpanded {
+            if title.isEmpty && isExpanded == nil && HeaderTrailing.self == EmptyView.self {
+                ZStack(alignment: .topTrailing) {
                     content
-                        .transition(CharkleMotion.revealTransition(offsetY: -3, reduced: reduceMotion))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if showReorderGrip || reorderActions != nil {
+                        if let reorderActions {
+                            CharkleReorderGrip(isHighlighted: isReorderHighlighted || isHeaderHovered || isSectionHovered)
+                                .help("拖拽排序，右键调整")
+                                .onDrag(reorderActions.onBeginDrag, preview: {
+                                    dragPreviewPill
+                                })
+                                .modifier(OptionalReorderContextMenuModifier(actions: reorderActions, reduceMotion: reduceMotion))
+                        } else {
+                            CharkleReorderGrip(isHighlighted: isReorderHighlighted || isHeaderHovered || isSectionHovered)
+                        }
+                    }
                 }
+                .padding(.horizontal, horizontalPadding)
+                .padding(.vertical, verticalPadding)
+            } else {
+                VStack(alignment: .leading, spacing: effectivelyExpanded ? contentSpacing : 0) {
+                    sectionHeader
+
+                    if effectivelyExpanded {
+                        content
+                            .transition(CharkleMotion.revealTransition(offsetY: -3, reduced: reduceMotion))
+                    }
+                }
+                .padding(.horizontal, horizontalPadding)
+                .padding(.vertical, verticalPadding)
             }
-            .padding(.horizontal, horizontalPadding)
-            .padding(.vertical, verticalPadding)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onHover { hovering in
@@ -790,7 +812,7 @@ public struct CharkleInspectorSection<HeaderTrailing: View, Content: View>: View
                 if shouldShowGrip {
                     if let reorderActions {
                         CharkleReorderGrip(isHighlighted: isReorderHighlighted || isHeaderHovered || isSectionHovered)
-                            .help("按住拖拽排序，右键可置顶或恢复默认")
+                            .help("拖拽排序，右键调整")
                             .onDrag(reorderActions.onBeginDrag, preview: {
                                 dragPreviewPill
                             })
@@ -828,7 +850,7 @@ public struct CharkleInspectorSection<HeaderTrailing: View, Content: View>: View
 
             if let reorderActions {
                 staticHeader
-                    .help("按住标题栏拖拽排序，右键可置顶或恢复默认")
+                    .help("拖拽排序，右键调整")
                     .onDrag(reorderActions.onBeginDrag, preview: {
                         dragPreviewPill
                     })
@@ -870,7 +892,7 @@ public struct CharkleInspectorSection<HeaderTrailing: View, Content: View>: View
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(accent)
             }
-            Text(title)
+            Text(title.isEmpty ? "概览" : title)
                 .font(CharkleTheme.text(.caption, weight: .semibold))
                 .foregroundStyle(.primary)
         }
@@ -974,16 +996,20 @@ public struct CharkleColorSwatchStrip: View {
                     }
                 }
                 .contextMenu {
-                    Button("复制 \(hex)") {
+                    Button {
                         onCopyHex(hex)
+                    } label: {
+                        Label("复制 \(hex)", systemImage: "doc.on.doc")
                     }
                     if let onFilterByColor {
-                        Button("以此色筛选素材库") {
+                        Button {
                             onFilterByColor(hex)
+                        } label: {
+                            Label("按此色筛选", systemImage: "line.3.horizontal.decrease.circle")
                         }
                     }
                 }
-                .help(onFilterByColor != nil ? "点击复制 \(hex)，右键按色彩筛选" : "点击复制 \(hex)")
+                .help("复制 \(hex)")
             }
         }
         .clipShape(stripShape)
@@ -1066,7 +1092,7 @@ public struct CharkleSpecRow: View {
                 .onHover { hovering in
                     isHovered = hovering
                 }
-                .help("点击复制「\(label)」")
+                .help("复制\(label)")
                 .task(id: copyFeedbackToken) {
                     guard copyFeedbackToken > 0 else { return }
                     try? await Task.sleep(for: .seconds(1.2))
@@ -1247,7 +1273,7 @@ public struct CharkleFilterTokenChip: View {
             }
             .buttonStyle(.plain)
             .onHover { isRemoveHovered = $0 }
-            .help("移除筛选：\(token.label)")
+            .help("移除 \(token.label)")
         }
         .padding(.leading, 6)
         .padding(.trailing, 3)
@@ -1328,7 +1354,7 @@ public struct CharkleTokenSearchField<FilterTrigger: View>: View {
         text: Binding<String>,
         tokens: [CharkleFilterToken] = [],
         onRemoveToken: @escaping (CharkleFilterToken) -> Void = { _ in },
-        placeholder: String = "搜索素材、描述画面、标签或颜色…",
+        placeholder: String = "搜索素材、标签或颜色…",
         isRefiningSearch: Bool = false,
         compact: Bool = false,
         wrapsInGlassIsland: Bool = true,
@@ -1423,7 +1449,7 @@ public struct CharkleTokenSearchField<FilterTrigger: View>: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .help("清除搜索关键词")
+                .help("清除搜索")
             }
 
             if hasFilterTrigger {
@@ -1468,7 +1494,7 @@ public extension CharkleTokenSearchField where FilterTrigger == EmptyView {
         text: Binding<String>,
         tokens: [CharkleFilterToken] = [],
         onRemoveToken: @escaping (CharkleFilterToken) -> Void = { _ in },
-        placeholder: String = "搜索素材、描述画面、标签或颜色…",
+        placeholder: String = "搜索素材、标签或颜色…",
         isRefiningSearch: Bool = false,
         compact: Bool = false,
         wrapsInGlassIsland: Bool = true,
@@ -1612,7 +1638,7 @@ public struct CharkleColorFilterPopover: View {
                             hoveredSwatch = hovering ? hex : (hoveredSwatch == hex ? nil : hoveredSwatch)
                         }
                     }
-                    .help("按主色调筛选 \(hex.uppercased())")
+                    .help("筛选 \(hex.uppercased())")
                 }
             }
 
@@ -1630,7 +1656,7 @@ public struct CharkleColorFilterPopover: View {
                 }
                 .buttonStyle(CharkleButtonStyle(.standard, size: .sm))
                 .fixedSize(horizontal: true, vertical: false)
-                .help("从画布或屏幕任意位置吸取颜色")
+                .help("屏幕取色")
 
                 HStack(spacing: 5) {
                     Circle()
@@ -1800,7 +1826,7 @@ private struct OptionalReorderContextMenuModifier: ViewModifier {
                         actions.onMoveToTop()
                     }
                 } label: {
-                    Label("移到最顶部", systemImage: "arrow.up.to.line")
+                    Label("置顶", systemImage: "arrow.up.to.line")
                 }
                 .disabled(!actions.canMoveUp)
 
@@ -1809,7 +1835,7 @@ private struct OptionalReorderContextMenuModifier: ViewModifier {
                         actions.onMoveUp()
                     }
                 } label: {
-                    Label("上移一项", systemImage: "arrow.up")
+                    Label("上移", systemImage: "arrow.up")
                 }
                 .disabled(!actions.canMoveUp)
 
@@ -1818,7 +1844,7 @@ private struct OptionalReorderContextMenuModifier: ViewModifier {
                         actions.onMoveDown()
                     }
                 } label: {
-                    Label("下移一项", systemImage: "arrow.down")
+                    Label("下移", systemImage: "arrow.down")
                 }
                 .disabled(!actions.canMoveDown)
 
@@ -1827,7 +1853,7 @@ private struct OptionalReorderContextMenuModifier: ViewModifier {
                         actions.onMoveToBottom()
                     }
                 } label: {
-                    Label("移到最底部", systemImage: "arrow.down.to.line")
+                    Label("置底", systemImage: "arrow.down.to.line")
                 }
                 .disabled(!actions.canMoveDown)
 
@@ -1838,7 +1864,7 @@ private struct OptionalReorderContextMenuModifier: ViewModifier {
                             actions.onResetOrder()
                         }
                     } label: {
-                        Label("恢复默认排序", systemImage: "arrow.counterclockwise")
+                        Label("恢复默认", systemImage: "arrow.counterclockwise")
                     }
                 }
             }

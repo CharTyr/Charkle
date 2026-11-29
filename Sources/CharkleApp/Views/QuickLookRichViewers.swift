@@ -13,12 +13,17 @@ import WebKit
 
 struct QuickLookGitHubRepoCard: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.charkleAccentSource) private var accentSource
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let asset: AssetRecord
     let repo: GitHubRepoMetadata
     let onRefresh: () -> Void
     @State private var isRefreshing: Bool = false
+
+    private var activeAccent: Color {
+        CharkleTheme.accent(for: colorScheme, source: accentSource)
+    }
 
     private var repoURL: URL? {
         asset.sourceURL.flatMap(URL.init(string:)) ?? URL(string: "https://github.com/\(repo.fullName)")
@@ -76,7 +81,7 @@ struct QuickLookGitHubRepoCard: View {
                             .background(Color.primary.opacity(0.08), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("重新同步仓库星标与 README")
+                    .help("刷新仓库")
 
                     if let url = repoURL {
                         Button {
@@ -182,9 +187,21 @@ struct QuickLookGitHubRepoCard: View {
                             urlContext: .github(owner: repo.owner, repo: repo.repo, branch: repo.defaultBranch)
                         )
                     } else {
-                        Text("暂未拉取到 README 内容，可点击右上角刷新重试或前往 GitHub 查看。")
-                            .font(CharkleTheme.text(.body))
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 10) {
+                            Text("暂无 README")
+                                .font(CharkleTheme.text(.body))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("刷新") {
+                                isRefreshing = true
+                                onRefresh()
+                                Task {
+                                    try? await Task.sleep(for: .seconds(1.2))
+                                    isRefreshing = false
+                                }
+                            }
+                            .buttonStyle(.charkle(.standard, size: .xs))
+                        }
                     }
                 }
             }
@@ -207,10 +224,10 @@ struct QuickLookGitHubRepoCard: View {
     private var ownerMonogram: some View {
         ZStack {
             RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
-                .fill(Color.accentColor.opacity(0.18))
+                .fill(activeAccent.opacity(0.18))
             Text(String(repo.owner.prefix(1)).uppercased())
                 .font(CharkleTheme.text(.headline, weight: .bold))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(activeAccent)
         }
         .frame(width: 36, height: 36)
     }
@@ -245,6 +262,7 @@ struct QuickLookGitHubRepoCard: View {
 
 struct QuickLookSocialPostCard: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.charkleAccentSource) private var accentSource
 
     let asset: AssetRecord
     let post: SocialPostMetadata
@@ -256,6 +274,10 @@ struct QuickLookSocialPostCard: View {
     var onCaptureCoverFailed: (@MainActor () -> Void)? = nil
     var fallbackCoverImage: NSImage? = nil
     var isPlaybackSuspended: Bool = false
+
+    private var activeAccent: Color {
+        CharkleTheme.accent(for: colorScheme, source: accentSource)
+    }
 
     @State private var extractingIndex: Int?
     @State private var isExtractingAll: Bool = false
@@ -340,7 +362,7 @@ struct QuickLookSocialPostCard: View {
                         HStack(spacing: 6) {
                             Image(systemName: "text.quote")
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(activeAccent)
                             Text("视频摘要")
                                 .font(CharkleTheme.text(.body, weight: .semibold))
                                 .foregroundStyle(.primary)
@@ -367,10 +389,10 @@ struct QuickLookSocialPostCard: View {
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.cardOuter, style: .continuous))
+                    .background(activeAccent.opacity(0.07), in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.cardOuter, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: CharkleTheme.Radius.cardOuter, style: .continuous)
-                            .strokeBorder(Color.accentColor.opacity(0.18), lineWidth: CharkleTheme.hairlineWidth)
+                            .strokeBorder(activeAccent.opacity(0.18), lineWidth: CharkleTheme.hairlineWidth)
                     )
                 }
 
@@ -438,13 +460,13 @@ struct QuickLookSocialPostCard: View {
                                         Image(systemName: "square.and.arrow.down.on.square")
                                             .font(.system(size: 10.5, weight: .semibold))
                                     }
-                                    Text("全部提取为独立素材")
+                                    Text("全部保存")
                                         .font(CharkleTheme.text(.caption, weight: .semibold))
                                 }
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(activeAccent)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4.5)
-                                .background(Color.accentColor.opacity(0.12), in: Capsule(style: .continuous))
+                                .background(activeAccent.opacity(0.12), in: Capsule(style: .continuous))
                             }
                             .buttonStyle(.plain)
                         }
@@ -481,15 +503,14 @@ struct QuickLookSocialPostCard: View {
 
                 // Media Fetch Failed Banner + Retry CTA
                 if post.mediaFetchFailed {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            Text("媒体暂未保存到本地：未能连接目标服务器，")
-                                .font(CharkleTheme.text(.caption))
-                                .foregroundStyle(.secondary)
-                            if let url = URL(string: post.originalURL) {
-                                Link("前往 \(post.platform.displayName) 观看", destination: url)
-                                    .font(CharkleTheme.text(.caption, weight: .medium))
-                            }
+                    HStack(spacing: 10) {
+                        Text("媒体加载失败")
+                            .font(CharkleTheme.text(.caption, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if let url = URL(string: post.originalURL) {
+                            Link("原链接", destination: url)
+                                .font(CharkleTheme.text(.caption, weight: .medium))
                         }
                         Button {
                             isRetrying = true
@@ -499,19 +520,14 @@ struct QuickLookSocialPostCard: View {
                                 isRetrying = false
                             }
                         } label: {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 5) {
                                 if isRetrying {
                                     ProgressView().controlSize(.mini)
                                 }
-                                Text("重试获取")
-                                    .font(CharkleTheme.text(.body, weight: .semibold))
+                                Text("重试")
                             }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
-                            .background(Color.accentColor, in: Capsule(style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.charkle(.accent, size: .xs))
                     }
                 }
 
@@ -589,9 +605,12 @@ struct QuickLookSocialPostCard: View {
                 )
 
                 HStack {
-                    Label("在线流式播放（不占用本地空间，可按需保存原视频）", systemImage: "play.tv")
+                    Label("在线播放", systemImage: "play.tv")
                         .font(CharkleTheme.text(.caption, weight: .medium))
                         .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.primary.opacity(0.06), in: Capsule(style: .continuous))
                     Spacer()
                     extractMediaButton(attachment: attachment, index: index, pillStyle: false)
                 }
@@ -671,11 +690,11 @@ struct QuickLookSocialPostCard: View {
     private func extractMediaButton(attachment: SocialMediaAttachment, index: Int, pillStyle: Bool) -> some View {
         let iconName = (attachment.kind == .video || attachment.kind == .gif) ? "film.stack" : "photo.badge.plus"
         let title: String = {
-            if post.isZeroDownloadVideoBookmark { return "保存视频为独立素材" }
+            if post.isZeroDownloadVideoBookmark { return "保存到本地" }
             switch attachment.kind {
-            case .photo: return "提取为单独图片"
-            case .video: return "提取为单独视频"
-            case .gif: return "提取为单独动图"
+            case .photo: return "保存图片"
+            case .video: return "保存视频"
+            case .gif: return "保存动图"
             }
         }()
         return Button {
@@ -688,7 +707,7 @@ struct QuickLookSocialPostCard: View {
         } label: {
             HStack(spacing: 5) {
                 if extractingIndex == index {
-                    ProgressView().controlSize(.mini).tint(pillStyle ? .white : .accentColor)
+                    ProgressView().controlSize(.mini).tint(pillStyle ? .white : activeAccent)
                 } else {
                     Image(systemName: iconName)
                         .font(.system(size: 11, weight: .semibold))
@@ -696,16 +715,16 @@ struct QuickLookSocialPostCard: View {
                 Text(title)
                     .font(CharkleTheme.text(.caption, weight: .semibold))
             }
-            .foregroundStyle(pillStyle ? Color.white : Color.accentColor)
+            .foregroundStyle(pillStyle ? Color.white : activeAccent)
             .padding(.horizontal, 10)
             .padding(.vertical, 5.5)
             .background(
-                pillStyle ? Color.black.opacity(0.74) : Color.accentColor.opacity(0.12),
+                pillStyle ? Color.black.opacity(0.74) : activeAccent.opacity(0.12),
                 in: Capsule(style: .continuous)
             )
         }
         .buttonStyle(.plain)
-        .help("将此媒体提取为独立素材，并自动在备注和来源链接中保留原推文出处")
+        .help("保存为独立素材")
     }
 
     private var authorFallbackAvatar: some View {
@@ -903,6 +922,9 @@ private struct SocialPostInlineVideoPlayer: NSViewRepresentable {
 // MARK: - 2.5 Zero-Download Streaming Video Player (macOS Quick Look: Native AVPlayer -> WKWebView Embed Fallback)
 
 struct QuickLookStreamingVideoView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.charkleAccentSource) private var accentSource
+
     let playbackKey: String
     let coverURL: URL?
     var fallbackCoverImage: NSImage? = nil
@@ -913,6 +935,10 @@ struct QuickLookStreamingVideoView: View {
     var onSetCoverFrame: (@MainActor (_ jpegData: Data, _ timestampSeconds: Double?) async -> Void)? = nil
     var onCaptureCoverFailed: (@MainActor () -> Void)? = nil
     let resolvePlan: () async -> VideoStreamPlaybackPlan
+
+    private var activeAccent: Color {
+        CharkleTheme.accent(for: colorScheme, source: accentSource)
+    }
 
     @State private var plan: VideoStreamPlaybackPlan?
     @State private var isResolving: Bool = true
@@ -971,7 +997,7 @@ struct QuickLookStreamingVideoView: View {
                             ProgressView()
                                 .controlSize(.small)
                                 .tint(.white)
-                            Text("正在连接流式播放…")
+                            Text("连接中…")
                                 .font(CharkleTheme.text(.body, weight: .semibold))
                                 .foregroundStyle(.white)
                         }
@@ -987,7 +1013,7 @@ struct QuickLookStreamingVideoView: View {
                             Image(systemName: "play.slash")
                                 .font(.system(size: 24, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.85))
-                            Text("暂无法直接流式播放此视频")
+                            Text("无法在线播放")
                                 .font(CharkleTheme.text(.body, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.92))
                             if let watchURL {
@@ -997,7 +1023,7 @@ struct QuickLookStreamingVideoView: View {
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 6)
-                                        .background(Color.accentColor, in: Capsule(style: .continuous))
+                                        .background(activeAccent, in: Capsule(style: .continuous))
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -1042,14 +1068,14 @@ struct QuickLookStreamingVideoView: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(isCapturingCover)
-                            .help("截取当前播放画面作为此素材封面")
+                            .help("设当前帧为封面")
                         }
                         if canToggleModes {
                             Button {
                                 useEmbedMode.toggle()
                             } label: {
                                 Label(
-                                    useEmbedMode ? "切换原生流式" : "切换网页播放器",
+                                    useEmbedMode ? "原生播放" : "网页播放",
                                     systemImage: useEmbedMode ? "play.rectangle" : "globe"
                                 )
                                 .font(CharkleTheme.text(.caption, weight: .semibold))
@@ -2439,13 +2465,11 @@ struct QuickLookModel3DViewer: View {
                     Text(asset.title)
                         .font(CharkleTheme.text(.headline, weight: .semibold))
                         .foregroundStyle(.white)
-                    Text("该 3D 格式（\(asset.richMetadata?.model3DFormat ?? "3D")）暂不支持 SceneKit 直接渲染，可使用默认 3D 软件打开。")
+                    Text("暂不支持 \(asset.richMetadata?.model3DFormat ?? "3D") 格式预览")
                         .font(CharkleTheme.text(.body))
-                        .foregroundStyle(.white.opacity(0.7))
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 360)
+                        .foregroundStyle(.white.opacity(0.72))
                     if let url = originalURL {
-                        Button("使用默认软件打开") {
+                        Button("用默认应用打开") {
                             NSWorkspace.shared.open(url)
                         }
                         .buttonStyle(.charkle(.accent, size: .sm))

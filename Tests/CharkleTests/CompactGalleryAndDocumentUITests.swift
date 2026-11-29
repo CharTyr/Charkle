@@ -535,7 +535,8 @@ struct CompactGalleryAndDocumentUITests {
         // 5. JumpAnywhere Cmd+C copies Primary Version original file directly to NSPasteboard.general
         #expect(jumpView.contains("copyAssetMatchToPasteboard("))
         #expect(jumpView.contains("preferStackPrimary: true"))
-        #expect(jumpView.contains("切微信直接 ⌘V 发送"))
+        #expect(jumpView.contains("已拷贝原文件"))
+        #expect(!jumpView.contains("切微信直接 ⌘V 发送"))
 
         // 6. Quick Look Document Studio: single 46pt header, full-bleed readers, continuous paper diff, split sheet, and paper merge
         #expect(qlOverlay.contains("QuickLookDocumentStudioView("))

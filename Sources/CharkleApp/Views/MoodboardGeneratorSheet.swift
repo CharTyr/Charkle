@@ -9,6 +9,7 @@ import SwiftUI
 public struct MoodboardGeneratorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.charkleAccentSource) private var accentSource
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let coordinator: AppCoordinatorStore
@@ -86,23 +87,27 @@ public struct MoodboardGeneratorSheet: View {
         isGenerativeProviderReady || isTypeSafeReady
     }
 
+    private var activeAccent: Color {
+        CharkleTheme.accent(for: colorScheme, source: accentSource)
+    }
+
     private var activeProviderBadge: String {
         let hasGenerative = isGenerativeProviderReady
         if !hasGenerative && isTypeSafeReady {
-            return "视觉定位策展"
+            return "视觉定位"
         }
-        guard hasGenerative else { return "仅本机离线模式" }
-        let suffix = isTypeSafeReady ? " + 视觉精排" : ""
+        guard hasGenerative else { return "离线模式" }
+        let suffix = isTypeSafeReady ? " + 精排" : ""
         switch syncAndAI.aiConfig.provider {
-        case .disabled: return isTypeSafeReady ? "视觉定位策展" : "仅本机离线模式"
-        case .chatGPTSubscription: return "ChatGPT 订阅视觉策展\(suffix)"
-        case .gemini: return "Gemini 视觉策展\(suffix)"
+        case .disabled: return isTypeSafeReady ? "视觉定位" : "离线模式"
+        case .chatGPTSubscription: return "ChatGPT\(suffix)"
+        case .gemini: return "Gemini\(suffix)"
         case .openAICompatible:
             let base = syncAndAI.aiConfig.baseURL.lowercased()
             if base.contains("localhost") || base.contains("127.0.0.1") {
-                return "本地 Ollama 视觉策展\(suffix)"
+                return "本地 Ollama\(suffix)"
             }
-            return "云端模型视觉策展\(suffix)"
+            return "云端 AI\(suffix)"
         }
     }
 
@@ -171,14 +176,9 @@ public struct MoodboardGeneratorSheet: View {
     private var headerBar: some View {
         HStack(spacing: 12) {
             HStack(spacing: 9) {
-                CharkleIcon("sparkle-board", style: .layered, size: 26)
-                VStack(alignment: .leading, spacing: 1.5) {
-                    Text("AI 情绪板策展工作台")
-                        .font(CharkleTheme.text(.headline, weight: .semibold))
-                    Text("组合灵感词、目录与种子图，自动筛选素材并编排分区")
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(.secondary)
-                }
+                CharkleIcon("sparkle-board", style: .layered, size: 24)
+                Text("AI 情绪板")
+                    .font(CharkleTheme.text(.headline, weight: .semibold))
             }
 
             Spacer()
@@ -191,12 +191,11 @@ public struct MoodboardGeneratorSheet: View {
                     .font(CharkleTheme.text(.caption, weight: .medium))
                     .foregroundStyle(.secondary)
                 if !isCloudAIReady {
-                    Button("去开启") {
+                    Button("开启") {
                         dismiss()
                         coordinator.openSettings(tab: .ai)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .buttonStyle(.charkle(.standard, size: .xs))
                     .fixedSize()
                 }
             }
@@ -215,10 +214,10 @@ public struct MoodboardGeneratorSheet: View {
             VStack(alignment: .leading, spacing: 16) {
                 // 1. Prompt Brief
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("灵感方向与要求")
+                    Text("灵感方向")
                         .font(CharkleTheme.text(.body, weight: .semibold))
 
-                    TextField("描述想要的氛围、题材、光影或排除项（如：只要清凉插画，不要暗色界面）…", text: $promptText, axis: .vertical)
+                    TextField("输入主题或氛围关键词…", text: $promptText, axis: .vertical)
                         .textFieldStyle(.roundedBorder)
                         .font(CharkleTheme.text(.caption))
                         .lineLimit(3...5)
@@ -249,10 +248,10 @@ public struct MoodboardGeneratorSheet: View {
                 // 2. Folder Scope (Multi-Select Composable)
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("限定文件夹范围")
+                        Text("文件夹范围")
                             .font(CharkleTheme.text(.caption, weight: .semibold))
                         Spacer()
-                        Text(scopeFolderIDs.isEmpty ? "全库检索" : "已选 \(scopeFolderIDs.count) 个目录")
+                        Text(scopeFolderIDs.isEmpty ? "全库" : "已选 \(scopeFolderIDs.count) 个")
                             .font(CharkleTheme.text(.caption))
                             .foregroundStyle(.secondary)
                     }
@@ -269,12 +268,9 @@ public struct MoodboardGeneratorSheet: View {
                 CharkleDisclosureGroup(isExpanded: $showSeedPicker) {
                     let candidates = library.cachedRecentActivityAssets.prefix(18)
                     VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("点选定调种子图（必入主画布）")
-                                .font(CharkleTheme.text(.caption))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            if !selectedSeedIDs.isEmpty {
+                        if !selectedSeedIDs.isEmpty {
+                            HStack {
+                                Spacer()
                                 Button("清空") { selectedSeedIDs.removeAll() }
                                     .font(CharkleTheme.text(.caption))
                                     .buttonStyle(.plain)
@@ -308,12 +304,12 @@ public struct MoodboardGeneratorSheet: View {
                                         .frame(height: 64)
                                         .overlay(
                                             RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
-                                                .strokeBorder(isPicked ? Color.accentColor : Color.clear, lineWidth: 2)
+                                                .strokeBorder(isPicked ? activeAccent : Color.clear, lineWidth: 2)
                                         )
                                         if isPicked {
                                             Image(systemName: "checkmark.circle.fill")
                                                 .font(.system(size: 13))
-                                                .foregroundStyle(Color.accentColor)
+                                                .foregroundStyle(activeAccent)
                                                 .background(Circle().fill(Color.white).padding(1))
                                                 .padding(4)
                                                 .transition(CharkleMotion.originTransition(anchor: .topTrailing, scale: 0.92, reduced: reduceMotion))
@@ -328,12 +324,12 @@ public struct MoodboardGeneratorSheet: View {
                     .padding(.top, 6)
                 } label: {
                     HStack {
-                        Text("定调种子图")
+                        Text("种子图")
                             .font(CharkleTheme.text(.caption, weight: .semibold))
                         Spacer()
                         Text(selectedSeedIDs.isEmpty ? "可选" : "已选 \(selectedSeedIDs.count) 张")
                             .font(CharkleTheme.text(.caption))
-                            .foregroundStyle(selectedSeedIDs.isEmpty ? Color.secondary : Color.accentColor)
+                            .foregroundStyle(selectedSeedIDs.isEmpty ? Color.secondary : activeAccent)
                     }
                 }
 
@@ -359,7 +355,7 @@ public struct MoodboardGeneratorSheet: View {
                                         .overlay(
                                             RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous)
                                                 .strokeBorder(
-                                                    active ? Color.accentColor : Color.primary.opacity(0.14),
+                                                    active ? activeAccent : Color.primary.opacity(0.14),
                                                     lineWidth: active ? 2 : CharkleTheme.hairlineWidth
                                                 )
                                         )
@@ -407,11 +403,11 @@ public struct MoodboardGeneratorSheet: View {
 
                 // 5. Composition & Layout Controls
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("版面与构成")
+                    Text("布局")
                         .font(CharkleTheme.text(.caption, weight: .semibold))
 
                     HStack {
-                        Text("初始构图节奏")
+                        Text("构图")
                             .font(CharkleTheme.text(.caption))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -426,7 +422,7 @@ public struct MoodboardGeneratorSheet: View {
                     }
 
                     HStack {
-                        Text("数量上限")
+                        Text("数量")
                             .font(CharkleTheme.text(.caption))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -438,24 +434,21 @@ public struct MoodboardGeneratorSheet: View {
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         .frame(width: 204)
-                        .help("宁缺毋滥：实际张数不超过上限，不会强行凑数")
                     }
 
                     Toggle(isOn: $includeCuratorNotes) {
-                        Text("附带视觉策展便签与分区标题")
+                        Text("附带分区与便签")
                             .font(CharkleTheme.text(.caption))
                     }
                     .toggleStyle(.checkbox)
 
                     Toggle(isOn: $autoFocusDetailCrop) {
-                        HStack(spacing: 4) {
-                            Text("细节特写模式（按灵感词自动局部裁切）")
-                                .font(CharkleTheme.text(.caption))
-                        }
+                        Text("局部细节特写")
+                            .font(CharkleTheme.text(.caption))
                     }
                     .toggleStyle(.checkbox)
                     .disabled(!isTypeSafeReady)
-                    .help(isTypeSafeReady ? "入选主图会自动按灵感词定位局部细节并写入非破坏性裁切框" : "需在「设置 → 智能与搜索」中开启视觉定位增强")
+                    .help(isTypeSafeReady ? "按主题自动局部裁切主图" : "需在「设置 → AI 智能」中开启视觉定位")
                 }
 
                 // 6. Primary Curation Trigger
@@ -473,15 +466,12 @@ public struct MoodboardGeneratorSheet: View {
                         }
                         Text(
                             moodboards.isGeneratingProposal
-                                ? "Agent 正在审片策展…"
-                                : (isCloudAIReady ? "开始 AI 视觉策展" : "生成离线策展初稿")
+                                ? "正在生成方案…"
+                                : (moodboards.proposal != nil ? "重新生成" : "生成方案")
                         )
-                        .font(CharkleTheme.text(.body, weight: .semibold))
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.charkle(.accent, size: .md, fullWidth: true))
                 .disabled(moodboards.isGeneratingProposal)
             }
             .padding(18)
@@ -542,16 +532,15 @@ public struct MoodboardGeneratorSheet: View {
                     HStack(spacing: 8) {
                         Image(systemName: "sparkles")
                             .font(.system(size: 12))
-                            .foregroundStyle(Color.accentColor)
-                        TextField("继续微调初稿… 如：去掉暗色界面、换更通透的色调、按光影与角色分组", text: $refinementInput)
+                            .foregroundStyle(activeAccent)
+                        TextField("输入微调关键词…", text: $refinementInput)
                             .textFieldStyle(.plain)
                             .font(CharkleTheme.text(.caption))
                             .onSubmit { triggerRefinement() }
-                        Button("继续调整") {
+                        Button("微调") {
                             triggerRefinement()
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(.charkle(.standard, size: .xs))
                         .fixedSize()
                         .disabled(moodboards.isGeneratingProposal || refinementInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
@@ -619,9 +608,9 @@ public struct MoodboardGeneratorSheet: View {
                 } else {
                     Image(systemName: "cpu")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(activeAccent)
                 }
-                Text(moodboards.isGeneratingProposal ? "Agent 策展执行中…" : "策展执行轨迹（\(moodboards.agentTrace.count) 步）")
+                Text(moodboards.isGeneratingProposal ? "正在生成方案…" : "生成步骤（\(moodboards.agentTrace.count)）")
                     .font(CharkleTheme.text(.caption, weight: .semibold))
                 Spacer()
             }
@@ -699,13 +688,11 @@ public struct MoodboardGeneratorSheet: View {
                 Image(systemName: "sparkles.rectangle.stack")
                     .font(.system(size: 28, weight: .light))
                     .foregroundStyle(.secondary)
-                Text("没有硬塞不符主题的素材")
+                Text("未找到匹配素材")
                     .font(CharkleTheme.text(.body, weight: .semibold))
-                Text("当前限定范围内暂无与描述相符的画面，可以放宽文件夹范围、修改描述，或先在设置开启云端增强智能让 AI 看图筛选。")
+                Text("可调整关键词或放宽目录范围")
                     .font(CharkleTheme.text(.caption))
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 360)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 36)
@@ -770,7 +757,7 @@ public struct MoodboardGeneratorSheet: View {
             .overlay(
                 RoundedRectangle(cornerRadius: CharkleTheme.Radius.popoverInner, style: .continuous)
                     .strokeBorder(
-                        isLocked ? Color.accentColor : CharkleTheme.hairline(for: colorScheme),
+                        isLocked ? activeAccent : CharkleTheme.hairline(for: colorScheme),
                         lineWidth: isLocked ? 2 : CharkleTheme.hairlineWidth
                     )
             )
@@ -784,7 +771,7 @@ public struct MoodboardGeneratorSheet: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color.accentColor.opacity(0.92), in: Capsule(style: .continuous))
+                            .background(activeAccent.opacity(0.92), in: Capsule(style: .continuous))
                     }
                     Spacer()
 
@@ -801,10 +788,10 @@ public struct MoodboardGeneratorSheet: View {
                                     .font(.system(size: 9.5, weight: .semibold))
                                     .foregroundStyle(.white)
                                     .frame(width: 22, height: 22)
-                                    .background(isLocked ? Color.accentColor : Color.black.opacity(0.62), in: Circle())
+                                    .background(isLocked ? activeAccent : Color.black.opacity(0.62), in: Circle())
                             }
                             .buttonStyle(CharkleTactileButtonStyle())
-                            .help(isLocked ? "取消锁定" : "锁定保留（微调时不被换掉）")
+                            .help(isLocked ? "取消锁定" : "锁定保留")
 
                             Button {
                                 lockedAssetIDs.remove(scored.id)
@@ -819,7 +806,7 @@ public struct MoodboardGeneratorSheet: View {
                                     .background(Color.black.opacity(0.62), in: Circle())
                             }
                             .buttonStyle(CharkleTactileButtonStyle())
-                            .help("排除此素材并重新调整")
+                            .help("排除此素材")
                         }
                         .transition(.opacity)
                     }
@@ -852,19 +839,30 @@ public struct MoodboardGeneratorSheet: View {
 
     private var emptyWorkbenchPlaceholder: some View {
         VStack(spacing: 12) {
-            Image(systemName: "sparkles.rectangle.stack")
-                .font(.system(size: 36, weight: .ultraLight))
-                .foregroundStyle(.secondary)
-            Text("输入灵感方向，点击左侧「\(isCloudAIReady ? "开始 AI 视觉策展" : "生成离线策展初稿")」")
-                .font(CharkleTheme.text(.body, weight: .semibold))
-            Text("按灵感方向筛选素材、编排分区并提炼色卡，初稿生成后可继续微调。")
-                .font(CharkleTheme.text(.caption))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 420)
+            ZStack {
+                RoundedRectangle(cornerRadius: CharkleTheme.Radius.cardOuter, style: .continuous)
+                    .strokeBorder(
+                        CharkleTheme.hairline(for: colorScheme),
+                        style: StrokeStyle(lineWidth: 1, dash: [5, 5])
+                    )
+                    .frame(width: 220, height: 140)
+                    .background(
+                        RoundedRectangle(cornerRadius: CharkleTheme.Radius.cardOuter, style: .continuous)
+                            .fill(CharkleTheme.surfaceElevated(for: colorScheme).opacity(0.55))
+                    )
+
+                VStack(spacing: 8) {
+                    Image(systemName: "sparkles.rectangle.stack")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(.secondary)
+                    Text("生成预览")
+                        .font(CharkleTheme.text(.caption, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 96)
+        .padding(.vertical, 108)
     }
 
     // MARK: - Footer
@@ -879,13 +877,8 @@ public struct MoodboardGeneratorSheet: View {
                 HStack(spacing: 6) {
                     Image(systemName: prop.usedCloudAI ? "sparkles" : "desktopcomputer")
                         .font(.system(size: 10.5))
-                    Text(prop.usedCloudAI ? "已启用云端增强智能" : "本机离线策展")
+                    Text(prop.usedCloudAI ? "云端 AI" : "离线生成")
                         .font(CharkleTheme.text(.caption, weight: .medium))
-                    if prop.cachedVisualInsightsCount > 0 {
-                        Text("已缓存 \(prop.cachedVisualInsightsCount) 条视觉理解")
-                            .font(CharkleTheme.text(.caption))
-                            .foregroundStyle(.tertiary)
-                    }
                 }
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 9)
@@ -902,9 +895,10 @@ public struct MoodboardGeneratorSheet: View {
                 moodboards.agentTrace = []
                 dismiss()
             }
+            .buttonStyle(.charkle(.standard, size: .sm))
             .keyboardShortcut(.cancelAction)
 
-            Button("创建并打开情绪板") {
+            Button("创建情绪板") {
                 curationTask?.cancel()
                 curationTask = Task {
                     if moodboards.proposal == nil {
@@ -920,12 +914,12 @@ public struct MoodboardGeneratorSheet: View {
                     if let created = await moodboards.confirmProposal(title: finalTitle, subtitle: subtitle) {
                         guard !Task.isCancelled else { return }
                         coordinator.openMoodboard(created.id)
-                        coordinator.showToast("已创建情绪板「\(created.title)」", icon: "sparkles.rectangle.stack")
+                        coordinator.showToast("已创建「\(created.title)」", icon: "sparkles.rectangle.stack")
                         dismiss()
                     }
                 }
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.charkle(.accent, size: .sm))
             .disabled(moodboards.isGeneratingProposal || (moodboards.proposal != nil && moodboards.proposal?.primaryMatches.isEmpty == true))
             .keyboardShortcut(.defaultAction)
         }

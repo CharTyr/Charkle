@@ -141,7 +141,7 @@ public struct FolderCustomizationPopover: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help("恢复默认颜色")
+                .help("默认颜色")
 
                 ForEach(Self.macOSFolderColors, id: \.hex) { preset in
                     let active = selectedColorHex?.caseInsensitiveCompare(preset.hex) == .orderedSame
@@ -178,7 +178,7 @@ public struct FolderCustomizationPopover: View {
                             commit()
                         }
                     }
-                    .help("自定义任意颜色")
+                    .help("自定义颜色")
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 12)
@@ -190,13 +190,12 @@ public struct FolderCustomizationPopover: View {
                 if showEmojiMode {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(spacing: 6) {
-                            TextField("输入任意表情符号…", text: $customEmojiInput)
+                            TextField("输入表情…", text: $customEmojiInput)
                                 .textFieldStyle(.roundedBorder)
                                 .font(CharkleTheme.text(.body))
                                 .onSubmit { applyCustomEmoji() }
                             Button("应用") { applyCustomEmoji() }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                                .buttonStyle(.charkle(.standard, size: .xs))
                                 .disabled(customEmojiInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
 
@@ -266,7 +265,7 @@ public struct FolderCustomizationPopover: View {
                     selectedSymbol = nil
                     commit()
                 } label: {
-                    Text("清除")
+                    Text("重置")
                         .font(CharkleTheme.text(.caption, weight: .medium))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
@@ -283,16 +282,16 @@ public struct FolderCustomizationPopover: View {
                     HStack(spacing: 4) {
                         Image(systemName: showEmojiMode ? "square.grid.2x2" : "face.smiling")
                             .font(.system(size: 12))
-                        Text(showEmojiMode ? "系统图标" : "表情符号")
+                        Text(showEmojiMode ? "图标" : "表情")
                             .font(CharkleTheme.text(.caption, weight: .medium))
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
                     .background(
-                        showEmojiMode ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.06),
+                        showEmojiMode ? accentColor.opacity(0.16) : Color.primary.opacity(0.06),
                         in: RoundedRectangle(cornerRadius: footerButtonRadius, style: .continuous)
                     )
-                    .foregroundStyle(showEmojiMode ? Color.accentColor : .primary)
+                    .foregroundStyle(showEmojiMode ? accentColor : .primary)
                 }
                 .buttonStyle(.plain)
             }

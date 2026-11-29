@@ -26,8 +26,8 @@ public struct LibrarySettingsPane: View {
 
         var label: String {
             switch self {
-            case .migrate: "完整无损迁移（推荐）"
-            case .switchOnly: "仅切换指向位置"
+            case .migrate: "迁移数据"
+            case .switchOnly: "仅切换位置"
             }
         }
     }
@@ -51,7 +51,7 @@ public struct LibrarySettingsPane: View {
         let barScale = max(Int64(1), max(totalUsed, stats.budgetBytes))
 
         VStack(alignment: .leading, spacing: 18) {
-            SettingsSection("当前存储位置") {
+            SettingsSection("存储位置") {
                 SettingsRow(
                     title: storageHeadline(for: cfg),
                     subtitle: cfg.activeStorageLocationSummary,
@@ -59,7 +59,7 @@ public struct LibrarySettingsPane: View {
                 ) {
                     HStack(spacing: 8) {
                         if cfg.mode == .localOnly {
-                            Button("在访达中打开") {
+                            Button("访达打开") {
                                 let url = URL(
                                     fileURLWithPath: (cfg.localLibraryPath as NSString).expandingTildeInPath,
                                     isDirectory: true
@@ -77,7 +77,7 @@ public struct LibrarySettingsPane: View {
                             .fixedSize()
                         }
 
-                        Button("更改或转移…") {
+                        Button("迁移存储…") {
                             syncAndAI.errorMessage = nil
                             syncAndAI.statusMessage = nil
                             draftTargetConfig = syncAndAI.syncConfig
@@ -98,8 +98,7 @@ public struct LibrarySettingsPane: View {
                     SettingsCardDivider()
 
                     SettingsRow(
-                        title: "本机目录同步检查",
-                        subtitle: "手动扫描当前本机文件夹内新增的文件并补齐索引"
+                        title: "扫描本机目录"
                     ) {
                         Button {
                             Task { _ = await syncAndAI.syncNow() }
@@ -114,34 +113,16 @@ public struct LibrarySettingsPane: View {
                         .disabled(syncAndAI.isBusy)
                     }
                 }
-
-                InlineGuideDisclosure("如何安全迁移或切换存储位置") {
-                    SettingsGuideStep(
-                        "1",
-                        title: "选择「完整无损迁移（推荐）」不会丢失任何内容",
-                        detail: "先验证新位置可写并拉取云端原件，再完整写入文件夹、原图与情绪板。"
-                    )
-                    SettingsGuideStep(
-                        "2",
-                        title: "「仅切换指向位置」适合接入已有素材库",
-                        detail: "连接另一台设备或云盘中已有的 Charkle 目录，不搬运本机文件。"
-                    )
-                    SettingsGuideStep(
-                        "3",
-                        title: "随时可在 Google Drive、WebDAV 与纯本地之间互迁",
-                        detail: "原件按普通文件夹存储，可在访达或网盘网页端直接查看。"
-                    )
-                }
             }
 
             if onImportMaterialPackage != nil || onOpenSmartDeduplication != nil {
-                SettingsSection("导入与智能整理") {
+                SettingsSection("导入与整理") {
                     if let onImportMaterialPackage {
                         SettingsRow(
-                            title: "导入 .eaglepack 素材包 / .library 素材库",
-                            subtitle: "保留多级文件夹、标签、评分、注释与来源链接，也支持直接拖入导入"
+                            title: "导入素材包",
+                            subtitle: ".eaglepack / .library / .pur"
                         ) {
-                            Button("选择素材包…") {
+                            Button("选择文件…") {
                                 onImportMaterialPackage()
                             }
                             .buttonStyle(SettingsSecondaryButtonStyle())
@@ -155,10 +136,9 @@ public struct LibrarySettingsPane: View {
 
                     if let onOpenSmartDeduplication {
                         SettingsRow(
-                            title: "全媒体本地去重（无需 AI）",
-                            subtitle: "按哈希、画面与波形识别全媒体重复项，保留最高画质并合并标签与引用"
+                            title: "智能去重"
                         ) {
-                            Button("扫描重复素材…") {
+                            Button("扫描重复…") {
                                 onOpenSmartDeduplication()
                             }
                             .buttonStyle(SettingsSecondaryButtonStyle())
@@ -168,13 +148,13 @@ public struct LibrarySettingsPane: View {
                 }
             }
 
-            SettingsSection("本机缓存空间") {
+            SettingsSection("本机缓存") {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(alignment: .firstTextBaseline) {
-                        Text("已使用本机缓存")
+                        Text("已使用")
                             .font(CharkleTheme.text(.body, weight: .medium))
                         Spacer()
-                        Text("\(ByteCountFormatter.string(fromByteCount: totalUsed, countStyle: .file)) / \(Int(cacheBudgetGB.rounded())) GB 上限")
+                        Text("\(ByteCountFormatter.string(fromByteCount: totalUsed, countStyle: .file)) / \(Int(cacheBudgetGB.rounded())) GB")
                             .font(CharkleTheme.text(.caption, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -221,9 +201,9 @@ public struct LibrarySettingsPane: View {
                     .frame(height: 18)
 
                     HStack(spacing: 20) {
-                        legendItem(color: Color(charkleHex: "#4E7D96"), title: "画廊预览图", bytes: stats.thumbnailBytes)
-                        legendItem(color: Color(charkleHex: "#D4A373"), title: "临时原件（\(stats.cachedOriginalCount) 项）", bytes: stats.originalCacheBytes)
-                        legendItem(color: Color(charkleHex: "#6B8E76"), title: "常驻离线（\(stats.pinnedAssetCount) 项）", bytes: stats.pinnedOfflineBytes)
+                        legendItem(color: Color(charkleHex: "#4E7D96"), title: "预览图", bytes: stats.thumbnailBytes)
+                        legendItem(color: Color(charkleHex: "#D4A373"), title: "临时原件（\(stats.cachedOriginalCount)）", bytes: stats.originalCacheBytes)
+                        legendItem(color: Color(charkleHex: "#6B8E76"), title: "保留本地（\(stats.pinnedAssetCount)）", bytes: stats.pinnedOfflineBytes)
                     }
                 }
                 .padding(.horizontal, 14)
@@ -233,13 +213,8 @@ public struct LibrarySettingsPane: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("临时原件缓存上限")
-                                .font(CharkleTheme.text(.body, weight: .medium))
-                            Text("超出上限时按最久未用自动回收，常驻离线素材与预览图不受影响")
-                                .font(CharkleTheme.text(.caption))
-                                .foregroundStyle(.secondary)
-                        }
+                        Text("缓存上限")
+                            .font(CharkleTheme.text(.body, weight: .medium))
                         Spacer()
                         Text("\(Int(cacheBudgetGB.rounded())) GB")
                             .font(CharkleTheme.text(.body, weight: .semibold))
@@ -257,10 +232,9 @@ public struct LibrarySettingsPane: View {
                 SettingsCardDivider()
 
                 SettingsRow(
-                    title: "清理临时原件缓存",
-                    subtitle: "释放临时原件缓存，常驻离线素材与云端原件不受影响"
+                    title: "临时原件缓存"
                 ) {
-                    Button("立即清理") {
+                    Button("清理缓存") {
                         Task { await syncAndAI.evictCacheNow() }
                     }
                     .buttonStyle(SettingsSecondaryButtonStyle())
@@ -291,14 +265,14 @@ public struct LibrarySettingsPane: View {
 
     private func storageHeadline(for config: DriveSyncConfig) -> String {
         if config.enabledBackends.count > 1 {
-            return "多后端同时同步（\(config.enabledBackends.count) 个）"
+            return "多后端同步（\(config.enabledBackends.count)）"
         }
         switch config.mode {
-        case .localOnly: return "纯本地文件夹"
-        case .iCloudDrive: return "iCloud Drive 云同步"
-        case .directAPIWithGDirect: return "Google Drive 云端直连"
-        case .gdirectMount: return "Google Drive（gdirect 本地挂载）"
-        case .webDAV: return "WebDAV 云盘"
+        case .localOnly: return "本地文件夹"
+        case .iCloudDrive: return "iCloud Drive"
+        case .directAPIWithGDirect: return "Google Drive"
+        case .gdirectMount: return "Google Drive（本地挂载）"
+        case .webDAV: return "WebDAV"
         }
     }
 
@@ -330,9 +304,9 @@ public struct LibrarySettingsPane: View {
                     .font(.system(size: 20))
                     .foregroundStyle(.primary)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("更改或转移素材库位置")
+                    Text("迁移或切换存储")
                         .font(CharkleTheme.text(.headline, weight: .semibold))
-                    Text("当前位置：\(syncAndAI.syncConfig.activeStorageLocationSummary)")
+                    Text(syncAndAI.syncConfig.activeStorageLocationSummary)
                         .font(CharkleTheme.text(.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -344,7 +318,7 @@ public struct LibrarySettingsPane: View {
             SettingsSheetFeedbackBanner(syncAndAI: syncAndAI)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("操作方式")
+                Text("方式")
                     .font(CharkleTheme.text(.caption, weight: .medium))
                     .foregroundStyle(.secondary)
                 Picker("", selection: $wizardAction) {
@@ -357,14 +331,14 @@ public struct LibrarySettingsPane: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("目标存储方式")
+                Text("目标存储")
                     .font(CharkleTheme.text(.caption, weight: .medium))
                     .foregroundStyle(.secondary)
                 Picker("", selection: targetModeBinding) {
                     Text("Google Drive").tag(DriveTransportMode.directAPIWithGDirect)
                     Text("iCloud Drive").tag(DriveTransportMode.iCloudDrive)
                     Text("WebDAV").tag(DriveTransportMode.webDAV)
-                    Text("纯本地").tag(DriveTransportMode.localOnly)
+                    Text("本地").tag(DriveTransportMode.localOnly)
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
@@ -374,22 +348,19 @@ public struct LibrarySettingsPane: View {
                 switch draftTargetConfig.mode {
                 case .iCloudDrive:
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("iCloud Drive 目录名称（默认保存在 iCloud Drive / Charkle）")
+                        Text("目录名称")
                             .font(CharkleTheme.text(.caption, weight: .medium))
                             .foregroundStyle(.secondary)
                         TextField("Charkle", text: $draftTargetConfig.iCloudFolderName)
                             .textFieldStyle(.roundedBorder)
-                        Text("与 iPhone / iPad 版共享此 iCloud 目录，可在「云同步」叠加其他后端。")
-                            .font(CharkleTheme.text(.caption))
-                            .foregroundStyle(.secondary)
                     }
 
                 case .directAPIWithGDirect, .gdirectMount:
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("目标 Google Drive 路径")
+                        Text("云端路径")
                             .font(CharkleTheme.text(.caption, weight: .medium))
                             .foregroundStyle(.secondary)
-                        TextField("Charkle 或 Design/Charkle", text: $draftTargetConfig.rootFolderName)
+                        TextField("Charkle", text: $draftTargetConfig.rootFolderName)
                             .textFieldStyle(.roundedBorder)
                     }
                     let hasReadyGoogleAccount = (syncAndAI.syncStatus.account != nil
@@ -401,11 +372,11 @@ public struct LibrarySettingsPane: View {
                         HStack(spacing: 8) {
                             Image(systemName: "info.circle")
                                 .foregroundStyle(.orange)
-                            Text("迁移到 Google Drive 前请先在「云同步」完成账号登录。")
+                            Text("请先登录 Google 账号")
                                 .font(CharkleTheme.text(.caption))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Button("前往云同步") {
+                            Button("前往登录") {
                                 showLocationWizard = false
                                 coordinator.selectedSettingsTab = .sync
                             }
@@ -416,27 +387,27 @@ public struct LibrarySettingsPane: View {
 
                 case .webDAV:
                     VStack(alignment: .leading, spacing: 8) {
-                        TextField("服务器地址（如 https://dav.jianguoyun.com/dav/）", text: $draftTargetConfig.webDAVServerURL)
+                        TextField("服务器地址", text: $draftTargetConfig.webDAVServerURL)
                             .textFieldStyle(.roundedBorder)
                         HStack(spacing: 8) {
                             TextField("用户名", text: $draftTargetConfig.webDAVUsername)
                                 .textFieldStyle(.roundedBorder)
-                            SecureField(syncAndAI.hasWebDAVPassword ? "应用密码（留空沿用已存）" : "应用密码", text: $migrationWebDAVPassword)
+                            SecureField(syncAndAI.hasWebDAVPassword ? "留空沿用已存密码" : "应用密码", text: $migrationWebDAVPassword)
                                 .textFieldStyle(.roundedBorder)
                         }
-                        TextField("远端保存路径（如 /Charkle）", text: $draftTargetConfig.webDAVRemotePath)
+                        TextField("远端路径（如 /Charkle）", text: $draftTargetConfig.webDAVRemotePath)
                             .textFieldStyle(.roundedBorder)
                     }
 
                 case .localOnly:
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("目标本机文件夹路径")
+                        Text("本地目录")
                             .font(CharkleTheme.text(.caption, weight: .medium))
                             .foregroundStyle(.secondary)
                         HStack(spacing: 8) {
                             TextField("~/Pictures/Charkle", text: $draftTargetConfig.localLibraryPath)
                                 .textFieldStyle(.roundedBorder)
-                            Button("选择文件夹…") {
+                            Button("选择目录…") {
                                 if let picked = SettingsHelpers.pickLocalDirectory(initialPath: draftTargetConfig.localLibraryPath) {
                                     draftTargetConfig.localLibraryPath = picked
                                 }
@@ -448,24 +419,9 @@ public struct LibrarySettingsPane: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(wizardAction == .migrate ? "无损迁移流程" : "仅切换说明")
-                    .font(CharkleTheme.text(.caption, weight: .semibold))
-                Text(
-                    wizardAction == .migrate
-                        ? "1. 验证目标位置连通与可写性，避免中断损坏原库；\n2. 自动补全拉取尚未缓存在本机的云端原件；\n3. 将全部文件夹、素材原件与情绪板完整写入新位置并切换为默认存储。"
-                        : "仅将 Charkle 指向新位置并保存配置，不搬运原位置的现有文件；适合接入已有云端或本地素材库。"
-                )
+            Text(wizardAction == .migrate ? "无损复制现有文件至新位置" : "仅切换指向，不搬运现有文件")
                 .font(CharkleTheme.text(.caption))
                 .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                SettingsPalette.subtleFill(for: colorScheme),
-                in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsInner, style: .continuous)
-            )
 
             HStack {
                 Button("取消") {
@@ -503,8 +459,8 @@ public struct LibrarySettingsPane: View {
                         }
                         Text(
                             wizardAction == .migrate
-                                ? (syncAndAI.isMigrating ? "正在迁移素材库…" : "开始无损迁移")
-                                : "切换至该位置"
+                                ? (syncAndAI.isMigrating ? "迁移中…" : "开始迁移")
+                                : "切换位置"
                         )
                     }
                 }
