@@ -36,6 +36,38 @@ public struct SidebarView: View {
     @Namespace private var expandedSelectionNamespace
     @Namespace private var collapsedSelectionNamespace
 
+    private static let expandedHoverScope = "charkle.sidebar.expanded.hover"
+    private static let collapsedHoverScope = "charkle.sidebar.collapsed.hover"
+    private static let tagsPopoverHoverScope = "charkle.sidebar.tagsPopover.hover"
+
+    @State private var expandedHoverController = CharkleContinuousHoverController(maxVerticalReach: 44)
+    @State private var collapsedHoverController = CharkleContinuousHoverController(maxVerticalReach: 32)
+    @State private var tagsPopoverHoverController = CharkleContinuousHoverController(maxVerticalReach: 28)
+
+    private var isSidebarDragTargetingActive: Bool {
+        dropTargetedFolderID != nil
+            || dropTargetedFolderRoot
+            || dropTargetedSlot != nil
+            || dropTargetedInbox
+            || dropTargetedBoardID != nil
+    }
+
+    private static func hoverTargetID(for destination: SidebarDestination) -> String {
+        switch destination {
+        case .allItems: "nav:allItems"
+        case .inbox: "nav:inbox"
+        case .untagged: "nav:untagged"
+        case .recent: "nav:recent"
+        case .trash: "nav:trash"
+        case .pinterest: "nav:pinterest"
+        case .moodboardsHome: "nav:moodboardsHome"
+        case .moodboard(let id): "nav:board:\(id.uuidString)"
+        case .smartFolder(let id): "nav:smartFolder:\(id.uuidString)"
+        case .folder(let id): "nav:folder:\(id.uuidString)"
+        case .tag(let name): "nav:tag:\(name)"
+        }
+    }
+
     private enum FolderCreationTarget: Equatable {
         case root
         case subfolder(UUID)
@@ -360,6 +392,11 @@ public struct SidebarView: View {
                                     }
                                 }
                                 .contentShape(shape)
+                                .charkleContinuousHoverTarget(
+                                    id: "rail-folder:\(folder.id.uuidString)",
+                                    in: Self.collapsedHoverScope,
+                                    controller: collapsedHoverController
+                                )
                             }
                             .buttonStyle(.plain)
                             .help("\(folder.name) (\(library.subtreeAssetCount(for: folder.id)))")
@@ -395,6 +432,11 @@ public struct SidebarView: View {
                                     in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
                                 )
                                 .contentShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
+                                .charkleContinuousHoverTarget(
+                                    id: "rail-tags",
+                                    in: Self.collapsedHoverScope,
+                                    controller: collapsedHoverController
+                                )
                         }
                         .buttonStyle(.plain)
                         .help("查看全部标签 (\(library.tagCounts.count))")
@@ -410,6 +452,12 @@ public struct SidebarView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.top, 6)
                 .padding(.bottom, 12)
+                .charkleContinuousHoverContainer(
+                    scope: Self.collapsedHoverScope,
+                    controller: collapsedHoverController,
+                    cornerRadius: CharkleTheme.Radius.chip,
+                    isSuspended: isDraggingDivider || isSidebarDragTargetingActive
+                )
                 .charkleCleanScrollbars(hidden: true)
             }
             .scrollIndicators(.hidden)
@@ -417,7 +465,7 @@ public struct SidebarView: View {
 
             CharkleHairlineDivider()
 
-            Button {
+            SidebarHoverPillButton(isSelected: coordinator.isSettingsPresented) {
                 withAnimation(CharkleMotion.accessible(CharkleMotion.enterMd, reduced: reduceMotion)) {
                     coordinator.openSettings()
                 }
@@ -427,15 +475,7 @@ public struct SidebarView: View {
                     .symbolVariant(coordinator.isSettingsPresented ? .fill : .none)
                     .foregroundStyle(coordinator.isSettingsPresented ? activeAccent : CharkleTheme.secondaryInk(for: colorScheme))
                     .frame(width: 38, height: 34)
-                    .background(
-                        coordinator.isSettingsPresented
-                            ? Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09)
-                            : Color.clear,
-                        in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
             }
-            .buttonStyle(.plain)
             .help("设置 (⌘,)")
             .padding(.vertical, 8)
         }
@@ -488,6 +528,11 @@ public struct SidebarView: View {
                 }
             }
             .contentShape(shape)
+            .charkleContinuousHoverTarget(
+                id: Self.hoverTargetID(for: destination),
+                in: Self.collapsedHoverScope,
+                controller: collapsedHoverController
+            )
         }
         .buttonStyle(.plain)
         .help(tooltip)
@@ -512,12 +557,13 @@ public struct SidebarView: View {
                             Image(systemName: "magnifyingglass")
                                 .font(.system(size: 10.5, weight: .medium))
                             Text("⌘J")
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .font(CharkleTheme.text(.caption, weight: .medium, design: .monospaced))
+                                .lineLimit(1)
                         }
                         .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3.5)
-                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous))
                     }
                     .buttonStyle(CharkleTactileButtonStyle())
                     .help("快速跳转 (⌘J)")
@@ -540,7 +586,7 @@ public struct SidebarView: View {
             HStack(spacing: 8) {
                 CharkleBrandMark(size: 20)
                 Text("Charkle")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(CharkleTheme.text(.body, weight: .semibold))
                     .tracking(-0.2)
                 Spacer()
             }
@@ -569,7 +615,7 @@ public struct SidebarView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .help("全媒体智能去重（纯本地算法，保留最高质量 · ⌘⇧D）")
+                            .help("全媒体智能去重（本地扫描，保留最高质量，⌘⇧D）")
                         }
                     }
                     .padding(.trailing, 10)
@@ -646,11 +692,12 @@ public struct SidebarView: View {
                                 Image(systemName: "plus")
                                     .font(.system(size: 9.5, weight: .semibold))
                                 Text("快速生成")
-                                    .font(.system(size: 10.5, weight: .medium))
+                                    .font(CharkleTheme.text(.caption, weight: .medium))
+                                    .lineLimit(1)
                             }
                         }
                         .buttonStyle(CharkleButtonStyle(.subtle, size: .xs, cornerRadius: 999))
-                        .help("4 入口 10 秒快速生成情绪板")
+                        .help("快速生成情绪板")
                     }
                     .padding(.trailing, 10)
 
@@ -743,7 +790,7 @@ public struct SidebarView: View {
                                     .font(.system(size: 13.5, weight: .medium))
                                     .foregroundStyle(.tertiary)
                                 Text("定义规则自动归集素材…")
-                                    .font(.system(size: 11.5))
+                                    .font(CharkleTheme.text(.caption))
                                     .foregroundStyle(.tertiary)
                             }
                             .padding(.horizontal, 14)
@@ -806,7 +853,8 @@ public struct SidebarView: View {
                                     .frame(width: 20, height: 22)
                                     .contentShape(Rectangle())
                             }
-                            .menuStyle(.borderlessButton)
+                            .menuStyle(.button)
+                            .buttonStyle(CharkleMenuTriggerButtonStyle())
                             .menuIndicator(.hidden)
                             .fixedSize()
                             .frame(width: 20)
@@ -840,7 +888,7 @@ public struct SidebarView: View {
                     .padding(.trailing, 10)
                     .padding(.vertical, 2)
                     .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous)
                             .fill(dropTargetedFolderRoot ? activeAccent.opacity(0.14) : Color.clear)
                             .padding(.horizontal, 8)
                     )
@@ -854,7 +902,7 @@ public struct SidebarView: View {
 
                     if library.folders.isEmpty && creationTarget == nil {
                         Text("暂无文件夹，点击 + 或拖入文件夹 / .eaglepack 素材包")
-                            .font(.system(size: 11.5))
+                            .font(CharkleTheme.text(.caption))
                             .foregroundStyle(.tertiary)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
@@ -935,6 +983,12 @@ public struct SidebarView: View {
                 }
                 .padding(.top, 10)
                 .padding(.bottom, 14)
+                .charkleContinuousHoverContainer(
+                    scope: Self.expandedHoverScope,
+                    controller: expandedHoverController,
+                    cornerRadius: CharkleTheme.Radius.chip,
+                    isSuspended: isDraggingDivider || isSidebarDragTargetingActive || creationTarget != nil || renamingFolderID != nil
+                )
                 .charkleCleanScrollbars(hidden: true)
             }
             .scrollIndicators(.hidden)
@@ -942,7 +996,7 @@ public struct SidebarView: View {
 
             CharkleHairlineDivider()
 
-            Button {
+            SidebarHoverPillButton(isSelected: coordinator.isSettingsPresented) {
                 withAnimation(CharkleMotion.accessible(CharkleMotion.enterMd, reduced: reduceMotion)) {
                     coordinator.openSettings()
                 }
@@ -954,24 +1008,16 @@ public struct SidebarView: View {
                         .foregroundStyle(coordinator.isSettingsPresented ? activeAccent : CharkleTheme.secondaryInk(for: colorScheme))
                         .frame(width: 18, height: 18)
                     Text("设置")
-                        .font(.system(size: 12.5, weight: coordinator.isSettingsPresented ? .semibold : .medium))
+                        .font(CharkleTheme.text(.body, weight: coordinator.isSettingsPresented ? .semibold : .medium))
                         .foregroundStyle(coordinator.isSettingsPresented ? Color.primary : Color.primary.opacity(0.84))
                     Spacer()
                     Text("⌘,")
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .font(CharkleTheme.text(.caption, weight: .medium, design: .monospaced))
                         .foregroundStyle(.tertiary)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
-                .background(
-                    coordinator.isSettingsPresented
-                        ? Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08)
-                        : Color.clear,
-                    in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
             }
-            .buttonStyle(.plain)
             .padding(.horizontal, 8)
             .padding(.vertical, 7)
             .help("打开 Charkle 设置 (⌘,)")
@@ -1007,7 +1053,7 @@ public struct SidebarView: View {
                     HStack(spacing: 6) {
                         sectionHeader("标签")
                         Text("\(library.tagCounts.count)")
-                            .font(.system(size: 10, weight: .medium, design: .rounded))
+                            .font(CharkleTheme.text(.caption, weight: .medium, design: .rounded))
                             .monospacedDigit()
                             .foregroundStyle(.tertiary)
                             .padding(.bottom, 4)
@@ -1023,7 +1069,8 @@ public struct SidebarView: View {
                     isAllTagsPopoverPresented = true
                 } label: {
                     Text("全部")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(CharkleTheme.text(.caption, weight: .medium))
+                        .lineLimit(1)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
@@ -1069,7 +1116,7 @@ public struct SidebarView: View {
 
                 if !recentFive.isEmpty {
                     Text("最近常用")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(CharkleTheme.text(.caption, weight: .semibold))
                         .foregroundStyle(.tertiary)
                         .padding(.horizontal, 14)
                         .padding(.top, 2)
@@ -1087,7 +1134,7 @@ public struct SidebarView: View {
                 if !topNonDuplicate.isEmpty {
                     if !recentFive.isEmpty {
                         Text("高频标签")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(CharkleTheme.text(.caption, weight: .semibold))
                             .foregroundStyle(.tertiary)
                             .padding(.horizontal, 14)
                             .padding(.top, 6)
@@ -1111,7 +1158,7 @@ public struct SidebarView: View {
                             Image(systemName: "ellipsis.circle")
                                 .font(.system(size: 12, weight: .medium))
                             Text("查看全部 \(library.tagCounts.count) 个标签（已隐藏 \(hiddenCount) 个）")
-                                .font(.system(size: 11, weight: .medium))
+                                .font(CharkleTheme.text(.caption, weight: .medium))
                                 .lineLimit(1)
                             Spacer()
                         }
@@ -1147,7 +1194,7 @@ public struct SidebarView: View {
                     .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                 TextField("搜索全部 \(library.tagCounts.count) 个标签…", text: $allTagsSearchQuery)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
+                    .font(CharkleTheme.text(.body))
                 if !allTagsSearchQuery.isEmpty {
                     Button {
                         allTagsSearchQuery = ""
@@ -1162,7 +1209,7 @@ public struct SidebarView: View {
                     allTagsSortByCount.toggle()
                 } label: {
                     Text(allTagsSortByCount ? "按数量" : "按名称")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(CharkleTheme.text(.caption, weight: .medium))
                 }
                 .buttonStyle(CharkleButtonStyle(.subtle, size: .xs, cornerRadius: 999))
             }
@@ -1186,11 +1233,11 @@ public struct SidebarView: View {
                                     .foregroundStyle(selected ? activeAccent : CharkleTheme.secondaryInk(for: colorScheme))
                                     .frame(width: 16, height: 16)
                                 Text("#\(tag.name)")
-                                    .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                                    .font(CharkleTheme.text(.body, weight: selected ? .semibold : .regular))
                                     .lineLimit(1)
                                 Spacer()
                                 Text("\(tag.count)")
-                                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                                    .font(CharkleTheme.text(.caption, weight: .medium, design: .rounded))
                                     .monospacedDigit()
                                     .foregroundStyle(.secondary)
                             }
@@ -1201,11 +1248,21 @@ public struct SidebarView: View {
                                 in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
                             )
                             .contentShape(Rectangle())
+                            .charkleContinuousHoverTarget(
+                                id: "pop-tag:\(tag.name)",
+                                in: Self.tagsPopoverHoverScope,
+                                controller: tagsPopoverHoverController
+                            )
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(8)
+                .charkleContinuousHoverContainer(
+                    scope: Self.tagsPopoverHoverScope,
+                    controller: tagsPopoverHoverController,
+                    cornerRadius: CharkleTheme.Radius.chip
+                )
             }
             .frame(maxHeight: 360)
         }
@@ -1287,7 +1344,7 @@ public struct SidebarView: View {
         let isSelected = isDestinationSelected || isMultiSelected
         let isDropHighlighted = dropTargetedFolderID == folder.id
         let isPinned = library.isFolderSubtreePinnedOffline(folder.id)
-        let rowShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let rowShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
         let indent = CGFloat(min(node.depth, 5)) * 14
 
         let targetFolderIDs: [UUID] = {
@@ -1329,7 +1386,7 @@ public struct SidebarView: View {
                         isActive: isSelected
                     )
                     Text(folder.name)
-                        .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
+                        .font(CharkleTheme.text(.body, weight: isSelected ? .semibold : .regular))
                         .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.86))
                         .lineLimit(1)
                     Spacer(minLength: 4)
@@ -1344,7 +1401,7 @@ public struct SidebarView: View {
                     let displayCount = library.subtreeAssetCount(for: folder.id)
                     if displayCount > 0 {
                         Text("\(displayCount)")
-                            .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                            .font(CharkleTheme.text(.caption, weight: .medium, design: .rounded))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 4)
@@ -1362,7 +1419,7 @@ public struct SidebarView: View {
                         .font(.system(size: 9.5, weight: .bold))
                         .foregroundStyle(.secondary)
                         .frame(width: 18, height: 18)
-                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.xs, style: .continuous))
                         .contentShape(Rectangle())
                         .onTapGesture {
                             toggleFolderCreation(target: .subfolder(folder.id))
@@ -1389,8 +1446,22 @@ public struct SidebarView: View {
                 }
             }
             .contentShape(rowShape)
+            .charkleContinuousHoverTarget(
+                id: "folder:\(folder.id.uuidString)",
+                in: Self.expandedHoverScope,
+                controller: expandedHoverController
+            )
             .onDrag {
-                NSItemProvider(object: CharkleDragIdentifiers.encode(folderIDs: targetFolderIDs) as NSString)
+                let encoded = CharkleDragIdentifiers.encode(folderIDs: targetFolderIDs)
+                let provider = NSItemProvider(object: encoded as NSString)
+                provider.registerDataRepresentation(
+                    forTypeIdentifier: CharkleDragIdentifiers.internalPasteboardType.rawValue,
+                    visibility: .ownProcess
+                ) { completion in
+                    completion(Data(encoded.utf8), nil)
+                    return nil
+                }
+                return provider
             } preview: {
                 HStack(spacing: 7) {
                     CharkleFolderIcon(
@@ -1400,12 +1471,12 @@ public struct SidebarView: View {
                         isActive: true
                     )
                     Text(targetFolderIDs.count > 1 ? "\(folder.name) 等 \(targetFolderIDs.count) 个文件夹" : folder.name)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(CharkleTheme.text(.caption, weight: .medium))
                         .foregroundStyle(.primary)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
             }
             .onDrop(
                 of: [.plainText, .fileURL, .url, .image],
@@ -1636,7 +1707,7 @@ public struct SidebarView: View {
         return HStack(spacing: 6) {
             TextField(placeholder, text: $newFolderName)
                 .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12))
+                .font(CharkleTheme.text(.caption))
                 .focused($isNewFolderFieldFocused)
                 .onSubmit { commitNewFolder() }
                 .onExitCommand { cancelFolderCreation() }
@@ -1665,7 +1736,7 @@ public struct SidebarView: View {
         return HStack(spacing: 6) {
             TextField("重命名", text: $renameDraft)
                 .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12))
+                .font(CharkleTheme.text(.caption))
                 .focused($isRenameFieldFocused)
                 .onSubmit { commitFolderRename(folderID: folder.id) }
                 .onExitCommand { renamingFolderID = nil }
@@ -1754,6 +1825,55 @@ public struct SidebarView: View {
             _ = await library.moveFolder(id: f.id, newParentID: nil, insertAtIndex: idx)
         }
         coordinator.showToast("文件夹已按素材数量排好序", icon: "arrow.up.arrow.down")
+    }
+}
+
+/// Isolates hover state for pinned footer actions (e.g. Settings) so hovering them never
+/// invalidates `SidebarView.body` while matching the continuous hover pill's calibrated neutral wash.
+private struct SidebarHoverPillButton<Label: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.charkleOverlayInteractionSuspended) private var isOverlayInteractionSuspended
+
+    let isSelected: Bool
+    let action: () -> Void
+    @ViewBuilder let label: () -> Label
+
+    @State private var isHovered: Bool = false
+
+    private var fillColor: Color {
+        if isSelected {
+            return Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08)
+        }
+        if isHovered && !isOverlayInteractionSuspended {
+            return colorScheme == .dark
+                ? Color.white.opacity(reduceTransparency ? 0.11 : 0.075)
+                : Color.black.opacity(reduceTransparency ? 0.075 : 0.05)
+        }
+        return .clear
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+        Button(action: action) {
+            label()
+                .background(fillColor, in: shape)
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            let next = isOverlayInteractionSuspended ? false : hovering
+            guard isHovered != next else { return }
+            withAnimation(CharkleMotion.accessible(CharkleMotion.hoverPress, reduced: reduceMotion)) {
+                isHovered = next
+            }
+        }
+        .onChange(of: isOverlayInteractionSuspended) { _, suspended in
+            if suspended && isHovered {
+                isHovered = false
+            }
+        }
     }
 }
 
@@ -1880,9 +2000,10 @@ extension SidebarView {
 
     private func sectionHeader(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 10.5, weight: .semibold))
+            .font(CharkleTheme.text(.caption, weight: .semibold))
             .tracking(0.3)
             .foregroundStyle(.secondary.opacity(0.82))
+            .lineLimit(1)
             .padding(.horizontal, 14)
             .padding(.bottom, 4)
     }
@@ -1914,7 +2035,7 @@ extension SidebarView {
                     .frame(width: 18, height: 18)
 
                 Text(title)
-                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
+                    .font(CharkleTheme.text(.body, weight: isSelected ? .semibold : .regular))
                     .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.86))
                     .lineLimit(1)
 
@@ -1942,7 +2063,7 @@ extension SidebarView {
 
                 if let count = badgeCount, count > 0 {
                     Text("\(count)")
-                        .font(.system(size: 10.5, weight: emphasizeBadge ? .semibold : .medium, design: .rounded))
+                        .font(CharkleTheme.text(.caption, weight: emphasizeBadge ? .semibold : .medium, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(
                             emphasizeBadge
@@ -1973,6 +2094,11 @@ extension SidebarView {
                 }
             }
             .contentShape(rowShape)
+            .charkleContinuousHoverTarget(
+                id: Self.hoverTargetID(for: destination),
+                in: Self.expandedHoverScope,
+                controller: expandedHoverController
+            )
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 8)
@@ -2000,28 +2126,39 @@ extension SidebarView {
 
     private func handleFolderHeaderDrop(providers: [NSItemProvider]) -> Bool {
         guard !providers.isEmpty else { return false }
+        let syncPayload = CharkleDragPasteboardResolver.resolveSynchronously(
+            from: NSPasteboard(name: .drag),
+            resolveCachedAssetID: { library.resolveInternalCachedAssetID(for: $0) }
+        )
         Task {
-            var draggedFolderIDs: [UUID] = []
-            var internalAssetIDs: [UUID] = []
-            var externalInputs: [CaptureInput] = []
-            for provider in providers {
-                if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
-                   let str = await loadText(provider) {
-                    if let fids = CharkleDragIdentifiers.decodeFolderIDs(from: str) {
-                        draggedFolderIDs.append(contentsOf: fids)
-                        continue
+            var draggedFolderIDs: [UUID] = syncPayload.folderIDs
+            var internalAssetIDs: [UUID] = syncPayload.assetIDs
+            var externalInputs: [CaptureInput] = syncPayload.externalFileURLs.map { .fileURL($0) }
+
+            if syncPayload.isEmpty {
+                for provider in providers {
+                    if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
+                       let str = await loadText(provider) {
+                        if let fids = CharkleDragIdentifiers.decodeFolderIDs(from: str) {
+                            draggedFolderIDs.append(contentsOf: fids)
+                            continue
+                        }
+                        if let aids = CharkleDragIdentifiers.decodeAssetIDs(from: str) {
+                            internalAssetIDs.append(contentsOf: aids)
+                            continue
+                        }
                     }
-                    if let aids = CharkleDragIdentifiers.decodeAssetIDs(from: str) {
-                        internalAssetIDs.append(contentsOf: aids)
-                        continue
+                    // Short-circuit `.fileURL` providers once internal folder/asset IDs are decoded so
+                    // internal gallery drags NEVER re-import cached thumbnails as duplicate assets.
+                    guard draggedFolderIDs.isEmpty && internalAssetIDs.isEmpty else { continue }
+                    if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+                       let url = await loadURL(provider, type: .fileURL) {
+                        if let cachedID = library.resolveInternalCachedAssetID(for: url) {
+                            internalAssetIDs.append(cachedID)
+                        } else {
+                            externalInputs.append(.fileURL(url))
+                        }
                     }
-                }
-                // Short-circuit `.fileURL` providers once internal folder/asset IDs are decoded so
-                // internal gallery drags NEVER re-import cached thumbnails as duplicate assets.
-                guard draggedFolderIDs.isEmpty && internalAssetIDs.isEmpty else { continue }
-                if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
-                   let url = await loadURL(provider, type: .fileURL) {
-                    externalInputs.append(.fileURL(url))
                 }
             }
             if !draggedFolderIDs.isEmpty {
@@ -2050,28 +2187,39 @@ extension SidebarView {
 
     private func handleFolderSlotDrop(providers: [NSItemProvider], parentID: UUID?, insertIndex: Int) -> Bool {
         guard !providers.isEmpty else { return false }
+        let syncPayload = CharkleDragPasteboardResolver.resolveSynchronously(
+            from: NSPasteboard(name: .drag),
+            resolveCachedAssetID: { library.resolveInternalCachedAssetID(for: $0) }
+        )
         Task {
-            var draggedFolderIDs: [UUID] = []
-            var internalAssetIDs: [UUID] = []
-            var externalInputs: [CaptureInput] = []
-            for provider in providers {
-                if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
-                   let str = await loadText(provider) {
-                    if let fids = CharkleDragIdentifiers.decodeFolderIDs(from: str) {
-                        draggedFolderIDs.append(contentsOf: fids)
-                        continue
+            var draggedFolderIDs: [UUID] = syncPayload.folderIDs
+            var internalAssetIDs: [UUID] = syncPayload.assetIDs
+            var externalInputs: [CaptureInput] = syncPayload.externalFileURLs.map { .fileURL($0) }
+
+            if syncPayload.isEmpty {
+                for provider in providers {
+                    if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
+                       let str = await loadText(provider) {
+                        if let fids = CharkleDragIdentifiers.decodeFolderIDs(from: str) {
+                            draggedFolderIDs.append(contentsOf: fids)
+                            continue
+                        }
+                        if let aids = CharkleDragIdentifiers.decodeAssetIDs(from: str) {
+                            internalAssetIDs.append(contentsOf: aids)
+                            continue
+                        }
                     }
-                    if let aids = CharkleDragIdentifiers.decodeAssetIDs(from: str) {
-                        internalAssetIDs.append(contentsOf: aids)
-                        continue
+                    // Short-circuit `.fileURL` providers once internal folder/asset IDs are decoded so
+                    // internal gallery drags NEVER re-import cached thumbnails as duplicate assets.
+                    guard draggedFolderIDs.isEmpty && internalAssetIDs.isEmpty else { continue }
+                    if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+                       let url = await loadURL(provider, type: .fileURL) {
+                        if let cachedID = library.resolveInternalCachedAssetID(for: url) {
+                            internalAssetIDs.append(cachedID)
+                        } else {
+                            externalInputs.append(.fileURL(url))
+                        }
                     }
-                }
-                // Short-circuit `.fileURL` providers once internal folder/asset IDs are decoded so
-                // internal gallery drags NEVER re-import cached thumbnails as duplicate assets.
-                guard draggedFolderIDs.isEmpty && internalAssetIDs.isEmpty else { continue }
-                if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
-                   let url = await loadURL(provider, type: .fileURL) {
-                    externalInputs.append(.fileURL(url))
                 }
             }
 
@@ -2124,52 +2272,67 @@ extension SidebarView {
 
     private func handleDrop(providers: [NSItemProvider], folderID: UUID?, boardID: UUID?) -> Bool {
         guard !providers.isEmpty else { return false }
+        let syncPayload = CharkleDragPasteboardResolver.resolveSynchronously(
+            from: NSPasteboard(name: .drag),
+            resolveCachedAssetID: { library.resolveInternalCachedAssetID(for: $0) }
+        )
         Task {
-            var draggedFolderIDs: [UUID] = []
-            var internalIDs: [UUID] = []
-            var externalInputs: [CaptureInput] = []
+            var draggedFolderIDs: [UUID] = syncPayload.folderIDs
+            var internalIDs: [UUID] = syncPayload.assetIDs
+            var externalInputs: [CaptureInput] = syncPayload.externalFileURLs.map { .fileURL($0) }
 
-            for provider in providers {
-                var plainTextCandidate: String?
-                if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
-                   let str = await loadText(provider) {
-                    if let fids = CharkleDragIdentifiers.decodeFolderIDs(from: str) {
-                        draggedFolderIDs.append(contentsOf: fids)
+            if syncPayload.isEmpty {
+                for provider in providers {
+                    var plainTextCandidate: String?
+                    if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
+                       let str = await loadText(provider) {
+                        if let fids = CharkleDragIdentifiers.decodeFolderIDs(from: str) {
+                            draggedFolderIDs.append(contentsOf: fids)
+                            continue
+                        }
+                        if let ids = CharkleDragIdentifiers.decodeAssetIDs(from: str) {
+                            internalIDs.append(contentsOf: ids)
+                            continue
+                        }
+                        plainTextCandidate = str
+                    }
+                    // Once internal folder/asset IDs are already recognized from item 0, skip extra `.fileURL`
+                    // providers attached for external Finder export so internal drags NEVER duplicate files!
+                    guard draggedFolderIDs.isEmpty && internalIDs.isEmpty else { continue }
+                    if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+                       let url = await loadURL(provider, type: .fileURL) {
+                        if let cachedID = library.resolveInternalCachedAssetID(for: url) {
+                            internalIDs.append(cachedID)
+                        } else {
+                            externalInputs.append(.fileURL(url))
+                        }
                         continue
                     }
-                    if let ids = CharkleDragIdentifiers.decodeAssetIDs(from: str) {
-                        internalIDs.append(contentsOf: ids)
+                    if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
+                       let url = await loadURL(provider, type: .url) {
+                        if url.isFileURL {
+                            if let cachedID = library.resolveInternalCachedAssetID(for: url) {
+                                internalIDs.append(cachedID)
+                            } else {
+                                externalInputs.append(.fileURL(url))
+                            }
+                        } else if WebBookmark.isWebURL(url) {
+                            externalInputs.append(.webURL(url, title: nil, notes: nil))
+                        }
                         continue
                     }
-                    plainTextCandidate = str
-                }
-                // Once internal folder/asset IDs are already recognized from item 0, skip extra `.fileURL`
-                // providers attached for external Finder export so internal drags NEVER duplicate files!
-                guard draggedFolderIDs.isEmpty && internalIDs.isEmpty else { continue }
-                if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
-                   let url = await loadURL(provider, type: .fileURL) {
-                    externalInputs.append(.fileURL(url))
-                    continue
-                }
-                if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
-                   let url = await loadURL(provider, type: .url) {
-                    if url.isFileURL { externalInputs.append(.fileURL(url)) }
-                    else if WebBookmark.isWebURL(url) {
-                        externalInputs.append(.webURL(url, title: nil, notes: nil))
+                    if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
+                       let data = await loadData(provider, type: .image) {
+                        let ext = Self.detectedImageExtension(for: data)
+                        externalInputs.append(.imageData(data, suggestedName: "SidebarDrop-\(UUID().uuidString.prefix(8)).\(ext)", sourceURL: nil))
+                        continue
                     }
-                    continue
-                }
-                if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
-                   let data = await loadData(provider, type: .image) {
-                    let ext = Self.detectedImageExtension(for: data)
-                    externalInputs.append(.imageData(data, suggestedName: "SidebarDrop-\(UUID().uuidString.prefix(8)).\(ext)", sourceURL: nil))
-                    continue
-                }
-                if let text = plainTextCandidate,
-                   let webURL = SocialPostURLParser.extractPostURL(from: text)
-                    ?? GitHubRepoURLParser.extractRepoURL(from: text)
-                    ?? WebURLParser.extractWebURL(from: text) {
-                    externalInputs.append(.webURL(webURL, title: nil, notes: nil))
+                    if let text = plainTextCandidate,
+                       let webURL = SocialPostURLParser.extractPostURL(from: text)
+                        ?? GitHubRepoURLParser.extractRepoURL(from: text)
+                        ?? WebURLParser.extractWebURL(from: text) {
+                        externalInputs.append(.webURL(webURL, title: nil, notes: nil))
+                    }
                 }
             }
 

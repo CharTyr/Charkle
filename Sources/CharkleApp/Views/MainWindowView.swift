@@ -544,6 +544,7 @@ public struct MainWindowView: View {
             coordinator.presentOnboardingIfFirstLaunch()
         }
         .onChange(of: searchDraft) { _, newValue in
+            guard newValue != library.filter.searchQuery else { return }
             searchDebounceTask?.cancel()
             library.filter.searchQuery = newValue
             if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -556,6 +557,12 @@ public struct MainWindowView: View {
                     guard !Task.isCancelled else { return }
                     await library.refreshAssets(semanticEnhancementDelayMs: 300)
                 }
+            }
+        }
+        .onChange(of: library.filter.searchQuery) { _, newValue in
+            if searchDraft != newValue {
+                searchDebounceTask?.cancel()
+                searchDraft = newValue
             }
         }
         .onDisappear {
@@ -1111,16 +1118,45 @@ public struct MainWindowView: View {
         }
     }
 
+    private var isGalleryFiltered: Bool {
+        library.filter.hasActiveVisualFilters
+            || !library.filter.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func currentDestinationUnfilteredCount(activeFolderID: UUID?) -> Int? {
+        if let folderID = activeFolderID {
+            return library.subtreeAssetCount(for: folderID)
+        }
+        switch coordinator.selectedDestination {
+        case .allItems:
+            return library.activeAssetCount
+        case .inbox:
+            return library.inboxCount
+        case .untagged:
+            return library.untaggedAssetCount
+        case .smartFolder(let id):
+            return library.smartFolders.first(where: { $0.id == id }).map { library.matchingCount(for: $0) }
+        default:
+            return nil
+        }
+    }
+
     @ViewBuilder
     private func topContextHeader(activeFolderID: UUID?, showInlineSubfolderButton: Bool) -> some View {
+        let countLabel = CharkleLibraryCountFormatting.headerCountLabel(
+            visibleCount: library.assets.count,
+            unfilteredTotal: currentDestinationUnfilteredCount(activeFolderID: activeFolderID),
+            isFiltered: isGalleryFiltered
+        )
+
         if let folderID = activeFolderID {
             let crumbs = library.folderBreadcrumbs(for: folderID)
 
             HStack(spacing: 5) {
                 folderBreadcrumbPath(folderID: folderID, crumbs: crumbs)
 
-                Text("\(library.assets.count)")
-                    .font(.system(size: 12, weight: .medium))
+                Text(countLabel)
+                    .font(CharkleTheme.text(.caption, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                     .fixedSize(horizontal: true, vertical: false)
@@ -1148,14 +1184,14 @@ public struct MainWindowView: View {
         } else {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(currentDestinationTitle)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(CharkleTheme.text(.headline, weight: .semibold))
                     .tracking(-0.2)
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                Text("\(library.assets.count)")
-                    .font(.system(size: 12, weight: .medium))
+                Text(countLabel)
+                    .font(CharkleTheme.text(.caption, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                     .fixedSize(horizontal: true, vertical: false)
@@ -1211,7 +1247,7 @@ public struct MainWindowView: View {
             }
         } else {
             Text(currentDestinationTitle)
-                .font(.system(size: 15, weight: .semibold))
+                .font(CharkleTheme.text(.headline, weight: .semibold))
                 .tracking(-0.2)
                 .foregroundStyle(.primary)
                 .lineLimit(1)
@@ -1228,6 +1264,7 @@ public struct MainWindowView: View {
 
     private func ancestorBreadcrumbMenu(_ ancestors: [FolderRecord]) -> some View {
         let fullAncestorPath = ancestors.map(\.name).joined(separator: " / ")
+        let menuShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous)
         return Menu {
             ForEach(ancestors) { ancestor in
                 Button(ancestor.name) {
@@ -1236,16 +1273,17 @@ public struct MainWindowView: View {
             }
         } label: {
             Text("…")
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(CharkleTheme.text(.body, weight: .semibold))
                 .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                 .frame(minWidth: 20, minHeight: 22, maxHeight: 22)
                 .background(
                     Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.055),
-                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    in: menuShape
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .contentShape(menuShape)
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(CharkleMenuTriggerButtonStyle())
         .menuIndicator(.hidden)
         .fixedSize()
         .help("上级路径：\(fullAncestorPath)")
@@ -1256,7 +1294,7 @@ public struct MainWindowView: View {
             navigate(to: .folder(crumb.id))
         } label: {
             Text(crumb.name)
-                .font(.system(size: 13, weight: .medium))
+                .font(CharkleTheme.text(.body, weight: .medium))
                 .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -1279,7 +1317,7 @@ public struct MainWindowView: View {
                 )
                 .fixedSize()
                 Text(crumb.name)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(CharkleTheme.text(.headline, weight: .semibold))
                     .tracking(-0.2)
                     .foregroundStyle(Color.primary)
                     .lineLimit(1)
@@ -1387,7 +1425,7 @@ public struct MainWindowView: View {
                         .symbolVariant(isFilterActive ? .fill : .none)
                     if showFilterText {
                         Text("筛选")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(CharkleTheme.text(.caption, weight: .medium))
                             .lineLimit(1)
                     }
                 }
@@ -1473,7 +1511,8 @@ public struct MainWindowView: View {
                         .frame(width: 26, height: 24)
                         .contentShape(Rectangle())
                 }
-                .menuStyle(.borderlessButton)
+                .menuStyle(.button)
+                .buttonStyle(CharkleMenuTriggerButtonStyle())
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .help("切换视图与缩放密度（也支持双指捏合或 ⌘+滚轮）")
@@ -1517,9 +1556,10 @@ public struct MainWindowView: View {
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                         Text(library.filter.sortBy.localizedLabel)
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(CharkleTheme.text(.caption, weight: .medium))
                             .foregroundStyle(.primary.opacity(0.88))
                             .lineLimit(1)
+                        CharkleDropdownChevron(size: 8)
                     }
                     .padding(.horizontal, 4)
                     .frame(height: 24)
@@ -1532,8 +1572,9 @@ public struct MainWindowView: View {
                         .contentShape(Rectangle())
                 }
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(showSortLabel ? .automatic : .hidden)
+            .menuStyle(.button)
+            .buttonStyle(CharkleMenuTriggerButtonStyle())
+            .menuIndicator(.hidden)
             .fixedSize()
             .help("排序方式：\(library.filter.sortBy.localizedLabel)")
 
@@ -1599,7 +1640,8 @@ public struct MainWindowView: View {
                             .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(CharkleMenuTriggerButtonStyle())
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .help("调整卡片密度（也支持双指捏合或 ⌘+滚轮）")
@@ -1637,7 +1679,7 @@ public struct MainWindowView: View {
                         .foregroundStyle(activeAccent)
                     if let ctaLabel {
                         Text(ctaLabel)
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(CharkleTheme.text(.caption, weight: .semibold))
                             .foregroundStyle(.primary.opacity(0.90))
                             .lineLimit(1)
                     }
@@ -1705,7 +1747,7 @@ public struct MainWindowView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Text("筛选条件")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(CharkleTheme.text(.body, weight: .semibold))
                 Spacer(minLength: 4)
                 if hasActiveVisualPopoverFilters {
                     Button("清除全部") {
@@ -1747,7 +1789,7 @@ public struct MainWindowView: View {
             // Media Kinds
             VStack(alignment: .leading, spacing: 7) {
                 Text("媒体类型")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(CharkleTheme.text(.caption, weight: .semibold))
                     .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
 
                 CharkleFlowLayout(spacing: 6, lineSpacing: 6) {
@@ -1763,7 +1805,7 @@ public struct MainWindowView: View {
                                     .font(.system(size: 10.5, weight: .medium))
                                     .symbolVariant(active ? .fill : .none)
                                 Text(kind.localizedLabel)
-                                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                                    .font(CharkleTheme.text(.caption, weight: active ? .semibold : .medium))
                                     .lineLimit(1)
                             }
                             .foregroundStyle(
@@ -1790,7 +1832,7 @@ public struct MainWindowView: View {
             // Aspect Orientation
             VStack(alignment: .leading, spacing: 7) {
                 Text("画幅比例")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(CharkleTheme.text(.caption, weight: .semibold))
                     .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
 
                 HStack(spacing: 6) {
@@ -1801,7 +1843,7 @@ public struct MainWindowView: View {
                             Task { await library.refreshAssets() }
                         } label: {
                             Text(shape.localizedLabel)
-                                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                                .font(CharkleTheme.text(.caption, weight: active ? .semibold : .medium))
                                 .lineLimit(1)
                                 .foregroundStyle(
                                     active
@@ -1827,7 +1869,7 @@ public struct MainWindowView: View {
             HStack(spacing: 8) {
                 HStack(spacing: 3) {
                     Text("最低评分")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(CharkleTheme.text(.caption, weight: .semibold))
                         .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                         .padding(.trailing, 3)
 
@@ -1860,7 +1902,7 @@ public struct MainWindowView: View {
                             .font(.system(size: 11, weight: .medium))
                             .symbolVariant(library.filter.onlyPinnedOffline ? .fill : .none)
                         Text("本地保留")
-                            .font(.system(size: 11.5, weight: library.filter.onlyPinnedOffline ? .semibold : .medium))
+                            .font(CharkleTheme.text(.caption, weight: library.filter.onlyPinnedOffline ? .semibold : .medium))
                             .lineLimit(1)
                     }
                     .foregroundStyle(library.filter.onlyPinnedOffline ? activeAccent : CharkleTheme.secondaryInk(for: colorScheme))
@@ -1939,9 +1981,9 @@ public struct MainWindowView: View {
                     .foregroundStyle(activeAccent)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("收件箱智能分拣预览")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(CharkleTheme.text(.headline, weight: .semibold))
                     Text("共分析 \(recs.count) 项待整理素材，其中 \(actionable.count) 项匹配到已有目录；高置信度项已默认勾选。")
-                        .font(.system(size: 11.5))
+                        .font(CharkleTheme.text(.caption))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -1949,10 +1991,13 @@ public struct MainWindowView: View {
 
             if recs.isEmpty {
                 Text("收件箱暂无可分拣素材。")
-                    .font(.system(size: 12))
+                    .font(CharkleTheme.text(.caption))
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 32)
             } else {
+                let rowOuterRadius = CharkleTheme.Radius.settingsOuter
+                let rowPadding: CGFloat = 8
+                let thumbInnerRadius = CharkleTheme.Radius.concentricInner(outer: rowOuterRadius, padding: rowPadding)
                 ScrollView(.vertical) {
                     VStack(spacing: 8) {
                         ForEach(recs) { rec in
@@ -1976,17 +2021,17 @@ public struct MainWindowView: View {
                                         asset: asset,
                                         loader: library.thumbnailLoader,
                                         tier: .grid520,
-                                        cornerRadius: 6
+                                        cornerRadius: thumbInnerRadius
                                     )
                                     .frame(width: 44, height: 44)
                                 }
 
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(rec.assetTitle)
-                                        .font(.system(size: 12.5, weight: .medium))
+                                        .font(CharkleTheme.text(.body, weight: .medium))
                                         .lineLimit(1)
                                     Text(rec.reason)
-                                        .font(.system(size: 11))
+                                        .font(CharkleTheme.text(.caption))
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
@@ -1998,9 +2043,10 @@ public struct MainWindowView: View {
                                         Image(systemName: "folder.fill")
                                             .font(.system(size: 10.5))
                                         Text(folderName)
-                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .font(CharkleTheme.text(.caption, weight: .semibold))
                                         Text("\(Int((rec.confidence * 100).rounded()))%")
-                                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                            .font(CharkleTheme.text(.caption, weight: .medium))
+                                            .monospacedDigit()
                                             .foregroundStyle(.secondary)
                                     }
                                     .foregroundStyle(rec.confidence >= 0.65 ? activeAccent : Color.primary)
@@ -2014,15 +2060,15 @@ public struct MainWindowView: View {
                                     )
                                 } else {
                                     Text("留在收件箱")
-                                        .font(.system(size: 11, weight: .medium))
+                                        .font(CharkleTheme.text(.caption, weight: .medium))
                                         .foregroundStyle(.secondary)
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 4)
                                         .background(Color.primary.opacity(0.06), in: Capsule(style: .continuous))
                                 }
                             }
-                            .padding(8)
-                            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .padding(rowPadding)
+                            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: rowOuterRadius, style: .continuous))
                         }
                     }
                     .charkleCleanScrollbars(hidden: false)
@@ -2079,6 +2125,9 @@ public struct MainWindowView: View {
         }
 
         let isNarrowBar = galleryViewportWidth < 620
+        let barOuterRadius = CharkleTheme.Radius.cardOuter
+        let barVerticalPadding: CGFloat = 6
+        let innerChipRadius = CharkleTheme.Radius.concentricInner(outer: barOuterRadius, padding: barVerticalPadding)
         return HStack(spacing: isNarrowBar ? 7 : 10) {
             HStack(spacing: 6) {
                 Image(systemName: "tray.and.arrow.down")
@@ -2086,7 +2135,7 @@ public struct MainWindowView: View {
                     .symbolVariant(.fill)
                     .foregroundStyle(activeAccent)
                 Text(isNarrowBar ? "\(library.inboxCount) 项" : "待整理 \(library.inboxCount) 项")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(CharkleTheme.text(.caption, weight: .semibold))
                     .monospacedDigit()
                     .lineLimit(1)
             }
@@ -2106,7 +2155,7 @@ public struct MainWindowView: View {
                         Image(systemName: "sparkles")
                             .font(.system(size: 10, weight: .semibold))
                         Text("推荐：\(suggestion.folderName)")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(CharkleTheme.text(.caption, weight: .semibold))
                             .lineLimit(1)
                     }
                     .foregroundStyle(activeAccent)
@@ -2132,7 +2181,7 @@ public struct MainWindowView: View {
                                 .font(.system(size: 10.5, weight: .semibold))
                         }
                         Text(library.isRunningInboxTriage ? "分拣中…" : (isNarrowBar ? "分拣" : "智能分拣"))
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(CharkleTheme.text(.caption, weight: .semibold))
                             .lineLimit(1)
                     }
                     .foregroundStyle(activeAccent)
@@ -2161,17 +2210,17 @@ public struct MainWindowView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Text("\(idx + 1)")
-                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .font(CharkleTheme.text(.caption, weight: .bold, design: .monospaced))
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 14, height: 14)
-                                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                    .frame(minWidth: 16, minHeight: 16, maxHeight: 16)
+                                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.xs, style: .continuous))
                                 Text(node.depth > 0 ? "↳ \(folder.name)" : folder.name)
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(CharkleTheme.text(.caption, weight: .medium))
                                     .lineLimit(1)
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: innerChipRadius, style: .continuous))
                         }
                         .buttonStyle(CharkleTactileButtonStyle())
                         .help(library.folderDisplayPath(for: folder.id))
@@ -2191,19 +2240,21 @@ public struct MainWindowView: View {
                                 }
                             }
                         } label: {
-                            HStack(spacing: 3) {
+                            HStack(spacing: 4) {
                                 Image(systemName: "folder")
                                     .font(.system(size: 10, weight: .medium))
                                 Text("全部目录")
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(CharkleTheme.text(.caption, weight: .medium))
                                     .lineLimit(1)
+                                CharkleDropdownChevron(size: 8)
                             }
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: innerChipRadius, style: .continuous))
                         }
-                        .menuStyle(.borderlessButton)
+                        .menuStyle(.button)
+                        .buttonStyle(CharkleMenuTriggerButtonStyle())
                         .menuIndicator(.hidden)
                         .fixedSize()
                     }
@@ -2229,26 +2280,29 @@ public struct MainWindowView: View {
                     coordinator.presentMoodboardGenerator(entry: .selection)
                 }
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Image(systemName: "sparkles.rectangle.stack")
                         .font(.system(size: 12, weight: .medium))
                         .symbolVariant(.fill)
                         .foregroundStyle(activeAccent)
-                    Text(isNarrowBar ? "收入板" : "一键收入情绪板")
-                        .font(.system(size: 11.5, weight: .semibold))
+                    Text(isNarrowBar ? "收入板" : "收入情绪板")
+                        .font(CharkleTheme.text(.caption, weight: .semibold))
+                        .foregroundStyle(.primary.opacity(0.90))
                         .lineLimit(1)
+                    CharkleDropdownChevron(size: 8)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(Color.primary.opacity(0.07), in: Capsule(style: .continuous))
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(CharkleMenuTriggerButtonStyle())
             .menuIndicator(.hidden)
             .fixedSize()
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .charkleLiquidGlass(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.vertical, barVerticalPadding)
+        .charkleLiquidGlass(.regular, in: RoundedRectangle(cornerRadius: barOuterRadius, style: .continuous))
     }
 
     // MARK: - Trash Recovery & Empty Bar
@@ -2260,8 +2314,8 @@ public struct MainWindowView: View {
                 Image(systemName: "trash")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.secondary)
-                Text("废纸篓 · 共 \(allIDs.count) 项素材")
-                    .font(.system(size: 12, weight: .semibold))
+                Text("废纸篓（\(allIDs.count) 项）")
+                    .font(CharkleTheme.text(.caption, weight: .semibold))
                     .monospacedDigit()
             }
 
@@ -2286,7 +2340,7 @@ public struct MainWindowView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .charkleLiquidGlass(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .charkleLiquidGlass(.regular, in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.cardOuter, style: .continuous))
     }
 
     // MARK: - Folder Subfolders Strip + Click-Outside Popover Creator
@@ -2314,7 +2368,7 @@ public struct MainWindowView: View {
                                         CharkleFolderIcon(colorHex: crumb.colorHex, customSymbol: crumb.customSymbol, size: 15, isActive: true)
                                     }
                                     Text(crumb.name)
-                                        .font(.system(size: 12, weight: crumb.id == folderID ? .semibold : .medium))
+                                        .font(CharkleTheme.text(.caption, weight: crumb.id == folderID ? .semibold : .medium))
                                         .foregroundStyle(crumb.id == folderID ? Color.primary : Color.secondary)
                                         .lineLimit(1)
                                 }
@@ -2340,11 +2394,11 @@ public struct MainWindowView: View {
                                 HStack(spacing: 5) {
                                     CharkleFolderIcon(colorHex: child.colorHex, customSymbol: child.customSymbol, size: 14, isActive: false)
                                     Text(child.name)
-                                        .font(.system(size: 11.5, weight: .medium))
+                                        .font(CharkleTheme.text(.caption, weight: .medium))
                                         .lineLimit(1)
                                     if childCount > 0 {
                                         Text("\(childCount)")
-                                            .font(.system(size: 10, design: .rounded))
+                                            .font(CharkleTheme.text(.caption, design: .rounded))
                                             .monospacedDigit()
                                             .foregroundStyle(.secondary)
                                     }
@@ -2369,7 +2423,7 @@ public struct MainWindowView: View {
                     Image(systemName: "folder.badge.plus")
                         .font(.system(size: 11, weight: .medium))
                     Text(galleryViewportWidth < 580 ? "新建" : "新建子文件夹")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(CharkleTheme.text(.caption, weight: .medium))
                         .lineLimit(1)
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -2387,17 +2441,17 @@ public struct MainWindowView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .charkleLiquidGlass(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .charkleLiquidGlass(.regular, in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.cardOuter, style: .continuous))
     }
 
     private func createSubfolderPopoverContent(parentID: UUID) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("新建子文件夹")
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(CharkleTheme.text(.body, weight: .semibold))
             HStack(spacing: 6) {
                 TextField("子文件夹名称", text: $subfolderNameDraft)
                     .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12))
+                    .font(CharkleTheme.text(.caption))
                     .frame(width: 190)
                     .focused($isSubfolderFieldFocused)
                     .onSubmit { commitNewSubfolder(parentID: parentID) }
@@ -2418,20 +2472,17 @@ public struct MainWindowView: View {
 
     private func triggerAIRetagging(for ids: [UUID]) {
         guard !ids.isEmpty else { return }
-        if ids.count > 1 {
-            coordinator.showToast("正在为 \(ids.count) 项素材重新生成标签…", icon: "sparkles")
-        }
         Task {
             let outcome = await library.retagAssetsWithCloudAI(ids: ids)
             switch outcome {
             case .aiDisabled:
-                coordinator.showToast("请先在「设置 → 智能与搜索」中开启云端增强智能", icon: "sparkles", tone: .warning)
+                coordinator.showToast("请先在「设置 → 智能与搜索」中开启云端增强智能或进阶视觉定位闭集打标", icon: "sparkles", tone: .warning)
             case .cancelled(let completed, let total):
                 coordinator.showToast("已停止重新打标（已完成 \(completed)/\(total) 项）", icon: "stop.circle")
             case .finished(let succeeded, let failed, let total, let firstError):
                 if succeeded > 0 && failed == 0 {
                     coordinator.showToast(
-                        total == 1 ? "已按当前格式重新生成建议标签" : "已完成 \(succeeded) 项 AI 重新打标",
+                        total == 1 ? "已重新生成标签" : "已完成 \(succeeded) 项重新打标",
                         icon: "sparkles"
                     )
                 } else if succeeded > 0 && failed > 0 {
@@ -2442,7 +2493,7 @@ public struct MainWindowView: View {
                     )
                 } else {
                     coordinator.showToast(
-                        firstError ?? "重新打标失败，请检查云端增强智能配置",
+                        firstError ?? "重新打标失败，请检查云端增强智能或 TypeSafe 配置",
                         icon: "exclamationmark.triangle",
                         tone: .warning
                     )
@@ -2481,9 +2532,9 @@ public struct MainWindowView: View {
             if isTrash && !isFiltered {
                 CharkleEmptyStateVignette(.emptyTrash)
                 Text("废纸篓是空的")
-                    .font(.system(size: 17, weight: .semibold))
-                Text("移至废纸篓的素材会暂存在这里，你可以随时放回原处或彻底删除。")
-                    .font(.system(size: 12.5))
+                    .font(CharkleTheme.text(.headline, weight: .semibold))
+                Text("已移至废纸篓的素材会暂存在此，可随时恢复或彻底删除。")
+                    .font(CharkleTheme.text(.body))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 380)
@@ -2492,21 +2543,23 @@ public struct MainWindowView: View {
                     isFiltered ? .noFilterResults : (isFolder ? .emptyFolder : .emptyLibrary)
                 )
                 Text(isFiltered ? "没有符合筛选条件的素材" : (isFolder ? "当前文件夹还没有素材" : "这里还没有素材"))
-                    .font(.system(size: 17, weight: .semibold))
-                Text("直接拖入图片、GIF、视频、PDF、音频、设计文件或 X / 网页链接，或按 ⌥⇧V 粘贴剪贴板内容。")
-                    .font(.system(size: 12.5))
+                    .font(CharkleTheme.text(.headline, weight: .semibold))
+                Text("拖入图片、视频、文档、设计文件或网页链接，或按 ⌥⇧V 采集剪贴板。")
+                    .font(CharkleTheme.text(.body))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 400)
                 HStack(spacing: 10) {
                     if isFiltered {
                         Button("清除筛选条件") {
+                            searchDebounceTask?.cancel()
+                            library.filter.searchQuery = ""
                             searchDraft = ""
                             library.filter.clearVisualFilters()
                             if case .tag = coordinator.selectedDestination {
                                 coordinator.selectedDestination = .allItems
                             }
-                            Task { await library.refreshAssets() }
+                            Task { await library.refreshAssets(semanticEnhancementDelayMs: nil) }
                         }
                         .buttonStyle(CharkleButtonStyle(.standard, size: .md))
                     }
@@ -2532,7 +2585,7 @@ public struct MainWindowView: View {
         return CharkleGlassContainer(spacing: isCompactPill ? 6 : 8) {
             HStack(spacing: isCompactPill ? 6 : 8) {
                 Text("已选 \(ids.count) 项")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(CharkleTheme.text(.caption, weight: .semibold))
                     .monospacedDigit()
                     .lineLimit(1)
                     .padding(.leading, 4)
@@ -2594,12 +2647,13 @@ public struct MainWindowView: View {
                                 .frame(width: 26, height: 26)
                         } else {
                             Label("移动", systemImage: "folder")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(CharkleTheme.text(.caption, weight: .medium))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 5)
                         }
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(CharkleMenuTriggerButtonStyle())
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .help("移动到文件夹")
@@ -2613,7 +2667,7 @@ public struct MainWindowView: View {
                                 .frame(width: 26, height: 26)
                         } else {
                             Label("加标签", systemImage: "tag")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(CharkleTheme.text(.caption, weight: .medium))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 5)
                         }
@@ -2623,7 +2677,7 @@ public struct MainWindowView: View {
                     .popover(isPresented: $showBatchTagPopover) {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("为 \(ids.count) 项素材添加标签")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(CharkleTheme.text(.caption, weight: .semibold))
                             TextField("输入标签回车…", text: $quickBatchTagDraft)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 200)
@@ -2651,7 +2705,8 @@ public struct MainWindowView: View {
                         HStack(spacing: 4) {
                             if library.isEnrichingTags {
                                 ProgressView().controlSize(.mini)
-                                Text("\(library.enrichCompletedCount)/\(max(1, library.enrichTotalCount))")
+                                let prefix = library.enrichEngineLabel.isEmpty ? "" : "\(library.enrichEngineLabel) "
+                                Text("\(prefix)\(library.enrichCompletedCount)/\(max(1, library.enrichTotalCount))")
                                     .monospacedDigit()
                             } else if isCompactPill {
                                 Image(systemName: "sparkles")
@@ -2662,7 +2717,7 @@ public struct MainWindowView: View {
                                 Text("AI 打标")
                             }
                         }
-                        .font(.system(size: 12, weight: .medium))
+                        .font(CharkleTheme.text(.caption, weight: .medium))
                         .padding(.horizontal, isCompactPill && !library.isEnrichingTags ? 0 : 8)
                         .padding(.vertical, isCompactPill && !library.isEnrichingTags ? 0 : 5)
                     }
@@ -2698,7 +2753,7 @@ public struct MainWindowView: View {
                                     .frame(width: 26, height: 26)
                             } else {
                                 Label("提取媒体(\(extractableLinkAssets.count))", systemImage: "square.and.arrow.down.on.square")
-                                    .font(.system(size: 12, weight: .medium))
+                                    .font(CharkleTheme.text(.caption, weight: .medium))
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 5)
                             }
@@ -2725,12 +2780,13 @@ public struct MainWindowView: View {
                                 .frame(width: 26, height: 26)
                         } else {
                             Label("PureRef", systemImage: "square.grid.2x2")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(CharkleTheme.text(.caption, weight: .medium))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 5)
                         }
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(CharkleMenuTriggerButtonStyle())
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .help("将所选素材自动排板并在 PureRef 中打开或导出为 .pur 文件")
@@ -2749,12 +2805,13 @@ public struct MainWindowView: View {
                                 .frame(width: 26, height: 26)
                         } else {
                             Label("评分", systemImage: "star")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(CharkleTheme.text(.caption, weight: .medium))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 5)
                         }
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(CharkleMenuTriggerButtonStyle())
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .help("批量评分")
@@ -2828,10 +2885,10 @@ public struct MainWindowView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("情绪板创作台")
-                            .font(.system(size: 22, weight: .semibold))
+                            .font(CharkleTheme.text(.title, weight: .semibold))
                             .tracking(-0.3)
-                        Text("单源引用素材库 · 无限自由画布与智能灵感策展")
-                            .font(.system(size: 12.5))
+                        Text("本地优先素材库与自由情绪板画布")
+                            .font(CharkleTheme.text(.body))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -2841,7 +2898,7 @@ public struct MainWindowView: View {
                         Label("导入 PureRef", systemImage: "square.grid.2x2")
                     }
                     .buttonStyle(CharkleButtonStyle(.standard, size: .sm))
-                    .help("一键导入 PureRef (.pur) 场景到素材库并还原为可编辑情绪板")
+                    .help("导入 PureRef (.pur) 场景并还原为可编辑情绪板")
 
                     Button {
                         Task {
@@ -2861,7 +2918,7 @@ public struct MainWindowView: View {
                             Image(systemName: "sparkles.rectangle.stack")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .symbolVariant(.fill)
-                            Text("10 秒快速生成")
+                            Text("快速生成情绪板")
                         }
                     }
                     .buttonStyle(CharkleButtonStyle(.accent, size: .sm))
@@ -2871,9 +2928,9 @@ public struct MainWindowView: View {
                     VStack(spacing: 14) {
                         CharkleEmptyStateVignette(.emptyMoodboard)
                         Text("还没有情绪板")
-                            .font(.system(size: 17, weight: .semibold))
-                        Text("通过灵感词、种子图、主色板或直接框选素材，10 秒生成首张可编辑情绪板。")
-                            .font(.system(size: 12.5))
+                            .font(CharkleTheme.text(.headline, weight: .semibold))
+                        Text("通过灵感词、种子图、主色板或框选素材，快速生成可编辑情绪板。")
+                            .font(CharkleTheme.text(.body))
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: 400)
@@ -2887,7 +2944,7 @@ public struct MainWindowView: View {
                             }
                             .buttonStyle(CharkleButtonStyle(.standard, size: .md))
 
-                            Button("10 秒快速生成") {
+                            Button("快速生成情绪板") {
                                 coordinator.presentMoodboardGenerator(entry: .prompt)
                             }
                             .buttonStyle(CharkleButtonStyle(.accent, size: .md))
@@ -2902,15 +2959,16 @@ public struct MainWindowView: View {
                         Button {
                             coordinator.presentMoodboardGenerator(entry: .prompt)
                         } label: {
+                            let quickCardShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.popoverOuter, style: .continuous)
                             VStack(spacing: 10) {
                                 Image(systemName: "sparkles.rectangle.stack")
                                     .font(.system(size: 28, weight: .medium))
                                     .symbolVariant(.fill)
                                     .foregroundStyle(activeAccent)
                                 Text("新建灵感情绪板")
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(CharkleTheme.text(.body, weight: .semibold))
                                 Text("支持灵感词 / 种子图 / 配色定调 / 框选成板")
-                                    .font(.system(size: 11.5))
+                                    .font(CharkleTheme.text(.caption))
                                     .foregroundStyle(.secondary)
                                     .multilineTextAlignment(.center)
                             }
@@ -2918,10 +2976,10 @@ public struct MainWindowView: View {
                             .padding(18)
                             .background(
                                 CharkleTheme.surfaceElevated(for: colorScheme),
-                                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                in: quickCardShape
                             )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                quickCardShape
                                     .strokeBorder(activeAccent.opacity(0.35), style: StrokeStyle(lineWidth: 1.25, dash: [6, 5]))
                             )
                         }
@@ -2948,7 +3006,10 @@ public struct MainWindowView: View {
 
     private func moodboardSummaryCard(_ board: MoodboardSummary) -> some View {
         let isActive = coordinator.activeMoodboardID == board.id
-        let cardShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let cardOuterRadius = CharkleTheme.Radius.popoverOuter
+        let cardPadding: CGFloat = 10
+        let mosaicInnerRadius = CharkleTheme.Radius.concentricInner(outer: cardOuterRadius, padding: cardPadding)
+        let cardShape = RoundedRectangle(cornerRadius: cardOuterRadius, style: .continuous)
 
         return Button {
             coordinator.openMoodboard(board.id)
@@ -2972,7 +3033,7 @@ public struct MainWindowView: View {
                                         asset: asset,
                                         loader: library.thumbnailLoader,
                                         tier: .grid520,
-                                        cornerRadius: 4
+                                        cornerRadius: CharkleTheme.Radius.xs
                                     )
                                     .frame(height: 64)
                                 } else {
@@ -2983,13 +3044,13 @@ public struct MainWindowView: View {
                     }
                 }
                 .frame(height: 132)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: mosaicInnerRadius, style: .continuous))
 
                 // Palette Bar
                 if !board.paletteHexes.isEmpty {
                     HStack(spacing: 3) {
                         ForEach(board.paletteHexes.prefix(6), id: \.self) { hex in
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            RoundedRectangle(cornerRadius: CharkleTheme.Radius.xs, style: .continuous)
                                 .fill(Color(charkleHex: hex))
                                 .frame(height: 8)
                         }
@@ -2999,14 +3060,14 @@ public struct MainWindowView: View {
                 // Meta Row
                 HStack(alignment: .firstTextBaseline) {
                     Text(board.title)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(CharkleTheme.text(.body, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Spacer()
                     if isActive {
                         let pos = CharkleTheme.positive(for: colorScheme)
                         Text("活跃板")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(CharkleTheme.text(.caption, weight: .semibold))
                             .foregroundStyle(pos)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -3020,25 +3081,23 @@ public struct MainWindowView: View {
                     }
                 }
 
-                HStack {
+                HStack(spacing: 8) {
                     Text("\(board.itemCount) 个节点")
-                        .font(.system(size: 11.5))
+                        .font(CharkleTheme.text(.caption))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
-                    Text("·")
-                        .foregroundStyle(.tertiary)
                     Text("自由画布")
-                        .font(.system(size: 11.5))
+                        .font(CharkleTheme.text(.caption))
                         .foregroundStyle(.secondary)
                     Spacer()
                     Text(board.updatedAt.formatted(date: .abbreviated, time: .omitted))
-                        .font(.system(size: 11))
+                        .font(CharkleTheme.text(.caption))
                         .foregroundStyle(.tertiary)
                 }
             }
-            .padding(12)
+            .padding(cardPadding)
             .background(CharkleTheme.surfaceElevated(for: colorScheme), in: cardShape)
-            .overlay(cardShape.strokeBorder(CharkleTheme.hairline(for: colorScheme), lineWidth: 0.75))
+            .overlay(cardShape.strokeBorder(CharkleTheme.hairline(for: colorScheme), lineWidth: CharkleTheme.hairlineWidth))
             .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.05), radius: 8, y: 3)
         }
         .buttonStyle(CharkleTactileButtonStyle())
@@ -3266,7 +3325,7 @@ public struct MainWindowView: View {
                             switch res {
                             case .success(let region):
                                 coordinator.showToast(
-                                    region.found ? "已添加指物批注 · \(region.summary)" : region.summary,
+                                    region.found ? "已添加指物批注：\(region.summary)" : region.summary,
                                     icon: region.found ? "scope" : "questionmark.circle",
                                     tone: region.found ? .neutral : .warning
                                 )
@@ -3288,7 +3347,7 @@ public struct MainWindowView: View {
                             .foregroundStyle(coordinator.isInspectorVisible ? activeAccent : CharkleTheme.secondaryInk(for: colorScheme))
                         if galleryViewportWidth >= 520 {
                             Text(coordinator.isInspectorVisible ? "收起候选栏" : "候选替换池")
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(CharkleTheme.text(.caption, weight: .medium))
                                 .lineLimit(1)
                         }
                     }
@@ -3324,6 +3383,13 @@ public struct MainWindowView: View {
         case .pinterest:
             Task { await pinterestController.bootstrap(engine: library.engine) }
         default:
+            searchDebounceTask?.cancel()
+            if !library.filter.searchQuery.isEmpty {
+                library.filter.searchQuery = ""
+            }
+            if !searchDraft.isEmpty {
+                searchDraft = ""
+            }
             Task { await library.applyDestination(destination) }
         }
     }
@@ -3429,7 +3495,7 @@ public struct MainWindowView: View {
             if coordinator.isOnboardingPresented {
                 if event.isARepeat { return nil }
                 resignTextFocusIfNeeded()
-                coordinator.showToast("已跳过首次引导 · 随时可在「设置 → 通用」重新查看", icon: "forward.end.fill")
+                coordinator.showToast("已跳过首次引导，可在「设置 → 通用」重新查看", icon: "forward.end.fill")
                 withAnimation(CharkleMotion.accessible(CharkleMotion.exitMd, reduced: reduceMotion)) {
                     coordinator.completeOnboarding()
                 }
@@ -4023,7 +4089,7 @@ public struct MainWindowView: View {
                 await library.refreshAll()
                 await moodboards.refreshBoards()
                 coordinator.showToast(
-                    "同步完成 · 上传 \(report.uploadedOps) / 拉取 \(report.downloadedOps) / 新发现 \(report.discoveredRemoteAssets)",
+                    "同步完成：上传 \(report.uploadedOps) / 拉取 \(report.downloadedOps) / 新发现 \(report.discoveredRemoteAssets)",
                     icon: "checkmark.icloud.fill"
                 )
             } else if let err = syncAndAI.errorMessage {
@@ -4085,7 +4151,7 @@ private struct FloatingSyncStatusPill: View {
                                 .frame(width: 7, height: 7)
                         }
                         Text(syncPillLabel)
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(CharkleTheme.text(.caption, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(.primary.opacity(0.88))
                             .lineLimit(1)
@@ -4117,7 +4183,7 @@ private struct FloatingSyncStatusPill: View {
                             .frame(width: 7, height: 7)
                     }
                     Text(syncPillLabel)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(CharkleTheme.text(.caption, weight: .medium))
                         .monospacedDigit()
                         .lineLimit(1)
                 }
@@ -4142,7 +4208,7 @@ private struct FloatingSyncStatusPill: View {
             }
             Button("打开存储与同步设置…") { onOpenSettings() }
         }
-        .help(syncAndAI.syncConfig.mode == .localOnly ? "\(syncPillLabel) · 点击打开存储设置" : "\(syncPillLabel) · 点击查看云端同步进度与状态")
+        .help(syncAndAI.syncConfig.mode == .localOnly ? "\(syncPillLabel)（点击打开存储设置）" : "\(syncPillLabel)（点击查看同步状态）")
     }
 
     private var syncDotColor: Color {
@@ -4171,7 +4237,7 @@ private struct FloatingSyncStatusPill: View {
             return "同步异常"
         case .idle:
             if syncAndAI.isBusy { return "同步中…" }
-            let pendingSuffix = status.pendingOpCount > 0 ? " · 待传 \(status.pendingOpCount)" : ""
+            let pendingSuffix = status.pendingOpCount > 0 ? " / 待传 \(status.pendingOpCount)" : ""
             let enabledCount = syncAndAI.syncConfig.enabledBackends.count
             if enabledCount > 1 {
                 return "多后端 (\(enabledCount))\(pendingSuffix)"
@@ -4204,16 +4270,16 @@ private struct FloatingSyncStatusPill: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(isSyncing ? status.localizedPhaseTitle : (status.pendingOpCount > 0 ? "有 \(status.pendingOpCount) 项待同步" : "云端存储已连接"))
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(CharkleTheme.text(.body, weight: .semibold))
                         if isSyncing, let percentText {
                             Text(percentText)
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .font(CharkleTheme.text(.caption, weight: .semibold))
                                 .monospacedDigit()
                                 .foregroundStyle(activeAccent)
                         }
                     }
                     Text(syncAndAI.syncConfig.activeStorageLocationSummary)
-                        .font(.system(size: 11))
+                        .font(CharkleTheme.text(.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -4234,7 +4300,7 @@ private struct FloatingSyncStatusPill: View {
                     }
                     if let detail = status.currentDetail, !detail.isEmpty {
                         Text(detail)
-                            .font(.system(size: 11))
+                            .font(CharkleTheme.text(.caption))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -4243,7 +4309,7 @@ private struct FloatingSyncStatusPill: View {
             } else if let err = status.lastError, !err.isEmpty {
                 let errColor = CharkleTheme.destructive(for: colorScheme)
                 Text(err)
-                    .font(.system(size: 11))
+                    .font(CharkleTheme.text(.caption))
                     .foregroundStyle(errColor)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(8)
@@ -4254,31 +4320,31 @@ private struct FloatingSyncStatusPill: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text("上次同步")
-                        .font(.system(size: 11))
+                        .font(CharkleTheme.text(.caption))
                         .foregroundStyle(.secondary)
                     Spacer()
                     Text(status.lastSyncedAt.map { formatRelativeSyncTime($0) } ?? "尚未同步")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(CharkleTheme.text(.caption, weight: .medium))
                         .monospacedDigit()
                 }
                 HStack {
                     Text("本地待传队列")
-                        .font(.system(size: 11))
+                        .font(CharkleTheme.text(.caption))
                         .foregroundStyle(.secondary)
                     Spacer()
                     Text(status.pendingOpCount > 0 ? "\(status.pendingOpCount) 项" : "已清空")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(CharkleTheme.text(.caption, weight: .medium))
                         .monospacedDigit()
                         .foregroundStyle(status.pendingOpCount > 0 ? CharkleTheme.warning(for: colorScheme) : .secondary)
                 }
                 if let report = syncAndAI.lastSyncReport {
                     HStack {
                         Text("最近同步结果")
-                            .font(.system(size: 11))
+                            .font(CharkleTheme.text(.caption))
                             .foregroundStyle(.secondary)
                         Spacer()
                         Text("↑ \(report.uploadedOps)  ↓ \(report.downloadedOps)  +\(report.discoveredRemoteAssets)")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .font(CharkleTheme.text(.caption, weight: .medium))
                             .monospacedDigit()
                     }
                 }
@@ -4342,17 +4408,17 @@ private struct InboxZeroCelebrationView: View {
 
             VStack(spacing: 14) {
                 Text("收件箱已清空")
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(CharkleTheme.text(.title, weight: .semibold))
                     .tracking(-0.2)
-                Text("所有灵感都已妥善归档或进入情绪板。随时拖动文件到 MacBook 刘海或按 \(GlobalHotkeyManager.displayString(for: .captureArea, fallback: "⌥⇧A")) 截图采集。")
-                    .font(.system(size: 13))
+                Text("素材已全部整理完成。拖入文件到顶部刘海或按 \(GlobalHotkeyManager.displayString(for: .captureArea, fallback: "⌥⇧A")) 可随时采集。")
+                    .font(CharkleTheme.text(.body))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 420)
                 HStack(spacing: 10) {
                     Button("浏览全部素材", action: onBrowseAll)
                         .buttonStyle(CharkleButtonStyle(.standard, size: .md))
-                    Button("10 秒生成情绪板", action: onGenerateBoard)
+                    Button("生成情绪板", action: onGenerateBoard)
                         .buttonStyle(CharkleButtonStyle(.accent, size: .md))
                 }
                 .padding(.top, 4)

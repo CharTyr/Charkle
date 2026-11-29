@@ -325,4 +325,156 @@ struct SwarmMacOSAuditTests {
         #expect(settings.contains("title: \"托盘展开形态\""))
         #expect(settings.contains("coordinator.notchPresentationMode"))
     }
+
+    @Test("macOS P0 polish: zero borderlessButton menu chevron leaks and unified 0.5pt hairline strokes")
+    @MainActor
+    func macOSP0DropdownAndHairlineContracts() throws {
+        let appFiles = try allAppSwiftFiles()
+        let canvasRoot = Self.repoRoot.appendingPathComponent("Sources/CharkleCanvas", isDirectory: true)
+        var canvasFiles: [URL] = []
+        if let enumerator = FileManager.default.enumerator(
+            at: canvasRoot,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for case let url as URL in enumerator where url.pathExtension == "swift" {
+                canvasFiles.append(url)
+            }
+        }
+        let uiFiles = (appFiles + canvasFiles).sorted { $0.path < $1.path }
+        #expect(!uiFiles.isEmpty)
+
+        var violations: [String] = []
+        let nonHairlinePattern = try NSRegularExpression(pattern: #"lineWidth:\s*(?:[^,\n]*:\s*)?(?:0\.75|0\.6)\b"#)
+
+        for file in uiFiles {
+            let content = try String(contentsOf: file, encoding: .utf8)
+            if content.contains(".menuStyle(.borderlessButton)") {
+                violations.append("borderlessButton MenuStyle in \(file.lastPathComponent)")
+            }
+            if content.contains(".menuIndicator(.automatic)") {
+                violations.append("automatic menuIndicator in \(file.lastPathComponent)")
+            }
+            let nsContent = content as NSString
+            let range = NSRange(location: 0, length: nsContent.length)
+            if nonHairlinePattern.firstMatch(in: content, range: range) != nil {
+                violations.append("non-hairline 0.75/0.6 lineWidth in \(file.lastPathComponent)")
+            }
+        }
+        #expect(violations.isEmpty, "P0 dropdown/hairline violations: \(violations.joined(separator: "; "))")
+
+        let controls = try readSource("Sources/CharkleApp/DesignSystem/CharkleControls.swift")
+        let canvasSupport = try readSource("Sources/CharkleCanvas/CanvasSupport.swift")
+        let inspector = try readSource("Sources/CharkleApp/Views/InspectorView.swift")
+        let pinterest = try readSource("Sources/CharkleApp/Views/Pinterest/PinterestExploreWorkspaceView.swift")
+        let syncPane = try readSource("Sources/CharkleApp/Views/Settings/SyncSettingsPane.swift")
+
+        #expect(controls.contains("struct CharkleMenuTriggerButtonStyle"))
+        #expect(controls.contains("struct CharkleDropdownChevron"))
+        #expect(CanvasSurface.hairlineWidth == 0.5)
+        #expect(canvasSupport.contains("struct CanvasMenuTriggerButtonStyle"))
+        #expect(inspector.contains("CharkleDropdownChevron("))
+        #expect(pinterest.contains("CharkleDropdownChevron("))
+        #expect(syncPane.contains("CharkleDropdownChevron("))
+    }
+
+    @Test("macOS P1 polish: 4-step >=12pt studio typography scale and concentric continuous corner radii")
+    @MainActor
+    func macOSP1TypographyAndConcentricRadiusContracts() throws {
+        // 1. Canonical 4-step typography scale & concentric radius helper invariants
+        #expect(CanvasTextStyle.allCases.map(\.rawValue) == [12, 13, 16, 20])
+        #expect(CanvasTextStyle.allCases.allSatisfy { $0.rawValue >= 12 })
+        #expect(CanvasSurface.Radius.concentricInner(outer: 20, padding: 8) == 12)
+        #expect(CanvasSurface.Radius.concentricInner(outer: 16, padding: 6) == 10)
+        #expect(CanvasSurface.Radius.concentricInner(outer: 12, padding: 6) == 6)
+        #expect(CanvasSurface.Radius.concentricInner(outer: 6, padding: 4) == 4)
+
+        let theme = try readSource("Sources/CharkleApp/DesignSystem/CharkleTheme.swift")
+        #expect(theme.contains("enum CharkleTextStyle"))
+        #expect(theme.contains("case caption = 12"))
+        #expect(theme.contains("case body = 13"))
+        #expect(theme.contains("case headline = 16"))
+        #expect(theme.contains("case title = 20"))
+        #expect(theme.contains("static func text("))
+
+        // 2. App-wide scan: zero oddball non-grid cornerRadius literals & zero raw .font(.system(size:)) on UI text
+        let appFiles = try allAppSwiftFiles()
+        let canvasRoot = Self.repoRoot.appendingPathComponent("Sources/CharkleCanvas", isDirectory: true)
+        var canvasFiles: [URL] = []
+        if let enumerator = FileManager.default.enumerator(
+            at: canvasRoot,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for case let url as URL in enumerator where url.pathExtension == "swift" {
+                canvasFiles.append(url)
+            }
+        }
+        let uiFiles = (appFiles + canvasFiles).sorted { $0.path < $1.path }
+
+        let oddRadiusRegex = try NSRegularExpression(pattern: #"cornerRadius:\s*(?:5|7|9|11|13|15|18|22|24)\b"#)
+        let rawTextFontRegex = try NSRegularExpression(
+            pattern: #"(?:Text|TextField|SecureField|TextEditor|Label)\s*\([^\n]*\)\s*\n\s*\.font\(\.system\(size:\s*[0-9]+(?:\.[0-9]+)?"#
+        )
+        var violations: [String] = []
+
+        for file in uiFiles {
+            let content = try String(contentsOf: file, encoding: .utf8)
+            let nsContent = content as NSString
+            let fullRange = NSRange(location: 0, length: nsContent.length)
+
+            if oddRadiusRegex.firstMatch(in: content, range: fullRange) != nil {
+                violations.append("oddball cornerRadius in \(file.lastPathComponent)")
+            }
+            if rawTextFontRegex.firstMatch(in: content, range: fullRange) != nil {
+                violations.append("raw .font(.system(size:)) on text in \(file.lastPathComponent)")
+            }
+        }
+        #expect(violations.isEmpty, "P1 typography/radius violations: \(violations.joined(separator: "; "))")
+    }
+
+    @Test("macOS P2 polish: zero middle-dot UI separators, zero promo/codename copy, and restrained monospace usage")
+    @MainActor
+    func macOSP2CopyAndMonospaceDisciplineContracts() throws {
+        let appFiles = try allAppSwiftFiles()
+        let canvasRoot = Self.repoRoot.appendingPathComponent("Sources/CharkleCanvas", isDirectory: true)
+        var canvasFiles: [URL] = []
+        if let enumerator = FileManager.default.enumerator(
+            at: canvasRoot,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for case let url as URL in enumerator where url.pathExtension == "swift" {
+                canvasFiles.append(url)
+            }
+        }
+        let uiFiles = (appFiles + canvasFiles).sorted { $0.path < $1.path }
+
+        let bannedCopyRegex = try NSRegularExpression(
+            pattern: #"(?:10\s*秒|往屏幕顶部甩|边逛网页边|长出一块|零配置|立即可用|一键|Jev\s*Box|TypeSafe\s*\(Jev\)|TypeSafe\s+Jev|秒看)"#
+        )
+        var violations: [String] = []
+
+        for file in uiFiles {
+            let content = try String(contentsOf: file, encoding: .utf8)
+            for (idx, rawLine) in content.components(separatedBy: .newlines).enumerated() {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                if line.hasPrefix("//") { continue }
+                if line.contains("·") && !line.contains("&middot;") {
+                    violations.append("middle-dot UI separator in \(file.lastPathComponent):\(idx + 1)")
+                }
+                if line.contains("\"") {
+                    let nsLine = line as NSString
+                    let range = NSRange(location: 0, length: nsLine.length)
+                    if bannedCopyRegex.firstMatch(in: line, range: range) != nil {
+                        violations.append("promo/codename copy in \(file.lastPathComponent):\(idx + 1)")
+                    }
+                }
+            }
+        }
+        #expect(violations.isEmpty, "P2 copy/separator violations: \(violations.joined(separator: "; "))")
+
+        let richViewers = try readSource("Sources/CharkleApp/Views/QuickLookRichViewers.swift")
+        #expect(!richViewers.contains(".tracking(0.8)"))
+    }
 }

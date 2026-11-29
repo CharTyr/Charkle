@@ -90,10 +90,9 @@ public struct CharkleButtonStyle: ButtonStyle {
 
         private var font: Font {
             switch size {
-            case .xs: .system(size: 11.5, weight: fontWeight)
-            case .sm: .system(size: 12.5, weight: fontWeight)
-            case .md: .system(size: 13, weight: fontWeight)
-            case .icon: .system(size: 13, weight: .medium)
+            case .xs: CharkleTheme.text(.caption, weight: fontWeight)
+            case .sm, .md: CharkleTheme.text(.body, weight: fontWeight)
+            case .icon: CharkleTheme.text(.body, weight: .medium)
             }
         }
 
@@ -246,16 +245,16 @@ public struct CharkleButtonStyle: ButtonStyle {
                 let opacity: Double = colorScheme == .dark
                     ? (hovered ? 0.16 : 0.12)
                     : (hovered ? 0.15 : 0.11)
-                return (Color.primary.opacity(opacity), 0.75)
+                return (Color.primary.opacity(opacity), hairline)
             case .subtle:
                 if reduceTransparency && hovered {
-                    return (CharkleTheme.hairline(for: colorScheme), 0.75)
+                    return (CharkleTheme.hairline(for: colorScheme), 1.0)
                 }
                 return nil
             case .destructive:
                 let ink = CharkleTheme.destructive(for: colorScheme)
                 let opacity: Double = reduceTransparency ? 0.45 : (hovered ? 0.34 : 0.22)
-                return (ink.opacity(opacity), reduceTransparency ? 1.0 : 0.75)
+                return (ink.opacity(opacity), reduceTransparency ? 1.0 : hairline)
             }
         }
 
@@ -281,6 +280,61 @@ public extension ButtonStyle where Self == CharkleButtonStyle {
             cornerRadius: cornerRadius,
             iconDimension: iconDimension
         )
+    }
+}
+
+// MARK: - Unified macOS Native Menu Trigger & Dropdown Indicator
+
+/// Clean SwiftUI button style paired with `.menuStyle(.button)` + `.menuIndicator(.hidden)`
+/// for icon-only, pill, capsule, and inline `Menu` triggers.
+///
+/// Using `.menuStyle(.button)` + `CharkleMenuTriggerButtonStyle()` avoids AppKit's legacy
+/// `BorderlessButtonMenuStyle` (`NSPopUpButton`) hijack on macOS 15–27+, which otherwise
+/// strips custom pill backgrounds, forces accent-blue tint onto neutral labels, and leaks a
+/// dangling system downward chevron (`⌄`).
+public struct CharkleMenuTriggerButtonStyle: ButtonStyle {
+    public init() {}
+
+    public func makeBody(configuration: Configuration) -> some View {
+        TriggerBody(configuration: configuration)
+    }
+
+    private struct TriggerBody: View {
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.isEnabled) private var isEnabled
+
+        let configuration: Configuration
+
+        var body: some View {
+            let pressed = configuration.isPressed && isEnabled
+            configuration.label
+                .opacity(isEnabled ? (pressed ? 0.76 : 1.0) : 0.42)
+                .scaleEffect(pressed && !reduceMotion ? 0.98 : 1.0)
+                .contentShape(Rectangle())
+                .animation(CharkleMotion.accessible(CharkleMotion.hoverPress, reduced: reduceMotion), value: pressed)
+        }
+    }
+}
+
+/// Canonical macOS pop-up / dropdown selector indicator (`chevron.up.chevron.down`).
+/// Sits snugly beside label text rather than floating across an empty wide button gap
+/// or using a lone thin downward chevron (`chevron.down`).
+public struct CharkleDropdownChevron: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public let size: CGFloat
+    public let color: Color?
+
+    public init(size: CGFloat = 8.5, color: Color? = nil) {
+        self.size = size
+        self.color = color
+    }
+
+    public var body: some View {
+        Image(systemName: "chevron.up.chevron.down")
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(color ?? CharkleTheme.secondaryInk(for: colorScheme))
+            .accessibilityHidden(true)
     }
 }
 
@@ -381,7 +435,7 @@ public struct CharkleSegmentedControl<Option: Hashable>: View {
     }
 
     private var outerRadius: CGFloat {
-        size == .compact ? CharkleTheme.Radius.chip : 9
+        size == .compact ? CharkleTheme.Radius.chip : CharkleTheme.Radius.popoverInner
     }
 
     private var trackPadding: CGFloat { 2 }
@@ -420,13 +474,13 @@ public struct CharkleSegmentedControl<Option: Hashable>: View {
 
                         if let title = item.title {
                             Text(title)
-                                .font(.system(size: size == .compact ? 11.5 : 12, weight: isSelected ? .semibold : .medium))
+                                .font(CharkleTheme.text(.caption, weight: isSelected ? .semibold : .medium))
                                 .lineLimit(1)
                         }
 
                         if let badge = item.badge, !badge.isEmpty {
                             Text(badge)
-                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                .font(CharkleTheme.text(.caption, weight: .semibold, design: .rounded))
                                 .monospacedDigit()
                                 .foregroundStyle(isSelected ? accent : CharkleTheme.secondaryInk(for: colorScheme))
                         }
@@ -481,7 +535,7 @@ public struct CharkleSegmentedControl<Option: Hashable>: View {
         .overlay {
             if reduceTransparency {
                 trackShape
-                    .strokeBorder(CharkleTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                    .strokeBorder(CharkleTheme.hairline(for: colorScheme), lineWidth: 1.0)
                     .allowsHitTesting(false)
             }
         }
@@ -735,7 +789,7 @@ public struct CharkleInspectorSection<HeaderTrailing: View, Content: View>: View
                 if shouldShowGrip {
                     if let reorderActions {
                         CharkleReorderGrip(isHighlighted: isReorderHighlighted || isHeaderHovered || isSectionHovered)
-                            .help("按住拖拽可自由调整排序 · 右键可快速置顶或恢复默认")
+                            .help("按住拖拽排序，右键可置顶或恢复默认")
                             .onDrag(reorderActions.onBeginDrag, preview: {
                                 dragPreviewPill
                             })
@@ -773,7 +827,7 @@ public struct CharkleInspectorSection<HeaderTrailing: View, Content: View>: View
 
             if let reorderActions {
                 staticHeader
-                    .help("按住标题栏拖拽可自由调整排序 · 右键可快速置顶或恢复默认")
+                    .help("按住标题栏拖拽排序，右键可置顶或恢复默认")
                     .onDrag(reorderActions.onBeginDrag, preview: {
                         dragPreviewPill
                     })
@@ -792,7 +846,7 @@ public struct CharkleInspectorSection<HeaderTrailing: View, Content: View>: View
                     .foregroundStyle(iconColor ?? CharkleTheme.secondaryInk(for: colorScheme))
             }
             Text(title)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(CharkleTheme.text(.caption, weight: .semibold))
                 .foregroundStyle(
                     isHeaderHovered
                         ? Color.primary.opacity(0.92)
@@ -819,7 +873,7 @@ public struct CharkleInspectorSection<HeaderTrailing: View, Content: View>: View
                     .foregroundStyle(accent)
             }
             Text(title)
-                .font(.system(size: 12, weight: .semibold))
+                .font(CharkleTheme.text(.caption, weight: .semibold))
                 .foregroundStyle(.primary)
         }
         .padding(.horizontal, 12)
@@ -827,7 +881,10 @@ public struct CharkleInspectorSection<HeaderTrailing: View, Content: View>: View
         .background(CharkleTheme.surfaceElevated(for: colorScheme), in: Capsule(style: .continuous))
         .overlay(
             Capsule(style: .continuous)
-                .strokeBorder(CharkleTheme.accentBorder(for: colorScheme, source: accentSource), lineWidth: 0.75)
+                .strokeBorder(
+                    CharkleTheme.accentBorder(for: colorScheme, source: accentSource),
+                    lineWidth: CharkleTheme.hairlineWidth
+                )
         )
     }
 }
@@ -867,7 +924,7 @@ public extension CharkleInspectorSection where HeaderTrailing == EmptyView {
 
 // MARK: - Precision Spec Row (LabeledContent Metadata Pattern)
 
-/// Clean `LabeledContent`-style metadata row (`11.5pt` secondary key, `12.5pt` primary value with
+/// Clean `LabeledContent`-style metadata row (`12pt` secondary key, `13pt` primary value with
 /// `.monospacedDigit()`, optional monospace font, and optional click-to-copy with transient feedback).
 public struct CharkleSpecRow: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -926,7 +983,7 @@ public struct CharkleSpecRow: View {
                             isHovered
                                 ? Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04)
                                 : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous)
                         )
                         .contentShape(Rectangle())
                 }
@@ -954,7 +1011,7 @@ public struct CharkleSpecRow: View {
     private var rowContent: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text(label)
-                .font(.system(size: 11.5, weight: .regular))
+                .font(CharkleTheme.text(.caption, weight: .regular))
                 .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                 .lineLimit(1)
                 .layoutPriority(1)
@@ -965,8 +1022,8 @@ public struct CharkleSpecRow: View {
                 Text(value)
                     .font(
                         monospaced
-                            ? .system(size: 12, weight: .medium, design: .monospaced)
-                            : .system(size: 12.5, weight: .medium)
+                            ? CharkleTheme.text(.caption, weight: .medium, design: .monospaced)
+                            : CharkleTheme.text(.body, weight: .medium)
                     )
                     .monospacedDigit()
                     .foregroundStyle(valueColor ?? Color.primary.opacity(0.90))
@@ -1088,7 +1145,7 @@ public struct CharkleFilterTokenChip: View {
     }
 
     public var body: some View {
-        let chipShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let chipShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous)
 
         HStack(spacing: 4) {
             leadingGlyph
@@ -1096,8 +1153,8 @@ public struct CharkleFilterTokenChip: View {
             Text(token.label)
                 .font(
                     isColorToken
-                        ? .system(size: 10.5, weight: .medium, design: .monospaced)
-                        : .system(size: 11, weight: .medium)
+                        ? CharkleTheme.text(.caption, weight: .medium, design: .monospaced)
+                        : CharkleTheme.text(.caption, weight: .medium)
                 )
                 .monospacedDigit()
                 .foregroundStyle(.primary.opacity(0.90))
@@ -1120,7 +1177,7 @@ public struct CharkleFilterTokenChip: View {
         }
         .padding(.leading, 6)
         .padding(.trailing, 3)
-        .frame(height: 20)
+        .frame(height: 22)
         .background(chipFill, in: chipShape)
         .overlay {
             if reduceTransparency {
@@ -1262,7 +1319,7 @@ public struct CharkleTokenSearchField<FilterTrigger: View>: View {
 
             TextField(placeholder, text: $text)
                 .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
+                .font(CharkleTheme.text(.body))
                 .frame(minWidth: compact ? 48 : 88, maxWidth: .infinity)
                 .modifier(OptionalFocusBindingModifier(binding: isFocused))
                 .onSubmit {
@@ -1414,7 +1471,7 @@ public struct CharkleColorFilterPopover: View {
                 HStack(spacing: 6) {
                     if let title {
                         Text(title)
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(CharkleTheme.text(.caption, weight: .semibold))
                             .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                     }
 
@@ -1427,7 +1484,7 @@ public struct CharkleColorFilterPopover: View {
                                     Circle().strokeBorder(Color.primary.opacity(0.22), lineWidth: CharkleTheme.hairlineWidth)
                                 )
                             Text(activeHex.uppercased())
-                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .font(CharkleTheme.text(.caption, weight: .medium, design: .monospaced))
                                 .foregroundStyle(.primary.opacity(0.86))
                         }
                     }
@@ -1462,7 +1519,7 @@ public struct CharkleColorFilterPopover: View {
                                 .overlay(
                                     Circle().strokeBorder(
                                         isSelected ? accent : Color.primary.opacity(0.18),
-                                        lineWidth: isSelected ? 2.25 : 0.75
+                                        lineWidth: isSelected ? 2 : CharkleTheme.hairlineWidth
                                     )
                                 )
                             if isSelected {
@@ -1515,7 +1572,7 @@ public struct CharkleColorFilterPopover: View {
 
                     TextField("#RRGGBB", text: $hexDraft)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .font(CharkleTheme.text(.caption, weight: .medium, design: .monospaced))
                         .onSubmit {
                             commitHexDraft()
                         }
@@ -1536,7 +1593,7 @@ public struct CharkleColorFilterPopover: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
-                        .strokeBorder(CharkleTheme.hairline(for: colorScheme), lineWidth: 0.75)
+                        .strokeBorder(CharkleTheme.hairline(for: colorScheme), lineWidth: CharkleTheme.hairlineWidth)
                 )
             }
 
@@ -1545,18 +1602,18 @@ public struct CharkleColorFilterPopover: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text("匹配范围")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(CharkleTheme.text(.caption, weight: .medium))
                             .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                         Spacer(minLength: 4)
                         Text(Self.toleranceLabel(toleranceBinding.wrappedValue))
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(CharkleTheme.text(.caption, weight: .semibold))
                             .monospacedDigit()
                             .foregroundStyle(accent)
                     }
 
                     HStack(spacing: 6) {
                         Text("精确")
-                            .font(.system(size: 10.5))
+                            .font(CharkleTheme.text(.caption))
                             .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                         Slider(
                             value: Binding(
@@ -1569,7 +1626,7 @@ public struct CharkleColorFilterPopover: View {
                             in: 10...55
                         )
                         Text("宽松")
-                            .font(.system(size: 10.5))
+                            .font(CharkleTheme.text(.caption))
                             .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                     }
                 }

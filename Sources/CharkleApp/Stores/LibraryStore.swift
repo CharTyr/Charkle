@@ -101,6 +101,7 @@ public final class LibraryStore {
     public var enrichingAssetIDs: Set<UUID> = []
     public var enrichCompletedCount: Int = 0
     public var enrichTotalCount: Int = 0
+    public var enrichEngineLabel: String = ""
     public var isEnrichingTags: Bool { !enrichingAssetIDs.isEmpty }
     public var lastError: String?
 
@@ -346,7 +347,7 @@ public final class LibraryStore {
         }
     }
 
-    public func applyDestination(_ destination: SidebarDestination) async {
+    public func applyDestination(_ destination: SidebarDestination, clearSearch: Bool = true) async {
         semanticSearchGeneration &+= 1
         semanticEnhancementDelayTask?.cancel()
         semanticEnhancementDelayTask = nil
@@ -364,6 +365,9 @@ public final class LibraryStore {
         nextFilter.onlyTrashed = false
         nextFilter.includeTrashed = false
         nextFilter.tags.removeAll()
+        if clearSearch {
+            nextFilter.searchQuery = ""
+        }
         if activeSmartFolderID != nil {
             activeSmartFolderID = nil
         }
@@ -875,7 +879,7 @@ public final class LibraryStore {
                 return post.displayAuthorName
             }()
             var noteParts: [String] = [
-                "来源\(post.platform.postNoun)：\(authorAttribution) · \(post.platform.displayName)"
+                "来源\(post.platform.postNoun)：\(authorAttribution)（\(post.platform.displayName)）"
             ]
             if let summary = post.videoSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
                 noteParts.append("视频摘要：\n\(summary)")
@@ -2165,6 +2169,25 @@ public final class LibraryStore {
         }
     }
 
+    /// Resolves a dropped local file URL back to its existing `AssetRecord.id` if it points directly to
+    /// Charkle's own `Originals/` or `Thumbnails/` cache file on disk, preventing accidental duplication.
+    public func resolveInternalCachedAssetID(for url: URL) -> UUID? {
+        guard let candidateID = CharkleDragIdentifiers.decodeInternalCacheAssetID(from: url),
+              let asset = allAssetsByID[candidateID] else {
+            return nil
+        }
+        let targetPath = url.standardizedFileURL.path
+        if let orig = engine.cachedOriginalURL(for: asset)?.standardizedFileURL.path, orig == targetPath {
+            return asset.id
+        }
+        for tier in [ThumbnailTier.preview1400, .grid520] {
+            if let thumb = engine.cachedThumbnailURL(for: asset.id, tier: tier)?.standardizedFileURL.path, thumb == targetPath {
+                return asset.id
+            }
+        }
+        return nil
+    }
+
     /// Synchronously resolves EXIF & AI generation metadata on Frame 0 (from DB, memory cache,
     /// or fast local file header read) so switching assets in the Inspector NEVER flashes or shifts cards.
     public func resolvedImageMetadata(for asset: AssetRecord) -> ExtractedImageMetadata {
@@ -2248,9 +2271,23 @@ public final class LibraryStore {
         }
 
         let aiConfig = await engine.aiConfig()
-        guard aiConfig.provider != .disabled else {
+        let tsConfig = await engine.typeSafeConfig()
+        let hasTSKey = await engine.hasStoredTypeSafeKey()
+        let canUseJevClosedSet = tsConfig.enabled && tsConfig.enableClosedSetTagging && hasTSKey
+        guard aiConfig.provider != .disabled || canUseJevClosedSet else {
             return .aiDisabled
         }
+
+        let needsAnyVLMDescription = aiConfig.provider != .disabled && targets.contains { id in
+            let desc = allAssetsByID[id]?.aiDescription?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return desc.isEmpty
+        }
+        let resolvedEngineLabel: String = {
+            if canUseJevClosedSet {
+                return needsAnyVLMDescription ? "Jev 闭集 + 云端描述" : "Jev 闭集打标"
+            }
+            return "云端 AI 打标"
+        }()
 
         retagTask?.cancel()
         let batchID = UUID()
@@ -2260,18 +2297,21 @@ public final class LibraryStore {
             enrichingAssetIDs = Set(targets)
             enrichCompletedCount = 0
             enrichTotalCount = total
+            enrichEngineLabel = resolvedEngineLabel
             defer {
                 if activeRetagBatchID == batchID {
                     enrichingAssetIDs.removeAll()
                     enrichCompletedCount = 0
                     enrichTotalCount = 0
+                    enrichEngineLabel = ""
                     retagTask = nil
                     activeRetagBatchID = nil
                 }
             }
 
             let engine = self.engine
-            let concurrency = min(3, total)
+            // Jev System One closed-set decisions are lightweight and handle higher concurrency cleanly.
+            let concurrency = min(canUseJevClosedSet ? 6 : 3, total)
             var succeeded = 0
             var failed = 0
             var firstError: String?
