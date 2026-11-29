@@ -1,4 +1,9 @@
-import type { AssetRecord, GalleryLayoutMode } from '../../types/domain';
+import { isPdfDocument, type AssetRecord, type GalleryLayoutMode } from '../../types/domain';
+import {
+  resolveCardMasonryMetrics,
+  resolveJustifiedAspectRatio,
+  type AssetCardFrameOverridesMap,
+} from './cardFrameOverrides';
 
 export const MIN_COLUMN_WIDTH = 130;
 export const MAX_COLUMN_WIDTH = 420;
@@ -18,6 +23,7 @@ export interface PlacedAssetFrame {
   y: number;
   width: number;
   height: number;
+  colSpan?: number;
 }
 
 export interface MasonryLayoutResult {
@@ -42,13 +48,44 @@ export function prefersReducedMotion(): boolean {
   return isSystemMotionReduced();
 }
 
+export interface StableScrollViewportWidthResult {
+  stableClientWidth: number;
+  reservedScrollbarWidth: number;
+}
+
+/**
+ * Computes a scrollbar-toggle-invariant scroll viewport clientWidth.
+ * Even when a host WebView or classic scrollbar toggles `clientWidth` by 7-17px as content height
+ * straddles `clientHeight`, latching the observed scrollbar width (`offsetWidth - clientWidth`)
+ * prevents `clientWidth` from rebounding upward and re-triggering overflow oscillation.
+ */
+export function resolveStableScrollViewportWidth(params: {
+  clientWidth: number;
+  offsetWidth: number;
+  prevReservedScrollbarWidth: number;
+}): StableScrollViewportWidthResult {
+  const safeClientW = Math.max(0, Math.floor(params.clientWidth));
+  const safeOffsetW = Math.max(0, Math.floor(params.offsetWidth));
+  const prevReserved = Math.max(0, Math.min(28, Math.floor(params.prevReservedScrollbarWidth)));
+  const outerW = safeOffsetW >= safeClientW ? safeOffsetW : safeClientW;
+  const observedScrollbarW = Math.max(0, Math.min(28, outerW - safeClientW));
+  const reservedScrollbarWidth = Math.max(prevReserved, observedScrollbarW);
+  const stableClientWidth =
+    outerW > 0
+      ? Math.min(safeClientW, Math.max(0, outerW - reservedScrollbarWidth))
+      : safeClientW;
+  return { stableClientWidth, reservedScrollbarWidth };
+}
+
 export function verticalColumnCount(
   usableWidth: number,
   targetColumnWidth: number,
   spacing = 12,
 ): number {
   const safeW = Math.max(240, usableWidth);
-  const rawCols = Math.floor((safeW + spacing) / Math.max(120, targetColumnWidth + spacing));
+  const rawCols = Math.floor(
+    (safeW + spacing) / Math.max(120, targetColumnWidth + spacing) + 1e-9,
+  );
   return Math.max(MIN_VERTICAL_COLUMNS, Math.min(MAX_VERTICAL_COLUMNS, rawCols));
 }
 
@@ -79,11 +116,12 @@ export function canonicalTargetWidth(
   usableWidth: number,
   spacing = 12,
 ): number {
-  const minCols = minReachableVerticalColumns(usableWidth, spacing);
-  const maxCols = maxReachableVerticalColumns(usableWidth, spacing);
+  const safeW = Math.max(240, usableWidth);
+  const minCols = minReachableVerticalColumns(safeW, spacing);
+  const maxCols = maxReachableVerticalColumns(safeW, spacing);
   const cols = Math.max(minCols, Math.min(maxCols, columnCount));
-  const upper = verticalColumnWidth(usableWidth, cols, spacing);
-  const lower = verticalColumnWidth(usableWidth, cols + 1, spacing);
+  const upper = verticalColumnWidth(safeW, cols, spacing);
+  const lower = (safeW - spacing * cols) / (cols + 1);
   const clampedUpper = Math.min(MAX_COLUMN_WIDTH, upper);
   const clampedLower = Math.max(MIN_COLUMN_WIDTH, lower);
   let ideal: number;
@@ -94,7 +132,19 @@ export function canonicalTargetWidth(
   } else {
     ideal = (clampedUpper + clampedLower) * 0.5;
   }
-  return Math.round(Math.max(MIN_COLUMN_WIDTH, Math.min(MAX_COLUMN_WIDTH, ideal)));
+  let candidate = Math.round(Math.max(MIN_COLUMN_WIDTH, Math.min(MAX_COLUMN_WIDTH, ideal)));
+  if (verticalColumnCount(safeW, candidate, spacing) < cols) {
+    const floored = Math.max(MIN_COLUMN_WIDTH, Math.floor(clampedUpper));
+    if (verticalColumnCount(safeW, floored, spacing) === cols) {
+      candidate = floored;
+    }
+  } else if (verticalColumnCount(safeW, candidate, spacing) > cols) {
+    const ceiled = Math.min(MAX_COLUMN_WIDTH, Math.ceil(clampedLower) + 1);
+    if (verticalColumnCount(safeW, ceiled, spacing) === cols) {
+      candidate = ceiled;
+    }
+  }
+  return candidate;
 }
 
 export function snappedJustifiedTargetWidth(rawWidth: number): number {
@@ -188,7 +238,7 @@ export function effectiveAspectRatio(
     case 'document':
       rawRatio = asset.fileName.toLowerCase().endsWith('.swatch')
         ? 1.0
-        : hasPixels
+        : isPdfDocument(asset) && hasPixels
           ? natural
           : 0.84;
       break;
@@ -215,7 +265,8 @@ function buildPrefixMaxY(items: PlacedAssetFrame[]): number[] {
 }
 
 /**
- * Exact macOS `MasonryLayoutEngine.computeVertical` with `topInset`, `bottomInset`, and `prefixMaxY`.
+ * Exact macOS `MasonryLayoutEngine.computeVertical` with `topInset`, `bottomInset`, `prefixMaxY`,
+ * plus Windows per-asset multi-column span & free-height Bento reflow with open-hole backfilling.
  */
 export function computeVerticalMasonry(
   assets: AssetRecord[],
@@ -224,38 +275,125 @@ export function computeVerticalMasonry(
   gap = 12,
   topInset = 0,
   bottomInset = 0,
+  cardFrameOverrides?: AssetCardFrameOverridesMap,
+  forcedColumnCount?: number,
 ): MasonryLayoutResult {
   const usableWidth = Math.max(240, containerWidth);
-  const cols = verticalColumnCount(usableWidth, targetCardWidth, gap);
+  const cols =
+    forcedColumnCount !== undefined && Number.isFinite(forcedColumnCount)
+      ? Math.max(MIN_VERTICAL_COLUMNS, Math.min(MAX_VERTICAL_COLUMNS, Math.round(forcedColumnCount)))
+      : verticalColumnCount(usableWidth, targetCardWidth, gap);
   const colWidth = (usableWidth - gap * (cols - 1)) / cols;
   const colHeights = new Array<number>(cols).fill(topInset);
   const items: PlacedAssetFrame[] = new Array(assets.length);
+  const hasAnyOverride = Boolean(
+    cardFrameOverrides && Object.keys(cardFrameOverrides).length > 0,
+  );
+  const openHoles: Array<{ col: number; top: number; bottom: number }> = [];
+  let usedMultiSpan = false;
 
   for (let i = 0; i < assets.length; i++) {
     const asset = assets[i];
-    let bestCol = 0;
-    let minH = colHeights[0];
-    for (let c = 1; c < cols; c++) {
-      if (colHeights[c] < minH - 0.5) {
-        minH = colHeights[c];
-        bestCol = c;
+    const override = hasAnyOverride ? cardFrameOverrides?.[asset.id] : undefined;
+
+    if (!override) {
+      const ratio = effectiveAspectRatio(asset, 0.55, 2.15);
+      const cardHeight = Math.round(colWidth / ratio);
+      const placed = placeSingleColumnCard(
+        colHeights,
+        openHoles,
+        colWidth,
+        gap,
+        cardHeight,
+      );
+      items[i] = {
+        asset,
+        index: i,
+        x: placed.x,
+        y: placed.y,
+        width: colWidth,
+        height: cardHeight,
+        colSpan: 1,
+      };
+      continue;
+    }
+
+    const metrics = resolveCardMasonryMetrics(asset, override, colWidth, cols, gap);
+    const span = metrics.colSpan;
+    const cardWidth = metrics.cardWidth;
+    const cardHeight = metrics.cardHeight;
+
+    if (span <= 1) {
+      const placed = placeSingleColumnCard(
+        colHeights,
+        openHoles,
+        colWidth,
+        gap,
+        cardHeight,
+      );
+      items[i] = {
+        asset,
+        index: i,
+        x: placed.x,
+        y: placed.y,
+        width: colWidth,
+        height: cardHeight,
+        colSpan: 1,
+      };
+      continue;
+    }
+
+    usedMultiSpan = true;
+    let bestStartCol = 0;
+    let bestTop = Number.POSITIVE_INFINITY;
+    let bestWaste = Number.POSITIVE_INFINITY;
+
+    for (let startCol = 0; startCol <= cols - span; startCol++) {
+      let windowTop = colHeights[startCol];
+      for (let c = startCol + 1; c < startCol + span; c++) {
+        if (colHeights[c] > windowTop) windowTop = colHeights[c];
+      }
+      let waste = 0;
+      for (let c = startCol; c < startCol + span; c++) {
+        waste += windowTop - colHeights[c];
+      }
+      if (
+        windowTop < bestTop - 0.5 ||
+        (Math.abs(windowTop - bestTop) <= 0.5 && waste < bestWaste - 0.5)
+      ) {
+        bestTop = windowTop;
+        bestWaste = waste;
+        bestStartCol = startCol;
       }
     }
 
-    const ratio = effectiveAspectRatio(asset, 0.55, 2.15);
-    const cardHeight = Math.round(colWidth / ratio);
-    const x = bestCol * (colWidth + gap);
-    const y = colHeights[bestCol];
+    const x = bestStartCol * (colWidth + gap);
+    const y = bestTop;
+    const nextBottom = y + cardHeight + gap;
+
+    for (let c = bestStartCol; c < bestStartCol + span; c++) {
+      const holeBottom = y - gap;
+      if (holeBottom - colHeights[c] >= 48) {
+        openHoles.push({ col: c, top: colHeights[c], bottom: holeBottom });
+      }
+      colHeights[c] = nextBottom;
+    }
 
     items[i] = {
       asset,
       index: i,
       x,
       y,
-      width: colWidth,
+      width: cardWidth,
       height: cardHeight,
+      colSpan: span,
     };
-    colHeights[bestCol] = y + cardHeight + gap;
+  }
+
+  // Keep `items` monotonically non-decreasing in `y` when multi-span cards or hole backfills
+  // reorder vertical coordinates so `visibleItemsInRange` binary search stays 100% exact.
+  if (usedMultiSpan) {
+    items.sort((a, b) => a.y - b.y || a.x - b.x || a.index - b.index);
   }
 
   const maxColHeight = colHeights.length > 0 ? Math.max(...colHeights) : topInset;
@@ -267,6 +405,57 @@ export function computeVerticalMasonry(
     columnCount: cols,
     columnWidth: colWidth,
   };
+}
+
+function placeSingleColumnCard(
+  colHeights: number[],
+  openHoles: Array<{ col: number; top: number; bottom: number }>,
+  colWidth: number,
+  gap: number,
+  cardHeight: number,
+): { x: number; y: number } {
+  let bestCol = 0;
+  let minH = colHeights[0];
+  for (let c = 1; c < colHeights.length; c++) {
+    if (colHeights[c] < minH - 0.5) {
+      minH = colHeights[c];
+      bestCol = c;
+    }
+  }
+
+  if (openHoles.length > 0) {
+    let bestHoleIdx = -1;
+    let bestHoleTop = Number.POSITIVE_INFINITY;
+    let bestHoleCol = Number.POSITIVE_INFINITY;
+    for (let h = 0; h < openHoles.length; h++) {
+      const hole = openHoles[h];
+      if (hole.bottom - hole.top < cardHeight) continue;
+      if (
+        hole.top < bestHoleTop - 0.5 ||
+        (Math.abs(hole.top - bestHoleTop) <= 0.5 && hole.col < bestHoleCol)
+      ) {
+        bestHoleTop = hole.top;
+        bestHoleCol = hole.col;
+        bestHoleIdx = h;
+      }
+    }
+
+    if (bestHoleIdx >= 0 && bestHoleTop < minH - 0.5) {
+      const hole = openHoles[bestHoleIdx];
+      const y = hole.top;
+      const x = hole.col * (colWidth + gap);
+      hole.top = y + cardHeight + gap;
+      if (hole.bottom - hole.top < 48) {
+        openHoles.splice(bestHoleIdx, 1);
+      }
+      return { x, y };
+    }
+  }
+
+  const x = bestCol * (colWidth + gap);
+  const y = colHeights[bestCol];
+  colHeights[bestCol] = y + cardHeight + gap;
+  return { x, y };
 }
 
 /**
@@ -281,9 +470,13 @@ export function computeHorizontalJustified(
   gap = 12,
   topInset = 0,
   bottomInset = 0,
+  cardFrameOverrides?: AssetCardFrameOverridesMap,
 ): MasonryLayoutResult {
   const usableWidth = Math.max(240, containerWidth);
   const idealRowH = Math.max(104, Math.min(380, targetRowHeight));
+  const hasAnyOverride = Boolean(
+    cardFrameOverrides && Object.keys(cardFrameOverrides).length > 0,
+  );
 
   const items: PlacedAssetFrame[] = [];
   let row: Array<{ index: number; asset: AssetRecord; ratio: number }> = [];
@@ -323,7 +516,10 @@ export function computeHorizontalJustified(
 
   for (let index = 0; index < assets.length; index++) {
     const asset = assets[index];
-    const ratio = effectiveAspectRatio(asset, 0.48, 2.35);
+    const override = hasAnyOverride ? cardFrameOverrides?.[asset.id] : undefined;
+    const ratio = override
+      ? resolveJustifiedAspectRatio(override)
+      : effectiveAspectRatio(asset, 0.48, 2.35);
     const projectedCount = row.length + 1;
     const projectedSum = ratioSum + ratio;
     const projectedWidth = projectedSum * idealRowH + gap * (projectedCount - 1);
@@ -466,6 +662,16 @@ export function revealScrollY(params: {
  * - Exact anchor asset glides continuously on top; far-wrapping non-anchor cards softly crossfade
  *   in place (`scale(0.96 -> 1) + opacity(0 -> 1)`) instead of shooting across the viewport.
  */
+export function cancelCardAnimations(cardElements: Map<string, HTMLDivElement>): void {
+  for (const el of cardElements.values()) {
+    if (typeof el.getAnimations === 'function') {
+      for (const anim of el.getAnimations()) {
+        anim.cancel();
+      }
+    }
+  }
+}
+
 export function runFlipZoomAnimations(params: {
   visibleItems: PlacedAssetFrame[];
   prevLayout: Map<string, PlacedAssetFrame>;
@@ -572,5 +778,70 @@ export function runFlipZoomAnimations(params: {
         },
       );
     }
+  }
+}
+
+/**
+ * Pure GPU-composited FLIP glide when a single asset's custom card frame changes size/span:
+ * - Only animates cards whose position or size jumped noticeably (never introduces CSS width/height transitions).
+ * - Excludes an actively dragged card so pointer-driven height changes remain 0ms responsive while
+ *   neighboring cards glide smoothly into their new slots.
+ */
+export function runCardResizeReflowAnimations(params: {
+  visibleItems: PlacedAssetFrame[];
+  prevLayout: Map<string, PlacedAssetFrame>;
+  cardElements: Map<string, HTMLDivElement>;
+  activeResizingAssetId: string | null;
+}): void {
+  if (prefersReducedMotion()) return;
+  const { visibleItems, prevLayout, cardElements, activeResizingAssetId } = params;
+  const glideEasing = 'cubic-bezier(0.19, 1, 0.22, 1)';
+
+  for (const item of visibleItems) {
+    if (activeResizingAssetId && item.asset.id === activeResizingAssetId) continue;
+    const oldItem = prevLayout.get(item.asset.id);
+    if (!oldItem) continue;
+    const el = cardElements.get(item.asset.id);
+    if (!el || typeof el.animate !== 'function') continue;
+
+    const toX = Math.round(item.x);
+    const toY = Math.round(item.y);
+    const dx = oldItem.x - toX;
+    const dy = oldItem.y - toY;
+    const sx = oldItem.width / Math.max(1, item.width);
+    const sy = oldItem.height / Math.max(1, item.height);
+
+    // During continuous dragging, only animate cards that actually hopped column or shifted significantly
+    const minShift = activeResizingAssetId ? 24 : 2;
+    if (
+      Math.abs(dx) < minShift &&
+      Math.abs(dy) < minShift &&
+      Math.abs(sx - 1) < 0.02 &&
+      Math.abs(sy - 1) < 0.02
+    ) {
+      continue;
+    }
+
+    if (typeof el.getAnimations === 'function') {
+      for (const anim of el.getAnimations()) {
+        anim.cancel();
+      }
+    }
+
+    el.style.transformOrigin = 'top left';
+    el.animate(
+      [
+        {
+          transform: `translate3d(${Math.round(oldItem.x)}px, ${Math.round(oldItem.y)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`,
+        },
+        {
+          transform: `translate3d(${toX}px, ${toY}px, 0) scale(1, 1)`,
+        },
+      ],
+      {
+        duration: 210,
+        easing: glideEasing,
+      },
+    );
   }
 }

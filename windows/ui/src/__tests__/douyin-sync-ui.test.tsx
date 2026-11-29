@@ -428,6 +428,7 @@ describe('Charkle Windows Douyin Favorites Sync UI (Wave 3)', () => {
     useCoordinatorStore.setState({ selectedAssetIds: [dyZeroPixel.id] });
     render(<InspectorView />);
     expect(screen.getByText('抖音作品')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('inspector-group-toggle-sourceMedia'));
     expect(screen.getByText('视频作品保存')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '下载视频到本地' })).toBeInTheDocument();
 

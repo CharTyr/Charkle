@@ -796,7 +796,11 @@ describe('Round 7 — Moodboard Removal, Multi-Select Portal Isolation & Liquid 
       expect(searchInputs).toHaveLength(1);
       const titlebar = container.querySelector('.charkle-mica-titlebar')!;
       expect(titlebar.contains(searchInputs[0])).toBe(true);
-      expect(searchInputs[0].closest('.win-input-elevation')).not.toBeNull();
+      const searchBox = searchInputs[0].closest<HTMLElement>('.win-workspace-search');
+      expect(searchBox).not.toBeNull();
+      expect(searchBox!.className).toContain('rounded-[var(--win-radius-search)]');
+      expect(searchBox!.className).not.toContain('rounded-full');
+      expect(searchInputs[0].closest('.win-input-elevation')).toBeNull();
       const topFilterHost = screen.getByTestId('top-filter-host');
       expect(within(topFilterHost).queryByRole('textbox', { name: '搜索素材' })).toBeNull();
 
@@ -839,6 +843,17 @@ describe('Round 7 — Moodboard Removal, Multi-Select Portal Isolation & Liquid 
       expect(css).not.toContain('.charkle-glass');
       expect(css).not.toContain('charkle-command-palette');
       expect(css).not.toContain('--m-floor-min');
+
+      // Titlebar workspace search stays softly rounded with uniform 1px border and zero bottom bevel/shadow
+      expect(css).toContain('--win-radius-search: 8px;');
+      const searchBlockStart = css.indexOf('.win-workspace-search {');
+      const searchBlockEnd = css.indexOf('/* =========================================================================\n   Fluent 2 Transient Acrylic Surfaces', searchBlockStart);
+      expect(searchBlockStart).toBeGreaterThan(-1);
+      expect(searchBlockEnd).toBeGreaterThan(searchBlockStart);
+      const searchSlice = css.slice(searchBlockStart, searchBlockEnd);
+      expect(searchSlice).toContain('box-shadow: none;');
+      expect(searchSlice).not.toContain('border-bottom-color');
+      expect(searchSlice).not.toContain('inset ');
 
       const fsSpec = 'node:fs';
       const pathSpec = 'node:path';

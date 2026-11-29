@@ -26,6 +26,11 @@ import {
   Warning16Regular,
 } from '@fluentui/react-icons';
 import { getTransport } from '../../api/transport';
+import {
+  isAlphaCapableMediaAsset,
+  isInlineDocumentCardAsset,
+  resolveDocumentFormatVisual,
+} from '../gallery/documentCardPreview';
 import { isLightHex, useResolvedIsDark } from '../../design-system';
 import {
   useCoordinatorStore,
@@ -76,9 +81,12 @@ const CandidateTileMedia: React.FC<{ asset: AssetRecord; compact?: boolean }> = 
 }) => {
   const transport = getTransport();
   const isSwatch = asset.fileName.toLowerCase().endsWith('.swatch');
-  const thumbUrl = isSwatch
-    ? ''
-    : withCacheBust(transport.thumbnailUrl(asset.id, 'grid520'), asset.updatedAt);
+  const isInlineDoc = isInlineDocumentCardAsset(asset);
+  const isAlphaCapable = isAlphaCapableMediaAsset(asset);
+  const thumbUrl =
+    isSwatch || isInlineDoc
+      ? ''
+      : withCacheBust(transport.thumbnailUrl(asset.id, 'grid520'), asset.updatedAt);
   const [imgFailed, setImgFailed] = useState(false);
 
   useEffect(() => {
@@ -93,14 +101,22 @@ const CandidateTileMedia: React.FC<{ asset: AssetRecord; compact?: boolean }> = 
 
   const backdropStyle: React.CSSProperties = isSwatch
     ? { backgroundColor: swatchHex }
-    : primaryHex && secondaryHex
-      ? { backgroundImage: `linear-gradient(135deg, ${primaryHex}3D 0%, ${secondaryHex}2B 100%)` }
-      : primaryHex
-        ? { backgroundColor: `${primaryHex}30` }
-        : {};
+    : isAlphaCapable || isInlineDoc
+      ? {}
+      : primaryHex && secondaryHex
+        ? { backgroundImage: `linear-gradient(135deg, ${primaryHex}3D 0%, ${secondaryHex}2B 100%)` }
+        : primaryHex
+          ? { backgroundColor: `${primaryHex}30` }
+          : {};
 
   return (
-    <div style={backdropStyle} className="relative w-full h-full bg-[var(--bg-elevated)]">
+    <div
+      style={backdropStyle}
+      className={[
+        'relative w-full h-full',
+        isAlphaCapable ? 'charkle-alpha-stage' : 'bg-[var(--bg-elevated)]',
+      ].join(' ')}
+    >
       {isSwatch ? (
         <div className="w-full h-full flex items-center justify-center px-1">
           <span
@@ -110,6 +126,30 @@ const CandidateTileMedia: React.FC<{ asset: AssetRecord; compact?: boolean }> = 
             {swatchHex}
           </span>
         </div>
+      ) : isInlineDoc ? (
+        (() => {
+          const docStyle = resolveDocumentFormatVisual(asset);
+          return (
+            <div className="charkle-doc-card w-full h-full flex flex-col overflow-hidden text-left">
+              <div
+                aria-hidden="true"
+                className="h-[2.5px] w-full shrink-0"
+                style={{ backgroundColor: docStyle.accentColor }}
+              />
+              <div className="flex-1 min-h-0 px-2 py-1.5 flex flex-col justify-between gap-1">
+                <span
+                  className="text-[9px] font-bold charkle-mono leading-none truncate"
+                  style={{ color: docStyle.accentColor }}
+                >
+                  {docStyle.ext}
+                </span>
+                <span className="text-[10px] font-medium text-[var(--text-primary)] line-clamp-2 leading-tight">
+                  {displayTitle}
+                </span>
+              </div>
+            </div>
+          );
+        })()
       ) : !imgFailed && thumbUrl ? (
         <img
           src={thumbUrl}
@@ -150,7 +190,7 @@ const SectionCard: React.FC<{
   trailing?: React.ReactNode;
   children: React.ReactNode;
 }> = ({ title, icon, trailing, children }) => (
-  <section className="rounded-[var(--win-radius-card)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-card)] p-3 flex flex-col gap-2.5">
+  <section className="charkle-inspector-card rounded-[var(--win-radius-card)] border border-[var(--win-stroke-card)] p-3 flex flex-col gap-2.5">
     <div className="flex items-center justify-between gap-2">
       <div className="flex items-center gap-1.5 min-w-0">
         <span className="shrink-0 text-[var(--text-secondary)]">{icon}</span>
@@ -531,11 +571,11 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
     <aside
       data-testid="candidate-pool-panel"
       aria-label="情绪板检查器"
-      className="w-[300px] shrink-0 h-full bg-[var(--bg-inspector)] border-l border-[var(--win-stroke-divider)] flex flex-col overflow-hidden select-none"
+      className="charkle-inspector-surface w-[300px] shrink-0 h-full border-l border-[var(--win-stroke-divider)] flex flex-col overflow-hidden select-none"
     >
       <div className="flex-1 min-h-0 overflow-y-auto charkle-scroll p-3 flex flex-col gap-2.5">
         {/* Card 1: Board Identity & Status Controls */}
-        <section className="rounded-[var(--win-radius-card)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-card)] p-3 flex flex-col gap-2">
+        <section className="charkle-inspector-card rounded-[var(--win-radius-card)] border border-[var(--win-stroke-card)] p-3 flex flex-col gap-2">
           <input
             type="text"
             value={titleDraft}

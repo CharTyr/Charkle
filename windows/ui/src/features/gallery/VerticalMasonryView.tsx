@@ -7,15 +7,20 @@ import type { AssetRecord } from '../../types/domain';
 import { AssetCard } from './AssetCard';
 import {
   anchoredScrollY,
+  cancelCardAnimations,
   computeVerticalMasonry,
+  resolveStableScrollViewportWidth,
   revealScrollY,
+  runCardResizeReflowAnimations,
   runFlipZoomAnimations,
   steppedColumnWidth,
   verticalColumnCount,
+  verticalColumnWidth,
   visibleItemsInRange,
   type PlacedAssetFrame,
   type ZoomAnchorState,
 } from './masonryLayout';
+import type { AssetCardFrameOverridesMap } from './cardFrameOverrides';
 
 export interface MasonryPlacedItem {
   asset: AssetRecord;
@@ -23,6 +28,7 @@ export interface MasonryPlacedItem {
   y: number;
   width: number;
   height: number;
+  colSpan?: number;
 }
 
 export function computeMasonryLayout(
@@ -32,6 +38,7 @@ export function computeMasonryLayout(
   gap = 12,
   topInset = 0,
   bottomInset = 0,
+  cardFrameOverrides?: AssetCardFrameOverridesMap,
 ): { items: MasonryPlacedItem[]; totalHeight: number } {
   const result = computeVerticalMasonry(
     assets,
@@ -40,6 +47,7 @@ export function computeMasonryLayout(
     gap,
     topInset,
     bottomInset,
+    cardFrameOverrides,
   );
   return { items: result.items, totalHeight: result.totalHeight };
 }
@@ -89,6 +97,8 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
   const hoveredAssetIdRef = useRef<string | null>(null);
   const sessionZoomAnchorRef = useRef<ZoomAnchorState | null>(null);
   const prevColumnCountRef = useRef<number>(0);
+  const prevViewportWidthRef = useRef<number>(0);
+  const reservedScrollbarWidthRef = useRef<number>(0);
   const prevLayoutRef = useRef<Map<string, PlacedAssetFrame>>(new Map());
   const prevScrollTopRef = useRef<number>(0);
   const committedScrollTopRef = useRef<number>(0);
@@ -100,6 +110,7 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
     columnWidth: number;
   } | null>(null);
   const programmaticScrollRef = useRef<boolean>(false);
+  const programmaticTargetScrollRef = useRef<number | null>(null);
   const wheelAccumRef = useRef<number>(0);
   const lastWheelStepAtRef = useRef<number>(0);
   const cardScaleRef = useRef<number>(cardScale);
@@ -112,6 +123,8 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
   } | null>(null);
   const layoutRef = useRef<ReturnType<typeof computeVerticalMasonry> | null>(null);
   const [viewport, setViewport] = useState({ width: 1080, height: 760 });
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
   const [scrollTop, setScrollTop] = useState(0);
   const [marquee, setMarquee] = useState<MarqueeRect | null>(null);
   const [zoomAnchorId, setZoomAnchorId] = useState<string | null>(null);
@@ -123,9 +136,14 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
   const setSelection = useCoordinatorStore((s) => s.setSelection);
   const clearSelection = useCoordinatorStore((s) => s.clearSelection);
   const setCardScale = useCoordinatorStore((s) => s.setCardScale);
+  const assetCardFrameOverrides = useCoordinatorStore((s) => s.assetCardFrameOverrides);
+  const resizingAssetCardId = useCoordinatorStore((s) => s.resizingAssetCardId);
+  const setGalleryLayoutMetrics = useCoordinatorStore((s) => s.setGalleryLayoutMetrics);
   const pendingGalleryReveal = useCoordinatorStore((s) => s.pendingGalleryReveal);
   const clearPendingGalleryReveal = useCoordinatorStore((s) => s.clearPendingGalleryReveal);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
+
+  const prevOverridesRef = useRef<AssetCardFrameOverridesMap>(assetCardFrameOverrides);
 
   const refreshAll = useLibraryStore((s) => s.refreshAll);
 
@@ -156,10 +174,16 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
     const el = scrollRef.current;
     if (!el) return;
     const measure = () => {
-      const w = el.clientWidth;
+      const rawW = el.clientWidth;
       const h = el.clientHeight;
-      if (w > 0 && h > 0) {
-        const usableW = Math.max(240, w - 32);
+      if (rawW > 0 && h > 0) {
+        const { stableClientWidth, reservedScrollbarWidth } = resolveStableScrollViewportWidth({
+          clientWidth: rawW,
+          offsetWidth: el.offsetWidth,
+          prevReservedScrollbarWidth: reservedScrollbarWidthRef.current,
+        });
+        reservedScrollbarWidthRef.current = reservedScrollbarWidth;
+        const usableW = Math.max(240, stableClientWidth - 32);
         setViewport((prev) =>
           Math.abs(prev.width - usableW) >= 1 || Math.abs(prev.height - h) >= 1
             ? { width: usableW, height: h }
@@ -173,11 +197,6 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
     obs.observe(el);
     return () => obs.disconnect();
   }, []);
-
-  // Viewport resize unlocks anchor cleanly without spurious zoom animation
-  useEffect(() => {
-    sessionZoomAnchorRef.current = null;
-  }, [viewport.width]);
 
   // Non-passive Ctrl+Wheel / Meta+Wheel zoom listener (blocks browser page zoom in WebView2)
   useEffect(() => {
@@ -200,7 +219,7 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
           cardScaleRef.current,
           dir,
           'verticalMasonry',
-          Math.max(240, el.clientWidth - 32),
+          viewportRef.current.width,
           12,
         );
         lastWheelStepAtRef.current = now;
@@ -228,7 +247,7 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
         cardScaleRef.current,
         dir,
         'verticalMasonry',
-        Math.max(240, el.clientWidth - 32),
+        viewportRef.current.width,
         12,
       );
       if (Math.abs(nextWidth - cardScaleRef.current) >= 0.5) {
@@ -245,15 +264,25 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
       computeVerticalMasonry(
         assets,
         viewport.width,
-        // Use canonical width for `discreteColumns` so sub-column slider drag doesn't recompute
-        (viewport.width - 12 * (discreteColumns - 1)) / discreteColumns,
+        // Pass exact `discreteColumns` directly so IEEE-754 rounding never drops a column
+        verticalColumnWidth(viewport.width, discreteColumns, 12),
         12,
         topInset,
         bottomInset,
+        assetCardFrameOverrides,
+        discreteColumns,
       ),
-    [assets, viewport.width, discreteColumns, topInset, bottomInset],
+    [assets, viewport.width, discreteColumns, topInset, bottomInset, assetCardFrameOverrides],
   );
   layoutRef.current = layout;
+
+  useEffect(() => {
+    setGalleryLayoutMetrics({
+      columnCount: layout.columnCount,
+      columnWidth: layout.columnWidth,
+      gap: 12,
+    });
+  }, [layout.columnCount, layout.columnWidth, setGalleryLayoutMetrics]);
 
   const layoutMap = useMemo(() => {
     const map = new Map<string, PlacedAssetFrame>();
@@ -277,6 +306,7 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
     if (prevDestKeyRef.current === destinationKey) return;
     prevDestKeyRef.current = destinationKey;
     sessionZoomAnchorRef.current = null;
+    programmaticTargetScrollRef.current = null;
     if (useCoordinatorStore.getState().pendingGalleryReveal) return;
     const el = scrollRef.current;
     if (el && el.scrollTop !== 0) {
@@ -291,30 +321,20 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
     setScrollTop(0);
   }, [destinationKey]);
 
-  // Clamp DOM & state scrollTop when filtering/deleting shrinks totalHeight below current offset
-  useLayoutEffect(() => {
-    const el = scrollRef.current;
-    const vh = el?.clientHeight || viewport.height;
-    const maxScroll = Math.max(0, layout.totalHeight - vh);
-    if (scrollTop > maxScroll + 1 || (el && el.scrollTop > maxScroll + 1)) {
-      programmaticScrollRef.current = true;
-      if (el) el.scrollTop = maxScroll;
-      prevScrollTopRef.current = maxScroll;
-      committedScrollTopRef.current = maxScroll;
-      setScrollTop(maxScroll);
-      requestAnimationFrame(() => {
-        programmaticScrollRef.current = false;
-      });
-    }
-  }, [layout.totalHeight, viewport.height, scrollTop]);
-
   // Exact-asset anchor-locked zoom scroll pinning + pure GPU WAAPI FLIP glide
   useLayoutEffect(() => {
     const el = scrollRef.current;
     const prevCols = prevColumnCountRef.current;
+    const prevViewportW = prevViewportWidthRef.current;
     prevColumnCountRef.current = discreteColumns;
+    prevViewportWidthRef.current = viewport.width;
+    const viewportWidthChanged = prevViewportW > 0 && prevViewportW !== viewport.width;
 
-    if (
+    if (viewportWidthChanged) {
+      sessionZoomAnchorRef.current = null;
+      pendingFlipRef.current = null;
+      cancelCardAnimations(cardElementsRef.current);
+    } else if (
       el &&
       prevCols > 0 &&
       prevCols !== discreteColumns &&
@@ -394,6 +414,7 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
           if (Math.abs(nextScrollY - el.scrollTop) >= 0.5) {
             scrollMutated = true;
             programmaticScrollRef.current = true;
+            programmaticTargetScrollRef.current = nextScrollY;
             el.scrollTop = nextScrollY;
             committedScrollTopRef.current = nextScrollY;
             setScrollTop(nextScrollY);
@@ -430,20 +451,53 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
         cardElements: cardElementsRef.current,
         ...pending,
       });
+    } else if (
+      prevOverridesRef.current !== assetCardFrameOverrides &&
+      prevLayoutRef.current.size > 0
+    ) {
+      runCardResizeReflowAnimations({
+        visibleItems,
+        prevLayout: prevLayoutRef.current,
+        cardElements: cardElementsRef.current,
+        activeResizingAssetId: resizingAssetCardId,
+      });
     }
 
+    prevOverridesRef.current = assetCardFrameOverrides;
     prevLayoutRef.current = layoutMap;
   }, [
+    assetCardFrameOverrides,
     discreteColumns,
     layout.totalHeight,
     layout.columnWidth,
     layoutMap,
+    resizingAssetCardId,
     selectedAssetIds,
     topInset,
     viewport.height,
     viewport.width,
     visibleItems,
   ]);
+
+  // Clamp DOM & state scrollTop when filtering/deleting shrinks totalHeight below current offset
+  // (placed AFTER zoom-anchor pinning so zooming out near the bottom preserves exact `oldScrollY`)
+  useLayoutEffect(() => {
+    if (pendingFlipRef.current) return;
+    const el = scrollRef.current;
+    const vh = el?.clientHeight || viewport.height;
+    const maxScroll = Math.max(0, layout.totalHeight - vh);
+    if (scrollTop > maxScroll + 1 || (el && el.scrollTop > maxScroll + 1)) {
+      programmaticScrollRef.current = true;
+      programmaticTargetScrollRef.current = maxScroll;
+      if (el) el.scrollTop = maxScroll;
+      prevScrollTopRef.current = maxScroll;
+      committedScrollTopRef.current = maxScroll;
+      setScrollTop(maxScroll);
+      requestAnimationFrame(() => {
+        programmaticScrollRef.current = false;
+      });
+    }
+  }, [layout.totalHeight, viewport.height, scrollTop]);
 
   // Moodboard Reveal-in-Library auto-scroll centering + Cobalt Spotlight Pulse
   useEffect(() => {
@@ -453,6 +507,7 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
     if (!item || !el) return;
 
     sessionZoomAnchorRef.current = null;
+    programmaticTargetScrollRef.current = null;
     const targetTop = revealScrollY({
       itemY: item.y,
       itemHeight: item.height,
@@ -592,7 +647,16 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
         onScroll={(e) => {
           const nextTop = e.currentTarget.scrollTop;
           prevScrollTopRef.current = nextTop;
-          if (!programmaticScrollRef.current) {
+          const targetProg = programmaticTargetScrollRef.current;
+          const isProgrammaticEcho =
+            programmaticScrollRef.current ||
+            (targetProg !== null && Math.abs(nextTop - targetProg) <= 1.5);
+          if (isProgrammaticEcho) {
+            if (targetProg !== null && Math.abs(nextTop - targetProg) <= 1.5) {
+              programmaticTargetScrollRef.current = null;
+            }
+          } else {
+            programmaticTargetScrollRef.current = null;
             sessionZoomAnchorRef.current = null;
           }
           const maxScroll = Math.max(
@@ -615,7 +679,7 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
           e.preventDefault();
           setEmptyMenuPoint({ x: e.clientX, y: e.clientY });
         }}
-        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden charkle-scroll px-4 relative"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden charkle-scroll charkle-scroll-stable px-4 relative"
       >
         <div
           ref={contentRef}
@@ -624,6 +688,7 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
         >
           {visibleItems.map((item) => {
             const isAnchor = zoomAnchorId === item.asset.id;
+            const isBeingResized = resizingAssetCardId === item.asset.id;
             return (
               <AssetCard
                 key={item.asset.id}
@@ -633,9 +698,11 @@ export const VerticalMasonryView: React.FC<VerticalMasonryViewProps> = ({
                 orderedIds={orderedIds}
                 width={item.width}
                 height={item.height}
+                colSpan={item.colSpan}
+                isBeingResized={isBeingResized}
                 x={Math.round(item.x)}
                 y={Math.round(item.y)}
-                zIndex={isAnchor ? 20 : 1}
+                zIndex={isBeingResized ? 25 : isAnchor ? 20 : 1}
                 onHoverChange={handleHoverChange}
                 cardRefCallback={handleCardRef}
               />

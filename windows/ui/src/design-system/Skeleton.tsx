@@ -59,7 +59,7 @@ export const BoardLoadingSkeleton: React.FC = () => (
   <div
     aria-busy="true"
     aria-label="正在加载情绪板"
-    className="flex-1 min-h-0 flex items-center justify-center p-9 bg-[var(--bg-gallery)]"
+    className="flex-1 min-h-0 flex items-center justify-center p-9 bg-transparent"
   >
     <div className="flex items-start gap-4">
       <div className="flex flex-col gap-4">

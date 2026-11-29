@@ -4,8 +4,10 @@ import { App } from '../App';
 import { InMemoryMockTransport, setTransport } from '../api/transport';
 import {
   applyAccentToDocument,
+  applyWorkspaceTintToDocument,
   contrastRatio,
   deriveFluentAccentPalette,
+  deriveWorkspaceTintPalette,
   relativeLuminance,
 } from '../design-system';
 import {
@@ -92,6 +94,7 @@ function resetAllStores() {
   useCoordinatorStore.setState({
     themeMode: 'light',
     accentSource: 'studio',
+    workspaceTintSource: 'backdrop',
     surfaceState: null,
     sidebarOpen: true,
     sidebarCollapsed: false,
@@ -163,6 +166,7 @@ describe('Fluent 2 Desktop Redesign Architecture & Regressions', () => {
     localStorage.clear();
     document.documentElement.removeAttribute('data-backdrop');
     document.documentElement.removeAttribute('data-accent-source');
+    document.documentElement.removeAttribute('data-workspace-tint');
     document.documentElement.removeAttribute('data-theme');
     document.documentElement.classList.remove('dark');
     for (const prop of [
@@ -172,6 +176,22 @@ describe('Fluent 2 Desktop Redesign Architecture & Regressions', () => {
       '--accent-soft',
       '--accent-ring',
       '--accent-text',
+      '--win-workspace-rail',
+      '--win-workspace-top',
+      '--win-workspace-canvas',
+      '--win-workspace-inspector',
+      '--win-workspace-mica-rail',
+      '--win-workspace-mica-top',
+      '--win-workspace-mica-canvas',
+      '--win-workspace-mica-inspector',
+      '--win-workspace-nav-selected',
+      '--win-workspace-search',
+      '--win-workspace-search-hover',
+      '--win-workspace-card',
+      '--win-workspace-card-solid',
+      '--win-workspace-field',
+      '--win-acrylic-header-bg',
+      '--win-acrylic-bar-bg',
     ]) {
       document.documentElement.style.removeProperty(prop);
     }
@@ -202,6 +222,13 @@ describe('Fluent 2 Desktop Redesign Architecture & Regressions', () => {
     expect(sidebar.contains(searchInputs[0])).toBe(false);
     expect(titlebar.contains(searchInputs[0])).toBe(true);
     expect(galleryStage.contains(searchInputs[0])).toBe(false);
+    const searchShell = searchInputs[0].closest<HTMLElement>('.win-workspace-search');
+    expect(searchShell).not.toBeNull();
+    expect(searchShell!.className).toContain('rounded-[var(--win-radius-search)]');
+    expect(searchShell!.className).not.toContain('rounded-full');
+    const jumpTrigger = within(titlebar).getByRole('button', { name: '打开命令面板' });
+    expect(jumpTrigger.className).toContain('rounded-[var(--win-radius-control)]');
+    expect(jumpTrigger.className).not.toContain('rounded-full');
 
     // Exactly 1 Inspector toggle button, housed inside the slim right-column Titlebar only
     const inspectorToggles = screen.getAllByRole('button', { name: /^(隐藏|显示)检查器$/ });
@@ -387,6 +414,124 @@ describe('Fluent 2 Desktop Redesign Architecture & Regressions', () => {
   });
 
   // -------------------------------------------------------------------------
+  // 3b. Automatic Desktop Background Sampling & Unified Left/Center/Inspector Mica Surfaces
+  // -------------------------------------------------------------------------
+
+  it('auto-samples desktop background colors with WCAG >= 7:1 primary ink contrast, reacts live, and unifies Sidebar/Center/Inspector Mica surfaces', async () => {
+    // 1. Monochrome / missing sources stay cleanly neutral
+    expect(deriveWorkspaceTintPalette(null, true).sourceHex).toBeNull();
+    expect(deriveWorkspaceTintPalette('#808080', true).sourceHex).toBeNull();
+    expect(deriveWorkspaceTintPalette('#000000', false).sourceHex).toBeNull();
+
+    // 2. Arbitrary colorful wallpapers preserve >= 7:1 primary text contrast in both Light and Dark
+    const darkInkLum = relativeLuminance(0xf5, 0xf6, 0xf8);
+    const lightInkLum = relativeLuminance(0x1b, 0x1b, 0x1b);
+    for (const hex of ['#FF0000', '#00FF00', '#0000FF', '#FFF200', '#FF00FF', '#00FFFF', '#D97A3B', '#2E6E6B']) {
+      for (const isDark of [false, true]) {
+        const palette = deriveWorkspaceTintPalette(hex, isDark);
+        expect(palette.sourceHex).toBe(hex);
+        const inkLum = isDark ? darkInkLum : lightInkLum;
+        for (const surfaceHex of [palette.rail, palette.top, palette.canvas, palette.inspector]) {
+          const [sr, sg, sb] = parseHexToRgb(surfaceHex);
+          expect(
+            contrastRatio(inkLum, relativeLuminance(sr, sg, sb)),
+            `contrast for ${hex} (isDark=${isDark}) surface ${surfaceHex}`,
+          ).toBeGreaterThanOrEqual(7.0);
+        }
+        // Center and Inspector both carry translucent Mica calibration matching the left rail
+        expect(palette.micaRail).toMatch(/\/\s*\d+%\)$/);
+        expect(palette.micaCanvas).toMatch(/\/\s*\d+%\)$/);
+        expect(palette.micaInspector).toMatch(/\/\s*\d+%\)$/);
+      }
+    }
+
+    // 3. Mount <App /> in Dark mode and verify single-layer Mica surfaces across Left, Center & Detail
+    useCoordinatorStore.setState({ themeMode: 'dark' });
+    mock.mockDesktopBackdropHex = '#D97A3B';
+    render(<App />);
+
+    await waitFor(() => {
+      expect(useCoordinatorStore.getState().surfaceState?.desktopBackdropHex).toBe('#D97A3B');
+    });
+
+    const expectedWarmDark = deriveWorkspaceTintPalette('#D97A3B', true);
+    expect(document.documentElement.dataset.workspaceTint).toBe('backdrop');
+    expect(document.documentElement.style.getPropertyValue('--win-workspace-rail')).toBe(expectedWarmDark.rail);
+    expect(document.documentElement.style.getPropertyValue('--win-workspace-canvas')).toBe(expectedWarmDark.canvas);
+    expect(document.documentElement.style.getPropertyValue('--win-workspace-inspector')).toBe(expectedWarmDark.inspector);
+    expect(document.documentElement.style.getPropertyValue('--win-workspace-mica-canvas')).toBe(expectedWarmDark.micaCanvas);
+    expect(document.documentElement.style.getPropertyValue('--win-workspace-mica-inspector')).toBe(expectedWarmDark.micaInspector);
+
+    // Single-layer surface classes: Left sidebar, Topbar, Bottom status bar, Center gallery, and Right inspector
+    const sidebar = screen.getByRole('complementary', { name: '主导航侧边栏' });
+    const titlebar = document.querySelector<HTMLElement>('header.charkle-mica-titlebar')!;
+    const statusBar = screen.getByRole('contentinfo', { name: '工作区状态栏' });
+    const galleryStage = screen.getByTestId('gallery-stage');
+    const inspector = screen.getByTestId('inspector-view');
+
+    expect(sidebar.className).toContain('charkle-sidebar-surface');
+    expect(titlebar.className).toContain('charkle-mica-chrome');
+    expect(statusBar.className).toContain('charkle-workspace-status');
+    expect(galleryStage.className).toContain('charkle-canvas-surface');
+    expect(inspector.className).toContain('charkle-inspector-surface');
+    // Zero double-alpha wrapper: outer gallery column must NOT also carry .charkle-mica-chrome
+    expect(galleryStage.closest('.charkle-mica-chrome')).toBeNull();
+    expect(inspector.closest('.charkle-mica-chrome')).toBeNull();
+
+    // 4. Live wallpaper change updates all workspace panes immediately
+    act(() => {
+      mock.emitSurfaceState({
+        buildNumber: 26200,
+        backdrop: 'mica',
+        isDark: true,
+        transparencyEnabled: true,
+        animationsEnabled: true,
+        snapLayoutsSupported: true,
+        systemAccentHex: '#0078D4',
+        desktopBackdropHex: '#2B8A6E',
+      });
+    });
+
+    const expectedForestDark = deriveWorkspaceTintPalette('#2B8A6E', true);
+    await waitFor(() => {
+      expect(document.documentElement.style.getPropertyValue('--win-workspace-canvas')).toBe(
+        expectedForestDark.canvas,
+      );
+      expect(document.documentElement.style.getPropertyValue('--win-workspace-inspector')).toBe(
+        expectedForestDark.inspector,
+      );
+    });
+
+    // 5. Quick Look hosted Inspector keeps opaque wallpaper-tinted backdrop (never bleeds gallery behind)
+    const firstId = useLibraryStore.getState().assets[0]?.id;
+    expect(firstId).toBeTruthy();
+    act(() => {
+      useCoordinatorStore.getState().openQuickLook(firstId!);
+    });
+    const qlInspector = await screen.findByTestId('quicklook-inspector-view');
+    expect(qlInspector.className).toContain('bg-[var(--win-workspace-inspector)]');
+    expect(qlInspector.className).not.toContain('charkle-inspector-surface');
+    act(() => {
+      useCoordinatorStore.getState().closeQuickLook();
+    });
+
+    // 6. Settings toggle switches between automatic desktop backdrop tint and neutral frosted Mica
+    fireEvent.click(screen.getByRole('button', { name: '打开设置中心' }));
+    const tintSection = await screen.findByTestId('settings-backdrop-tint-controls');
+    expect(within(tintSection).getByTestId('settings-backdrop-tint-swatch').textContent).toContain('#2B8A6E');
+    const tintSwitch = within(tintSection).getByRole('switch', { name: '跟随桌面背景自动取色' });
+    expect(tintSwitch).toHaveAttribute('aria-checked', 'true');
+
+    fireEvent.click(tintSwitch);
+    expect(useCoordinatorStore.getState().workspaceTintSource).toBe('neutral');
+    expect(localStorage.getItem('charkle.win.workspaceTintSource')).toBe('neutral');
+    expect(document.documentElement.dataset.workspaceTint).toBe('neutral');
+    expect(within(tintSection).getByTestId('settings-backdrop-tint-swatch').textContent).toContain('中性');
+    const neutralDark = applyWorkspaceTintToDocument('neutral', '#2B8A6E', '#0078D4', true);
+    expect(document.documentElement.style.getPropertyValue('--win-workspace-canvas')).toBe(neutralDark.canvas);
+  });
+
+  // -------------------------------------------------------------------------
   // 4. Quick Look FLIP Origin Rect Capture from [data-asset-card-id]
   // -------------------------------------------------------------------------
 
@@ -470,7 +615,15 @@ describe('Fluent 2 Desktop Redesign Architecture & Regressions', () => {
     for (const cls of ['.win-acrylic', '.win-acrylic-header', '.win-acrylic-dark']) {
       expect(rtmMatch![0]).toContain(cls);
     }
+    expect(rtmMatch![0]).toContain('.charkle-canvas-surface');
+    expect(rtmMatch![0]).toContain('.charkle-inspector-surface');
+    expect(rtmMatch![0]).toContain('.charkle-workspace-status');
     expect((rtmMatch![0].match(/backdrop-filter:\s*none/g) ?? []).length).toBeGreaterThanOrEqual(3);
+
+    // Zero hardcoded fixed dark teal hexes in tokens.css (all tinting comes from live desktop backdrop)
+    for (const fixedTeal of ['#102322', '#142C2B', '#274441', '#2E4F4B']) {
+      expect(strippedCss.toUpperCase()).not.toContain(fixedTeal);
+    }
 
     for (const cls of ['.win-acrylic', '.win-acrylic-header', '.win-acrylic-dark']) {
       const escaped = cls.replace('.', '\\.');

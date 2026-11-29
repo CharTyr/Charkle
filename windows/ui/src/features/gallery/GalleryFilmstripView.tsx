@@ -54,6 +54,11 @@ import { Model3DViewer } from '../quicklook/Model3DViewer';
 import { PdfDocumentViewer } from '../quicklook/PdfDocumentViewer';
 import { SocialPostViewer } from '../quicklook/SocialPostViewer';
 import { FolderMoveMenu } from '../sidebar/FolderMoveMenu';
+import {
+  isAlphaCapableMediaAsset,
+  isInlineDocumentCardAsset,
+  resolveDocumentFormatVisual,
+} from './documentCardPreview';
 
 export interface GalleryFilmstripViewProps {
   assets: AssetRecord[];
@@ -94,6 +99,30 @@ const FilmstripThumbVisual: React.FC<{ item: AssetRecord; src: string }> = ({ it
     );
   }
 
+  if (isInlineDocumentCardAsset(item)) {
+    const docStyle = resolveDocumentFormatVisual(item);
+    return (
+      <div className="charkle-doc-card w-full h-full flex flex-col overflow-hidden text-left">
+        <div
+          aria-hidden="true"
+          className="h-[2.5px] w-full shrink-0"
+          style={{ backgroundColor: docStyle.accentColor }}
+        />
+        <div className="flex-1 min-h-0 px-1.5 py-1 flex flex-col justify-between">
+          <span
+            className="text-[8px] font-bold charkle-mono leading-none truncate"
+            style={{ color: docStyle.accentColor }}
+          >
+            {docStyle.ext}
+          </span>
+          <span className="text-[9px] font-medium text-[var(--text-primary)] line-clamp-2 leading-tight">
+            {item.title}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
   if (failed) {
     const platform = item.richMetadata?.socialPost?.platform;
     const isXhs = platform === 'xiaohongshu';
@@ -117,15 +146,18 @@ const FilmstripThumbVisual: React.FC<{ item: AssetRecord; src: string }> = ({ it
     );
   }
 
+  const alphaStage = isAlphaCapableMediaAsset(item);
   return (
-    <img
-      src={src}
-      alt={item.title}
-      loading="lazy"
-      draggable={false}
-      onError={() => setFailed(true)}
-      className="w-full h-full object-cover"
-    />
+    <div className={['w-full h-full relative', alphaStage ? 'charkle-alpha-stage' : ''].join(' ')}>
+      <img
+        src={src}
+        alt={item.title}
+        loading="lazy"
+        draggable={false}
+        onError={() => setFailed(true)}
+        className="block w-full h-full object-cover"
+      />
+    </div>
   );
 };
 
@@ -958,7 +990,7 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
   return (
     <div
       data-testid="gallery-filmstrip-view"
-      className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-gallery)]"
+      className="flex-1 min-h-0 flex flex-col overflow-hidden bg-transparent"
     >
       {/* Full-Height Interactive Preview Stage (artwork glides cleanly behind floating top glass pills to y = 0) */}
       <div
@@ -1284,7 +1316,7 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
                     ? 'ring-2 ring-[var(--accent)] opacity-100'
                     : isSelected
                       ? 'ring-[1.5px] ring-[var(--accent)]/65 opacity-95'
-                      : 'opacity-70 hover:opacity-100 ring-1 ring-[var(--win-stroke-card)]',
+                      : 'opacity-75 hover:opacity-100 ring-1 ring-[var(--win-card-frame-stroke)]',
                 ].join(' ')}
               >
                 <FilmstripThumbVisual

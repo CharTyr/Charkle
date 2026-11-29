@@ -24,6 +24,57 @@ pub enum DocumentTextFormat {
 }
 
 impl DocumentTextFormat {
+    pub fn is_embedded_text_format(self) -> bool {
+        matches!(
+            self,
+            Self::Plain | Self::Word | Self::Spreadsheet | Self::Presentation | Self::OpenDocument
+        )
+    }
+
+    /// Cleans raw extracted document text into compact, paragraph-preserving excerpt lines
+    /// suitable for gallery cards and cross-platform `richMetadata.textExcerpt`.
+    pub fn normalize_excerpt_text(raw: &str, max_chars: usize) -> String {
+        if max_chars == 0 {
+            return String::new();
+        }
+        let mut out = String::new();
+        let mut char_count = 0usize;
+        for raw_line in raw.replace('\r', "\n").lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                if char_count + 1 >= max_chars {
+                    break;
+                }
+                out.push('\n');
+                char_count += 1;
+            }
+            let mut prev_space = false;
+            for ch in trimmed.chars() {
+                if char_count >= max_chars {
+                    break;
+                }
+                let normalized = if ch == '\t' { ' ' } else { ch };
+                if normalized == ' ' {
+                    if prev_space {
+                        continue;
+                    }
+                    prev_space = true;
+                } else {
+                    prev_space = false;
+                }
+                out.push(normalized);
+                char_count += 1;
+            }
+            if char_count >= max_chars {
+                break;
+            }
+        }
+        out.trim().to_string()
+    }
+
     pub fn for_asset(asset: &AssetRecord) -> Option<Self> {
         if asset.media_kind != MediaKind::Document {
             return None;

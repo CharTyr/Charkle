@@ -3,9 +3,23 @@ import { getTransport } from '../api/transport';
 import {
   applyAccentToDocument,
   applyThemeToDocument,
+  applyWorkspaceTintToDocument,
   resolveEffectiveTheme,
   type ThemeMode,
 } from '../design-system/theme';
+import {
+  DEFAULT_INSPECTOR_CARD_ORDER,
+  DEFAULT_INSPECTOR_EXPANDED_GROUPS,
+  DEFAULT_INSPECTOR_GROUP_ORDER,
+  persistInspectorExpandedGroups,
+  persistInspectorGroupOrder,
+  persistInspectorOpen,
+  readStoredInspectorExpandedGroups,
+  readStoredInspectorGroupOrder,
+  readStoredInspectorOpen,
+  type InspectorCardId,
+  type InspectorGroupId,
+} from './inspectorCategories';
 import {
   DEFAULT_INSPECTOR_WIDTH,
   DEFAULT_SIDEBAR_WIDTH,
@@ -14,6 +28,24 @@ import {
   clampInspectorWidth,
   clampSidebarWidth,
 } from './sidebarResize';
+import {
+  DEFAULT_SIDEBAR_SECTION_ORDER,
+  normalizeSidebarSectionOrder,
+  persistSidebarSectionOrder,
+  readStoredSidebarSectionOrder,
+  reorderSidebarSectionList,
+  type SidebarSectionId,
+} from './sidebarSections';
+import {
+  DEFAULT_GALLERY_LAYOUT_METRICS,
+  clampCardColSpan,
+  clampCardHeightUnits,
+  loadStoredCardFrameOverrides,
+  persistCardFrameOverrides,
+  type AssetCardFrameOverride,
+  type AssetCardFrameOverridesMap,
+  type GalleryLayoutMetrics,
+} from '../features/gallery/cardFrameOverrides';
 import {
   createDefaultQuickLookPreviewPreferences,
   loadQuickLookPreviewPreferences,
@@ -31,6 +63,7 @@ import {
   type SidebarDestination,
   type VideoDownloadStoragePolicy,
   type WindowSurfaceState,
+  type WorkspaceTintSource,
 } from '../types/domain';
 
 export interface ToastItem {
@@ -49,32 +82,18 @@ export interface QuickLookOriginRect {
   height: number;
 }
 
+/** @deprecated Top Info/Similar tabs are unified into Inspector major categories. */
 export type InspectorTab = 'info' | 'similar';
 
 export type MoodboardGeneratorEntry = 'prompt' | 'seedAssets' | 'palette' | 'selection';
 
-export type InspectorCardId =
-  | 'previewIdentity'
-  | 'quickActions'
-  | 'colorsAndTags'
-  | 'notesAndOCR'
-  | 'aiGeneration'
-  | 'photoExif'
-  | 'mediaSpecs'
-  | 'githubRepo'
-  | 'socialMediaExtract';
-
-export const DEFAULT_INSPECTOR_CARD_ORDER: InspectorCardId[] = [
-  'previewIdentity',
-  'quickActions',
-  'colorsAndTags',
-  'notesAndOCR',
-  'aiGeneration',
-  'photoExif',
-  'mediaSpecs',
-  'githubRepo',
-  'socialMediaExtract',
-];
+export {
+  DEFAULT_INSPECTOR_CARD_ORDER,
+  DEFAULT_SIDEBAR_SECTION_ORDER,
+  type InspectorCardId,
+  type InspectorGroupId,
+  type SidebarSectionId,
+};
 
 export type SettingsTab = SettingsTabId;
 
@@ -96,6 +115,7 @@ export interface VideoClipSeekRequest {
 
 const THEME_STORAGE_KEY = 'charkle.win.theme';
 const ACCENT_SOURCE_STORAGE_KEY = 'charkle.win.accentSource';
+const WORKSPACE_TINT_SOURCE_STORAGE_KEY = 'charkle.win.workspaceTintSource';
 const LAYOUT_STORAGE_KEY = 'charkle.win.layout';
 const SCALE_STORAGE_KEY = 'charkle.win.cardScale';
 const ONBOARDING_DONE_KEY = 'charkle.win.onboardingDone.v2';
@@ -189,6 +209,12 @@ function readStoredAccentSource(): AccentSource {
   return raw === 'windows' ? 'windows' : 'studio';
 }
 
+function readStoredWorkspaceTintSource(): WorkspaceTintSource {
+  if (typeof localStorage === 'undefined') return 'backdrop';
+  const raw = localStorage.getItem(WORKSPACE_TINT_SOURCE_STORAGE_KEY);
+  return raw === 'neutral' ? 'neutral' : 'backdrop';
+}
+
 function readStoredLayout(): GalleryLayoutMode {
   if (typeof localStorage === 'undefined') return 'verticalMasonry';
   const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
@@ -250,20 +276,27 @@ function persistInspectorWidth(width: number): void {
 export interface CoordinatorState {
   themeMode: ThemeMode;
   accentSource: AccentSource;
+  workspaceTintSource: WorkspaceTintSource;
   surfaceState: WindowSurfaceState | null;
   windowMaximized: boolean;
   sidebarOpen: boolean;
   sidebarCollapsed: boolean;
   sidebarWidth: number;
+  sidebarSectionOrder: SidebarSectionId[];
   searchFocusNonce: number;
   inspectorOpen: boolean;
   inspectorWidth: number;
   inspectorTab: InspectorTab;
   isResizingPane: 'sidebar' | 'inspector' | null;
   inspectorCardOrder: InspectorCardId[];
+  inspectorGroupOrder: InspectorGroupId[];
+  inspectorExpandedGroups: InspectorGroupId[];
   visualFilterBarOpen: boolean;
   layoutMode: GalleryLayoutMode;
   cardScale: number;
+  assetCardFrameOverrides: AssetCardFrameOverridesMap;
+  galleryLayoutMetrics: GalleryLayoutMetrics;
+  resizingAssetCardId: string | null;
   destination: SidebarDestination;
   selectedAssetIds: string[];
   lastSelectedAssetId: string | null;
@@ -292,6 +325,7 @@ export interface CoordinatorState {
 
   setThemeMode: (mode: ThemeMode) => Promise<void>;
   setAccentSource: (source: AccentSource) => void;
+  setWorkspaceTintSource: (source: WorkspaceTintSource) => void;
   applySurfaceState: (surface: WindowSurfaceState) => void;
   syncWindowChrome: () => Promise<void>;
   setSidebarOpen: (open: boolean) => void;
@@ -301,6 +335,16 @@ export interface CoordinatorState {
   setSidebarWidth: (width: number) => void;
   commitSidebarWidth: (width?: number) => void;
   resetSidebarWidth: () => void;
+  setSidebarSectionOrder: (order: readonly SidebarSectionId[]) => void;
+  moveSidebarSection: (dragged: SidebarSectionId, target: SidebarSectionId) => void;
+  moveSidebarSectionToTop: (id: SidebarSectionId) => void;
+  moveSidebarSectionToBottom: (id: SidebarSectionId) => void;
+  stepSidebarSection: (
+    id: SidebarSectionId,
+    delta: number,
+    visibleIds: readonly SidebarSectionId[],
+  ) => void;
+  resetSidebarSectionOrder: () => void;
   requestSearchFocus: () => void;
   setInspectorOpen: (open: boolean) => void;
   toggleInspector: () => void;
@@ -310,6 +354,16 @@ export interface CoordinatorState {
   setResizingPane: (pane: 'sidebar' | 'inspector' | null) => void;
   setWindowMaximized: (maximized: boolean) => void;
   setInspectorTab: (tab: InspectorTab) => void;
+  setInspectorGroupExpanded: (id: InspectorGroupId, expanded: boolean) => void;
+  toggleInspectorGroup: (id: InspectorGroupId) => void;
+  setAllInspectorGroupsExpanded: (expanded: boolean) => void;
+  resetInspectorExpandedGroups: () => void;
+  moveInspectorGroup: (dragged: InspectorGroupId, target: InspectorGroupId) => void;
+  moveInspectorGroupToTop: (id: InspectorGroupId) => void;
+  moveInspectorGroupToBottom: (id: InspectorGroupId) => void;
+  stepInspectorGroup: (id: InspectorGroupId, delta: number, visibleIds: InspectorGroupId[]) => void;
+  resetInspectorGroupOrder: () => void;
+  resetInspectorGroupLayout: () => void;
   moveInspectorCard: (dragged: InspectorCardId, target: InspectorCardId) => void;
   moveInspectorCardToTop: (id: InspectorCardId) => void;
   moveInspectorCardToBottom: (id: InspectorCardId) => void;
@@ -319,6 +373,12 @@ export interface CoordinatorState {
   toggleVisualFilterBar: () => void;
   setLayoutMode: (mode: GalleryLayoutMode) => void;
   setCardScale: (scale: number) => void;
+  setAssetCardFrameOverride: (assetId: string, override: AssetCardFrameOverride) => void;
+  commitAssetCardFrameOverride: (assetId: string, override?: AssetCardFrameOverride) => void;
+  resetAssetCardFrameOverride: (assetId: string) => void;
+  resetAllAssetCardFrameOverrides: () => void;
+  setGalleryLayoutMetrics: (metrics: GalleryLayoutMetrics) => void;
+  setResizingAssetCardId: (assetId: string | null) => void;
   setDestination: (
     dest: SidebarDestination,
     opts?: { preserveSelection?: boolean; preserveSearch?: boolean },
@@ -371,20 +431,27 @@ let onboardingRunSeq = 0;
 export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
   themeMode: readStoredTheme(),
   accentSource: readStoredAccentSource(),
+  workspaceTintSource: readStoredWorkspaceTintSource(),
   surfaceState: null,
   windowMaximized: false,
   sidebarOpen: true,
   sidebarCollapsed: readStoredSidebarCollapsed(),
   sidebarWidth: readStoredSidebarWidth(),
+  sidebarSectionOrder: readStoredSidebarSectionOrder(),
   searchFocusNonce: 0,
-  inspectorOpen: true,
+  inspectorOpen: readStoredInspectorOpen(),
   inspectorWidth: readStoredInspectorWidth(),
   inspectorTab: 'info',
   isResizingPane: null,
   inspectorCardOrder: readStoredInspectorCardOrder(),
+  inspectorGroupOrder: readStoredInspectorGroupOrder(),
+  inspectorExpandedGroups: readStoredInspectorExpandedGroups(),
   visualFilterBarOpen: false,
   layoutMode: readStoredLayout(),
   cardScale: readStoredScale(),
+  assetCardFrameOverrides: loadStoredCardFrameOverrides(),
+  galleryLayoutMetrics: DEFAULT_GALLERY_LAYOUT_METRICS,
+  resizingAssetCardId: null,
   destination: { type: 'allItems' },
   selectedAssetIds: [],
   lastSelectedAssetId: null,
@@ -418,7 +485,14 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
     }
     const effective = applyThemeToDocument(mode);
     const isDark = effective === 'dark';
-    applyAccentToDocument(get().accentSource, get().surfaceState?.systemAccentHex, isDark);
+    const currentSurface = get().surfaceState;
+    applyAccentToDocument(get().accentSource, currentSurface?.systemAccentHex, isDark);
+    applyWorkspaceTintToDocument(
+      get().workspaceTintSource,
+      currentSurface?.desktopBackdropHex,
+      currentSurface?.systemAccentHex,
+      isDark,
+    );
     try {
       const surface = await getTransport().setWindowTheme(isDark);
       set({ surfaceState: surface });
@@ -429,11 +503,24 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
           : 'disabled';
       }
       applyAccentToDocument(get().accentSource, surface.systemAccentHex, isDark);
+      applyWorkspaceTintToDocument(
+        get().workspaceTintSource,
+        surface.desktopBackdropHex,
+        surface.systemAccentHex,
+        isDark,
+      );
     } catch {
       if (typeof document !== 'undefined') {
         document.documentElement.dataset.backdrop = 'solidFallback';
       }
-      applyAccentToDocument(get().accentSource, get().surfaceState?.systemAccentHex, isDark);
+      const fallbackSurface = get().surfaceState;
+      applyAccentToDocument(get().accentSource, fallbackSurface?.systemAccentHex, isDark);
+      applyWorkspaceTintToDocument(
+        get().workspaceTintSource,
+        fallbackSurface?.desktopBackdropHex,
+        fallbackSurface?.systemAccentHex,
+        isDark,
+      );
     }
   },
 
@@ -449,6 +536,25 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
         ? (surface?.isDark ?? resolveEffectiveTheme(mode) === 'dark')
         : mode === 'dark';
     applyAccentToDocument(source, surface?.systemAccentHex, isDark);
+  },
+
+  setWorkspaceTintSource(source) {
+    set({ workspaceTintSource: source });
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(WORKSPACE_TINT_SOURCE_STORAGE_KEY, source);
+    }
+    const mode = get().themeMode;
+    const surface = get().surfaceState;
+    const isDark =
+      mode === 'system'
+        ? (surface?.isDark ?? resolveEffectiveTheme(mode) === 'dark')
+        : mode === 'dark';
+    applyWorkspaceTintToDocument(
+      source,
+      surface?.desktopBackdropHex,
+      surface?.systemAccentHex,
+      isDark,
+    );
   },
 
   applySurfaceState(surface) {
@@ -469,13 +575,26 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
       }
     }
     applyAccentToDocument(get().accentSource, surface.systemAccentHex, isDark);
+    applyWorkspaceTintToDocument(
+      get().workspaceTintSource,
+      surface.desktopBackdropHex,
+      surface.systemAccentHex,
+      isDark,
+    );
   },
 
   async syncWindowChrome() {
     const mode = get().themeMode;
     const effective = applyThemeToDocument(mode);
     const isDark = effective === 'dark';
-    applyAccentToDocument(get().accentSource, get().surfaceState?.systemAccentHex, isDark);
+    const currentSurface = get().surfaceState;
+    applyAccentToDocument(get().accentSource, currentSurface?.systemAccentHex, isDark);
+    applyWorkspaceTintToDocument(
+      get().workspaceTintSource,
+      currentSurface?.desktopBackdropHex,
+      currentSurface?.systemAccentHex,
+      isDark,
+    );
     try {
       const surface = await getTransport().setWindowTheme(isDark);
       set({ surfaceState: surface });
@@ -486,11 +605,24 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
           : 'disabled';
       }
       applyAccentToDocument(get().accentSource, surface.systemAccentHex, isDark);
+      applyWorkspaceTintToDocument(
+        get().workspaceTintSource,
+        surface.desktopBackdropHex,
+        surface.systemAccentHex,
+        isDark,
+      );
     } catch {
       if (typeof document !== 'undefined') {
         document.documentElement.dataset.backdrop = 'solidFallback';
       }
-      applyAccentToDocument(get().accentSource, get().surfaceState?.systemAccentHex, isDark);
+      const fallbackSurface = get().surfaceState;
+      applyAccentToDocument(get().accentSource, fallbackSurface?.systemAccentHex, isDark);
+      applyWorkspaceTintToDocument(
+        get().workspaceTintSource,
+        fallbackSurface?.desktopBackdropHex,
+        fallbackSurface?.systemAccentHex,
+        isDark,
+      );
     }
   },
 
@@ -529,16 +661,71 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
     persistSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
   },
 
+  setSidebarSectionOrder(order) {
+    const normalized = normalizeSidebarSectionOrder(order);
+    persistSidebarSectionOrder(normalized);
+    set({ sidebarSectionOrder: normalized });
+  },
+
+  moveSidebarSection(dragged, target) {
+    if (dragged === target) return;
+    const current = get().sidebarSectionOrder;
+    const next = reorderSidebarSectionList(current, dragged, target);
+    if (next.every((id, idx) => id === current[idx])) return;
+    persistSidebarSectionOrder(next);
+    set({ sidebarSectionOrder: next });
+  },
+
+  moveSidebarSectionToTop(id) {
+    const current = get().sidebarSectionOrder;
+    const idx = current.indexOf(id);
+    if (idx <= 0) return;
+    const next = [...current];
+    const [item] = next.splice(idx, 1);
+    next.unshift(item);
+    persistSidebarSectionOrder(next);
+    set({ sidebarSectionOrder: next });
+  },
+
+  moveSidebarSectionToBottom(id) {
+    const current = get().sidebarSectionOrder;
+    const idx = current.indexOf(id);
+    if (idx === -1 || idx === current.length - 1) return;
+    const next = [...current];
+    const [item] = next.splice(idx, 1);
+    next.push(item);
+    persistSidebarSectionOrder(next);
+    set({ sidebarSectionOrder: next });
+  },
+
+  stepSidebarSection(id, delta, visibleIds) {
+    if (delta === 0) return;
+    const visIdx = visibleIds.indexOf(id);
+    if (visIdx === -1) return;
+    const targetVisIdx = visIdx + (delta > 0 ? 1 : -1);
+    if (targetVisIdx < 0 || targetVisIdx >= visibleIds.length) return;
+    get().moveSidebarSection(id, visibleIds[targetVisIdx]);
+  },
+
+  resetSidebarSectionOrder() {
+    const next = [...DEFAULT_SIDEBAR_SECTION_ORDER];
+    persistSidebarSectionOrder(next);
+    set({ sidebarSectionOrder: next });
+  },
+
   requestSearchFocus() {
     set((state) => ({ searchFocusNonce: state.searchFocusNonce + 1 }));
   },
 
   setInspectorOpen(open) {
     set({ inspectorOpen: open });
+    persistInspectorOpen(open);
   },
 
   toggleInspector() {
-    set((s) => ({ inspectorOpen: !s.inspectorOpen }));
+    const next = !get().inspectorOpen;
+    set({ inspectorOpen: next });
+    persistInspectorOpen(next);
   },
 
   setInspectorWidth(width) {
@@ -566,6 +753,93 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
 
   setInspectorTab(tab) {
     set({ inspectorTab: tab });
+  },
+
+  setInspectorGroupExpanded(id, expanded) {
+    const current = get().inspectorExpandedGroups;
+    const exists = current.includes(id);
+    if (expanded === exists) return;
+    const next = expanded ? [...current, id] : current.filter((item) => item !== id);
+    persistInspectorExpandedGroups(next);
+    set({ inspectorExpandedGroups: next });
+  },
+
+  toggleInspectorGroup(id) {
+    const expanded = !get().inspectorExpandedGroups.includes(id);
+    get().setInspectorGroupExpanded(id, expanded);
+  },
+
+  setAllInspectorGroupsExpanded(expanded) {
+    const next = expanded ? [...DEFAULT_INSPECTOR_GROUP_ORDER] : [];
+    persistInspectorExpandedGroups(next);
+    set({ inspectorExpandedGroups: next });
+  },
+
+  resetInspectorExpandedGroups() {
+    const next = [...DEFAULT_INSPECTOR_EXPANDED_GROUPS];
+    persistInspectorExpandedGroups(next);
+    set({ inspectorExpandedGroups: next });
+  },
+
+  moveInspectorGroup(dragged, target) {
+    if (dragged === target) return;
+    const current = get().inspectorGroupOrder;
+    const fromIdx = current.indexOf(dragged);
+    const toIdx = current.indexOf(target);
+    if (fromIdx === -1 || toIdx === -1) return;
+    const next = [...current];
+    const [item] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, item);
+    persistInspectorGroupOrder(next);
+    set({ inspectorGroupOrder: next });
+  },
+
+  moveInspectorGroupToTop(id) {
+    const current = get().inspectorGroupOrder;
+    const idx = current.indexOf(id);
+    if (idx <= 0) return;
+    const next = [...current];
+    const [item] = next.splice(idx, 1);
+    next.unshift(item);
+    persistInspectorGroupOrder(next);
+    set({ inspectorGroupOrder: next });
+  },
+
+  moveInspectorGroupToBottom(id) {
+    const current = get().inspectorGroupOrder;
+    const idx = current.indexOf(id);
+    if (idx === -1 || idx === current.length - 1) return;
+    const next = [...current];
+    const [item] = next.splice(idx, 1);
+    next.push(item);
+    persistInspectorGroupOrder(next);
+    set({ inspectorGroupOrder: next });
+  },
+
+  stepInspectorGroup(id, delta, visibleIds) {
+    if (delta === 0) return;
+    const visIdx = visibleIds.indexOf(id);
+    if (visIdx === -1) return;
+    const targetVisIdx = visIdx + (delta > 0 ? 1 : -1);
+    if (targetVisIdx < 0 || targetVisIdx >= visibleIds.length) return;
+    get().moveInspectorGroup(id, visibleIds[targetVisIdx]);
+  },
+
+  resetInspectorGroupOrder() {
+    const next = [...DEFAULT_INSPECTOR_GROUP_ORDER];
+    persistInspectorGroupOrder(next);
+    set({ inspectorGroupOrder: next });
+  },
+
+  resetInspectorGroupLayout() {
+    const nextOrder = [...DEFAULT_INSPECTOR_GROUP_ORDER];
+    const nextExpanded = [...DEFAULT_INSPECTOR_EXPANDED_GROUPS];
+    persistInspectorGroupOrder(nextOrder);
+    persistInspectorExpandedGroups(nextExpanded);
+    set({
+      inspectorGroupOrder: nextOrder,
+      inspectorExpandedGroups: nextExpanded,
+    });
   },
 
   moveInspectorCard(dragged, target) {
@@ -635,10 +909,93 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
 
   setCardScale(scale) {
     const clamped = Math.max(130, Math.min(420, Math.round(scale)));
+    if (get().cardScale === clamped) return;
     set({ cardScale: clamped });
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(SCALE_STORAGE_KEY, String(clamped));
     }
+  },
+
+  setAssetCardFrameOverride(assetId, override) {
+    if (!assetId) return;
+    const normalized: AssetCardFrameOverride = {
+      colSpan: clampCardColSpan(override.colSpan),
+      heightUnits: clampCardHeightUnits(override.heightUnits),
+    };
+    const prev = get().assetCardFrameOverrides[assetId];
+    if (
+      prev &&
+      prev.colSpan === normalized.colSpan &&
+      Math.abs(prev.heightUnits - normalized.heightUnits) < 0.0005
+    ) {
+      return;
+    }
+    set((s) => ({
+      assetCardFrameOverrides: {
+        ...s.assetCardFrameOverrides,
+        [assetId]: normalized,
+      },
+    }));
+  },
+
+  commitAssetCardFrameOverride(assetId, override) {
+    if (!assetId) return;
+    if (override) {
+      const normalized: AssetCardFrameOverride = {
+        colSpan: clampCardColSpan(override.colSpan),
+        heightUnits: clampCardHeightUnits(override.heightUnits),
+      };
+      const next = {
+        ...get().assetCardFrameOverrides,
+        [assetId]: normalized,
+      };
+      set({ assetCardFrameOverrides: next });
+      persistCardFrameOverrides(next);
+      return;
+    }
+    persistCardFrameOverrides(get().assetCardFrameOverrides);
+  },
+
+  resetAssetCardFrameOverride(assetId) {
+    if (!assetId) return;
+    const current = get().assetCardFrameOverrides;
+    if (!(assetId in current)) return;
+    const next = { ...current };
+    delete next[assetId];
+    set({ assetCardFrameOverrides: next });
+    persistCardFrameOverrides(next);
+  },
+
+  resetAllAssetCardFrameOverrides() {
+    if (Object.keys(get().assetCardFrameOverrides).length === 0) return;
+    set({ assetCardFrameOverrides: {} });
+    persistCardFrameOverrides({});
+  },
+
+  setGalleryLayoutMetrics(metrics) {
+    const safeColumnCount = Math.max(1, Math.floor(metrics.columnCount));
+    const safeColumnWidth = Math.max(80, Math.round(metrics.columnWidth));
+    const safeGap = Math.max(4, Math.round(metrics.gap));
+    const prev = get().galleryLayoutMetrics;
+    if (
+      prev.columnCount === safeColumnCount &&
+      Math.abs(prev.columnWidth - safeColumnWidth) < 1 &&
+      prev.gap === safeGap
+    ) {
+      return;
+    }
+    set({
+      galleryLayoutMetrics: {
+        columnCount: safeColumnCount,
+        columnWidth: safeColumnWidth,
+        gap: safeGap,
+      },
+    });
+  },
+
+  setResizingAssetCardId(assetId) {
+    if (get().resizingAssetCardId === assetId) return;
+    set({ resizingAssetCardId: assetId });
   },
 
   setDestination(dest, opts) {

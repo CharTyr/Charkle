@@ -179,9 +179,11 @@ describe('Charkle Windows M3 Drop Shelf, Region Capture, OLE Drag-Out & Desktop 
       expect(screen.queryByTestId('settings-overlay')).not.toBeInTheDocument();
     });
 
-    // Select asset 1 -> click Inspector OCR & Pointer-drag OLE Drag-Out chip
+    // Select asset 1 -> expand 备注与文字 to trigger Inspector OCR & Pointer-drag OLE Drag-Out chip
     const card = document.querySelector('[data-asset-id="20000000-0000-4000-8000-000000000001"]')!;
     fireEvent.click(card);
+
+    fireEvent.click(await screen.findByTestId('inspector-group-toggle-notesAndText'));
 
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /提取文字/ })).toBeInTheDocument();

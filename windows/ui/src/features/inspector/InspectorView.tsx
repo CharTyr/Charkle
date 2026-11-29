@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { Collapsible as BaseCollapsible } from '@base-ui/react/collapsible';
 import {
   AlignBottom16Regular,
   AlignTop16Regular,
@@ -12,7 +13,10 @@ import {
   Bookmark16Regular,
   Camera16Regular,
   Checkmark16Regular,
+  ChevronDoubleDown16Regular,
+  ChevronDoubleUp16Regular,
   ChevronDown12Regular,
+  ChevronRight16Regular,
   ChevronUpDown16Regular,
   Cloud16Regular,
   Code16Regular,
@@ -23,12 +27,11 @@ import {
   Dismiss16Regular,
   DocumentText16Regular,
   Filmstrip16Regular,
-  Flash16Regular,
   Folder16Regular,
   FolderOpen16Regular,
+  Grid16Regular,
   Image16Regular,
   ImageMultiple16Regular,
-  ImageOff20Regular,
   Info16Regular,
   LayerDiagonal16Regular,
   Location16Regular,
@@ -37,12 +40,19 @@ import {
   Open16Regular,
   Options16Regular,
   ScanText16Regular,
-  Share16Regular,
   Sparkle16Regular,
   Star16Filled,
   Star16Regular,
 } from '@fluentui/react-icons';
 import { getTransport, isTauriRuntime } from '../../api/transport';
+import {
+  extractDocumentPreviewSummary,
+  getCachedDocumentExcerpt,
+  isAlphaCapableMediaAsset,
+  isInlineDocumentCardAsset,
+  loadDocumentExcerpt,
+  resolveDocumentFormatVisual,
+} from '../gallery/documentCardPreview';
 import {
   Button,
   CharkleFolderIcon,
@@ -53,7 +63,6 @@ import {
   MenuItem,
   MenuSeparator,
   Popover,
-  SegmentedControl,
   Tooltip,
   computeAmbientTintStyle,
   formatBytes,
@@ -63,9 +72,11 @@ import {
   useResolvedIsDark,
 } from '../../design-system';
 import {
+  INSPECTOR_GROUP_MAP,
   getEffectiveSocialAttachments,
   getFolderDisplayPath,
-  isInspectorCardOrderCustomized,
+  isInspectorExpandedGroupsCustomized,
+  isInspectorGroupOrderCustomized,
   isPlainWebBookmark,
   resolveEnrichEngineStatus,
   useCoordinatorStore,
@@ -73,7 +84,7 @@ import {
   useMoodboardStore,
   useSyncAIStore,
   type InspectorCardId,
-  type InspectorTab,
+  type InspectorGroupId,
 } from '../../stores';
 import {
   documentFormatLabel,
@@ -99,6 +110,20 @@ import {
 import { beginPointerDrag, wasRecentPointerDrag } from '../dnd/PointerDragContext';
 import { FolderMoveMenu } from '../sidebar/FolderMoveMenu';
 import { VideoDownloadModal } from '../video/VideoDownloadModal';
+import { ResizableAssetPreview } from './ResizableAssetPreview';
+import {
+  INSPECTOR_DRAG_THRESHOLD_PX,
+  INSPECTOR_LONG_PRESS_MS,
+  INSPECTOR_PILL_EXIT_MS,
+  INSPECTOR_SETTLE_PULSE_MS,
+  animateInspectorGroupFlip,
+  computeInspectorAutoScrollDelta,
+  computeInspectorRippleMetrics,
+  isReducedMotionPreferred,
+  resolveInspectorDragTarget,
+  type InspectorDragSwapRecord,
+  type InspectorGroupLayoutSlot,
+} from './inspectorGroupReorderMotion';
 
 // ---------------------------------------------------------------------------
 // Formatting & Metadata Helpers (1:1 macOS CoreModels.swift parity)
@@ -264,27 +289,194 @@ const InspectorDragGripDots: React.FC<{ highlighted: boolean }> = ({ highlighted
   </span>
 );
 
-interface ActiveCardDragState {
-  cardId: InspectorCardId;
+interface FloatingGroupDragPillState {
+  groupId: InspectorGroupId;
   title: string;
   icon: React.ReactNode;
-  x: number;
-  y: number;
+  leaving: boolean;
 }
+
+interface InspectorCategoryGroupProps {
+  groupId: InspectorGroupId;
+  title: string;
+  icon: React.ReactNode;
+  expanded: boolean;
+  onExpandedChange: (expanded: boolean) => void;
+  summary?: React.ReactNode;
+  expandedAction?: React.ReactNode;
+  slotRef?: (el: HTMLDivElement | null) => void;
+  isPressingSelf?: boolean;
+  isDraggingSelf?: boolean;
+  isAnyDragging?: boolean;
+  isJustDropped?: boolean;
+  rippleOffsetY?: number;
+  rippleDelayMs?: number;
+  onHeaderClickCapture?: (e: React.MouseEvent<HTMLDivElement>) => void;
+  onStartHeaderDrag?: (
+    e: React.PointerEvent<HTMLDivElement>,
+    groupId: InspectorGroupId,
+    title: string,
+    icon: React.ReactNode,
+  ) => void;
+  onHeaderContextMenu?: (e: React.MouseEvent<HTMLDivElement>, groupId: InspectorGroupId) => void;
+  children: React.ReactNode;
+}
+
+const InspectorCategoryGroup: React.FC<InspectorCategoryGroupProps> = ({
+  groupId,
+  title,
+  icon,
+  expanded,
+  onExpandedChange,
+  summary,
+  expandedAction,
+  slotRef,
+  isPressingSelf = false,
+  isDraggingSelf = false,
+  isAnyDragging = false,
+  isJustDropped = false,
+  rippleOffsetY = 0,
+  rippleDelayMs = 0,
+  onHeaderClickCapture,
+  onStartHeaderDrag,
+  onHeaderContextMenu,
+  children,
+}) => {
+  const [hovered, setHovered] = useState(false);
+  const reorderable = Boolean(onStartHeaderDrag);
+  const rippleStyle =
+    !isDraggingSelf && rippleOffsetY !== 0
+      ? ({
+          transform: `translate3d(0, ${rippleOffsetY}px, 0)`,
+          transitionDelay: `${rippleDelayMs}ms`,
+        } as React.CSSProperties)
+      : undefined;
+
+  return (
+    <div ref={slotRef} data-inspector-group-slot={groupId} className="relative">
+      {isDraggingSelf && (
+        <div
+          aria-hidden="true"
+          data-inspector-drop-indicator="true"
+          className="win-inspector-drop-indicator pointer-events-none absolute -top-[5px] left-2 right-2 z-10 flex items-center"
+        >
+          <span className="h-[5px] w-[5px] rounded-full bg-[var(--accent)] shrink-0" />
+          <span className="h-[2px] flex-1 bg-[var(--accent)] rounded-full" />
+          <span className="h-[5px] w-[5px] rounded-full bg-[var(--accent)] shrink-0" />
+        </div>
+      )}
+
+      <BaseCollapsible.Root
+        open={expanded}
+        onOpenChange={onExpandedChange}
+        render={
+          <section
+            data-inspector-group={groupId}
+            data-expanded={expanded ? 'true' : 'false'}
+            data-pressing={isPressingSelf ? 'true' : undefined}
+            data-dragging-self={isDraggingSelf ? 'true' : undefined}
+            data-just-dropped={isJustDropped ? 'true' : undefined}
+            style={rippleStyle}
+            onMouseEnter={() => setHovered(true)}
+            onMouseLeave={() => setHovered(false)}
+            className={[
+              'win-inspector-group-card rounded-[var(--win-radius-card)] border overflow-hidden',
+              isDraggingSelf
+                ? 'border-dashed border-[var(--accent)]/65 bg-[var(--accent-soft)]/30'
+                : 'border-[var(--win-stroke-card)] charkle-inspector-card',
+            ].join(' ')}
+          />
+        }
+      >
+        <div
+          data-inspector-group-header={groupId}
+          onClickCapture={onHeaderClickCapture}
+          onPointerDown={
+            reorderable && onStartHeaderDrag
+              ? (e) => onStartHeaderDrag(e, groupId, title, icon)
+              : undefined
+          }
+          onContextMenu={
+            onHeaderContextMenu ? (e) => onHeaderContextMenu(e, groupId) : undefined
+          }
+          title={
+            reorderable
+              ? '单击展开或折叠，长按或拖动可调整分类顺序，右键可快速置顶或重置'
+              : '单击展开或折叠'
+          }
+          className={[
+            'flex items-center min-h-[34px] pr-1.5 select-none transition-colors duration-[83ms] ease-[var(--win-ease-out)]',
+            isAnyDragging
+              ? 'cursor-grabbing'
+              : 'hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)]',
+          ].join(' ')}
+        >
+          <BaseCollapsible.Trigger
+            data-testid={`inspector-group-toggle-${groupId}`}
+            className={[
+              'group flex-1 min-w-0 min-h-[34px] pl-2.5 pr-1.5 py-1.5 flex items-center gap-1.5 text-left focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-[-2px]',
+              isAnyDragging ? 'cursor-grabbing' : 'cursor-pointer',
+            ].join(' ')}
+          >
+            <ChevronRight16Regular
+              aria-hidden="true"
+              className={[
+                'w-3 h-3 shrink-0 text-[var(--text-tertiary)] group-hover:text-[var(--text-secondary)]',
+                'transition-transform duration-[167ms] ease-[var(--win-ease-out)] motion-reduce:transition-none',
+                expanded ? 'rotate-90 text-[var(--text-secondary)]' : '',
+              ].join(' ')}
+            />
+            <span className="shrink-0 text-[var(--text-secondary)] inline-flex items-center">
+              {icon}
+            </span>
+            <span className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
+              {title}
+            </span>
+            <span className="flex-1 min-w-[4px]" />
+            {summary && (
+              <span className="shrink-0 flex items-center gap-1 max-w-[138px] min-w-0">
+                {summary}
+              </span>
+            )}
+          </BaseCollapsible.Trigger>
+          {expanded && expandedAction && (
+            <div data-no-card-drag="true" className="shrink-0 flex items-center gap-1 pl-0.5">
+              {expandedAction}
+            </div>
+          )}
+          {reorderable && <InspectorDragGripDots highlighted={hovered || isDraggingSelf || isPressingSelf} />}
+        </div>
+
+        <BaseCollapsible.Panel className="win-collapsible-panel">
+          <div className="px-2.5 pb-2.5 pt-2 border-t border-[var(--win-stroke-divider)] flex flex-col gap-2.5">
+            {children}
+          </div>
+        </BaseCollapsible.Panel>
+      </BaseCollapsible.Root>
+    </div>
+  );
+};
+
+const InspectorSubSectionHeader: React.FC<{
+  title: string;
+  icon?: React.ReactNode;
+  trailing?: React.ReactNode;
+}> = ({ title, icon, trailing }) => (
+  <div className="flex items-center gap-1.5 select-none">
+    {icon && (
+      <span className="shrink-0 text-[var(--text-secondary)] inline-flex items-center">{icon}</span>
+    )}
+    <span className="text-[11px] font-semibold text-[var(--text-secondary)] truncate">{title}</span>
+    <span className="flex-1 min-w-[4px]" />
+    {trailing && <div className="shrink-0 flex items-center gap-1">{trailing}</div>}
+  </div>
+);
 
 interface CardSectionShellProps {
   cardId?: InspectorCardId;
   title: string;
   icon: React.ReactNode;
   trailing?: React.ReactNode;
-  isDraggingSelf?: boolean;
-  onStartHeaderDrag?: (
-    e: React.PointerEvent<HTMLDivElement>,
-    cardId: InspectorCardId,
-    title: string,
-    icon: React.ReactNode,
-  ) => void;
-  onHeaderContextMenu?: (e: React.MouseEvent<HTMLDivElement>, cardId: InspectorCardId) => void;
   children: React.ReactNode;
 }
 
@@ -293,72 +485,144 @@ const InspectorSectionCard: React.FC<CardSectionShellProps> = ({
   title,
   icon,
   trailing,
-  isDraggingSelf = false,
-  onStartHeaderDrag,
-  onHeaderContextMenu,
   children,
-}) => {
-  const [hovered, setHovered] = useState(false);
-  const reorderable = Boolean(cardId && onStartHeaderDrag);
-
-  return (
-    <section
-      data-inspector-card={cardId}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      className={[
-        'py-2.5 px-0.5 flex flex-col gap-2 border-b border-[var(--win-stroke-divider)] last:border-b-0 transition-opacity duration-150',
-        isDraggingSelf
-          ? 'opacity-35 rounded-[var(--win-radius-control)] outline-1 outline-dashed outline-[var(--accent)]/60'
-          : '',
-      ].join(' ')}
-    >
-      <div
-        onPointerDown={
-          reorderable && cardId && onStartHeaderDrag
-            ? (e) => onStartHeaderDrag(e, cardId, title, icon)
-            : undefined
-        }
-        onContextMenu={
-          reorderable && cardId && onHeaderContextMenu
-            ? (e) => onHeaderContextMenu(e, cardId)
-            : undefined
-        }
-        title={
-          reorderable
-            ? '按住标题栏拖拽可自由调整排序 · 右键可快速置顶或恢复默认'
-            : undefined
-        }
-        className={[
-          'flex items-center gap-[5px] select-none',
-          reorderable ? 'cursor-grab active:cursor-grabbing' : '',
-        ].join(' ')}
-      >
-        <span className="shrink-0 text-[var(--text-secondary)] inline-flex items-center">
-          {icon}
-        </span>
-        <span className="text-[11.5px] font-semibold text-[var(--text-primary)]/86 truncate">
-          {title}
-        </span>
-        <span className="flex-1 min-w-[4px]" />
-        {trailing && (
-          <div data-no-card-drag="true" className="shrink-0 flex items-center gap-1">
-            {trailing}
-          </div>
-        )}
-        {reorderable && (
-          <InspectorDragGripDots highlighted={hovered || isDraggingSelf} />
-        )}
-      </div>
-
-      {children}
-    </section>
-  );
-};
+}) => (
+  <section
+    data-inspector-card={cardId}
+    className="charkle-inspector-card rounded-[var(--win-radius-card)] border border-[var(--win-stroke-card)] p-2.5 flex flex-col gap-2"
+  >
+    <div className="flex items-center gap-[5px] select-none">
+      <span className="shrink-0 text-[var(--text-secondary)] inline-flex items-center">{icon}</span>
+      <span className="text-[11.5px] font-semibold text-[var(--text-primary)]/88 truncate">
+        {title}
+      </span>
+      <span className="flex-1 min-w-[4px]" />
+      {trailing && <div className="shrink-0 flex items-center gap-1">{trailing}</div>}
+    </div>
+    {children}
+  </section>
+);
 
 // ---------------------------------------------------------------------------
 // Main Component
 // ---------------------------------------------------------------------------
+
+const InspectorDocumentPreview: React.FC<{ asset: AssetRecord; previewHeight?: number }> = ({
+  asset,
+  previewHeight = 260,
+}) => {
+  const transport = getTransport();
+  const docStyle = resolveDocumentFormatVisual(asset);
+  const directText = asset.richMetadata?.textExcerpt?.trim() || asset.ocrText?.trim() || '';
+  const cacheKey = `${asset.id}:${asset.contentHash}:${asset.updatedAt ?? ''}:${asset.isLocalOriginalCached ? '1' : '0'}`;
+  const [lazyText, setLazyText] = useState<string | null>(() =>
+    directText ? null : (getCachedDocumentExcerpt(cacheKey, transport) ?? null),
+  );
+
+  useEffect(() => {
+    if (directText) {
+      setLazyText(null);
+      return;
+    }
+    const cached = getCachedDocumentExcerpt(cacheKey, transport);
+    if (cached !== undefined) {
+      setLazyText(cached);
+      return;
+    }
+    let cancelled = false;
+    void loadDocumentExcerpt(
+      cacheKey,
+      () => transport.readAssetTextContent(asset.id),
+      transport,
+    ).then((loaded) => {
+      if (!cancelled) setLazyText(loaded);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [directText, cacheKey, asset.id, transport]);
+
+  const resolvedText = directText || lazyText || '';
+  const summary = extractDocumentPreviewSummary(
+    resolvedText,
+    asset.title,
+    Boolean(asset.richMetadata?.isMarkdown),
+  );
+  const maxParagraphs =
+    previewHeight >= 280 ? 5 : previewHeight >= 200 ? 3 : previewHeight >= 125 ? 2 : 1;
+  const paragraphs = summary.paragraphs.slice(0, maxParagraphs);
+  const showArticleHeading = Boolean(summary.articleHeading) && previewHeight >= 96;
+  const fallbackNotes = !resolvedText && asset.notes?.trim() ? asset.notes.trim() : '';
+
+  return (
+    <div
+      data-testid="inspector-document-preview"
+      className="charkle-doc-card w-full h-full flex flex-col overflow-hidden text-left"
+    >
+      <div
+        aria-hidden="true"
+        className="h-[3px] w-full shrink-0"
+        style={{ backgroundColor: docStyle.accentColor }}
+      />
+      <div className="px-3 py-2 bg-[var(--win-doc-header-surface)] border-b border-[var(--win-doc-divider)] flex items-center gap-2 min-w-0 shrink-0">
+        {docStyle.isWord ? (
+          <span
+            aria-hidden="true"
+            className="h-4 w-4 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[10px] font-bold text-white shrink-0"
+            style={{ backgroundColor: docStyle.accentColor }}
+          >
+            W
+          </span>
+        ) : (
+          <DocumentText16Regular
+            aria-hidden="true"
+            className="w-3.5 h-3.5 shrink-0"
+            style={{ color: docStyle.accentColor }}
+          />
+        )}
+        <span className="text-[11.5px] font-semibold text-[var(--text-primary)] truncate flex-1 min-w-0">
+          {asset.title}
+        </span>
+        <span className="px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] border border-[var(--win-doc-page-outline)] text-[9.5px] font-bold charkle-mono text-[var(--text-primary)] shrink-0 leading-none">
+          {docStyle.ext}
+        </span>
+      </div>
+      <div className="relative flex-1 min-h-0 px-3 py-2 overflow-hidden flex flex-col gap-1.5">
+        {showArticleHeading && (
+          <div className="text-[11.5px] font-semibold text-[var(--text-primary)] line-clamp-1 leading-snug shrink-0">
+            {summary.articleHeading}
+          </div>
+        )}
+        {paragraphs.length > 0 ? (
+          <div className="flex flex-col gap-1 min-h-0 overflow-hidden">
+            {paragraphs.map((p, idx) => (
+              <p
+                key={idx}
+                className="text-[11px] text-[var(--text-secondary)] line-clamp-2 leading-[1.55] break-words charkle-prose"
+              >
+                {p}
+              </p>
+            ))}
+          </div>
+        ) : fallbackNotes ? (
+          <p className="text-[11px] text-[var(--text-secondary)] line-clamp-4 leading-[1.55] break-words charkle-prose">
+            {fallbackNotes}
+          </p>
+        ) : (
+          <div className="flex flex-col gap-2 pt-1">
+            <div className="h-[4.5px] rounded-full bg-black/[0.10] dark:bg-white/[0.14] w-11/12" />
+            <div className="h-[4.5px] rounded-full bg-black/[0.08] dark:bg-white/[0.11] w-full" />
+            <div className="h-[4.5px] rounded-full bg-black/[0.06] dark:bg-white/[0.08] w-3/4" />
+          </div>
+        )}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-4 bg-gradient-to-t from-[var(--win-doc-surface)] via-[var(--win-doc-surface)]/80 to-transparent"
+        />
+      </div>
+    </div>
+  );
+};
 
 export interface InspectorViewProps {
   /** When hosted inside Quick Look, pin directly to the active previewed asset. */
@@ -377,14 +641,21 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
 }) => {
   const destination = useCoordinatorStore((s) => s.destination);
   const selectedAssetIds = useCoordinatorStore((s) => s.selectedAssetIds);
-  const inspectorTab = useCoordinatorStore((s) => s.inspectorTab);
-  const setInspectorTab = useCoordinatorStore((s) => s.setInspectorTab);
-  const inspectorCardOrder = useCoordinatorStore((s) => s.inspectorCardOrder);
-  const moveInspectorCard = useCoordinatorStore((s) => s.moveInspectorCard);
-  const moveInspectorCardToTop = useCoordinatorStore((s) => s.moveInspectorCardToTop);
-  const moveInspectorCardToBottom = useCoordinatorStore((s) => s.moveInspectorCardToBottom);
-  const stepInspectorCard = useCoordinatorStore((s) => s.stepInspectorCard);
-  const resetInspectorCardOrder = useCoordinatorStore((s) => s.resetInspectorCardOrder);
+  const inspectorWidth = useCoordinatorStore((s) => s.inspectorWidth);
+  const animationsDisabled = useCoordinatorStore(
+    (s) => s.surfaceState?.animationsEnabled === false,
+  );
+  const inspectorGroupOrder = useCoordinatorStore((s) => s.inspectorGroupOrder);
+  const inspectorExpandedGroups = useCoordinatorStore((s) => s.inspectorExpandedGroups);
+  const setInspectorGroupExpanded = useCoordinatorStore((s) => s.setInspectorGroupExpanded);
+  const setAllInspectorGroupsExpanded = useCoordinatorStore((s) => s.setAllInspectorGroupsExpanded);
+  const resetInspectorExpandedGroups = useCoordinatorStore((s) => s.resetInspectorExpandedGroups);
+  const moveInspectorGroup = useCoordinatorStore((s) => s.moveInspectorGroup);
+  const moveInspectorGroupToTop = useCoordinatorStore((s) => s.moveInspectorGroupToTop);
+  const moveInspectorGroupToBottom = useCoordinatorStore((s) => s.moveInspectorGroupToBottom);
+  const stepInspectorGroup = useCoordinatorStore((s) => s.stepInspectorGroup);
+  const resetInspectorGroupOrder = useCoordinatorStore((s) => s.resetInspectorGroupOrder);
+  const resetInspectorGroupLayout = useCoordinatorStore((s) => s.resetInspectorGroupLayout);
   const setSelection = useCoordinatorStore((s) => s.setSelection);
   const openQuickLook = useCoordinatorStore((s) => s.openQuickLook);
   const requestVideoClipSeek = useCoordinatorStore((s) => s.requestVideoClipSeek);
@@ -563,8 +834,8 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     tag: string;
     point: { x: number; y: number };
   } | null>(null);
-  const [cardContextMenu, setCardContextMenu] = useState<{
-    cardId: InspectorCardId;
+  const [groupContextMenu, setGroupContextMenu] = useState<{
+    groupId: InspectorGroupId;
     point: { x: number; y: number };
   } | null>(null);
 
@@ -572,24 +843,59 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const folderBtnRef = useRef<HTMLButtonElement | null>(null);
   const batchFolderBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  // Self-contained live pointer-capture drag-to-reorder (attaches window listeners ONLY during active drag)
-  const [activeCardDrag, setActiveCardDrag] = useState<ActiveCardDragState | null>(null);
-  const [cardDragListening, setCardDragListening] = useState(false);
+  // Self-contained live drag-to-reorder & FLIP spring animations for major category groups
+  // (attaches window listeners & edge auto-scroll rAF ONLY while an active drag is running)
+  const [pressingGroupId, setPressingGroupId] = useState<InspectorGroupId | null>(null);
+  const [activeGroupDragId, setActiveGroupDragId] = useState<InspectorGroupId | null>(null);
+  const [floatingDragPill, setFloatingDragPill] = useState<FloatingGroupDragPillState | null>(null);
+  const [justDroppedGroupId, setJustDroppedGroupId] = useState<InspectorGroupId | null>(null);
+  const [groupDragListening, setGroupDragListening] = useState(false);
+
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const groupListRef = useRef<HTMLDivElement | null>(null);
+  const groupSlotElsRef = useRef<Map<InspectorGroupId, HTMLDivElement>>(new Map());
+  const activeFlipAnimsRef = useRef<Map<InspectorGroupId, Animation>>(new Map());
+  const pendingFlipFirstTopsRef = useRef<Map<InspectorGroupId, number> | null>(null);
+  const committedOrderKeyRef = useRef<string>('');
+  const committedAssetIdRef = useRef<string | null>(null);
+
+  const dragPillRef = useRef<HTMLDivElement | null>(null);
+  const dragPillPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const longPressTimerRef = useRef<number | null>(null);
+  const pillExitTimerRef = useRef<number | null>(null);
+  const settleTimerRef = useRef<number | null>(null);
+  const autoScrollRafRef = useRef<number | null>(null);
+  const bodyCursorPrevRef = useRef<string | null>(null);
+  const lastGroupDragEndedAtRef = useRef<number>(0);
+
   const dragSessionRef = useRef<{
-    cardId: InspectorCardId;
+    groupId: InspectorGroupId;
     title: string;
     icon: React.ReactNode;
     pointerId: number;
     captureEl: HTMLElement | null;
     startX: number;
     startY: number;
+    currentX: number;
+    currentY: number;
     active: boolean;
-    lastSwappedTarget: InspectorCardId | null;
-    lastSwapAt: number;
+    lastSwap: InspectorDragSwapRecord | null;
   } | null>(null);
 
-  const visibleSections = useMemo<InspectorCardId[]>(() => {
-    if (!asset) return [];
+  const expandedGroupSet = useMemo(
+    () => new Set<InspectorGroupId>(inspectorExpandedGroups),
+    [inspectorExpandedGroups],
+  );
+
+  const availableCardSet = useMemo<Set<InspectorCardId>>(() => {
+    const set = new Set<InspectorCardId>();
+    if (!asset) return set;
+    set.add('previewIdentity');
+    set.add('quickActions');
+    set.add('colorsAndTags');
+    set.add('notesAndOCR');
+    set.add('mediaSpecs');
+
     const exif = asset.richMetadata?.photoExif;
     const aiGen = asset.richMetadata?.aiGeneration;
     const socialPost = asset.richMetadata?.socialPost;
@@ -609,28 +915,195 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         (hasPlayableBoundVideo(asset) ||
           isStreamableVideoUrl(asset.sourceURL) ||
           (asset.richMetadata?.videoClipAnnotations?.length ?? 0) > 0));
-    return inspectorCardOrder.filter((section) => {
-      switch (section) {
-        case 'previewIdentity':
-        case 'quickActions':
-        case 'colorsAndTags':
-        case 'notesAndOCR':
-        case 'mediaSpecs':
-          return true;
-        case 'aiGeneration':
-          return hasMeaningfulAIGeneration(aiGen);
-        case 'photoExif':
-          return hasMeaningfulCameraExif(exif);
-        case 'githubRepo':
-          return Boolean(asset.richMetadata?.githubRepo);
-        case 'socialMediaExtract':
-          return hasSocialOrWebMedia;
+
+    if (hasMeaningfulAIGeneration(aiGen)) set.add('aiGeneration');
+    if (hasMeaningfulCameraExif(exif)) set.add('photoExif');
+    if (asset.richMetadata?.githubRepo) set.add('githubRepo');
+    if (hasSocialOrWebMedia) set.add('socialMediaExtract');
+    return set;
+  }, [asset]);
+
+  const visibleGroups = useMemo<InspectorGroupId[]>(() => {
+    if (!asset) return [];
+    return inspectorGroupOrder.filter((groupId) => {
+      const def = INSPECTOR_GROUP_MAP[groupId];
+      if (!def) return false;
+      if (def.isSimilarGroup) return true;
+      return def.cards.some((cardId) => availableCardSet.has(cardId));
+    });
+  }, [asset, inspectorGroupOrder, availableCardSet]);
+
+  const visibleGroupsRef = useRef<InspectorGroupId[]>(visibleGroups);
+  visibleGroupsRef.current = visibleGroups;
+
+  const cancelAllFlipAnims = useCallback(() => {
+    activeFlipAnimsRef.current.forEach((anim) => {
+      try {
+        anim.cancel();
+      } catch {
+        // Ignore already finished animations
       }
     });
-  }, [asset, inspectorCardOrder]);
+    activeFlipAnimsRef.current.clear();
+  }, []);
 
-  const finishCardDrag = useCallback(() => {
+  const captureGroupPositionsForFlip = useCallback(() => {
+    const listEl = groupListRef.current;
+    if (!listEl) return;
+    const listRect = listEl.getBoundingClientRect();
+    const snapshot = new Map<InspectorGroupId, number>();
+    groupSlotElsRef.current.forEach((slotEl, groupId) => {
+      if (!slotEl.isConnected) return;
+      snapshot.set(groupId, slotEl.getBoundingClientRect().top - listRect.top);
+    });
+    if (snapshot.size > 0) {
+      pendingFlipFirstTopsRef.current = snapshot;
+    }
+  }, []);
+
+  const triggerGroupSettlePulse = useCallback(
+    (groupId: InspectorGroupId) => {
+      if (isReducedMotionPreferred(animationsDisabled)) return;
+      if (settleTimerRef.current !== null) {
+        window.clearTimeout(settleTimerRef.current);
+      }
+      setJustDroppedGroupId(groupId);
+      settleTimerRef.current = window.setTimeout(() => {
+        settleTimerRef.current = null;
+        setJustDroppedGroupId((cur) => (cur === groupId ? null : cur));
+      }, INSPECTOR_SETTLE_PULSE_MS);
+    },
+    [animationsDisabled],
+  );
+
+  const visibleGroupOrderKey = visibleGroups.join(',');
+  const currentAssetId = asset?.id ?? null;
+
+  // Capture live visual tops right before React commits a reordered DOM so both
+  // local actions and external/synced store reorders animate seamlessly from mid-flight positions.
+  if (
+    currentAssetId !== null &&
+    committedAssetIdRef.current === currentAssetId &&
+    committedOrderKeyRef.current !== '' &&
+    committedOrderKeyRef.current !== visibleGroupOrderKey &&
+    pendingFlipFirstTopsRef.current === null
+  ) {
+    captureGroupPositionsForFlip();
+  }
+
+  useLayoutEffect(() => {
+    const prevAssetId = committedAssetIdRef.current;
+    const prevOrderKey = committedOrderKeyRef.current;
+    committedAssetIdRef.current = currentAssetId;
+    committedOrderKeyRef.current = visibleGroupOrderKey;
+
+    if (currentAssetId === null || prevAssetId !== currentAssetId) {
+      cancelAllFlipAnims();
+      pendingFlipFirstTopsRef.current = null;
+      return;
+    }
+
+    const firstTops = pendingFlipFirstTopsRef.current;
+    pendingFlipFirstTopsRef.current = null;
+    if (!firstTops || firstTops.size === 0 || prevOrderKey === visibleGroupOrderKey) {
+      return;
+    }
+
+    cancelAllFlipAnims();
+    const listEl = groupListRef.current;
+    if (!listEl) return;
+
+    const listRect = listEl.getBoundingClientRect();
+    const reduced = isReducedMotionPreferred(animationsDisabled);
+    const activeDragId = dragSessionRef.current?.active ? dragSessionRef.current.groupId : null;
+
+    for (const groupId of visibleGroupsRef.current) {
+      const slotEl = groupSlotElsRef.current.get(groupId);
+      const firstY = firstTops.get(groupId);
+      if (!slotEl || firstY === undefined) continue;
+      const lastY = slotEl.getBoundingClientRect().top - listRect.top;
+      const deltaY = firstY - lastY;
+      if (Math.abs(deltaY) < 0.5) continue;
+
+      const anim = animateInspectorGroupFlip(slotEl, deltaY, {
+        isDragged: activeDragId === groupId,
+        reducedMotion: reduced,
+        onSettled: () => {
+          if (activeFlipAnimsRef.current.get(groupId) === anim) {
+            activeFlipAnimsRef.current.delete(groupId);
+          }
+        },
+      });
+      if (anim) {
+        activeFlipAnimsRef.current.set(groupId, anim);
+      }
+    }
+  }, [visibleGroupOrderKey, currentAssetId, animationsDisabled, cancelAllFlipAnims]);
+
+  const stopAutoScrollLoop = useCallback(() => {
+    if (autoScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(autoScrollRafRef.current);
+      autoScrollRafRef.current = null;
+    }
+  }, []);
+
+  const restoreBodyDragCursor = useCallback(() => {
+    if (typeof document === 'undefined' || bodyCursorPrevRef.current === null) return;
+    document.body.style.cursor = bodyCursorPrevRef.current;
+    bodyCursorPrevRef.current = null;
+  }, []);
+
+  const clearLongPressTimer = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  }, []);
+
+  const activateGroupDrag = useCallback(
+    (clientX: number, clientY: number) => {
+      const sess = dragSessionRef.current;
+      if (!sess || sess.active) return;
+      clearLongPressTimer();
+      sess.active = true;
+      sess.currentX = clientX;
+      sess.currentY = clientY;
+      try {
+        sess.captureEl?.setPointerCapture?.(sess.pointerId);
+      } catch {
+        // Ignore in synthetic jsdom pointer events
+      }
+      if (typeof document !== 'undefined' && bodyCursorPrevRef.current === null) {
+        bodyCursorPrevRef.current = document.body.style.cursor;
+        document.body.style.cursor = 'grabbing';
+      }
+      if (pillExitTimerRef.current !== null) {
+        window.clearTimeout(pillExitTimerRef.current);
+        pillExitTimerRef.current = null;
+      }
+      dragPillPosRef.current = { x: clientX, y: clientY };
+      setPressingGroupId(null);
+      setActiveGroupDragId(sess.groupId);
+      setFloatingDragPill({
+        groupId: sess.groupId,
+        title: sess.title,
+        icon: sess.icon,
+        leaving: false,
+      });
+    },
+    [clearLongPressTimer],
+  );
+
+  const finishGroupDrag = useCallback(() => {
+    clearLongPressTimer();
+    stopAutoScrollLoop();
+    restoreBodyDragCursor();
     const sess = dragSessionRef.current;
+    const wasActive = Boolean(sess?.active);
+    const droppedGroupId = sess?.groupId ?? null;
+    if (wasActive) {
+      lastGroupDragEndedAtRef.current = Date.now();
+    }
     if (sess?.captureEl) {
       try {
         if (sess.captureEl.hasPointerCapture?.(sess.pointerId)) {
@@ -641,9 +1114,41 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       }
     }
     dragSessionRef.current = null;
-    setActiveCardDrag(null);
-    setCardDragListening(false);
-  }, []);
+    setPressingGroupId(null);
+    setActiveGroupDragId(null);
+    setGroupDragListening(false);
+
+    if (wasActive && droppedGroupId) {
+      triggerGroupSettlePulse(droppedGroupId);
+      setFloatingDragPill((prev) => (prev ? { ...prev, leaving: true } : null));
+      if (pillExitTimerRef.current !== null) {
+        window.clearTimeout(pillExitTimerRef.current);
+      }
+      pillExitTimerRef.current = window.setTimeout(() => {
+        pillExitTimerRef.current = null;
+        setFloatingDragPill(null);
+      }, INSPECTOR_PILL_EXIT_MS);
+    } else {
+      setFloatingDragPill(null);
+    }
+  }, [clearLongPressTimer, stopAutoScrollLoop, restoreBodyDragCursor, triggerGroupSettlePulse]);
+
+  useEffect(() => {
+    return () => {
+      clearLongPressTimer();
+      stopAutoScrollLoop();
+      restoreBodyDragCursor();
+      cancelAllFlipAnims();
+      if (pillExitTimerRef.current !== null) {
+        window.clearTimeout(pillExitTimerRef.current);
+        pillExitTimerRef.current = null;
+      }
+      if (settleTimerRef.current !== null) {
+        window.clearTimeout(settleTimerRef.current);
+        settleTimerRef.current = null;
+      }
+    };
+  }, [clearLongPressTimer, stopAutoScrollLoop, restoreBodyDragCursor, cancelAllFlipAnims]);
 
   useEffect(() => {
     if (pendingDeleteIds.length === 0) return;
@@ -659,69 +1164,136 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     return () => window.removeEventListener('keydown', onKey, true);
   }, [pendingDeleteIds.length]);
 
+  const evaluateDragReorderAt = useCallback(
+    (clientX: number, clientY: number) => {
+      const sess = dragSessionRef.current;
+      if (!sess || !sess.active) return;
+
+      const listEl = groupListRef.current;
+      if (!listEl) return;
+
+      const listRect = listEl.getBoundingClientRect();
+      const pointerYInList = clientY - listRect.top;
+      const orderedIds = visibleGroupsRef.current;
+
+      // Prefer untransformed offsetTop/offsetHeight layout geometry so mid-flight FLIP
+      // transforms never distort hit-testing; fall back to getBoundingClientRect in jsdom.
+      const offsetSlots: InspectorGroupLayoutSlot[] = [];
+      let hasOffsetGeometry = false;
+      for (const id of orderedIds) {
+        const slotEl = groupSlotElsRef.current.get(id);
+        if (!slotEl || !slotEl.isConnected) continue;
+        const height = slotEl.offsetHeight;
+        if (height > 0) hasOffsetGeometry = true;
+        offsetSlots.push({ id, top: slotEl.offsetTop, height });
+      }
+
+      const slots: InspectorGroupLayoutSlot[] = hasOffsetGeometry
+        ? offsetSlots
+        : orderedIds
+            .map((id) => {
+              const slotEl = groupSlotElsRef.current.get(id);
+              if (!slotEl || !slotEl.isConnected) return null;
+              const rect = slotEl.getBoundingClientRect();
+              return { id, top: rect.top - listRect.top, height: rect.height };
+            })
+            .filter((slot): slot is InspectorGroupLayoutSlot => slot !== null && slot.height > 0);
+
+      const now = Date.now();
+      const resolution = resolveInspectorDragTarget({
+        slots,
+        draggedGroupId: sess.groupId,
+        pointerX: clientX,
+        pointerYInList,
+        listLeft: listRect.left,
+        listWidth: listRect.width,
+        lastSwap: sess.lastSwap,
+        now,
+      });
+
+      if (resolution.resetLastSwap) {
+        sess.lastSwap = null;
+        return;
+      }
+
+      if (!resolution.targetId || !resolution.direction) return;
+
+      sess.lastSwap = {
+        targetId: resolution.targetId,
+        direction: resolution.direction,
+        pointerY: pointerYInList,
+        at: now,
+      };
+      captureGroupPositionsForFlip();
+      moveInspectorGroup(sess.groupId, resolution.targetId);
+    },
+    [captureGroupPositionsForFlip, moveInspectorGroup],
+  );
+
   useEffect(() => {
-    if (!cardDragListening) return;
+    if (!groupDragListening) return;
+
+    const tickEdgeAutoScroll = () => {
+      autoScrollRafRef.current = null;
+      const sess = dragSessionRef.current;
+      const scrollEl = scrollContainerRef.current;
+      if (!sess || !sess.active || !scrollEl) return;
+
+      const rect = scrollEl.getBoundingClientRect();
+      const scrollDelta = computeInspectorAutoScrollDelta(sess.currentY, rect.top, rect.bottom);
+      if (scrollDelta === 0) return;
+
+      const prevScrollTop = scrollEl.scrollTop;
+      scrollEl.scrollTop += scrollDelta;
+      if (scrollEl.scrollTop !== prevScrollTop) {
+        evaluateDragReorderAt(sess.currentX, sess.currentY);
+      }
+      autoScrollRafRef.current = window.requestAnimationFrame(tickEdgeAutoScroll);
+    };
+
+    const ensureEdgeAutoScroll = (clientY: number) => {
+      const scrollEl = scrollContainerRef.current;
+      if (!scrollEl) return;
+      const rect = scrollEl.getBoundingClientRect();
+      const delta = computeInspectorAutoScrollDelta(clientY, rect.top, rect.bottom);
+      if (delta !== 0) {
+        if (autoScrollRafRef.current === null) {
+          autoScrollRafRef.current = window.requestAnimationFrame(tickEdgeAutoScroll);
+        }
+      } else {
+        stopAutoScrollLoop();
+      }
+    };
+
     const handlePointerMove = (e: PointerEvent) => {
       const sess = dragSessionRef.current;
       if (!sess || e.pointerId !== sess.pointerId) return;
 
+      sess.currentX = e.clientX;
+      sess.currentY = e.clientY;
+
       const dist = Math.hypot(e.clientX - sess.startX, e.clientY - sess.startY);
       if (!sess.active) {
-        if (dist < 4) return;
-        sess.active = true;
+        if (dist < INSPECTOR_DRAG_THRESHOLD_PX) return;
+        activateGroupDrag(e.clientX, e.clientY);
       }
 
-      setActiveCardDrag({
-        cardId: sess.cardId,
-        title: sess.title,
-        icon: sess.icon,
-        x: e.clientX,
-        y: e.clientY,
-      });
-
-      if (typeof document === 'undefined' || !document.elementsFromPoint) return;
-      const els = document.elementsFromPoint(e.clientX, e.clientY);
-      let hoveredEl: HTMLElement | null = null;
-      for (const raw of els) {
-        const el = raw as HTMLElement;
-        if (el.dataset?.inspectorCard) {
-          hoveredEl = el;
-          break;
-        }
-      }
-      if (!hoveredEl) return;
-      const targetId = hoveredEl.dataset.inspectorCard as InspectorCardId;
-      if (!targetId || targetId === sess.cardId) {
-        sess.lastSwappedTarget = null;
-        return;
+      // Direct GPU transform update on the floating pill (zero 60Hz React re-renders)
+      dragPillPosRef.current = { x: e.clientX, y: e.clientY };
+      if (dragPillRef.current) {
+        dragPillRef.current.style.transform = `translate3d(${Math.round(
+          e.clientX + 12,
+        )}px, ${Math.round(e.clientY + 12)}px, 0)`;
       }
 
-      const now = Date.now();
-      if (sess.lastSwappedTarget === targetId && now - sess.lastSwapAt < 180) {
-        return;
-      }
-
-      // Direction-aware midpoint hysteresis so tall & short cards swap cleanly without jitter
-      const currentOrder = useCoordinatorStore.getState().inspectorCardOrder;
-      const fromIdx = currentOrder.indexOf(sess.cardId);
-      const toIdx = currentOrder.indexOf(targetId);
-      if (fromIdx === -1 || toIdx === -1) return;
-
-      const rect = hoveredEl.getBoundingClientRect();
-      const thresholdY =
-        fromIdx < toIdx ? rect.top + rect.height * 0.22 : rect.bottom - rect.height * 0.22;
-      const crossed = fromIdx < toIdx ? e.clientY >= thresholdY : e.clientY <= thresholdY;
-      if (!crossed) return;
-
-      sess.lastSwappedTarget = targetId;
-      sess.lastSwapAt = now;
-      moveInspectorCard(sess.cardId, targetId);
+      ensureEdgeAutoScroll(e.clientY);
+      evaluateDragReorderAt(e.clientX, e.clientY);
     };
 
     const handlePointerUp = (e: PointerEvent) => {
       const sess = dragSessionRef.current;
       if (!sess || e.pointerId !== sess.pointerId) return;
-      finishCardDrag();
+      finishGroupDrag();
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -729,7 +1301,13 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
-        finishCardDrag();
+        finishGroupDrag();
+      }
+    };
+
+    const handleWindowBlur = () => {
+      if (dragSessionRef.current) {
+        finishGroupDrag();
       }
     };
 
@@ -737,55 +1315,94 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     window.addEventListener('pointerup', handlePointerUp, true);
     window.addEventListener('pointercancel', handlePointerUp, true);
     window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('blur', handleWindowBlur);
     return () => {
+      stopAutoScrollLoop();
       window.removeEventListener('pointermove', handlePointerMove, true);
       window.removeEventListener('pointerup', handlePointerUp, true);
       window.removeEventListener('pointercancel', handlePointerUp, true);
       window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('blur', handleWindowBlur);
     };
-  }, [cardDragListening, finishCardDrag, moveInspectorCard]);
+  }, [
+    groupDragListening,
+    activateGroupDrag,
+    evaluateDragReorderAt,
+    finishGroupDrag,
+    stopAutoScrollLoop,
+  ]);
 
   const handleStartHeaderDrag = useCallback(
     (
       e: React.PointerEvent<HTMLDivElement>,
-      cardId: InspectorCardId,
+      groupId: InspectorGroupId,
       title: string,
       icon: React.ReactNode,
     ) => {
       if (e.button !== 0) return;
-      if ((e.target as HTMLElement).closest('button, input, a, [data-no-card-drag="true"]')) {
+      if ((e.target as HTMLElement).closest('input, a, [data-no-card-drag="true"]')) {
         return;
       }
-      e.preventDefault();
-      try {
-        e.currentTarget.setPointerCapture?.(e.pointerId);
-      } catch {
-        // Ignore in synthetic jsdom pointer events
-      }
+      clearLongPressTimer();
       dragSessionRef.current = {
-        cardId,
+        groupId,
         title,
         icon,
         pointerId: e.pointerId,
         captureEl: e.currentTarget,
         startX: e.clientX,
         startY: e.clientY,
+        currentX: e.clientX,
+        currentY: e.clientY,
         active: false,
-        lastSwappedTarget: null,
-        lastSwapAt: 0,
+        lastSwap: null,
       };
-      setCardDragListening(true);
+      setPressingGroupId(groupId);
+      setGroupDragListening(true);
+      longPressTimerRef.current = window.setTimeout(() => {
+        longPressTimerRef.current = null;
+        const sess = dragSessionRef.current;
+        if (sess && !sess.active) {
+          activateGroupDrag(sess.currentX, sess.currentY);
+        }
+      }, INSPECTOR_LONG_PRESS_MS);
+    },
+    [activateGroupDrag, clearLongPressTimer],
+  );
+
+  const handleHeaderClickCapture = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    if (Date.now() - lastGroupDragEndedAtRef.current < 180) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, []);
+
+  const handleHeaderContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>, groupId: InspectorGroupId) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setGroupContextMenu({ groupId, point: { x: e.clientX, y: e.clientY } });
     },
     [],
   );
 
-  const handleHeaderContextMenu = useCallback(
-    (e: React.MouseEvent<HTMLDivElement>, cardId: InspectorCardId) => {
-      e.preventDefault();
-      e.stopPropagation();
-      setCardContextMenu({ cardId, point: { x: e.clientX, y: e.clientY } });
+  const handleGroupExpandedChange = useCallback(
+    (groupId: InspectorGroupId, nextExpanded: boolean) => {
+      if (Date.now() - lastGroupDragEndedAtRef.current < 180) {
+        return;
+      }
+      if (!nextExpanded) {
+        if (groupId === 'overview') {
+          flushPendingTitle();
+          setBoardMenuOpen(false);
+          setFolderMenuOpen(false);
+        } else if (groupId === 'notesAndText') {
+          flushPendingNotes();
+        }
+      }
+      setInspectorGroupExpanded(groupId, nextExpanded);
     },
-    [],
+    [flushPendingNotes, flushPendingTitle, setInspectorGroupExpanded],
   );
 
   // Lazy similar assets & EXIF hydration
@@ -941,10 +1558,12 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     'inspector',
   );
   const transport = getTransport();
-  const isOrderCustomized = isInspectorCardOrderCustomized(inspectorCardOrder);
+  const isGroupOrderCustomized = isInspectorGroupOrderCustomized(inspectorGroupOrder);
+  const isGroupExpandedCustomized = isInspectorExpandedGroupsCustomized(inspectorExpandedGroups);
+  const isGroupLayoutCustomized = isGroupOrderCustomized || isGroupExpandedCustomized;
 
   // -------------------------------------------------------------------------
-  // Single Asset 9-Section Card Renderer
+  // Single Asset Card Body Renderers (hosted inside Major Collapsible Categories)
   // -------------------------------------------------------------------------
 
   const renderClipAnnotationsSummary = (targetAsset: AssetRecord) => {
@@ -1011,23 +1630,10 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   };
 
   const renderSingleAssetCard = (section: InspectorCardId, targetAsset: AssetRecord) => {
-    const isDraggingSelf = activeCardDrag?.cardId === section;
-
     if (section === 'previewIdentity') {
-      const rawRatio =
-        targetAsset.pixelWidth > 0 && targetAsset.pixelHeight > 0
-          ? targetAsset.pixelWidth / targetAsset.pixelHeight
-          : 4 / 3;
-      const naturalRatio = Math.max(0.35, Math.min(3.2, rawRatio));
-      const previewContentWidth = 252;
-      const fittedHeight = Math.min(
-        280,
-        Math.max(108, Math.round(previewContentWidth / naturalRatio)),
-      );
-      const fittedWidth = Math.min(
-        previewContentWidth,
-        Math.round(fittedHeight * naturalRatio),
-      );
+      const isInlineDocPreview = isInlineDocumentCardAsset(targetAsset);
+      const isAlphaPreview = isAlphaCapableMediaAsset(targetAsset);
+      const previewContentWidth = Math.max(200, Math.min(420, inspectorWidth - 48));
       const storeThumbRev = thumbnailRevisions[targetAsset.id] ?? 0;
       const thumbVersion =
         thumbBustNonce > 0 || storeThumbRev > 0
@@ -1042,89 +1648,62 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       const plainBookmark = isPlainWebBookmark(targetAsset);
 
       return (
-        <InspectorSectionCard
+        <div
           key="previewIdentity"
-          cardId="previewIdentity"
-          title={isQuickLookHosted ? '标题与评分' : '素材预览'}
-          icon={<Image16Regular className="w-3.5 h-3.5" />}
-          isDraggingSelf={isDraggingSelf}
-          onStartHeaderDrag={handleStartHeaderDrag}
-          onHeaderContextMenu={handleHeaderContextMenu}
+          data-inspector-card="previewIdentity"
+          className="flex flex-col gap-2"
         >
-          <div className="flex flex-col gap-2">
-            {/* Uncropped proportional preview: kept in main gallery (with outbound OLE drag), omitted inside Quick Look where left stage already displays full media */}
+            {/* Resizable proportional preview: dragging borders resizes the gallery card & reflows surrounding layout live */}
             {!isQuickLookHosted && (
               <>
-                <div className="w-full flex items-center justify-center">
-                  <button
-                    type="button"
-                    data-testid="inspector-preview-button"
-                    onPointerDown={(e) => {
-                      beginPointerDrag(
-                        e,
-                        {
-                          kind: 'assets',
-                          assetIds: [targetAsset.id],
-                          previewAssetId: targetAsset.id,
-                          title: targetAsset.title,
-                        },
-                        { forceOutboundOleOnDrag: true },
-                      );
-                    }}
-                    onClick={() => {
-                      if (wasRecentPointerDrag()) return;
-                      if (plainBookmark && targetAsset.sourceURL) {
-                        const domain = formatBookmarkDomain(targetAsset);
-                        void transport
-                          .openExternalUrl(targetAsset.sourceURL)
-                          .then(() => {
-                            pushToast({
-                              message: `已在默认浏览器中打开 ${domain}`,
-                              tone: 'info',
-                            });
-                          })
-                          .catch(() => {
-                            pushToast({ message: '无法在默认浏览器中打开链接', tone: 'error' });
+                <ResizableAssetPreview
+                  asset={targetAsset}
+                  stageMaxWidth={previewContentWidth}
+                  isInlineDocPreview={isInlineDocPreview}
+                  isAlphaPreview={isAlphaPreview}
+                  plainBookmark={plainBookmark}
+                  previewSrc={previewSrc}
+                  previewLoadFailed={previewLoadFailed}
+                  onPreviewImageError={() => {
+                    if (!previewFallbackThumb) setPreviewFallbackThumb(true);
+                    else setPreviewLoadFailed(true);
+                  }}
+                  onPointerDownPreview={(e) => {
+                    beginPointerDrag(
+                      e,
+                      {
+                        kind: 'assets',
+                        assetIds: [targetAsset.id],
+                        previewAssetId: targetAsset.id,
+                        title: targetAsset.title,
+                      },
+                      { forceOutboundOleOnDrag: true },
+                    );
+                  }}
+                  onClickPreview={() => {
+                    if (wasRecentPointerDrag()) return;
+                    if (plainBookmark && targetAsset.sourceURL) {
+                      const domain = formatBookmarkDomain(targetAsset);
+                      void transport
+                        .openExternalUrl(targetAsset.sourceURL)
+                        .then(() => {
+                          pushToast({
+                            message: `已在默认浏览器中打开 ${domain}`,
+                            tone: 'info',
                           });
-                        void markAssetOpened(targetAsset.id);
-                        return;
-                      }
-                      openQuickLook(targetAsset.id, null);
-                    }}
-                    title={
-                      plainBookmark
-                        ? '点击在默认浏览器中打开网页 · 按住可拖出'
-                        : '点击打开全屏预览 · 按住可拖出到其他应用'
+                        })
+                        .catch(() => {
+                          pushToast({ message: '无法在默认浏览器中打开链接', tone: 'error' });
+                        });
+                      void markAssetOpened(targetAsset.id);
+                      return;
                     }
-                    style={{ width: fittedWidth, height: fittedHeight }}
-                    className="group relative rounded-[var(--win-radius-card)] overflow-hidden border border-[var(--win-stroke-card)] bg-[var(--bg-subtle)]/40 flex items-center justify-center cursor-pointer charkle-pressable"
-                  >
-                    {previewLoadFailed ? (
-                      <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 text-[var(--text-tertiary)]">
-                        <ImageOff20Regular className="w-5 h-5" />
-                        <span className="text-[10.5px]">预览暂不可用</span>
-                      </div>
-                    ) : (
-                      <img
-                        src={previewSrc}
-                        alt={targetAsset.title}
-                        draggable={false}
-                        onError={() => {
-                          if (!previewFallbackThumb) setPreviewFallbackThumb(true);
-                          else setPreviewLoadFailed(true);
-                        }}
-                        className="w-full h-full object-contain"
-                      />
-                    )}
-                    <span className="pointer-events-none absolute bottom-1.5 right-1.5 h-6 w-6 rounded-full bg-black/60 text-white inline-flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-150">
-                      {plainBookmark ? (
-                        <Open16Regular className="w-3.5 h-3.5" />
-                      ) : (
-                        <Share16Regular className="w-3 h-3" />
-                      )}
-                    </span>
-                  </button>
-                </div>
+                    openQuickLook(targetAsset.id, null);
+                  }}
+                  renderDocumentPreview={(previewHeight) => (
+                    <InspectorDocumentPreview asset={targetAsset} previewHeight={previewHeight} />
+                  )}
+                />
 
                 <InspectorInnerDivider />
               </>
@@ -1152,7 +1731,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     e.currentTarget.blur();
                   }
                 }}
-                className="w-full px-1.5 -mx-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-transparent hover:bg-[var(--win-subtle-hover)] focus:bg-[var(--bg-inspector-field)] border border-transparent focus:border-[var(--accent)] text-[13.5px] font-semibold text-[var(--text-primary)] outline-none"
+                className="w-full px-1.5 -mx-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-transparent hover:bg-[var(--win-subtle-hover)] focus:bg-[var(--win-workspace-field)] border border-transparent focus:border-[var(--accent)] text-[13.5px] font-semibold text-[var(--text-primary)] outline-none"
               />
 
               <div className="flex items-center gap-[3px]">
@@ -1189,8 +1768,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 })}
               </div>
             </div>
-          </div>
-        </InspectorSectionCard>
+        </div>
       );
     }
 
@@ -1212,21 +1790,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         targetAsset.mediaKind === 'webBookmark' && hasPlayableBoundVideo(targetAsset);
 
       return (
-        <InspectorSectionCard
-          key="quickActions"
-          cardId="quickActions"
-          title={targetAsset.isTrashed ? '回收站操作' : '快捷操作'}
-          icon={
-            targetAsset.isTrashed ? (
-              <Delete16Regular className="w-3.5 h-3.5" />
-            ) : (
-              <Flash16Regular className="w-3.5 h-3.5" />
-            )
-          }
-          isDraggingSelf={isDraggingSelf}
-          onStartHeaderDrag={handleStartHeaderDrag}
-          onHeaderContextMenu={handleHeaderContextMenu}
-        >
+        <div key="quickActions" data-inspector-card="quickActions">
           {targetAsset.isTrashed ? (
             <div className="grid grid-cols-2 gap-2">
               <button
@@ -1461,7 +2025,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               </div>
             </div>
           )}
-        </InspectorSectionCard>
+        </div>
       );
     }
 
@@ -1471,16 +2035,11 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           ? []
           : targetAsset.dominantColors.slice(0, 6);
       return (
-        <InspectorSectionCard
+        <div
           key="colorsAndTags"
-          cardId="colorsAndTags"
-          title="色板与标签"
-          icon={<Color16Regular className="w-3.5 h-3.5" />}
-          isDraggingSelf={isDraggingSelf}
-          onStartHeaderDrag={handleStartHeaderDrag}
-          onHeaderContextMenu={handleHeaderContextMenu}
+          data-inspector-card="colorsAndTags"
+          className="flex flex-col gap-2.5"
         >
-          <div className="flex flex-col gap-2.5">
             {swatches.length > 0 && (
               <>
                 <div
@@ -1589,7 +2148,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   setNewTagDraft('');
                   void updateAssets({ assetIDs: [targetAsset.id], addTags: parsed }, destination);
                 }}
-                className="win-input-elevation flex items-center gap-1.5 px-2 h-[29px] rounded-[var(--win-radius-control)] bg-[var(--bg-inspector-field)]"
+                className="win-input-elevation flex items-center gap-1.5 px-2 h-[29px] rounded-[var(--win-radius-control)] bg-[var(--win-workspace-field)]"
               >
                 <NumberSymbol16Regular className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
                 <input
@@ -1676,70 +2235,13 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 </div>
               )}
             </div>
-          </div>
-        </InspectorSectionCard>
+        </div>
       );
     }
 
     if (section === 'notesAndOCR') {
-      const canRunOcr =
-        targetAsset.mediaKind === 'image' ||
-        targetAsset.mediaKind === 'animatedImage' ||
-        targetAsset.mediaKind === 'designFile';
-
       return (
-        <InspectorSectionCard
-          key="notesAndOCR"
-          cardId="notesAndOCR"
-          title="备注与识别文本"
-          icon={<DocumentText16Regular className="w-3.5 h-3.5" />}
-          trailing={
-            canRunOcr ? (
-              <button
-                type="button"
-                disabled={runningOcrAssetId === targetAsset.id}
-                aria-label="提取文字"
-                onClick={async () => {
-                  const reqAssetId = targetAsset.id;
-                  setRunningOcrAssetId(reqAssetId);
-                  try {
-                    const updated = await transport.runAssetOcr(reqAssetId);
-                    if (updated) {
-                      patchSingleAssetInMemory(updated);
-                      pushToast({
-                        message: updated.ocrText
-                          ? '已提取画面文字并建立索引'
-                          : '未在画面中检测到文字',
-                        tone: 'info',
-                      });
-                    }
-                  } catch (err) {
-                    pushToast({
-                      message: `文字识别失败：${err instanceof Error ? err.message : String(err)}`,
-                      tone: 'error',
-                    });
-                  } finally {
-                    setRunningOcrAssetId((cur) => (cur === reqAssetId ? null : cur));
-                  }
-                }}
-                className="charkle-pressable inline-flex items-center gap-1 text-[10.5px] font-medium text-[var(--accent)] hover:underline disabled:opacity-50 cursor-pointer"
-              >
-                <ScanText16Regular className="w-3 h-3" />
-                <span>
-                  {runningOcrAssetId === targetAsset.id
-                    ? '识别中…'
-                    : targetAsset.ocrText
-                      ? '重新识别'
-                      : '提取文字'}
-                </span>
-              </button>
-            ) : undefined
-          }
-          isDraggingSelf={isDraggingSelf}
-          onStartHeaderDrag={handleStartHeaderDrag}
-          onHeaderContextMenu={handleHeaderContextMenu}
-        >
-          <div className="flex flex-col gap-2">
+        <div key="notesAndOCR" data-inspector-card="notesAndOCR" className="flex flex-col gap-2">
             <textarea
               rows={3}
               value={notesDraft}
@@ -1747,7 +2249,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               placeholder="添加灵感备注、构图笔记或来源说明…"
               onChange={(e) => handleNotesChange(targetAsset, e.target.value)}
               onBlur={() => flushNotesNow(targetAsset)}
-              className="win-input-elevation w-full min-h-[64px] max-h-[120px] px-2.5 py-2 rounded-[var(--win-radius-control)] bg-[var(--bg-inspector-field)] text-[11.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none resize-y charkle-scroll"
+              className="win-input-elevation w-full min-h-[64px] max-h-[120px] px-2.5 py-2 rounded-[var(--win-radius-control)] bg-[var(--win-workspace-field)] text-[11.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none resize-y charkle-scroll"
             />
 
             {targetAsset.ocrText && (
@@ -1775,8 +2277,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 {targetAsset.aiDescription}
               </p>
             )}
-          </div>
-        </InspectorSectionCard>
+        </div>
       );
     }
 
@@ -1833,22 +2334,18 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       }
 
       return (
-        <InspectorSectionCard
-          key="aiGeneration"
-          cardId="aiGeneration"
-          title="AI 生图信息"
-          icon={<Sparkle16Regular className="w-3.5 h-3.5" />}
-          trailing={
-            aiGen.generator ? (
-              <span className="px-2 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] text-[9.5px] font-semibold max-w-[110px] truncate">
-                {aiGen.generator}
-              </span>
-            ) : undefined
-          }
-          isDraggingSelf={isDraggingSelf}
-          onStartHeaderDrag={handleStartHeaderDrag}
-          onHeaderContextMenu={handleHeaderContextMenu}
-        >
+        <div key="aiGeneration" data-inspector-card="aiGeneration" className="flex flex-col gap-2">
+          <InspectorSubSectionHeader
+            title="AI 生图信息"
+            icon={<Sparkle16Regular className="w-3.5 h-3.5" />}
+            trailing={
+              aiGen.generator ? (
+                <span className="px-2 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] text-[9.5px] font-semibold max-w-[110px] truncate">
+                  {aiGen.generator}
+                </span>
+              ) : undefined
+            }
+          />
           <div className="flex flex-col gap-2">
             {aiGen.prompt && (
               <div className="flex flex-col gap-1">
@@ -1932,7 +2429,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               </button>
             )}
           </div>
-        </InspectorSectionCard>
+        </div>
       );
     }
 
@@ -1977,15 +2474,11 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         : null;
 
       return (
-        <InspectorSectionCard
-          key="photoExif"
-          cardId="photoExif"
-          title="拍摄参数 (EXIF)"
-          icon={<Camera16Regular className="w-3.5 h-3.5" />}
-          isDraggingSelf={isDraggingSelf}
-          onStartHeaderDrag={handleStartHeaderDrag}
-          onHeaderContextMenu={handleHeaderContextMenu}
-        >
+        <div key="photoExif" data-inspector-card="photoExif" className="flex flex-col gap-2">
+          <InspectorSubSectionHeader
+            title="拍摄参数 (EXIF)"
+            icon={<Camera16Regular className="w-3.5 h-3.5" />}
+          />
           <div className="flex flex-col gap-2">
             {summary && (
               <div className="w-full py-[6.5px] px-2 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)]/55 text-center text-[11.5px] font-semibold charkle-mono charkle-tabular text-[var(--text-primary)]">
@@ -2028,7 +2521,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               )}
             </div>
           </div>
-        </InspectorSectionCard>
+        </div>
       );
     }
 
@@ -2042,14 +2535,10 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               exif?.dpiWidth != null ? `${Math.round(exif.dpiWidth)} DPI` : null,
             ]
               .filter(Boolean)
-              .join(' · ')
+              .join(' / ')
           : '';
-      const canRefreshRich = Boolean(
-        targetAsset.sourceURL &&
-          (targetAsset.richMetadata?.githubRepo ||
-            targetAsset.richMetadata?.socialPost ||
-            targetAsset.mediaKind === 'webBookmark'),
-      );
+      const hasExtraSpecSiblings =
+        availableCardSet.has('photoExif') || availableCardSet.has('aiGeneration');
 
       let sourceHost = targetAsset.sourceDomain ?? '';
       if (!sourceHost && targetAsset.sourceURL) {
@@ -2061,49 +2550,13 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       }
 
       return (
-        <InspectorSectionCard
-          key="mediaSpecs"
-          cardId="mediaSpecs"
-          title={targetAsset.mediaKind === 'document' ? '文件信息' : '媒体信息'}
-          icon={<Info16Regular className="w-3.5 h-3.5" />}
-          trailing={
-            canRefreshRich ? (
-              <button
-                type="button"
-                disabled={refreshingRichAssetId === targetAsset.id}
-                title="刷新富媒体元数据"
-                onClick={async () => {
-                  const reqAssetId = targetAsset.id;
-                  setRefreshingRichAssetId(reqAssetId);
-                  try {
-                    await refreshRichAsset(reqAssetId);
-                    setPreviewFallbackThumb(false);
-                    setPreviewLoadFailed(false);
-                    setThumbBustNonce((n) => n + 1);
-                  } catch (err) {
-                    pushToast({
-                      message: `刷新元数据失败：${err instanceof Error ? err.message : String(err)}`,
-                      tone: 'error',
-                    });
-                  } finally {
-                    setRefreshingRichAssetId((cur) => (cur === reqAssetId ? null : cur));
-                  }
-                }}
-                className="charkle-pressable inline-flex items-center gap-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--accent)] disabled:opacity-50 cursor-pointer"
-              >
-                <ArrowSync16Regular
-                  className={`w-3 h-3 ${
-                    refreshingRichAssetId === targetAsset.id ? 'animate-spin motion-reduce:animate-none' : ''
-                  }`}
-                />
-                <span>刷新</span>
-              </button>
-            ) : undefined
-          }
-          isDraggingSelf={isDraggingSelf}
-          onStartHeaderDrag={handleStartHeaderDrag}
-          onHeaderContextMenu={handleHeaderContextMenu}
-        >
+        <div key="mediaSpecs" data-inspector-card="mediaSpecs" className="flex flex-col gap-1.5">
+          {hasExtraSpecSiblings && (
+            <InspectorSubSectionHeader
+              title={targetAsset.mediaKind === 'document' ? '文件信息' : '媒体信息'}
+              icon={<Info16Regular className="w-3.5 h-3.5" />}
+            />
+          )}
           <div className="flex flex-col">
             <SpecRow label="类型" value={displayTypeLabel(targetAsset)} />
 
@@ -2278,7 +2731,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               !targetAsset.richMetadata?.webPage &&
               renderClipAnnotationsSummary(targetAsset)}
           </div>
-        </InspectorSectionCard>
+        </div>
       );
     }
 
@@ -2287,15 +2740,11 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       if (!repo) return null;
 
       return (
-        <InspectorSectionCard
-          key="githubRepo"
-          cardId="githubRepo"
-          title="GitHub 仓库信息"
-          icon={<Code16Regular className="w-3.5 h-3.5" />}
-          isDraggingSelf={isDraggingSelf}
-          onStartHeaderDrag={handleStartHeaderDrag}
-          onHeaderContextMenu={handleHeaderContextMenu}
-        >
+        <div key="githubRepo" data-inspector-card="githubRepo" className="flex flex-col gap-2">
+          <InspectorSubSectionHeader
+            title="GitHub 仓库信息"
+            icon={<Code16Regular className="w-3.5 h-3.5" />}
+          />
           <div className="flex flex-col gap-2">
             <div className="flex items-center gap-2.5 text-[11.5px] charkle-tabular">
               <span className="font-semibold text-[var(--text-primary)]">
@@ -2320,7 +2769,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               <span>在应用内阅读完整 README</span>
             </button>
           </div>
-        </InspectorSectionCard>
+        </div>
       );
     }
 
@@ -2389,26 +2838,26 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         };
 
         return (
-          <InspectorSectionCard
+          <div
             key="socialMediaExtract"
-            cardId="socialMediaExtract"
-            title={isGenericVideoWebBookmark ? '网页视频与摘要' : '网页摘要与媒体提取'}
-            icon={<ImageMultiple16Regular className="w-3.5 h-3.5" />}
-            trailing={
-              hasBoundLocalVideo ? (
-                <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] text-[9.5px] font-semibold">
-                  本地视频
-                </span>
-              ) : webAttachments.length > 0 ? (
-                <span className="text-[10px] font-medium text-[var(--text-tertiary)] charkle-tabular">
-                  {webAttachments.length} 项
-                </span>
-              ) : undefined
-            }
-            isDraggingSelf={isDraggingSelf}
-            onStartHeaderDrag={handleStartHeaderDrag}
-            onHeaderContextMenu={handleHeaderContextMenu}
+            data-inspector-card="socialMediaExtract"
+            className="flex flex-col gap-2"
           >
+            <InspectorSubSectionHeader
+              title={isGenericVideoWebBookmark ? '网页视频与摘要' : '网页摘要与媒体提取'}
+              icon={<ImageMultiple16Regular className="w-3.5 h-3.5" />}
+              trailing={
+                hasBoundLocalVideo ? (
+                  <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] text-[9.5px] font-semibold">
+                    本地视频
+                  </span>
+                ) : webAttachments.length > 0 ? (
+                  <span className="text-[10px] font-medium text-[var(--text-tertiary)] charkle-tabular">
+                    {webAttachments.length} 项
+                  </span>
+                ) : undefined
+              }
+            />
             <div className="flex flex-col gap-2">
               {(webPage?.siteName || webPage?.authorName || webPage?.publishedAtText) && (
                 <div className="text-[11px] text-[var(--text-secondary)] truncate">
@@ -2587,7 +3036,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
 
               {renderClipAnnotationsSummary(targetAsset)}
             </div>
-          </InspectorSectionCard>
+          </div>
         );
       }
 
@@ -2718,40 +3167,40 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       };
 
       return (
-        <InspectorSectionCard
+        <div
           key="socialMediaExtract"
-          cardId="socialMediaExtract"
-          title={
-            isVideoPlatform
-              ? '视频书签与摘要'
-              : isStreamingVideoBookmark
-                ? '视频作品保存'
-                : isXhs
-                  ? '笔记媒体提取'
-                  : isDouyin
-                    ? '作品媒体提取'
-                    : '推文媒体提取'
-          }
-          icon={<ImageMultiple16Regular className="w-3.5 h-3.5" />}
-          trailing={
-            <div className="inline-flex items-center gap-1.5">
-              <span
-                style={{ backgroundColor: platformBg }}
-                className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] text-[9.5px] font-semibold text-white"
-              >
-                {platformLabel}
-              </span>
-              {!isStreamingVideoBookmark && (
-                <span className="text-[10px] font-medium text-[var(--text-tertiary)] charkle-tabular">
-                  {effectiveExtractItems.length} 项
-                </span>
-              )}
-            </div>
-          }
-          isDraggingSelf={isDraggingSelf}
-          onStartHeaderDrag={handleStartHeaderDrag}
-          onHeaderContextMenu={handleHeaderContextMenu}
+          data-inspector-card="socialMediaExtract"
+          className="flex flex-col gap-2"
         >
+          <InspectorSubSectionHeader
+            title={
+              isVideoPlatform
+                ? '视频书签与摘要'
+                : isStreamingVideoBookmark
+                  ? '视频作品保存'
+                  : isXhs
+                    ? '笔记媒体提取'
+                    : isDouyin
+                      ? '作品媒体提取'
+                      : '推文媒体提取'
+            }
+            icon={<ImageMultiple16Regular className="w-3.5 h-3.5" />}
+            trailing={
+              <div className="inline-flex items-center gap-1.5">
+                <span
+                  style={{ backgroundColor: platformBg }}
+                  className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] text-[9.5px] font-semibold text-white"
+                >
+                  {platformLabel}
+                </span>
+                {!isStreamingVideoBookmark && (
+                  <span className="text-[10px] font-medium text-[var(--text-tertiary)] charkle-tabular">
+                    {effectiveExtractItems.length} 项
+                  </span>
+                )}
+              </div>
+            }
+          />
           <div className="flex flex-col gap-2">
             <div className="flex items-center gap-2 min-w-0">
               {avatarSrc && !socialAvatarFailed ? (
@@ -3077,11 +3526,531 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
 
             {renderClipAnnotationsSummary(targetAsset)}
           </div>
-        </InspectorSectionCard>
+        </div>
       );
     }
 
     return null;
+  };
+
+  // -------------------------------------------------------------------------
+  // Merged Similar Assets Section & Major Collapsible Category Renderer
+  // -------------------------------------------------------------------------
+
+  const renderSimilarAssetsContent = () => (
+    <div data-inspector-card="similarAssets" className="flex flex-col gap-2">
+      {showSimilarSkeleton ? (
+        <InspectorSimilarSkeleton />
+      ) : similar.length === 0 ? (
+        <div className="flex flex-col items-center text-center gap-2 py-4 px-2">
+          <EmptyStateVignette kind="noResults" compact />
+          <div className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+            暂无视觉或色彩相近的素材
+          </div>
+          <p className="text-[10.5px] text-[var(--text-tertiary)] leading-relaxed">
+            导入更多素材或等待本地视觉特征索引完成后，这里会自动呈现同风格相似项目。
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 gap-2">
+          {similar.map((scored) => {
+            const ratio = Math.max(
+              0.68,
+              Math.min(
+                1.5,
+                scored.asset.pixelHeight > 0
+                  ? scored.asset.pixelWidth / scored.asset.pixelHeight
+                  : 1,
+              ),
+            );
+            return (
+              <button
+                key={scored.asset.id}
+                type="button"
+                onPointerDown={(e) => {
+                  beginPointerDrag(e, {
+                    kind: 'assets',
+                    assetIds: [scored.asset.id],
+                    previewAssetId: scored.asset.id,
+                    title: scored.asset.title,
+                  });
+                }}
+                onClick={() => {
+                  if (wasRecentPointerDrag()) return;
+                  setSelection([scored.asset.id], scored.asset.id);
+                  if (isQuickLookHosted && !isPlainWebBookmark(scored.asset)) {
+                    openQuickLook(scored.asset.id, null);
+                  }
+                }}
+                onDoubleClick={() => {
+                  setSelection([scored.asset.id], scored.asset.id);
+                  if (isPlainWebBookmark(scored.asset) && scored.asset.sourceURL) {
+                    const domain = formatBookmarkDomain(scored.asset);
+                    void transport
+                      .openExternalUrl(scored.asset.sourceURL)
+                      .then(() => {
+                        pushToast({
+                          message: `已在默认浏览器中打开 ${domain}`,
+                          tone: 'info',
+                        });
+                      })
+                      .catch(() => {
+                        pushToast({ message: '无法在默认浏览器中打开链接', tone: 'error' });
+                      });
+                    void markAssetOpened(scored.asset.id);
+                  } else {
+                    openQuickLook(scored.asset.id, null);
+                  }
+                }}
+                title={
+                  scored.matchReasons.length > 0
+                    ? `${scored.asset.title} (${scored.matchReasons.join(' / ')})`
+                    : scored.asset.title
+                }
+                style={{ aspectRatio: String(ratio) }}
+                className={[
+                  'group relative rounded-[var(--win-radius-card)] overflow-hidden border border-[var(--win-card-frame-stroke)] hover:border-[var(--accent)] cursor-pointer',
+                  isAlphaCapableMediaAsset(scored.asset)
+                    ? 'charkle-alpha-stage'
+                    : 'bg-[var(--bg-elevated)]',
+                ].join(' ')}
+              >
+                <img
+                  src={withThumbCacheBust(
+                    transport.thumbnailUrl(scored.asset.id, 'grid520'),
+                    scored.asset.updatedAt,
+                  )}
+                  alt={scored.asset.title}
+                  loading="lazy"
+                  draggable={false}
+                  className="w-full h-full object-cover charkle-media-zoom"
+                />
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+
+  const groupSlotRefCallbacks = useMemo<
+    Record<InspectorGroupId, (el: HTMLDivElement | null) => void>
+  >(() => {
+    const makeRef = (id: InspectorGroupId) => (el: HTMLDivElement | null) => {
+      if (el) {
+        groupSlotElsRef.current.set(id, el);
+      } else {
+        groupSlotElsRef.current.delete(id);
+      }
+    };
+    return {
+      overview: makeRef('overview'),
+      colorsAndTags: makeRef('colorsAndTags'),
+      sourceMedia: makeRef('sourceMedia'),
+      notesAndText: makeRef('notesAndText'),
+      specsAndParams: makeRef('specsAndParams'),
+      similar: makeRef('similar'),
+    };
+  }, []);
+
+  const activeDraggedGroupIndex = activeGroupDragId
+    ? visibleGroups.indexOf(activeGroupDragId)
+    : -1;
+  const reducedMotionActive = isReducedMotionPreferred(animationsDisabled);
+
+  const renderSingleAssetGroup = (
+    groupId: InspectorGroupId,
+    index: number,
+    targetAsset: AssetRecord,
+  ) => {
+    const def = INSPECTOR_GROUP_MAP[groupId];
+    if (!def) return null;
+
+    const expanded = expandedGroupSet.has(groupId);
+    const isPressingSelf = pressingGroupId === groupId && activeGroupDragId === null;
+    const isDraggingSelf = activeGroupDragId === groupId;
+    const isAnyDragging = activeGroupDragId !== null;
+    const isJustDropped = justDroppedGroupId === groupId;
+    const ripple = computeInspectorRippleMetrics(
+      index,
+      activeDraggedGroupIndex,
+      reducedMotionActive,
+    );
+
+    let icon: React.ReactNode = <Info16Regular className="w-3.5 h-3.5" />;
+    let title = def.title;
+    let summary: React.ReactNode = null;
+    let expandedAction: React.ReactNode = null;
+    let body: React.ReactNode = null;
+
+    if (groupId === 'overview') {
+      icon = <Image16Regular className="w-3.5 h-3.5" />;
+      if (!expanded) {
+        summary = (
+          <>
+            {targetAsset.isTrashed ? (
+              <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--danger-soft)] text-[var(--danger)] text-[10px] font-medium">
+                回收站
+              </span>
+            ) : (
+              <span className="text-[10.5px] text-[var(--text-tertiary)] truncate max-w-[92px]">
+                {folderLabelFor(targetAsset.folderID)}
+              </span>
+            )}
+            {targetAsset.rating > 0 && (
+              <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-[#E5B243] charkle-tabular shrink-0">
+                <Star16Filled className="w-2.5 h-2.5" />
+                <span>{targetAsset.rating}</span>
+              </span>
+            )}
+          </>
+        );
+      }
+      body = (
+        <>
+          {renderSingleAssetCard('previewIdentity', targetAsset)}
+          <InspectorInnerDivider />
+          {renderSingleAssetCard('quickActions', targetAsset)}
+        </>
+      );
+    } else if (groupId === 'colorsAndTags') {
+      icon = <Color16Regular className="w-3.5 h-3.5" />;
+      const previewSwatches =
+        targetAsset.mediaKind === 'document' &&
+        !targetAsset.fileName.toLowerCase().endsWith('.swatch')
+          ? []
+          : targetAsset.dominantColors.slice(0, 3);
+      if (!expanded) {
+        summary = (
+          <>
+            {previewSwatches.length > 0 && (
+              <span className="inline-flex items-center gap-0.5 shrink-0">
+                {previewSwatches.map((swatch) => (
+                  <span
+                    key={swatch.hex}
+                    style={{ backgroundColor: swatch.hex }}
+                    className="w-2 h-2 rounded-full border border-black/15 dark:border-white/20"
+                  />
+                ))}
+              </span>
+            )}
+            {targetAsset.tags.length > 0 ? (
+              <span className="text-[10.5px] text-[var(--text-tertiary)] charkle-tabular shrink-0">
+                {targetAsset.tags.length} 标签
+              </span>
+            ) : targetAsset.suggestedTags.length > 0 ? (
+              <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-medium charkle-tabular shrink-0">
+                {targetAsset.suggestedTags.length} 建议
+              </span>
+            ) : null}
+          </>
+        );
+      } else if (targetAsset.tags.length > 0) {
+        summary = (
+          <span className="text-[10px] text-[var(--text-tertiary)] charkle-tabular shrink-0">
+            {targetAsset.tags.length}
+          </span>
+        );
+      }
+      body = renderSingleAssetCard('colorsAndTags', targetAsset);
+    } else if (groupId === 'sourceMedia') {
+      const hasSocial = availableCardSet.has('socialMediaExtract');
+      const hasGithub = availableCardSet.has('githubRepo');
+      if (!hasSocial && !hasGithub) return null;
+
+      icon =
+        hasGithub && !hasSocial ? (
+          <Code16Regular className="w-3.5 h-3.5" />
+        ) : (
+          <ImageMultiple16Regular className="w-3.5 h-3.5" />
+        );
+
+      const post = targetAsset.richMetadata?.socialPost;
+      const webPage = !post ? targetAsset.richMetadata?.webPage : null;
+      const clipsCount = getVideoClipAnnotations(targetAsset).length;
+      const hasBoundVideo = hasPlayableBoundVideo(targetAsset);
+
+      if (!expanded) {
+        if (hasGithub && !hasSocial && targetAsset.richMetadata?.githubRepo) {
+          summary = (
+            <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[10px] font-medium charkle-tabular">
+              GitHub ★{targetAsset.richMetadata.githubRepo.stars.toLocaleString()}
+            </span>
+          );
+        } else if (post) {
+          const badgeText =
+            post.platform === 'xiaohongshu'
+              ? '小红书'
+              : post.platform === 'douyin'
+                ? '抖音'
+                : post.platform === 'youtube'
+                  ? 'YouTube'
+                  : post.platform === 'bilibili'
+                    ? 'Bilibili'
+                    : post.platform === 'pixiv'
+                      ? 'Pixiv'
+                      : post.platform === 'instagram'
+                        ? 'Instagram'
+                        : post.platform === 'threads'
+                          ? 'Threads'
+                          : post.platform === 'bluesky'
+                            ? 'Bluesky'
+                            : post.platform === 'x'
+                              ? 'X'
+                              : typeof post.platform === 'string' && post.platform.trim()
+                                ? post.platform.trim()
+                                : '社交';
+          summary = (
+            <>
+              <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[10px] font-medium truncate">
+                {badgeText}
+              </span>
+              {clipsCount > 0 ? (
+                <span className="text-[10px] text-[var(--accent)] font-medium charkle-tabular shrink-0">
+                  {clipsCount} 片段
+                </span>
+              ) : hasBoundVideo ? (
+                <span className="text-[10px] text-[var(--accent)] font-medium shrink-0">
+                  本地视频
+                </span>
+              ) : null}
+            </>
+          );
+        } else {
+          const webAttCount = webPage?.attachments?.length ?? 0;
+          summary = (
+            <>
+              <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[10px] font-medium truncate">
+                {hasBoundVideo ? '本地视频' : webPage?.hasVideo ? '网页视频' : '网页'}
+              </span>
+              {clipsCount > 0 ? (
+                <span className="text-[10px] text-[var(--accent)] font-medium charkle-tabular shrink-0">
+                  {clipsCount} 片段
+                </span>
+              ) : webAttCount > 0 ? (
+                <span className="text-[10px] text-[var(--text-tertiary)] charkle-tabular shrink-0">
+                  {webAttCount} 项
+                </span>
+              ) : null}
+            </>
+          );
+        }
+      }
+
+      const cardsInGroup = def.cards.filter((cid) => availableCardSet.has(cid));
+      body = (
+        <>
+          {cardsInGroup.map((cid, idx) => (
+            <React.Fragment key={cid}>
+              {idx > 0 && <InspectorInnerDivider />}
+              {renderSingleAssetCard(cid, targetAsset)}
+            </React.Fragment>
+          ))}
+        </>
+      );
+    } else if (groupId === 'notesAndText') {
+      icon = <DocumentText16Regular className="w-3.5 h-3.5" />;
+      const canRunOcr =
+        targetAsset.mediaKind === 'image' ||
+        targetAsset.mediaKind === 'animatedImage' ||
+        targetAsset.mediaKind === 'designFile';
+      const hasNotes = Boolean(targetAsset.notes?.trim());
+      const hasOcr = Boolean(targetAsset.ocrText?.trim());
+      const hasAiDesc = Boolean(targetAsset.aiDescription?.trim());
+
+      if (!expanded) {
+        const badges: string[] = [];
+        if (hasNotes) badges.push('已备注');
+        if (hasOcr) badges.push(targetAsset.mediaKind === 'document' ? '文档' : 'OCR');
+        if (hasAiDesc && badges.length < 2) badges.push('AI 摘要');
+        if (badges.length > 0) {
+          summary = (
+            <>
+              {badges.map((badge) => (
+                <span
+                  key={badge}
+                  className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[10px] font-medium shrink-0"
+                >
+                  {badge}
+                </span>
+              ))}
+            </>
+          );
+        }
+      }
+
+      if (canRunOcr) {
+        expandedAction = (
+          <button
+            type="button"
+            disabled={runningOcrAssetId === targetAsset.id}
+            aria-label="提取文字"
+            onClick={async () => {
+              const reqAssetId = targetAsset.id;
+              setRunningOcrAssetId(reqAssetId);
+              try {
+                const updated = await transport.runAssetOcr(reqAssetId);
+                if (updated) {
+                  patchSingleAssetInMemory(updated);
+                  pushToast({
+                    message: updated.ocrText
+                      ? '已提取画面文字并建立索引'
+                      : '未在画面中检测到文字',
+                    tone: 'info',
+                  });
+                }
+              } catch (err) {
+                pushToast({
+                  message: `文字识别失败：${err instanceof Error ? err.message : String(err)}`,
+                  tone: 'error',
+                });
+              } finally {
+                setRunningOcrAssetId((cur) => (cur === reqAssetId ? null : cur));
+              }
+            }}
+            className="charkle-pressable inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[10.5px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] disabled:opacity-50 cursor-pointer"
+          >
+            <ScanText16Regular className="w-3 h-3" />
+            <span>
+              {runningOcrAssetId === targetAsset.id
+                ? '识别中…'
+                : targetAsset.ocrText
+                  ? '重新识别'
+                  : '提取文字'}
+            </span>
+          </button>
+        );
+      }
+
+      body = renderSingleAssetCard('notesAndOCR', targetAsset);
+    } else if (groupId === 'specsAndParams') {
+      icon = <Info16Regular className="w-3.5 h-3.5" />;
+      const hasExif = availableCardSet.has('photoExif');
+      const hasAi = availableCardSet.has('aiGeneration');
+      const canRefreshRich = Boolean(
+        targetAsset.sourceURL &&
+          (targetAsset.richMetadata?.githubRepo ||
+            targetAsset.richMetadata?.socialPost ||
+            targetAsset.mediaKind === 'webBookmark'),
+      );
+
+      if (!expanded) {
+        const primarySpec = hasAssetPixelDimensions(targetAsset)
+          ? `${targetAsset.pixelWidth}×${targetAsset.pixelHeight}`
+          : displayTypeLabel(targetAsset);
+        summary = (
+          <>
+            <span className="text-[10.5px] text-[var(--text-tertiary)] charkle-tabular truncate max-w-[84px]">
+              {primarySpec}
+            </span>
+            {hasExif && (
+              <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[9.5px] font-semibold shrink-0">
+                EXIF
+              </span>
+            )}
+            {hasAi && (
+              <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] text-[9.5px] font-semibold shrink-0">
+                AI
+              </span>
+            )}
+          </>
+        );
+      }
+
+      if (canRefreshRich) {
+        expandedAction = (
+          <button
+            type="button"
+            disabled={refreshingRichAssetId === targetAsset.id}
+            title="刷新富媒体元数据"
+            onClick={async () => {
+              const reqAssetId = targetAsset.id;
+              setRefreshingRichAssetId(reqAssetId);
+              try {
+                await refreshRichAsset(reqAssetId);
+                setPreviewFallbackThumb(false);
+                setPreviewLoadFailed(false);
+                setThumbBustNonce((n) => n + 1);
+              } catch (err) {
+                pushToast({
+                  message: `刷新元数据失败：${err instanceof Error ? err.message : String(err)}`,
+                  tone: 'error',
+                });
+              } finally {
+                setRefreshingRichAssetId((cur) => (cur === reqAssetId ? null : cur));
+              }
+            }}
+            className="charkle-pressable inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--accent)] hover:bg-[var(--win-subtle-hover)] disabled:opacity-50 cursor-pointer"
+          >
+            <ArrowSync16Regular
+              className={`w-3 h-3 ${
+                refreshingRichAssetId === targetAsset.id
+                  ? 'animate-spin motion-reduce:animate-none'
+                  : ''
+              }`}
+            />
+            <span>刷新</span>
+          </button>
+        );
+      }
+
+      const cardsInGroup = def.cards.filter((cid) => availableCardSet.has(cid));
+      body = (
+        <>
+          {cardsInGroup.map((cid, idx) => (
+            <React.Fragment key={cid}>
+              {idx > 0 && <InspectorInnerDivider />}
+              {renderSingleAssetCard(cid, targetAsset)}
+            </React.Fragment>
+          ))}
+        </>
+      );
+    } else if (groupId === 'similar') {
+      icon = <Grid16Regular className="w-3.5 h-3.5" />;
+      title = '类似项目';
+      summary = showSimilarSkeleton ? (
+        <span className="text-[10px] text-[var(--text-tertiary)] shrink-0">匹配中…</span>
+      ) : similar.length > 0 ? (
+        <span
+          className={[
+            'px-1.5 py-[1px] rounded-full text-[10px] font-semibold charkle-tabular shrink-0',
+            expanded
+              ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+              : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]',
+          ].join(' ')}
+        >
+          {similar.length}
+        </span>
+      ) : (
+        <span className="text-[10px] text-[var(--text-tertiary)] charkle-tabular shrink-0">0</span>
+      );
+      body = renderSimilarAssetsContent();
+    }
+
+    return (
+      <InspectorCategoryGroup
+        key={groupId}
+        groupId={groupId}
+        title={title}
+        icon={icon}
+        expanded={expanded}
+        onExpandedChange={(next) => handleGroupExpandedChange(groupId, next)}
+        summary={summary}
+        expandedAction={expandedAction}
+        slotRef={groupSlotRefCallbacks[groupId]}
+        isPressingSelf={isPressingSelf}
+        isDraggingSelf={isDraggingSelf}
+        isAnyDragging={isAnyDragging}
+        isJustDropped={isJustDropped}
+        rippleOffsetY={ripple.offsetY}
+        rippleDelayMs={ripple.delayMs}
+        onHeaderClickCapture={handleHeaderClickCapture}
+        onStartHeaderDrag={handleStartHeaderDrag}
+        onHeaderContextMenu={handleHeaderContextMenu}
+      >
+        {body}
+      </InspectorCategoryGroup>
+    );
   };
 
   // -------------------------------------------------------------------------
@@ -3262,7 +4231,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                           }),
                       );
                     }}
-                    className="win-input-elevation flex items-center gap-1.5 px-2 h-[29px] rounded-[var(--win-radius-control)] bg-[var(--bg-inspector-field)]"
+                    className="win-input-elevation flex items-center gap-1.5 px-2 h-[29px] rounded-[var(--win-radius-control)] bg-[var(--win-workspace-field)]"
                   >
                     <NumberSymbol16Regular className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
                     <input
@@ -3445,19 +4414,25 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     );
   };
 
-  // Context menu position helpers for card reorder menu
-  const contextCardIdx = cardContextMenu
-    ? visibleSections.indexOf(cardContextMenu.cardId)
+  // Context menu position helpers for major category header menu
+  const contextGroupIdx = groupContextMenu
+    ? visibleGroups.indexOf(groupContextMenu.groupId)
     : -1;
-  const contextCardIsFirst = contextCardIdx === 0;
-  const contextCardIsLast =
-    contextCardIdx !== -1 && contextCardIdx === visibleSections.length - 1;
+  const contextGroupIsFirst = contextGroupIdx === 0;
+  const contextGroupIsLast =
+    contextGroupIdx !== -1 && contextGroupIdx === visibleGroups.length - 1;
+  const contextGroupExpanded = groupContextMenu
+    ? expandedGroupSet.has(groupContextMenu.groupId)
+    : false;
 
   return (
     <aside
       aria-label="属性检查器"
       data-testid={isQuickLookHosted ? 'quicklook-inspector-view' : 'inspector-view'}
-      className="relative w-full min-w-0 shrink-0 h-full bg-[var(--bg-inspector)] border-l border-[var(--win-stroke-divider)] flex flex-col overflow-hidden"
+      className={[
+        'relative w-full min-w-0 shrink-0 h-full border-l border-[var(--win-stroke-divider)] flex flex-col overflow-hidden',
+        isQuickLookHosted ? 'bg-[var(--win-workspace-inspector)]' : 'charkle-inspector-surface',
+      ].join(' ')}
     >
       {/* Subtle top ambient tint ONLY for single asset */}
       {asset && (
@@ -3468,27 +4443,10 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         />
       )}
 
-      {/* Top Synchronized Info | Similar Tab Switcher (1:1 macOS InspectorView.swift, 10px top inset) */}
-      {asset && (
-        <div className="relative z-10 shrink-0 px-3 pt-[10px] pb-2">
-          <SegmentedControl<InspectorTab>
-            value={inspectorTab}
-            onChange={setInspectorTab}
-            ariaLabel="检查器标签页"
-            size="xs"
-            className="w-full grid grid-cols-2"
-            options={[
-              { value: 'info', label: '信息' },
-              {
-                value: 'similar',
-                label: similar.length > 0 ? `类似项目 (${similar.length})` : '类似项目',
-              },
-            ]}
-          />
-        </div>
-      )}
-
-      <div className="relative z-10 flex-1 min-h-0 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden px-3 py-2 flex flex-col gap-2.5">
+      <div
+        ref={scrollContainerRef}
+        className="relative z-10 flex-1 min-h-0 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden px-2.5 py-2.5 flex flex-col gap-2"
+      >
         {selectedAssets.length === 0 ? (
           <div className="flex-1 flex flex-col items-center justify-center text-center gap-3 px-4 py-10">
             <EmptyStateVignette kind="emptyInspector" compact />
@@ -3503,117 +4461,26 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           </div>
         ) : selectedAssets.length > 1 ? (
           renderMultiSelectBatchInspector()
-        ) : asset && inspectorTab === 'similar' ? (
-          /* Tab 2: Similar Assets Grid (1:1 macOS singleAssetSimilarTab) */
-          <div className="flex flex-col gap-2.5 charkle-pane-fade">
-            <div className="text-[11.5px] font-medium text-[var(--text-secondary)] truncate">
-              与「{asset.title}」相似的素材
-            </div>
-
-            {showSimilarSkeleton ? (
-              <InspectorSimilarSkeleton />
-            ) : similar.length === 0 ? (
-              <div className="flex flex-col items-center text-center gap-2.5 py-9 px-3">
-                <EmptyStateVignette kind="noResults" compact />
-                <div className="text-[12px] font-medium text-[var(--text-secondary)]">
-                  暂无视觉或色彩相近的素材
-                </div>
-                <p className="text-[11px] text-[var(--text-tertiary)] leading-relaxed">
-                  导入更多素材或等待本地视觉特征索引完成后，这里会自动呈现同风格相似项目。
-                </p>
-              </div>
-            ) : (
-              <div className="grid grid-cols-2 gap-2">
-                {similar.map((scored) => {
-                  const ratio = Math.max(
-                    0.68,
-                    Math.min(
-                      1.5,
-                      scored.asset.pixelHeight > 0
-                        ? scored.asset.pixelWidth / scored.asset.pixelHeight
-                        : 1,
-                    ),
-                  );
-                  return (
-                    <button
-                      key={scored.asset.id}
-                      type="button"
-                      onPointerDown={(e) => {
-                        beginPointerDrag(e, {
-                          kind: 'assets',
-                          assetIds: [scored.asset.id],
-                          previewAssetId: scored.asset.id,
-                          title: scored.asset.title,
-                        });
-                      }}
-                      onClick={() => {
-                        if (wasRecentPointerDrag()) return;
-                        setSelection([scored.asset.id], scored.asset.id);
-                        if (isQuickLookHosted && !isPlainWebBookmark(scored.asset)) {
-                          openQuickLook(scored.asset.id, null);
-                        }
-                      }}
-                      onDoubleClick={() => {
-                        setSelection([scored.asset.id], scored.asset.id);
-                        if (isPlainWebBookmark(scored.asset) && scored.asset.sourceURL) {
-                          const domain = formatBookmarkDomain(scored.asset);
-                          void transport
-                            .openExternalUrl(scored.asset.sourceURL)
-                            .then(() => {
-                              pushToast({
-                                message: `已在默认浏览器中打开 ${domain}`,
-                                tone: 'info',
-                              });
-                            })
-                            .catch(() => {
-                              pushToast({ message: '无法在默认浏览器中打开链接', tone: 'error' });
-                            });
-                          void markAssetOpened(scored.asset.id);
-                        } else {
-                          openQuickLook(scored.asset.id, null);
-                        }
-                      }}
-                      title={
-                        scored.matchReasons.length > 0
-                          ? `${scored.asset.title} · ${scored.matchReasons.join(' / ')}`
-                          : scored.asset.title
-                      }
-                      style={{ aspectRatio: String(ratio) }}
-                      className="group relative rounded-[var(--win-radius-card)] overflow-hidden bg-[var(--bg-elevated)] border border-[var(--win-stroke-card)] hover:border-[var(--accent)] cursor-pointer"
-                    >
-                      <img
-                        src={withThumbCacheBust(
-                          transport.thumbnailUrl(scored.asset.id, 'grid520'),
-                          scored.asset.updatedAt,
-                        )}
-                        alt={scored.asset.title}
-                        loading="lazy"
-                        draggable={false}
-                        className="w-full h-full object-cover charkle-media-zoom"
-                      />
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
         ) : (
-          /* Tab 1: Reorderable Single Asset Info Cards (9 macOS InspectorInfoSection cards) */
+          /* Unified Single-Asset Collapsible Major Categories (including merged Similar Assets) */
           asset && (
-            <div className="flex flex-col pb-2 charkle-pane-fade">
-              {visibleSections.map((section) => renderSingleAssetCard(section, asset))}
+            <div ref={groupListRef} className="relative flex flex-col gap-2 pb-2 charkle-pane-fade">
+              {visibleGroups.map((groupId, index) =>
+                renderSingleAssetGroup(groupId, index, asset),
+              )}
 
-              {isOrderCustomized && (
+              {isGroupOrderCustomized && (
                 <button
                   type="button"
                   onClick={() => {
-                    resetInspectorCardOrder();
-                    pushToast({ message: '已恢复信息栏默认排序', tone: 'info', durationMs: 2200 });
+                    captureGroupPositionsForFlip();
+                    resetInspectorGroupOrder();
+                    pushToast({ message: '已恢复分类默认排序', tone: 'info', durationMs: 2200 });
                   }}
-                  className="charkle-pressable mx-auto mt-2 inline-flex items-center gap-1 px-2.5 py-[5px] rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)]/80 hover:bg-[var(--bg-subtle)] text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="charkle-pressable mx-auto mt-1 inline-flex items-center gap-1 px-2.5 py-[5px] rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)]/80 hover:bg-[var(--bg-subtle)] text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
                   <ArrowReset20Regular className="w-3 h-3" />
-                  <span>恢复信息栏默认排序</span>
+                  <span>恢复分类默认排序</span>
                 </button>
               )}
             </div>
@@ -3813,23 +4680,66 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         )}
       </Popover>
 
-      {/* Card Header Reorder Context Menu (1:1 macOS InspectorView.swift lines 2409-2457) */}
+      {/* Major Category Header Context Menu (Expand / Collapse / Reorder / Reset) */}
       <Popover
-        open={cardContextMenu !== null}
+        open={groupContextMenu !== null}
         onOpenChange={(open) => {
-          if (!open) setCardContextMenu(null);
+          if (!open) setGroupContextMenu(null);
         }}
-        anchorPoint={cardContextMenu?.point ?? null}
-        className="!z-[170] w-[164px] p-1"
+        anchorPoint={groupContextMenu?.point ?? null}
+        className="!z-[170] w-[184px] p-1"
       >
-        {cardContextMenu && (
+        {groupContextMenu && (
           <div className="flex flex-col gap-0.5 text-[12px]">
             <button
               type="button"
-              disabled={contextCardIsFirst}
               onClick={() => {
-                moveInspectorCardToTop(cardContextMenu.cardId);
-                setCardContextMenu(null);
+                handleGroupExpandedChange(groupContextMenu.groupId, !contextGroupExpanded);
+                setGroupContextMenu(null);
+              }}
+              className="charkle-pressable w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
+            >
+              {contextGroupExpanded ? (
+                <ChevronDoubleUp16Regular className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+              ) : (
+                <ChevronDoubleDown16Regular className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+              )}
+              <span>{contextGroupExpanded ? '折叠此分类' : '展开此分类'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAllInspectorGroupsExpanded(true);
+                setGroupContextMenu(null);
+              }}
+              className="charkle-pressable w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
+            >
+              <ChevronDoubleDown16Regular className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+              <span>展开全部分类</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                resetInspectorExpandedGroups();
+                setGroupContextMenu(null);
+              }}
+              className="charkle-pressable w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
+            >
+              <ChevronDoubleUp16Regular className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+              <span>仅展开核心分类</span>
+            </button>
+
+            <div className="my-1 h-px bg-[var(--win-stroke-divider)]" />
+
+            <button
+              type="button"
+              disabled={contextGroupIsFirst}
+              onClick={() => {
+                const targetId = groupContextMenu.groupId;
+                captureGroupPositionsForFlip();
+                moveInspectorGroupToTop(targetId);
+                triggerGroupSettlePulse(targetId);
+                setGroupContextMenu(null);
               }}
               className="charkle-pressable w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
             >
@@ -3838,10 +4748,13 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             </button>
             <button
               type="button"
-              disabled={contextCardIsFirst}
+              disabled={contextGroupIsFirst}
               onClick={() => {
-                stepInspectorCard(cardContextMenu.cardId, -1, visibleSections);
-                setCardContextMenu(null);
+                const targetId = groupContextMenu.groupId;
+                captureGroupPositionsForFlip();
+                stepInspectorGroup(targetId, -1, visibleGroups);
+                triggerGroupSettlePulse(targetId);
+                setGroupContextMenu(null);
               }}
               className="charkle-pressable w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
             >
@@ -3850,10 +4763,13 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             </button>
             <button
               type="button"
-              disabled={contextCardIsLast}
+              disabled={contextGroupIsLast}
               onClick={() => {
-                stepInspectorCard(cardContextMenu.cardId, 1, visibleSections);
-                setCardContextMenu(null);
+                const targetId = groupContextMenu.groupId;
+                captureGroupPositionsForFlip();
+                stepInspectorGroup(targetId, 1, visibleGroups);
+                triggerGroupSettlePulse(targetId);
+                setGroupContextMenu(null);
               }}
               className="charkle-pressable w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
             >
@@ -3862,10 +4778,13 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             </button>
             <button
               type="button"
-              disabled={contextCardIsLast}
+              disabled={contextGroupIsLast}
               onClick={() => {
-                moveInspectorCardToBottom(cardContextMenu.cardId);
-                setCardContextMenu(null);
+                const targetId = groupContextMenu.groupId;
+                captureGroupPositionsForFlip();
+                moveInspectorGroupToBottom(targetId);
+                triggerGroupSettlePulse(targetId);
+                setGroupContextMenu(null);
               }}
               className="charkle-pressable w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
             >
@@ -3873,20 +4792,23 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               <span>移到最底部</span>
             </button>
 
-            {isOrderCustomized && (
+            {isGroupLayoutCustomized && (
               <>
                 <div className="my-1 h-px bg-[var(--win-stroke-divider)]" />
                 <button
                   type="button"
                   onClick={() => {
-                    resetInspectorCardOrder();
-                    setCardContextMenu(null);
-                    pushToast({ message: '已恢复信息栏默认排序', tone: 'info' });
+                    if (isGroupOrderCustomized) {
+                      captureGroupPositionsForFlip();
+                    }
+                    resetInspectorGroupLayout();
+                    setGroupContextMenu(null);
+                    pushToast({ message: '已恢复默认分类与展开状态', tone: 'info' });
                   }}
                   className="charkle-pressable w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
                 >
                   <ArrowReset20Regular className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
-                  <span>恢复默认排序</span>
+                  <span>恢复默认分类布局</span>
                 </button>
               </>
             )}
@@ -3940,24 +4862,32 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           document.body,
         )}
 
-      {/* Floating Pill Drag Ghost (Fluent acrylic card preview) */}
-      {activeCardDrag &&
+      {/* Floating Pill Drag Ghost (Fluent acrylic category preview with enter/exit motion) */}
+      {floatingDragPill &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
+            ref={dragPillRef}
             aria-hidden="true"
+            data-inspector-drag-pill="true"
+            data-group-id={floatingDragPill.groupId}
+            data-leaving={floatingDragPill.leaving ? 'true' : 'false'}
             style={{
-              transform: `translate3d(${Math.round(activeCardDrag.x + 12)}px, ${Math.round(
-                activeCardDrag.y + 12,
+              transform: `translate3d(${Math.round(dragPillPosRef.current.x + 12)}px, ${Math.round(
+                dragPillPosRef.current.y + 12,
               )}px, 0)`,
             }}
-            className="pointer-events-none fixed top-0 left-0 z-[260]"
+            className="pointer-events-none fixed top-0 left-0 z-[260] will-change-transform"
           >
-            <div className="win-acrylic inline-flex items-center gap-1.5 px-3 py-[7px] rounded-[var(--win-radius-card)] border border-[var(--accent)]/40 text-[12px] font-semibold text-[var(--text-primary)]">
+            <div
+              data-leaving={floatingDragPill.leaving ? 'true' : 'false'}
+              className="win-inspector-drag-pill win-acrylic inline-flex items-center gap-1.5 px-3 py-[7px] rounded-[var(--win-radius-card)] border border-[var(--accent)]/45 text-[12px] font-semibold text-[var(--text-primary)]"
+            >
+              <InspectorDragGripDots highlighted />
               <span className="text-[var(--accent)] inline-flex items-center">
-                {activeCardDrag.icon}
+                {floatingDragPill.icon}
               </span>
-              <span>{activeCardDrag.title}</span>
+              <span>{floatingDragPill.title}</span>
             </div>
           </div>,
           document.body,

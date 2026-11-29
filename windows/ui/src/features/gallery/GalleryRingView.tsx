@@ -36,6 +36,11 @@ import {
 import type { AssetRecord } from '../../types/domain';
 import { FolderMoveMenu } from '../sidebar/FolderMoveMenu';
 import {
+  isAlphaCapableMediaAsset,
+  isInlineDocumentCardAsset,
+  resolveDocumentFormatVisual,
+} from './documentCardPreview';
+import {
   areRingParamsEqual,
   createDefaultRingParams,
   DEFAULT_RING_GALLERY_PARAMS,
@@ -119,6 +124,8 @@ export const GalleryRingView: React.FC<GalleryRingViewProps> = ({
 
   const destination = useCoordinatorStore((s) => s.destination);
   const selectedAssetIds = useCoordinatorStore((s) => s.selectedAssetIds);
+  const workspaceTintSource = useCoordinatorStore((s) => s.workspaceTintSource);
+  const desktopBackdropHex = useCoordinatorStore((s) => s.surfaceState?.desktopBackdropHex ?? null);
   const setSelection = useCoordinatorStore((s) => s.setSelection);
   const clearSelection = useCoordinatorStore((s) => s.clearSelection);
   const openQuickLook = useCoordinatorStore((s) => s.openQuickLook);
@@ -342,7 +349,7 @@ export const GalleryRingView: React.FC<GalleryRingViewProps> = ({
           setFallbackState({ cards, cardScale, verticalBias }),
       },
     });
-  }, [assets, selectedAssetIds, params, isDark, reduceMotion, topInset]);
+  }, [assets, selectedAssetIds, params, isDark, reduceMotion, topInset, workspaceTintSource, desktopBackdropHex]);
 
   // Non-passive wheel listener (strictly suspended while modal overlays / Quick Look are open)
   useEffect(() => {
@@ -397,7 +404,7 @@ export const GalleryRingView: React.FC<GalleryRingViewProps> = ({
     <div
       ref={containerRef}
       data-testid="gallery-ring-view"
-      className="relative flex-1 min-h-0 w-full overflow-hidden bg-[var(--bg-gallery)] select-none"
+      className="relative flex-1 min-h-0 w-full overflow-hidden bg-transparent select-none"
     >
       {/* Full-bleed WebGL2 3D Outside Ring Canvas */}
       <canvas
@@ -469,7 +476,7 @@ export const GalleryRingView: React.FC<GalleryRingViewProps> = ({
                   opacity,
                   transform: 'translate(-50%, -50%)',
                 }}
-                className="pointer-events-auto absolute overflow-hidden bg-[var(--bg-elevated)] shadow-md cursor-pointer"
+                className="pointer-events-auto absolute overflow-hidden bg-[var(--bg-elevated)] ring-1 ring-[var(--win-card-frame-stroke)] shadow-md cursor-pointer"
               >
                 {asset.fileName.toLowerCase().endsWith('.swatch') ? (
                   <div
@@ -482,17 +489,63 @@ export const GalleryRingView: React.FC<GalleryRingViewProps> = ({
                       {(asset.dominantColors[0]?.hex || '#2A60E0').toUpperCase()}
                     </span>
                   </div>
+                ) : isInlineDocumentCardAsset(asset) ? (
+                  (() => {
+                    const docStyle = resolveDocumentFormatVisual(asset);
+                    const excerpt = (asset.richMetadata?.textExcerpt ?? asset.ocrText ?? asset.notes).trim();
+                    return (
+                      <div className="charkle-doc-card w-full h-full flex flex-col overflow-hidden text-left">
+                        <div
+                          aria-hidden="true"
+                          className="h-[3px] w-full shrink-0"
+                          style={{ backgroundColor: docStyle.accentColor }}
+                        />
+                        <div className="px-2.5 py-2 bg-[var(--win-doc-header-surface)] border-b border-[var(--win-doc-divider)] flex items-center justify-between gap-1.5 shrink-0">
+                          <span className="text-[11px] font-semibold text-[var(--text-primary)] truncate">
+                            {asset.title}
+                          </span>
+                          <span className="px-1 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] border border-[var(--win-doc-page-outline)] text-[9px] font-bold charkle-mono text-[var(--text-primary)] shrink-0 leading-none">
+                            {docStyle.ext}
+                          </span>
+                        </div>
+                        <div className="flex-1 min-h-0 px-2.5 py-2 overflow-hidden">
+                          {excerpt ? (
+                            <p className="text-[10.5px] text-[var(--text-secondary)] line-clamp-5 leading-relaxed">
+                              {excerpt}
+                            </p>
+                          ) : (
+                            <div className="flex flex-col gap-1.5 pt-0.5">
+                              <div className="h-[4px] rounded-full bg-black/[0.10] dark:bg-white/[0.14] w-11/12" />
+                              <div className="h-[4px] rounded-full bg-black/[0.08] dark:bg-white/[0.10] w-4/5" />
+                              <div className="h-[4px] rounded-full bg-black/[0.06] dark:bg-white/[0.08] w-3/5" />
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()
                 ) : (
-                  <img
-                    src={appendCacheBust(transport.thumbnailUrl(asset.id, 'grid520'), asset.updatedAt)}
-                    alt={asset.title}
-                    draggable={false}
-                    onError={(e) => {
-                      e.currentTarget.style.display = 'none';
-                    }}
-                    className="w-full h-full object-cover"
-                    style={{ backgroundColor: asset.dominantColors[0]?.hex || undefined }}
-                  />
+                  <div
+                    className={[
+                      'w-full h-full relative',
+                      isAlphaCapableMediaAsset(asset) ? 'charkle-alpha-stage' : '',
+                    ].join(' ')}
+                  >
+                    <img
+                      src={appendCacheBust(transport.thumbnailUrl(asset.id, 'grid520'), asset.updatedAt)}
+                      alt={asset.title}
+                      draggable={false}
+                      onError={(e) => {
+                        e.currentTarget.style.display = 'none';
+                      }}
+                      className="block w-full h-full object-cover"
+                      style={
+                        isAlphaCapableMediaAsset(asset)
+                          ? undefined
+                          : { backgroundColor: asset.dominantColors[0]?.hex || undefined }
+                      }
+                    />
+                  </div>
                 )}
               </button>
             );

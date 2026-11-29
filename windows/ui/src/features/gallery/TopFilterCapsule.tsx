@@ -175,7 +175,14 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
   }, [sectionTitle, destination, folders, smartFolders]);
 
   const visualFilterCount = countVisualFiltersOnly(criteria);
-  const usableWidth = Math.max(240, galleryViewportWidth - 32);
+  const scrollClientWidth =
+    scrollContainer && scrollContainer.clientWidth > 120
+      ? Math.floor(scrollContainer.clientWidth)
+      : 0;
+  const usableWidth = Math.max(
+    240,
+    (scrollClientWidth > 0 ? scrollClientWidth : galleryViewportWidth) - 32,
+  );
 
   // Zero-rerender scroll progress (0 at top -> 1 at >= 48px scrolled)
   const scrollProgress = useMotionValue(0);

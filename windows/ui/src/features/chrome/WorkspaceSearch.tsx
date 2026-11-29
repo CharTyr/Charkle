@@ -49,7 +49,7 @@ export const WorkspaceSearch: React.FC = () => {
   return (
     <div
       data-tauri-drag-region="false"
-      className="win-input-elevation h-8 w-[252px] min-w-[132px] max-w-full shrink flex items-center gap-1.5 rounded-full px-2.5 bg-[var(--win-workspace-search)]"
+      className="win-workspace-search h-8 w-[252px] min-w-[132px] max-w-full shrink flex items-center gap-1.5 rounded-[var(--win-radius-search)] pl-2.5 pr-1.5"
     >
       <Search16Regular aria-hidden="true" className="w-3.5 h-3.5 shrink-0 text-[var(--text-secondary)]" />
       <input
@@ -81,7 +81,7 @@ export const WorkspaceSearch: React.FC = () => {
             clearSearch();
             inputRef.current?.focus();
           }}
-          className="h-5 w-5 inline-flex items-center justify-center rounded-full text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer shrink-0"
+          className="h-5 w-5 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer shrink-0"
         >
           <Dismiss12Regular className="w-3 h-3" />
         </button>
@@ -91,7 +91,7 @@ export const WorkspaceSearch: React.FC = () => {
           title="打开快速跳转与全局命令面板 (Ctrl+J)"
           aria-label="打开命令面板"
           onClick={() => setJumpOpen(true)}
-          className="charkle-pressable px-1.5 py-0.5 rounded-full bg-[var(--win-subtle-hover)] hover:bg-[var(--win-subtle-active)] text-[10.5px] font-medium charkle-mono text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0 cursor-pointer"
+          className="charkle-pressable px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--win-subtle-hover)] hover:bg-[var(--win-subtle-active)] text-[10.5px] font-medium charkle-mono text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0 cursor-pointer"
         >
           Ctrl+J
         </button>

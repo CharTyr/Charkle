@@ -1,6 +1,11 @@
 import { useSyncExternalStore } from 'react';
 import type { CSSProperties } from 'react';
-import type { AccentSource, AssetRecord, PhotoExifMetadata } from '../types/domain';
+import type {
+  AccentSource,
+  AssetRecord,
+  PhotoExifMetadata,
+  WorkspaceTintSource,
+} from '../types/domain';
 
 export type ThemeMode = 'system' | 'light' | 'dark';
 
@@ -17,6 +22,67 @@ export interface FluentAccentPalette {
   ring: string;
   text: string;
 }
+
+export interface WorkspaceTintPalette {
+  /** Normalized `#RRGGBB` source color when tinted, or `null` when neutral. */
+  sourceHex: string | null;
+  rail: string;
+  top: string;
+  canvas: string;
+  inspector: string;
+  micaRail: string;
+  micaTop: string;
+  micaCanvas: string;
+  micaInspector: string;
+  navSelected: string;
+  search: string;
+  searchHover: string;
+  card: string;
+  cardSolid: string;
+  field: string;
+  acrylicHeader: string;
+  acrylicBar: string;
+}
+
+const NEUTRAL_LIGHT_WORKSPACE: WorkspaceTintPalette = {
+  sourceHex: null,
+  rail: '#F3F3F3',
+  top: '#F5F5F5',
+  canvas: '#F6F6F5',
+  inspector: '#F3F3F2',
+  micaRail: 'rgb(243 243 243 / 52%)',
+  micaTop: 'rgb(245 245 245 / 50%)',
+  micaCanvas: 'rgb(246 246 245 / 56%)',
+  micaInspector: 'rgb(243 243 242 / 54%)',
+  navSelected: 'rgba(0, 0, 0, 0.06)',
+  search: 'rgba(255, 255, 255, 0.72)',
+  searchHover: 'rgba(249, 249, 249, 0.84)',
+  card: 'rgba(255, 255, 255, 0.72)',
+  cardSolid: '#FFFFFF',
+  field: 'rgba(255, 255, 255, 0.88)',
+  acrylicHeader: 'rgba(246, 246, 245, 0.80)',
+  acrylicBar: 'rgba(248, 248, 247, 0.76)',
+};
+
+const NEUTRAL_DARK_WORKSPACE: WorkspaceTintPalette = {
+  sourceHex: null,
+  rail: '#1B1C20',
+  top: '#202227',
+  canvas: '#1D1F24',
+  inspector: '#1C1E22',
+  micaRail: 'rgb(27 28 32 / 78%)',
+  micaTop: 'rgb(32 34 39 / 78%)',
+  micaCanvas: 'rgb(29 31 36 / 78%)',
+  micaInspector: 'rgb(28 30 34 / 78%)',
+  navSelected: 'rgba(255, 255, 255, 0.09)',
+  search: 'rgba(255, 255, 255, 0.07)',
+  searchHover: 'rgba(255, 255, 255, 0.11)',
+  card: 'rgb(42 44 50 / 56%)',
+  cardSolid: '#24262C',
+  field: 'rgb(31 33 39 / 72%)',
+  acrylicHeader: 'rgba(29, 31, 36, 0.78)',
+  acrylicBar: 'rgba(32, 34, 39, 0.76)',
+};
 
 const STUDIO_LIGHT_ACCENT: FluentAccentPalette = {
   accent: '#2A60E0',
@@ -273,6 +339,139 @@ export function applyAccentToDocument(
     root.style.setProperty('--accent-soft', palette.soft);
     root.style.setProperty('--accent-ring', palette.ring);
     root.style.setProperty('--accent-text', palette.text);
+  }
+  return palette;
+}
+
+function rgbAlphaCss(rgb: [number, number, number], alphaPercent: number): string {
+  return `rgb(${rgb[0]} ${rgb[1]} ${rgb[2]} / ${alphaPercent}%)`;
+}
+
+/**
+ * Derives a unified, WCAG-calibrated workspace tint palette (rail, top bar, center canvas,
+ * detail inspector, navigation selection, search bar, and floating surfaces) from the live
+ * Windows desktop background color. Achromatic / missing sources fall back cleanly to neutral
+ * frosted Mica surfaces.
+ */
+export function deriveWorkspaceTintPalette(
+  sourceHex: string | null | undefined,
+  isDark: boolean,
+): WorkspaceTintPalette {
+  const rgb = parseHexRgb(sourceHex);
+  if (!rgb) {
+    return isDark ? { ...NEUTRAL_DARK_WORKSPACE } : { ...NEUTRAL_LIGHT_WORKSPACE };
+  }
+
+  const normalizedSource = rgbToHex(rgb[0], rgb[1], rgb[2]);
+  const [h, s] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
+
+  // Genuine monochrome / grayscale wallpapers stay pure calm neutral without artificial dyeing.
+  if (s < 0.05) {
+    return isDark ? { ...NEUTRAL_DARK_WORKSPACE } : { ...NEUTRAL_LIGHT_WORKSPACE };
+  }
+
+  const chromaFactor = Math.min(1, (s - 0.05) / 0.25);
+  const hueDamp = h >= 38 && h <= 78 ? 0.82 : 1.0;
+
+  if (!isDark) {
+    const sRail = (0.12 + 0.14 * Math.min(1, s)) * chromaFactor * hueDamp;
+    const railRgb = hslToRgb(h, sRail, 0.925);
+    const topRgb = hslToRgb(h, sRail, 0.94);
+    const canvasRgb = hslToRgb(h, sRail * 0.85, 0.955);
+    const inspectorRgb = hslToRgb(h, sRail * 0.92, 0.935);
+    const navTintRgb = hslToRgb(h, Math.min(0.45, sRail * 1.6), 0.36);
+
+    return {
+      sourceHex: normalizedSource,
+      rail: rgbToHex(...railRgb),
+      top: rgbToHex(...topRgb),
+      canvas: rgbToHex(...canvasRgb),
+      inspector: rgbToHex(...inspectorRgb),
+      micaRail: rgbAlphaCss(railRgb, 54),
+      micaTop: rgbAlphaCss(topRgb, 52),
+      micaCanvas: rgbAlphaCss(canvasRgb, 58),
+      micaInspector: rgbAlphaCss(inspectorRgb, 56),
+      navSelected: rgbAlphaCss(navTintRgb, 14),
+      search: 'rgba(255, 255, 255, 0.62)',
+      searchHover: 'rgba(255, 255, 255, 0.78)',
+      card: 'rgba(255, 255, 255, 0.66)',
+      cardSolid: '#FFFFFF',
+      field: 'rgba(255, 255, 255, 0.82)',
+      acrylicHeader: rgbAlphaCss(canvasRgb, 78),
+      acrylicBar: rgbAlphaCss(topRgb, 74),
+    };
+  }
+
+  // Dark mode: rich low-saturation atmospheric tint unified across rail, topbar, center & detail.
+  const sRail = (0.20 + 0.16 * Math.min(1, s)) * chromaFactor * hueDamp;
+  const sCanvas = sRail * 0.92;
+  const sInspector = sRail * 0.96;
+  const sControl = sRail * 0.80;
+
+  const railRgb = hslToRgb(h, sRail, 0.105);
+  const topRgb = hslToRgb(h, sRail, 0.125);
+  const canvasRgb = hslToRgb(h, sCanvas, 0.115);
+  const inspectorRgb = hslToRgb(h, sInspector, 0.108);
+  const navSelectedRgb = hslToRgb(h, sControl, 0.215);
+  const searchRgb = hslToRgb(h, sControl, 0.21);
+  const searchHoverRgb = hslToRgb(h, sControl, 0.25);
+  const cardRgb = hslToRgb(h, sControl * 0.78, 0.19);
+  const fieldRgb = hslToRgb(h, sControl * 0.72, 0.155);
+
+  return {
+    sourceHex: normalizedSource,
+    rail: rgbToHex(...railRgb),
+    top: rgbToHex(...topRgb),
+    canvas: rgbToHex(...canvasRgb),
+    inspector: rgbToHex(...inspectorRgb),
+    micaRail: rgbAlphaCss(railRgb, 82),
+    micaTop: rgbAlphaCss(topRgb, 82),
+    micaCanvas: rgbAlphaCss(canvasRgb, 82),
+    micaInspector: rgbAlphaCss(inspectorRgb, 82),
+    navSelected: rgbToHex(...navSelectedRgb),
+    search: rgbToHex(...searchRgb),
+    searchHover: rgbToHex(...searchHoverRgb),
+    card: rgbAlphaCss(cardRgb, 56),
+    cardSolid: rgbToHex(...cardRgb),
+    field: rgbAlphaCss(fieldRgb, 72),
+    acrylicHeader: rgbAlphaCss(canvasRgb, 78),
+    acrylicBar: rgbAlphaCss(topRgb, 76),
+  };
+}
+
+/**
+ * Applies either automatic desktop-background-sampled workspace tinting (`backdrop`) or pure
+ * neutral frosted Mica surfaces (`neutral`) to `:root` CSS custom properties.
+ */
+export function applyWorkspaceTintToDocument(
+  tintSource: WorkspaceTintSource,
+  desktopBackdropHex: string | null | undefined,
+  systemAccentHex: string | null | undefined,
+  isDark: boolean,
+): WorkspaceTintPalette {
+  const effectiveSource =
+    tintSource === 'backdrop' ? (desktopBackdropHex ?? systemAccentHex ?? null) : null;
+  const palette = deriveWorkspaceTintPalette(effectiveSource, isDark);
+
+  if (typeof document !== 'undefined') {
+    const root = document.documentElement;
+    root.dataset.workspaceTint = tintSource;
+    root.style.setProperty('--win-workspace-rail', palette.rail);
+    root.style.setProperty('--win-workspace-top', palette.top);
+    root.style.setProperty('--win-workspace-canvas', palette.canvas);
+    root.style.setProperty('--win-workspace-inspector', palette.inspector);
+    root.style.setProperty('--win-workspace-mica-rail', palette.micaRail);
+    root.style.setProperty('--win-workspace-mica-top', palette.micaTop);
+    root.style.setProperty('--win-workspace-mica-canvas', palette.micaCanvas);
+    root.style.setProperty('--win-workspace-mica-inspector', palette.micaInspector);
+    root.style.setProperty('--win-workspace-nav-selected', palette.navSelected);
+    root.style.setProperty('--win-workspace-search', palette.search);
+    root.style.setProperty('--win-workspace-search-hover', palette.searchHover);
+    root.style.setProperty('--win-workspace-card', palette.card);
+    root.style.setProperty('--win-workspace-card-solid', palette.cardSolid);
+    root.style.setProperty('--win-workspace-field', palette.field);
+    root.style.setProperty('--win-acrylic-header-bg', palette.acrylicHeader);
+    root.style.setProperty('--win-acrylic-bar-bg', palette.acrylicBar);
   }
   return palette;
 }

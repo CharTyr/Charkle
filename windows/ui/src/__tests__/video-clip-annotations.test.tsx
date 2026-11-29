@@ -531,6 +531,7 @@ describe('Windows Video Clip Annotations (non-destructive time-range bookmarks i
 
     render(<InspectorView />);
 
+    fireEvent.click(screen.getByTestId('inspector-group-toggle-sourceMedia'));
     const summary = screen.getByTestId('inspector-video-clips-summary');
     expect(summary.textContent).toContain('00:30 – 00:44');
     expect(summary.textContent).toContain('高燃剪辑段');

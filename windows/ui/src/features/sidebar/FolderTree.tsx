@@ -68,6 +68,7 @@ function isDescendant(
 export interface FolderTreeProps {
   folders: FolderRecord[];
   activeFolderId: string | null;
+  suppressSelectionMotion?: boolean;
   onSelectFolder: (id: string) => void;
   onCreateSubfolder: (parentId: string, name: string) => Promise<void>;
   onRenameFolder: (id: string, name: string) => Promise<void>;
@@ -89,6 +90,7 @@ interface FolderRowProps {
   node: FolderTreeNode;
   allFolders: FolderRecord[];
   activeFolderId: string | null;
+  suppressSelectionMotion?: boolean;
   selectedFolderIds: Set<string>;
   expandedIds: Set<string>;
   onToggleExpand: (id: string) => void;
@@ -110,6 +112,7 @@ const FolderRow: React.FC<FolderRowProps> = ({
   node,
   allFolders,
   activeFolderId,
+  suppressSelectionMotion = false,
   selectedFolderIds,
   expandedIds,
   onToggleExpand,
@@ -293,7 +296,7 @@ const FolderRow: React.FC<FolderRowProps> = ({
         {isDestinationSelected && !isMultiSelected && (
           <m.span
             layoutId="win-sidebar-indicator"
-            transition={WIN_SPRING_SNAPPY}
+            transition={suppressSelectionMotion ? { duration: 0 } : WIN_SPRING_SNAPPY}
             aria-hidden="true"
             className="pointer-events-none absolute left-0 inset-y-0 my-auto w-[3px] h-4 rounded-full bg-[var(--accent)]"
           />
@@ -683,6 +686,7 @@ const FolderRow: React.FC<FolderRowProps> = ({
               node={child}
               allFolders={allFolders}
               activeFolderId={activeFolderId}
+              suppressSelectionMotion={suppressSelectionMotion}
               selectedFolderIds={selectedFolderIds}
               expandedIds={expandedIds}
               onToggleExpand={onToggleExpand}
@@ -705,6 +709,7 @@ const FolderRow: React.FC<FolderRowProps> = ({
 export const FolderTree: React.FC<FolderTreeProps> = ({
   folders,
   activeFolderId,
+  suppressSelectionMotion = false,
   onSelectFolder,
   onCreateSubfolder,
   onRenameFolder,
@@ -925,6 +930,7 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
             node={node}
             allFolders={folders}
             activeFolderId={activeFolderId}
+            suppressSelectionMotion={suppressSelectionMotion}
             selectedFolderIds={selectedFolderIds}
             expandedIds={expandedIds}
             onToggleExpand={toggleExpand}

@@ -52,6 +52,14 @@ import {
 import { useDndStore } from '../dnd/dndStore';
 import { beginPointerDrag, wasRecentPointerDrag } from '../dnd/PointerDragContext';
 import { FolderMoveMenu } from '../sidebar/FolderMoveMenu';
+import {
+  extractDocumentPreviewSummary,
+  getCachedDocumentExcerpt,
+  isAlphaCapableMediaAsset,
+  isInlineDocumentCardAsset,
+  loadDocumentExcerpt,
+  resolveDocumentFormatVisual,
+} from './documentCardPreview';
 
 export interface AssetCardProps {
   asset: AssetRecord;
@@ -60,6 +68,8 @@ export interface AssetCardProps {
   orderedIds: string[];
   width: number;
   height: number;
+  colSpan?: number;
+  isBeingResized?: boolean;
   x?: number;
   y?: number;
   zIndex?: number;
@@ -180,6 +190,8 @@ const AssetCardContextMenu: React.FC<AssetCardContextMenuProps> = ({
   const clearSelection = useCoordinatorStore((s) => s.clearSelection);
   const activeMoodboardId = useCoordinatorStore((s) => s.activeMoodboardId);
   const setMoodboardGeneratorOpen = useCoordinatorStore((s) => s.setMoodboardGeneratorOpen);
+  const assetCardFrameOverrides = useCoordinatorStore((s) => s.assetCardFrameOverrides);
+  const resetAssetCardFrameOverride = useCoordinatorStore((s) => s.resetAssetCardFrameOverride);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
 
   const folders = useLibraryStore((s) => s.folders);
@@ -191,6 +203,7 @@ const AssetCardContextMenu: React.FC<AssetCardContextMenuProps> = ({
   const transport = getTransport();
   const menuTargetIds = menuState.targetIds;
   const menuCountSuffix = menuTargetIds.length > 1 ? ` (${menuTargetIds.length} 项)` : '';
+  const customFramedTargetIds = menuTargetIds.filter((id) => Boolean(assetCardFrameOverrides[id]));
   const releasableVideoIds = (() => {
     if (menuTargetIds.length === 1 && menuTargetIds[0] === asset.id) {
       return !asset.isTrashed && asset.mediaKind === 'webBookmark' && hasLocalVideoOriginal(asset)
@@ -528,6 +541,36 @@ const AssetCardContextMenu: React.FC<AssetCardContextMenuProps> = ({
               </button>
             )}
 
+            {customFramedTargetIds.length > 0 && (
+              <button
+                type="button"
+                data-testid="asset-card-reset-frame-size"
+                onClick={() => {
+                  const ids = [...customFramedTargetIds];
+                  onClose();
+                  for (const id of ids) {
+                    resetAssetCardFrameOverride(id);
+                  }
+                  pushToast({
+                    message:
+                      ids.length > 1
+                        ? `已恢复 ${ids.length} 项的默认卡片大小`
+                        : '已恢复默认卡片大小',
+                    tone: 'info',
+                  });
+                }}
+                className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
+              >
+                <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
+                  <ArrowUndo16Regular className="w-4 h-4" />
+                </span>
+                <span className="flex-1 min-w-0 truncate">
+                  恢复默认卡片大小
+                  {customFramedTargetIds.length > 1 ? ` (${customFramedTargetIds.length} 项)` : ''}
+                </span>
+              </button>
+            )}
+
             {primaryHex && (
               <button
                 type="button"
@@ -652,6 +695,8 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
   orderedIds,
   width,
   height,
+  colSpan,
+  isBeingResized = false,
   x,
   y,
   zIndex,
@@ -738,7 +783,41 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
   const isVerticalSocialFeed = isXiaohongshu || isDouyin;
   const isSwatch = asset.fileName.toLowerCase().endsWith('.swatch');
   const isAudio = asset.mediaKind === 'audio';
-  const isMarkdownDoc = asset.mediaKind === 'document' && Boolean(asset.richMetadata?.textExcerpt);
+  const isInlineDoc = isInlineDocumentCardAsset(asset);
+  const isAlphaCapable = isAlphaCapableMediaAsset(asset);
+  const directDocText = isInlineDoc
+    ? (asset.richMetadata?.textExcerpt?.trim() || asset.ocrText?.trim() || '')
+    : '';
+  const docExcerptCacheKey = `${asset.id}:${asset.contentHash}:${asset.updatedAt ?? ''}:${asset.isLocalOriginalCached ? '1' : '0'}`;
+  const [lazyDocText, setLazyDocText] = useState<string | null>(() =>
+    isInlineDoc && !directDocText
+      ? (getCachedDocumentExcerpt(docExcerptCacheKey, transport) ?? null)
+      : null,
+  );
+
+  useEffect(() => {
+    if (!isInlineDoc || directDocText) {
+      setLazyDocText(null);
+      return;
+    }
+    const cached = getCachedDocumentExcerpt(docExcerptCacheKey, transport);
+    if (cached !== undefined) {
+      setLazyDocText(cached);
+      return;
+    }
+    let cancelled = false;
+    void loadDocumentExcerpt(
+      docExcerptCacheKey,
+      () => transport.readAssetTextContent(asset.id),
+      transport,
+    ).then((loaded) => {
+      if (!cancelled) setLazyDocText(loaded);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isInlineDoc, directDocText, docExcerptCacheKey, asset.id, transport]);
+
   const hasBoundLocalVideo = asset.mediaKind === 'webBookmark' && hasLocalVideoOriginal(asset);
   const isPlainWebBookmark = isPlainWebBookmarkAsset(asset);
 
@@ -772,7 +851,7 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
     Boolean(gh) ||
     (Boolean(social) && imgFailed) ||
     isAudio ||
-    isMarkdownDoc ||
+    isInlineDoc ||
     (imgFailed && (asset.mediaKind === 'document' || isPlainWebBookmark));
   const mediaBadge = rendersProceduralHeader ? null : resolveMediaBadgeText(asset);
   const showHoverCaption =
@@ -780,7 +859,7 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
     !gh &&
     !social &&
     !isAudio &&
-    !isMarkdownDoc &&
+    !isInlineDoc &&
     (asset.mediaKind === 'image' ||
       asset.mediaKind === 'animatedImage' ||
       asset.mediaKind === 'video');
@@ -877,28 +956,47 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
     }
 
     if (asset.mediaKind === 'document') {
-      const ext = fileExtensionBadge(asset.fileName);
+      const docStyle = resolveDocumentFormatVisual(asset);
       return (
-        <div className="w-full h-full p-3.5 flex flex-col justify-between bg-[var(--bg-elevated)]">
-          <div className="flex items-center justify-between">
-            <span className="px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] text-[10px] font-bold charkle-mono text-[var(--text-primary)]">
-              {ext}
+        <div
+          data-testid="asset-card-document-preview"
+          data-document-format={docStyle.ext}
+          className="charkle-doc-card w-full h-full flex flex-col overflow-hidden"
+        >
+          <div
+            aria-hidden="true"
+            className="h-[3px] w-full shrink-0"
+            style={{ backgroundColor: docStyle.accentColor }}
+          />
+          <div className="px-3 pt-2.5 pb-2 bg-[var(--win-doc-header-surface)] border-b border-[var(--win-doc-divider)] flex items-center gap-2 min-w-0 shrink-0">
+            <span
+              aria-hidden="true"
+              className="h-5 w-5 rounded-[var(--win-radius-control)] inline-flex items-center justify-center shrink-0"
+              style={{
+                backgroundColor: docStyle.accentSoft,
+                color: docStyle.accentColor,
+              }}
+            >
+              <DocumentText16Regular className="w-3.5 h-3.5" />
             </span>
-            <DocumentText16Regular className="w-3.5 h-3.5 text-[var(--text-tertiary)]" />
-          </div>
-          <div className="my-2 flex-1 min-h-0 flex flex-col gap-1.5">
-            <div className="text-[12.5px] font-semibold text-[var(--text-primary)] line-clamp-2">
+            <span className="text-[12px] font-semibold text-[var(--text-primary)] truncate flex-1 min-w-0 leading-tight">
               {asset.title}
-            </div>
+            </span>
+            <span className="px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] border border-[var(--win-doc-page-outline)] text-[9.5px] font-bold charkle-mono text-[var(--text-primary)] shrink-0 leading-none">
+              {docStyle.ext}
+            </span>
+          </div>
+          <div className="px-3 pt-2 pb-2.5 flex-1 min-h-0 flex flex-col gap-1.5 overflow-hidden">
             {asset.notes ? (
-              <p className="text-[11px] text-[var(--text-secondary)] line-clamp-3 leading-relaxed">
+              <p className="text-[11px] text-[var(--text-secondary)] line-clamp-5 leading-[1.55] break-words charkle-prose">
                 {asset.notes}
               </p>
             ) : (
-              <div className="flex flex-col gap-1.5 pt-1">
-                <div className="h-[5px] rounded-full bg-black/[0.09] dark:bg-white/[0.10] w-full" />
-                <div className="h-[5px] rounded-full bg-black/[0.07] dark:bg-white/[0.08] w-4/5" />
-                <div className="h-[5px] rounded-full bg-black/[0.05] dark:bg-white/[0.06] w-3/5" />
+              <div className="flex flex-col gap-2 pt-1">
+                <div className="h-[5px] rounded-full bg-black/[0.10] dark:bg-white/[0.14] w-11/12" />
+                <div className="h-[5px] rounded-full bg-black/[0.08] dark:bg-white/[0.11] w-full" />
+                <div className="h-[5px] rounded-full bg-black/[0.07] dark:bg-white/[0.09] w-4/5" />
+                <div className="h-[5px] rounded-full bg-black/[0.05] dark:bg-white/[0.07] w-3/5" />
               </div>
             )}
           </div>
@@ -985,6 +1083,8 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
         aria-selected={selected}
         data-asset-id={asset.id}
         data-asset-card-id={asset.id}
+        data-card-col-span={colSpan ?? 1}
+        data-card-resizing={isBeingResized ? 'true' : undefined}
         data-asset-hex={cardBackdropHex}
         data-asset-colors={paletteHexes || undefined}
         onPointerDown={(e) => {
@@ -1071,9 +1171,13 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
           'focus-visible:ring-2 focus-visible:ring-[var(--accent)]',
           isBeingDragged ? 'opacity-45' : '',
           spotlighted ? 'charkle-spotlight-pulse' : '',
-          selected
-            ? 'ring-2 ring-[var(--accent)] shadow-[0_4px_14px_rgba(0,0,0,0.16)]'
-            : 'ring-1 ring-[var(--win-stroke-card)] shadow-[0_1px_3px_rgba(0,0,0,0.06)] hover:ring-[var(--border-strong)] hover:shadow-[0_6px_16px_rgba(0,0,0,0.10)]',
+          isBeingResized
+            ? 'ring-2 ring-[var(--accent)] shadow-[0_8px_22px_rgba(0,0,0,0.22)]'
+            : selected
+              ? 'ring-2 ring-[var(--accent)] shadow-[0_4px_14px_rgba(0,0,0,0.16)]'
+            : isInlineDoc
+              ? 'ring-1 ring-[var(--win-doc-border)] shadow-[0_1px_4px_rgba(0,0,0,0.08)] dark:shadow-[0_2px_10px_rgba(0,0,0,0.34)] hover:ring-[var(--win-doc-border-hover)] hover:shadow-[0_6px_16px_rgba(0,0,0,0.14)]'
+              : 'ring-1 ring-[var(--win-card-frame-stroke)] shadow-[0_1px_3px_rgba(0,0,0,0.06)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.28)] hover:ring-[var(--win-card-frame-stroke-hover)] hover:shadow-[0_6px_16px_rgba(0,0,0,0.12)]',
         ].join(' ')}
       >
         {/* Primary media stage */}
@@ -1319,31 +1423,124 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
               {asset.title}
             </div>
           </div>
-        ) : isMarkdownDoc ? (
-          <div className="w-full h-full p-3.5 flex flex-col justify-between bg-[var(--bg-elevated)]">
-            <div className="flex items-center justify-between text-[11px] text-[var(--text-tertiary)]">
-              <span className="px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] text-[10px] font-bold charkle-mono text-[var(--text-primary)]">
-                {asset.richMetadata?.isMarkdown ? 'MD' : fileExtensionBadge(asset.fileName)}
-              </span>
-              <DocumentText16Regular className="w-3.5 h-3.5" />
-            </div>
-            <div className="my-1.5 flex-1 min-h-0 overflow-hidden">
-              <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate mb-1">
-                {asset.title}
+        ) : isInlineDoc ? (
+          (() => {
+            const docStyle = resolveDocumentFormatVisual(asset);
+            const resolvedText = directDocText || lazyDocText || '';
+            const summary = extractDocumentPreviewSummary(
+              resolvedText,
+              asset.title,
+              Boolean(asset.richMetadata?.isMarkdown),
+            );
+            const maxParagraphs =
+              height >= 360 ? 6 : height >= 280 ? 4 : height >= 200 ? 3 : height >= 135 ? 2 : 1;
+            const visibleParagraphs = summary.paragraphs.slice(0, maxParagraphs);
+            const showArticleHeading = Boolean(summary.articleHeading) && height >= 104;
+            const fallbackNotes = !resolvedText && asset.notes?.trim() ? asset.notes.trim() : '';
+            return (
+              <div
+                data-testid="asset-card-document-preview"
+                data-document-format={docStyle.ext}
+                className="charkle-doc-card w-full h-full relative flex flex-col overflow-hidden"
+              >
+                <div
+                  aria-hidden="true"
+                  className="h-[3px] w-full shrink-0"
+                  style={{ backgroundColor: docStyle.accentColor }}
+                />
+                <div className="px-3 pt-2.5 pb-2 bg-[var(--win-doc-header-surface)] border-b border-[var(--win-doc-divider)] flex items-center gap-2 min-w-0 shrink-0">
+                  {docStyle.isWord ? (
+                    <span
+                      aria-hidden="true"
+                      className="h-5 w-5 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[11px] font-bold text-white shrink-0 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.22)]"
+                      style={{ backgroundColor: docStyle.accentColor }}
+                    >
+                      W
+                    </span>
+                  ) : (
+                    <span
+                      aria-hidden="true"
+                      className="h-5 w-5 rounded-[var(--win-radius-control)] inline-flex items-center justify-center shrink-0"
+                      style={{
+                        backgroundColor: docStyle.accentSoft,
+                        color: docStyle.accentColor,
+                      }}
+                    >
+                      <DocumentText16Regular className="w-3.5 h-3.5" />
+                    </span>
+                  )}
+                  <span className="text-[12px] font-semibold text-[var(--text-primary)] truncate flex-1 min-w-0 leading-tight">
+                    {asset.title}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] border border-[var(--win-doc-page-outline)] text-[9.5px] font-bold charkle-mono text-[var(--text-primary)] shrink-0 leading-none">
+                    {docStyle.ext}
+                  </span>
+                </div>
+                <div className="relative flex-1 min-h-0 px-3 pt-2 pb-2.5 overflow-hidden flex flex-col gap-1.5">
+                  {showArticleHeading && (
+                    <div className="text-[11.5px] font-semibold text-[var(--text-primary)] line-clamp-2 leading-snug shrink-0">
+                      {summary.articleHeading}
+                    </div>
+                  )}
+                  {visibleParagraphs.length > 0 ? (
+                    <div className="flex flex-col gap-1.5 min-h-0 overflow-hidden">
+                      {visibleParagraphs.map((paragraph, idx) => (
+                        <p
+                          key={idx}
+                          className={[
+                            'text-[11px] text-[var(--text-secondary)] leading-[1.55] break-words charkle-prose',
+                            visibleParagraphs.length === 1
+                              ? height >= 260
+                                ? 'line-clamp-7'
+                                : 'line-clamp-5'
+                              : idx === 0
+                                ? 'line-clamp-3'
+                                : 'line-clamp-2',
+                          ].join(' ')}
+                        >
+                          {paragraph}
+                        </p>
+                      ))}
+                    </div>
+                  ) : fallbackNotes ? (
+                    <p className="text-[11px] text-[var(--text-secondary)] line-clamp-5 leading-[1.55] break-words charkle-prose">
+                      {fallbackNotes}
+                    </p>
+                  ) : (
+                    <div className="flex flex-col gap-2 pt-1">
+                      <div className="h-[5px] rounded-full bg-black/[0.10] dark:bg-white/[0.14] w-11/12" />
+                      <div className="h-[5px] rounded-full bg-black/[0.08] dark:bg-white/[0.11] w-full" />
+                      <div className="h-[5px] rounded-full bg-black/[0.07] dark:bg-white/[0.09] w-4/5" />
+                      <div className="h-[5px] rounded-full bg-black/[0.05] dark:bg-white/[0.07] w-3/5" />
+                    </div>
+                  )}
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-5 bg-gradient-to-t from-[var(--win-doc-surface)] via-[var(--win-doc-surface)]/80 to-transparent"
+                  />
+                </div>
               </div>
-              <p className="text-[11px] text-[var(--text-secondary)] line-clamp-5 leading-relaxed whitespace-pre-wrap">
-                {asset.richMetadata?.textExcerpt}
-              </p>
-            </div>
-          </div>
+            );
+          })()
         ) : imgFailed ? (
           renderProceduralFallback()
         ) : (
           <div
-            className="w-full h-full relative"
-            style={{
-              backgroundColor: primaryHex ? `${primaryHex}40` : 'var(--bg-subtle)',
-            }}
+            data-alpha-stage={isAlphaCapable ? 'true' : undefined}
+            className={[
+              'w-full h-full relative',
+              isAlphaCapable ? 'charkle-alpha-stage' : '',
+            ].join(' ')}
+            style={
+              isAlphaCapable
+                ? undefined
+                : {
+                    backgroundColor:
+                      primaryHex && !isLightHex(primaryHex)
+                        ? `${primaryHex}38`
+                        : 'var(--bg-subtle)',
+                  }
+            }
           >
             <img
               src={thumbUrl}
@@ -1352,7 +1549,7 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
               decoding="async"
               draggable={false}
               onError={() => setImgFailed(true)}
-              className="w-full h-full object-cover charkle-media-zoom"
+              className="block w-full h-full object-cover charkle-media-zoom"
             />
 
             {/* Strictly cached-only muted hover live preview (140ms dwell debounce + zero black-frame flash) */}
@@ -1409,6 +1606,15 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
               </div>
             )}
           </div>
+        )}
+
+        {/* Crisp inset hairline border keeping dark/transparent/bright edges readable in both themes */}
+        {!selected && !isInlineDoc && !isSwatch && (
+          <div
+            aria-hidden="true"
+            data-testid="asset-card-readable-frame"
+            className="pointer-events-none absolute inset-0 rounded-[inherit] ring-1 ring-inset ring-[var(--win-card-inset-stroke)]"
+          />
         )}
 
         {/* Top-left selection checkbox (22x22) */}

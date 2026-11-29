@@ -70,11 +70,189 @@ async fn document_import_keeps_poster_dimensions_out_of_file_metadata() {
         .thumbnail_url(asset.id, ThumbnailTier::Grid520)
         .is_some());
     assert_eq!(
+        asset
+            .rich_metadata
+            .as_ref()
+            .and_then(|r| r.text_excerpt.as_deref()),
+        Some("风扇控制 & 温度\n第二段")
+    );
+    assert!(asset
+        .ocr_text
+        .as_deref()
+        .is_some_and(|t| t.contains("风扇控制") && t.contains("第二段")));
+    assert_eq!(
         DocumentTextFormat::for_asset(&asset)
             .unwrap()
             .read(&imported.original_path, DOCUMENT_PREVIEW_BYTES)
             .as_deref(),
         Some("风扇控制 & 温度\n第二段")
+    );
+}
+
+#[tokio::test]
+async fn transparent_png_and_svg_preserve_alpha_thumbnails_without_white_edges() {
+    let tmp = tempdir().unwrap();
+    let pipeline = MediaPipeline::new(tmp.path().join("media")).unwrap();
+
+    // 1. Transparent PNG icon -> writes both .jpg (sync) and alpha-preserving .png (display)
+    let mut icon = RgbaImage::from_pixel(128, 128, Rgba([0, 0, 0, 0]));
+    for y in 32..96 {
+        for x in 32..96 {
+            icon.put_pixel(x, y, Rgba([42, 96, 224, 255]));
+        }
+    }
+    let mut png_bytes = Vec::new();
+    DynamicImage::ImageRgba8(icon)
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes), ImageFormat::Png)
+        .unwrap();
+
+    let imported = pipeline
+        .ingest(
+            CaptureInput::ImageData {
+                data: png_bytes,
+                suggested_name: "cutout_icon.png".to_string(),
+                source_url: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let jpg_path = pipeline
+        .thumbnail_url(imported.asset.id, ThumbnailTier::Grid520)
+        .expect("sync-compatible jpg exists");
+    let png_path = pipeline
+        .display_thumbnail_url(imported.asset.id, ThumbnailTier::Grid520)
+        .expect("display thumbnail exists");
+    assert_eq!(jpg_path.extension().and_then(|e| e.to_str()), Some("jpg"));
+    assert_eq!(png_path.extension().and_then(|e| e.to_str()), Some("png"));
+
+    let decoded = image::open(&png_path).unwrap().to_rgba8();
+    assert_eq!(
+        decoded.get_pixel(2, 2).0[3],
+        0,
+        "corner must stay transparent instead of baked white"
+    );
+    assert_eq!(decoded.get_pixel(64, 64).0[3], 255);
+
+    // Lazy recovery restores .png when an already-imported library only has the legacy .jpg
+    fs::remove_file(&png_path).unwrap();
+    assert!(!pipeline
+        .alpha_thumbnail_path(imported.asset.id, ThumbnailTier::Grid520)
+        .exists());
+    let recovered = pipeline
+        .ensure_alpha_thumbnail(&imported.asset, ThumbnailTier::Grid520)
+        .expect("lazy alpha thumbnail recovery");
+    assert_eq!(recovered.extension().and_then(|e| e.to_str()), Some("png"));
+    assert_eq!(
+        image::open(&recovered)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(2, 2)
+            .0[3],
+        0
+    );
+
+    // 2. Transparent SVG -> also writes alpha-preserving .png
+    let svg_path = tmp.path().join("transparent_badge.svg");
+    fs::write(
+        &svg_path,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+            <circle cx="100" cy="100" r="60" fill="#2A60E0"/>
+        </svg>"##,
+    )
+    .unwrap();
+    let svg_imported = pipeline
+        .ingest(CaptureInput::FilePath(svg_path), None, None)
+        .await
+        .unwrap();
+    let svg_display = pipeline
+        .display_thumbnail_url(svg_imported.asset.id, ThumbnailTier::Grid520)
+        .unwrap();
+    assert_eq!(
+        svg_display.extension().and_then(|e| e.to_str()),
+        Some("png")
+    );
+    assert_eq!(
+        image::open(&svg_display)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(2, 2)
+            .0[3],
+        0
+    );
+
+    // 3. Opaque PNG -> does NOT write redundant .png sidecar
+    let opaque_res = pipeline
+        .ingest(
+            CaptureInput::ImageData {
+                data: make_png(128, 128, [36, 40, 48, 255]),
+                suggested_name: "opaque_card.png".to_string(),
+                source_url: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!pipeline
+        .alpha_thumbnail_path(opaque_res.asset.id, ThumbnailTier::Grid520)
+        .exists());
+
+    // 4. Asset deletion cleans up both .jpg and .png sidecars
+    pipeline.remove_files_for_asset(&imported.asset);
+    assert!(!jpg_path.exists());
+    assert!(!png_path.exists());
+
+    // 5. LiveCharkleEngine::cached_display_thumbnail_path serves .png & lazily recovers missing .png
+    let engine_dir = tempdir().unwrap();
+    let engine = charkle_core::engine::LiveCharkleEngine::open(engine_dir.path()).unwrap();
+    let mut alpha_img = RgbaImage::from_pixel(128, 128, Rgba([0, 0, 0, 0]));
+    for y in 24..104 {
+        for x in 24..104 {
+            alpha_img.put_pixel(x, y, Rgba([91, 141, 239, 255]));
+        }
+    }
+    let mut alpha_png = Vec::new();
+    DynamicImage::ImageRgba8(alpha_img)
+        .write_to(&mut std::io::Cursor::new(&mut alpha_png), ImageFormat::Png)
+        .unwrap();
+    let saved = engine
+        .ingest(
+            vec![CaptureInput::ImageData {
+                data: alpha_png,
+                suggested_name: "engine_alpha.png".to_string(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let alpha_id = saved[0].id;
+    let first_display = engine
+        .cached_display_thumbnail_path(alpha_id, ThumbnailTier::Grid520)
+        .unwrap();
+    assert_eq!(
+        first_display.extension().and_then(|e| e.to_str()),
+        Some("png")
+    );
+    fs::remove_file(&first_display).unwrap();
+    let recovered_display = engine
+        .cached_display_thumbnail_path(alpha_id, ThumbnailTier::Grid520)
+        .unwrap();
+    assert_eq!(
+        recovered_display.extension().and_then(|e| e.to_str()),
+        Some("png")
+    );
+    assert_eq!(
+        image::open(&recovered_display)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(2, 2)
+            .0[3],
+        0
     );
 }
 

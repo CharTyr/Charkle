@@ -4,6 +4,8 @@ import { App } from '../App';
 import { InMemoryMockTransport, setTransport } from '../api/transport';
 import { VerticalMasonryView } from '../features/gallery/VerticalMasonryView';
 import {
+  DEFAULT_INSPECTOR_EXPANDED_GROUPS,
+  DEFAULT_INSPECTOR_GROUP_ORDER,
   useCoordinatorStore,
   useLibraryStore,
   useMoodboardStore,
@@ -17,6 +19,8 @@ function resetStores() {
     surfaceState: null,
     sidebarOpen: true,
     inspectorOpen: true,
+    inspectorGroupOrder: [...DEFAULT_INSPECTOR_GROUP_ORDER],
+    inspectorExpandedGroups: [...DEFAULT_INSPECTOR_EXPANDED_GROUPS],
     layoutMode: 'verticalMasonry',
     cardScale: 236,
     destination: { type: 'allItems' },
@@ -107,10 +111,13 @@ describe('Charkle Windows M2 Gallery, Navigation, Inspector & Quick Look', () =>
       expect(screen.getByText('暖调建筑海报参考')).toBeInTheDocument();
     });
 
-    // Click asset 1 to bind Inspector -> verify Camera EXIF & AI Generation cards
+    // Click asset 1 to bind Inspector -> expand 属性与参数 to verify Camera EXIF & AI Generation cards
     const card = document.querySelector('[data-asset-id="20000000-0000-4000-8000-000000000001"]');
     expect(card).not.toBeNull();
     fireEvent.click(card!);
+
+    const specsToggle = await screen.findByTestId('inspector-group-toggle-specsAndParams');
+    fireEvent.click(specsToggle);
 
     await waitFor(() => {
       expect(screen.getByText('Fujifilm X-T5')).toBeInTheDocument();

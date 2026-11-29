@@ -3026,6 +3026,7 @@ export class InMemoryMockTransport implements CharkleTransport {
   }
 
   public mockSystemAccentHex: string | null = '#0078D4';
+  public mockDesktopBackdropHex: string | null = '#2E6E6B';
   private surfaceListeners = new Set<(state: WindowSurfaceState) => void>();
 
   async setWindowTheme(isDark: boolean): Promise<WindowSurfaceState> {
@@ -3037,6 +3038,7 @@ export class InMemoryMockTransport implements CharkleTransport {
       animationsEnabled: true,
       snapLayoutsSupported: true,
       systemAccentHex: this.mockSystemAccentHex,
+      desktopBackdropHex: this.mockDesktopBackdropHex,
     };
   }
 
@@ -4101,10 +4103,13 @@ export class InMemoryMockTransport implements CharkleTransport {
     };
   }
 
-  /** Helper for tests simulating live Windows DWM surface/accent changes. */
+  /** Helper for tests simulating live Windows DWM surface/accent/wallpaper changes. */
   emitSurfaceState(state: WindowSurfaceState): void {
     if (state.systemAccentHex !== undefined) {
       this.mockSystemAccentHex = state.systemAccentHex;
+    }
+    if (state.desktopBackdropHex !== undefined) {
+      this.mockDesktopBackdropHex = state.desktopBackdropHex;
     }
     for (const listener of this.surfaceListeners) {
       listener(state);

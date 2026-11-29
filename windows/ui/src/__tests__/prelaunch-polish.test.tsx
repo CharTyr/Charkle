@@ -312,6 +312,7 @@ describe('Pre-Launch Comprehensive Bug Hunt & Polish Regressions (#148-#154)', (
 
       render(<InspectorView />);
 
+      fireEvent.click(screen.getByTestId('inspector-group-toggle-notesAndText'));
       const notesBox = screen.getByRole('textbox', { name: '素材备注' }) as HTMLTextAreaElement;
       expect(notesBox.value).toBe('Initial A note');
 

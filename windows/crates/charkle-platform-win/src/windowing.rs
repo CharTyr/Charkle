@@ -5,8 +5,11 @@
 //! - Custom frameless titlebar Windows 11 Snap Layouts via `SetWindowSubclass` + `WM_NCHITTEST` (`HTMAXBUTTON`)
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use charkle_media::color::ColorExtractor;
+use charkle_types::models::core::LabColor;
 use serde::{Deserialize, Serialize};
 
 /// Minimum Windows 11 22H2 build supporting `DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_MAINWINDOW` (Mica).
@@ -149,6 +152,9 @@ pub const fn should_refresh_surface_on_message(msg: u32) -> bool {
     )
 }
 
+/// Maximum desktop wallpaper image file size decoded for ambient tint extraction (64 MiB).
+pub const MAX_WALLPAPER_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Converts a Windows DWM `AccentColor` registry DWORD (`0xAABBGGRR`, little-endian ABGR)
 /// into an uppercase `#RRGGBB` hex string.
 pub fn parse_dwm_abgr_to_hex(raw: u32) -> String {
@@ -158,6 +164,25 @@ pub fn parse_dwm_abgr_to_hex(raw: u32) -> String {
     format!("#{r:02X}{g:02X}{b:02X}")
 }
 
+/// Converts a Win32 `COLORREF` (`0x00BBGGRR`, e.g. `GetSysColor(COLOR_DESKTOP)`)
+/// into an uppercase `#RRGGBB` hex string.
+pub fn parse_win32_colorref_to_hex(raw: u32) -> String {
+    parse_dwm_abgr_to_hex(raw)
+}
+
+/// Parses a Windows `HKCU\Control Panel\Colors\Background` `"R G B"` string
+/// into an uppercase `#RRGGBB` hex string.
+pub fn parse_desktop_rgb_string(raw: &str) -> Option<String> {
+    let mut parts = raw.split_whitespace();
+    let r: u8 = parts.next()?.parse().ok()?;
+    let g: u8 = parts.next()?.parse().ok()?;
+    let b: u8 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(format!("#{r:02X}{g:02X}{b:02X}"))
+}
+
 /// Converts a Windows DWM `ColorizationColor` registry DWORD or `WM_DWMCOLORIZATIONCOLORCHANGED`
 /// `wParam` (`0xAARRGGBB`) into an uppercase `#RRGGBB` hex string.
 pub fn parse_dwm_argb_to_hex(raw: u32) -> String {
@@ -165,6 +190,68 @@ pub fn parse_dwm_argb_to_hex(raw: u32) -> String {
     let g = (raw >> 8) & 0xFF;
     let b = raw & 0xFF;
     format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// Picks the best representative decorative backdrop tint from a wallpaper's CIELAB swatches.
+///
+/// Prefers substantial chromatic regions (`proportion >= 8%`, `chroma >= 12`) with comfortable
+/// mid-tone lightness so a dark-bordered or bright-sky wallpaper still surfaces its genuine mood
+/// color, while authentic monochrome / grayscale wallpapers fall back cleanly to their dominant
+/// neutral swatch without letting a tiny 1% accent dot dye the whole workspace.
+pub fn select_wallpaper_tint_hex(swatches: &[LabColor]) -> Option<String> {
+    if swatches.is_empty() {
+        return None;
+    }
+
+    let mut best_chromatic: Option<(f64, &LabColor)> = None;
+    for swatch in swatches {
+        let proportion = swatch.proportion.clamp(0.0, 1.0);
+        let chroma = (swatch.a * swatch.a + swatch.b * swatch.b).sqrt();
+        if proportion < 0.08 || chroma < 12.0 {
+            continue;
+        }
+        let lightness_weight = if swatch.l < 14.0 {
+            0.45 + 0.55 * (swatch.l / 14.0).clamp(0.0, 1.0)
+        } else if swatch.l > 92.0 {
+            0.45 + 0.55 * ((100.0 - swatch.l) / 8.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let score = proportion.powf(0.65) * chroma.min(68.0) * lightness_weight;
+        if best_chromatic.is_none_or(|(best_score, _)| score > best_score) {
+            best_chromatic = Some((score, swatch));
+        }
+    }
+
+    if let Some((_, swatch)) = best_chromatic {
+        return Some(swatch.hex.to_ascii_uppercase());
+    }
+
+    // Genuine grayscale / achromatic wallpaper: return the largest cluster as neutral reference.
+    swatches
+        .iter()
+        .max_by(|a, b| {
+            a.proportion
+                .partial_cmp(&b.proportion)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|s| s.hex.to_ascii_uppercase())
+}
+
+/// Decodes a desktop wallpaper image file (including extensionless `TranscodedWallpaper` files)
+/// and extracts a single representative `#RRGGBB` backdrop color.
+pub fn extract_wallpaper_tint_hex_from_path(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_WALLPAPER_DECODE_BYTES {
+        return None;
+    }
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let img = reader.decode().ok()?;
+    let swatches = ColorExtractor::extract_dominant_colors(&img, 6);
+    select_wallpaper_tint_hex(&swatches)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +280,8 @@ pub struct WindowSurfaceState {
     pub snap_layouts_supported: bool,
     #[serde(default)]
     pub system_accent_hex: Option<String>,
+    #[serde(default)]
+    pub desktop_backdrop_hex: Option<String>,
 }
 
 /// Client-area pixel rectangle (physical pixels relative to HWND client top-left).
@@ -329,6 +418,9 @@ mod win32_impl {
     use super::*;
     use std::ffi::c_void;
     use std::mem::size_of;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::UNIX_EPOCH;
 
     use windows::core::{w, BOOL, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -339,11 +431,13 @@ mod win32_impl {
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     };
     use windows::Win32::Graphics::Gdi::{
-        FillRect, GetDCEx, GetStockObject, PatBlt, ReleaseDC, ScreenToClient, BLACKNESS,
-        BLACK_BRUSH, DCX_CACHE, DCX_WINDOW, HBRUSH, HDC,
+        FillRect, GetDCEx, GetStockObject, GetSysColor, PatBlt, ReleaseDC, ScreenToClient,
+        BLACKNESS, BLACK_BRUSH, COLOR_DESKTOP, DCX_CACHE, DCX_WINDOW, HBRUSH, HDC,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    };
     use windows::Win32::UI::Controls::{
         SetWindowThemeAttribute, MARGINS, WTA_NONCLIENT, WTA_OPTIONS,
     };
@@ -353,14 +447,35 @@ mod win32_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetClientRect, GetCursorPos, GetWindowLongW, GetWindowRect, IsWindow, IsZoomed,
         PostMessageW, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_STYLE,
-        HTMAXBUTTON, SC_CLOSE, SPI_GETCLIENTAREAANIMATION, STYLESTRUCT, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE,
-        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCCALCSIZE,
-        WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_SETICON, WM_SETTEXT,
-        WM_SIZE, WM_STYLECHANGING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_WINDOWPOSCHANGED, WS_VISIBLE,
+        HTMAXBUTTON, SC_CLOSE, SPI_GETCLIENTAREAANIMATION, SPI_GETDESKWALLPAPER,
+        SPI_SETDESKWALLPAPER, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        WM_CLOSE, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+        WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_SETICON, WM_SETTEXT, WM_SIZE, WM_STYLECHANGING,
+        WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_WINDOWPOSCHANGED, WS_VISIBLE,
     };
 
     const SNAP_SUBCLASS_ID: usize = 0x4348_4B31; // "CHK1"
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum DesktopBackdropKey {
+        WallpaperFile {
+            path: PathBuf,
+            len: u64,
+            modified_nanos: u128,
+        },
+        SolidColor(String),
+        None,
+    }
+
+    type DesktopBackdropCacheEntry = (DesktopBackdropKey, Option<String>);
+
+    fn desktop_backdrop_cache() -> &'static Mutex<Option<DesktopBackdropCacheEntry>> {
+        static CACHE: OnceLock<Mutex<Option<DesktopBackdropCacheEntry>>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(None))
+    }
+
+    static DESKTOP_BACKDROP_GEN: AtomicU64 = AtomicU64::new(0);
 
     fn is_glass_surface_active(hwnd_key: isize) -> bool {
         window_glass_surfaces()
@@ -541,11 +656,227 @@ mod win32_impl {
         read_dwm_dword(w!("ColorizationColor")).map(parse_dwm_argb_to_hex)
     }
 
+    fn file_backdrop_key(path: PathBuf) -> Option<DesktopBackdropKey> {
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_WALLPAPER_DECODE_BYTES {
+            return None;
+        }
+        let modified_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some(DesktopBackdropKey::WallpaperFile {
+            path,
+            len: meta.len(),
+            modified_nanos,
+        })
+    }
+
+    fn transcoded_wallpaper_path() -> Option<PathBuf> {
+        let appdata = std::env::var_os("APPDATA")?;
+        Some(
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Themes")
+                .join("TranscodedWallpaper"),
+        )
+    }
+
+    fn read_desktop_solid_color_hex() -> Option<String> {
+        // SAFETY: `buf` is a stack-owned UTF-16 buffer bounded by `size` in bytes.
+        unsafe {
+            let mut buf = [0u16; 64];
+            let mut size = (buf.len() * size_of::<u16>()) as u32;
+            let status = RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Control Panel\\Colors"),
+                w!("Background"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                Some(&mut size),
+            );
+            if status.is_ok() {
+                let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let raw = String::from_utf16_lossy(&buf[..nul]);
+                if let Some(hex) = parse_desktop_rgb_string(&raw) {
+                    return Some(hex);
+                }
+            }
+            Some(parse_win32_colorref_to_hex(GetSysColor(COLOR_DESKTOP)))
+        }
+    }
+
+    fn probe_desktop_backdrop_key() -> DesktopBackdropKey {
+        // SAFETY: `buf` is a stack-owned UTF-16 buffer passed with its element length to
+        // `SystemParametersInfoW(SPI_GETDESKWALLPAPER)`.
+        let spi_path = unsafe {
+            let mut buf = [0u16; 1024];
+            let ok = SystemParametersInfoW(
+                SPI_GETDESKWALLPAPER,
+                buf.len() as u32,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+            if ok.is_ok() {
+                let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                Some(String::from_utf16_lossy(&buf[..nul]))
+            } else {
+                None
+            }
+        };
+
+        if let Some(raw) = spi_path {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                // Empty SPI_GETDESKWALLPAPER explicitly indicates Windows Solid Color background.
+                if let Some(hex) = read_desktop_solid_color_hex() {
+                    return DesktopBackdropKey::SolidColor(hex);
+                }
+                return DesktopBackdropKey::None;
+            }
+            if let Some(key) = file_backdrop_key(PathBuf::from(trimmed)) {
+                return key;
+            }
+            // Original photo moved/deleted or slideshow/Spotlight virtual path -> TranscodedWallpaper.
+            if let Some(transcoded) = transcoded_wallpaper_path().and_then(file_backdrop_key) {
+                return transcoded;
+            }
+            return read_desktop_solid_color_hex()
+                .map(DesktopBackdropKey::SolidColor)
+                .unwrap_or(DesktopBackdropKey::None);
+        }
+
+        if let Some(transcoded) = transcoded_wallpaper_path().and_then(file_backdrop_key) {
+            return transcoded;
+        }
+        read_desktop_solid_color_hex()
+            .map(DesktopBackdropKey::SolidColor)
+            .unwrap_or(DesktopBackdropKey::None)
+    }
+
+    /// Non-blocking cache probe: returns `(cached_or_immediate_hex, needs_background_decode)`.
+    fn read_cached_desktop_backdrop_hex() -> (Option<String>, bool) {
+        let key = probe_desktop_backdrop_key();
+        match key {
+            DesktopBackdropKey::SolidColor(hex) => {
+                if let Ok(mut guard) = desktop_backdrop_cache().lock() {
+                    *guard = Some((
+                        DesktopBackdropKey::SolidColor(hex.clone()),
+                        Some(hex.clone()),
+                    ));
+                }
+                (Some(hex), false)
+            }
+            DesktopBackdropKey::None => (None, false),
+            DesktopBackdropKey::WallpaperFile { .. } => {
+                if let Ok(guard) = desktop_backdrop_cache().lock() {
+                    if let Some((cached_key, cached_hex)) = guard.as_ref() {
+                        if cached_key == &key {
+                            return (cached_hex.clone(), false);
+                        }
+                        return (cached_hex.clone(), true);
+                    }
+                }
+                (None, true)
+            }
+        }
+    }
+
+    /// Samples the user's live Windows desktop background (wallpaper image, `TranscodedWallpaper`,
+    /// or desktop solid color), caching the extracted `#RRGGBB` tint by file metadata.
+    pub fn read_desktop_backdrop_hex() -> Option<String> {
+        let key = probe_desktop_backdrop_key();
+        if let Ok(guard) = desktop_backdrop_cache().lock() {
+            if let Some((cached_key, cached_hex)) = guard.as_ref() {
+                if cached_key == &key {
+                    return cached_hex.clone();
+                }
+            }
+        }
+
+        let extracted = match &key {
+            DesktopBackdropKey::SolidColor(hex) => Some(hex.clone()),
+            DesktopBackdropKey::WallpaperFile { path, .. } => {
+                extract_wallpaper_tint_hex_from_path(path)
+            }
+            DesktopBackdropKey::None => None,
+        };
+
+        if let Ok(mut guard) = desktop_backdrop_cache().lock() {
+            *guard = Some((key, extracted.clone()));
+        }
+        extracted
+    }
+
+    /// Updates the cached `desktop_backdrop_hex` on the latest recorded `WindowSurfaceState`
+    /// for `hwnd_raw` and returns the updated state if present.
+    pub fn update_cached_window_desktop_backdrop(
+        hwnd_raw: isize,
+        desktop_backdrop_hex: Option<String>,
+    ) -> Option<WindowSurfaceState> {
+        if hwnd_raw == 0 {
+            return None;
+        }
+        let mut map = window_last_surfaces().lock().ok()?;
+        let state = map.get_mut(&hwnd_raw)?;
+        state.desktop_backdrop_hex = desktop_backdrop_hex;
+        Some(state.clone())
+    }
+
+    /// Clears the cached desktop backdrop entry so the next refresh re-decodes in full.
+    fn invalidate_desktop_backdrop_cache() {
+        if let Ok(mut guard) = desktop_backdrop_cache().lock() {
+            *guard = None;
+        }
+    }
+
+    /// Spawns a single non-blocking background wallpaper color decode and emits a fresh
+    /// `WindowSurfaceState` to `hwnd_raw`'s registered callback when complete.
+    pub fn spawn_desktop_backdrop_refresh(hwnd_raw: isize) {
+        let generation = DESKTOP_BACKDROP_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = std::thread::Builder::new()
+            .name("charkle-wallpaper-tint".to_string())
+            .spawn(move || {
+                let sampled = read_desktop_backdrop_hex().or_else(read_system_accent_hex);
+                if DESKTOP_BACKDROP_GEN.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                if hwnd_raw == 0 {
+                    return;
+                }
+                let hwnd = HWND(hwnd_raw as *mut c_void);
+                // SAFETY: `IsWindow` safely validates whether `hwnd` still exists.
+                if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    return;
+                }
+                let updated = {
+                    let Ok(mut map) = window_last_surfaces().lock() else {
+                        return;
+                    };
+                    let Some(state) = map.get_mut(&hwnd_raw) else {
+                        return;
+                    };
+                    if state.desktop_backdrop_hex == sampled {
+                        return;
+                    }
+                    state.desktop_backdrop_hex = sampled;
+                    state.clone()
+                };
+                notify_surface_change_callback(hwnd_raw, updated);
+            });
+    }
+
     pub fn apply_window_chrome(hwnd_raw: isize, is_dark: bool) -> WindowSurfaceState {
         let ver = query_windows_version();
         let transparency_enabled = is_transparency_enabled();
         let animations_enabled = are_animations_enabled();
         let system_accent_hex = read_system_accent_hex();
+        let (cached_backdrop_hex, needs_backdrop_decode) = read_cached_desktop_backdrop_hex();
+        let desktop_backdrop_hex = cached_backdrop_hex.or_else(|| system_accent_hex.clone());
         let mut backdrop = resolve_backdrop_kind(ver.build, transparency_enabled);
 
         if hwnd_raw != 0 {
@@ -663,10 +994,14 @@ mod win32_impl {
             animations_enabled,
             snap_layouts_supported: ver.build >= 22000,
             system_accent_hex,
+            desktop_backdrop_hex,
         };
         if hwnd_raw != 0 {
             if let Ok(mut last_map) = window_last_surfaces().lock() {
                 last_map.insert(hwnd_raw, state.clone());
+            }
+            if needs_backdrop_decode {
+                spawn_desktop_backdrop_refresh(hwnd_raw);
             }
         }
         state
@@ -877,12 +1212,23 @@ mod win32_impl {
                         // Let the windowing layer process the OS notification first. For generic
                         // `WM_SETTINGCHANGE` broadcasts (e.g. unrelated env/locale updates), skip
                         // expensive DWM re-application & event broadcast when tracked visual OS
-                        // settings are unchanged.
+                        // settings and desktop wallpaper metadata are unchanged.
                         let res = DefSubclassProc(hwnd, msg, wparam, lparam);
-                        if m == 0x001A {
+                        let is_wallpaper_spi = m == WM_SETTINGCHANGE_MSG
+                            && wparam.0 == SPI_SETDESKWALLPAPER.0 as usize;
+                        if is_wallpaper_spi {
+                            invalidate_desktop_backdrop_cache();
+                        }
+                        let (cached_backdrop_hex, needs_backdrop_decode) =
+                            read_cached_desktop_backdrop_hex();
+                        let wallpaper_changed = is_wallpaper_spi || needs_backdrop_decode;
+
+                        if m == WM_SETTINGCHANGE_MSG {
                             let cur_transparency = is_transparency_enabled();
                             let cur_animations = are_animations_enabled();
                             let cur_accent = read_system_accent_hex();
+                            let cur_backdrop_effective =
+                                cached_backdrop_hex.clone().or_else(|| cur_accent.clone());
                             let unchanged = window_last_surfaces()
                                 .lock()
                                 .ok()
@@ -891,8 +1237,15 @@ mod win32_impl {
                                     prev.transparency_enabled == cur_transparency
                                         && prev.animations_enabled == cur_animations
                                         && prev.system_accent_hex == cur_accent
+                                        && prev.desktop_backdrop_hex == cur_backdrop_effective
                                 });
-                            if unchanged {
+                            if unchanged && !wallpaper_changed {
+                                return Some(res);
+                            }
+                            if unchanged && wallpaper_changed {
+                                // Only the desktop wallpaper image changed; decode off the Win32
+                                // message loop and emit the updated surface once ready.
+                                spawn_desktop_backdrop_refresh(hwnd_key);
                                 return Some(res);
                             }
                         }
@@ -906,8 +1259,11 @@ mod win32_impl {
                             && surface.system_accent_hex.is_none()
                             && wparam.0 != 0
                         {
-                            surface.system_accent_hex =
-                                Some(parse_dwm_argb_to_hex(wparam.0 as u32));
+                            let argb_hex = parse_dwm_argb_to_hex(wparam.0 as u32);
+                            if surface.desktop_backdrop_hex.is_none() {
+                                surface.desktop_backdrop_hex = Some(argb_hex.clone());
+                            }
+                            surface.system_accent_hex = Some(argb_hex);
                         }
                         notify_surface_change_callback(hwnd_key, surface);
                         return Some(res);
@@ -961,6 +1317,19 @@ mod win32_impl {
         None
     }
 
+    pub fn read_desktop_backdrop_hex() -> Option<String> {
+        None
+    }
+
+    pub fn update_cached_window_desktop_backdrop(
+        _hwnd_raw: isize,
+        _desktop_backdrop_hex: Option<String>,
+    ) -> Option<WindowSurfaceState> {
+        None
+    }
+
+    pub fn spawn_desktop_backdrop_refresh(_hwnd_raw: isize) {}
+
     pub fn apply_window_chrome(_hwnd_raw: isize, is_dark: bool) -> WindowSurfaceState {
         WindowSurfaceState {
             build_number: 0,
@@ -970,6 +1339,7 @@ mod win32_impl {
             animations_enabled: true,
             snap_layouts_supported: false,
             system_accent_hex: read_system_accent_hex(),
+            desktop_backdrop_hex: read_desktop_backdrop_hex(),
         }
     }
 
@@ -984,8 +1354,9 @@ mod win32_impl {
 
 pub use win32_impl::{
     apply_window_chrome, are_animations_enabled, install_snap_layout_subclass,
-    is_transparency_enabled, query_windows_version, read_system_accent_hex,
-    start_native_window_resize,
+    is_transparency_enabled, query_windows_version, read_desktop_backdrop_hex,
+    read_system_accent_hex, spawn_desktop_backdrop_refresh, start_native_window_resize,
+    update_cached_window_desktop_backdrop,
 };
 
 #[cfg(test)]
@@ -1289,6 +1660,7 @@ mod tests {
             animations_enabled: true,
             snap_layouts_supported: true,
             system_accent_hex: Some("#0078D4".to_string()),
+            desktop_backdrop_hex: Some("#2E6E6B".to_string()),
         };
 
         // Zero HWND is always a safe no-op
@@ -1330,5 +1702,97 @@ mod tests {
         unregister_surface_change_callback(test_hwnd);
         notify_surface_change_callback(test_hwnd, sample);
         assert_eq!(replacement_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn desktop_solid_rgb_and_colorref_parsers_validate_inputs() {
+        assert_eq!(
+            parse_desktop_rgb_string("16 110 190"),
+            Some("#106EBE".to_string())
+        );
+        assert_eq!(
+            parse_desktop_rgb_string("  0   0  0 "),
+            Some("#000000".to_string())
+        );
+        assert_eq!(
+            parse_desktop_rgb_string("255 128 15"),
+            Some("#FF800F".to_string())
+        );
+        assert_eq!(parse_desktop_rgb_string("256 0 0"), None);
+        assert_eq!(parse_desktop_rgb_string("12 34"), None);
+        assert_eq!(parse_desktop_rgb_string("12 34 56 78"), None);
+        assert_eq!(parse_desktop_rgb_string(""), None);
+
+        // Win32 COLORREF is 0x00BBGGRR
+        assert_eq!(parse_win32_colorref_to_hex(0x00BE_6E10), "#106EBE");
+        assert_eq!(parse_win32_colorref_to_hex(0x0000_0000), "#000000");
+        assert_eq!(parse_win32_colorref_to_hex(0x00FF_FFFF), "#FFFFFF");
+    }
+
+    #[test]
+    fn select_wallpaper_tint_prefers_meaningful_chroma_and_respects_monochrome() {
+        // Dark wallpaper with 72% near-black and 28% rich ocean teal -> picks teal, not black
+        let moody = vec![
+            LabColor::from_hex("#0D0E10", 0.72),
+            LabColor::from_hex("#1F7A8C", 0.28),
+        ];
+        assert_eq!(
+            select_wallpaper_tint_hex(&moody),
+            Some("#1F7A8C".to_string())
+        );
+
+        // Genuine monochrome wallpaper with tiny 2% red noise -> ignores tiny dot, keeps neutral gray
+        let mono = vec![
+            LabColor::from_hex("#4A4C50", 0.98),
+            LabColor::from_hex("#E03A2E", 0.02),
+        ];
+        assert_eq!(
+            select_wallpaper_tint_hex(&mono),
+            Some("#4A4C50".to_string())
+        );
+
+        assert_eq!(select_wallpaper_tint_hex(&[]), None);
+    }
+
+    #[test]
+    fn extract_wallpaper_tint_from_extensionless_transcoded_wallpaper_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Extensionless file just like `%APPDATA%\Microsoft\Windows\Themes\TranscodedWallpaper`
+        let path = dir.path().join("TranscodedWallpaper");
+        let mut img = image::RgbImage::new(64, 48);
+        for (x, _y, px) in img.enumerate_pixels_mut() {
+            // Left 60% deep forest green, right 40% dark shadow
+            *px = if x < 38 {
+                image::Rgb([42, 138, 92])
+            } else {
+                image::Rgb([18, 22, 20])
+            };
+        }
+        let mut encoded = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut encoded),
+                image::ImageFormat::Png,
+            )
+            .expect("encode png");
+        std::fs::write(&path, encoded).expect("write transcoded wallpaper");
+
+        let sampled = extract_wallpaper_tint_hex_from_path(&path).expect("sampled hex");
+        assert_eq!(sampled.len(), 7);
+        assert!(sampled.starts_with('#'));
+        // Verify green channel dominates (matches our forest-green wallpaper)
+        let r = u8::from_str_radix(&sampled[1..3], 16).unwrap();
+        let g = u8::from_str_radix(&sampled[3..5], 16).unwrap();
+        let b = u8::from_str_radix(&sampled[5..7], 16).unwrap();
+        assert!(
+            g > r && g > b,
+            "expected green-dominant tint, got {sampled}"
+        );
+
+        // Non-existent path returns None safely
+        assert_eq!(
+            extract_wallpaper_tint_hex_from_path(&dir.path().join("missing")),
+            None
+        );
     }
 }

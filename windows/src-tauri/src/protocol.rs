@@ -527,9 +527,18 @@ pub fn handle_media_request(
                 "preview1400" => ThumbnailTier::Preview1400,
                 _ => ThumbnailTier::Grid520,
             };
-            engine
-                .cached_thumbnail_path(id, tier)
-                .map(|p| (p, "image/jpeg".to_string(), "public, max-age=3600"))
+            engine.cached_display_thumbnail_path(id, tier).map(|p| {
+                let mime = if p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                {
+                    "image/png"
+                } else {
+                    "image/jpeg"
+                };
+                (p, mime.to_string(), "public, max-age=3600")
+            })
         }
         ["clip-thumb", asset_id_str, clip_id_str] => {
             let Ok(asset_id) = Uuid::parse_str(asset_id_str) else {
@@ -841,6 +850,42 @@ mod tests {
             "image/png"
         );
         assert!(cap_res.body().starts_with(b"\x89PNG"));
+
+        // 4. Transparent PNG thumbnail serves alpha-preserving image/png (no baked white margins)
+        let alpha_png_bytes = charkle_core::media::MediaArtwork::encode_png(
+            &charkle_core::media::MediaArtwork::render_svg(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><circle cx="60" cy="60" r="36" fill="#2A60E0"/></svg>"##,
+                120,
+            )
+            .expect("render transparent svg"),
+        )
+        .expect("encode transparent png");
+        let alpha_assets = engine
+            .ingest(
+                vec![CaptureInput::ImageData {
+                    data: alpha_png_bytes,
+                    suggested_name: "alpha-badge.png".to_string(),
+                    source_url: None,
+                }],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let alpha_id = alpha_assets[0].id;
+        let alpha_req = Request::builder()
+            .uri(format!(
+                "http://charkle-media.localhost/thumb/{alpha_id}/grid520"
+            ))
+            .body(Vec::new())
+            .unwrap();
+        let alpha_res = handle_media_request(&engine, None, &alpha_req);
+        assert_eq!(alpha_res.status(), StatusCode::OK);
+        assert_eq!(
+            alpha_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        assert!(alpha_res.body().starts_with(b"\x89PNG"));
     }
 
     #[tokio::test]

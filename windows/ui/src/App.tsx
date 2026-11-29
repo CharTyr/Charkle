@@ -1268,73 +1268,75 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* Right Column: Slim 40px Mica Titlebar + Elevated Rounded Content Surface */}
-      <div className="charkle-mica-chrome col-start-3 row-start-1 min-w-0 min-h-0 h-full flex flex-col overflow-hidden">
+      {/* Right Column: Slim 40px Mica Titlebar + Unified Rounded Workspace Split */}
+      <div className="col-start-3 row-start-1 min-w-0 min-h-0 h-full flex flex-col overflow-hidden bg-transparent">
         <Titlebar />
 
-        <div className="charkle-gallery-surface rounded-tl-[8px] flex-1 min-w-0 min-h-0 flex overflow-hidden bg-[var(--bg-gallery)]">
-          <div className="flex-1 min-w-0 min-h-0 h-full flex overflow-hidden">
-            {isPinterestView ? (
-              <ErrorBoundary fullScreen={false} title="Pinterest 空间遇到意外中断">
-                <PinterestWorkspace />
-              </ErrorBoundary>
-            ) : isMoodboardView ? (
-              <ErrorBoundary fullScreen={false} title="情绪板视图遇到意外中断">
-                <MoodboardsHome />
-              </ErrorBoundary>
-            ) : (
-              <ErrorBoundary fullScreen={false} title="素材画廊遇到意外中断">
-                <GalleryView />
-              </ErrorBoundary>
+        <div className="charkle-gallery-surface-frame flex-1 min-w-0 min-h-0 flex overflow-hidden">
+          <div className="charkle-gallery-surface rounded-tl-[8px] flex-1 min-w-0 min-h-0 flex overflow-hidden bg-transparent">
+            <div className="flex-1 min-w-0 min-h-0 h-full flex overflow-hidden">
+              {isPinterestView ? (
+                <ErrorBoundary fullScreen={false} title="Pinterest 空间遇到意外中断">
+                  <PinterestWorkspace />
+                </ErrorBoundary>
+              ) : isMoodboardView ? (
+                <ErrorBoundary fullScreen={false} title="情绪板视图遇到意外中断">
+                  <MoodboardsHome />
+                </ErrorBoundary>
+              ) : (
+                <ErrorBoundary fullScreen={false} title="素材画廊遇到意外中断">
+                  <GalleryView />
+                </ErrorBoundary>
+              )}
+            </div>
+
+            {showMainInspector && (
+              <PaneResizeDivider
+                mode="inspector"
+                currentWidth={inspectorEffectiveWidth}
+                minWidth={MIN_INSPECTOR_WIDTH}
+                maxWidth={MAX_INSPECTOR_WIDTH}
+                defaultWidth={DEFAULT_INSPECTOR_WIDTH}
+                label="调整右侧检查器宽度"
+                testId="inspector-resize-divider"
+                onResizeStart={() => setResizingPane('inspector')}
+                onResize={(next) => {
+                  const clamped = clampInspectorWidth(next, windowWidth, sidebarEffectiveWidth);
+                  setInspectorWidth(clamped);
+                }}
+                onResizeEnd={(finalWidth) => {
+                  setResizingPane(null);
+                  const clamped = clampInspectorWidth(finalWidth, windowWidth, sidebarEffectiveWidth);
+                  commitInspectorWidth(clamped);
+                }}
+                onReset={resetInspectorWidth}
+              />
             )}
-          </div>
 
-          {showMainInspector && (
-            <PaneResizeDivider
-              mode="inspector"
-              currentWidth={inspectorEffectiveWidth}
-              minWidth={MIN_INSPECTOR_WIDTH}
-              maxWidth={MAX_INSPECTOR_WIDTH}
-              defaultWidth={DEFAULT_INSPECTOR_WIDTH}
-              label="调整右侧检查器宽度"
-              testId="inspector-resize-divider"
-              onResizeStart={() => setResizingPane('inspector')}
-              onResize={(next) => {
-                const clamped = clampInspectorWidth(next, windowWidth, sidebarEffectiveWidth);
-                setInspectorWidth(clamped);
-              }}
-              onResizeEnd={(finalWidth) => {
-                setResizingPane(null);
-                const clamped = clampInspectorWidth(finalWidth, windowWidth, sidebarEffectiveWidth);
-                commitInspectorWidth(clamped);
-              }}
-              onReset={resetInspectorWidth}
-            />
-          )}
-
-          {/* Right Draggable Inspector Slot (260–480px, default 300px, zero per-frame width transition) */}
-          <div
-            aria-hidden={!showMainInspector}
-            inert={!showMainInspector}
-            data-testid="main-inspector-slot"
-            style={{ width: showMainInspector ? inspectorEffectiveWidth : 0 }}
-            className={[
-              'shrink-0 min-h-0 h-full overflow-hidden flex justify-start',
-              showMainInspector ? '' : 'pointer-events-none',
-            ].join(' ')}
-          >
+            {/* Right Draggable Inspector Slot (260–480px, default 300px, zero per-frame width transition) */}
             <div
-              className="win-drawer-content shrink-0 min-h-0 h-full flex"
-              style={{
-                width: showMainInspector ? inspectorEffectiveWidth : inspectorWidth,
-                transform: showMainInspector ? 'translateX(0)' : 'translateX(16px)',
-                opacity: showMainInspector ? 1 : 0,
-                transition: isResizingPane === 'inspector' ? 'none' : undefined,
-              }}
+              aria-hidden={!showMainInspector}
+              inert={!showMainInspector}
+              data-testid="main-inspector-slot"
+              style={{ width: showMainInspector ? inspectorEffectiveWidth : 0 }}
+              className={[
+                'shrink-0 min-h-0 h-full overflow-hidden flex justify-start',
+                showMainInspector ? '' : 'pointer-events-none',
+              ].join(' ')}
             >
-              <ErrorBoundary fullScreen={false} title="检查器遇到意外中断">
-                <InspectorView active={showMainInspector} />
-              </ErrorBoundary>
+              <div
+                className="win-drawer-content shrink-0 min-h-0 h-full flex"
+                style={{
+                  width: showMainInspector ? inspectorEffectiveWidth : inspectorWidth,
+                  transform: showMainInspector ? 'translateX(0)' : 'translateX(16px)',
+                  opacity: showMainInspector ? 1 : 0,
+                  transition: isResizingPane === 'inspector' ? 'none' : undefined,
+                }}
+              >
+                <ErrorBoundary fullScreen={false} title="检查器遇到意外中断">
+                  <InspectorView active={showMainInspector} />
+                </ErrorBoundary>
+              </div>
             </div>
           </div>
         </div>

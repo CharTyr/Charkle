@@ -231,4 +231,38 @@ describe('Resizable Sidebar & Inspector Panes + 8-Direction Window Resize (v1.2.
       expect(screen.queryByTestId('window-resize-West')).toBeNull();
     });
   });
+
+  it('hands off HTMAXBUTTON maximize-button rect ownership from Titlebar to Quick Look and restores Titlebar on close', async () => {
+    const rectSpy = vi.spyOn(mock, 'setMaximizeButtonRect');
+    render(<App />);
+    await waitFor(() => {
+      expect(useLibraryStore.getState().assets.length).toBeGreaterThan(0);
+    });
+
+    rectSpy.mockClear();
+
+    // Opening Quick Look mounts its own 40px Windows titlebar and reports a live maximize rect
+    const firstId = useLibraryStore.getState().assets[0].id;
+    useCoordinatorStore.getState().openQuickLook(firstId);
+    await waitFor(() => {
+      expect(screen.getByTestId('quicklook-titlebar')).toBeInTheDocument();
+      expect(screen.getByTestId('quicklook-window-maximize-btn')).toBeInTheDocument();
+    });
+    expect(rectSpy).toHaveBeenCalled();
+    const openLastCall = rectSpy.mock.calls[rectSpy.mock.calls.length - 1] as unknown[];
+    expect(openLastCall[0]).not.toBeNull();
+
+    rectSpy.mockClear();
+
+    // Closing Quick Look hands ownership back to main Titlebar (never leaving rect cleared to null)
+    useCoordinatorStore.getState().closeQuickLook();
+    await waitFor(() => {
+      expect(screen.queryByTestId('quicklook-titlebar')).toBeNull();
+    });
+    await waitFor(() => {
+      expect(rectSpy).toHaveBeenCalled();
+    });
+    const closeLastCall = rectSpy.mock.calls[rectSpy.mock.calls.length - 1] as unknown[];
+    expect(closeLastCall[0]).not.toBeNull();
+  });
 });

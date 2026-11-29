@@ -2598,10 +2598,10 @@ export const MoodboardStudioView: React.FC = () => {
   return (
     <div
       data-testid="moodboard-studio-view"
-      className="flex-1 min-w-0 min-h-0 h-full flex flex-col bg-[var(--bg-gallery)] overflow-hidden"
+      className="flex-1 min-w-0 min-h-0 h-full flex flex-col bg-transparent overflow-hidden"
     >
       {/* Top Studio Header Bar */}
-      <header className="shrink-0 h-[48px] px-3.5 border-b border-[var(--win-stroke-divider)] bg-[var(--bg-elevated)]/85 flex items-center justify-between gap-2 select-none overflow-hidden">
+      <header className="charkle-mica-chrome shrink-0 h-[48px] px-3.5 border-b border-[var(--win-stroke-divider)] flex items-center justify-between gap-2 select-none overflow-hidden">
         <div className="flex items-center gap-1.5 min-w-0 flex-1">
           <Button
             variant="subtle"
@@ -2816,7 +2816,7 @@ export const MoodboardStudioView: React.FC = () => {
             }
           }}
           className={[
-            'relative flex-1 min-w-0 min-h-0 bg-[var(--bg-gallery)] select-none',
+            'charkle-canvas-surface relative flex-1 min-w-0 min-h-0 select-none',
             isEditorial ? 'overflow-y-auto charkle-scroll' : 'overflow-hidden',
             !isEditorial && (tool === 'hand' || spacePressed || livePan)
               ? livePan

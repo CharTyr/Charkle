@@ -1,16 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft16Regular,
   ChevronRight12Regular,
-  Dismiss16Regular,
-  Maximize16Regular,
   PanelLeftExpand20Regular,
   PanelRight20Filled,
   PanelRight20Regular,
   Screenshot20Regular,
   Settings20Regular,
-  SquareMultiple16Regular,
-  Subtract16Regular,
   WindowHeaderHorizontal20Filled,
   WindowHeaderHorizontal20Regular,
 } from '@fluentui/react-icons';
@@ -22,6 +18,10 @@ import {
   useLibraryStore,
   useMoodboardStore,
 } from '../../stores';
+import {
+  WindowCaptionControls,
+  toggleWindowMaximizeWithSync,
+} from './WindowCaptionControls';
 import { WorkspaceSearch } from './WorkspaceSearch';
 
 /**
@@ -40,8 +40,6 @@ export const Titlebar: React.FC = () => {
   const toggleInspector = useCoordinatorStore((s) => s.toggleInspector);
   const settingsOpen = useCoordinatorStore((s) => s.settingsOpen);
   const openSettings = useCoordinatorStore((s) => s.openSettings);
-  const isMaximized = useCoordinatorStore((s) => s.windowMaximized);
-  const setIsMaximized = useCoordinatorStore((s) => s.setWindowMaximized);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
 
   const folders = useLibraryStore((s) => s.folders);
@@ -50,7 +48,6 @@ export const Titlebar: React.FC = () => {
   const activeBoardTitle = useMoodboardStore((s) => s.activeBoard?.title ?? null);
 
   const headerRef = useRef<HTMLElement | null>(null);
-  const maxBtnRef = useRef<HTMLButtonElement | null>(null);
   const [startingCapture, setStartingCapture] = useState(false);
   const [shelfExpanded, setShelfExpanded] = useState(false);
   const [togglingShelf, setTogglingShelf] = useState(false);
@@ -136,74 +133,6 @@ export const Titlebar: React.FC = () => {
     }
   };
 
-  const reportMaximizeRect = useCallback(() => {
-    const el = maxBtnRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
-    void getTransport().setMaximizeButtonRect({
-      x: Math.round(rect.left * dpr),
-      y: Math.round(rect.top * dpr),
-      width: Math.round(rect.width * dpr),
-      height: Math.round(rect.height * dpr),
-    });
-  }, []);
-
-  useEffect(() => {
-    void getTransport()
-      .windowIsMaximized()
-      .then((val) => setIsMaximized(val))
-      .catch(() => {});
-
-    reportMaximizeRect();
-    const headerEl = headerRef.current;
-    const maxEl = maxBtnRef.current;
-    let observer: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(reportMaximizeRect);
-      if (headerEl) observer.observe(headerEl);
-      if (maxEl) observer.observe(maxEl);
-    }
-    let resizeTimer: number | null = null;
-    const handleResize = () => {
-      reportMaximizeRect();
-      if (resizeTimer !== null) {
-        window.clearTimeout(resizeTimer);
-      }
-      resizeTimer = window.setTimeout(() => {
-        resizeTimer = null;
-        void getTransport()
-          .windowIsMaximized()
-          .then((val) => setIsMaximized(val))
-          .catch(() => {});
-      }, 120);
-    };
-    window.addEventListener('resize', handleResize);
-    return () => {
-      if (resizeTimer !== null) {
-        window.clearTimeout(resizeTimer);
-      }
-      observer?.disconnect();
-      window.removeEventListener('resize', handleResize);
-      void getTransport().setMaximizeButtonRect(null);
-    };
-  }, [reportMaximizeRect, setIsMaximized]);
-
-  useEffect(() => {
-    const raf = requestAnimationFrame(reportMaximizeRect);
-    return () => cancelAnimationFrame(raf);
-  }, [sidebarOpen, sidebarCollapsed, inspectorOpen, reportMaximizeRect]);
-
-  const handleToggleMaximize = async () => {
-    try {
-      const next = await getTransport().windowToggleMaximize();
-      setIsMaximized(next);
-      requestAnimationFrame(reportMaximizeRect);
-    } catch {
-      // Ignored outside desktop window host
-    }
-  };
-
   const utilBtnClass = (active = false) =>
     [
       'charkle-pressable h-[30px] w-[30px] shrink-0 inline-flex items-center justify-center rounded-[var(--win-radius-control)] cursor-pointer disabled:opacity-50',
@@ -221,9 +150,9 @@ export const Titlebar: React.FC = () => {
         if ((e.target as HTMLElement).closest('button, input, [data-tauri-drag-region="false"]')) {
           return;
         }
-        void handleToggleMaximize();
+        void toggleWindowMaximizeWithSync();
       }}
-      className="charkle-mica-titlebar h-[40px] shrink-0 flex items-center justify-between pl-3 pr-0 bg-transparent select-none z-40"
+      className="charkle-mica-chrome charkle-mica-titlebar h-[40px] shrink-0 flex items-center justify-between pl-3 pr-0 select-none z-40"
     >
       <div
         data-tauri-drag-region
@@ -392,39 +321,10 @@ export const Titlebar: React.FC = () => {
         </div>
 
         {/* Native 46x40px Win11 Caption Controls (with HTMAXBUTTON Snap Layouts rect sync) */}
-        <div className="flex items-stretch h-full">
-          <button
-            type="button"
-            aria-label="最小化"
-            onClick={() => void getTransport().windowMinimize()}
-            className="w-[46px] h-[40px] inline-flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] hover:text-[var(--text-primary)] cursor-pointer transition-colors duration-[83ms]"
-          >
-            <Subtract16Regular className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            ref={maxBtnRef}
-            type="button"
-            aria-label={isMaximized ? '还原窗口' : '最大化'}
-            onClick={() => void handleToggleMaximize()}
-            className="w-[46px] h-[40px] inline-flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] hover:text-[var(--text-primary)] cursor-pointer transition-colors duration-[83ms]"
-          >
-            {isMaximized ? (
-              <SquareMultiple16Regular className="w-3.5 h-3.5" />
-            ) : (
-              <Maximize16Regular className="w-3.5 h-3.5" />
-            )}
-          </button>
-
-          <button
-            type="button"
-            aria-label="关闭窗口"
-            onClick={() => void getTransport().windowClose()}
-            className="w-[46px] h-[40px] inline-flex items-center justify-center text-[var(--text-secondary)] hover:bg-[#C42B1C] active:bg-[#B22719] hover:text-white cursor-pointer transition-colors duration-[83ms]"
-          >
-            <Dismiss16Regular className="w-3.5 h-3.5" />
-          </button>
-        </div>
+        <WindowCaptionControls
+          observeRef={headerRef}
+          syncKey={`${sidebarOpen}:${sidebarCollapsed}:${inspectorOpen}`}
+        />
       </div>
     </header>
   );

@@ -549,7 +549,7 @@ export class RingGalleryWebGLEngine {
     let gl: WebGL2RenderingContext | null = null;
     try {
       gl = canvas.getContext('webgl2', {
-        alpha: false,
+        alpha: true,
         antialias: false,
         depth: false,
         stencil: false,
@@ -1135,13 +1135,25 @@ export class RingGalleryWebGLEngine {
       return;
     }
 
-    // Exact Light #F6F6F5 / Dark #141517 sRGB page ground
-    const bgR = this.isDarkMode ? 0x14 / 255 : 0xf6 / 255;
-    const bgG = this.isDarkMode ? 0x15 / 255 : 0xf6 / 255;
-    const bgB = this.isDarkMode ? 0x17 / 255 : 0xf5 / 255;
+    // Match far-side atmospheric fade to live desktop-sampled workspace canvas (zero layout reflow)
+    let bgR = this.isDarkMode ? 0x1d / 255 : 0xf6 / 255;
+    let bgG = this.isDarkMode ? 0x1f / 255 : 0xf6 / 255;
+    let bgB = this.isDarkMode ? 0x24 / 255 : 0xf5 / 255;
+    if (typeof document !== 'undefined') {
+      const rawCanvasHex = document.documentElement.style
+        .getPropertyValue('--win-workspace-canvas')
+        .trim()
+        .replace(/^#/, '');
+      if (/^[0-9a-fA-F]{6}$/.test(rawCanvasHex)) {
+        const val = Number.parseInt(rawCanvasHex, 16);
+        bgR = ((val >> 16) & 0xff) / 255;
+        bgG = ((val >> 8) & 0xff) / 255;
+        bgB = (val & 0xff) / 255;
+      }
+    }
 
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-    gl.clearColor(bgR, bgG, bgB, 1.0);
+    gl.clearColor(0.0, 0.0, 0.0, 0.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     if (projected.length === 0) return;
