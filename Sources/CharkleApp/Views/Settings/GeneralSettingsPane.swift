@@ -13,6 +13,12 @@ public struct GeneralSettingsPane: View {
 
     private let appIconManager = CharkleAppIconManager.shared
     @State private var hoveredIconVariant: CharkleAppIconVariant? = nil
+    @State private var showFormatPreviewRules: Bool = false
+
+    private var formatOverrideSummary: String {
+        let count = coordinator.quickLookPreferences.formatModes.count
+        return count == 0 ? "全部跟随全局" : "已自定义 \(count) 项"
+    }
 
     public init(coordinator: AppCoordinatorStore, syncAndAI: SyncAndAIStore) {
         self.coordinator = coordinator
@@ -153,6 +159,84 @@ public struct GeneralSettingsPane: View {
                     .pickerStyle(.segmented)
                     .frame(width: 396)
                 }
+            }
+
+            SettingsSection("快速预览") {
+                SettingsRow(
+                    title: "默认预览布局"
+                ) {
+                    CharkleSegmentedControl(
+                        selection: Binding(
+                            get: { coordinator.quickLookPreferences.globalMode },
+                            set: { newMode in
+                                guard coordinator.quickLookPreferences.globalMode != newMode else { return }
+                                coordinator.quickLookPreferences.globalMode = newMode
+                            }
+                        ),
+                        options: QuickLookPreviewMode.allCases,
+                        size: .regular,
+                        fullWidth: false,
+                        title: { $0.displayTitle }
+                    )
+                }
+
+                SettingsCardDivider()
+
+                SettingsRow(
+                    title: "打开视频时自动播放",
+                    subtitle: "关闭后打开本地视频与视频书签默认暂停在首帧"
+                ) {
+                    Toggle("", isOn: Binding(
+                        get: { coordinator.autoPlayVideo },
+                        set: { coordinator.autoPlayVideo = $0 }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                }
+
+                SettingsCardDivider()
+
+                CharkleDisclosureGroup(isExpanded: $showFormatPreviewRules) {
+                    VStack(spacing: 0) {
+                        ForEach(Array(QuickLookFormatKey.allCases.enumerated()), id: \.element.id) { idx, format in
+                            if idx > 0 {
+                                SettingsCardDivider()
+                            }
+                            HStack(spacing: 12) {
+                                Text(format.displayTitle)
+                                    .font(CharkleTheme.text(.body, weight: .regular))
+                                    .foregroundStyle(.primary)
+                                Spacer(minLength: 8)
+                                CharkleSegmentedControl(
+                                    selection: Binding(
+                                        get: { coordinator.quickLookPreferences.rule(for: format) },
+                                        set: { newRule in
+                                            coordinator.quickLookPreferences.setRule(newRule, for: format)
+                                        }
+                                    ),
+                                    options: QuickLookFormatRule.allCases,
+                                    size: .compact,
+                                    fullWidth: false,
+                                    title: { $0.displayTitle }
+                                )
+                            }
+                            .padding(.vertical, 7)
+                        }
+                    }
+                    .padding(.top, 4)
+                } label: {
+                    HStack(spacing: 8) {
+                        Text("按格式自定义预览模式")
+                            .font(CharkleTheme.text(.body, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Spacer(minLength: 8)
+                        Text(formatOverrideSummary)
+                            .font(CharkleTheme.text(.caption))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             }
 
             SettingsSection("引导") {

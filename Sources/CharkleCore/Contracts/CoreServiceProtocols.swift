@@ -9,6 +9,7 @@ public nonisolated enum CharkleCoreNotifications {
 public protocol CharkleEngineProtocol: Sendable {
     // MARK: - Library & Inbox
     func fetchAssets(matching criteria: FilterCriteria) async throws -> [AssetRecord]
+    func fetchRecentAssets(limit: Int) async throws -> [AssetRecord]
     func fetchAsset(id: UUID) async throws -> AssetRecord?
     func fetchFolders() async throws -> [FolderRecord]
     func fetchTagCounts() async throws -> [TagCount]
@@ -64,6 +65,41 @@ public protocol CharkleEngineProtocol: Sendable {
     func markAssetOpened(id: UUID) async
     func refreshRichAsset(id: UUID) async throws -> AssetRecord
     func updateAssetCoverImage(id: UUID, imageData: Data) async throws -> AssetRecord
+    func upsertVideoClipAnnotation(
+        assetID: UUID,
+        input: VideoClipAnnotationInput,
+        thumbnailData: Data?
+    ) async throws -> AssetRecord
+    func deleteVideoClipAnnotation(assetID: UUID, clipID: UUID) async throws -> AssetRecord
+    func clipThumbnailURL(assetID: UUID, clipID: UUID) async -> URL?
+    func attachVideoFileToBookmark(
+        assetID: UUID,
+        fileURL: URL,
+        storagePolicy: VideoBookmarkStoragePolicy
+    ) async throws -> AssetRecord
+    func listDownloadedVideoCache() async throws -> [DownloadedVideoCacheItem]
+    func releaseBookmarkLocalVideos(
+        assetIDs: [UUID],
+        forcePinned: Bool
+    ) async throws -> ReleaseLocalVideoReport
+    func releaseAllDownloadedVideoCache(includePinned: Bool) async throws -> ReleaseLocalVideoReport
+    func videoAuthStatuses() async -> [VideoPlatformAccountStatus]
+    func saveVideoPlatformSession(
+        platform: VideoAuthPlatform,
+        cookies: [VideoCookieEntry]
+    ) async throws -> VideoPlatformAccountStatus
+    func signOutVideoPlatform(_ platform: VideoAuthPlatform) async throws -> VideoPlatformAccountStatus
+    func probeVideoToolchain() async -> VideoDownloadToolchainStatus
+    func installVideoToolchain(
+        installYtDlp: Bool,
+        installFFmpeg: Bool
+    ) async throws -> VideoToolsInstallResult
+    func probeBookmarkVideoDownloadOptions(assetID: UUID) async throws -> VideoDownloadProbeResult
+    func downloadAndBindBookmarkVideo(
+        assetID: UUID,
+        option: VideoQualityOption?,
+        storagePolicy: VideoBookmarkStoragePolicy
+    ) async throws -> AssetRecord
     func upgradeLegacyXiaohongshuCoversIfNeeded() async -> [UUID]
     func upgradeLegacyOfficeDocumentThumbnailsIfNeeded() async -> [UUID]
 
@@ -187,6 +223,21 @@ public protocol CharkleEngineProtocol: Sendable {
 }
 
 public extension CharkleEngineProtocol {
+    func fetchRecentAssets(limit: Int) async throws -> [AssetRecord] {
+        guard limit > 0 else { return [] }
+        let assets = try await fetchAssets(matching: FilterCriteria())
+        let stacks = Dictionary(grouping: assets.filter { $0.richMetadata?.versionStack != nil }) {
+            $0.richMetadata?.versionStack?.groupID
+        }
+        let primaryIDs = Set(stacks.values.compactMap { AssetVersionStackMetadata.resolvePrimaryAsset(in: $0)?.id })
+        return Array(assets.filter { $0.richMetadata?.versionStack == nil || primaryIDs.contains($0.id) }
+            .sorted {
+                if $0.recentActivityDate != $1.recentActivityDate { return $0.recentActivityDate > $1.recentActivityDate }
+                return $0.id < $1.id
+            }.prefix(limit))
+    }
+
+
     func importMaterialPackage(
         at url: URL,
         targetFolderID: UUID?,
@@ -296,6 +347,79 @@ public extension CharkleEngineProtocol {
             throw NSError(domain: "CharkleCore", code: 404, userInfo: [NSLocalizedDescriptionKey: "Asset not found"])
         }
         return asset
+    }
+
+    func upsertVideoClipAnnotation(
+        assetID: UUID,
+        input: VideoClipAnnotationInput,
+        thumbnailData: Data?
+    ) async throws -> AssetRecord {
+        throw LibraryDatabaseError("当前存储模式不支持视频片段标注。")
+    }
+
+    func deleteVideoClipAnnotation(assetID: UUID, clipID: UUID) async throws -> AssetRecord {
+        throw LibraryDatabaseError("当前存储模式不支持删除视频片段标注。")
+    }
+
+    func clipThumbnailURL(assetID: UUID, clipID: UUID) async -> URL? { nil }
+
+    func attachVideoFileToBookmark(
+        assetID: UUID,
+        fileURL: URL,
+        storagePolicy: VideoBookmarkStoragePolicy
+    ) async throws -> AssetRecord {
+        throw LibraryDatabaseError("当前存储模式不支持视频书签原位绑定。")
+    }
+
+    func listDownloadedVideoCache() async throws -> [DownloadedVideoCacheItem] { [] }
+
+    func releaseBookmarkLocalVideos(
+        assetIDs: [UUID],
+        forcePinned: Bool
+    ) async throws -> ReleaseLocalVideoReport {
+        ReleaseLocalVideoReport()
+    }
+
+    func releaseAllDownloadedVideoCache(includePinned: Bool) async throws -> ReleaseLocalVideoReport {
+        ReleaseLocalVideoReport()
+    }
+
+    func videoAuthStatuses() async -> [VideoPlatformAccountStatus] {
+        VideoAuthPlatform.allCases.map { VideoPlatformAccountStatus(platform: $0) }
+    }
+
+    func saveVideoPlatformSession(
+        platform: VideoAuthPlatform,
+        cookies: [VideoCookieEntry]
+    ) async throws -> VideoPlatformAccountStatus {
+        throw LibraryDatabaseError("当前存储模式不支持保存视频平台账号凭据。")
+    }
+
+    func signOutVideoPlatform(_ platform: VideoAuthPlatform) async throws -> VideoPlatformAccountStatus {
+        VideoPlatformAccountStatus(platform: platform)
+    }
+
+    func probeVideoToolchain() async -> VideoDownloadToolchainStatus {
+        VideoDownloadToolchainStatus()
+    }
+
+    func installVideoToolchain(
+        installYtDlp: Bool,
+        installFFmpeg: Bool
+    ) async throws -> VideoToolsInstallResult {
+        throw LibraryDatabaseError("当前存储模式不支持安装视频下载工具链。")
+    }
+
+    func probeBookmarkVideoDownloadOptions(assetID: UUID) async throws -> VideoDownloadProbeResult {
+        throw LibraryDatabaseError("当前存储模式不支持探测高清下载清晰度。")
+    }
+
+    func downloadAndBindBookmarkVideo(
+        assetID: UUID,
+        option: VideoQualityOption?,
+        storagePolicy: VideoBookmarkStoragePolicy
+    ) async throws -> AssetRecord {
+        throw LibraryDatabaseError("当前存储模式不支持下载并原位绑定视频。")
     }
 
     func upgradeLegacyXiaohongshuCoversIfNeeded() async -> [UUID] { [] }

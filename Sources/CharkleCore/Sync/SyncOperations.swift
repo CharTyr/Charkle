@@ -30,10 +30,14 @@ nonisolated struct AssetChanges: Codable, Sendable {
     let fields: [String: Data]
     let tagsAdded: [String]
     let tagsRemoved: [String]
+    let videoClipAnnotations: CollectionChanges<VideoClipAnnotation>?
 
     init(_ value: AssetRecord, diff previous: AssetRecord?) throws {
         id = value.id
         fields = try SyncFields.diff(value, previous, excluding: Self.excluded)
+        videoClipAnnotations = fields["richMetadata"] != nil
+            ? CollectionChanges(value.videoClipAnnotations, diff: previous?.videoClipAnnotations ?? [])
+            : nil
         let old = tagMap(previous?.tags ?? [])
         let new = tagMap(value.tags)
         tagsAdded = new.keys.sorted().compactMap { old[$0] == new[$0] ? nil : new[$0] }
@@ -43,6 +47,7 @@ nonisolated struct AssetChanges: Codable, Sendable {
     static let excluded: Set<String> = ["id", "tags", "isLocalOriginalCached", "updatedAt", "updatedHLC"]
     var isEmpty: Bool { fields.isEmpty && tagsAdded.isEmpty && tagsRemoved.isEmpty }
     var touchesLocation: Bool { fields.keys.contains("folderID") || fields.keys.contains("fileName") }
+    var touchesContent: Bool { fields["contentHash"] != nil }
 }
 
 nonisolated struct BoardChanges: Codable, Sendable {
@@ -64,24 +69,24 @@ nonisolated struct BoardChanges: Codable, Sendable {
     var isEmpty: Bool { fields.isEmpty && nodes.isEmpty && connectors.isEmpty && strokes.isEmpty }
 }
 
-nonisolated struct CollectionChanges<Element: Codable & Hashable & Identifiable & Sendable>: Codable, Sendable where Element.ID == UUID {
+nonisolated struct CollectionChanges<Element: Codable & Hashable & Identifiable & Sendable>: Codable, Sendable where Element.ID: Codable & Comparable & Sendable {
     let updated: [Element]
-    let removed: [UUID]
+    let removed: [Element.ID]
 
     init(_ values: [Element], diff previous: [Element]) {
         let before = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         let after = Dictionary(values.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
-        updated = after.values.filter { before[$0.id] != $0 }.sorted { $0.id.uuidString < $1.id.uuidString }
-        removed = before.keys.filter { after[$0] == nil }.sorted { $0.uuidString < $1.uuidString }
+        updated = after.values.filter { before[$0.id] != $0 }.sorted { $0.id < $1.id }
+        removed = before.keys.filter { after[$0] == nil }.sorted()
     }
 
     var isEmpty: Bool { updated.isEmpty && removed.isEmpty }
 
     func apply(to values: [Element], component: String, stamp: SyncStamp, clocks: inout SyncClocks) -> [Element] {
         var indexed = Dictionary(values.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
-        for id in removed where clocks.accept(stamp, key: component + id.uuidString) { indexed.removeValue(forKey: id) }
-        for item in updated where clocks.accept(stamp, key: component + item.id.uuidString) { indexed[item.id] = item }
-        return indexed.values.sorted { $0.id.uuidString < $1.id.uuidString }
+        for id in removed where clocks.accept(stamp, key: component + String(describing: id)) { indexed.removeValue(forKey: id) }
+        for item in updated where clocks.accept(stamp, key: component + String(describing: item.id)) { indexed[item.id] = item }
+        return indexed.values.sorted { $0.id < $1.id }
     }
 }
 
@@ -108,7 +113,9 @@ nonisolated struct SyncClocks: Codable, Sendable {
         return true
     }
 
-    var deleted: Bool { clocks["deleted"] != nil }
+    func contains(_ key: String) -> Bool { clocks[key] != nil }
+
+    var deleted: Bool { contains("deleted") }
 }
 
 nonisolated enum SyncFields {
@@ -315,6 +322,30 @@ extension LibraryDatabase {
                 ? AssetChanges.excluded.union(["driveFileID"]) : AssetChanges.excluded
             var merged = try SyncFields.merge(delta.fields, into: current, excluding: excluded,
                                               stamp: stamp, clocks: &clocks)
+            let clipKey = "videoClipAnnotations:"
+            let legacyClips = merged.videoClipAnnotations
+            if let changes = delta.videoClipAnnotations {
+                if !changes.isEmpty { _ = clocks.accept(stamp, key: clipKey) }
+                let clips = changes.apply(to: current.videoClipAnnotations, component: clipKey, stamp: stamp, clocks: &clocks)
+                if !clips.isEmpty || merged.richMetadata != nil {
+                    var rich = merged.richMetadata ?? AssetRichMetadata()
+                    rich.videoClipAnnotations = VideoClipAnnotation.sortedCanonical(clips)
+                    merged.richMetadata = rich
+                }
+            } else if delta.fields["richMetadata"] != nil, clocks.contains(clipKey) {
+                // A legacy snapshot cannot distinguish a deleted clip from a concurrent addition it never saw.
+                var clips = Dictionary(current.videoClipAnnotations.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+                for clip in legacyClips {
+                    if let existing = clips[clip.id], clip.updatedAt <= existing.updatedAt { continue }
+                    if clips[clip.id] == nil, clocks.contains(clipKey + clip.id) { continue }
+                    if clocks.accept(stamp, key: clipKey + clip.id) { clips[clip.id] = clip }
+                }
+                if !clips.isEmpty || merged.richMetadata != nil {
+                    var rich = merged.richMetadata ?? AssetRichMetadata()
+                    rich.videoClipAnnotations = VideoClipAnnotation.sortedCanonical(Array(clips.values))
+                    merged.richMetadata = rich
+                }
+            }
             var tags = tagMap(current.tags)
             for tag in delta.tagsRemoved where clocks.accept(stamp, key: "tag:" + tag) {
                 tags.removeValue(forKey: tag)
@@ -489,15 +520,38 @@ extension LibraryDatabase {
         try setState(key, pending)
     }
 
+    func projection(_ name: String) throws -> [String: String] {
+        let key = "projection." + name
+        var dirty: [String: String] = try state(key) ?? [:]
+        let prefix = key + "."
+        let rows: [(String, String)] = try states(withPrefix: prefix, as: String.self)
+        for (key, version) in rows {
+            dirty[String(key.dropFirst(prefix.count))] = version
+        }
+        return dirty
+    }
+
     func markProjection(_ name: String, id: UUID) throws {
-        var dirty: [String: String] = try state("projection." + name) ?? [:]
-        dirty[id.uuidString] = UUID().uuidString
-        try setState("projection." + name, dirty)
+        let key = try migrateProjection(name)
+        try setState(key + "." + id.uuidString, UUID().uuidString)
     }
 
     func clearProjection(_ name: String, id: String, ifVersion version: String) throws {
-        var dirty: [String: String] = try state("projection." + name) ?? [:]
-        if dirty[id] == version { dirty.removeValue(forKey: id); try setState("projection." + name, dirty) }
+        let key = try migrateProjection(name) + "." + id
+        if try state(key, as: String.self) == version {
+            try setState(key, Optional<String>.none)
+        }
+    }
+
+    private func migrateProjection(_ name: String) throws -> String {
+        let key = "projection." + name
+        guard let legacy: [String: String] = try state(key) else { return key }
+        for (id, version) in legacy {
+            let entry = key + "." + id
+            if try state(entry, as: String.self) == nil { try setState(entry, version) }
+        }
+        try setState(key, Optional<[String: String]>.none)
+        return key
     }
 
     func isTombstoned(_ entity: String, id: UUID) throws -> Bool {

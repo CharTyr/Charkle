@@ -272,8 +272,11 @@ struct QuickLookSocialPostCard: View {
     let onRetryFetch: () -> Void
     var onSetCoverFrame: (@MainActor (_ jpegData: Data, _ timestampSeconds: Double?) async -> Void)? = nil
     var onCaptureCoverFailed: (@MainActor () -> Void)? = nil
+    var onOpenDownloadModal: (() -> Void)? = nil
     var fallbackCoverImage: NSImage? = nil
+    var autoPlayVideo: Bool = false
     var isPlaybackSuspended: Bool = false
+    var externalCaptureBridge: StreamingFrameCaptureBridge? = nil
 
     private var activeAccent: Color {
         CharkleTheme.accent(for: colorScheme, source: accentSource)
@@ -486,8 +489,9 @@ struct QuickLookSocialPostCard: View {
                     VStack(alignment: .trailing, spacing: 6) {
                         SocialPostInlineVideoPlayer(
                             url: videoFile,
+                            autoPlay: autoPlayVideo,
                             isPlaybackSuspended: isPlaybackSuspended,
-                            captureBridge: inlineVideoCaptureBridge
+                            captureBridge: externalCaptureBridge ?? inlineVideoCaptureBridge
                         )
                         .frame(height: 360)
                         .clipShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.cardOuter, style: .continuous))
@@ -580,7 +584,9 @@ struct QuickLookSocialPostCard: View {
                     durationText: post.formattedVideoDuration,
                     watchURL: URL(string: post.originalURL),
                     openActionLabel: post.platform.openActionLabel,
+                    autoPlay: autoPlayVideo,
                     isPlaybackSuspended: isPlaybackSuspended,
+                    externalCaptureBridge: externalCaptureBridge,
                     onSetCoverFrame: onSetCoverFrame,
                     onCaptureCoverFailed: onCaptureCoverFailed,
                     resolvePlan: {
@@ -612,15 +618,25 @@ struct QuickLookSocialPostCard: View {
                         .padding(.vertical, 3)
                         .background(Color.primary.opacity(0.06), in: Capsule(style: .continuous))
                     Spacer()
-                    extractMediaButton(attachment: attachment, index: index, pillStyle: false)
+                    if let onOpenDownloadModal {
+                        Button {
+                            onOpenDownloadModal()
+                        } label: {
+                            Label("下载到本地…", systemImage: "arrow.down.circle")
+                        }
+                        .buttonStyle(.charkle(.accent, size: .xs))
+                    } else {
+                        extractMediaButton(attachment: attachment, index: index, pillStyle: false)
+                    }
                 }
             } else if isVideoLike {
                 let playbackURL: URL? = (index == 0 && isLocalVideoFile) ? originalURL : URL(string: attachment.url)
                 if let playURL = playbackURL {
                     SocialPostInlineVideoPlayer(
                         url: playURL,
+                        autoPlay: autoPlayVideo,
                         isPlaybackSuspended: isPlaybackSuspended,
-                        captureBridge: index == 0 ? inlineVideoCaptureBridge : nil
+                        captureBridge: index == 0 ? (externalCaptureBridge ?? inlineVideoCaptureBridge) : nil
                     )
                         .frame(height: 320)
                         .clipShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.cardOuter, style: .continuous))
@@ -811,22 +827,157 @@ struct QuickLookSocialPostCard: View {
     }
 }
 
+@Observable
 @MainActor
 final class StreamingFrameCaptureBridge {
     typealias CaptureHandler = @MainActor () async -> (jpegData: Data, timestampSeconds: Double?)?
 
-    private var ownerID: UUID?
-    private var handler: CaptureHandler?
+    private(set) var currentTimeSeconds: Double = 0
+    private(set) var durationSeconds: Double = 0
+    private(set) var isPlaying: Bool = false
+    private(set) var isSeekable: Bool = false
+    var activeLoopRange: ClosedRange<Double>? = nil
+    var activeBoundedEndSeconds: Double? = nil
+
+    @ObservationIgnored private var ownerID: UUID?
+    @ObservationIgnored private var handler: CaptureHandler?
+    @ObservationIgnored private weak var observedPlayer: AVPlayer?
+    @ObservationIgnored private var timeObserverToken: Any?
+    @ObservationIgnored private var pendingSeek: (seconds: Double, autoPlay: Bool?)?
 
     func register(ownerID: UUID, handler: @escaping CaptureHandler) {
+        detachPlayerObserver()
         self.ownerID = ownerID
         self.handler = handler
+        self.isSeekable = false
+    }
+
+    func registerPlayer(
+        _ player: AVPlayer,
+        ownerID: UUID,
+        videoOutput: AVPlayerItemVideoOutput?
+    ) {
+        detachPlayerObserver()
+        self.ownerID = ownerID
+        self.observedPlayer = player
+        self.isSeekable = true
+        self.handler = { [weak player, weak videoOutput] in
+            guard let player,
+                  let result = await VideoFrameCapture.captureCurrentFrameJPEG(from: player, videoOutput: videoOutput) else {
+                return nil
+            }
+            return (result.jpegData, result.timestampSeconds)
+        }
+
+        let interval = CMTime(seconds: 0.2, preferredTimescale: 600)
+        timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            MainActor.assumeIsolated {
+                guard let self, let player = self.observedPlayer else { return }
+                let secs = time.seconds.isFinite ? max(0, time.seconds) : 0
+                if abs(self.currentTimeSeconds - secs) >= 0.04 {
+                    self.currentTimeSeconds = secs
+                }
+                if let item = player.currentItem {
+                    let dur = item.duration.seconds
+                    if dur.isFinite && dur > 0 && abs(self.durationSeconds - dur) >= 0.05 {
+                        self.durationSeconds = dur
+                    }
+                }
+                let playingNow = player.timeControlStatus == .playing
+                if self.isPlaying != playingNow {
+                    self.isPlaying = playingNow
+                }
+                if let loop = self.activeLoopRange,
+                   playingNow,
+                   secs >= loop.upperBound - 0.05 {
+                    let target = CMTime(seconds: loop.lowerBound, preferredTimescale: 600)
+                    player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                } else if let endCap = self.activeBoundedEndSeconds,
+                          playingNow,
+                          secs >= endCap - 0.05 {
+                    player.pause()
+                    self.isPlaying = false
+                    self.activeBoundedEndSeconds = nil
+                }
+            }
+        }
+
+        if let pending = pendingSeek {
+            pendingSeek = nil
+            seek(to: pending.seconds, autoPlay: pending.autoPlay)
+        }
     }
 
     func unregister(ownerID: UUID) {
         guard self.ownerID == ownerID else { return }
+        detachPlayerObserver()
         self.ownerID = nil
         self.handler = nil
+        self.currentTimeSeconds = 0
+        self.durationSeconds = 0
+        self.isPlaying = false
+        self.isSeekable = false
+        self.activeLoopRange = nil
+        self.activeBoundedEndSeconds = nil
+    }
+
+    private func detachPlayerObserver() {
+        if let token = timeObserverToken, let player = observedPlayer {
+            player.removeTimeObserver(token)
+        }
+        timeObserverToken = nil
+        observedPlayer = nil
+    }
+
+    func seek(to seconds: Double, autoPlay: Bool? = nil) {
+        let clamped = max(0, seconds)
+        guard let player = observedPlayer else {
+            pendingSeek = (clamped, autoPlay)
+            return
+        }
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let player = self.observedPlayer else { return }
+                self.currentTimeSeconds = clamped
+                if let autoPlay {
+                    if autoPlay {
+                        player.play()
+                    } else {
+                        player.pause()
+                    }
+                }
+            }
+        }
+    }
+
+    func togglePlayPause() {
+        guard let player = observedPlayer else { return }
+        if player.timeControlStatus == .playing {
+            player.pause()
+            isPlaying = false
+        } else {
+            player.play()
+            isPlaying = true
+        }
+    }
+
+    func setLoopRange(_ range: ClosedRange<Double>?) {
+        activeBoundedEndSeconds = nil
+        activeLoopRange = range
+        if let range {
+            seek(to: range.lowerBound, autoPlay: true)
+        }
+    }
+
+    func playBoundedRange(_ range: ClosedRange<Double>, loop: Bool = false) {
+        if loop {
+            setLoopRange(range)
+        } else {
+            activeLoopRange = nil
+            activeBoundedEndSeconds = range.upperBound
+            seek(to: range.lowerBound, autoPlay: true)
+        }
     }
 
     func captureCurrentFrame() async -> (jpegData: Data, timestampSeconds: Double?)? {
@@ -836,6 +987,7 @@ final class StreamingFrameCaptureBridge {
 
 private struct SocialPostInlineVideoPlayer: NSViewRepresentable {
     let url: URL
+    var autoPlay: Bool = false
     var isPlaybackSuspended: Bool = false
     var captureBridge: StreamingFrameCaptureBridge? = nil
 
@@ -848,7 +1000,7 @@ private struct SocialPostInlineVideoPlayer: NSViewRepresentable {
         var videoOutput: AVPlayerItemVideoOutput?
         weak var captureBridge: StreamingFrameCaptureBridge?
 
-        func attach(url: URL, to view: AVPlayerView, captureBridge: StreamingFrameCaptureBridge?) {
+        func attach(url: URL, to view: AVPlayerView, autoPlay: Bool, captureBridge: StreamingFrameCaptureBridge?) {
             teardown(view)
             currentURL = url
             self.captureBridge = captureBridge
@@ -867,12 +1019,9 @@ private struct SocialPostInlineVideoPlayer: NSViewRepresentable {
                 self.videoOutput = output
                 let player = AVPlayer(playerItem: item)
                 view.player = player
-                self.captureBridge?.register(ownerID: self.bridgeOwnerID) { [weak player, weak output] in
-                    guard let player,
-                          let result = await VideoFrameCapture.captureCurrentFrameJPEG(from: player, videoOutput: output) else {
-                        return nil
-                    }
-                    return (result.jpegData, result.timestampSeconds)
+                self.captureBridge?.registerPlayer(player, ownerID: self.bridgeOwnerID, videoOutput: output)
+                if autoPlay && !self.wasSuspended {
+                    player.play()
                 }
             }
         }
@@ -896,14 +1045,14 @@ private struct SocialPostInlineVideoPlayer: NSViewRepresentable {
         let view = AVPlayerView()
         view.controlsStyle = .floating
         context.coordinator.wasSuspended = isPlaybackSuspended
-        context.coordinator.attach(url: url, to: view, captureBridge: captureBridge)
+        context.coordinator.attach(url: url, to: view, autoPlay: autoPlay, captureBridge: captureBridge)
         return view
     }
 
     func updateNSView(_ nsView: AVPlayerView, context: Context) {
         if context.coordinator.currentURL != url {
             context.coordinator.wasSuspended = isPlaybackSuspended
-            context.coordinator.attach(url: url, to: nsView, captureBridge: captureBridge)
+            context.coordinator.attach(url: url, to: nsView, autoPlay: autoPlay, captureBridge: captureBridge)
             return
         }
         if context.coordinator.wasSuspended != isPlaybackSuspended {
@@ -931,7 +1080,9 @@ struct QuickLookStreamingVideoView: View {
     let durationText: String?
     let watchURL: URL?
     let openActionLabel: String
+    var autoPlay: Bool = false
     var isPlaybackSuspended: Bool = false
+    var externalCaptureBridge: StreamingFrameCaptureBridge? = nil
     var onSetCoverFrame: (@MainActor (_ jpegData: Data, _ timestampSeconds: Double?) async -> Void)? = nil
     var onCaptureCoverFailed: (@MainActor () -> Void)? = nil
     let resolvePlan: () async -> VideoStreamPlaybackPlan
@@ -945,8 +1096,12 @@ struct QuickLookStreamingVideoView: View {
     @State private var directStreamIndex: Int = 0
     @State private var useEmbedMode: Bool = false
     @State private var allDirectStreamsFailed: Bool = false
-    @State private var captureBridge = StreamingFrameCaptureBridge()
+    @State private var internalCaptureBridge = StreamingFrameCaptureBridge()
     @State private var isCapturingCover: Bool = false
+
+    private var captureBridge: StreamingFrameCaptureBridge {
+        externalCaptureBridge ?? internalCaptureBridge
+    }
 
     private var activeDirectStream: VideoStreamPlaybackPlan.DirectStream? {
         guard !useEmbedMode,
@@ -976,6 +1131,7 @@ struct QuickLookStreamingVideoView: View {
             if let stream = activeDirectStream {
                 DirectStreamAVPlayerViewMac(
                     stream: stream,
+                    autoPlay: autoPlay,
                     isPlaybackSuspended: isPlaybackSuspended,
                     captureBridge: captureBridge,
                     onPlaybackFailed: handleDirectStreamFailure
@@ -983,6 +1139,7 @@ struct QuickLookStreamingVideoView: View {
             } else if let embed = plan?.embedPlayer, (useEmbedMode || allDirectStreamsFailed || (plan?.directStreams.isEmpty == true)) {
                 EmbedStreamWebPlayerViewMac(
                     embed: embed,
+                    autoPlay: autoPlay,
                     isPlaybackSuspended: isPlaybackSuspended,
                     captureBridge: captureBridge
                 )
@@ -1068,7 +1225,7 @@ struct QuickLookStreamingVideoView: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(isCapturingCover)
-                            .help("设当前帧为封面")
+                            .charkleTooltip("设当前帧为封面", group: "quicklook-stream", edge: .bottom)
                         }
                         if canToggleModes {
                             Button {
@@ -1180,6 +1337,7 @@ struct QuickLookStreamingVideoView: View {
 
 private struct DirectStreamAVPlayerViewMac: NSViewRepresentable {
     let stream: VideoStreamPlaybackPlan.DirectStream
+    var autoPlay: Bool = false
     var isPlaybackSuspended: Bool = false
     let captureBridge: StreamingFrameCaptureBridge
     let onPlaybackFailed: @MainActor () -> Void
@@ -1189,6 +1347,7 @@ private struct DirectStreamAVPlayerViewMac: NSViewRepresentable {
         let bridgeOwnerID = UUID()
         var currentStream: VideoStreamPlaybackPlan.DirectStream?
         var wasSuspended: Bool = false
+        var shouldAutoPlay: Bool = false
         var loadTask: Task<Void, Never>?
         var statusObservation: NSKeyValueObservation?
         var videoOutput: AVPlayerItemVideoOutput?
@@ -1199,6 +1358,7 @@ private struct DirectStreamAVPlayerViewMac: NSViewRepresentable {
         func attach(
             stream: VideoStreamPlaybackPlan.DirectStream,
             to view: AVPlayerView,
+            autoPlay: Bool,
             suspended: Bool,
             captureBridge: StreamingFrameCaptureBridge,
             onPlaybackFailed: @escaping @MainActor () -> Void
@@ -1206,6 +1366,7 @@ private struct DirectStreamAVPlayerViewMac: NSViewRepresentable {
             teardown(view)
             currentStream = stream
             wasSuspended = suspended
+            shouldAutoPlay = autoPlay
             self.captureBridge = captureBridge
             self.onPlaybackFailed = onPlaybackFailed
             didReportFailure = false
@@ -1243,14 +1404,8 @@ private struct DirectStreamAVPlayerViewMac: NSViewRepresentable {
                 let player = AVPlayer(playerItem: item)
                 player.automaticallyWaitsToMinimizeStalling = true
                 view.player = player
-                self.captureBridge?.register(ownerID: self.bridgeOwnerID) { [weak player, weak output] in
-                    guard let player,
-                          let result = await VideoFrameCapture.captureCurrentFrameJPEG(from: player, videoOutput: output) else {
-                        return nil
-                    }
-                    return (result.jpegData, result.timestampSeconds)
-                }
-                if !self.wasSuspended {
+                self.captureBridge?.registerPlayer(player, ownerID: self.bridgeOwnerID, videoOutput: output)
+                if self.shouldAutoPlay && !self.wasSuspended {
                     player.play()
                 }
             }
@@ -1286,6 +1441,7 @@ private struct DirectStreamAVPlayerViewMac: NSViewRepresentable {
         context.coordinator.attach(
             stream: stream,
             to: view,
+            autoPlay: autoPlay,
             suspended: isPlaybackSuspended,
             captureBridge: captureBridge,
             onPlaybackFailed: onPlaybackFailed
@@ -1294,10 +1450,12 @@ private struct DirectStreamAVPlayerViewMac: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: AVPlayerView, context: Context) {
+        context.coordinator.shouldAutoPlay = autoPlay
         if context.coordinator.currentStream != stream {
             context.coordinator.attach(
                 stream: stream,
                 to: nsView,
+                autoPlay: autoPlay,
                 suspended: isPlaybackSuspended,
                 captureBridge: captureBridge,
                 onPlaybackFailed: onPlaybackFailed
@@ -1308,7 +1466,7 @@ private struct DirectStreamAVPlayerViewMac: NSViewRepresentable {
             context.coordinator.wasSuspended = isPlaybackSuspended
             if isPlaybackSuspended {
                 nsView.player?.pause()
-            } else {
+            } else if autoPlay {
                 nsView.player?.play()
             }
         }
@@ -1321,6 +1479,7 @@ private struct DirectStreamAVPlayerViewMac: NSViewRepresentable {
 
 private struct EmbedStreamWebPlayerViewMac: NSViewRepresentable {
     let embed: VideoStreamPlaybackPlan.EmbedPlayer
+    var autoPlay: Bool = false
     var isPlaybackSuspended: Bool = false
     let captureBridge: StreamingFrameCaptureBridge
 
@@ -1328,6 +1487,7 @@ private struct EmbedStreamWebPlayerViewMac: NSViewRepresentable {
     final class Coordinator {
         let bridgeOwnerID = UUID()
         var loadedEmbed: VideoStreamPlaybackPlan.EmbedPlayer?
+        var loadedAutoPlay: Bool = false
         var wasSuspended: Bool = false
         weak var captureBridge: StreamingFrameCaptureBridge?
     }
@@ -1338,7 +1498,7 @@ private struct EmbedStreamWebPlayerViewMac: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.mediaTypesRequiringUserActionForPlayback = []
+        config.mediaTypesRequiringUserActionForPlayback = autoPlay ? [] : .all
         config.allowsAirPlayForMediaPlayback = true
         config.preferences.isElementFullscreenEnabled = true
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -1347,7 +1507,7 @@ private struct EmbedStreamWebPlayerViewMac: NSViewRepresentable {
         context.coordinator.captureBridge = captureBridge
         context.coordinator.wasSuspended = isPlaybackSuspended
         registerSnapshotBridge(for: webView, ownerID: context.coordinator.bridgeOwnerID)
-        // Defer loading auto-playing embeds while suspended behind modal overlays to prevent phantom audio.
+        // Defer loading embeds while suspended behind modal overlays to prevent phantom audio.
         if !isPlaybackSuspended {
             loadEmbed(embed, into: webView, coordinator: context.coordinator)
         }
@@ -1357,7 +1517,7 @@ private struct EmbedStreamWebPlayerViewMac: NSViewRepresentable {
     func updateNSView(_ nsView: WKWebView, context: Context) {
         context.coordinator.captureBridge = captureBridge
         registerSnapshotBridge(for: nsView, ownerID: context.coordinator.bridgeOwnerID)
-        if context.coordinator.loadedEmbed != embed {
+        if context.coordinator.loadedEmbed != embed || context.coordinator.loadedAutoPlay != autoPlay {
             nsView.customUserAgent = embed.userAgent
             if !isPlaybackSuspended {
                 loadEmbed(embed, into: nsView, coordinator: context.coordinator)
@@ -1407,8 +1567,9 @@ private struct EmbedStreamWebPlayerViewMac: NSViewRepresentable {
         coordinator: Coordinator
     ) {
         coordinator.loadedEmbed = embed
+        coordinator.loadedAutoPlay = autoPlay
         coordinator.wasSuspended = isPlaybackSuspended
-        let (html, baseURL) = VideoPlatformResolver.embedHTML(for: embed)
+        let (html, baseURL) = VideoPlatformResolver.embedHTML(for: embed, autoPlay: autoPlay)
         webView.loadHTMLString(html, baseURL: baseURL)
     }
 }

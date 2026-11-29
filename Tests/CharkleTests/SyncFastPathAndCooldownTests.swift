@@ -18,6 +18,8 @@ struct SyncFastPathAndCooldownTests {
 
         private let inner: InMemoryDriveTransport
         private let counts = Mutex(Counts())
+        let beforeChanges = Mutex<(@Sendable () async throws -> Void)?>(nil)
+        let beforeDownload = Mutex<(@Sendable (String) async throws -> Void)?>(nil)
 
         init(inner: InMemoryDriveTransport) {
             self.inner = inner
@@ -47,6 +49,8 @@ struct SyncFastPathAndCooldownTests {
 
         func listChanges(pageToken: String) async throws -> DriveChangePage {
             counts.withLock { $0.listChanges += 1 }
+            let hook = beforeChanges.withLock { $0 }
+            try await hook?()
             return try await inner.listChanges(pageToken: pageToken)
         }
 
@@ -64,6 +68,8 @@ struct SyncFastPathAndCooldownTests {
         }
 
         func downloadFile(fileID: String, to destinationURL: URL) async throws {
+            let hook = beforeDownload.withLock { $0 }
+            try await hook?(fileID)
             try await inner.downloadFile(fileID: fileID, to: destinationURL)
         }
 
@@ -111,6 +117,81 @@ struct SyncFastPathAndCooldownTests {
         func downloadThumbnailData(for file: RemoteDriveFile, maxPixelSize: Int) async throws -> Data? {
             try await inner.downloadThumbnailData(for: file, maxPixelSize: maxPixelSize)
         }
+    }
+
+    @Test("Incremental sync retries an unchanged failed download and only acknowledges published edits")
+    func retryAndConcurrentEdit() async throws {
+        let root = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let drive = InMemoryDriveTransport()
+        let transport = CountingFastPathTransport(inner: drive)
+        let engine = try BackendFixture.makeEngine(root, transport: transport)
+        var config = BackendFixture.syncConfig()
+        config.syncThumbnails = false
+        let backendID = UUID()
+        let options = SyncExecutionOptions(backendID: backendID, deferOpPruning: true)
+        _ = try await engine.driveSync.sync(using: transport, config: config, options: options)
+        let folder = try await drive.findOrCreateFolder(named: "Charkle", parentID: DriveFiles.rootID)
+        let inbox = try await drive.findOrCreateFolder(named: "Inbox", parentID: folder.id)
+        let file = try await drive.uploadData(Data("retry".utf8), name: "retry.txt", mimeType: "text/plain",
+                                              parentID: inbox.id, existingFileID: nil)
+        let attempts = Mutex(0)
+        transport.beforeDownload.withLock {
+            $0 = { id in
+                guard id == file.id else { return }
+                let attempt = attempts.withLock { $0 += 1; return $0 }
+                if attempt == 1 {
+                    _ = try await engine.createFolder(name: "concurrent", parentID: nil)
+                    throw DriveTransportError.httpError(statusCode: 503, message: "temporary")
+                }
+            }
+        }
+
+        let first = try await engine.driveSync.sync(using: transport, config: config, options: options)
+        let cursor: Int64? = try await engine.database.state("backend.opCursor." + backendID.uuidString)
+        #expect(first.uploadedOps == 0)
+        #expect(cursor == nil)
+        let second = try await engine.driveSync.sync(using: transport, config: config, options: options)
+        #expect(attempts.withLock { $0 } == 2)
+        #expect(second.discoveredRemoteAssets == 1)
+        #expect(second.uploadedOps > 0)
+        #expect(try await drive.listFiles(inFolderID: folder.id).contains { $0.name == "concurrent" })
+    }
+
+    @Test("A manual sync waits for a background probe, then reconciles edits added during that probe")
+    func manualSyncAfterBackgroundProbe() async throws {
+        let root = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let drive = InMemoryDriveTransport()
+        let spy = CountingFastPathTransport(inner: drive)
+        let engine = try BackendFixture.makeEngine(root, transport: spy)
+        try await engine.saveSyncConfig(BackendFixture.syncConfig())
+        _ = try await engine.syncNow()
+        _ = try await engine.syncNow(background: true)
+
+        let (waiting, entered) = AsyncStream<Void>.makeStream()
+        let (release, finishProbe) = AsyncStream<Void>.makeStream()
+        spy.beforeChanges.withLock {
+            $0 = {
+                entered.yield(())
+                entered.finish()
+                for await _ in release { break }
+            }
+        }
+        let probe = Task {
+            defer { entered.finish() }
+            return try await engine.syncNow(background: true)
+        }
+        defer { finishProbe.finish() }
+        var waitingIterator = waiting.makeAsyncIterator()
+        try #require(await waitingIterator.next() != nil)
+        _ = try await engine.createFolder(name: "Added during probe", parentID: nil)
+        let manual = Task { try await engine.syncNow() }
+        await Task.yield()
+        spy.beforeChanges.withLock { $0 = nil }
+        finishProbe.finish()
+        #expect(try await probe.value.uploadedOps == 0)
+        #expect(try await manual.value.uploadedOps > 0)
     }
 
     @Test("Default auto-sync interval is 300s and foreground cooldown scales cleanly while honoring manual-only mode")
@@ -187,6 +268,15 @@ struct SyncFastPathAndCooldownTests {
         #expect(noOpCounts.listFiles == 0)
         #expect(noOpCounts.accountInfo == 0)
         #expect(noOpActiveFlags.allSatisfy { !$0 })
+
+        let unrelated = try await inner.findOrCreateFolder(named: "Unrelated", parentID: DriveFiles.rootID)
+        _ = try await inner.uploadData(Data("outside".utf8), name: "outside.txt", mimeType: "text/plain",
+                                       parentID: unrelated.id, existingFileID: nil)
+        spy.resetCounts()
+        let outsideReport = try await engine.syncNow(background: true)
+        #expect(outsideReport.discoveredRemoteAssets == 0)
+        #expect(spy.snapshot.listChanges == 1)
+        #expect(spy.snapshot.listFiles == 0)
 
         // 2. Remote change appears in Drive -> background poll detects change via listChanges, breaks out,
         //    ingests the new remote file, and reveals live progress.

@@ -261,6 +261,16 @@ public final actor LibraryDatabase {
             let sheetsText = doc.sheetNames.joined(separator: " ")
             extraOCR = extraOCR.isEmpty ? sheetsText : (extraOCR + "\n" + sheetsText)
         }
+        if let clips = asset.richMetadata?.videoClipAnnotations, !clips.isEmpty {
+            let clipText = clips
+                .flatMap { [$0.title ?? "", $0.note] }
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            if !clipText.isEmpty {
+                extraOCR = extraOCR.isEmpty ? clipText : (extraOCR + "\n" + clipText)
+            }
+        }
         if let repo = asset.richMetadata?.githubRepo {
             let repoText = [
                 repo.fullName,
@@ -488,6 +498,29 @@ public final actor LibraryDatabase {
             hasWarmAssetCache = true
         }
         return decoded
+    }
+
+    public func fetchRecentAssets(limit: Int) throws -> [AssetRecord] {
+        guard limit > 0 else { return [] }
+        syncExternalDataVersionIfNeeded()
+        let epoch = Date(timeIntervalSinceReferenceDate: 0).timeIntervalSince1970
+        let ids = try connection.query("""
+            WITH active AS (
+                SELECT id, created - ?1 AS createdAt, CAST(payload AS TEXT) AS json
+                FROM assets WHERE trashed = 0
+            ), ranked AS (
+                SELECT id, MAX(createdAt, COALESCE(json_extract(json, '$.lastOpenedAt'), createdAt)) AS activity,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY COALESCE('stack:' || json_extract(json, '$.richMetadata.versionStack.groupID'), id)
+                           ORDER BY COALESCE(json_extract(json, '$.richMetadata.versionStack.isPinnedPrimary'), 0) DESC,
+                                    COALESCE(json_extract(json, '$.richMetadata.versionStack.versionNumber'), 1) DESC,
+                                    createdAt DESC, id DESC
+                       ) AS versionRank
+                FROM active
+            )
+            SELECT id FROM ranked WHERE versionRank = 1 ORDER BY activity DESC, id LIMIT ?2
+            """, [.real(epoch), .integer(Int64(limit))]) { $0.text(0) }
+        return try hydrateAssets(forOrderedIDs: ids)
     }
 
     private func hydrateAssets(forOrderedIDs ids: [String]) throws -> [AssetRecord] {
@@ -819,6 +852,16 @@ public final actor LibraryDatabase {
             SELECT id FROM assets WHERE pinned=1
             UNION SELECT asset_id FROM board_assets a JOIN boards b ON a.board_id=b.id WHERE b.pinned=1
             """) { UUID(uuidString: $0.text(0)) }.compactMap { $0 })
+    }
+
+    func isProtectedAsset(_ id: UUID) throws -> Bool {
+        try !connection.query("""
+            SELECT 1 FROM assets WHERE id = ?1 AND pinned = 1
+            UNION ALL
+            SELECT 1 FROM board_assets a JOIN boards b ON a.board_id = b.id
+            WHERE a.asset_id = ?1 AND b.pinned = 1
+            LIMIT 1
+            """, [.text(id.uuidString)]) { _ in true }.isEmpty
     }
 
     public func quickJump(query: String, limit: Int) throws -> [QuickJumpMatch] {

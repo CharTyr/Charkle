@@ -19,6 +19,7 @@ public struct GalleryFilmstripView: View {
     public let boards: [MoodboardSummary]
     public let activeMoodboardID: UUID?
     public let isQuickLookPresented: Bool
+    public let autoPlayVideo: Bool
     public let loader: ThumbnailImageLoader
     @Binding public var selectedAssetIDs: Set<UUID>
     public let topContentInset: CGFloat
@@ -72,6 +73,7 @@ public struct GalleryFilmstripView: View {
         boards: [MoodboardSummary] = [],
         activeMoodboardID: UUID? = nil,
         isQuickLookPresented: Bool = false,
+        autoPlayVideo: Bool = false,
         loader: ThumbnailImageLoader,
         selectedAssetIDs: Binding<Set<UUID>>,
         topContentInset: CGFloat = 76,
@@ -108,6 +110,7 @@ public struct GalleryFilmstripView: View {
         self.boards = boards
         self.activeMoodboardID = activeMoodboardID
         self.isQuickLookPresented = isQuickLookPresented
+        self.autoPlayVideo = autoPlayVideo
         self.loader = loader
         self._selectedAssetIDs = selectedAssetIDs
         self.topContentInset = topContentInset
@@ -386,6 +389,7 @@ public struct GalleryFilmstripView: View {
                 fallbackCoverImage: (previewImageAssetID == asset.id ? previewImage : nil)
                     ?? loader.cachedImage(for: asset.id, tier: .preview1400)
                     ?? loader.cachedImage(for: asset.id, tier: .grid520),
+                autoPlayVideo: autoPlayVideo && !isQuickLookPresented,
                 isPlaybackSuspended: isQuickLookPresented
             )
             .id(asset.id)
@@ -408,7 +412,7 @@ public struct GalleryFilmstripView: View {
                 if let url = activeOriginalURL {
                     QuickLookVideoPlayerView(
                         url: url,
-                        autoPlay: !isQuickLookPresented,
+                        autoPlay: autoPlayVideo && !isQuickLookPresented,
                         isPlaybackSuspended: isQuickLookPresented
                     )
                         .id(asset.id)
@@ -575,6 +579,7 @@ public struct GalleryFilmstripView: View {
                     durationText: formattedDur,
                     watchURL: externalURL,
                     openActionLabel: "在浏览器中打开",
+                    autoPlay: autoPlayVideo && !isQuickLookPresented,
                     isPlaybackSuspended: isQuickLookPresented,
                     resolvePlan: {
                         if let webMeta {

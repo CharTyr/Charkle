@@ -303,59 +303,6 @@ public final class LibraryStore {
         thumbnailLoader.setLowResourceMode(false)
     }
 
-    /// Selects the top `limit` non-trashed assets ordered by `recentActivityDate` in O(N × limit)
-    /// while collapsing Version Stacks onto their Primary Version representative.
-    private static func selectTopRecentAssets(_ source: [AssetRecord], limit: Int) -> [AssetRecord] {
-        guard limit > 0 else { return [] }
-        let active = source.filter { !$0.isTrashed }
-        var byGroup: [UUID: [AssetRecord]] = [:]
-        for asset in active {
-            if let gid = asset.richMetadata?.versionStack?.groupID {
-                byGroup[gid, default: []].append(asset)
-            }
-        }
-        var primaryByGroup: [UUID: AssetRecord] = Dictionary(minimumCapacity: byGroup.count)
-        for (gid, members) in byGroup {
-            if let primary = AssetVersionStackMetadata.resolvePrimaryAsset(in: members) {
-                primaryByGroup[gid] = primary
-            }
-        }
-        var seenGroups = Set<UUID>()
-        var folded: [AssetRecord] = []
-        folded.reserveCapacity(active.count)
-        for asset in active {
-            if let gid = asset.richMetadata?.versionStack?.groupID {
-                guard seenGroups.insert(gid).inserted else { continue }
-                folded.append(primaryByGroup[gid] ?? asset)
-            } else {
-                folded.append(asset)
-            }
-        }
-
-        var top: [AssetRecord] = []
-        top.reserveCapacity(limit + 1)
-        func comesBefore(_ lhs: AssetRecord, _ rhs: AssetRecord) -> Bool {
-            let ld = lhs.recentActivityDate
-            let rd = rhs.recentActivityDate
-            if ld != rd { return ld > rd }
-            return lhs.id.uuidString < rhs.id.uuidString
-        }
-        for asset in folded where !asset.isTrashed {
-            if top.count == limit, let last = top.last, !comesBefore(asset, last) {
-                continue
-            }
-            var insertIdx = top.count
-            while insertIdx > 0 && comesBefore(asset, top[insertIdx - 1]) {
-                insertIdx -= 1
-            }
-            top.insert(asset, at: insertIdx)
-            if top.count > limit {
-                top.removeLast()
-            }
-        }
-        return top
-    }
-
     /// Lightweight metadata refresh used in Minimal Capture Mode (folders, inbox count, and latest 16 recent items only).
     public func refreshMinimalMetadataOnly() async {
         minimalRefreshGeneration &+= 1
@@ -363,10 +310,9 @@ public final class LibraryStore {
         do {
             async let folderList = engine.fetchFolders()
             async let inbox = engine.inboxCount()
-            async let fetchedActive = engine.fetchAssets(matching: FilterCriteria(includeTrashed: false, sortBy: .newest))
-            let (f, i, active) = try await (folderList, inbox, fetchedActive)
+            async let recent = engine.fetchRecentAssets(limit: Self.minimalRecentLimit)
+            let (f, i, topRecent) = try await (folderList, inbox, recent)
             guard gen == minimalRefreshGeneration, isMinimalCaptureMode else { return }
-            let topRecent = Self.selectTopRecentAssets(active, limit: Self.minimalRecentLimit)
             isBatchUpdating = true
             folders = f
             inboxCount = i
@@ -868,11 +814,14 @@ public final class LibraryStore {
                     to: tempDir,
                     baseName: post.articleTitle ?? baseName
                 )
-                created = try await engine.ingest(
-                    [.fileURL(videoFile)],
-                    targetFolderID: postAsset.folderID,
-                    targetBoardID: nil
+                let bound = try await engine.attachVideoFileToBookmark(
+                    assetID: postAsset.id,
+                    fileURL: videoFile,
+                    storagePolicy: .temporaryCache
                 )
+                allAssetsByID[bound.id] = bound
+                await refreshAll()
+                return bound
             } else if attachment.kind == .video || attachment.kind == .gif {
                 guard let mediaURL = URL(string: attachment.url) else { return nil }
                 var localVideoFile: URL?
@@ -1023,6 +972,20 @@ public final class LibraryStore {
                     to: tempDir,
                     baseName: baseName
                 )
+                if webAsset.mediaKind == .webBookmark && attachment.kind == .video {
+                    let bound = try await engine.attachVideoFileToBookmark(
+                        assetID: webAsset.id,
+                        fileURL: videoFile,
+                        storagePolicy: .temporaryCache
+                    )
+                    allAssetsByID[bound.id] = bound
+                    if let idx = assets.firstIndex(where: { $0.id == bound.id }) {
+                        assets[idx] = bound
+                    }
+                    thumbnailLoader.invalidate(assetIDs: [bound.id])
+                    await refreshAll()
+                    return bound
+                }
                 created = try await engine.ingest(
                     [.fileURL(videoFile)],
                     targetFolderID: webAsset.folderID,
@@ -2175,6 +2138,142 @@ public final class LibraryStore {
 
     public func removeTag(_ tag: String, from ids: [UUID]) async {
         await applyPatch(AssetBatchPatch(assetIDs: ids, removeTags: [tag]))
+    }
+
+    // MARK: - Video Clip Annotations & In-Place Bookmark Video Binding
+
+    @discardableResult
+    public func upsertVideoClipAnnotation(
+        assetID: UUID,
+        input: VideoClipAnnotationInput,
+        thumbnailData: Data? = nil
+    ) async -> AssetRecord? {
+        do {
+            let updated = try await engine.upsertVideoClipAnnotation(
+                assetID: assetID,
+                input: input,
+                thumbnailData: thumbnailData
+            )
+            allAssetsByID[updated.id] = updated
+            if let idx = assets.firstIndex(where: { $0.id == updated.id }) {
+                assets[idx] = updated
+            }
+            return updated
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func deleteVideoClipAnnotation(assetID: UUID, clipID: UUID) async -> AssetRecord? {
+        do {
+            let updated = try await engine.deleteVideoClipAnnotation(assetID: assetID, clipID: clipID)
+            allAssetsByID[updated.id] = updated
+            if let idx = assets.firstIndex(where: { $0.id == updated.id }) {
+                assets[idx] = updated
+            }
+            return updated
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func clipThumbnailURL(assetID: UUID, clipID: UUID) async -> URL? {
+        await engine.clipThumbnailURL(assetID: assetID, clipID: clipID)
+    }
+
+    @discardableResult
+    public func attachVideoFileToBookmark(
+        assetID: UUID,
+        fileURL: URL,
+        storagePolicy: VideoBookmarkStoragePolicy = .temporaryCache
+    ) async -> AssetRecord? {
+        do {
+            let updated = try await engine.attachVideoFileToBookmark(
+                assetID: assetID,
+                fileURL: fileURL,
+                storagePolicy: storagePolicy
+            )
+            allAssetsByID[updated.id] = updated
+            if let idx = assets.firstIndex(where: { $0.id == updated.id }) {
+                assets[idx] = updated
+            }
+            thumbnailLoader.invalidate(assetIDs: [assetID])
+            return updated
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func listDownloadedVideoCache() async -> [DownloadedVideoCacheItem] {
+        (try? await engine.listDownloadedVideoCache()) ?? []
+    }
+
+    @discardableResult
+    public func releaseBookmarkLocalVideos(
+        assetIDs: [UUID],
+        forcePinned: Bool = false
+    ) async -> ReleaseLocalVideoReport? {
+        do {
+            let report = try await engine.releaseBookmarkLocalVideos(assetIDs: assetIDs, forcePinned: forcePinned)
+            for id in report.releasedAssetIDs {
+                if let fresh = try? await engine.fetchAsset(id: id) {
+                    allAssetsByID[id] = fresh
+                    if let idx = assets.firstIndex(where: { $0.id == id }) {
+                        assets[idx] = fresh
+                    }
+                }
+            }
+            return report
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func releaseAllDownloadedVideoCache(includePinned: Bool = false) async -> ReleaseLocalVideoReport? {
+        do {
+            let report = try await engine.releaseAllDownloadedVideoCache(includePinned: includePinned)
+            for id in report.releasedAssetIDs {
+                if let fresh = try? await engine.fetchAsset(id: id) {
+                    allAssetsByID[id] = fresh
+                    if let idx = assets.firstIndex(where: { $0.id == id }) {
+                        assets[idx] = fresh
+                    }
+                }
+            }
+            return report
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func probeBookmarkVideoDownloadOptions(assetID: UUID) async throws -> VideoDownloadProbeResult {
+        try await engine.probeBookmarkVideoDownloadOptions(assetID: assetID)
+    }
+
+    @discardableResult
+    public func downloadAndBindBookmarkVideo(
+        assetID: UUID,
+        option: VideoQualityOption? = nil,
+        storagePolicy: VideoBookmarkStoragePolicy = .temporaryCache
+    ) async throws -> AssetRecord {
+        let updated = try await engine.downloadAndBindBookmarkVideo(
+            assetID: assetID,
+            option: option,
+            storagePolicy: storagePolicy
+        )
+        allAssetsByID[updated.id] = updated
+        if let idx = assets.firstIndex(where: { $0.id == updated.id }) {
+            assets[idx] = updated
+        }
+        thumbnailLoader.invalidate(assetIDs: [assetID])
+        return updated
     }
 
     public func acceptSuggestedTag(_ tag: String, for assetID: UUID) async {

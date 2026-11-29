@@ -1,13 +1,22 @@
 import Foundation
 
 extension MediaPipeline {
+    private struct EvictionCandidate: Sendable {
+        let id: UUID
+        let url: URL
+        let bytes: Int64
+        let isBookmarkVideo: Bool
+    }
+
     private struct EvictionPlan: Sendable {
-        let candidatesToRemove: [(id: UUID, url: URL, bytes: Int64)]
+        let candidatesToRemove: [EvictionCandidate]
         let budget: Int64
         let initialSize: Int64
         let initialCount: Int
         let pinnedOfflineBytes: Int64
         let pinnedAssetCount: Int
+        let bookmarkVideoIDs: Set<UUID>
+        let pinnedIDs: Set<UUID>
     }
 
     func cache(
@@ -29,18 +38,33 @@ extension MediaPipeline {
             let pinnedFiles = files.filter { pinned.contains($0.id) }
             let pinnedBytes = pinnedFiles.reduce(Int64(0)) { $0 + $1.bytes }
 
-            // Never evict local originals in pure local mode or when cloud recovery is unavailable.
+            let bookmarks = try store.fetchAssets(matching: FilterCriteria(kinds: [.webBookmark]))
+            let bookmarkVideoIDs = Set(bookmarks.lazy.filter(\.hasAttachedVideoFile).map(\.id))
+
+            // Never evict local cloud originals in pure local mode or when cloud recovery is unavailable.
+            // Unpinned downloaded bookmark videos remain reclaimable because they revert cleanly to online stubs.
             let hasCloudBackend = syncCfg.map { !$0.enabledCloudBackends.isEmpty } ?? false
-            let evictionAllowed = evict && canEvictCloudOriginals && hasCloudBackend && totalSize > budget
-            var toRemove: [(id: UUID, url: URL, bytes: Int64)] = []
-            if evictionAllowed {
-                let recoverable = Set(try store.assetDriveBindings().map { $0.1 })
+            let cloudEvictionAllowed = canEvictCloudOriginals && hasCloudBackend
+            var toRemove: [EvictionCandidate] = []
+            if evict && totalSize > budget {
+                let recoverable: Set<UUID> = cloudEvictionAllowed
+                    ? Set(try store.assetDriveBindings().map { $0.1 })
+                    : []
                 let access = try store.originalAccessTimes()
-                let candidates = files.filter { !pinned.contains($0.id) && !keeping.contains($0.id) && recoverable.contains($0.id) }
-                    .sorted { (access[$0.id] ?? .distantPast, $0.id.uuidString) < (access[$1.id] ?? .distantPast, $1.id.uuidString) }
+                let candidates = files.filter { entry in
+                    guard !pinned.contains(entry.id), !keeping.contains(entry.id) else { return false }
+                    return recoverable.contains(entry.id) || bookmarkVideoIDs.contains(entry.id)
+                }
+                .sorted { (access[$0.id] ?? .distantPast, $0.id.uuidString) < (access[$1.id] ?? .distantPast, $1.id.uuidString) }
+
                 var projectedSize = totalSize
                 for entry in candidates where projectedSize > budget {
-                    toRemove.append(entry)
+                    toRemove.append(EvictionCandidate(
+                        id: entry.id,
+                        url: entry.url,
+                        bytes: entry.bytes,
+                        isBookmarkVideo: bookmarkVideoIDs.contains(entry.id)
+                    ))
                     projectedSize -= entry.bytes
                 }
             }
@@ -51,59 +75,86 @@ extension MediaPipeline {
                 initialSize: totalSize,
                 initialCount: files.count,
                 pinnedOfflineBytes: pinnedBytes,
-                pinnedAssetCount: pinned.count
+                pinnedAssetCount: pinned.count,
+                bookmarkVideoIDs: bookmarkVideoIDs,
+                pinnedIDs: pinned
             )
         }
 
-        if plan.candidatesToRemove.isEmpty {
-            return CacheStats(
-                thumbnailBytes: thumbnailBytes(),
-                originalCacheBytes: plan.initialSize,
-                pinnedOfflineBytes: plan.pinnedOfflineBytes,
-                budgetBytes: plan.budget,
-                cachedOriginalCount: plan.initialCount,
-                pinnedAssetCount: plan.pinnedAssetCount
-            )
-        }
+        var remainingBookmarkVideoIDs = plan.bookmarkVideoIDs
 
-        // Unlink files outside the SQLite transaction so a DB rollback can never leave
-        // unlinked files marked cached, and missing files never abort eviction.
-        var removedIDs: [UUID] = []
-        var removedBytes: Int64 = 0
-        for entry in plan.candidatesToRemove {
-            do {
-                try FileManager.default.removeItem(at: entry.url)
-                removedIDs.append(entry.id)
-                removedBytes += entry.bytes
-            } catch let error as CocoaError where error.code == .fileNoSuchFile {
-                removedIDs.append(entry.id)
-                removedBytes += entry.bytes
-            } catch {
-                continue
+        if !plan.candidatesToRemove.isEmpty {
+            var removedCloudIDs: [UUID] = []
+            for entry in plan.candidatesToRemove {
+                if entry.isBookmarkVideo {
+                    let reverted = try? await database.transaction { store -> Bool in
+                        guard let asset = try store.asset(id: entry.id), !asset.isTrashed,
+                              asset.hasAttachedVideoFile, try !store.isProtectedAsset(entry.id),
+                              let current = cachedOriginal(for: asset),
+                              current.resolvingSymlinksInPath().path == entry.url.resolvingSymlinksInPath().path else {
+                            return false
+                        }
+                        _ = try revertBookmarkVideoOriginalToStub(for: asset) { _ = try store.saveAssetLocally($0) }
+                        return true
+                    }
+                    if reverted == true { remainingBookmarkVideoIDs.remove(entry.id) }
+                    continue
+                }
+                do {
+                    try FileManager.default.removeItem(at: entry.url)
+                    removedCloudIDs.append(entry.id)
+                } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                    removedCloudIDs.append(entry.id)
+                } catch {
+                    continue
+                }
+            }
+
+            let finalizedCloudIDs = removedCloudIDs
+            if !finalizedCloudIDs.isEmpty {
+                invalidateOriginalIndex()
+                try await database.transaction { store in
+                    for id in finalizedCloudIDs {
+                        if var asset = try store.asset(id: id) {
+                            asset.isLocalOriginalCached = false
+                            try store.put(asset)
+                        }
+                    }
+                    try store.removeOriginalCacheEntries(finalizedCloudIDs)
+                }
             }
         }
 
-        let finalizedIDs = removedIDs
-        if !finalizedIDs.isEmpty {
-            invalidateOriginalIndex()
-            try await database.transaction { store in
-                for id in finalizedIDs {
-                    if var asset = try store.asset(id: id) {
-                        asset.isLocalOriginalCached = false
-                        try store.put(asset)
-                    }
-                }
-                try store.removeOriginalCacheEntries(finalizedIDs)
+        let liveFiles = plan.candidatesToRemove.isEmpty ? files : originalEntries()
+        let liveTotalBytes = liveFiles.reduce(Int64(0)) { $0 + $1.bytes }
+        let livePinnedBytes = liveFiles
+            .filter { plan.pinnedIDs.contains($0.id) }
+            .reduce(Int64(0)) { $0 + $1.bytes }
+
+        var downloadedVideoBytes: Int64 = 0
+        var downloadedVideoCount = 0
+        var reclaimableVideoBytes: Int64 = 0
+        var reclaimableVideoCount = 0
+        for entry in liveFiles where remainingBookmarkVideoIDs.contains(entry.id) {
+            downloadedVideoBytes += entry.bytes
+            downloadedVideoCount += 1
+            if !plan.pinnedIDs.contains(entry.id) {
+                reclaimableVideoBytes += entry.bytes
+                reclaimableVideoCount += 1
             }
         }
 
         return CacheStats(
             thumbnailBytes: thumbnailBytes(),
-            originalCacheBytes: max(0, plan.initialSize - removedBytes),
-            pinnedOfflineBytes: plan.pinnedOfflineBytes,
+            originalCacheBytes: liveTotalBytes,
+            pinnedOfflineBytes: livePinnedBytes,
             budgetBytes: plan.budget,
-            cachedOriginalCount: max(0, plan.initialCount - finalizedIDs.count),
-            pinnedAssetCount: plan.pinnedAssetCount
+            cachedOriginalCount: liveFiles.count,
+            pinnedAssetCount: plan.pinnedAssetCount,
+            downloadedVideoBytes: downloadedVideoBytes,
+            downloadedVideoCount: downloadedVideoCount,
+            reclaimableVideoBytes: reclaimableVideoBytes,
+            reclaimableVideoCount: reclaimableVideoCount
         )
     }
 }

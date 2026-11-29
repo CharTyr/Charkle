@@ -21,6 +21,10 @@ public struct CacheStats: Codable, Hashable, Sendable {
     public var budgetBytes: Int64
     public var cachedOriginalCount: Int
     public var pinnedAssetCount: Int
+    public var downloadedVideoBytes: Int64
+    public var downloadedVideoCount: Int
+    public var reclaimableVideoBytes: Int64
+    public var reclaimableVideoCount: Int
 
     public init(
         thumbnailBytes: Int64 = 0,
@@ -28,7 +32,11 @@ public struct CacheStats: Codable, Hashable, Sendable {
         pinnedOfflineBytes: Int64 = 0,
         budgetBytes: Int64 = 10 * 1024 * 1024 * 1024,
         cachedOriginalCount: Int = 0,
-        pinnedAssetCount: Int = 0
+        pinnedAssetCount: Int = 0,
+        downloadedVideoBytes: Int64 = 0,
+        downloadedVideoCount: Int = 0,
+        reclaimableVideoBytes: Int64 = 0,
+        reclaimableVideoCount: Int = 0
     ) {
         self.thumbnailBytes = thumbnailBytes
         self.originalCacheBytes = originalCacheBytes
@@ -36,6 +44,234 @@ public struct CacheStats: Codable, Hashable, Sendable {
         self.budgetBytes = budgetBytes
         self.cachedOriginalCount = cachedOriginalCount
         self.pinnedAssetCount = pinnedAssetCount
+        self.downloadedVideoBytes = downloadedVideoBytes
+        self.downloadedVideoCount = downloadedVideoCount
+        self.reclaimableVideoBytes = reclaimableVideoBytes
+        self.reclaimableVideoCount = reclaimableVideoCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case thumbnailBytes, originalCacheBytes, pinnedOfflineBytes, budgetBytes
+        case cachedOriginalCount, pinnedAssetCount
+        case downloadedVideoBytes, downloadedVideoCount, reclaimableVideoBytes, reclaimableVideoCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        thumbnailBytes = try c.decodeIfPresent(Int64.self, forKey: .thumbnailBytes) ?? 0
+        originalCacheBytes = try c.decodeIfPresent(Int64.self, forKey: .originalCacheBytes) ?? 0
+        pinnedOfflineBytes = try c.decodeIfPresent(Int64.self, forKey: .pinnedOfflineBytes) ?? 0
+        budgetBytes = try c.decodeIfPresent(Int64.self, forKey: .budgetBytes) ?? (10 * 1024 * 1024 * 1024)
+        cachedOriginalCount = try c.decodeIfPresent(Int.self, forKey: .cachedOriginalCount) ?? 0
+        pinnedAssetCount = try c.decodeIfPresent(Int.self, forKey: .pinnedAssetCount) ?? 0
+        downloadedVideoBytes = try c.decodeIfPresent(Int64.self, forKey: .downloadedVideoBytes) ?? 0
+        downloadedVideoCount = try c.decodeIfPresent(Int.self, forKey: .downloadedVideoCount) ?? 0
+        reclaimableVideoBytes = try c.decodeIfPresent(Int64.self, forKey: .reclaimableVideoBytes) ?? 0
+        reclaimableVideoCount = try c.decodeIfPresent(Int.self, forKey: .reclaimableVideoCount) ?? 0
+    }
+}
+
+/// Storage lifecycle policy when binding a downloaded video onto a `webBookmark` asset.
+public enum VideoBookmarkStoragePolicy: String, Codable, CaseIterable, Hashable, Sendable {
+    /// Stored as reclaimable temporary video cache (`pinnedOffline = false`).
+    case temporaryCache
+    /// Explicitly pinned offline (`pinnedOffline = true`), excluded from automatic LRU reclamation.
+    case pinOffline
+}
+
+/// Summary row of a video bookmark holding a locally cached downloaded video file.
+public struct DownloadedVideoCacheItem: Codable, Hashable, Identifiable, Sendable {
+    public var id: UUID { assetID }
+    public var assetID: UUID
+    public var title: String
+    public var platformLabel: String
+    public var fileName: String
+    public var fileSizeBytes: Int64
+    public var durationSeconds: Double?
+    public var pinnedOffline: Bool
+    public var clipCount: Int
+    public var sourceURL: String?
+
+    public init(
+        assetID: UUID,
+        title: String,
+        platformLabel: String,
+        fileName: String,
+        fileSizeBytes: Int64,
+        durationSeconds: Double? = nil,
+        pinnedOffline: Bool,
+        clipCount: Int,
+        sourceURL: String? = nil
+    ) {
+        self.assetID = assetID
+        self.title = title
+        self.platformLabel = platformLabel
+        self.fileName = fileName
+        self.fileSizeBytes = fileSizeBytes
+        self.durationSeconds = durationSeconds
+        self.pinnedOffline = pinnedOffline
+        self.clipCount = clipCount
+        self.sourceURL = sourceURL
+    }
+}
+
+/// Summary returned after releasing local downloaded video files back to lightweight zero-download bookmarks.
+public struct ReleaseLocalVideoReport: Codable, Hashable, Sendable {
+    public var releasedAssetIDs: [UUID]
+    public var freedBytes: Int64
+    public var skippedPinnedCount: Int
+    public var skippedUnsupportedCount: Int
+    public var cacheStats: CacheStats
+
+    public var releasedCount: Int { releasedAssetIDs.count }
+
+    public init(
+        releasedAssetIDs: [UUID] = [],
+        freedBytes: Int64 = 0,
+        skippedPinnedCount: Int = 0,
+        skippedUnsupportedCount: Int = 0,
+        cacheStats: CacheStats = CacheStats()
+    ) {
+        self.releasedAssetIDs = releasedAssetIDs
+        self.freedBytes = freedBytes
+        self.skippedPinnedCount = skippedPinnedCount
+        self.skippedUnsupportedCount = skippedUnsupportedCount
+        self.cacheStats = cacheStats
+    }
+}
+
+public enum QuickLookPreviewMode: String, CaseIterable, Codable, Sendable, Identifiable {
+    case fillLeft
+    case cinema
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .fillLeft: "左侧放大"
+        case .cinema: "影院模式"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .fillLeft: "rectangle.split.2x1"
+        case .cinema: "arrow.up.left.and.arrow.down.right"
+        }
+    }
+}
+
+public enum QuickLookFormatKey: String, CaseIterable, Codable, Sendable, Identifiable {
+    case videoBookmark
+    case localVideo
+    case image
+    case socialPost
+    case webBookmark
+    case document
+    case audio
+    case model3D
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .videoBookmark: "视频书签"
+        case .localVideo: "本地视频"
+        case .image: "图片与设计稿"
+        case .socialPost: "社交帖子"
+        case .webBookmark: "网页书签"
+        case .document: "文档与 PDF"
+        case .audio: "音频"
+        case .model3D: "3D 模型"
+        }
+    }
+
+    public static func classify(_ asset: AssetRecord) -> QuickLookFormatKey {
+        if asset.mediaKind == .video {
+            return .localVideo
+        }
+        if asset.hasPlayableBoundVideo {
+            return .videoBookmark
+        }
+        if let post = asset.richMetadata?.socialPost {
+            return post.isZeroDownloadVideoBookmark ? .videoBookmark : .socialPost
+        }
+        if asset.mediaKind == .webBookmark {
+            if let web = asset.richMetadata?.webPage,
+               web.hasVideo || web.attachments.contains(where: { $0.kind == .video }) {
+                return .videoBookmark
+            }
+            if let url = asset.externalWebURL, VideoPlatformResolver.embedPlayer(for: url) != nil {
+                return .videoBookmark
+            }
+            return .webBookmark
+        }
+        switch asset.mediaKind {
+        case .image, .animatedImage, .designFile:
+            return .image
+        case .document:
+            return .document
+        case .audio:
+            return .audio
+        case .model3D:
+            return .model3D
+        case .video:
+            return .localVideo
+        case .webBookmark:
+            return .webBookmark
+        }
+    }
+}
+
+public enum QuickLookFormatRule: String, CaseIterable, Codable, Sendable, Identifiable {
+    case global
+    case fillLeft
+    case cinema
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .global: "跟随全局"
+        case .fillLeft: "左侧放大"
+        case .cinema: "影院模式"
+        }
+    }
+}
+
+public struct QuickLookPreviewPreferences: Equatable, Codable, Sendable {
+    public var globalMode: QuickLookPreviewMode
+    public var formatModes: [QuickLookFormatKey: QuickLookFormatRule]
+    public var autoPlayVideo: Bool
+
+    public init(
+        globalMode: QuickLookPreviewMode = .fillLeft,
+        formatModes: [QuickLookFormatKey: QuickLookFormatRule] = [:],
+        autoPlayVideo: Bool = false
+    ) {
+        self.globalMode = globalMode
+        self.formatModes = formatModes
+        self.autoPlayVideo = autoPlayVideo
+    }
+
+    public func rule(for format: QuickLookFormatKey) -> QuickLookFormatRule {
+        formatModes[format] ?? .global
+    }
+
+    public mutating func setRule(_ rule: QuickLookFormatRule, for format: QuickLookFormatKey) {
+        if rule == .global {
+            formatModes.removeValue(forKey: format)
+        } else {
+            formatModes[format] = rule
+        }
+    }
+
+    public func resolvedMode(for asset: AssetRecord) -> QuickLookPreviewMode {
+        switch rule(for: QuickLookFormatKey.classify(asset)) {
+        case .global: globalMode
+        case .fillLeft: .fillLeft
+        case .cinema: .cinema
+        }
     }
 }
 

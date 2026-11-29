@@ -17,6 +17,7 @@ public struct QuickLookOverlayView: View {
     public let library: LibraryStore
     public let moodboards: MoodboardStore
     public let coordinator: AppCoordinatorStore
+    public let syncAndAI: SyncAndAIStore?
     public let heroNamespace: Namespace.ID
     public let onClose: () -> Void
     public let onStep: (Int) -> Void
@@ -51,9 +52,83 @@ public struct QuickLookOverlayView: View {
     @State private var isDraggingInspectorDivider: Bool = false
     @State private var localVideoCaptureBridge = StreamingFrameCaptureBridge()
     @State private var isCapturingCoverFrame: Bool = false
+    @State private var quickLookInspectorOverride: Bool? = nil
+    @State private var isCinemaControlsCollapsed: Bool = false
+    @State private var showClipStudio: Bool = false
+    @State private var isClipComposerExpanded: Bool = false
+    @State private var clipInPointToken: Int = 0
+    @State private var clipOutPointToken: Int = 0
+    @State private var showVideoDownloadModal: Bool = false
+    @State private var isReleasingLocalVideo: Bool = false
 
     private var activeAccent: Color {
         CharkleTheme.accent(for: colorScheme, source: accentSource)
+    }
+
+    private var hasExplicitQuickLookModePref: Bool {
+        let format = QuickLookFormatKey.classify(asset)
+        return coordinator.quickLookPreferences.rule(for: format) != .global
+            || coordinator.quickLookPreferences.globalMode == .cinema
+    }
+
+    private var showsInspectorPane: Bool {
+        if let override = quickLookInspectorOverride {
+            return override
+        }
+        if hasExplicitQuickLookModePref {
+            return coordinator.resolvedQuickLookMode(for: asset) == .fillLeft
+        }
+        return coordinator.isInspectorVisible
+    }
+
+    private var isCinemaMode: Bool {
+        !showsInspectorPane
+    }
+
+    private func toggleQuickLookHideBar() {
+        withAnimation(CharkleMotion.accessible(CharkleMotion.drawerEase, reduced: reduceMotion)) {
+            let nextShowInspector = !showsInspectorPane
+            if hasExplicitQuickLookModePref {
+                quickLookInspectorOverride = nextShowInspector
+            } else {
+                quickLookInspectorOverride = nil
+                coordinator.isInspectorVisible = nextShowInspector
+            }
+            if nextShowInspector {
+                isCinemaControlsCollapsed = false
+            }
+        }
+    }
+
+    private var hasStreamableWebVideo: Bool {
+        guard asset.mediaKind == .webBookmark else { return false }
+        if let webMeta = asset.richMetadata?.webPage,
+           webMeta.hasVideo || webMeta.attachments.contains(where: { $0.kind == .video }) {
+            return true
+        }
+        if let externalURL = asset.externalWebURL, VideoPlatformResolver.embedPlayer(for: externalURL) != nil {
+            return true
+        }
+        return false
+    }
+
+    private var isBoundBookmarkLocalVideo: Bool {
+        asset.mediaKind == .webBookmark && asset.hasLocalVideoOriginal && originalURL != nil
+    }
+
+    private var isVideoBookmarkEligibleForDownload: Bool {
+        guard asset.mediaKind == .webBookmark && !isBoundBookmarkLocalVideo else { return false }
+        if asset.richMetadata?.socialPost?.isZeroDownloadVideoBookmark == true {
+            return true
+        }
+        return hasStreamableWebVideo
+    }
+
+    private var supportsVideoClipStudio: Bool {
+        asset.mediaKind == .video
+            || isBoundBookmarkLocalVideo
+            || (asset.richMetadata?.socialPost?.isZeroDownloadVideoBookmark == true)
+            || hasStreamableWebVideo
     }
 
     private var effectiveInspectorWidth: CGFloat {
@@ -124,6 +199,7 @@ public struct QuickLookOverlayView: View {
         library: LibraryStore,
         moodboards: MoodboardStore,
         coordinator: AppCoordinatorStore,
+        syncAndAI: SyncAndAIStore? = nil,
         heroNamespace: Namespace.ID,
         onClose: @escaping () -> Void,
         onStep: @escaping (Int) -> Void,
@@ -134,6 +210,7 @@ public struct QuickLookOverlayView: View {
         self.library = library
         self.moodboards = moodboards
         self.coordinator = coordinator
+        self.syncAndAI = syncAndAI
         self.heroNamespace = heroNamespace
         self.onClose = onClose
         self.onStep = onStep
@@ -142,6 +219,7 @@ public struct QuickLookOverlayView: View {
         _connectedSourceRect = State(
             initialValue: MasonryCardGeometryRegistry.shared.visibleCardRectInWindow(for: asset.id)
         )
+        _showClipStudio = State(initialValue: !asset.videoClipAnnotations.isEmpty)
     }
 
     private var quickLookInspectorResizeDivider: some View {
@@ -293,7 +371,11 @@ public struct QuickLookOverlayView: View {
             ZStack {
                 // Soft blurred neutral ambient backdrop (zero visual color distortion)
                 ZStack {
-                    (colorScheme == .dark ? Color.black.opacity(0.76) : Color(charkleHex: "#151619").opacity(0.68))
+                    if isCinemaMode {
+                        Color.black.opacity(0.90)
+                    } else {
+                        (colorScheme == .dark ? Color.black.opacity(0.76) : Color(charkleHex: "#151619").opacity(0.68))
+                    }
                     CharkleTheme.ambientTint(from: asset.dominantColors.first?.hex, scheme: .dark)
                 }
                 .opacity(backdropVisible ? 1.0 : 0.0)
@@ -304,62 +386,125 @@ public struct QuickLookOverlayView: View {
                 VStack(spacing: 0) {
                     // Top minimal title bar (clears macOS window traffic lights on the leading edge
                     // and aligns vertically with Quick Look's right-hand Inspector header)
-                    HStack(spacing: 10) {
-                        Text(asset.title)
-                            .font(CharkleTheme.text(.body, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.94))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                    if !(isCinemaMode && isCinemaControlsCollapsed) {
+                        HStack(spacing: 10) {
+                            Text(asset.title)
+                                .font(CharkleTheme.text(.body, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.94))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
 
-                        HStack(spacing: 8) {
-                            Text("\(asset.pixelWidth) × \(asset.pixelHeight)")
-                                .monospacedDigit()
-                            Text(asset.mediaKind.localizedLabel)
-                        }
-                        .font(CharkleTheme.text(.caption, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.62))
-                        .fixedSize(horizontal: true, vertical: false)
-
-                        Spacer(minLength: 12)
-
-                        Button {
-                            withAnimation(CharkleMotion.accessible(CharkleMotion.drawerEase, reduced: reduceMotion)) {
-                                coordinator.isInspectorVisible.toggle()
+                            HStack(spacing: 8) {
+                                if asset.pixelWidth > 0 && asset.pixelHeight > 0 {
+                                    Text("\(asset.pixelWidth) × \(asset.pixelHeight)")
+                                        .monospacedDigit()
+                                }
+                                Text(asset.mediaKind.localizedLabel)
                             }
-                        } label: {
-                            Image(systemName: "sidebar.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(
-                                    coordinator.isInspectorVisible
-                                        ? CharkleTheme.accent(for: .dark, source: accentSource)
-                                        : .white.opacity(0.86)
-                                )
-                                .frame(width: 28, height: 28)
-                                .charkleLiquidGlass(.darkNotch, in: Circle(), interactive: true)
-                        }
-                        .buttonStyle(CharkleTactileButtonStyle())
-                        .accessibilityLabel("切换详情栏")
-                        .charkleTooltip("切换详情栏", shortcut: "⌥⌘I", group: "quicklook-top", edge: .bottom)
+                            .font(CharkleTheme.text(.caption, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.62))
+                            .fixedSize(horizontal: true, vertical: false)
 
-                        Button(action: performDismiss) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.86))
-                                .frame(width: 28, height: 28)
-                                .charkleLiquidGlass(.darkNotch, in: Circle(), interactive: true)
+                            Spacer(minLength: 12)
+
+                            if isCinemaMode {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(CharkleTheme.accent(for: .dark, source: accentSource))
+                                        .frame(width: 6, height: 6)
+                                    Text("影院模式")
+                                        .font(CharkleTheme.text(.caption, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.90))
+                                }
+                                .padding(.horizontal, 9)
+                                .frame(height: 28)
+                                .charkleLiquidGlass(.darkNotch, in: Capsule(style: .continuous))
+
+                                Button {
+                                    withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
+                                        isCinemaControlsCollapsed = true
+                                    }
+                                } label: {
+                                    Image(systemName: "eye.slash")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.84))
+                                        .frame(width: 28, height: 28)
+                                        .charkleLiquidGlass(.darkNotch, in: Circle(), interactive: true)
+                                }
+                                .buttonStyle(CharkleTactileButtonStyle())
+                                .accessibilityLabel("收起影院控制栏")
+                                .charkleTooltip("收起控制栏", group: "quicklook-top", edge: .bottom)
+                            }
+
+                            Button(action: toggleQuickLookHideBar) {
+                                Image(systemName: "sidebar.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(
+                                        showsInspectorPane
+                                            ? CharkleTheme.accent(for: .dark, source: accentSource)
+                                            : .white.opacity(0.86)
+                                    )
+                                    .frame(width: 28, height: 28)
+                                    .charkleLiquidGlass(.darkNotch, in: Circle(), interactive: true)
+                            }
+                            .buttonStyle(CharkleTactileButtonStyle())
+                            .accessibilityLabel(showsInspectorPane ? "隐藏详情栏并进入影院模式" : "展开详情栏，左侧放大预览")
+                            .charkleTooltip(
+                                showsInspectorPane ? "隐藏详情栏并进入影院模式" : "展开详情栏，左侧放大预览",
+                                shortcut: "⌥⌘I / C",
+                                group: "quicklook-top",
+                                edge: .bottom
+                            )
+
+                            Button(action: performDismiss) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.86))
+                                    .frame(width: 28, height: 28)
+                                    .charkleLiquidGlass(.darkNotch, in: Circle(), interactive: true)
+                            }
+                            .buttonStyle(CharkleTactileButtonStyle())
+                            .accessibilityLabel("关闭")
+                            .charkleTooltip("关闭", shortcut: "Space", group: "quicklook-top", edge: .bottom)
                         }
-                        .buttonStyle(CharkleTactileButtonStyle())
-                        .accessibilityLabel("关闭")
-                        .charkleTooltip("关闭", shortcut: "Space", group: "quicklook-top", edge: .bottom)
+                        .padding(.leading, 88)
+                        .padding(.trailing, 20)
+                        .padding(.top, 10)
+                        .frame(minHeight: 44)
+                        .background {
+                            CharkleWindowDragArea()
+                        }
+                        .opacity(showSecondaryControls ? 1 : 0)
+                    } else {
+                        // Minimal cinema reveal strip when controls are collapsed
+                        HStack {
+                            Spacer()
+                            Button {
+                                withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
+                                    isCinemaControlsCollapsed = false
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text("显示控制栏")
+                                        .font(CharkleTheme.text(.caption, weight: .medium))
+                                }
+                                .foregroundStyle(.white.opacity(0.82))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .charkleLiquidGlass(.darkNotch, in: Capsule(style: .continuous), interactive: true)
+                            }
+                            .buttonStyle(CharkleTactileButtonStyle())
+                        }
+                        .padding(.leading, 88)
+                        .padding(.trailing, 20)
+                        .padding(.top, 10)
+                        .frame(minHeight: 36)
+                        .background {
+                            CharkleWindowDragArea()
+                        }
                     }
-                    .padding(.leading, 88)
-                    .padding(.trailing, 20)
-                    .padding(.top, 10)
-                    .frame(minHeight: 44)
-                    .background {
-                        CharkleWindowDragArea()
-                    }
-                    .opacity(showSecondaryControls ? 1 : 0)
 
                     Spacer(minLength: 12)
 
@@ -410,19 +555,37 @@ public struct QuickLookOverlayView: View {
                             )
                             .allowsHitTesting(false)
                         }
-                        .padding(.horizontal, coordinator.isInspectorVisible ? 28 : 48)
+                        .padding(.horizontal, isCinemaMode ? 18 : (showsInspectorPane ? 24 : 44))
 
-                    Spacer(minLength: 12)
+                    Spacer(minLength: isCinemaMode ? 6 : 12)
+
+                    if supportsVideoClipStudio && showClipStudio && !(isCinemaMode && isCinemaControlsCollapsed) {
+                        VideoClipAnnotationPanel(
+                            asset: asset,
+                            library: library,
+                            coordinator: coordinator,
+                            bridge: localVideoCaptureBridge,
+                            isComposerExpanded: $isClipComposerExpanded,
+                            inPointTriggerToken: clipInPointToken,
+                            outPointTriggerToken: clipOutPointToken
+                        )
+                        .frame(maxWidth: isCinemaMode ? 1160 : 980)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 8)
+                        .opacity(showSecondaryControls ? 1 : 0)
+                    }
 
                     // Floating Liquid Glass Bottom HUD Controls
-                    floatingBottomHUD
-                        .padding(.bottom, 22)
-                        .opacity(showSecondaryControls ? 1 : 0)
-                        .scaleEffect(showSecondaryControls ? 1.0 : (reduceMotion ? 1.0 : 0.96), anchor: .bottom)
+                    if !(isCinemaMode && isCinemaControlsCollapsed) {
+                        floatingBottomHUD
+                            .padding(.bottom, isCinemaMode ? 14 : 22)
+                            .opacity(showSecondaryControls ? 1 : 0)
+                            .scaleEffect(showSecondaryControls ? 1.0 : (reduceMotion ? 1.0 : 0.96), anchor: .bottom)
+                    }
                 }
 
                 // Left / Right gallery stepping chevrons
-                if coordinator.quickLookPlaylist.count > 1 && showSecondaryControls {
+                if coordinator.quickLookPlaylist.count > 1 && showSecondaryControls && !(isCinemaMode && isCinemaControlsCollapsed) {
                     HStack {
                         stepChevronButton(systemName: "chevron.left", delta: -1)
                         Spacer()
@@ -437,7 +600,7 @@ public struct QuickLookOverlayView: View {
             .clipped()
             .layoutPriority(0)
 
-            if coordinator.isInspectorVisible {
+            if showsInspectorPane {
                 quickLookInspectorResizeDivider
                     .ignoresSafeArea(.container, edges: .top)
                     .zIndex(20)
@@ -468,11 +631,11 @@ public struct QuickLookOverlayView: View {
             )
             .frame(width: effectiveInspectorWidth)
             .frame(maxHeight: .infinity)
-            .opacity(coordinator.isInspectorVisible ? 1 : 0)
-            .allowsHitTesting(coordinator.isInspectorVisible)
-            .disabled(!coordinator.isInspectorVisible)
-            .accessibilityHidden(!coordinator.isInspectorVisible)
-            .frame(width: coordinator.isInspectorVisible ? effectiveInspectorWidth : 0, alignment: .leading)
+            .opacity(showsInspectorPane ? 1 : 0)
+            .allowsHitTesting(showsInspectorPane)
+            .disabled(!showsInspectorPane)
+            .accessibilityHidden(!showsInspectorPane)
+            .frame(width: showsInspectorPane ? effectiveInspectorWidth : 0, alignment: .leading)
             .ignoresSafeArea(.container, edges: .top)
             .clipped()
             .layoutPriority(1)
@@ -485,12 +648,35 @@ public struct QuickLookOverlayView: View {
             }
         }
         .ignoresSafeArea(.container, edges: .top)
-        .animation(CharkleMotion.accessible(CharkleMotion.drawerEase, reduced: reduceMotion), value: coordinator.isInspectorVisible)
+        .animation(CharkleMotion.accessible(CharkleMotion.drawerEase, reduced: reduceMotion), value: showsInspectorPane)
+        .sheet(isPresented: $showVideoDownloadModal) {
+            if let syncAndAI {
+                VideoDownloadModal(
+                    asset: asset,
+                    library: library,
+                    syncAndAI: syncAndAI,
+                    coordinator: coordinator
+                ) { updated in
+                    Task {
+                        originalURL = await library.resolveOriginalURL(for: updated.id)
+                    }
+                }
+            }
+        }
+        .onChange(of: coordinator.quickLookSeekRequest) { _, req in
+            guard let req, req.assetID == asset.id else { return }
+            localVideoCaptureBridge.seek(to: req.seconds, autoPlay: req.autoPlay)
+            coordinator.quickLookSeekRequest = nil
+        }
         .task(id: asset.id) {
             let assetID = asset.id
             let isRichWebCard = asset.isGitHubRepo || asset.isSocialPost
             let wantsOriginalRaster = !isRichWebCard && (asset.mediaKind == .image || asset.mediaKind == .designFile)
 
+            quickLookInspectorOverride = nil
+            isCinemaControlsCollapsed = false
+            showClipStudio = !asset.videoClipAnnotations.isEmpty
+            isClipComposerExpanded = false
             zoomScale = 1.0
             panOffset = .zero
             panStartOffset = .zero
@@ -499,6 +685,11 @@ public struct QuickLookOverlayView: View {
             flipVertical = false
             isLongStripScrollMode = isTallStripImage
             originalURL = nil
+
+            if let pendingSeek = coordinator.quickLookSeekRequest, pendingSeek.assetID == assetID {
+                localVideoCaptureBridge.seek(to: pendingSeek.seconds, autoPlay: pendingSeek.autoPlay)
+                coordinator.quickLookSeekRequest = nil
+            }
 
             if wantsOriginalRaster {
                 highResImage = library.thumbnailLoader.cachedOriginalImage(for: assetID)
@@ -583,7 +774,17 @@ public struct QuickLookOverlayView: View {
 
     @ViewBuilder
     private var mediaStage: some View {
-        if let repo = asset.richMetadata?.githubRepo {
+        if isBoundBookmarkLocalVideo, let url = originalURL {
+            QuickLookVideoPlayerView(
+                url: url,
+                autoPlay: coordinator.autoPlayVideo,
+                captureBridge: localVideoCaptureBridge
+            )
+            .id("\(asset.id.uuidString):bound:\(url.path)")
+            .frame(maxWidth: isCinemaMode ? .infinity : 1120, maxHeight: isCinemaMode ? .infinity : 680)
+            .clipShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.popoverOuter, style: .continuous))
+            .shadow(color: .black.opacity(0.45), radius: 28, y: 12)
+        } else if let repo = asset.richMetadata?.githubRepo {
             QuickLookGitHubRepoCard(asset: asset, repo: repo) {
                 Task {
                     if await library.refreshRichAsset(asset.id) != nil {
@@ -633,9 +834,14 @@ public struct QuickLookOverlayView: View {
                 onCaptureCoverFailed: {
                     coordinator.showToast("视频尚未就绪，请稍后再截取封面", icon: "exclamationmark.triangle", tone: .warning)
                 },
+                onOpenDownloadModal: (syncAndAI != nil && post.isZeroDownloadVideoBookmark) ? {
+                    showVideoDownloadModal = true
+                } : nil,
                 fallbackCoverImage: highResImage
                     ?? library.thumbnailLoader.cachedImage(for: asset.id, tier: .preview1400)
-                    ?? library.thumbnailLoader.cachedImage(for: asset.id, tier: .grid520)
+                    ?? library.thumbnailLoader.cachedImage(for: asset.id, tier: .grid520),
+                autoPlayVideo: coordinator.autoPlayVideo,
+                externalCaptureBridge: localVideoCaptureBridge
             )
             .id(asset.id)
         } else {
@@ -654,9 +860,13 @@ public struct QuickLookOverlayView: View {
                 }
             case .video:
                 if let url = originalURL {
-                    QuickLookVideoPlayerView(url: url, captureBridge: localVideoCaptureBridge)
+                    QuickLookVideoPlayerView(
+                        url: url,
+                        autoPlay: coordinator.autoPlayVideo,
+                        captureBridge: localVideoCaptureBridge
+                    )
                         .id(asset.id)
-                        .frame(maxWidth: 1020, maxHeight: 640)
+                        .frame(maxWidth: isCinemaMode ? .infinity : 1120, maxHeight: isCinemaMode ? .infinity : 680)
                         .clipShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.popoverOuter, style: .continuous))
                         .shadow(color: .black.opacity(0.45), radius: 28, y: 12)
                 } else {
@@ -833,6 +1043,8 @@ public struct QuickLookOverlayView: View {
                     durationText: formattedDur,
                     watchURL: externalURL,
                     openActionLabel: "在默认浏览器中打开",
+                    autoPlay: coordinator.autoPlayVideo,
+                    externalCaptureBridge: localVideoCaptureBridge,
                     onSetCoverFrame: { jpegData, timestampSeconds in
                         await applyCapturedCoverFrame(jpegData: jpegData, timestampSeconds: timestampSeconds)
                     },
@@ -906,21 +1118,30 @@ public struct QuickLookOverlayView: View {
                             .lineLimit(1)
                     }
                     Spacer()
-                    if hasStreamableVideo, let webMeta, !webMeta.attachments.isEmpty {
-                        Button {
-                            let target = asset
-                            Task {
-                                let extracted = await library.extractAllMediaFromLinkAsset(target)
-                                if !extracted.isEmpty {
-                                    coordinator.showToast("已保存到本地", icon: "film.stack")
-                                } else if let err = library.lastError {
-                                    coordinator.showToast(err, icon: "exclamationmark.triangle", tone: .warning)
-                                }
+                    if hasStreamableVideo {
+                        if syncAndAI != nil {
+                            Button {
+                                showVideoDownloadModal = true
+                            } label: {
+                                Label("下载到本地…", systemImage: "arrow.down.circle")
                             }
-                        } label: {
-                            Label("保存到本地", systemImage: "film.stack")
+                            .buttonStyle(.charkle(.accent, size: .sm))
+                        } else if let webMeta, !webMeta.attachments.isEmpty {
+                            Button {
+                                let target = asset
+                                Task {
+                                    let extracted = await library.extractAllMediaFromLinkAsset(target)
+                                    if !extracted.isEmpty {
+                                        coordinator.showToast("已保存到本地", icon: "film.stack")
+                                    } else if let err = library.lastError {
+                                        coordinator.showToast(err, icon: "exclamationmark.triangle", tone: .warning)
+                                    }
+                                }
+                            } label: {
+                                Label("保存到本地", systemImage: "film.stack")
+                            }
+                            .buttonStyle(.charkle(.accent, size: .sm))
                         }
-                        .buttonStyle(.charkle(.accent, size: .sm))
                     }
                     if hasStreamableVideo, let url = externalURL {
                         Button {
@@ -1079,7 +1300,7 @@ public struct QuickLookOverlayView: View {
                     hudDivider
                 }
 
-                if asset.mediaKind == .video && !asset.isSocialPost {
+                if (asset.mediaKind == .video && !asset.isSocialPost) || isBoundBookmarkLocalVideo {
                     Button {
                         guard !isCapturingCoverFrame else { return }
                         isCapturingCoverFrame = true
@@ -1113,6 +1334,88 @@ public struct QuickLookOverlayView: View {
                     .buttonStyle(CharkleTactileButtonStyle())
                     .disabled(isCapturingCoverFrame)
                     .charkleTooltip("设当前帧为封面", group: "quicklook-hud", edge: .top)
+
+                    hudDivider
+                }
+
+                if supportsVideoClipStudio {
+                    let clipCount = asset.videoClipAnnotations.count
+                    Button {
+                        withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
+                            showClipStudio.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "bookmark")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text(clipCount > 0 ? "片段 \(clipCount)" : "片段标注")
+                                .font(CharkleTheme.text(.caption, weight: .semibold))
+                                .monospacedDigit()
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            showClipStudio
+                                ? CharkleTheme.accent(for: .dark, source: accentSource).opacity(0.76)
+                                : Color.white.opacity(0.14),
+                            in: Capsule(style: .continuous)
+                        )
+                    }
+                    .buttonStyle(CharkleTactileButtonStyle())
+                    .charkleTooltip("展开或收起视频片段标注面板", shortcut: "I / O", group: "quicklook-hud", edge: .top)
+
+                    if isVideoBookmarkEligibleForDownload, syncAndAI != nil {
+                        Button {
+                            showVideoDownloadModal = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.down.circle")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text("下载到本地")
+                                    .font(CharkleTheme.text(.caption, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(Color.white.opacity(0.14), in: Capsule(style: .continuous))
+                        }
+                        .buttonStyle(CharkleTactileButtonStyle())
+                        .charkleTooltip("探测高清清晰度并原位绑定到当前书签", group: "quicklook-hud", edge: .top)
+                    } else if isBoundBookmarkLocalVideo {
+                        Button {
+                            guard !isReleasingLocalVideo else { return }
+                            isReleasingLocalVideo = true
+                            let id = asset.id
+                            Task {
+                                defer { isReleasingLocalVideo = false }
+                                if let report = await library.releaseBookmarkLocalVideos(assetIDs: [id], forcePinned: true),
+                                   report.releasedCount > 0 {
+                                    originalURL = await library.resolveOriginalURL(for: id)
+                                    await syncAndAI?.refreshVideoManagementState()
+                                    coordinator.showToast("已释放本地视频缓存并还原为在线书签", icon: "icloud")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isReleasingLocalVideo {
+                                    ProgressView().controlSize(.mini).tint(.white)
+                                } else {
+                                    Image(systemName: "icloud.and.arrow.up")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                }
+                                Text("释放本地缓存")
+                                    .font(CharkleTheme.text(.caption, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(Color.white.opacity(0.14), in: Capsule(style: .continuous))
+                        }
+                        .buttonStyle(CharkleTactileButtonStyle())
+                        .disabled(isReleasingLocalVideo)
+                        .charkleTooltip("释放原位视频文件并保留标签、封面与片段标注", group: "quicklook-hud", edge: .top)
+                    }
 
                     hudDivider
                 }
@@ -1366,12 +1669,10 @@ public struct QuickLookOverlayView: View {
         let isUnmodified = primaryModifiers.isEmpty
         let isShiftOnly = primaryModifiers == .shift
 
-        // ⌘⌥I toggles the docked 300pt Inspector synchronously with main library view
+        // ⌘⌥I toggles the docked Inspector / Cinema Mode hide-bar seamlessly
         if primaryModifiers == [.command, .option],
            event.charactersIgnoringModifiers?.lowercased() == "i" {
-            withAnimation(CharkleMotion.accessible(CharkleMotion.drawerEase, reduced: reduceMotion)) {
-                coordinator.isInspectorVisible.toggle()
-            }
+            toggleQuickLookHideBar()
             return nil
         }
 
@@ -1412,6 +1713,25 @@ public struct QuickLookOverlayView: View {
                 return nil
             default:
                 break
+            }
+        }
+
+        if isUnmodified, let chars = event.charactersIgnoringModifiers?.lowercased() {
+            if chars == "c" {
+                toggleQuickLookHideBar()
+                return nil
+            }
+            if supportsVideoClipStudio {
+                if chars == "i" {
+                    showClipStudio = true
+                    clipInPointToken &+= 1
+                    return nil
+                }
+                if chars == "o" {
+                    showClipStudio = true
+                    clipOutPointToken &+= 1
+                    return nil
+                }
             }
         }
 
@@ -1571,7 +1891,7 @@ struct AnimatedGIFPlayerView: NSViewRepresentable {
 
 struct QuickLookVideoPlayerView: NSViewRepresentable {
     let url: URL
-    var autoPlay: Bool = true
+    var autoPlay: Bool = false
     var isPlaybackSuspended: Bool = false
     var captureBridge: StreamingFrameCaptureBridge? = nil
 
@@ -1596,13 +1916,7 @@ struct QuickLookVideoPlayerView: NSViewRepresentable {
 
             let player = AVPlayer(playerItem: item)
             view.player = player
-            self.captureBridge?.register(ownerID: bridgeOwnerID) { [weak player, weak output] in
-                guard let player,
-                      let result = await VideoFrameCapture.captureCurrentFrameJPEG(from: player, videoOutput: output) else {
-                    return nil
-                }
-                return (result.jpegData, result.timestampSeconds)
-            }
+            self.captureBridge?.registerPlayer(player, ownerID: bridgeOwnerID, videoOutput: output)
             if autoPlay && !isSuspended {
                 player.play()
             }

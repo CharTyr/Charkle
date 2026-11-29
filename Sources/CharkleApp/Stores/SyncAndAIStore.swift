@@ -34,6 +34,13 @@ public final class SyncAndAIStore {
     public var hasWebDAVPassword: Bool = false
     public var cacheStats: CacheStats = CacheStats()
     public var externalAgentConfig: ExternalAgentConfig = ExternalAgentConfig()
+    public var videoAuthStatuses: [VideoPlatformAccountStatus] = VideoAuthPlatform.allCases.map {
+        VideoPlatformAccountStatus(platform: $0)
+    }
+    public var videoToolchainStatus: VideoDownloadToolchainStatus = VideoDownloadToolchainStatus()
+    public var downloadedVideoCacheItems: [DownloadedVideoCacheItem] = []
+    public var isInstallingVideoToolchain: Bool = false
+    public var isLoadingVideoManagementState: Bool = false
 
     public struct SettingsFeedbackEvent: Equatable, Sendable {
         public let id: UInt64
@@ -189,9 +196,10 @@ public final class SyncAndAIStore {
         async let gptSession = engine.chatGPTSession()
         async let tsCfg = engine.typeSafeConfig()
         async let tsHasKey = engine.hasStoredTypeSafeKey()
+        async let videoAuth = engine.videoAuthStatuses()
 
-        let (sCfg, sStatus, icloudAvail, gdSnap, aiCfg, cStats, hasOAuth, hasWebDAV, chatGPT, loadedTS, loadedTSKey) = await (
-            cfg, status, icloud, gd, ai, stats, oauthConfigured, webdavPwd, gptSession, tsCfg, tsHasKey
+        let (sCfg, sStatus, icloudAvail, gdSnap, aiCfg, cStats, hasOAuth, hasWebDAV, chatGPT, loadedTS, loadedTSKey, loadedVideoAuth) = await (
+            cfg, status, icloud, gd, ai, stats, oauthConfigured, webdavPwd, gptSession, tsCfg, tsHasKey, videoAuth
         )
         let loadedAgentCfg = ExternalAgentConfigStore.load()
         let loadedUsage = CloudAIUsageStore.shared.snapshot()
@@ -211,6 +219,7 @@ public final class SyncAndAIStore {
         if externalAgentConfig != loadedAgentCfg { externalAgentConfig = loadedAgentCfg }
         if aiUsage != loadedUsage { aiUsage = loadedUsage }
         if hasStoredAIKey != loadedAIKey { hasStoredAIKey = loadedAIKey }
+        if videoAuthStatuses != loadedVideoAuth { videoAuthStatuses = loadedVideoAuth }
         if !hasLoadedInitialState { hasLoadedInitialState = true }
 
         if chatGPT.status == .connected && chatGPT.sharingEnabled && chatGPTModels.isEmpty {
@@ -487,7 +496,9 @@ public final class SyncAndAIStore {
             let report = try await engine.syncNow(background: true)
             lastSyncReport = report
             syncStatus = await engine.syncStatus()
-            cacheStats = await engine.cacheStats()
+            if report.hasVisibleLibraryChanges || report.uploadedOps > 0 {
+                cacheStats = await engine.cacheStats()
+            }
             return report
         } catch {
             let latest = await engine.syncStatus()
@@ -857,10 +868,155 @@ public final class SyncAndAIStore {
         errorMessage = nil
         do {
             cacheStats = try await engine.evictCacheNow()
+            downloadedVideoCacheItems = (try? await engine.listDownloadedVideoCache()) ?? downloadedVideoCacheItems
             statusMessage = "已释放临时本地缓存（已保留在本地的内容未受影响）"
         } catch {
             statusMessage = nil
             errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Video Platform Auth, Managed Toolchain & Downloaded Video Cache
+
+    public func refreshVideoManagementState() async {
+        isLoadingVideoManagementState = true
+        defer { isLoadingVideoManagementState = false }
+        async let authTask = engine.videoAuthStatuses()
+        async let toolsTask = engine.probeVideoToolchain()
+        async let statsTask = engine.cacheStats()
+        async let videosTask = engine.listDownloadedVideoCache()
+
+        let (auth, tools, stats) = await (authTask, toolsTask, statsTask)
+        let videos = (try? await videosTask) ?? []
+        if videoAuthStatuses != auth { videoAuthStatuses = auth }
+        if videoToolchainStatus != tools { videoToolchainStatus = tools }
+        if cacheStats != stats { cacheStats = stats }
+        if downloadedVideoCacheItems != videos { downloadedVideoCacheItems = videos }
+    }
+
+    @discardableResult
+    public func saveVideoPlatformSession(
+        platform: VideoAuthPlatform,
+        cookies: [VideoCookieEntry]
+    ) async -> VideoPlatformAccountStatus? {
+        beginBusy()
+        defer { endBusy() }
+        errorMessage = nil
+        do {
+            let status = try await engine.saveVideoPlatformSession(platform: platform, cookies: cookies)
+            videoAuthStatuses = await engine.videoAuthStatuses()
+            let label = status.displayName?.isEmpty == false ? "（\(status.displayName!)）" : ""
+            statusMessage = "已保存 \(platform.displayName) 登录凭据\(label)"
+            return status
+        } catch {
+            statusMessage = nil
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func signOutVideoPlatform(_ platform: VideoAuthPlatform) async -> VideoPlatformAccountStatus? {
+        beginBusy()
+        defer { endBusy() }
+        errorMessage = nil
+        do {
+            let status = try await engine.signOutVideoPlatform(platform)
+            videoAuthStatuses = await engine.videoAuthStatuses()
+            statusMessage = "已退出 \(platform.displayName) 登录"
+            return status
+        } catch {
+            statusMessage = nil
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func probeVideoToolchain() async {
+        videoToolchainStatus = await engine.probeVideoToolchain()
+    }
+
+    @discardableResult
+    public func installVideoToolchain(
+        installYtDlp: Bool = true,
+        installFFmpeg: Bool = true
+    ) async -> VideoToolsInstallResult? {
+        guard !isInstallingVideoToolchain else { return nil }
+        isInstallingVideoToolchain = true
+        beginBusy()
+        defer {
+            isInstallingVideoToolchain = false
+            endBusy()
+        }
+        errorMessage = nil
+        do {
+            let result = try await engine.installVideoToolchain(
+                installYtDlp: installYtDlp,
+                installFFmpeg: installFFmpeg
+            )
+            videoToolchainStatus = result.toolchain
+            var installed: [String] = []
+            if result.ytDlpVersion != nil { installed.append("yt-dlp") }
+            if result.ffmpegVersion != nil { installed.append("FFmpeg") }
+            if !installed.isEmpty {
+                statusMessage = "已安装并校验：\(installed.joined(separator: "、"))"
+            } else {
+                statusMessage = "视频下载工具链已就绪"
+            }
+            return result
+        } catch {
+            statusMessage = nil
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func releaseBookmarkLocalVideos(
+        assetIDs: [UUID],
+        forcePinned: Bool = false
+    ) async -> ReleaseLocalVideoReport? {
+        beginBusy()
+        defer { endBusy() }
+        errorMessage = nil
+        do {
+            let report = try await engine.releaseBookmarkLocalVideos(assetIDs: assetIDs, forcePinned: forcePinned)
+            cacheStats = await engine.cacheStats()
+            downloadedVideoCacheItems = (try? await engine.listDownloadedVideoCache()) ?? []
+            if report.releasedCount > 0 {
+                let freed = ByteCountFormatter.string(fromByteCount: report.freedBytes, countStyle: .file)
+                statusMessage = "已释放 \(report.releasedCount) 个视频本地缓存（\(freed)），已还原为在线书签"
+            } else {
+                statusMessage = "没有可释放的视频缓存（离线保留项未改动）"
+            }
+            return report
+        } catch {
+            statusMessage = nil
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func releaseAllDownloadedVideoCache(includePinned: Bool = false) async -> ReleaseLocalVideoReport? {
+        beginBusy()
+        defer { endBusy() }
+        errorMessage = nil
+        do {
+            let report = try await engine.releaseAllDownloadedVideoCache(includePinned: includePinned)
+            cacheStats = await engine.cacheStats()
+            downloadedVideoCacheItems = (try? await engine.listDownloadedVideoCache()) ?? []
+            if report.releasedCount > 0 {
+                let freed = ByteCountFormatter.string(fromByteCount: report.freedBytes, countStyle: .file)
+                statusMessage = "已释放 \(report.releasedCount) 个已下载视频缓存（共 \(freed)）"
+            } else {
+                statusMessage = "当前没有可回收的已下载视频缓存"
+            }
+            return report
+        } catch {
+            statusMessage = nil
+            errorMessage = error.localizedDescription
+            return nil
         }
     }
 

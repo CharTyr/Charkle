@@ -113,6 +113,7 @@ public nonisolated struct MediaPipeline: Sendable {
     let staging: URL
     private let thumbnails: URL
     private let previews: URL
+    private let clipThumbnails: URL
     private let originalIndex = OriginalDirectoryIndex()
 
     public init(directory: URL) throws {
@@ -120,8 +121,9 @@ public nonisolated struct MediaPipeline: Sendable {
         originals = directory.appending(path: "Originals", directoryHint: .isDirectory)
         thumbnails = directory.appending(path: "Thumbnails", directoryHint: .isDirectory)
         previews = directory.appending(path: "Previews", directoryHint: .isDirectory)
+        clipThumbnails = directory.appending(path: "ClipThumbnails", directoryHint: .isDirectory)
         staging = directory.appending(path: "Staging", directoryHint: .isDirectory)
-        for location in [originals, thumbnails, previews, staging] {
+        for location in [originals, thumbnails, previews, clipThumbnails, staging] {
             try FileManager.default.createDirectory(at: location, withIntermediateDirectories: true)
         }
     }
@@ -156,6 +158,126 @@ public nonisolated struct MediaPipeline: Sendable {
 
     func thumbnailPath(_ id: UUID, tier: ThumbnailTier = .grid520) -> URL {
         (tier == .grid520 ? thumbnails : previews).appending(path: id.uuidString + ".jpg")
+    }
+
+    func clipThumbnailDirectory(for assetID: UUID) -> URL {
+        clipThumbnails.appending(path: assetID.uuidString, directoryHint: .isDirectory)
+    }
+
+    func clipThumbnailPath(assetID: UUID, clipID: UUID) -> URL {
+        clipThumbnailDirectory(for: assetID).appending(path: clipID.uuidString + ".jpg")
+    }
+
+    public func clipThumbnailURL(assetID: UUID, clipID: UUID) -> URL? {
+        let url = clipThumbnailPath(assetID: assetID, clipID: clipID)
+        return Self.fileExistsFast(url) ? url : nil
+    }
+
+    @discardableResult
+    func writeClipThumbnail(assetID: UUID, clipID: UUID, imageData: Data) throws -> URL {
+        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw LibraryDatabaseError("无法解析片段关键帧缩略图数据。")
+        }
+        let resized = MediaArtwork.resize(cgImage, maxSide: 480) ?? cgImage
+        guard let jpeg = MediaArtwork.encode(resized, type: .jpeg) else {
+            throw LibraryDatabaseError("无法编码片段关键帧 JPEG 缩略图。")
+        }
+        let dir = clipThumbnailDirectory(for: assetID)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = clipThumbnailPath(assetID: assetID, clipID: clipID)
+        try jpeg.write(to: dest, options: .atomic)
+        return dest
+    }
+
+    func removeClipThumbnail(assetID: UUID, clipID: UUID) throws {
+        try removeIfPresent(clipThumbnailPath(assetID: assetID, clipID: clipID))
+        let dir = clipThumbnailDirectory(for: assetID)
+        if let contents = try? FileManager.default.contentsOfDirectory(atPath: dir.path), contents.isEmpty {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    func removeAllClipThumbnails(for assetID: UUID) throws {
+        try removeIfPresent(clipThumbnailDirectory(for: assetID))
+    }
+
+    /// Reverts a `webBookmark` asset that currently has an in-place downloaded video original back into
+    /// a lightweight online bookmark stub (`.md` for social/video posts, `.url` for generic pages),
+    /// freeing the local video file while preserving cover artwork, tags, notes, rating, and clip annotations.
+    @discardableResult
+    func revertBookmarkVideoOriginalToStub(
+        for asset: AssetRecord, save: (AssetRecord) throws -> Void
+    ) throws -> Int64 {
+        guard asset.mediaKind == .webBookmark, asset.hasAttachedVideoFile else {
+            throw LibraryDatabaseError("仅支持释放已合并到网页/视频书签的本地视频缓存。")
+        }
+        let oldVideoURL = cachedOriginal(for: asset)
+        let oldBytes: Int64 = {
+            if let oldVideoURL,
+               let vals = try? oldVideoURL.resourceValues(forKeys: [.fileSizeKey]),
+               let sz = vals.fileSize {
+                return Int64(sz)
+            }
+            return max(Int64(0), asset.fileSizeBytes)
+        }()
+
+        let rawStem = asset.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? ((asset.fileName as NSString).deletingPathExtension.trimmingCharacters(in: .whitespacesAndNewlines))
+            : asset.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanStem = Self.sanitizedStubStem(rawStem.isEmpty ? "Bookmark" : rawStem)
+
+        let stubExt: String
+        let stubMIME: String
+        let stubData: Data
+        if let post = asset.richMetadata?.socialPost {
+            let resolved = ResolvedSocialPost(
+                metadata: post,
+                primaryMediaDownloadURL: nil,
+                primaryMediaKind: nil,
+                primaryThumbnailURL: nil,
+                extractedTags: []
+            )
+            stubExt = "md"
+            stubMIME = "text/markdown"
+            stubData = Data(resolved.markdownDocument.utf8)
+        } else {
+            let rawSource = asset.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawCanonical = asset.richMetadata?.webPage?.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let targetURL: String = {
+                if let rawSource, !rawSource.isEmpty { return rawSource }
+                if let rawCanonical, !rawCanonical.isEmpty { return rawCanonical }
+                return "https://charkle.app"
+            }()
+            stubExt = "url"
+            stubMIME = "text/uri-list"
+            stubData = Data("[InternetShortcut]\r\nURL=\(targetURL)\r\n".utf8)
+        }
+
+        let stagedStub = staging.appending(path: "release-stub-\(UUID().uuidString).\(stubExt)")
+        try stubData.write(to: stagedStub, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: stagedStub) }
+        let digest = try Self.digests(stagedStub)
+
+        var stub = asset
+        stub.fileName = "\(cleanStem).\(stubExt)"
+        stub.mimeType = stubMIME
+        stub.contentHash = digest.sha256
+        stub.fileSizeBytes = digest.bytes
+        stub.isLocalOriginalCached = true
+        stub.pinnedOffline = false
+        try save(stub)
+        _ = try installOriginal(stagedStub, for: stub, moveSource: true)
+
+        return max(Int64(0), oldBytes - digest.bytes)
+    }
+
+    private static func sanitizedStubStem(_ raw: String) -> String {
+        let illegal = CharacterSet(charactersIn: "/:\\?*\"<>|\n\r\t")
+        let cleaned = raw.components(separatedBy: illegal).joined(separator: " ")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". ").union(.whitespacesAndNewlines))
+        let bounded = String(cleaned.prefix(96)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return bounded.isEmpty ? "Bookmark" : bounded
     }
 
     func originalPath(for asset: AssetRecord) -> URL {
@@ -204,6 +326,7 @@ public nonisolated struct MediaPipeline: Sendable {
         for url in [orig, thumbnailURL(for: asset.id, tier: .grid520), thumbnailURL(for: asset.id, tier: .preview1400)].compactMap({ $0 }) {
             try? FileManager.default.removeItem(at: url)
         }
+        try? removeAllClipThumbnails(for: asset.id)
         if orig != nil { originalIndex.invalidate() }
     }
 
@@ -218,6 +341,7 @@ public nonisolated struct MediaPipeline: Sendable {
             for tier in [ThumbnailTier.grid520, .preview1400] {
                 try removeIfPresent(thumbnailPath(id, tier: tier))
             }
+            try removeAllClipThumbnails(for: id)
         }
     }
 
@@ -385,7 +509,13 @@ public nonisolated struct MediaPipeline: Sendable {
     @concurrent
     func refreshed(_ asset: AssetRecord, from file: URL) async throws -> AssetRecord {
         var result = asset
-        try await render(file, for: &result, preferredTitle: asset.mediaKind == .webBookmark ? nil : asset.title)
+        if asset.mediaKind == .webBookmark, asset.hasAttachedVideoFile {
+            if thumbnailURL(for: asset.id, tier: .grid520) == nil, let poster = await Self.videoPosterFrame(file) {
+                try writeCustomPoster(poster, for: &result)
+            }
+        } else {
+            try await render(file, for: &result, preferredTitle: asset.mediaKind == .webBookmark ? nil : asset.title)
+        }
         return result
     }
 

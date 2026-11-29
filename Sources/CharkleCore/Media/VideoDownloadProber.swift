@@ -1,0 +1,978 @@
+import CryptoKit
+import Foundation
+
+public nonisolated struct VideoQualityOption: Codable, Hashable, Identifiable, Sendable {
+    public var id: String
+    public var label: String
+    public var detail: String
+    public var height: Int
+    public var fps: Int?
+    public var codec: String?
+    public var container: String
+    public var estimatedBytes: Int64?
+    public var formatSelector: String?
+    public var bilibiliQN: Int?
+    public var requiresLogin: Bool
+    public var requiresVIP: Bool
+    public var requiresYtDlp: Bool
+    public var requiresFFmpeg: Bool
+    public var isAudioVideoMuxed: Bool
+    public var directVideoURL: String?
+    public var directAudioURL: String?
+
+    public init(
+        id: String,
+        label: String,
+        detail: String = "",
+        height: Int,
+        fps: Int? = nil,
+        codec: String? = nil,
+        container: String = "mp4",
+        estimatedBytes: Int64? = nil,
+        formatSelector: String? = nil,
+        bilibiliQN: Int? = nil,
+        requiresLogin: Bool = false,
+        requiresVIP: Bool = false,
+        requiresYtDlp: Bool = false,
+        requiresFFmpeg: Bool = false,
+        isAudioVideoMuxed: Bool = true,
+        directVideoURL: String? = nil,
+        directAudioURL: String? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.detail = detail
+        self.height = height
+        self.fps = fps
+        self.codec = codec
+        self.container = container
+        self.estimatedBytes = estimatedBytes
+        self.formatSelector = formatSelector
+        self.bilibiliQN = bilibiliQN
+        self.requiresLogin = requiresLogin
+        self.requiresVIP = requiresVIP
+        self.requiresYtDlp = requiresYtDlp
+        self.requiresFFmpeg = requiresFFmpeg
+        self.isAudioVideoMuxed = isAudioVideoMuxed
+        self.directVideoURL = directVideoURL
+        self.directAudioURL = directAudioURL
+    }
+}
+
+public nonisolated struct VideoDownloadProbeResult: Codable, Hashable, Sendable {
+    public var platform: VideoAuthPlatform?
+    public var platformLabel: String
+    public var watchURL: String
+    public var title: String
+    public var durationSeconds: Double?
+    public var accountStatus: VideoPlatformAccountStatus?
+    public var toolchain: VideoDownloadToolchainStatus
+    public var options: [VideoQualityOption]
+    public var recommendedOptionID: String?
+    public var note: String?
+
+    public init(
+        platform: VideoAuthPlatform? = nil,
+        platformLabel: String,
+        watchURL: String,
+        title: String,
+        durationSeconds: Double? = nil,
+        accountStatus: VideoPlatformAccountStatus? = nil,
+        toolchain: VideoDownloadToolchainStatus,
+        options: [VideoQualityOption],
+        recommendedOptionID: String? = nil,
+        note: String? = nil
+    ) {
+        self.platform = platform
+        self.platformLabel = platformLabel
+        self.watchURL = watchURL
+        self.title = title
+        self.durationSeconds = durationSeconds
+        self.accountStatus = accountStatus
+        self.toolchain = toolchain
+        self.options = options
+        self.recommendedOptionID = recommendedOptionID
+        self.note = note
+    }
+}
+
+/// Multi-source high-resolution video format prober and option-aware downloader
+/// (Bilibili DASH/progressive with Keychain cookies & VIP/login tiers, YouTube InnerTube + `yt-dlp -J`,
+/// Douyin & generic web video) with RAII ephemeral cookies and FFmpeg lossless muxing.
+public nonisolated enum VideoDownloadProber {
+    private static let browserUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+
+    private static let probeSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 12
+        cfg.timeoutIntervalForResource = 20
+        return URLSession(configuration: cfg)
+    }()
+
+    private static let transferSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 600
+        return URLSession(configuration: cfg)
+    }()
+
+    /// Pure Bilibili quality tier parser (directly unit-testable without network calls).
+    /// Marks `qn >= 80` `requiresLogin` for guests, `qn >= 112` `requiresVIP` when unentitled,
+    /// prefers H.264 (`codecid == 7`) over HEVC/AV1 at equal resolution, and flags DASH streams `requiresFFmpeg = true`.
+    public static func buildBilibiliQualityOptions(
+        playurlData: [String: Any],
+        isSignedIn: Bool,
+        isVIP: Bool,
+        durationSeconds: Double?
+    ) -> [VideoQualityOption] {
+        var options: [VideoQualityOption] = []
+        let dash = playurlData["dash"] as? [String: Any]
+        let dashVideos = dash?["video"] as? [[String: Any]] ?? []
+        let dashAudios = dash?["audio"] as? [[String: Any]] ?? []
+
+        let bestAudio = dashAudios.max { lhs, rhs in
+            ((lhs["bandwidth"] as? Int64) ?? Int64(lhs["bandwidth"] as? Int ?? 0))
+                < ((rhs["bandwidth"] as? Int64) ?? Int64(rhs["bandwidth"] as? Int ?? 0))
+        }
+        let bestAudioURL = (bestAudio?["baseUrl"] as? String) ?? (bestAudio?["base_url"] as? String)
+        let bestAudioBW = (bestAudio?["bandwidth"] as? Int64) ?? Int64(bestAudio?["bandwidth"] as? Int ?? 0)
+
+        // Group DASH streams by `id` (qn) and prefer H.264 (codecid 7) over HEVC (12) and AV1 (13) at equal qn.
+        var bestByQN: [Int: [String: Any]] = [:]
+        for stream in dashVideos {
+            guard let qn = stream["id"] as? Int else { continue }
+            if let existing = bestByQN[qn] {
+                if bilibiliCodecPriority(stream) > bilibiliCodecPriority(existing) {
+                    bestByQN[qn] = stream
+                }
+            } else {
+                bestByQN[qn] = stream
+            }
+        }
+
+        let acceptQualities = playurlData["accept_quality"] as? [Int] ?? Array(bestByQN.keys).sorted(by: >)
+        let acceptDescs = playurlData["accept_description"] as? [String] ?? []
+        var descByQN: [Int: String] = [:]
+        for (idx, qn) in acceptQualities.enumerated() where idx < acceptDescs.count {
+            descByQN[qn] = acceptDescs[idx]
+        }
+
+        var seenQNs = Set<Int>()
+        for qn in acceptQualities.sorted(by: >) {
+            guard seenQNs.insert(qn).inserted else { continue }
+            let stream = bestByQN[qn]
+            let height = (stream?["height"] as? Int) ?? bilibiliFallbackHeight(forQN: qn)
+            let label = descByQN[qn] ?? bilibiliFallbackLabel(forQN: qn)
+            let codecCode = stream?["codecid"] as? Int
+            let codecName: String? = switch codecCode {
+            case 7: "H.264"
+            case 12: "HEVC"
+            case 13: "AV1"
+            default: nil
+            }
+            let fps: Int? = {
+                if let fpsStr = stream?["frameRate"] as? String ?? stream?["frame_rate"] as? String {
+                    let parts = fpsStr.split(separator: "/")
+                    if parts.count == 2, let num = Double(parts[0]), let den = Double(parts[1]), den > 0 {
+                        return Int((num / den).rounded())
+                    }
+                    if let val = Double(fpsStr) { return Int(val.rounded()) }
+                }
+                return nil
+            }()
+            let videoBW = (stream?["bandwidth"] as? Int64) ?? Int64(stream?["bandwidth"] as? Int ?? 0)
+            let estimatedBytes: Int64? = {
+                guard let dur = durationSeconds, dur > 0, (videoBW + bestAudioBW) > 0 else { return nil }
+                return Int64(Double(videoBW + bestAudioBW) * dur / 8.0)
+            }()
+            let videoURL = (stream?["baseUrl"] as? String) ?? (stream?["base_url"] as? String)
+            let hasDASH = videoURL != nil && bestAudioURL != nil
+            let requiresLogin = qn >= 80 && !isSignedIn
+            let requiresVIP = qn >= 112 && !isVIP
+            let detailParts = [codecName, fps.map { "\($0)fps" }, hasDASH ? "DASH" : nil].compactMap { $0 }
+
+            options.append(VideoQualityOption(
+                id: "bili-qn-\(qn)",
+                label: label,
+                detail: detailParts.joined(separator: " · "),
+                height: height,
+                fps: fps,
+                codec: codecName,
+                container: "mp4",
+                estimatedBytes: estimatedBytes,
+                formatSelector: nil,
+                bilibiliQN: qn,
+                requiresLogin: requiresLogin,
+                requiresVIP: requiresVIP,
+                requiresYtDlp: false,
+                requiresFFmpeg: hasDASH || qn >= 80,
+                isAudioVideoMuxed: !hasDASH,
+                directVideoURL: videoURL,
+                directAudioURL: hasDASH ? bestAudioURL : nil
+            ))
+        }
+
+        // Progressive fallback (`durl`) if DASH was unavailable
+        if options.isEmpty,
+           let durl = playurlData["durl"] as? [[String: Any]],
+           let first = durl.first,
+           let url = first["url"] as? String {
+            let qn = (playurlData["quality"] as? Int) ?? 64
+            let size = (first["size"] as? Int64) ?? Int64(first["size"] as? Int ?? 0)
+            options.append(VideoQualityOption(
+                id: "bili-durl-\(qn)",
+                label: bilibiliFallbackLabel(forQN: qn),
+                detail: "MP4 直链",
+                height: bilibiliFallbackHeight(forQN: qn),
+                codec: "H.264",
+                container: "mp4",
+                estimatedBytes: size > 0 ? size : nil,
+                bilibiliQN: qn,
+                requiresLogin: false,
+                requiresVIP: false,
+                requiresYtDlp: false,
+                requiresFFmpeg: false,
+                isAudioVideoMuxed: true,
+                directVideoURL: url
+            ))
+        }
+
+        return options
+    }
+
+    private static func bilibiliCodecPriority(_ stream: [String: Any]) -> Int {
+        switch stream["codecid"] as? Int {
+        case 7: 300 // H.264 preferred for broad macOS/iOS hardware decode
+        case 12: 200 // HEVC
+        case 13: 100 // AV1
+        default: 50
+        }
+    }
+
+    private static func bilibiliFallbackHeight(forQN qn: Int) -> Int {
+        switch qn {
+        case 127: 4320
+        case 120: 2160
+        case 116, 112, 80: 1080
+        case 64: 720
+        case 32: 480
+        default: 360
+        }
+    }
+
+    private static func bilibiliFallbackLabel(forQN qn: Int) -> String {
+        switch qn {
+        case 127: "8K 超高清"
+        case 120: "4K 超清"
+        case 116: "1080P60 高帧率"
+        case 112: "1080P+ 高码率"
+        case 80: "1080P 高清"
+        case 64: "720P 高清"
+        case 32: "480P 清晰"
+        default: "360P 流畅"
+        }
+    }
+
+    /// Pure YouTube format bucketizer (deduplicates `2160/1440/1080/720/480/360`, sums video+audio size,
+    /// flags adaptive streams `requiresYtDlp` + `requiresFFmpeg`).
+    public static func buildYouTubeQualityOptions(
+        ytDlpFormats: [[String: Any]],
+        progressiveFallbackHeights: [(height: Int, url: String, bytes: Int64?)] = []
+    ) -> [VideoQualityOption] {
+        let standardBuckets = [4320, 2160, 1440, 1080, 720, 480, 360, 240]
+        let bestAudio = ytDlpFormats
+            .filter { f in
+                let vcodec = (f["vcodec"] as? String) ?? "none"
+                let acodec = (f["acodec"] as? String) ?? "none"
+                return vcodec == "none" && acodec != "none"
+            }
+            .max { lhs, rhs in
+                ((lhs["abr"] as? Double) ?? 0) < ((rhs["abr"] as? Double) ?? 0)
+            }
+        let bestAudioBytes: Int64 = {
+            if let sz = bestAudio?["filesize"] as? Int64 { return sz }
+            if let sz = bestAudio?["filesize"] as? Int { return Int64(sz) }
+            if let sz = bestAudio?["filesize_approx"] as? Int64 { return sz }
+            if let sz = bestAudio?["filesize_approx"] as? Int { return Int64(sz) }
+            return 0
+        }()
+
+        var bestByBucket: [Int: (option: VideoQualityOption, score: Int)] = [:]
+        for f in ytDlpFormats {
+            let vcodec = (f["vcodec"] as? String) ?? "none"
+            guard vcodec != "none" else { continue }
+            let rawHeight = (f["height"] as? Int) ?? 0
+            guard rawHeight >= 240 else { continue }
+            let bucket = standardBuckets.min(by: { abs($0 - rawHeight) < abs($1 - rawHeight) }) ?? rawHeight
+            let acodec = (f["acodec"] as? String) ?? "none"
+            let muxed = acodec != "none"
+            let fps = (f["fps"] as? Double).map { Int($0.rounded()) } ?? (f["fps"] as? Int)
+            let vBytes: Int64 = {
+                if let sz = f["filesize"] as? Int64 { return sz }
+                if let sz = f["filesize"] as? Int { return Int64(sz) }
+                if let sz = f["filesize_approx"] as? Int64 { return sz }
+                if let sz = f["filesize_approx"] as? Int { return Int64(sz) }
+                return 0
+            }()
+            let totalBytes: Int64? = {
+                let sum = muxed ? vBytes : (vBytes > 0 ? vBytes + bestAudioBytes : 0)
+                return sum > 0 ? sum : nil
+            }()
+            let ext = (f["ext"] as? String)?.lowercased() ?? "mp4"
+            let isH264 = vcodec.lowercased().hasPrefix("avc")
+            let codecLabel = isH264 ? "H.264" : (vcodec.lowercased().hasPrefix("vp9") ? "VP9" : (vcodec.lowercased().hasPrefix("av01") ? "AV1" : vcodec))
+            let score = (isH264 ? 300 : 150) + (ext == "mp4" ? 50 : 0) + (fps ?? 30)
+            let selector = muxed
+                ? "best[height<=\(bucket)][ext=mp4]/best[height<=\(bucket)]"
+                : "bestvideo[height<=\(bucket)][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=\(bucket)]+bestaudio/best[height<=\(bucket)]"
+            let label = youtubeQualityLabel(bucket)
+            let detail = [codecLabel, fps.map { "\($0)fps" }, muxed ? "音视频合并" : "自适应高清"].compactMap { $0 }.joined(separator: " / ")
+
+            let opt = VideoQualityOption(
+                id: "yt-\(bucket)p",
+                label: label,
+                detail: detail,
+                height: bucket,
+                fps: fps,
+                codec: codecLabel,
+                container: "mp4",
+                estimatedBytes: totalBytes,
+                formatSelector: selector,
+                requiresLogin: false,
+                requiresVIP: false,
+                requiresYtDlp: true,
+                requiresFFmpeg: !muxed,
+                isAudioVideoMuxed: muxed
+            )
+            if bestByBucket[bucket] == nil || score > bestByBucket[bucket]!.score {
+                bestByBucket[bucket] = (opt, score)
+            }
+        }
+
+        for fallback in progressiveFallbackHeights {
+            let bucket = standardBuckets.min(by: { abs($0 - fallback.height) < abs($1 - fallback.height) }) ?? fallback.height
+            if bestByBucket[bucket] == nil {
+                bestByBucket[bucket] = (
+                    VideoQualityOption(
+                        id: "yt-prog-\(bucket)p",
+                        label: "\(bucket)p",
+                        detail: "MP4 直链",
+                        height: bucket,
+                        codec: "H.264",
+                        container: "mp4",
+                        estimatedBytes: fallback.bytes,
+                        requiresYtDlp: false,
+                        requiresFFmpeg: false,
+                        isAudioVideoMuxed: true,
+                        directVideoURL: fallback.url
+                    ),
+                    10
+                )
+            }
+        }
+
+        return bestByBucket.values
+            .map(\.option)
+            .sorted { $0.height > $1.height }
+    }
+
+    /// Pure YouTube InnerTube `streamingData` parser (works without `yt-dlp` on both macOS & iOS).
+    /// Deduplicates `2160/1440/1080/720/480/360` buckets, sums video + best audio stream sizes,
+    /// preserves direct progressive MP4 URLs, and flags adaptive video-only streams as needing `yt-dlp` + `FFmpeg`.
+    public static func buildYouTubeInnerTubeQualityOptions(
+        playerResponse: [String: Any]
+    ) -> [VideoQualityOption] {
+        guard let streaming = playerResponse["streamingData"] as? [String: Any] else { return [] }
+        let progressive = streaming["formats"] as? [[String: Any]] ?? []
+        let adaptive = streaming["adaptiveFormats"] as? [[String: Any]] ?? []
+        let durationSeconds: Double? = {
+            if let details = playerResponse["videoDetails"] as? [String: Any] {
+                if let str = details["lengthSeconds"] as? String, let d = Double(str), d > 0 { return d }
+                if let n = details["lengthSeconds"] as? Double, n > 0 { return n }
+                if let n = details["lengthSeconds"] as? Int, n > 0 { return Double(n) }
+            }
+            return nil
+        }()
+
+        func parseContentLength(_ item: [String: Any]) -> Int64 {
+            if let s = item["contentLength"] as? String, let v = Int64(s), v > 0 { return v }
+            if let v = item["contentLength"] as? Int64, v > 0 { return v }
+            if let v = item["contentLength"] as? Int, v > 0 { return Int64(v) }
+            if let dur = durationSeconds, dur > 0 {
+                let bps = (item["averageBitrate"] as? Int64)
+                    ?? Int64(item["averageBitrate"] as? Int ?? 0)
+                let fallbackBps = bps > 0 ? bps : ((item["bitrate"] as? Int64) ?? Int64(item["bitrate"] as? Int ?? 0))
+                if fallbackBps > 0 {
+                    return Int64((Double(fallbackBps) * dur) / 8.0)
+                }
+            }
+            return 0
+        }
+
+        let bestAudioBytes: Int64 = adaptive
+            .filter { (($0["mimeType"] as? String)?.lowercased().hasPrefix("audio/") ?? false) }
+            .map(parseContentLength)
+            .max() ?? 0
+
+        let standardBuckets = [4320, 2160, 1440, 1080, 720, 480, 360, 240]
+        var bestByBucket: [Int: (option: VideoQualityOption, score: Int)] = [:]
+
+        func ingest(_ item: [String: Any], muxed: Bool) {
+            let mime = (item["mimeType"] as? String)?.lowercased() ?? ""
+            guard mime.hasPrefix("video/") else { return }
+            let rawHeight = (item["height"] as? Int) ?? 0
+            guard rawHeight >= 240 else { return }
+            let bucket = standardBuckets.min(by: { abs($0 - rawHeight) < abs($1 - rawHeight) }) ?? rawHeight
+            let fps = item["fps"] as? Int
+            let isH264 = mime.contains("avc1")
+            let isMP4 = mime.contains("video/mp4")
+            let codecLabel: String = isH264
+                ? "H.264"
+                : (mime.contains("vp9") ? "VP9" : (mime.contains("av01") ? "AV1" : "MP4"))
+            let vBytes = parseContentLength(item)
+            let totalBytes: Int64? = {
+                let sum = muxed ? vBytes : (vBytes > 0 ? vBytes + bestAudioBytes : 0)
+                return sum > 0 ? sum : nil
+            }()
+            let directURL = muxed && isMP4 ? (item["url"] as? String) : nil
+            let score = (muxed && directURL != nil ? 120 : 0)
+                + (isH264 ? 300 : 150)
+                + (isMP4 ? 50 : 0)
+                + (fps ?? 30)
+            let selector = muxed
+                ? "best[height<=\(bucket)][ext=mp4]/best[height<=\(bucket)]"
+                : "bestvideo[height<=\(bucket)][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=\(bucket)]+bestaudio/best[height<=\(bucket)]"
+            let label = youtubeQualityLabel(bucket)
+            let detail = [codecLabel, fps.map { "\($0)fps" }, directURL != nil ? "直连 MP4" : (muxed ? "音视频合并" : "自适应高清")].compactMap { $0 }.joined(separator: " / ")
+
+            let opt = VideoQualityOption(
+                id: muxed ? "yt-it-prog-\(bucket)p" : "yt-it-\(bucket)p",
+                label: label,
+                detail: detail,
+                height: bucket,
+                fps: fps,
+                codec: codecLabel,
+                container: "mp4",
+                estimatedBytes: totalBytes,
+                formatSelector: directURL == nil ? selector : nil,
+                requiresLogin: false,
+                requiresVIP: false,
+                requiresYtDlp: directURL == nil,
+                requiresFFmpeg: !muxed,
+                isAudioVideoMuxed: muxed,
+                directVideoURL: directURL
+            )
+            if bestByBucket[bucket] == nil || score > bestByBucket[bucket]!.score {
+                bestByBucket[bucket] = (opt, score)
+            }
+        }
+
+        for item in progressive { ingest(item, muxed: true) }
+        for item in adaptive { ingest(item, muxed: false) }
+
+        return bestByBucket.values
+            .map(\.option)
+            .sorted { $0.height > $1.height }
+    }
+
+    private static func youtubeQualityLabel(_ height: Int) -> String {
+        switch height {
+        case 4320: "8K (4320p)"
+        case 2160: "4K (2160p)"
+        case 1440: "2K (1440p)"
+        default: "\(height)p"
+        }
+    }
+
+    // MARK: - Live Probing
+
+    public static func probeDownloadOptions(
+        for asset: AssetRecord,
+        authStore: VideoAuthVaultStore = VideoAuthVaultStore(),
+        managedBinDir: URL = VideoToolchainManager.defaultManagedBinDirectory(),
+        stagingDir: URL = FileManager.default.temporaryDirectory
+    ) async -> VideoDownloadProbeResult {
+        let toolchain = VideoToolchainManager.probeToolchain(managedBinDir: managedBinDir)
+        let watchURLStr = asset.richMetadata?.socialPost?.originalURL
+            ?? asset.sourceURL
+            ?? asset.richMetadata?.webPage?.canonicalURL
+            ?? ""
+        let parsedURL = URL(string: watchURLStr)
+        let platform: VideoAuthPlatform? = {
+            if let sp = asset.richMetadata?.socialPost?.platform {
+                return VideoAuthPlatform.from(socialPlatform: sp)
+            }
+            return parsedURL.flatMap(VideoAuthPlatform.detect(from:))
+        }()
+        let accountStatus = platform.map { authStore.status(for: $0) }
+        let title = asset.richMetadata?.socialPost?.articleTitle
+            ?? (asset.title.isEmpty ? asset.fileName : asset.title)
+        let duration = asset.durationSeconds ?? asset.richMetadata?.socialPost?.videoDurationSeconds
+
+        switch platform {
+        case .bilibili:
+            return await probeBilibili(
+                asset: asset,
+                watchURLStr: watchURLStr,
+                title: title,
+                duration: duration,
+                accountStatus: accountStatus,
+                toolchain: toolchain,
+                authStore: authStore
+            )
+        case .youtube:
+            return await probeYouTube(
+                watchURLStr: watchURLStr,
+                title: title,
+                duration: duration,
+                accountStatus: accountStatus,
+                toolchain: toolchain,
+                authStore: authStore,
+                managedBinDir: managedBinDir,
+                stagingDir: stagingDir
+            )
+        case .douyin:
+            let opt = VideoQualityOption(
+                id: "douyin-best",
+                label: "原画质（最佳）",
+                detail: toolchain.ytDlpInstalled ? "直链 / yt-dlp" : "直链下载",
+                height: 1080,
+                container: "mp4",
+                formatSelector: "best[ext=mp4]/best",
+                requiresYtDlp: false,
+                requiresFFmpeg: false,
+                isAudioVideoMuxed: true
+            )
+            return VideoDownloadProbeResult(
+                platform: .douyin,
+                platformLabel: "抖音",
+                watchURL: watchURLStr,
+                title: title,
+                durationSeconds: duration,
+                accountStatus: accountStatus,
+                toolchain: toolchain,
+                options: [opt],
+                recommendedOptionID: opt.id
+            )
+        case nil:
+            let opt = VideoQualityOption(
+                id: "generic-best",
+                label: "最佳画质",
+                detail: toolchain.ytDlpInstalled ? "自动解析 (yt-dlp)" : "直链下载",
+                height: 1080,
+                container: "mp4",
+                formatSelector: "bestvideo+bestaudio/best",
+                requiresYtDlp: false,
+                requiresFFmpeg: false,
+                isAudioVideoMuxed: true
+            )
+            return VideoDownloadProbeResult(
+                platform: nil,
+                platformLabel: asset.sourceDomain ?? "网页视频",
+                watchURL: watchURLStr,
+                title: title,
+                durationSeconds: duration,
+                accountStatus: nil,
+                toolchain: toolchain,
+                options: [opt],
+                recommendedOptionID: opt.id
+            )
+        }
+    }
+
+    private static func probeBilibili(
+        asset: AssetRecord,
+        watchURLStr: String,
+        title: String,
+        duration: Double?,
+        accountStatus: VideoPlatformAccountStatus?,
+        toolchain: VideoDownloadToolchainStatus,
+        authStore: VideoAuthVaultStore
+    ) async -> VideoDownloadProbeResult {
+        var bvid = asset.richMetadata?.socialPost?.videoID
+        var cid = asset.richMetadata?.socialPost?.videoCID
+        if let url = URL(string: watchURLStr),
+           case .bilibili(let parsedBV, _, _, _, _) = VideoPlatformURLParser.parse(url),
+           bvid == nil {
+            bvid = parsedBV
+        }
+
+        let cookieHeader = authStore.cookieHeader(for: .bilibili, host: "api.bilibili.com")
+        let isSignedIn = accountStatus?.signedIn == true
+        let isVIP = accountStatus?.isVIP == true
+
+        // Resolve CID if missing
+        if let bv = bvid, (cid == nil || cid == 0),
+           let viewURL = URL(string: "https://api.bilibili.com/x/web-interface/view?bvid=\(bv)") {
+            var req = URLRequest(url: viewURL, timeoutInterval: 10)
+            req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+            req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+            if let cookieHeader { req.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
+            if let (data, _) = try? await probeSession.data(for: req),
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let dataObj = root["data"] as? [String: Any],
+               let resolvedCID = dataObj["cid"] as? Int64 {
+                cid = resolvedCID
+            }
+        }
+
+        var options: [VideoQualityOption] = []
+        if let bv = bvid, let resolvedCID = cid, resolvedCID > 0,
+           let playURL = URL(string: "https://api.bilibili.com/x/player/playurl?bvid=\(bv)&cid=\(resolvedCID)&qn=127&fnval=4048&fourk=1") {
+            var req = URLRequest(url: playURL, timeoutInterval: 10)
+            req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+            req.setValue("https://www.bilibili.com/video/\(bv)", forHTTPHeaderField: "Referer")
+            if let cookieHeader { req.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
+            if let (data, resp) = try? await probeSession.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode),
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               (root["code"] as? Int) == 0,
+               let dataObj = root["data"] as? [String: Any] {
+                options = buildBilibiliQualityOptions(
+                    playurlData: dataObj,
+                    isSignedIn: isSignedIn,
+                    isVIP: isVIP,
+                    durationSeconds: duration
+                )
+            }
+        }
+
+        if options.isEmpty {
+            options = [
+                VideoQualityOption(
+                    id: "bili-auto",
+                    label: isSignedIn ? "1080P 高清（自动）" : "720P 清晰（游客）",
+                    detail: "自动选择可用流",
+                    height: isSignedIn ? 1080 : 720,
+                    container: "mp4",
+                    bilibiliQN: isSignedIn ? 80 : 64,
+                    requiresLogin: false,
+                    requiresVIP: false,
+                    requiresYtDlp: false,
+                    requiresFFmpeg: false,
+                    isAudioVideoMuxed: true
+                )
+            ]
+        }
+
+        let recommended = options.first(where: { !$0.requiresLogin && !$0.requiresVIP && (!$0.requiresFFmpeg || toolchain.ffmpegInstalled) })?.id
+            ?? options.first?.id
+        let note: String? = !isSignedIn
+            ? "未登录 B 站账号，1080P 及以上清晰度需登录后解锁。"
+            : (!toolchain.ffmpegInstalled ? "高清 DASH 流合并需要 FFmpeg，可一键安装或使用 Homebrew 安装。" : nil)
+
+        return VideoDownloadProbeResult(
+            platform: .bilibili,
+            platformLabel: "Bilibili",
+            watchURL: watchURLStr,
+            title: title,
+            durationSeconds: duration,
+            accountStatus: accountStatus,
+            toolchain: toolchain,
+            options: options,
+            recommendedOptionID: recommended,
+            note: note
+        )
+    }
+
+    private static func probeYouTube(
+        watchURLStr: String,
+        title: String,
+        duration: Double?,
+        accountStatus: VideoPlatformAccountStatus?,
+        toolchain: VideoDownloadToolchainStatus,
+        authStore: VideoAuthVaultStore,
+        managedBinDir: URL,
+        stagingDir: URL
+    ) async -> VideoDownloadProbeResult {
+        var options: [VideoQualityOption] = []
+
+        #if os(macOS)
+        if let ytDlpPath = toolchain.ytDlpPath, !watchURLStr.isEmpty {
+            let ephemeralCookies = try? authStore.makeEphemeralCookieFile(for: .youtube, in: stagingDir)
+            defer { ephemeralCookies?.cleanup() }
+            if let rawData = await probeFormatsViaYtDlp(
+                ytDlpPath: ytDlpPath,
+                pageURL: watchURLStr,
+                cookieFileURL: ephemeralCookies?.url,
+                managedBinDir: managedBinDir
+            ),
+               let root = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+               let formats = root["formats"] as? [[String: Any]] {
+                options = buildYouTubeQualityOptions(ytDlpFormats: formats)
+            }
+        }
+        #endif
+
+        if options.isEmpty,
+           let parsedURL = URL(string: watchURLStr),
+           case .youtube(let videoID, _) = VideoPlatformURLParser.parse(parsedURL),
+           let innerTube = await VideoPlatformResolver.fetchYouTubeInnerTubePlayerPayload(videoID: videoID) {
+            options = buildYouTubeInnerTubeQualityOptions(playerResponse: innerTube)
+        }
+
+        if options.isEmpty {
+            options = [
+                VideoQualityOption(
+                    id: "yt-1080p",
+                    label: "1080p",
+                    detail: "高清（需 yt-dlp + FFmpeg）",
+                    height: 1080,
+                    codec: "H.264",
+                    container: "mp4",
+                    formatSelector: "bestvideo[height<=1080][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]",
+                    requiresYtDlp: true,
+                    requiresFFmpeg: true,
+                    isAudioVideoMuxed: false
+                ),
+                VideoQualityOption(
+                    id: "yt-720p",
+                    label: "720p",
+                    detail: "标准画质（需 yt-dlp）",
+                    height: 720,
+                    codec: "H.264",
+                    container: "mp4",
+                    formatSelector: "best[height<=720][ext=mp4]/best[height<=720]",
+                    requiresYtDlp: true,
+                    requiresFFmpeg: false,
+                    isAudioVideoMuxed: true
+                )
+            ]
+        }
+
+        let recommended = options.first(where: { (!$0.requiresYtDlp || toolchain.ytDlpInstalled) && (!$0.requiresFFmpeg || toolchain.ffmpegInstalled) })?.id
+            ?? options.first?.id
+        let note: String? = !toolchain.readyForHighRes
+            ? "1080p / 4K 自适应高清流需要 yt-dlp 与 FFmpeg 工具链。"
+            : nil
+
+        return VideoDownloadProbeResult(
+            platform: .youtube,
+            platformLabel: "YouTube",
+            watchURL: watchURLStr,
+            title: title,
+            durationSeconds: duration,
+            accountStatus: accountStatus,
+            toolchain: toolchain,
+            options: options,
+            recommendedOptionID: recommended,
+            note: note
+        )
+    }
+
+    // MARK: - Option-Aware Download
+
+    public static func downloadVideo(
+        for asset: AssetRecord,
+        option: VideoQualityOption?,
+        to directory: URL,
+        authStore: VideoAuthVaultStore = VideoAuthVaultStore(),
+        managedBinDir: URL = VideoToolchainManager.defaultManagedBinDirectory(),
+        stagingDir: URL = FileManager.default.temporaryDirectory
+    ) async throws -> URL {
+        let baseName = asset.richMetadata?.socialPost?.articleTitle ?? (asset.title.isEmpty ? "video" : asset.title)
+        let watchURLStr = asset.richMetadata?.socialPost?.originalURL
+            ?? asset.sourceURL
+            ?? asset.richMetadata?.webPage?.canonicalURL
+            ?? ""
+        let platform: VideoAuthPlatform? = {
+            if let sp = asset.richMetadata?.socialPost?.platform {
+                return VideoAuthPlatform.from(socialPlatform: sp)
+            }
+            return URL(string: watchURLStr).flatMap(VideoAuthPlatform.detect(from:))
+        }()
+
+        // 1. Bilibili DASH direct download + FFmpeg lossless mux
+        #if os(macOS)
+        if platform == .bilibili,
+           let option,
+           let vURLStr = option.directVideoURL, let vURL = URL(string: vURLStr),
+           let aURLStr = option.directAudioURL, let aURL = URL(string: aURLStr),
+           let ffmpegURL = VideoToolchainManager.findFFmpegBinary(managedBinDir: managedBinDir) {
+            let cookieHeader = authStore.cookieHeader(for: .bilibili, host: vURL.host() ?? "bilivideo.com")
+            let referer = watchURLStr.isEmpty ? "https://www.bilibili.com/" : watchURLStr
+            let vTmp = directory.appending(path: "dash-v-\(UUID().uuidString).m4s")
+            let aTmp = directory.appending(path: "dash-a-\(UUID().uuidString).m4s")
+            defer {
+                try? FileManager.default.removeItem(at: vTmp)
+                try? FileManager.default.removeItem(at: aTmp)
+            }
+            async let vTask: Void = downloadBinary(from: vURL, to: vTmp, referer: referer, cookie: cookieHeader)
+            async let aTask: Void = downloadBinary(from: aURL, to: aTmp, referer: referer, cookie: cookieHeader)
+            try await vTask
+            try await aTask
+
+            let outURL = directory.appending(path: "muxed-\(UUID().uuidString).mp4")
+            try await runFFmpegMux(ffmpegURL: ffmpegURL, videoPath: vTmp, audioPath: aTmp, outputPath: outURL)
+            if FileManager.default.fileExists(atPath: outURL.path) {
+                return outURL
+            }
+        }
+
+        // 2. Managed / PATH `yt-dlp` with selected formatSelector + RAII ephemeral cookies + FFmpeg
+        if let ytDlpURL = VideoToolchainManager.findYtDlpBinary(managedBinDir: managedBinDir),
+           !watchURLStr.isEmpty,
+           (option?.requiresYtDlp == true || option?.formatSelector != nil) {
+            let ephemeralCookies = try? platform.flatMap { try authStore.makeEphemeralCookieFile(for: $0, in: stagingDir) }
+            defer { ephemeralCookies?.cleanup() }
+            if let file = try await downloadViaManagedYtDlp(
+                ytDlpURL: ytDlpURL,
+                ffmpegURL: VideoToolchainManager.findFFmpegBinary(managedBinDir: managedBinDir),
+                jsRuntime: VideoToolchainManager.findJSRuntime(managedBinDir: managedBinDir),
+                pageURL: watchURLStr,
+                formatSelector: option?.formatSelector,
+                cookieFileURL: ephemeralCookies?.url,
+                to: directory
+            ) {
+                return file
+            }
+        }
+        #endif
+
+        // 3. Direct muxed stream URL on the chosen option
+        if let directStr = option?.directVideoURL,
+           let directURL = URL(string: directStr),
+           option?.directAudioURL == nil {
+            let referer = watchURLStr.isEmpty ? "https://www.bilibili.com/" : watchURLStr
+            let cookie = platform.flatMap { authStore.cookieHeader(for: $0, host: directURL.host() ?? "") }
+            let outURL = directory.appending(path: "direct-\(UUID().uuidString).mp4")
+            try await downloadBinary(from: directURL, to: outURL, referer: referer, cookie: cookie)
+            return outURL
+        }
+
+        // 4. Native platform fallback via existing VideoPlatformResolver
+        if let post = asset.richMetadata?.socialPost {
+            return try await VideoPlatformResolver.downloadVideo(for: post, to: directory, baseName: baseName)
+        }
+        let directWebVideoURL = asset.richMetadata?.webPage?.attachments
+            .first(where: { $0.kind == .video })
+            .flatMap { URL(string: $0.url) }
+        return try await VideoPlatformResolver.downloadGenericWebVideo(
+            pageURL: watchURLStr,
+            directStreamURL: directWebVideoURL,
+            to: directory,
+            baseName: baseName
+        )
+    }
+
+    private static func downloadBinary(from url: URL, to dest: URL, referer: String, cookie: String?) async throws {
+        var req = URLRequest(url: url, timeoutInterval: 30)
+        req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+        req.setValue(referer, forHTTPHeaderField: "Referer")
+        if let cookie, !cookie.isEmpty {
+            req.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+        let (tmpURL, resp) = try await transferSession.download(for: req)
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw VideoPlatformDownloadError.downloadFailed("远端流服务器返回非 200 状态。")
+        }
+        if FileManager.default.fileExists(atPath: dest.path) {
+            try FileManager.default.removeItem(at: dest)
+        }
+        try FileManager.default.moveItem(at: tmpURL, to: dest)
+    }
+
+    #if os(macOS)
+    private static func runFFmpegMux(ffmpegURL: URL, videoPath: URL, audioPath: URL, outputPath: URL) async throws {
+        let result = try await runProcess(ffmpegURL, arguments: [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-i", videoPath.path, "-i", audioPath.path,
+            "-c", "copy", "-movflags", "+faststart", outputPath.path
+        ], captureErrors: true)
+        guard result.status == 0 else {
+            throw VideoPlatformDownloadError.downloadFailed(result.outputText.isEmpty ? "FFmpeg 合并失败" : result.outputText)
+        }
+    }
+
+    private static func probeFormatsViaYtDlp(
+        ytDlpPath: String,
+        pageURL: String,
+        cookieFileURL: URL?,
+        managedBinDir: URL
+    ) async -> Data? {
+        var args = ["-J", "--no-playlist", "--no-warnings"]
+        if let js = VideoToolchainManager.findJSRuntime(managedBinDir: managedBinDir) {
+            args += ["--js-runtimes", "\(js.kind):\(js.url.path)"]
+        }
+        if let cookieFileURL { args += ["--cookies", cookieFileURL.path] }
+        args.append(pageURL)
+        guard let result = try? await runProcess(
+            URL(fileURLWithPath: ytDlpPath), arguments: args, timeout: .seconds(15)
+        ), result.status == 0 else {
+            return nil
+        }
+        return result.output
+    }
+
+    private static func downloadViaManagedYtDlp(
+        ytDlpURL: URL,
+        ffmpegURL: URL?,
+        jsRuntime: (kind: String, url: URL)?,
+        pageURL: String,
+        formatSelector: String?,
+        cookieFileURL: URL?,
+        to directory: URL
+    ) async throws -> URL? {
+        let stem = "charkle-dl-\(UUID().uuidString)"
+        let outTemplate = directory.appending(path: "\(stem).%(ext)s").path
+        var args = ["--no-playlist", "--no-warnings", "--merge-output-format", "mp4", "-o", outTemplate]
+        if let selector = formatSelector, !selector.isEmpty { args += ["-f", selector] }
+        if let ffmpegURL { args += ["--ffmpeg-location", ffmpegURL.deletingLastPathComponent().path] }
+        if let jsRuntime { args += ["--js-runtimes", "\(jsRuntime.kind):\(jsRuntime.url.path)"] }
+        if let cookieFileURL { args += ["--cookies", cookieFileURL.path] }
+        args.append(pageURL)
+        let result = try await runProcess(ytDlpURL, arguments: args, captureErrors: true)
+        guard result.status == 0 else {
+            if !result.outputText.isEmpty { throw VideoPlatformDownloadError.downloadFailed(result.outputText) }
+            return nil
+        }
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        return files.first { $0.lastPathComponent.hasPrefix(stem) && !$0.pathExtension.lowercased().hasPrefix("part") }
+    }
+
+    private struct ProcessResult {
+        let status: Int32
+        let output: Data
+
+        var outputText: String { String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+
+    @concurrent
+    private static func runProcess(
+        _ executable: URL, arguments: [String], captureErrors: Bool = false, timeout: Duration? = nil
+    ) async throws -> ProcessResult {
+        let url = FileManager.default.temporaryDirectory.appending(path: "charkle-video-\(UUID().uuidString).log")
+        guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        defer { try? FileManager.default.removeItem(at: url) }
+        let output = try FileHandle(forUpdating: url)
+        defer { try? output.close() }
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        // A seekable file lets the child finish even when its output exceeds a pipe buffer.
+        process.standardOutput = captureErrors ? FileHandle.nullDevice : output
+        process.standardError = captureErrors ? output : FileHandle.nullDevice
+        try Task.checkCancellation()
+        try process.run()
+        defer { if process.isRunning { process.terminate() } }
+        let deadline = timeout.map { ContinuousClock.now.advanced(by: $0) }
+        while process.isRunning {
+            if let deadline, ContinuousClock.now >= deadline { throw URLError(.timedOut) }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try Task.checkCancellation()
+        if captureErrors {
+            let length = try output.seekToEnd()
+            try output.seek(toOffset: length > 64 * 1024 ? length - 64 * 1024 : 0)
+        } else {
+            try output.seek(toOffset: 0)
+        }
+        let data = try output.readToEnd() ?? Data()
+        return ProcessResult(status: process.terminationStatus, output: data)
+    }
+    #endif
+}

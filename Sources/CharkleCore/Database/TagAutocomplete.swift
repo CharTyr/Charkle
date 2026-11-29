@@ -247,6 +247,10 @@ public enum TagAutocomplete {
         matched.reserveCapacity(min(candidates.count, 32))
 
         for candidate in candidates {
+            if Task.isCancelled {
+                return TagAutocompleteResult(activeToken: parsed.activeToken, committedPrefixTags: parsed.committedPrefixTags,
+                                             alreadyAppliedExactMatch: alreadyApplied, options: [])
+            }
             let primaryScore: Double?
             if let direct = SearchText.fuzzyScore(normalizedQuery: needle, candidate: candidate.name) {
                 primaryScore = direct

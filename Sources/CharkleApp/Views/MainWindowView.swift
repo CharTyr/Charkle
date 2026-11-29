@@ -330,6 +330,7 @@ public struct MainWindowView: View {
                     library: library,
                     moodboards: moodboards,
                     coordinator: coordinator,
+                    syncAndAI: syncAndAI,
                     heroNamespace: heroNamespace,
                     onClose: {
                         withAnimation(CharkleMotion.accessible(CharkleMotion.exitSm, reduced: reduceMotion)) {
@@ -781,6 +782,7 @@ public struct MainWindowView: View {
                     boards: moodboards.boards,
                     activeMoodboardID: coordinator.activeMoodboardID,
                     isQuickLookPresented: coordinator.isModalOverlayPresented || showInboxBatchTriageSheet,
+                    autoPlayVideo: coordinator.autoPlayVideo,
                     loader: library.thumbnailLoader,
                     selectedAssetIDs: Binding(
                         get: { library.selectedAssetIDs },

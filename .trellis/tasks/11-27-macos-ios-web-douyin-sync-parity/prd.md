@@ -1,8 +1,8 @@
 # Cross-Platform Parity Handoff: Douyin `SocialPlatform`, Unknown-Platform Sync Resilience & Safari / Web Alignment
 
 > **Source Task (Windows)**: [`.trellis/tasks/11-27-windows-douyin-favorites-sync/`](../11-27-windows-douyin-favorites-sync/)  
-> **Target Platforms**: macOS (`Sources/`, `Tests/`, `scripts/`), iOS/iPadOS (`ios/`), Web (`web/`)  
-> **Priority**: `P1` · **Status**: `planning` (Handoff — do not edit `windows/` when implementing this task)  
+> **Target Platforms**: macOS (`Sources/`, `Tests/`, `scripts/` — **Completed & Verified on `dev`**, `f71c9f9`), iOS/iPadOS (`ios/` — **Completed & Verified on `dev`**, `f71c9f9`), Web (`web/` — Pending)  
+> **Priority**: `P1` | **Status**: `in_progress` (macOS + iOS + Safari Extension fully landed and verified on `dev`; Web W1 parity pending — do not edit `windows/` when implementing this task)  
 > **Canonical Contracts**: `AGENTS.md`, `DESIGN.md`, `.trellis/spec/cross-platform/index.md`
 
 ---
@@ -100,8 +100,18 @@ This task brings macOS, iOS/iPadOS, Safari Web Extension packaging, and Web to 1
 
 ## 6. Acceptance Criteria
 
-- [ ] **AC-1 (macOS / iOS Lossless Unknown-Platform & Douyin Decode)**: Swift unit tests (`Tests/CharkleTests/`) verify `SocialPlatform.douyin` (`"douyin"`) round-trip AND decoding an unknown future platform (e.g., `"futureApp"`) inside `AssetRichMetadata.socialPost` through `SyncFields.merge` and `DriveSyncEngine` without throwing or rolling back `deviceCursors`.
-- [ ] **AC-2 (macOS / iOS Douyin Parity)**: `douyin:<aweme_id>` canonical dedup, `v.douyin.com` short-link expansion, `prefersZeroDownloadVideoBookmark`, `900×1440` card artwork, Quick Look streaming playback + frame-to-cover + on-demand MP4 save (video) vs 3:4 grid (photo-note) all pass `swift build --build-tests -Xswiftc -warnings-as-errors && swift test --skip-build`.
-- [ ] **AC-3 (Safari Extension Bundle)**: `./scripts/build-safari-extension.sh` copies `page-bridge.js`, `x-bridge-loader.js`, and all `lib/*.js` (including `lib/douyin-parser.js`), passes `node --check` on all classic scripts, and passes strict `/tmp` `codesign --verify --deep --strict` on `CharkleSafariExtension.appex`.
+- [x] **AC-1 (macOS / iOS Lossless Unknown-Platform & Douyin Decode)**: `Tests/CharkleTests/DouyinSyncParityTests.swift` verifies `SocialPlatform.douyin` (`"douyin"`) round-trip AND decoding unknown future platforms via `SocialPlatform.unknown(String)` inside `AssetRichMetadata.socialPost` through `SyncFields.merge` and `DriveSyncEngine` without throwing or rolling back `deviceCursors`.
+- [x] **AC-2 (macOS / iOS Douyin Parity)**: `douyin:<aweme_id>` canonical dedup, `v.douyin.com` short-link expansion (`Sources/CharkleCore/Media/DouyinPostResolver.swift`), `prefersZeroDownloadVideoBookmark`, `900×1440` card artwork (`MediaArtwork.swift`), Quick Look streaming playback + frame-to-cover + on-demand in-place MP4 save (video) vs 3:4 grid (photo-note) all pass `swift build --build-tests -Xswiftc -warnings-as-errors && swift test --skip-build` (345/345 tests across 50 suites).
+- [x] **AC-3 (Safari Extension Bundle)**: `./scripts/build-safari-extension.sh` copies `page-bridge.js`, `x-bridge-loader.js`, and all `lib/*.js` (including `lib/douyin-parser.js`), passes `node --check` on all classic scripts, and passes strict `/tmp` `codesign --verify --deep --strict` on `CharkleSafariExtension.appex`.
 - [ ] **AC-4 (Web Lossless Codec & Dual Runtime)**: `web/packages/shared/tests/swift-codec.test.ts` proves lossless round-trip of `"douyin"`, unknown future `platform` strings, v1.5 video fields, and `webPage`; `cd web && npm run typecheck && npm test && npm run build && npm run cf:typecheck && npm run cf:dry-run` all pass.
-- [ ] **AC-5 (Purity)**: Zero personal paths, secrets, signing cert identities, or forbidden external product/author mentions.
+- [x] **AC-5 (macOS / iOS Purity)**: Zero personal paths, secrets, signing cert identities, or forbidden external product/author mentions.
+
+---
+
+## 7. macOS & iOS 落地确认与实现详情（Verified on `dev`, `f71c9f9` & 2026-11-29 复核）
+
+- **M1 (`SocialPlatform.douyin` + `unknown(String)` 容错)**: 已落地于 `Sources/CharkleCore/Contracts/CoreModels.swift`（新增 `.douyin` 与 `.unknown(String)` 自定义 `Codable` 无损透传、抖音号脱敏展示与安全回退标签），同步经 `DriveSyncEngine` / `SyncFields.merge` 永不因未来新平台枚举值抛出解码错误或回滚游标。
+- **M2 (零下载视频书签解耦)**: `CoreModels.swift` 独立出 `prefersZeroDownloadVideoBookmark`（`.youtube` / `.bilibili` / `.douyin`），与横向 `isVideoPlatform` 解耦，在 `LiveCharkleEngine.swift` / `WebBookmark.swift` 接入。
+- **M3 (解析、CDN Referer、900×1440 竖卡与双端预览)**: 新增 `Sources/CharkleCore/Media/DouyinPostResolver.swift`（支持 `/video/`、`/note/`、`?modal_id=`、`iesdouyin.com`、`v.douyin.com` SSRF 校验跳转、抖音 CDN Referer 与 ISO BMFF `ftyp` 嗅探），更新 `SocialPostResolver.swift`、`VideoPlatformResolver.swift`、`MediaArtwork.swift`、`LocalExtensionBridgeServer.swift`、`ClipboardCollector.swift`、`LibraryStore.swift`、`QuickLookRichViewers.swift`、`InspectorView.swift`、`VirtualizedMasonryView.swift`、`RingGalleryMath.swift` 以及 iOS 端 `ios/CharkleMobile/DesignSystem/MobileTheme.swift`、`Stores/MobileAppStore.swift`、`Views/AssetDetailView.swift`、`Views/MasonryGalleryView.swift`、`ShareExtension/ShareViewController.swift`。并在 `11-28` 视频工作台对齐中进一步接入了抖音 Keychain 登录与原位视频缓存释放。
+- **M4 (Safari 扩展打包对齐)**: `scripts/build-safari-extension.sh` 已补齐 `page-bridge.js`、`x-bridge-loader.js` 与全部 `lib/*.js`（含 `lib/douyin-parser.js`）拷贝与 `node --check` 校验，并通过 `/tmp` 严格 `codesign --verify --deep --strict`。
+- **测试覆盖**: `Tests/CharkleTests/DouyinSyncParityTests.swift` 全部通过（归入 `swift test --skip-build` 345/345 全绿）。Web 侧 `W1`（`web/`）仍待后续 Web 专项落地。
