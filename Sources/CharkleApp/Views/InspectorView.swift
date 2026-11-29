@@ -188,6 +188,7 @@ public struct InspectorView: View {
                 options: InspectorDetailTab.allCases,
                 size: .regular,
                 fullWidth: true,
+                tooltipGroup: "inspector-tabs",
                 title: { tab in
                     switch tab {
                     case .info: "信息"
@@ -201,8 +202,8 @@ public struct InspectorView: View {
                 },
                 helpText: { tab in
                     switch tab {
-                    case .info: "查看素材详情与元数据"
-                    case .similar: "查看视觉或色彩相近的素材"
+                    case .info: "素材信息"
+                    case .similar: "相似素材"
                     }
                 }
             )
@@ -306,13 +307,9 @@ public struct InspectorView: View {
                 } else if library.similarAssets.isEmpty {
                     VStack(spacing: 10) {
                         CharkleEmptyStateVignette(.noFilterResults, compact: true)
-                        Text("暂无视觉或色彩相近的素材")
+                        Text("暂无相似素材")
                             .font(CharkleTheme.text(.caption, weight: .medium))
                             .foregroundStyle(.secondary)
-                        Text("导入更多素材或等待本地视觉特征索引完成后，这里会自动呈现同风格相似项目。")
-                            .font(CharkleTheme.text(.caption))
-                            .foregroundStyle(.tertiary)
-                            .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 36)
@@ -349,7 +346,13 @@ public struct InspectorView: View {
                             .onDrag {
                                 NSItemProvider(object: CharkleDragIdentifiers.encode(assetIDs: [scored.asset.id]) as NSString)
                             }
-                            .help(scored.matchReasons.isEmpty ? scored.asset.title : "\(scored.asset.title)（\(scored.matchReasons.joined(separator: " / "))）")
+                            .charkleTooltip(
+                                scored.matchReasons.isEmpty
+                                    ? scored.asset.title
+                                    : "\(scored.asset.title)（\(scored.matchReasons.joined(separator: " / "))）",
+                                group: "inspector-similar",
+                                edge: .leading
+                            )
                         }
                     }
                 }
@@ -479,9 +482,9 @@ public struct InspectorView: View {
                         withAnimation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion)) {
                             coordinator.resetInspectorSectionOrder()
                         }
-                        coordinator.showToast("已恢复信息栏默认排序", icon: "arrow.counterclockwise")
+                        coordinator.showToast("已恢复默认排序", icon: "arrow.counterclockwise")
                     } label: {
-                        Label("恢复信息栏默认排序", systemImage: "arrow.counterclockwise")
+                        Label("恢复默认排序", systemImage: "arrow.counterclockwise")
                     }
                     .buttonStyle(.charkle(.subtle, size: .xs))
                     .frame(maxWidth: .infinity)
@@ -580,48 +583,53 @@ public struct InspectorView: View {
         visibleSections: [InspectorInfoSection],
         showsTopDivider: Bool
     ) -> some View {
-        CharkleInspectorSection(
-            "预览",
+        let hideRedundantThumbnail = isQuickLookHosted || coordinator.galleryLayoutMode == .galleryFilmstrip
+        return CharkleInspectorSection(
+            "",
             systemImage: nil,
             showsTopDivider: showsTopDivider,
             isReorderHighlighted: isSectionHighlighted(.previewIdentity),
             reorderActions: reorderActions(for: .previewIdentity, visibleSections: visibleSections)
         ) {
             VStack(alignment: .leading, spacing: 10) {
-                let naturalRatio = max(0.35, min(3.2, CGFloat(asset.aspectRatio)))
-                let previewContentWidth = max(160, panelWidth - 44)
-                let fittedHeight = min(264, max(104, (previewContentWidth / naturalRatio).rounded()))
-                let fittedWidth = min(previewContentWidth, (fittedHeight * naturalRatio).rounded())
-                let previewShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+                if !hideRedundantThumbnail {
+                    let naturalRatio = max(0.35, min(3.2, CGFloat(asset.aspectRatio)))
+                    let previewContentWidth = max(160, panelWidth - 44)
+                    let fittedHeight = min(264, max(104, (previewContentWidth / naturalRatio).rounded()))
+                    let fittedWidth = min(previewContentWidth, (fittedHeight * naturalRatio).rounded())
+                    let previewShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
 
-                AssetThumbnailSurface(
-                    asset: asset,
-                    loader: library.thumbnailLoader,
-                    tier: .preview1400,
-                    cornerRadius: CharkleTheme.Radius.chip,
-                    contentMode: .fit
-                )
-                .frame(width: fittedWidth, height: fittedHeight)
-                .overlay(
-                    previewShape.strokeBorder(
-                        Color.primary.opacity(0.08),
-                        lineWidth: CharkleTheme.hairlineWidth
+                    AssetThumbnailSurface(
+                        asset: asset,
+                        loader: library.thumbnailLoader,
+                        tier: .preview1400,
+                        cornerRadius: CharkleTheme.Radius.chip,
+                        contentMode: .fit
                     )
-                )
-                .shadow(
-                    color: .black.opacity(colorScheme == .dark ? 0.30 : 0.09),
-                    radius: 7,
-                    y: 2.5
-                )
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if !isQuickLookHosted {
+                    .frame(width: fittedWidth, height: fittedHeight)
+                    .overlay(
+                        previewShape.strokeBorder(
+                            Color.primary.opacity(0.08),
+                            lineWidth: CharkleTheme.hairlineWidth
+                        )
+                    )
+                    .shadow(
+                        color: .black.opacity(colorScheme == .dark ? 0.30 : 0.09),
+                        radius: 7,
+                        y: 2.5
+                    )
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
                         onOpenQuickLook(asset)
                     }
+                    .charkleTooltip(
+                        asset.isExternalWebLink ? "在浏览器中打开" : "快速预览",
+                        group: "inspector-preview",
+                        edge: .bottom
+                    )
                 }
-                .help(isQuickLookHosted ? asset.title : (asset.isExternalWebLink ? "点击在默认浏览器中打开" : "点击打开全屏预览"))
 
                 VStack(alignment: .leading, spacing: 8) {
                     let titleShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
@@ -678,7 +686,7 @@ public struct InspectorView: View {
                                 Task {
                                     await library.togglePinOffline(ids: [asset.id], pinned: nextPinned)
                                     coordinator.showToast(
-                                        nextPinned ? "已设为始终保留在本地" : "已取消始终保留，将按需管理空间",
+                                        nextPinned ? "已保留在本地" : "已取消本地保留",
                                         icon: nextPinned ? "arrow.down.circle.fill" : "icloud"
                                     )
                                 }
@@ -699,7 +707,11 @@ public struct InspectorView: View {
                                 )
                             }
                             .buttonStyle(CharkleTactileButtonStyle())
-                            .help(asset.pinnedOffline ? "已始终保留在本机，离线可用；点击取消" : "始终将原文件保留在本机，不会被缓存自动清理")
+                            .charkleTooltip(
+                                asset.pinnedOffline ? "取消本地保留" : "保留在本地",
+                                group: "inspector-preview",
+                                edge: .top
+                            )
                         }
                     }
                 }
@@ -775,7 +787,11 @@ public struct InspectorView: View {
                         .menuStyle(.button)
                         .buttonStyle(CharkleButtonStyle(.standard, size: .sm, fullWidth: true))
                         .menuIndicator(.hidden)
-                        .help(asset.folderID.map { "当前所在：\(library.folderDisplayPath(for: $0))" } ?? "当前所在：收件箱")
+                        .charkleTooltip(
+                            asset.folderID.map { library.folderDisplayPath(for: $0) } ?? "收件箱",
+                            group: "inspector-organize",
+                            edge: .top
+                        )
 
                         Menu {
                             ForEach(moodboards.boards) { board in
@@ -787,7 +803,7 @@ public struct InspectorView: View {
                                 }
                             }
                             Divider()
-                            Button("以此素材新建情绪板…") {
+                            Button("新建情绪板…") {
                                 library.selectedAssetIDs = [asset.id]
                                 if isQuickLookHosted {
                                     onRequestCloseQuickLook?()
@@ -811,10 +827,12 @@ public struct InspectorView: View {
                                 }
                             }
                         } label: {
-                            Label("访达", systemImage: "folder")
-                                .lineLimit(1)
+                            Image(systemName: "folder")
+                                .font(.system(size: 13, weight: .medium))
                         }
-                        .buttonStyle(.charkle(.subtle, size: .xs, fullWidth: true))
+                        .buttonStyle(InspectorQuickActionButtonStyle(isDestructive: false))
+                        .accessibilityLabel("在访达中显示")
+                        .charkleTooltip("在访达中显示", group: "inspector-quick-actions", edge: .top)
 
                         Button {
                             Task {
@@ -822,21 +840,25 @@ public struct InspectorView: View {
                                 coordinator.showToast("已拷贝到剪贴板", icon: "doc.on.doc")
                             }
                         } label: {
-                            Label("拷贝", systemImage: "doc.on.doc")
-                                .lineLimit(1)
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 13, weight: .medium))
                         }
-                        .buttonStyle(.charkle(.subtle, size: .xs, fullWidth: true))
+                        .buttonStyle(InspectorQuickActionButtonStyle(isDestructive: false))
+                        .accessibilityLabel("拷贝")
+                        .charkleTooltip("拷贝", shortcut: "⌘C", group: "inspector-quick-actions", edge: .top)
 
                         Button {
                             Task {
                                 _ = await library.cutAssets([asset.id])
-                                coordinator.showToast("已剪切，前往目标文件夹按 ⌘V 移动", icon: "scissors")
+                                coordinator.showToast("已剪切", icon: "scissors")
                             }
                         } label: {
-                            Label("剪切", systemImage: "scissors")
-                                .lineLimit(1)
+                            Image(systemName: "scissors")
+                                .font(.system(size: 13, weight: .medium))
                         }
-                        .buttonStyle(.charkle(.subtle, size: .xs, fullWidth: true))
+                        .buttonStyle(InspectorQuickActionButtonStyle(isDestructive: false))
+                        .accessibilityLabel("剪切")
+                        .charkleTooltip("剪切", shortcut: "⌘X", group: "inspector-quick-actions", edge: .top)
 
                         Button(role: .destructive) {
                             let id = asset.id
@@ -885,11 +907,12 @@ public struct InspectorView: View {
                                 )
                             }
                         } label: {
-                            Label("删除", systemImage: "trash")
-                                .lineLimit(1)
+                            Image(systemName: "trash")
+                                .font(.system(size: 13, weight: .medium))
                         }
-                        .buttonStyle(.charkle(.subtle, size: .xs, fullWidth: true))
-                        .help("移至废纸篓 (Delete)")
+                        .buttonStyle(InspectorQuickActionButtonStyle(isDestructive: true))
+                        .accessibilityLabel("移至废纸篓")
+                        .charkleTooltip("移至废纸篓", shortcut: "⌫", group: "inspector-quick-actions", edge: .top)
                     }
                     .padding(2)
                     .background(CharkleTheme.inspectorFieldSurface(for: colorScheme), in: row2ContainerShape)
@@ -947,7 +970,7 @@ public struct InspectorView: View {
                                         .foregroundStyle(accentColor)
                                 }
                                 .buttonStyle(.plain)
-                                .help("先自动锁定画面主体再提取去背景色板")
+                                .charkleTooltip("提取主体色板", group: "inspector-colors-tags", edge: .top)
                             }
                         }
 
@@ -991,7 +1014,7 @@ public struct InspectorView: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(isRetaggingThis)
-                            .help("重新生成建议标签（保留已添加标签）")
+                            .charkleTooltip("重新生成建议标签", group: "inspector-colors-tags", edge: .top)
                         }
                     }
 
@@ -1020,11 +1043,17 @@ public struct InspectorView: View {
                         }
                     }
 
-                    inspectorTextField(placeholder: "添加标签，回车确认…", text: $newTagInput, systemImage: "number") {
-                        let val = newTagInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        newTagInput = ""
-                        guard !val.isEmpty else { return }
-                        Task { await library.addTags([val], to: [asset.id]) }
+                    CharkleTagAutocompleteField(
+                        placeholder: "添加标签…",
+                        text: $newTagInput,
+                        libraryTags: library.tagCounts,
+                        recentTagNames: library.recentTagNames,
+                        tagUsageFrequency: library.tagUsageFrequencies,
+                        suggestedAssetTags: asset.suggestedTags,
+                        excludedTags: asset.tags,
+                        resetID: asset.id
+                    ) { tags in
+                        Task { await library.addTags(tags, to: [asset.id]) }
                     }
 
                     if !asset.suggestedTags.isEmpty {
@@ -1076,7 +1105,7 @@ public struct InspectorView: View {
                                             Task { await library.dismissSuggestedTag(tag, for: asset.id) }
                                         }
                                     }
-                                    .help("点击采纳标签，右键可忽略此建议")
+                                    .charkleTooltip("点击采纳，右键忽略", group: "inspector-suggested-tags", edge: .top)
                                 }
                             }
                         }
@@ -1104,7 +1133,7 @@ public struct InspectorView: View {
             VStack(alignment: .leading, spacing: 9) {
                 ZStack(alignment: .topLeading) {
                     if notesDraft.isEmpty {
-                        Text("添加备注或来源说明…")
+                        Text("添加备注…")
                             .font(CharkleTheme.text(.caption))
                             .foregroundStyle(.tertiary)
                             .padding(.horizontal, 10)
@@ -1233,7 +1262,7 @@ public struct InspectorView: View {
                     }
                 }
                 CharkleSpecRow("添加时间", value: Self.mediaTimestampFormatter.string(from: asset.createdAt))
-                CharkleSpecRow("原文件状态", value: asset.isLocalOriginalCached ? "已缓存本地" : "云端按需拉取")
+                CharkleSpecRow("原文件", value: asset.isLocalOriginalCached ? "已缓存" : "云端")
 
                 if let urlStr = asset.sourceURL, let url = URL(string: urlStr) {
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -1253,17 +1282,17 @@ public struct InspectorView: View {
                                 library.markAssetOpened(asset.id)
                                 NSWorkspace.shared.open(url)
                             } label: {
-                                Label("默认浏览器打开", systemImage: "safari")
+                                Label("浏览器打开", systemImage: "safari")
                             }
                             .buttonStyle(.charkle(.accent, size: .xs, fullWidth: true))
 
                             Button {
-                                coordinator.showToast("正在刷新网页缩略图…", icon: "arrow.clockwise")
+                                coordinator.showToast("正在刷新缩略图…", icon: "arrow.clockwise")
                                 Task {
                                     if await library.refreshRichAsset(asset.id) != nil {
-                                        coordinator.showToast("已刷新网页缩略图", icon: "checkmark.circle.fill", tone: .success)
+                                        coordinator.showToast("已刷新缩略图", icon: "checkmark.circle.fill", tone: .success)
                                     } else {
-                                        coordinator.showToast("网页缩略图刷新失败", icon: "exclamationmark.triangle", tone: .warning)
+                                        coordinator.showToast("缩略图刷新失败", icon: "exclamationmark.triangle", tone: .warning)
                                     }
                                 }
                             } label: {
@@ -1271,7 +1300,8 @@ public struct InspectorView: View {
                                     .font(.system(size: 11, weight: .semibold))
                             }
                             .buttonStyle(.charkle(.standard, size: .icon, iconDimension: 24))
-                            .help("重新抓取网页标题与缩略图")
+                            .accessibilityLabel("刷新缩略图")
+                            .charkleTooltip("刷新缩略图", group: "inspector-media-specs", edge: .top)
                         }
                         .padding(.top, 6)
                     }
@@ -1305,7 +1335,7 @@ public struct InspectorView: View {
                 Button {
                     onOpenQuickLook(asset)
                 } label: {
-                    Label("阅读完整 README", systemImage: "doc.richtext")
+                    Label("阅读 README", systemImage: "doc.richtext")
                 }
                 .buttonStyle(.charkle(.standard, size: .sm, fullWidth: true))
             }
@@ -1356,25 +1386,18 @@ public struct InspectorView: View {
                     .background(CharkleTheme.inspectorFieldSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
                 }
 
-                Text(
-                    post.isZeroDownloadVideoBookmark
-                        ? "默认仅保存封面、链接与摘要；点击下方按钮即可按需下载视频并存为独立素材。"
-                        : "可将帖子里的图片或视频单独存为素材，并自动保留原作者、正文与链接。"
-                )
-                    .font(CharkleTheme.text(.caption))
-                    .foregroundStyle(.secondary)
                 if attachments.count > 1 && !post.isZeroDownloadVideoBookmark {
                     Button {
                         Task {
                             let extracted = await library.extractAllMediaFromSocialPost(postAsset: asset)
                             if !extracted.isEmpty {
-                                coordinator.showToast("已全部提取 \(extracted.count) 项媒体为独立素材", icon: "square.and.arrow.down.on.square")
+                                coordinator.showToast("已提取 \(extracted.count) 项媒体", icon: "square.and.arrow.down.on.square")
                             } else if let err = library.lastError {
                                 coordinator.showToast(err, icon: "exclamationmark.triangle", tone: .warning)
                             }
                         }
                     } label: {
-                        Label("全部提取为独立素材（\(attachments.count) 项）", systemImage: "square.and.arrow.down.on.square")
+                        Label("全部提取 (\(attachments.count))", systemImage: "square.and.arrow.down.on.square")
                     }
                     .buttonStyle(.charkle(.accent, size: .sm, fullWidth: true))
                 }
@@ -1387,7 +1410,7 @@ public struct InspectorView: View {
                                 attachment: attachment,
                                 index: idx
                             ) {
-                                coordinator.showToast("已保存「\(extracted.title)」为独立素材", icon: isVideoLike ? "film" : "photo.badge.plus")
+                                coordinator.showToast("已保存「\(extracted.title)」", icon: isVideoLike ? "film" : "photo.badge.plus")
                             } else if let err = library.lastError {
                                 coordinator.showToast(err, icon: "exclamationmark.triangle", tone: .warning)
                             }
@@ -1395,8 +1418,8 @@ public struct InspectorView: View {
                     } label: {
                         Label(
                             post.isZeroDownloadVideoBookmark
-                                ? "保存视频为独立素材"
-                                : "提取第 \(idx + 1) 个\(attachment.kind.localizedLabel)为独立素材",
+                                ? "保存视频"
+                                : "提取\(attachment.kind.localizedLabel) \(idx + 1)",
                             systemImage: isVideoLike ? "film" : "photo.badge.plus"
                         )
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1438,13 +1461,13 @@ public struct InspectorView: View {
                         Task {
                             let extracted = await library.extractAllMediaFromLinkAsset(asset)
                             if !extracted.isEmpty {
-                                coordinator.showToast("已从网页提取 \(extracted.count) 项独立素材", icon: "square.and.arrow.down.on.square")
+                                coordinator.showToast("已提取 \(extracted.count) 项媒体", icon: "square.and.arrow.down.on.square")
                             } else if let err = library.lastError {
                                 coordinator.showToast(err, icon: "exclamationmark.triangle", tone: .warning)
                             }
                         }
                     } label: {
-                        Label("全部提取网页媒体（\(attachments.count) 项）", systemImage: "square.and.arrow.down.on.square")
+                        Label("全部提取 (\(attachments.count))", systemImage: "square.and.arrow.down.on.square")
                     }
                     .buttonStyle(.charkle(.accent, size: .sm, fullWidth: true))
                 }
@@ -1458,14 +1481,14 @@ public struct InspectorView: View {
                                 attachment: attachment,
                                 index: idx
                             ) {
-                                coordinator.showToast("已保存「\(extracted.title)」为独立素材", icon: isVideoLike ? "film" : "photo.badge.plus")
+                                coordinator.showToast("已保存「\(extracted.title)」", icon: isVideoLike ? "film" : "photo.badge.plus")
                             } else if let err = library.lastError {
                                 coordinator.showToast(err, icon: "exclamationmark.triangle", tone: .warning)
                             }
                         }
                     } label: {
                         Label(
-                            isVideoLike ? "保存网页视频为独立素材" : "提取网页第 \(idx + 1) 张图片为独立素材",
+                            isVideoLike ? "保存视频" : "提取图片 \(idx + 1)",
                             systemImage: isVideoLike ? "film" : "photo.badge.plus"
                         )
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1630,9 +1653,9 @@ public struct InspectorView: View {
 
                 if let raw = aiGen.rawParameters, !raw.isEmpty {
                     Button {
-                        copyInspectorText(raw, toast: "已复制完整生图参数")
+                        copyInspectorText(raw, toast: "已复制完整参数")
                     } label: {
-                        Label("复制完整生图参数", systemImage: "square.on.square")
+                        Label("复制完整参数", systemImage: "square.on.square")
                     }
                     .buttonStyle(.charkle(.standard, size: .xs, fullWidth: true))
                 }
@@ -1719,7 +1742,7 @@ public struct InspectorView: View {
                                             .monospacedDigit()
                                     }
                                 }
-                                .help("在 Apple 地图中查看拍摄位置")
+                                .charkleTooltip("在地图中查看", group: "inspector-exif", edge: .top)
                             } else {
                                 Text(coordText)
                                     .font(CharkleTheme.text(.caption, design: .monospaced))
@@ -1752,14 +1775,9 @@ public struct InspectorView: View {
             VStack(alignment: .leading, spacing: 0) {
                 // Section 1: Selection Overview + Primary Action
                 VStack(alignment: .leading, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("已选中 \(ids.count) 项素材")
-                            .font(CharkleTheme.text(.headline, weight: .semibold))
-                            .monospacedDigit()
-                        Text(isTrashSelection ? "这些素材当前位于废纸篓，可恢复到原位置或彻底删除" : "批量归档、添加标签或加入情绪板")
-                            .font(CharkleTheme.text(.caption))
-                            .foregroundStyle(.secondary)
-                    }
+                    Text("已选 \(ids.count) 项")
+                        .font(CharkleTheme.text(.headline, weight: .semibold))
+                        .monospacedDigit()
 
                     if isTrashSelection {
                         VStack(spacing: 7) {
@@ -1769,14 +1787,14 @@ public struct InspectorView: View {
                                     coordinator.showToast("已将 \(ids.count) 项放回原处", icon: "arrow.uturn.backward")
                                 }
                             } label: {
-                                Label("全部放回原处", systemImage: "arrow.uturn.backward")
+                                Label("全部放回", systemImage: "arrow.uturn.backward")
                             }
                             .buttonStyle(.charkle(.accent, size: .sm, fullWidth: true))
 
                             Button(role: .destructive) {
                                 pendingPermanentDeleteIDs = ids
                             } label: {
-                                Label("彻底删除所选 \(ids.count) 项", systemImage: "trash.slash")
+                                Label("彻底删除 (\(ids.count))", systemImage: "trash.slash")
                             }
                             .buttonStyle(.charkle(.destructive, size: .sm, fullWidth: true))
                         }
@@ -1790,7 +1808,7 @@ public struct InspectorView: View {
                                     }
                                 }
                             } label: {
-                                Label("从所选生成情绪板", systemImage: "sparkles.rectangle.stack")
+                                Label("新建情绪板", systemImage: "sparkles.rectangle.stack")
                             }
                             .buttonStyle(.charkle(.accent, size: .sm, fullWidth: true))
 
@@ -1803,7 +1821,7 @@ public struct InspectorView: View {
                                     }
                                 }
                             } label: {
-                                Label("合并版本（\(ids.count) 项）", systemImage: "square.stack.3d.up")
+                                Label("合并版本 (\(ids.count))", systemImage: "square.stack.3d.up")
                             }
                             .buttonStyle(.charkle(.standard, size: .sm, fullWidth: true))
                         }
@@ -1830,7 +1848,7 @@ public struct InspectorView: View {
                                     }
                                 } label: {
                                     inspectorStandardMenuLabel(
-                                        title: "选择目标文件夹…",
+                                        title: "选择文件夹…",
                                         systemImage: "folder",
                                         showsChevron: true
                                     )
@@ -1843,16 +1861,24 @@ public struct InspectorView: View {
                             CharkleHairlineDivider()
 
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("批量添加标签")
+                                let batchTagContext = TagAutocomplete.batchContext(for: selectedAssets)
+                                Text("添加标签")
                                     .font(CharkleTheme.text(.caption, weight: .medium))
                                     .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
-                                inspectorTextField(placeholder: "输入标签回车批量添加…", text: $batchTagInput, systemImage: "number") {
-                                    let val = batchTagInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    batchTagInput = ""
-                                    guard !val.isEmpty else { return }
+                                CharkleTagAutocompleteField(
+                                    placeholder: "添加标签…",
+                                    text: $batchTagInput,
+                                    libraryTags: library.tagCounts,
+                                    recentTagNames: library.recentTagNames,
+                                    tagUsageFrequency: library.tagUsageFrequencies,
+                                    suggestedAssetTags: batchTagContext.suggestedTags,
+                                    excludedTags: batchTagContext.excludedTags,
+                                    resetID: ids
+                                ) { tags in
+                                    let label = tags.map { "#\($0)" }.joined(separator: " ")
                                     Task {
-                                        await library.addTags([val], to: ids)
-                                        coordinator.showToast("已为 \(ids.count) 项添加标签 #\(val)")
+                                        await library.addTags(tags, to: ids)
+                                        coordinator.showToast("已为 \(ids.count) 项添加标签 \(label)")
                                     }
                                 }
                             }
@@ -1884,20 +1910,20 @@ public struct InspectorView: View {
                                     Button {
                                         runInspectorRetagging(for: ids)
                                     } label: {
-                                        Label("AI 批量重新打标（\(ids.count) 项）", systemImage: "sparkles")
+                                        Label("AI 重新打标 (\(ids.count))", systemImage: "sparkles")
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                     }
                                     .buttonStyle(.charkle(.standard, size: .sm, fullWidth: true))
-                                    .help("按当前语言格式重新生成建议标签并优先合并已有标签（保留已采纳标签）")
+                                    .charkleTooltip("重新生成建议标签", group: "inspector-batch", edge: .top)
                                 }
 
                                 let assetsWithSuggestions = selectedAssets.filter { !$0.suggestedTags.isEmpty }
                                 if !assetsWithSuggestions.isEmpty {
                                     HStack(spacing: 6) {
-                                        Button("采纳全部建议（\(assetsWithSuggestions.count) 项）") {
+                                        Button("全部采纳 (\(assetsWithSuggestions.count))") {
                                             Task {
                                                 await library.acceptAllSuggestedTags(for: ids)
-                                                coordinator.showToast("已批量采纳 AI 建议标签", icon: "checkmark.circle")
+                                                coordinator.showToast("已采纳全部建议标签", icon: "checkmark.circle")
                                             }
                                         }
                                         .font(CharkleTheme.text(.caption, weight: .medium))
@@ -1909,7 +1935,7 @@ public struct InspectorView: View {
                                         Button("清空建议") {
                                             Task {
                                                 await library.clearSuggestedTags(for: ids)
-                                                coordinator.showToast("已清空所选素材的未采纳建议标签", icon: "xmark.circle")
+                                                coordinator.showToast("已清空建议标签", icon: "xmark.circle")
                                             }
                                         }
                                         .font(CharkleTheme.text(.caption, weight: .medium))
@@ -1923,11 +1949,11 @@ public struct InspectorView: View {
 
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
-                                    Text("批量评分")
+                                    Text("评分")
                                         .font(CharkleTheme.text(.caption, weight: .medium))
                                         .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                                     Spacer()
-                                    Button("清除评分") {
+                                    Button("清除") {
                                         Task { await library.setRating(0, for: ids) }
                                     }
                                     .font(CharkleTheme.text(.caption))
@@ -1959,13 +1985,13 @@ public struct InspectorView: View {
                                 Task {
                                     await library.togglePinOffline(ids: ids, pinned: nextPinned)
                                     coordinator.showToast(
-                                        nextPinned ? "已将 \(ids.count) 项设为始终保留在本地" : "已取消 \(ids.count) 项的始终保留",
+                                        nextPinned ? "已将 \(ids.count) 项保留在本地" : "已取消 \(ids.count) 项本地保留",
                                         icon: nextPinned ? "arrow.down.circle.fill" : "icloud"
                                     )
                                 }
                             } label: {
                                 Label(
-                                    allKeptLocally ? "取消全部保留在本地" : "全部始终保留在本地",
+                                    allKeptLocally ? "取消本地保留" : "保留在本地",
                                     systemImage: allKeptLocally ? "icloud" : "arrow.down.circle"
                                 )
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2029,7 +2055,7 @@ public struct InspectorView: View {
                                 .strokeBorder(isBoardTitleFocused ? accentBorder : Color.clear, lineWidth: 1)
                         )
 
-                    TextField("补充创作 Brief 或氛围备注…", text: $boardSubtitleDraft)
+                    TextField("补充创作备注…", text: $boardSubtitleDraft)
                         .textFieldStyle(.plain)
                         .font(CharkleTheme.text(.caption))
                         .foregroundStyle(.secondary)
@@ -2068,33 +2094,37 @@ public struct InspectorView: View {
                         }
                         .buttonStyle(CharkleTactileButtonStyle())
 
-                        Button {
-                            let nextPinned = !board.pinnedOffline
-                            Task {
-                                await moodboards.togglePinnedOffline(id: board.id)
-                                coordinator.showToast(
-                                    nextPinned ? "整板素材将始终保留在本地" : "已取消整板始终保留在本地",
-                                    icon: nextPinned ? "arrow.down.circle.fill" : "icloud"
+                            Button {
+                                let nextPinned = !board.pinnedOffline
+                                Task {
+                                    await moodboards.togglePinnedOffline(id: board.id)
+                                    coordinator.showToast(
+                                        nextPinned ? "已保留整板在本地" : "已取消整板本地保留",
+                                        icon: nextPinned ? "arrow.down.circle.fill" : "icloud"
+                                    )
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.down.circle")
+                                        .symbolVariant(board.pinnedOffline ? .fill : .none)
+                                        .font(.system(size: 11))
+                                    Text(board.pinnedOffline ? "已保留本地" : "保留本地")
+                                        .font(CharkleTheme.text(.caption, weight: .medium))
+                                }
+                                .foregroundStyle(board.pinnedOffline ? accentColor : CharkleTheme.secondaryInk(for: colorScheme))
+                                .padding(.horizontal, 8)
+                                .frame(height: 24)
+                                .background(
+                                    board.pinnedOffline ? accentSoft : CharkleTheme.inspectorFieldSurface(for: colorScheme),
+                                    in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
                                 )
                             }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "arrow.down.circle")
-                                    .symbolVariant(board.pinnedOffline ? .fill : .none)
-                                    .font(.system(size: 11))
-                                Text(board.pinnedOffline ? "已保留本地" : "始终保留本地")
-                                    .font(CharkleTheme.text(.caption, weight: .medium))
-                            }
-                            .foregroundStyle(board.pinnedOffline ? accentColor : CharkleTheme.secondaryInk(for: colorScheme))
-                            .padding(.horizontal, 8)
-                            .frame(height: 24)
-                            .background(
-                                board.pinnedOffline ? accentSoft : CharkleTheme.inspectorFieldSurface(for: colorScheme),
-                                in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+                            .buttonStyle(CharkleTactileButtonStyle())
+                            .charkleTooltip(
+                                board.pinnedOffline ? "取消整板本地保留" : "保留整板在本地",
+                                group: "inspector-board-header",
+                                edge: .bottom
                             )
-                        }
-                        .buttonStyle(CharkleTactileButtonStyle())
-                        .help(board.pinnedOffline ? "整板素材已始终保留在本机，离线可用" : "始终将此情绪板引用的素材保留在本机")
                     }
                 }
                 .padding(.horizontal, 16)
@@ -2129,7 +2159,7 @@ public struct InspectorView: View {
                                 Image(systemName: "arrow.triangle.2.circlepath")
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(accentColor)
-                                Text("点击下方任意候选图即可原地替换选中卡片")
+                                Text("点击候选图替换选中卡片")
                                     .font(CharkleTheme.text(.caption, weight: .medium))
                                     .foregroundStyle(.primary.opacity(0.86))
                             }
@@ -2149,7 +2179,7 @@ public struct InspectorView: View {
                         }
 
                         if moodboards.candidatePool.isEmpty {
-                            Text("暂无更多候选图，可从下方直接检索素材库添加。")
+                            Text("暂无候选图")
                                 .font(CharkleTheme.text(.caption))
                                 .foregroundStyle(.tertiary)
                         } else {
@@ -2192,11 +2222,7 @@ public struct InspectorView: View {
                                         .frame(width: 96, height: 74)
                                         .clipShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
                                     }
-                                    .help(
-                                        candidate.matchReasons.isEmpty
-                                            ? "\(candidate.asset.title)（点击加入或直接拖入画布）"
-                                            : "\(candidate.asset.title)（\(candidate.matchReasons.joined(separator: " / "))，点击加入或直接拖入画布）"
-                                    )
+                                    .charkleTooltip(candidate.asset.title, group: "inspector-board-candidates", edge: .leading)
                                 }
                             }
                         }
@@ -2220,10 +2246,10 @@ public struct InspectorView: View {
                         .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("重新分析板内素材并更新色板")
+                    .charkleTooltip("重新提取色板", group: "inspector-board-palette", edge: .top)
                 } content: {
                     if board.extractedPalette.isEmpty {
-                        Text("加入素材后将自动提取全板色板。")
+                        Text("暂无色板")
                             .font(CharkleTheme.text(.caption))
                             .foregroundStyle(.tertiary)
                     } else {
@@ -2238,7 +2264,7 @@ public struct InspectorView: View {
                 // Section 5: Quick Add from Library Search
                 CharkleInspectorSection("添加素材", systemImage: nil, showsTopDivider: true) {
                     VStack(alignment: .leading, spacing: 8) {
-                        inspectorTextField(placeholder: "搜索标题、标签或域名…", text: $quickAddQuery, systemImage: "magnifyingglass")
+                        inspectorTextField(placeholder: "搜索素材…", text: $quickAddQuery, systemImage: "magnifyingglass")
 
                         if !quickAddResults.isEmpty {
                             LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
@@ -2275,11 +2301,11 @@ public struct InspectorView: View {
                                         .frame(width: 84, height: 64)
                                         .clipShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous))
                                     }
-                                    .help("点击加入或拖入画布：\(asset.title)")
+                                    .charkleTooltip(asset.title, group: "inspector-board-quickadd", edge: .leading)
                                 }
                             }
                         } else if !quickAddQuery.isEmpty {
-                            Text("未找到匹配的素材")
+                            Text("无匹配素材")
                                 .font(CharkleTheme.text(.caption))
                                 .foregroundStyle(.tertiary)
                         }
@@ -2300,16 +2326,16 @@ public struct InspectorView: View {
                         .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("查看 Figma / FigJam 本地插件安装说明")
+                    .charkleTooltip("Figma 插件说明", group: "inspector-board-export", edge: .top)
                 } content: {
                     VStack(spacing: 7) {
                         Button(action: onExportFigmaBundle) {
-                            Label("导出到 Figma / FigJam（可编辑图层）", systemImage: "square.stack.3d.up")
+                            Label("导出到 Figma / FigJam", systemImage: "square.stack.3d.up")
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .buttonStyle(.charkle(.accent, size: .sm, fullWidth: true))
-                        .help("导出 .charkleboard 离线迁移包，在 Figma / FigJam 中导入为独立可编辑图片、便签、连线和色卡")
+                        .charkleTooltip("导出 .charkleboard 文件", group: "inspector-board-export", edge: .top)
 
                         HStack(spacing: 6) {
                             Button(action: onOpenInPureRef) {
@@ -2317,18 +2343,18 @@ public struct InspectorView: View {
                                     .lineLimit(1)
                             }
                             .buttonStyle(.charkle(.standard, size: .xs, fullWidth: true))
-                            .help("保留当前画布排版与便签，直接生成 .pur 并在 PureRef 中打开")
+                            .charkleTooltip("在 PureRef 中打开", group: "inspector-board-export", edge: .top)
 
                             Button(action: onExportPureRef) {
                                 Label("导出 .pur", systemImage: "square.grid.2x2")
                                     .lineLimit(1)
                             }
                             .buttonStyle(.charkle(.standard, size: .xs, fullWidth: true))
-                            .help("导出标准 PureRef (.pur) 场景文件，保留图片位置、缩放、旋转、裁切与便签")
+                            .charkleTooltip("导出 .pur 文件", group: "inspector-board-export", edge: .top)
                         }
 
                         Button(action: onCopyBoardImage) {
-                            Label("复制 2× 高清图（直接 ⌘V 粘贴）", systemImage: "doc.on.clipboard")
+                            Label("复制 2× 高清图", systemImage: "doc.on.clipboard")
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .buttonStyle(.charkle(.standard, size: .sm, fullWidth: true))
@@ -2418,12 +2444,12 @@ public struct InspectorView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("撤销上一步（⌘Z）")
+                .charkleTooltip("撤销", shortcut: "⌘Z", group: "inspector-board-curator", edge: .top)
             }
         } content: {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
-                    TextField("输入指令微调当前情绪板…", text: $boardRefinementDraft)
+                    TextField("输入编排指令…", text: $boardRefinementDraft)
                         .textFieldStyle(.plain)
                         .font(CharkleTheme.text(.caption))
                         .focused($isBoardRefinementFocused)
@@ -2456,7 +2482,8 @@ public struct InspectorView: View {
                     }
                     .buttonStyle(.charkle(.accent, size: .icon, iconDimension: 28))
                     .disabled(boardRefinementDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || moodboards.isRefiningActiveBoard)
-                    .help("执行 AI 策展微调")
+                    .accessibilityLabel("执行编排")
+                    .charkleTooltip("执行编排", group: "inspector-board-curator", edge: .top)
                 }
 
                 CharkleFlowLayout(spacing: 5, lineSpacing: 5) {
@@ -2523,7 +2550,7 @@ public struct InspectorView: View {
                                 }
                                 .padding(.top, 3)
                             } label: {
-                                Text(showBoardAgentTrace ? "收起策展步骤" : "查看策展步骤（\(moodboards.activeBoardAgentTrace.count) 步）")
+                                Text(showBoardAgentTrace ? "收起步骤" : "查看步骤 (\(moodboards.activeBoardAgentTrace.count))")
                                     .font(CharkleTheme.text(.caption, weight: .medium))
                                     .monospacedDigit()
                                     .foregroundStyle(.secondary)
@@ -2534,7 +2561,7 @@ public struct InspectorView: View {
                 }
 
                 HStack(spacing: 4) {
-                    Text("已锁定卡片自动保留，支持 ⌘Z 撤销")
+                    Text("已锁定卡片不参与重排")
                         .font(CharkleTheme.text(.caption))
                         .foregroundStyle(.tertiary)
                     Spacer()
@@ -2603,13 +2630,9 @@ public struct InspectorView: View {
         VStack(spacing: 12) {
             Spacer()
             CharkleEmptyStateVignette(.emptyInspector, compact: true)
-            Text("选择素材查看详情")
+            Text("未选择素材")
                 .font(CharkleTheme.text(.body, weight: .semibold))
                 .foregroundStyle(.secondary)
-            Text("单击卡片查看色板与元数据\n框选多张可生成情绪板")
-                .font(CharkleTheme.text(.caption))
-                .foregroundStyle(.tertiary)
-                .multilineTextAlignment(.center)
             Spacer()
         }
         .padding(24)
@@ -2676,7 +2699,7 @@ public struct InspectorView: View {
             let outcome = await library.retagAssetsWithCloudAI(ids: ids)
             switch outcome {
             case .aiDisabled:
-                coordinator.showToast("请先在「设置 → 智能与搜索」中开启云端增强智能或进阶视觉定位闭集打标", icon: "sparkles", tone: .warning)
+                coordinator.showToast("请先在「设置 → AI 智能」中开启 AI 打标", icon: "sparkles", tone: .warning)
             case .cancelled(let completed, let total):
                 coordinator.showToast("已停止重新打标（已完成 \(completed)/\(total) 项）", icon: "stop.circle")
             case .finished(let succeeded, let failed, let total, let firstError):
@@ -2693,7 +2716,7 @@ public struct InspectorView: View {
                     )
                 } else {
                     coordinator.showToast(
-                        firstError ?? "重新打标失败，请检查云端增强智能配置",
+                        firstError ?? "重新打标失败，请检查 AI 配置",
                         icon: "exclamationmark.triangle",
                         tone: .warning
                     )
@@ -3027,7 +3050,7 @@ public struct InspectorView: View {
                                         }
                                         .buttonStyle(.plain)
                                         .fixedSize()
-                                        .help("查看与上一版本的 \(changedBlocks) 处差异")
+                                        .charkleTooltip("查看 \(changedBlocks) 处差异", group: "inspector-version-actions", edge: .top)
                                     }
 
                                     if !isPrimary {
@@ -3041,7 +3064,8 @@ public struct InspectorView: View {
                                                 .font(.system(size: 10.5, weight: .medium))
                                         }
                                         .buttonStyle(.charkle(.subtle, size: .icon, iconDimension: 22))
-                                        .help("设为主版本")
+                                        .accessibilityLabel("设为主版本")
+                                        .charkleTooltip("设为主版本", group: "inspector-version-actions", edge: .top)
                                     }
                                 }
                                 .padding(.horizontal, 7)
@@ -3067,7 +3091,7 @@ public struct InspectorView: View {
                             )
                             .onSubmit { commitVersionMeta(for: asset) }
 
-                        TextField("备注（回车保存）", text: $versionNoteDraft)
+                        TextField("备注", text: $versionNoteDraft)
                             .textFieldStyle(.plain)
                             .font(CharkleTheme.text(.caption))
                             .padding(.horizontal, 8)
@@ -3085,7 +3109,8 @@ public struct InspectorView: View {
                                 .font(.system(size: 10.5, weight: .bold))
                         }
                         .buttonStyle(.charkle(.standard, size: .icon, iconDimension: 26))
-                        .help("保存修改人与备注")
+                        .accessibilityLabel("保存版本备注")
+                        .charkleTooltip("保存版本备注", group: "inspector-version-actions", edge: .top)
                     }
 
                     if siblings.count > 1 {
@@ -3183,6 +3208,76 @@ private struct InspectorSectionDropDelegate: DropDelegate {
                 draggingSection = nil
                 dropTargetSection = nil
             }
+        }
+    }
+}
+
+/// Equal-width icon-only quick action button for the 300pt Inspector row.
+/// Stays calm monochrome at rest; destructive variant tints subtle red on hover/press.
+private struct InspectorQuickActionButtonStyle: ButtonStyle {
+    let isDestructive: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        BodyView(configuration: configuration, isDestructive: isDestructive)
+    }
+
+    private struct BodyView: View {
+        @Environment(\.colorScheme) private var colorScheme
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+        let configuration: Configuration
+        let isDestructive: Bool
+        @State private var isHovered: Bool = false
+
+        var body: some View {
+            let pressed = configuration.isPressed
+            let hovered = isHovered
+            let cornerRadius = CharkleTheme.Radius.concentricInner(outer: CharkleTheme.Radius.chip, padding: 2)
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+            let foreground: Color = {
+                if isDestructive && (hovered || pressed) {
+                    return CharkleTheme.destructive(for: colorScheme)
+                }
+                return Color.primary.opacity(hovered || pressed ? 0.96 : 0.78)
+            }()
+
+            let background: Color = {
+                guard hovered || pressed else { return .clear }
+                if isDestructive {
+                    let red = CharkleTheme.destructive(for: colorScheme)
+                    if reduceTransparency {
+                        return red.opacity(pressed ? 0.22 : 0.15)
+                    }
+                    return red.opacity(colorScheme == .dark ? (pressed ? 0.20 : 0.14) : (pressed ? 0.14 : 0.09))
+                }
+                if reduceTransparency {
+                    return pressed
+                        ? CharkleTheme.surfaceSubtle(for: colorScheme)
+                        : CharkleTheme.surfaceElevated(for: colorScheme)
+                }
+                if colorScheme == .dark {
+                    return Color.white.opacity(pressed ? 0.13 : 0.08)
+                } else {
+                    return Color.black.opacity(pressed ? 0.095 : 0.055)
+                }
+            }()
+
+            configuration.label
+                .foregroundStyle(foreground)
+                .frame(maxWidth: .infinity)
+                .frame(height: 26)
+                .background(background, in: shape)
+                .scaleEffect(pressed && !reduceMotion ? 0.97 : 1.0)
+                .contentShape(shape)
+                .onHover { hovering in
+                    if isHovered != hovering {
+                        isHovered = hovering
+                    }
+                }
+                .animation(CharkleMotion.accessible(CharkleMotion.hoverPress, reduced: reduceMotion), value: pressed)
+                .animation(CharkleMotion.accessible(CharkleMotion.hoverPress, reduced: reduceMotion), value: hovered)
         }
     }
 }

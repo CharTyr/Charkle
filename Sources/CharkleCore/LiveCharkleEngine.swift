@@ -20,6 +20,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     let injectedTransport: (any DriveTransport)?
     private var syncTask: Task<SyncReport, Error>?
     private var autoSyncTask: Task<Void, Never>?
+    private var lastSyncCompletedAt: Date?
     private var backgroundEnrichmentTasks: [UUID: Task<Void, Never>] = [:]
     private var cachedGDirectEndpoints: (endpoints: [GDirectEndpoint], fetchedAt: ContinuousClock.Instant)?
     private var cachedGDirectAccounts: (accounts: [String], defaultAccount: String?, fetchedAt: ContinuousClock.Instant)?
@@ -4543,6 +4544,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         value.autoSyncIntervalSeconds = max(0, config.autoSyncIntervalSeconds)
         try await database.setState("driveConfig", value)
         cachedGDirectAccounts = nil
+        await driveSync.resetFastPathCache()
         let refreshedStatuses = await mergedBackendStatuses(for: value)
         await driveSync.updateBackendStatuses(refreshedStatuses, activeMode: value.mode)
         await refreshAutoSync(config: value)
@@ -5051,6 +5053,10 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     }
 
     public func syncNow() async throws -> SyncReport {
+        try await syncNow(background: false)
+    }
+
+    public func syncNow(background: Bool) async throws -> SyncReport {
         guard !isMigrating else {
             throw DriveTransportError.notConfigured("正在执行素材库迁移，请等待迁移完成后再同步。")
         }
@@ -5096,7 +5102,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                     statuses[sIdx].lastError = nil
                     statuses[sIdx].currentDetail = "正在同步…"
                 }
-                if isMulti {
+                if isMulti && !background {
                     await driveSync.updateBackendStatuses(
                         statuses,
                         activeMode: profile.mode,
@@ -5111,7 +5117,8 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                         baseConfig: config,
                         deferOpPruning: isMulti,
                         deferProjectionClearing: isMulti,
-                        progressPrefix: prefix
+                        progressPrefix: prefix,
+                        background: background
                     )
                     succeededCount += 1
                     aggregated.uploadedOps += report.uploadedOps
@@ -5137,19 +5144,21 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 } catch {
                     if firstError == nil { firstError = error }
                     if let sIdx = statuses.firstIndex(where: { $0.backendID == profile.id }) {
-                        statuses[sIdx].phase = .error(error.localizedDescription)
-                        statuses[sIdx].lastError = error.localizedDescription
-                        statuses[sIdx].currentDetail = error.localizedDescription
+                        statuses[sIdx].phase = background ? .idle : .error(error.localizedDescription)
+                        statuses[sIdx].lastError = background ? statuses[sIdx].lastError : error.localizedDescription
+                        statuses[sIdx].currentDetail = background ? nil : error.localizedDescription
                         statuses[sIdx].progressFraction = nil
                     }
                     if !isMulti {
-                        try? await database.setState("backendSyncStatuses", statuses)
-                        await driveSync.updateBackendStatuses(
-                            statuses,
-                            phase: .error(error.localizedDescription),
-                            detail: error.localizedDescription,
-                            lastError: .some(error.localizedDescription)
-                        )
+                        if !background {
+                            try? await database.setState("backendSyncStatuses", statuses)
+                            await driveSync.updateBackendStatuses(
+                                statuses,
+                                phase: .error(error.localizedDescription),
+                                detail: error.localizedDescription,
+                                lastError: .some(error.localizedDescription)
+                            )
+                        }
                         throw error
                     }
                 }
@@ -5183,15 +5192,18 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             try? await database.setState("backendSyncStatuses", statuses)
 
             if succeededCount == 0, let firstError {
-                await driveSync.updateBackendStatuses(
-                    statuses,
-                    phase: .error(firstError.localizedDescription),
-                    detail: firstError.localizedDescription,
-                    lastError: .some(firstError.localizedDescription)
-                )
+                if !background {
+                    await driveSync.updateBackendStatuses(
+                        statuses,
+                        phase: .error(firstError.localizedDescription),
+                        detail: firstError.localizedDescription,
+                        lastError: .some(firstError.localizedDescription)
+                    )
+                }
                 throw firstError
             }
 
+            self.recordSyncCompletion()
             let partialErr = firstError?.localizedDescription
             await driveSync.updateBackendStatuses(
                 statuses,
@@ -5260,12 +5272,23 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         return try await task.value
     }
 
+    private func recordSyncCompletion() {
+        lastSyncCompletedAt = Date()
+    }
+
+    private func remainingAutoSyncSeconds(interval: Int) -> TimeInterval {
+        guard let last = lastSyncCompletedAt else { return TimeInterval(interval) }
+        let elapsed = Date().timeIntervalSince(last)
+        return max(0, TimeInterval(interval) - elapsed)
+    }
+
     private func runSingleBackendSync(
         profile: SyncBackendProfile,
         baseConfig: DriveSyncConfig,
         deferOpPruning: Bool,
         deferProjectionClearing: Bool = false,
-        progressPrefix: String?
+        progressPrefix: String?,
+        background: Bool = false
     ) async throws -> SyncReport {
         let singleConfig = profile.toSingleBackendConfig(inheriting: baseConfig)
         let backendTransport = try await self.transport(
@@ -5277,12 +5300,15 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             using: backendTransport,
             config: singleConfig,
             allowLocalFolderSync: profile.mode == .localOnly,
+            quietErrors: background,
             options: SyncExecutionOptions(
                 backendID: profile.id,
                 isPrimaryBackend: profile.isPrimary,
                 deferOpPruning: deferOpPruning,
                 deferProjectionClearing: deferProjectionClearing,
-                progressPrefix: progressPrefix
+                progressPrefix: progressPrefix,
+                silentUntilActivity: background,
+                allowFastPathNoOp: background
             )
         )
         if backendTransport is DirectAPITransport, let account = await driveSync.status().account {
@@ -5491,12 +5517,19 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         }
         guard await syncConfig() == config, autoSyncTask == nil else { return }
         let interval = config.autoSyncIntervalSeconds
-        let tolerance = min(15, max(1, interval / 10))
         autoSyncTask = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(interval), tolerance: .seconds(tolerance)) } catch { return }
                 guard let self else { return }
-                _ = try? await self.syncNow()
+                let remaining = await self.remainingAutoSyncSeconds(interval: interval)
+                let sleepSeconds = max(1, Int(ceil(remaining > 1 ? remaining : TimeInterval(interval))))
+                let sleepTolerance = min(15, max(1, sleepSeconds / 10))
+                do { try await Task.sleep(for: .seconds(sleepSeconds), tolerance: .seconds(sleepTolerance)) } catch { return }
+                guard !Task.isCancelled else { return }
+                // Re-check unified completion clock so recent manual or foreground syncs defer the background tick.
+                if await self.remainingAutoSyncSeconds(interval: interval) > 1 {
+                    continue
+                }
+                _ = try? await self.syncNow(background: true)
             }
         }
     }

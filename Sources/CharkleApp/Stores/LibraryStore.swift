@@ -139,6 +139,12 @@ public final class LibraryStore {
     @ObservationIgnored private var recentlyTouchedTags: [String] = []
     @ObservationIgnored private var tagUsageFrequency: [String: Int] = [:]
 
+    /// Most-recently-used manual/accepted tag names (most recent first) for autocomplete ranking.
+    public var recentTagNames: [String] { recentlyTouchedTags }
+
+    /// Accumulated manual/accepted tag usage frequency keyed by lowercased tag name.
+    public var tagUsageFrequencies: [String: Int] { tagUsageFrequency }
+
     public init(engine: any CharkleEngineProtocol) {
         self.engine = engine
         self.thumbnailLoader = ThumbnailImageLoader(engine: engine)
@@ -2164,7 +2170,7 @@ public final class LibraryStore {
             .filter { !$0.isEmpty }
         guard !cleaned.isEmpty else { return }
         recordRecentlyTouchedTags(cleaned)
-        await applyPatch(AssetBatchPatch(assetIDs: ids, addTags: cleaned))
+        await applyPatch(AssetBatchPatch(assetIDs: ids, addTags: cleaned, dismissSuggestedTags: cleaned))
     }
 
     public func removeTag(_ tag: String, from ids: [UUID]) async {

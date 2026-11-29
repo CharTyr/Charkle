@@ -5,7 +5,6 @@ import SwiftUI
 /// Supports one-click local `gdirect` import, `client_secret.json` file import, or manual Client ID/Secret entry.
 public struct GoogleOAuthSetupSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
 
     public let syncAndAI: SyncAndAIStore
     public let autoSignInAfterSave: Bool
@@ -32,89 +31,63 @@ public struct GoogleOAuthSetupSheet: View {
                 Image(systemName: "person.badge.key.fill")
                     .font(.system(size: 18))
                     .foregroundStyle(.primary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("配置 Google Drive 登录凭据")
-                        .font(CharkleTheme.text(.headline, weight: .semibold))
-                    Text("直连你的 Google Drive，首次需配置桌面端 OAuth 凭据并保存于钥匙串。")
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                Text("Google OAuth 凭据")
+                    .font(CharkleTheme.text(.headline, weight: .semibold))
                 Spacer()
+                Link(destination: SettingsHelpers.gdirectTutorialURL) {
+                    HStack(spacing: 4) {
+                        Text("配置教程")
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .font(CharkleTheme.text(.caption, weight: .medium))
+                }
             }
 
             SettingsSheetFeedbackBanner(syncAndAI: syncAndAI)
 
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Link(destination: SettingsHelpers.gdirectTutorialURL) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "book.pages")
-                            Text("查看 Google Cloud 桌面端凭据配置教程")
-                            Image(systemName: "arrow.up.right")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                        .font(CharkleTheme.text(.caption, weight: .medium))
-                    }
-                    Spacer()
-                }
-
-                HStack(spacing: 8) {
-                    if hasGDirect {
-                        Button {
-                            Task {
-                                let ok = await syncAndAI.importGoogleOAuthFromGDirect()
-                                if ok {
-                                    dismiss()
-                                    onCompleted()
-                                    if autoSignInAfterSave {
-                                        _ = await syncAndAI.signInGoogleDrive()
-                                    }
+            HStack(spacing: 8) {
+                if hasGDirect {
+                    Button {
+                        Task {
+                            let ok = await syncAndAI.importGoogleOAuthFromGDirect()
+                            if ok {
+                                dismiss()
+                                onCompleted()
+                                if autoSignInAfterSave {
+                                    _ = await syncAndAI.signInGoogleDrive()
                                 }
                             }
-                        } label: {
-                            Label("从本机 gdirect 导入", systemImage: "arrow.down.doc.fill")
-                        }
-                        .buttonStyle(SettingsPrimaryButtonStyle())
-                        .disabled(syncAndAI.isBusy)
-                    }
-
-                    Button {
-                        SettingsHelpers.presentOAuthSecretImporter(
-                            syncAndAI: syncAndAI,
-                            autoSignInAfterImport: autoSignInAfterSave
-                        ) {
-                            dismiss()
-                            onCompleted()
                         }
                     } label: {
-                        Label("导入 client_secret.json…", systemImage: "doc.badge.plus")
+                        Label("导入 gdirect 凭据", systemImage: "arrow.down.doc.fill")
                     }
-                    .buttonStyle(SettingsSecondaryButtonStyle())
-
-                    Spacer()
+                    .buttonStyle(SettingsPrimaryButtonStyle())
+                    .disabled(syncAndAI.isBusy)
                 }
+
+                Button {
+                    SettingsHelpers.presentOAuthSecretImporter(
+                        syncAndAI: syncAndAI,
+                        autoSignInAfterImport: autoSignInAfterSave
+                    ) {
+                        dismiss()
+                        onCompleted()
+                    }
+                } label: {
+                    Label("导入 JSON…", systemImage: "doc.badge.plus")
+                }
+                .buttonStyle(SettingsSecondaryButtonStyle())
+
+                Spacer()
             }
-            .padding(12)
-            .background(
-                SettingsPalette.subtleFill(for: colorScheme),
-                in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.popoverInner, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: CharkleTheme.Radius.popoverInner, style: .continuous)
-                    .strokeBorder(SettingsPalette.border(for: colorScheme), lineWidth: CharkleTheme.hairlineWidth)
-            )
 
             VStack(alignment: .leading, spacing: 10) {
-                Text("或手动粘贴创建的桌面端凭据")
-                    .font(CharkleTheme.text(.caption, weight: .medium))
-                    .foregroundStyle(.secondary)
-
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Client ID")
                         .font(CharkleTheme.text(.caption, weight: .medium))
                         .foregroundStyle(.secondary)
-                    TextField("例如：1234567890-xxxx.apps.googleusercontent.com", text: $clientIDInput)
+                    TextField("xxxx.apps.googleusercontent.com", text: $clientIDInput)
                         .textFieldStyle(.roundedBorder)
                 }
 
@@ -122,7 +95,7 @@ public struct GoogleOAuthSetupSheet: View {
                     Text("Client Secret")
                         .font(CharkleTheme.text(.caption, weight: .medium))
                         .foregroundStyle(.secondary)
-                    SecureField("例如：GOCSPX-xxxxxxxx", text: $clientSecretInput)
+                    SecureField("GOCSPX-…", text: $clientSecretInput)
                         .textFieldStyle(.roundedBorder)
                 }
             }
@@ -136,7 +109,7 @@ public struct GoogleOAuthSetupSheet: View {
 
                 Spacer()
 
-                Button(autoSignInAfterSave ? "保存并前往 Google 登录" : "保存凭据") {
+                Button(autoSignInAfterSave ? "保存并登录" : "保存") {
                     let cid = clientIDInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     let secret = clientSecretInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {

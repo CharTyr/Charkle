@@ -5,13 +5,56 @@ import ImageIO
 import QuartzCore
 import SwiftUI
 
+/// Pure, testable timing and velocity gate rules for muted video/GIF hover previews.
+public nonisolated enum HoverMediaPreviewGateMath: Sendable {
+    /// Returns `true` when an active preview was revealed recently enough (`<= 300ms`)
+    /// to qualify an adjacent video/GIF card for a fast `60ms` slow-rest swap instead of a `500ms` cold dwell.
+    public static func isWarmSwapEligible(
+        isCurrentlyRevealed: Bool,
+        lastRevealedEndTime: TimeInterval?,
+        at now: TimeInterval,
+        warmGraceSeconds: TimeInterval = CharkleHoverTimings.previewMediaWarmGraceSeconds
+    ) -> Bool {
+        if isCurrentlyRevealed { return true }
+        guard let lastRevealedEndTime, now.isFinite, lastRevealedEndTime.isFinite else { return false }
+        let elapsed = now - lastRevealedEndTime
+        return elapsed >= 0 && elapsed <= warmGraceSeconds + 1e-9
+    }
+
+    /// Computes remaining wait time (in seconds) before starting decode/playback, or `nil` when ready.
+    /// Returns `.infinity` when Reduce Motion suppresses hover auto-play.
+    public static func remainingDwellSeconds(
+        enteredAt: TimeInterval,
+        lastFastMotionAt: TimeInterval?,
+        isPointerCurrentlyFast: Bool,
+        isWarmSwap: Bool,
+        reduceMotion: Bool,
+        at now: TimeInterval
+    ) -> TimeInterval? {
+        if reduceMotion {
+            return .infinity
+        }
+        let requiredSeconds = isWarmSwap
+            ? CharkleHoverTimings.previewSwapSlowRestSeconds
+            : CharkleHoverTimings.previewMediaOpenDelaySeconds
+        if isPointerCurrentlyFast {
+            return max(CharkleHoverTimings.previewSwapSlowRestSeconds, 0.06)
+        }
+        let effectiveStart = max(enteredAt, lastFastMotionAt ?? enteredAt)
+        let elapsed = max(0, now - effectiveStart)
+        let remaining = requiredSeconds - elapsed
+        return remaining <= 0.002 ? nil : remaining
+    }
+}
+
 /// Pure GPU-composited, zero-jank muted hover preview controller for `.video` and `.animatedImage` assets.
 ///
 /// Design invariants for 120Hz responsiveness and 0.0% idle CPU:
-/// - **140ms dwell debounce**: sweeping the cursor rapidly across dozens of cards spawns zero decoders.
+/// - **500ms cold dwell + 90ms pointer velocity gate (`<= 0.1 pt/ms`)**: fast sweeps across cards spawn zero decoders.
+/// - **60ms warm neighbour swap**: gliding slowly from one playing video/GIF to an adjacent video/GIF within `300ms` swaps after `60ms` slow-rest while skipping fast-crossed cards.
 /// - **Local-cache only**: reads only already-cached local files off the main thread — never triggers network downloads.
-/// - **Single active preview**: switching cards, scrolling, clicking, dragging, or exiting tears down players immediately.
-/// - **Zero black-frame flash**: fades `containerLayer` from `0 -> 1` only after the first decoded frame or `AVPlayerLayer.isReadyForDisplay`.
+/// - **Single active preview**: scrolling, clicking, dragging, Quick Look, or resigning tears down players immediately (`stop()`); normal hover leaves fade out smoothly over `140ms` (`stopForHoverLeave()`).
+/// - **Zero black-frame flash**: fades `containerLayer` from `0 -> 1` over `250ms` only after the first decoded frame or `AVPlayerLayer.isReadyForDisplay`, and skips auto-play under Reduce Motion.
 /// - **Strictly muted**: `AVQueuePlayer.isMuted = true`, `volume = 0`, `preventsDisplaySleepDuringVideoPlayback = false`.
 @MainActor
 public final class HoverMediaPreviewLayerController {
@@ -43,6 +86,13 @@ public final class HoverMediaPreviewLayerController {
         layer.contentsGravity = .resizeAspect
         return layer
     }()
+
+    private let velocityTracker = PointerVelocityTracker()
+    private var lastFastMotionTimestamp: TimeInterval?
+    private var isPlaybackRevealed: Bool = false
+    private var lastRevealedEndTime: TimeInterval?
+    private var fadeOutGeneration: UInt64 = 0
+    private var fadeOutCleanupTask: Task<Void, Never>?
 
     private var activeAssetID: UUID?
     private var currentCornerRadius: CGFloat = CanvasSurface.Radius.cardOuter
@@ -99,6 +149,18 @@ public final class HoverMediaPreviewLayerController {
         return asset.mediaKind == .video || asset.mediaKind == .animatedImage
     }
 
+    /// Feeds live pointer coordinates (window or screen space) into the `90ms` velocity tracker
+    /// so fast sweeps across cards reset dwell and spawn zero decoders.
+    public func recordPointerPosition(
+        _ point: CGPoint,
+        at timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        velocityTracker.record(point, at: timestamp)
+        if velocityTracker.isFast(at: timestamp) {
+            lastFastMotionTimestamp = timestamp
+        }
+    }
+
     /// Schedules muted hover playback for `asset` inside `frame`, or smoothly repositions an already-active preview.
     public func schedulePreview(
         for asset: AssetRecord,
@@ -130,7 +192,17 @@ public final class HoverMediaPreviewLayerController {
             return
         }
 
-        stop()
+        let enteredAt = ProcessInfo.processInfo.systemUptime
+        let isWarmSwap = HoverMediaPreviewGateMath.isWarmSwapEligible(
+            isCurrentlyRevealed: isPlaybackRevealed,
+            lastRevealedEndTime: lastRevealedEndTime,
+            at: enteredAt
+        )
+
+        teardownPlaybackImmediately(clearWarmWindow: false)
+        if isWarmSwap {
+            lastRevealedEndTime = enteredAt
+        }
         activeAssetID = asset.id
         updateGeometry(frame: frame, cornerRadius: cornerRadius, scale: currentScale)
 
@@ -138,9 +210,29 @@ public final class HoverMediaPreviewLayerController {
         let mediaKind = asset.mediaKind
 
         previewTask = Task { @MainActor [weak self] in
-            // 140ms dwell debounce so fast mouse sweeps across dozens of cards spawn zero decoders
-            try? await Task.sleep(for: .milliseconds(140))
+            while !Task.isCancelled {
+                guard let self, self.activeAssetID == targetID else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                guard let waitSeconds = HoverMediaPreviewGateMath.remainingDwellSeconds(
+                    enteredAt: enteredAt,
+                    lastFastMotionAt: self.lastFastMotionTimestamp,
+                    isPointerCurrentlyFast: self.velocityTracker.isFast(at: now),
+                    isWarmSwap: isWarmSwap,
+                    reduceMotion: reduceMotion,
+                    at: now
+                ) else {
+                    break
+                }
+                if !waitSeconds.isFinite {
+                    return
+                }
+                let waitMs = max(16, Int((waitSeconds * 1000.0).rounded(.up)))
+                try? await Task.sleep(for: .milliseconds(waitMs))
+            }
+
             guard let self, !Task.isCancelled, self.activeAssetID == targetID else { return }
+            guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
 
             guard let localURL = await loader.resolveLocalCachedOriginalURL(for: asset) else {
                 return
@@ -196,7 +288,14 @@ public final class HoverMediaPreviewLayerController {
         CATransaction.commit()
     }
 
-    public func stop() {
+    /// Smooth `140ms` fade-out used on normal pointer hover exit (preserving the `300ms` warm swap window
+    /// for adjacent video/GIF cards). Scrolling, clicks, drags, and Quick Look use immediate `stop()`.
+    public func stopForHoverLeave() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if isPlaybackRevealed {
+            lastRevealedEndTime = now
+        }
+        isPlaybackRevealed = false
         activeAssetID = nil
         previewTask?.cancel()
         previewTask = nil
@@ -204,6 +303,75 @@ public final class HoverMediaPreviewLayerController {
         readyObservation?.invalidate()
         readyObservation = nil
 
+        guard !containerLayer.isHidden else {
+            teardownMediaLayersOnly()
+            return
+        }
+
+        let currentOpacity = containerLayer.presentation()?.opacity ?? containerLayer.opacity
+        guard currentOpacity > 0.01 else {
+            teardownMediaLayersOnly()
+            return
+        }
+
+        // Freeze on the last visible frame during the 140ms fade-out so there is zero black-frame flash.
+        playerLooper?.disableLooping()
+        playerLooper = nil
+        queuePlayer?.pause()
+
+        fadeOutGeneration &+= 1
+        let gen = fadeOutGeneration
+        fadeOutCleanupTask?.cancel()
+
+        let anim = CABasicAnimation(keyPath: "opacity")
+        anim.fromValue = currentOpacity
+        anim.toValue = 0.0
+        anim.duration = CharkleHoverTimings.previewFadeOutSeconds
+        anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1.0, 0.32, 1.0)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        containerLayer.opacity = 0.0
+        containerLayer.add(anim, forKey: "charkle.hoverPreviewExit")
+        CATransaction.commit()
+
+        let cleanupDelayMs = Int((CharkleHoverTimings.previewFadeOutSeconds * 1000.0).rounded()) + 10
+        fadeOutCleanupTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(cleanupDelayMs))
+            guard let self, !Task.isCancelled, self.fadeOutGeneration == gen, self.activeAssetID == nil else {
+                return
+            }
+            self.teardownMediaLayersOnly()
+        }
+    }
+
+    /// Immediate zero-delay teardown for scroll, click, drag, Quick Look, overlay open, or window resign.
+    public func stop() {
+        teardownPlaybackImmediately(clearWarmWindow: true)
+    }
+
+    private func teardownPlaybackImmediately(clearWarmWindow: Bool) {
+        if clearWarmWindow {
+            lastRevealedEndTime = nil
+            velocityTracker.reset()
+            lastFastMotionTimestamp = nil
+        }
+        isPlaybackRevealed = false
+        activeAssetID = nil
+        previewTask?.cancel()
+        previewTask = nil
+
+        fadeOutGeneration &+= 1
+        fadeOutCleanupTask?.cancel()
+        fadeOutCleanupTask = nil
+
+        readyObservation?.invalidate()
+        readyObservation = nil
+
+        teardownMediaLayersOnly()
+    }
+
+    private func teardownMediaLayersOnly() {
         // Always disable AVPlayerLooper BEFORE pausing / clearing AVQueuePlayer so
         // the looper never re-inserts a replacement item during teardown.
         playerLooper?.disableLooping()
@@ -391,14 +559,16 @@ public final class HoverMediaPreviewLayerController {
     }
 
     private func revealContainerSmoothly() {
+        isPlaybackRevealed = true
         guard containerLayer.opacity < 0.99 else { return }
         let anim = CABasicAnimation(keyPath: "opacity")
         anim.fromValue = containerLayer.opacity
         anim.toValue = 1.0
-        anim.duration = 0.15
+        anim.duration = CharkleHoverTimings.previewFadeInSeconds
         anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1.0, 0.32, 1.0)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        containerLayer.removeAnimation(forKey: "charkle.hoverPreviewExit")
         containerLayer.opacity = 1.0
         containerLayer.add(anim, forKey: "charkle.hoverPreviewReveal")
         CATransaction.commit()

@@ -3,6 +3,7 @@ import Synchronization
 
 public nonisolated struct DirectAPITransport: DriveTransport {
     public let displayName = "Google Drive API v3"
+    public var supportsGlobalChangeFeedFastPath: Bool { true }
     private let oauth: @Sendable () async throws -> String
     private let session: URLSession
     private let endpoints: [GDirectEndpoint]

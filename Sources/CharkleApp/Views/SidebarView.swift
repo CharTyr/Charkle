@@ -27,6 +27,7 @@ public struct SidebarView: View {
     public let onImportMaterialPackage: (() -> Void)?
     public let onExportFolderToPureRef: ((FolderRecord, Bool) -> Void)?
     public let onOpenSmartDeduplication: ((UUID?) -> Void)?
+    public let onRequestEmptyTrash: (() -> Void)?
     public let onSelectDestination: (SidebarDestination) -> Void
     public let onDropAssetsOntoFolder: ([UUID], UUID?) -> Void
     public let onDropExternalOntoFolder: ([CaptureInput], UUID?) -> Void
@@ -133,6 +134,7 @@ public struct SidebarView: View {
         onImportMaterialPackage: (() -> Void)? = nil,
         onExportFolderToPureRef: ((FolderRecord, Bool) -> Void)? = nil,
         onOpenSmartDeduplication: ((UUID?) -> Void)? = nil,
+        onRequestEmptyTrash: (() -> Void)? = nil,
         onSelectDestination: @escaping (SidebarDestination) -> Void,
         onDropAssetsOntoFolder: @escaping ([UUID], UUID?) -> Void,
         onDropExternalOntoFolder: @escaping ([CaptureInput], UUID?) -> Void,
@@ -147,6 +149,7 @@ public struct SidebarView: View {
         self.onImportMaterialPackage = onImportMaterialPackage
         self.onExportFolderToPureRef = onExportFolderToPureRef
         self.onOpenSmartDeduplication = onOpenSmartDeduplication
+        self.onRequestEmptyTrash = onRequestEmptyTrash
         self.onSelectDestination = onSelectDestination
         self.onDropAssetsOntoFolder = onDropAssetsOntoFolder
         self.onDropExternalOntoFolder = onDropExternalOntoFolder
@@ -237,7 +240,7 @@ public struct SidebarView: View {
             Button("取消", role: .cancel) {
                 pendingDeleteWithContentsFolders = []
             }
-            Button("连同素材一起删除", role: .destructive) {
+            Button("删除文件夹与素材", role: .destructive) {
                 let targets = pendingDeleteWithContentsFolders
                 pendingDeleteWithContentsFolders = []
                 Task {
@@ -262,8 +265,8 @@ public struct SidebarView: View {
             if !pendingDeleteWithContentsFolders.isEmpty {
                 let count = pendingDeleteWithContentsFolders.reduce(0) { $0 + library.subtreeAssetCount(for: $1.id) }
                 Text(count > 0
-                    ? "将删除所选文件夹及其子文件夹，并将里面的 \(count) 项素材一并移至废纸篓（可在废纸篓中恢复或彻底删除）。"
-                    : "将删除所选文件夹及其子文件夹。")
+                    ? "文件夹及其中的 \(count) 项素材将移至废纸篓。"
+                    : "将删除所选文件夹及子文件夹。")
             }
         }
         .alert(
@@ -291,7 +294,7 @@ public struct SidebarView: View {
                 }
             }
         } message: {
-            Text("情绪板中的排版、便签、分组与连线将被永久删除，引用的原始素材仍安全保留在素材库中。")
+            Text("情绪板排版与批注将被删除，原始素材仍保留在素材库中。")
         }
     }
 
@@ -313,7 +316,8 @@ public struct SidebarView: View {
                         .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                 }
                 .buttonStyle(CharkleButtonStyle(.subtle, size: .icon, iconDimension: 34))
-                .help("展开侧边栏 (⌘\\)")
+                .accessibilityLabel("展开侧边栏")
+                .charkleTooltip("展开侧边栏", shortcut: "⌘\\", group: "sidebar-rail", edge: .trailing)
 
                 Button {
                     coordinator.isJumpAnywherePresented = true
@@ -326,7 +330,8 @@ public struct SidebarView: View {
                         .contentShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
                 }
                 .buttonStyle(CharkleTactileButtonStyle())
-                .help("快速跳转 (⌘J)")
+                .accessibilityLabel("快速跳转")
+                .charkleTooltip("快速跳转", shortcut: "⌘J", group: "sidebar-rail", edge: .trailing)
             }
             .padding(.top, 2)
             .padding(.bottom, 8)
@@ -346,10 +351,22 @@ public struct SidebarView: View {
                     .onDrop(of: [.plainText, .fileURL, .url, .image], isTargeted: $dropTargetedInbox) { providers in
                         handleDrop(providers: providers, folderID: nil, boardID: nil)
                     }
+                    .contextMenu {
+                        if !library.cutAssetIDs.isEmpty {
+                            Button {
+                                Task {
+                                    let count = await library.pasteCutAssets(toFolderID: nil)
+                                    coordinator.showToast("已将 \(count) 项移至收件箱", icon: "tray.and.arrow.down")
+                                }
+                            } label: {
+                                Label("粘贴至此 (\(library.cutAssetIDs.count))", systemImage: "doc.on.clipboard")
+                            }
+                        }
+                    }
                     railButton(destination: .untagged, symbolName: "tag.slash", tooltip: "未打标签")
                     railButton(destination: .recent, symbolName: "clock", tooltip: "最近添加")
                     railButton(destination: .moodboardsHome, symbolName: "rectangle.3.group", tooltip: "所有情绪板")
-                    railButton(destination: .pinterest, symbolName: "sparkles", tooltip: "Pinterest 无限空间")
+                    railButton(destination: .pinterest, symbolName: "sparkles", tooltip: "Pinterest 空间")
 
                     if !library.smartFolders.isEmpty {
                         railDivider
@@ -357,7 +374,7 @@ public struct SidebarView: View {
                             railButton(
                                 destination: .smartFolder(sf.id),
                                 symbolName: "folder.badge.gearshape",
-                                tooltip: "智能文件夹：\(sf.name) (\(library.matchingCount(for: sf)))"
+                                tooltip: "\(sf.name) (\(library.matchingCount(for: sf)))"
                             )
                         }
                     }
@@ -399,7 +416,11 @@ public struct SidebarView: View {
                                 )
                             }
                             .buttonStyle(.plain)
-                            .help("\(folder.name) (\(library.subtreeAssetCount(for: folder.id)))")
+                            .charkleTooltip(
+                                "\(folder.name) (\(library.subtreeAssetCount(for: folder.id)))",
+                                group: "sidebar-rail",
+                                edge: .trailing
+                            )
                             .onDrop(
                                 of: [.plainText, .fileURL, .url, .image],
                                 isTargeted: Binding(
@@ -439,7 +460,8 @@ public struct SidebarView: View {
                                 )
                         }
                         .buttonStyle(.plain)
-                        .help("查看全部标签 (\(library.tagCounts.count))")
+                        .accessibilityLabel("全部标签")
+                        .charkleTooltip("全部标签 (\(library.tagCounts.count))", group: "sidebar-rail", edge: .trailing)
                         .popover(isPresented: $isAllTagsPopoverPresented, arrowEdge: .trailing) {
                             allTagsPopoverContent
                                 .environment(\.charkleAccentSource, accentSource)
@@ -448,6 +470,19 @@ public struct SidebarView: View {
                     }
 
                     railButton(destination: .trash, symbolName: "trash", tooltip: "废纸篓")
+                        .contextMenu {
+                            let hasTrashItems = coordinator.selectedDestination == .trash
+                                ? !library.assets.isEmpty
+                                : library.allAssetsByID.values.contains(where: \.isTrashed)
+                            if let onRequestEmptyTrash {
+                                Button(role: .destructive) {
+                                    onRequestEmptyTrash()
+                                } label: {
+                                    Label("清空废纸篓…", systemImage: "trash.slash")
+                                }
+                                .disabled(!hasTrashItems)
+                            }
+                        }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.top, 6)
@@ -476,7 +511,8 @@ public struct SidebarView: View {
                     .foregroundStyle(coordinator.isSettingsPresented ? activeAccent : CharkleTheme.secondaryInk(for: colorScheme))
                     .frame(width: 38, height: 34)
             }
-            .help("设置 (⌘,)")
+            .accessibilityLabel("设置")
+            .charkleTooltip("设置", shortcut: "⌘,", group: "sidebar-rail", edge: .trailing)
             .padding(.vertical, 8)
         }
     }
@@ -535,7 +571,8 @@ public struct SidebarView: View {
             )
         }
         .buttonStyle(.plain)
-        .help(tooltip)
+        .accessibilityLabel(tooltip)
+        .charkleTooltip(tooltip, group: "sidebar-rail", edge: .trailing)
     }
 
     // MARK: - Expanded Full Sidebar (232pt)
@@ -566,7 +603,7 @@ public struct SidebarView: View {
                         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous))
                     }
                     .buttonStyle(CharkleTactileButtonStyle())
-                    .help("快速跳转 (⌘J)")
+                    .charkleTooltip("快速跳转", shortcut: "⌘J", group: "sidebar-top", edge: .bottom)
 
                     Button {
                         coordinator.isSidebarCollapsed = true
@@ -576,7 +613,8 @@ public struct SidebarView: View {
                             .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                     }
                     .buttonStyle(CharkleButtonStyle(.subtle, size: .icon, iconDimension: 26))
-                    .help("收起为仅图标侧边栏 (⌘\\)")
+                    .accessibilityLabel("收起侧边栏")
+                    .charkleTooltip("收起侧边栏", shortcut: "⌘\\", group: "sidebar-top", edge: .bottom)
                 }
                 .padding(.horizontal, 12)
             }
@@ -615,7 +653,8 @@ public struct SidebarView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .help("全媒体智能去重（本地扫描，保留最高质量，⌘⇧D）")
+                            .accessibilityLabel("智能去重")
+                            .charkleTooltip("智能去重", shortcut: "⇧⌘D", group: "sidebar-headers", edge: .trailing)
                         }
                     }
                     .padding(.trailing, 10)
@@ -641,10 +680,10 @@ public struct SidebarView: View {
                             Button {
                                 Task {
                                     let count = await library.pasteCutAssets(toFolderID: nil)
-                                    coordinator.showToast("已将 \(count) 项素材移至收件箱", icon: "tray.and.arrow.down")
+                                    coordinator.showToast("已将 \(count) 项移至收件箱", icon: "tray.and.arrow.down")
                                 }
                             } label: {
-                                Label("粘贴移动至此（\(library.cutAssetIDs.count) 项）", systemImage: "doc.on.clipboard")
+                                Label("粘贴至此 (\(library.cutAssetIDs.count))", systemImage: "doc.on.clipboard")
                             }
                         }
                     }
@@ -664,6 +703,19 @@ public struct SidebarView: View {
                         symbolName: "trash",
                         title: "废纸篓"
                     )
+                    .contextMenu {
+                        let hasTrashItems = coordinator.selectedDestination == .trash
+                            ? !library.assets.isEmpty
+                            : library.allAssetsByID.values.contains(where: \.isTrashed)
+                        if let onRequestEmptyTrash {
+                            Button(role: .destructive) {
+                                onRequestEmptyTrash()
+                            } label: {
+                                Label("清空废纸篓…", systemImage: "trash.slash")
+                            }
+                            .disabled(!hasTrashItems)
+                        }
+                    }
                 }
 
                 sidebarSectionDivider
@@ -691,13 +743,13 @@ public struct SidebarView: View {
                             HStack(spacing: 3) {
                                 Image(systemName: "plus")
                                     .font(.system(size: 9.5, weight: .semibold))
-                                Text("快速生成")
+                                Text("新建")
                                     .font(CharkleTheme.text(.caption, weight: .medium))
                                     .lineLimit(1)
                             }
                         }
                         .buttonStyle(CharkleButtonStyle(.subtle, size: .xs, cornerRadius: 999))
-                        .help("快速生成情绪板")
+                        .charkleTooltip("新建情绪板", shortcut: "⌘N", group: "sidebar-headers", edge: .trailing)
                     }
                     .padding(.trailing, 10)
 
@@ -731,28 +783,32 @@ public struct SidebarView: View {
                             handleDrop(providers: providers, folderID: nil, boardID: board.id)
                         }
                         .contextMenu {
-                            Button(isActiveTarget ? "已是当前活跃情绪板" : "设为当前活跃情绪板（刘海直投目标）") {
+                            Button {
                                 coordinator.activeMoodboardID = board.id
-                                coordinator.showToast("已锁定「\(board.title)」为刘海活跃情绪板", icon: "checkmark.circle.fill")
+                                coordinator.showToast("已设为活跃情绪板「\(board.title)」", icon: "checkmark.circle.fill")
+                            } label: {
+                                Label("设为活跃情绪板", systemImage: isActiveTarget ? "checkmark" : "star")
                             }
                             Button {
                                 let nextPinned = !board.pinnedOffline
                                 Task {
                                     await moodboards.togglePinnedOffline(id: board.id)
                                     coordinator.showToast(
-                                        nextPinned ? "整板素材将始终保留在本地" : "已取消整板始终保留在本地",
+                                        nextPinned ? "已保留整板在本地" : "已取消整板本地保留",
                                         icon: nextPinned ? "arrow.down.circle.fill" : "icloud"
                                     )
                                 }
                             } label: {
                                 Label(
-                                    board.pinnedOffline ? "取消始终保留在本地" : "始终保留整板在本地",
-                                    systemImage: board.pinnedOffline ? "icloud" : "arrow.down.circle"
+                                    "保留整板离线",
+                                    systemImage: board.pinnedOffline ? "checkmark" : "arrow.down.circle"
                                 )
                             }
                             Divider()
-                            Button("删除情绪板…", role: .destructive) {
+                            Button(role: .destructive) {
                                 pendingDeleteBoard = board
+                            } label: {
+                                Label("删除情绪板…", systemImage: "trash")
                             }
                         }
                     }
@@ -776,7 +832,8 @@ public struct SidebarView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("新建智能文件夹（按标签/描述/颜色/类型自动归集）")
+                        .accessibilityLabel("新建智能文件夹")
+                        .charkleTooltip("新建智能文件夹", group: "sidebar-headers", edge: .trailing)
                     }
                     .padding(.trailing, 10)
 
@@ -789,7 +846,7 @@ public struct SidebarView: View {
                                 Image(systemName: "folder.badge.gearshape")
                                     .font(.system(size: 13.5, weight: .medium))
                                     .foregroundStyle(.tertiary)
-                                Text("定义规则自动归集素材…")
+                                Text("新建规则…")
                                     .font(CharkleTheme.text(.caption))
                                     .foregroundStyle(.tertiary)
                             }
@@ -812,7 +869,7 @@ public struct SidebarView: View {
                                     coordinator.editingSmartFolder = sf
                                     coordinator.isSmartFolderEditorPresented = true
                                 } label: {
-                                    Label("编辑筛选规则…", systemImage: "slider.horizontal.3")
+                                    Label("编辑规则…", systemImage: "slider.horizontal.3")
                                 }
                                 Divider()
                                 Button(role: .destructive) {
@@ -821,10 +878,10 @@ public struct SidebarView: View {
                                         if coordinator.selectedDestination == .smartFolder(sf.id) {
                                             onSelectDestination(.allItems)
                                         }
-                                        coordinator.showToast("已删除智能文件夹「\(sf.name)」", icon: "trash")
+                                        coordinator.showToast("已删除「\(sf.name)」", icon: "trash")
                                     }
                                 } label: {
-                                    Label("删除智能文件夹", systemImage: "trash")
+                                    Label("删除", systemImage: "trash")
                                 }
                             }
                         }
@@ -858,7 +915,8 @@ public struct SidebarView: View {
                             .menuIndicator(.hidden)
                             .fixedSize()
                             .frame(width: 20)
-                            .help("排序文件夹")
+                            .accessibilityLabel("排序文件夹")
+                            .charkleTooltip("排序文件夹", group: "sidebar-headers", edge: .trailing)
                         }
                         if let onImportMaterialPackage {
                             Button {
@@ -871,7 +929,8 @@ public struct SidebarView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .help("导入素材包 / PureRef 场景 (.eaglepack / .library / .pur)… (⌘⇧I)")
+                            .accessibilityLabel("导入素材包")
+                            .charkleTooltip("导入素材包", shortcut: "⇧⌘I", group: "sidebar-headers", edge: .trailing)
                         }
                         Button {
                             toggleFolderCreation(target: .root)
@@ -883,7 +942,8 @@ public struct SidebarView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("新建文件夹（也可直接拖入外部文件夹、.eaglepack 素材包或 .pur 场景）")
+                        .accessibilityLabel("新建文件夹")
+                        .charkleTooltip("新建文件夹", group: "sidebar-headers", edge: .trailing)
                     }
                     .padding(.trailing, 10)
                     .padding(.vertical, 2)
@@ -901,7 +961,7 @@ public struct SidebarView: View {
                     }
 
                     if library.folders.isEmpty && creationTarget == nil {
-                        Text("暂无文件夹，点击 + 或拖入文件夹 / .eaglepack 素材包")
+                        Text("暂无文件夹")
                             .font(CharkleTheme.text(.caption))
                             .foregroundStyle(.tertiary)
                             .padding(.horizontal, 14)
@@ -1018,9 +1078,9 @@ public struct SidebarView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
             }
+            .charkleTooltip("设置", shortcut: "⌘,", group: "sidebar-footer", edge: .top)
             .padding(.horizontal, 8)
             .padding(.vertical, 7)
-            .help("打开 Charkle 设置 (⌘,)")
         }
     }
 
@@ -1063,7 +1123,11 @@ public struct SidebarView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(isTagsSectionExpanded ? "收起标签栏" : "展开常用标签")
+                .charkleTooltip(
+                    isTagsSectionExpanded ? "收起标签" : "展开标签",
+                    group: "sidebar-headers",
+                    edge: .top
+                )
 
                 Button {
                     isAllTagsPopoverPresented = true
@@ -1078,13 +1142,13 @@ public struct SidebarView: View {
                         .contentShape(Capsule(style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .charkleTooltip("全部标签 (\(library.tagCounts.count))", group: "sidebar-headers", edge: .trailing)
                 .padding(.bottom, 4)
                 .popover(isPresented: $isAllTagsPopoverPresented, arrowEdge: .trailing) {
                     allTagsPopoverContent
                         .environment(\.charkleAccentSource, accentSource)
                         .tint(activeAccent)
                 }
-                .help("查看并搜索全部 \(library.tagCounts.count) 个标签")
 
                 Button {
                     withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
@@ -1099,9 +1163,14 @@ public struct SidebarView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(isTagsSectionExpanded ? "收起标签" : "展开标签")
+                .charkleTooltip(
+                    isTagsSectionExpanded ? "收起标签" : "展开标签",
+                    group: "sidebar-headers",
+                    edge: .trailing
+                )
                 .padding(.trailing, 8)
                 .padding(.bottom, 4)
-                .help(isTagsSectionExpanded ? "收起标签栏" : "展开常用标签")
             }
 
             if isTagsSectionExpanded {
@@ -1157,7 +1226,7 @@ public struct SidebarView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "ellipsis.circle")
                                 .font(.system(size: 12, weight: .medium))
-                            Text("查看全部 \(library.tagCounts.count) 个标签（已隐藏 \(hiddenCount) 个）")
+                            Text("全部标签 (\(library.tagCounts.count))")
                                 .font(CharkleTheme.text(.caption, weight: .medium))
                                 .lineLimit(1)
                             Spacer()
@@ -1192,7 +1261,7 @@ public struct SidebarView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
-                TextField("搜索全部 \(library.tagCounts.count) 个标签…", text: $allTagsSearchQuery)
+                TextField("搜索标签…", text: $allTagsSearchQuery)
                     .textFieldStyle(.plain)
                     .font(CharkleTheme.text(.body))
                 if !allTagsSearchQuery.isEmpty {
@@ -1395,7 +1464,7 @@ public struct SidebarView: View {
                         Image(systemName: "arrow.down.circle.fill")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
-                            .help("文件夹素材始终保留在本地")
+                            .charkleTooltip("已保留在本地", group: "sidebar-folder-actions", edge: .top)
                     }
 
                     let displayCount = library.subtreeAssetCount(for: folder.id)
@@ -1424,7 +1493,8 @@ public struct SidebarView: View {
                         .onTapGesture {
                             toggleFolderCreation(target: .subfolder(folder.id))
                         }
-                        .help("在「\(folder.name)」内新建子文件夹")
+                        .accessibilityLabel("新建子文件夹")
+                        .charkleTooltip("新建子文件夹", group: "sidebar-folder-actions", edge: .trailing)
                 }
             }
             .padding(.leading, 4 + indent)
@@ -1510,16 +1580,15 @@ public struct SidebarView: View {
         }
         .contextMenu {
             let isBatch = targetFolderIDs.count > 1
-            let batchLabel = isBatch ? "（已选 \(targetFolderIDs.count) 个文件夹）" : ""
 
             if !isBatch && !library.cutAssetIDs.isEmpty {
                 Button {
                     Task {
                         let count = await library.pasteCutAssets(toFolderID: folder.id)
-                        coordinator.showToast("已将 \(count) 项素材移至「\(folder.name)」", icon: "folder")
+                        coordinator.showToast("已将 \(count) 项移至「\(folder.name)」", icon: "folder")
                     }
                 } label: {
-                    Label("粘贴移动至此文件夹（\(library.cutAssetIDs.count) 项）", systemImage: "doc.on.clipboard")
+                    Label("粘贴至此 (\(library.cutAssetIDs.count))", systemImage: "doc.on.clipboard")
                 }
                 Divider()
             }
@@ -1530,35 +1599,14 @@ public struct SidebarView: View {
                 } label: {
                     Label("新建子文件夹…", systemImage: "folder.badge.plus")
                 }
-                Button("重命名…") {
+                Button {
                     renameDraft = folder.name
                     renamingFolderID = folder.id
                     DispatchQueue.main.async {
                         isRenameFieldFocused = true
                     }
-                }
-                if let onExportFolderToPureRef {
-                    Menu {
-                        Button {
-                            onExportFolderToPureRef(folder, true)
-                        } label: {
-                            Label("在 PureRef 中打开", systemImage: "arrow.up.forward.app")
-                        }
-                        Button {
-                            onExportFolderToPureRef(folder, false)
-                        } label: {
-                            Label("导出为 PureRef (.pur)…", systemImage: "square.and.arrow.up")
-                        }
-                    } label: {
-                        Label("发送到 PureRef", systemImage: "square.grid.2x2")
-                    }
-                }
-                if let onOpenSmartDeduplication {
-                    Button {
-                        onOpenSmartDeduplication(folder.id)
-                    } label: {
-                        Label("在此文件夹中智能去重…", systemImage: "square.on.square.dashed")
-                    }
+                } label: {
+                    Label("重命名…", systemImage: "pencil")
                 }
             }
 
@@ -1571,34 +1619,13 @@ public struct SidebarView: View {
                         coordinator.showToast(isBatch ? "已将 \(targetFolderIDs.count) 个文件夹移至顶层" : "已将「\(folder.name)」移至顶层", icon: "folder")
                     }
                 } label: {
-                    Label("移至顶层目录\(batchLabel)", systemImage: "arrow.up.left.square")
+                    Label("移至顶层", systemImage: "arrow.up.left.square")
                 }
             }
 
             Divider()
 
-            // Offline Pin / Clear Offline Cache
-            Button {
-                Task {
-                    let count = await library.setFoldersPinnedOffline(targetFolderIDs, pinned: true)
-                    coordinator.showToast("已将 \(count) 项素材设为始终保留在本地", icon: "arrow.down.circle.fill")
-                }
-            } label: {
-                Label("始终保留在本地\(batchLabel)", systemImage: "arrow.down.circle.fill")
-            }
-
-            Button {
-                Task {
-                    let count = await library.setFoldersPinnedOffline(targetFolderIDs, pinned: false)
-                    coordinator.showToast("已清理 \(count) 项素材的离线缓存锁定", icon: "icloud")
-                }
-            } label: {
-                Label("清理离线缓存\(batchLabel)", systemImage: "icloud")
-            }
-
-            Divider()
-
-            // macOS-style Folder Color Quick Submenu + Customize Folder Popover
+            // Appearance & Color Submenu
             Menu {
                 let isDarkMenu = colorScheme == .dark
                 Button {
@@ -1610,7 +1637,7 @@ public struct SidebarView: View {
                     }
                 } label: {
                     Label {
-                        Text(folder.colorHex == nil ? "恢复默认颜色  ✓" : "恢复默认颜色")
+                        Text(folder.colorHex == nil ? "默认颜色  ✓" : "默认颜色")
                     } icon: {
                         Image(nsImage: CharkleIconCache.shared.menuFolderIcon(colorHex: nil, isDark: isDarkMenu))
                     }
@@ -1633,14 +1660,64 @@ public struct SidebarView: View {
                         }
                     }
                 }
+                Divider()
+                Button {
+                    customizingFolderID = folder.id
+                } label: {
+                    Label("自定义图标与颜色…", systemImage: "slider.horizontal.3")
+                }
             } label: {
-                Label("更改文件夹颜色\(batchLabel)", systemImage: "paintpalette")
+                Label("外观与颜色", systemImage: "paintpalette")
             }
 
-            Button {
-                customizingFolderID = folder.id
+            // Offline & Tools Submenu
+            Menu {
+                Button {
+                    Task {
+                        let count = await library.setFoldersPinnedOffline(targetFolderIDs, pinned: true)
+                        coordinator.showToast("已将 \(count) 项保留在本地", icon: "arrow.down.circle.fill")
+                    }
+                } label: {
+                    Label("保留在本地", systemImage: "arrow.down.circle.fill")
+                }
+
+                Button {
+                    Task {
+                        let count = await library.setFoldersPinnedOffline(targetFolderIDs, pinned: false)
+                        coordinator.showToast("已清理 \(count) 项离线缓存", icon: "icloud")
+                    }
+                } label: {
+                    Label("清理离线缓存", systemImage: "icloud")
+                }
+
+                if !isBatch && (onOpenSmartDeduplication != nil || onExportFolderToPureRef != nil) {
+                    Divider()
+                    if let onOpenSmartDeduplication {
+                        Button {
+                            onOpenSmartDeduplication(folder.id)
+                        } label: {
+                            Label("文件夹内去重…", systemImage: "square.on.square.dashed")
+                        }
+                    }
+                    if let onExportFolderToPureRef {
+                        Menu {
+                            Button {
+                                onExportFolderToPureRef(folder, true)
+                            } label: {
+                                Label("在 PureRef 中打开", systemImage: "arrow.up.forward.app")
+                            }
+                            Button {
+                                onExportFolderToPureRef(folder, false)
+                            } label: {
+                                Label("导出为 .pur…", systemImage: "square.and.arrow.up")
+                            }
+                        } label: {
+                            Label("发送到 PureRef", systemImage: "square.grid.2x2")
+                        }
+                    }
+                }
             } label: {
-                Label("自定义文件夹…", systemImage: "tag")
+                Label("离线与工具", systemImage: "ellipsis.circle")
             }
 
             Divider()
@@ -1661,14 +1738,20 @@ public struct SidebarView: View {
                     )
                 }
             } label: {
-                Label("删除文件夹（素材退回收件箱）\(batchLabel)", systemImage: "folder.badge.minus")
+                Label(
+                    isBatch ? "仅删除 \(targetFolderIDs.count) 个文件夹" : "仅删除文件夹",
+                    systemImage: "folder.badge.minus"
+                )
             }
 
             Button(role: .destructive) {
                 let targets = targetFolderIDs.compactMap { id in library.folders.first(where: { $0.id == id }) }
                 pendingDeleteWithContentsFolders = targets
             } label: {
-                Label("删除文件夹及其中素材…\(batchLabel)", systemImage: "trash")
+                Label(
+                    isBatch ? "删除 \(targetFolderIDs.count) 个文件夹与素材…" : "删除文件夹与素材…",
+                    systemImage: "trash"
+                )
             }
         }
     }
@@ -2051,14 +2134,14 @@ extension SidebarView {
                     Circle()
                         .fill(CharkleTheme.positive(for: colorScheme))
                         .frame(width: 6, height: 6)
-                        .help("当前活跃情绪板（刘海直投目标）")
+                        .charkleTooltip("当前活跃情绪板", group: "sidebar-row-badges", edge: .top)
                 }
 
                 if isPinnedOffline {
                     Image(systemName: "arrow.down.circle.fill")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                        .help("已始终保留在本地")
+                        .charkleTooltip("已保留在本地", group: "sidebar-row-badges", edge: .top)
                 }
 
                 if let count = badgeCount, count > 0 {

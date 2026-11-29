@@ -14,10 +14,10 @@ public struct ExternalAgentsSettingsPane: View {
     @State private var newTokenScope: ExternalAgentAccessLevel = .inboxAndEnrich
 
     private static let samplePrompts: [(title: String, prompt: String)] = [
-        ("找参考图并建情绪板", "帮我用 Charkle MCP 挑 10 张温暖胶片质感、偏奶油色调的咖啡馆参考图，先看联系表去重，再生成一块名为「早秋咖啡馆视觉」的情绪板。"),
-        ("批量智能整理收件箱", "帮我查看 Charkle 收件箱里未整理的素材并附上文件夹建议，先用 dry_run 给我看变更摘要，确认后再一次批量归档到现有文件夹。"),
-        ("视觉去重清理", "扫描 Charkle 素材库中的重复图片并拼出对比联系表，帮我挑出画质最干净的无水印版本，确认后合并标签并把副本移入废纸篓。"),
-        ("撤回上一次 AI 整理", "查看 Charkle 最近一次外部 Agent 整理记录（run_id），并帮我回滚。")
+        ("找图建板", "用 Charkle 挑 10 张温暖胶片质感、奶油色调的咖啡馆参考图，去重后生成一块名为「早秋咖啡馆」的情绪板。"),
+        ("整理收件箱", "查看 Charkle 收件箱未整理素材并给出文件夹归类预览，我确认后再批量归档。"),
+        ("去重清理", "扫描 Charkle 重复图片并对比画质，确认后合并标签并将低画质副本移至废纸篓。"),
+        ("撤回整理", "查看 Charkle 最近一次外部 Agent 整理记录并回滚。")
     ]
 
     public init(syncAndAI: SyncAndAIStore) {
@@ -90,9 +90,9 @@ public struct ExternalAgentsSettingsPane: View {
         )
 
         VStack(alignment: .leading, spacing: 18) {
-            SettingsSection("MCP 双通道开关与安全边界") {
+            SettingsSection("MCP 服务") {
                 SettingsRow(
-                    title: "本机 MCP 服务（stdio）",
+                    title: "本机 MCP（stdio）",
                     subtitle: stdioStatusSubtitle(enabled: draftConfig.mcpEnabled, helperReady: helperReady),
                     subtitleColor: !draftConfig.mcpEnabled
                         ? .secondary
@@ -118,8 +118,7 @@ public struct ExternalAgentsSettingsPane: View {
                     SettingsCardDivider()
 
                     SettingsRow(
-                        title: "本机 stdio 访问权限",
-                        subtitle: draftConfig.accessLevel.summary
+                        title: "访问权限"
                     ) {
                         Picker("", selection: accessBinding) {
                             ForEach(ExternalAgentAccessLevel.allCases, id: \.self) { level in
@@ -135,7 +134,7 @@ public struct ExternalAgentsSettingsPane: View {
                 SettingsCardDivider()
 
                 SettingsRow(
-                    title: "HTTP MCP 服务（跨机器 / 远程接入）",
+                    title: "HTTP MCP",
                     subtitle: httpStatusSubtitle(enabled: draftConfig.httpMCPEnabled, isRunning: bridge.isRunning, endpoint: activeEndpoint),
                     subtitleColor: draftConfig.httpMCPEnabled && bridge.isRunning
                         ? SettingsPalette.positiveInk(for: colorScheme)
@@ -159,10 +158,7 @@ public struct ExternalAgentsSettingsPane: View {
                     SettingsCardDivider()
 
                     SettingsRow(
-                        title: "允许跨机器远程接入（局域网 / Tailscale）",
-                        subtitle: draftConfig.allowRemoteHTTPMCP
-                            ? "HTTP MCP 已监听所有网卡（必须携带独立作用域密钥）；浏览器扩展接口仍严格限制本机 127.0.0.1"
-                            : "默认仅限本机 127.0.0.1 访问；开启后可让其他电脑、容器或云端沙箱通过局域网 / Tailscale 远程接入"
+                        title: "允许局域网远程接入"
                     ) {
                         Toggle("", isOn: remoteBindBinding)
                             .labelsHidden()
@@ -175,60 +171,41 @@ public struct ExternalAgentsSettingsPane: View {
                     SettingsCardDivider()
 
                     SettingsRow(
-                        title: "MCP v2 内核与数据库自检",
-                        subtitle: syncAndAI.externalAgentSelfCheckSummary
-                            ?? "验证 10 项纯 MCP 安全工具、5 项动态资源、5 套工作流与 SQLite WAL 数据库连通性",
+                        title: "连通性检查",
+                        subtitle: syncAndAI.externalAgentSelfCheckSummary,
                         subtitleColor: selfCheckSubtitleColor()
                     ) {
-                        Button(syncAndAI.isRunningExternalAgentSelfCheck ? "自检中…" : "运行自检") {
+                        Button(syncAndAI.isRunningExternalAgentSelfCheck ? "检查中…" : "运行检查") {
                             Task { await syncAndAI.runExternalAgentSelfCheck() }
                         }
                         .buttonStyle(SettingsSecondaryButtonStyle())
                         .disabled(syncAndAI.isRunningExternalAgentSelfCheck)
                         .fixedSize()
                     }
-
-                    InlineGuideDisclosure("安全边界与撤销保障") {
-                        SettingsGuideStep(
-                            "1",
-                            title: "永不允许彻底删除素材或删文件夹",
-                            detail: "即使开启最高权限，所有移除与去重合并均只能移入可恢复废纸篓。"
-                        )
-                        SettingsGuideStep(
-                            "2",
-                            title: "每次写操作自动签发 run_id，支持跨端回滚",
-                            detail: "批量整理、改目录、修补情绪板与去重合并均可随时调用 rollback_run 无损撤销并同步五端。"
-                        )
-                        SettingsGuideStep(
-                            "3",
-                            title: "远程 HTTP MCP 严格隔离本机硬盘路径与扩展配对",
-                            detail: "远程密钥以 SHA-256 哈希存储，禁用服务端 file_path 探测；浏览器扩展自动配对永久锁定 127.0.0.1。"
-                        )
-                    }
                 }
             }
 
             if draftConfig.httpMCPEnabled {
-                SettingsSection("远程 HTTP MCP 地址与作用域密钥（Scoped Tokens）") {
+                SettingsSection("远程连接与密钥") {
                     SettingsRow(
-                        title: "HTTP MCP 接口地址",
+                        title: "接口地址",
                         subtitle: activeEndpoint
                     ) {
                         HStack(spacing: 8) {
                             Button("复制地址") {
                                 SettingsHelpers.copyToClipboard(
                                     activeEndpoint,
-                                    toast: "已复制 HTTP MCP 地址",
+                                    toast: "已复制地址",
                                     syncAndAI: syncAndAI
                                 )
                             }
                             .buttonStyle(SettingsSecondaryButtonStyle())
                             .fixedSize()
 
-                            Button("复制 JSON 配置") {
+                            Button("复制配置") {
                                 SettingsHelpers.copyToClipboard(
                                     httpJSON,
-                                    toast: "已复制 HTTP MCP JSON 配置",
+                                    toast: "已复制配置",
                                     syncAndAI: syncAndAI
                                 )
                             }
@@ -240,12 +217,8 @@ public struct ExternalAgentsSettingsPane: View {
                     SettingsCardDivider()
 
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("创建新的作用域密钥（每把钥匙独立绑定权限，互不干扰）")
-                            .font(CharkleTheme.text(.caption, weight: .medium))
-                            .foregroundStyle(.secondary)
-
                         HStack(spacing: 8) {
-                            TextField("例如：云端开发机 / 收件箱自动分拣", text: $newTokenName)
+                            TextField("密钥名称", text: $newTokenName)
                                 .textFieldStyle(.roundedBorder)
                                 .font(CharkleTheme.text(.caption))
 
@@ -269,14 +242,14 @@ public struct ExternalAgentsSettingsPane: View {
                         if let freshToken = syncAndAI.lastCreatedAgentTokenPlaintext {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
-                                    Text("新密钥「\(syncAndAI.lastCreatedAgentTokenName ?? "")」明文仅显示一次，请妥善复制：")
+                                    Text("仅显示一次，请立即复制")
                                         .font(CharkleTheme.text(.caption, weight: .semibold))
                                         .foregroundStyle(SettingsPalette.positiveInk(for: colorScheme))
                                     Spacer()
-                                    Button("复制密钥") {
+                                    Button("复制") {
                                         SettingsHelpers.copyToClipboard(
                                             freshToken,
-                                            toast: "已复制远程 MCP 密钥",
+                                            toast: "已复制密钥",
                                             syncAndAI: syncAndAI
                                         )
                                     }
@@ -297,7 +270,8 @@ public struct ExternalAgentsSettingsPane: View {
                             )
                         }
                     }
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
 
                     if !draftConfig.tokens.isEmpty {
                         SettingsCardDivider()
@@ -346,26 +320,27 @@ public struct ExternalAgentsSettingsPane: View {
                                 }
                             }
                         }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
                     }
 
-                    InlineGuideDisclosure("查看远程 HTTP MCP JSON 配置片段") {
+                    InlineGuideDisclosure("查看 JSON 配置") {
                         SettingsCodeSnippet(httpJSON)
                     }
                 }
             }
 
             SettingsSection(
-                "接入本机 AI 客户端（stdio MCP，关闭应用仍可用）",
-                caption: draftConfig.mcpEnabled ? nil : "本机 stdio MCP 已关闭，开启上方开关后生效"
+                "本机客户端",
+                caption: draftConfig.mcpEnabled ? nil : "需先开启本机 MCP"
             ) {
                 SettingsRow(
-                    title: "Claude Code / Codex",
-                    subtitle: "在终端执行以下命令注册本机原生 MCP 服务"
+                    title: "Claude Code / Codex"
                 ) {
-                    Button("复制 Claude Code 命令") {
+                    Button("复制命令") {
                         SettingsHelpers.copyToClipboard(
                             claudeCodeCmd,
-                            toast: "已复制 Claude Code 接入命令",
+                            toast: "已复制接入命令",
                             syncAndAI: syncAndAI
                         )
                     }
@@ -373,20 +348,19 @@ public struct ExternalAgentsSettingsPane: View {
                     .fixedSize()
                 }
 
-                InlineGuideDisclosure("查看 Claude Code / Codex 接入命令") {
+                InlineGuideDisclosure("查看终端命令") {
                     SettingsCodeSnippet(claudeCodeCmd + "\n" + codexCmd)
                 }
 
                 SettingsCardDivider()
 
                 SettingsRow(
-                    title: "Antigravity / Cursor / Claude Desktop",
-                    subtitle: "复制标准 stdio MCP JSON 粘贴至客户端配置即可"
+                    title: "Antigravity / Cursor / Claude Desktop"
                 ) {
-                    Button("复制 JSON 配置") {
+                    Button("复制配置") {
                         SettingsHelpers.copyToClipboard(
                             stdioJSON,
-                            toast: "已复制本机 stdio MCP JSON 配置",
+                            toast: "已复制配置",
                             syncAndAI: syncAndAI
                         )
                     }
@@ -394,47 +368,36 @@ public struct ExternalAgentsSettingsPane: View {
                     .fixedSize()
                 }
 
-                InlineGuideDisclosure("查看本机 stdio MCP JSON 配置片段") {
+                InlineGuideDisclosure("查看 JSON 配置") {
                     SettingsCodeSnippet(stdioJSON)
                 }
             }
             .opacity(draftConfig.mcpEnabled ? 1.0 : 0.72)
 
-            SettingsSection("MCP v2 能力清单与常用对话") {
-                SettingsRow(
-                    title: "10 项正交安全工具、5 项动态资源、5 套内置工作流",
-                    subtitle: "library_overview / query_assets（一跳联系表 + 会话去重）/ inspect_assets（局部放大 + 跨机下载）/ get_board / ingest_assets（跨机上传）/ organize_assets（异构批量 + dry_run）/ manage_folder / save_moodboard / deduplicate_assets / rollback_run"
-                ) {
-                    EmptyView()
-                }
-
-                InlineGuideDisclosure("常用对话示例") {
-                    ForEach(Array(Self.samplePrompts.enumerated()), id: \.element.title) { index, item in
-                        if index > 0 {
-                            CharkleHairlineDivider()
-                        }
-                        HStack(alignment: .top, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
+            SettingsSection("常用指令") {
+                HStack(spacing: 8) {
+                    ForEach(Self.samplePrompts, id: \.title) { item in
+                        Button {
+                            SettingsHelpers.copyToClipboard(
+                                item.prompt,
+                                toast: "已复制「\(item.title)」指令",
+                                syncAndAI: syncAndAI
+                            )
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.system(size: 10.5))
                                 Text(item.title)
-                                    .font(CharkleTheme.text(.caption, weight: .semibold))
-                                Text("“\(item.prompt)”")
-                                    .font(CharkleTheme.text(.caption))
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                    .lineLimit(1)
                             }
-                            Spacer(minLength: 8)
-                            Button("复制") {
-                                SettingsHelpers.copyToClipboard(
-                                    item.prompt,
-                                    toast: "已复制示例提示词",
-                                    syncAndAI: syncAndAI
-                                )
-                            }
-                            .buttonStyle(SettingsSecondaryButtonStyle())
-                            .fixedSize()
                         }
+                        .buttonStyle(SettingsSecondaryButtonStyle())
+                        .fixedSize()
                     }
+                    Spacer(minLength: 0)
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             }
         }
         .onAppear {
@@ -445,22 +408,14 @@ public struct ExternalAgentsSettingsPane: View {
         }
     }
 
-    private func stdioStatusSubtitle(enabled: Bool, helperReady: Bool) -> String {
-        guard enabled else {
-            return "已关闭，本机 stdio MCP 请求将被拦截"
-        }
-        return helperReady
-            ? "原生 Swift stdio MCP 助手已就绪（10 项安全工具，退出应用亦可查库）"
-            : "开发态运行，打包为 Charkle.app 后自动内置原生 stdio MCP 助手"
+    private func stdioStatusSubtitle(enabled: Bool, helperReady: Bool) -> String? {
+        guard enabled else { return nil }
+        return helperReady ? "已就绪" : "未找到内置助手，请使用完整版应用"
     }
 
-    private func httpStatusSubtitle(enabled: Bool, isRunning: Bool, endpoint: String) -> String {
-        guard enabled else {
-            return "已关闭，远程与本地 HTTP MCP 请求均被拦截"
-        }
-        return isRunning
-            ? "已就绪，监听 \(endpoint)（需携带作用域密钥）"
-            : "已开启，等待内置 HTTP 服务启动"
+    private func httpStatusSubtitle(enabled: Bool, isRunning: Bool, endpoint: String) -> String? {
+        guard enabled else { return nil }
+        return isRunning ? endpoint : "等待服务启动"
     }
 
     private func selfCheckSubtitleColor() -> Color {

@@ -11,9 +11,14 @@ import WebKit
 /// authenticated Pinterest cookies even on SPA redirects.
 struct PinterestLoginSheetMac: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.charkleAccentSource) private var accentSource
 
     let onVerifySession: () async -> Bool
     let onDismiss: () -> Void
+
+    private var activeAccent: Color {
+        CharkleTheme.accent(for: colorScheme, source: accentSource)
+    }
 
     @State private var currentURLString: String = PinterestSessionBridge.loginURL.absoluteString
     @State private var isLoadingPage: Bool = true
@@ -38,8 +43,8 @@ struct PinterestLoginSheetMac: View {
                 HStack(spacing: 8) {
                     Image(systemName: "lock.shield")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(CharkleTheme.accent(for: colorScheme))
-                    Text("正在第三方账号验证窗口（\(URL(string: currentURLString)?.host() ?? "OAuth")）")
+                        .foregroundStyle(activeAccent)
+                    Text("账号验证（\(URL(string: currentURLString)?.host() ?? "OAuth")）")
                         .font(CharkleTheme.text(.caption, weight: .medium))
                         .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                         .lineLimit(1)
@@ -79,7 +84,7 @@ struct PinterestLoginSheetMac: View {
                 if isLoadingPage {
                     ProgressView()
                         .progressViewStyle(.linear)
-                        .tint(CharkleTheme.accent(for: colorScheme))
+                        .tint(activeAccent)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -89,7 +94,7 @@ struct PinterestLoginSheetMac: View {
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(CharkleTheme.accent(for: colorScheme))
+                        .foregroundStyle(activeAccent)
                     Text(statusHint)
                         .font(CharkleTheme.text(.caption))
                         .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
@@ -131,7 +136,7 @@ struct PinterestLoginSheetMac: View {
             }
 
             VStack(alignment: .leading, spacing: 1) {
-                Text("登录 Pinterest 账号")
+                Text("登录 Pinterest")
                     .font(CharkleTheme.text(.body, weight: .semibold))
                 Text(URL(string: currentURLString)?.host() ?? "www.pinterest.com")
                     .font(CharkleTheme.text(.caption))
@@ -223,7 +228,7 @@ struct PinterestLoginSheetMac: View {
             guard !Task.isCancelled else { return }
             isVerifying = false
             if !ok {
-                statusHint = "若页面已完成登录，可点击右上角「已完成登录」手动同步状态。"
+                statusHint = "请点击「已完成登录」同步状态"
             }
         }
     }
@@ -238,7 +243,7 @@ struct PinterestLoginSheetMac: View {
             guard !Task.isCancelled else { return }
             isVerifying = false
             if !ok {
-                statusHint = "暂未检测到已登录的 Pinterest 会话，请先在下方网页完成登录后再点击验证。"
+                statusHint = "未检测到登录状态，请先完成登录"
             }
         }
     }

@@ -363,6 +363,27 @@ public struct DriveSyncConfig: Codable, Hashable, Sendable {
         #endif
     }
 
+    public nonisolated static let defaultAutoSyncIntervalSeconds: Int = 300
+
+    public nonisolated static let autoSyncIntervalOptions: [(seconds: Int, label: String)] = [
+        (120, "每 2 分钟"),
+        (300, "每 5 分钟"),
+        (600, "每 10 分钟"),
+        (1800, "每 30 分钟"),
+        (0, "仅手动")
+    ]
+
+    /// Computes the minimum cooldown before an app-foreground activation triggers a quiet sync.
+    /// Returns `nil` when auto-sync is disabled (`0`, manual-only), `180s` at the default 5-minute interval,
+    /// and scales proportionally for shorter/longer intervals without colliding with background polling.
+    public nonisolated static func foregroundSyncCooldownSeconds(for autoSyncIntervalSeconds: Int) -> TimeInterval? {
+        guard autoSyncIntervalSeconds > 0 else { return nil }
+        if autoSyncIntervalSeconds <= 180 {
+            return TimeInterval(autoSyncIntervalSeconds)
+        }
+        return min(600, max(180, TimeInterval(autoSyncIntervalSeconds) / 2))
+    }
+
     public init(
         mode: DriveTransportMode = .directAPIWithGDirect,
         rootFolderName: String = "Charkle",
@@ -376,7 +397,7 @@ public struct DriveSyncConfig: Codable, Hashable, Sendable {
         webDAVUsername: String = "",
         webDAVRemotePath: String = "/Charkle",
         localLibraryPath: String = DriveSyncConfig.defaultLocalLibraryPath,
-        autoSyncIntervalSeconds: Int = 120,
+        autoSyncIntervalSeconds: Int = DriveSyncConfig.defaultAutoSyncIntervalSeconds,
         syncThumbnails: Bool = true,
         syncEmbeddings: Bool = true,
         backends: [SyncBackendProfile] = []
@@ -420,7 +441,7 @@ public struct DriveSyncConfig: Codable, Hashable, Sendable {
         webDAVUsername = try c.decodeIfPresent(String.self, forKey: .webDAVUsername) ?? ""
         webDAVRemotePath = try c.decodeIfPresent(String.self, forKey: .webDAVRemotePath) ?? "/Charkle"
         localLibraryPath = try c.decodeIfPresent(String.self, forKey: .localLibraryPath) ?? DriveSyncConfig.defaultLocalLibraryPath
-        autoSyncIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .autoSyncIntervalSeconds) ?? 120
+        autoSyncIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .autoSyncIntervalSeconds) ?? DriveSyncConfig.defaultAutoSyncIntervalSeconds
         syncThumbnails = try c.decodeIfPresent(Bool.self, forKey: .syncThumbnails) ?? true
         syncEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .syncEmbeddings) ?? true
         backends = try c.decodeIfPresent([SyncBackendProfile].self, forKey: .backends) ?? []
@@ -882,6 +903,10 @@ public enum DriveTransportError: Error, LocalizedError, Sendable {
 /// Primary transport seam implemented by DirectAPITransport, MountedVolumeTransport, and InMemoryDriveTransport.
 public protocol DriveTransport: Sendable {
     var displayName: String { get }
+    /// `true` when `listChanges(pageToken:)` observes changes across the entire synced space
+    /// (including `.charkle/ops`, `.charkle/boards`, `.charkle/thumbnails`, and user folders),
+    /// enabling single-request zero-change background fast-path checks.
+    var supportsGlobalChangeFeedFastPath: Bool { get }
 
     func accountInfo() async throws -> DriveAccountInfo
     func fetchStartPageToken() async throws -> String
@@ -918,6 +943,8 @@ public protocol DriveTransport: Sendable {
 }
 
 public extension DriveTransport {
+    var supportsGlobalChangeFeedFastPath: Bool { false }
+
     func downloadFile(_ file: RemoteDriveFile, to destinationURL: URL) async throws {
         try await downloadFile(fileID: file.id, to: destinationURL)
     }

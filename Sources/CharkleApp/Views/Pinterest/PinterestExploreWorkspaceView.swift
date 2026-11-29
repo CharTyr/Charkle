@@ -1,4 +1,5 @@
 import AppKit
+import CharkleCanvas
 import CharkleCore
 import SwiftUI
 
@@ -58,7 +59,7 @@ public struct PinterestExploreWorkspaceView: View {
                 VStack(spacing: 12) {
                     ProgressView()
                         .controlSize(.regular)
-                    Text("正在检查 Pinterest 登录状态…")
+                    Text("正在检查登录状态…")
                         .font(CharkleTheme.text(.body))
                         .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                 }
@@ -187,7 +188,7 @@ public struct PinterestExploreWorkspaceView: View {
                 VStack(spacing: 12) {
                     ProgressView()
                         .controlSize(.regular)
-                    Text("正在铺展 Pinterest 无限灵感空间…")
+                    Text("正在加载灵感空间…")
                         .font(CharkleTheme.text(.body, weight: .medium))
                         .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                 }
@@ -295,7 +296,8 @@ public struct PinterestExploreWorkspaceView: View {
                     }
                     .buttonStyle(.plain)
                     .charkleLiquidGlass(.regular, in: Circle(), interactive: true)
-                    .help("展开左侧边栏")
+                    .accessibilityLabel("展开左侧边栏")
+                    .charkleTooltip("展开左侧边栏", group: "pinterest-controls", edge: .bottom)
                 }
 
                 // Feed Source & Boards Switcher
@@ -342,7 +344,7 @@ public struct PinterestExploreWorkspaceView: View {
                             controller.isBoardImportSheetPresented = true
                             Task { await controller.refreshBoards() }
                         } label: {
-                            Label("批量导入收藏（按画板分目录）…", systemImage: "square.and.arrow.down.on.square")
+                            Label("导入画板收藏…", systemImage: "square.and.arrow.down.on.square")
                         }
                     } label: {
                         HStack(spacing: 5) {
@@ -416,7 +418,7 @@ public struct PinterestExploreWorkspaceView: View {
                 }
                 .buttonStyle(.plain)
                 .charkleLiquidGlass(.regular, in: Capsule(style: .continuous), interactive: true)
-                .help("批量导入 Pinterest 收藏，自动按画板分目录存入素材库")
+                .charkleTooltip("导入画板收藏", group: "pinterest-controls", edge: .bottom)
 
                 // Zoom Controls & Reset Camera Capsule
                 HStack(spacing: 2) {
@@ -429,7 +431,8 @@ public struct PinterestExploreWorkspaceView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("缩小视野")
+                    .accessibilityLabel("缩小")
+                    .charkleTooltip("缩小", group: "pinterest-controls", edge: .bottom)
 
                     Button {
                         cameraCommand = PinterestCameraCommandMac(action: .resetCenter)
@@ -440,7 +443,7 @@ public struct PinterestExploreWorkspaceView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("回到中心并重置缩放")
+                    .charkleTooltip("重置视图", group: "pinterest-controls", edge: .bottom)
 
                     Button {
                         cameraCommand = PinterestCameraCommandMac(action: .zoomBy(1.28))
@@ -451,7 +454,8 @@ public struct PinterestExploreWorkspaceView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("放大视野")
+                    .accessibilityLabel("放大")
+                    .charkleTooltip("放大", group: "pinterest-controls", edge: .bottom)
                 }
                 .padding(.horizontal, 4)
                 .frame(height: 36)
@@ -466,27 +470,27 @@ public struct PinterestExploreWorkspaceView: View {
                     Button {
                         Task { await controller.reloadFeed() }
                     } label: {
-                        Label("刷新当前灵感空间", systemImage: "arrow.clockwise")
+                        Label("刷新", systemImage: "arrow.clockwise")
                     }
                     Button {
                         controller.isBoardImportSheetPresented = true
                         Task { await controller.refreshBoards() }
                     } label: {
-                        Label("批量导入画板收藏…", systemImage: "square.and.arrow.down.on.square")
+                        Label("导入画板收藏…", systemImage: "square.and.arrow.down.on.square")
                     }
                     Button {
                         controller.isLoginSheetPresented = true
                     } label: {
-                        Label("打开 Pinterest 登录 / 验证窗口", systemImage: "person.crop.circle")
+                        Label("登录 / 验证账号", systemImage: "person.crop.circle")
                     }
                     Divider()
                     Button(role: .destructive) {
                         Task {
                             await controller.signOut()
-                            coordinator.showToast("已退出 Pinterest 账号", icon: "rectangle.portrait.and.arrow.right")
+                            coordinator.showToast("已退出 Pinterest", icon: "rectangle.portrait.and.arrow.right")
                         }
                     } label: {
-                        Label("退出 Pinterest 账号", systemImage: "rectangle.portrait.and.arrow.right")
+                        Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
                     }
                 } label: {
                     HStack(spacing: 6) {
@@ -516,13 +520,14 @@ public struct PinterestExploreWorkspaceView: View {
         }
     }
 
-    // MARK: - Bottom-Left Mode Switcher Pill (Icon-Only Browse vs. Rapid Cart Pick)
+    // MARK: - Bottom-Left Mode Switcher Pill (Browse vs. Fast-Pick)
 
     private var bottomModePill: some View {
         HStack(spacing: 3) {
             modeToggleButton(
                 symbol: "hand.draw",
-                tooltip: "浏览模式（点击打开条目详情）",
+                title: "浏览",
+                tooltip: "浏览详情",
                 isActive: !controller.fastPickMode
             ) {
                 withAnimation(CharkleMotion.accessible(CharkleMotion.hoverPress, reduced: reduceMotion)) {
@@ -532,7 +537,8 @@ public struct PinterestExploreWorkspaceView: View {
 
             modeToggleButton(
                 symbol: "cart.badge.plus",
-                tooltip: "快选入托盘模式（点击素材直接加入/移出托盘）",
+                title: "快选",
+                tooltip: "点选加入托盘",
                 isActive: controller.fastPickMode
             ) {
                 withAnimation(CharkleMotion.accessible(CharkleMotion.hoverPress, reduced: reduceMotion)) {
@@ -544,20 +550,31 @@ public struct PinterestExploreWorkspaceView: View {
         .charkleLiquidGlass(.regular, in: Capsule(style: .continuous), interactive: true)
     }
 
-    private func modeToggleButton(symbol: String, tooltip: String, isActive: Bool, action: @escaping () -> Void) -> some View {
+    private func modeToggleButton(
+        symbol: String,
+        title: String,
+        tooltip: String,
+        isActive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(isActive ? Color.white : CharkleTheme.secondaryInk(for: colorScheme))
-                .frame(width: 34, height: 28)
-                .background(
-                    isActive ? CharkleTheme.accentButtonFill(for: colorScheme, source: accentSource) : Color.clear,
-                    in: Capsule(style: .continuous)
-                )
-                .contentShape(Capsule())
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.system(size: 12, weight: .semibold))
+                Text(title)
+                    .font(CharkleTheme.text(.caption, weight: .semibold))
+            }
+            .foregroundStyle(isActive ? Color.white : CharkleTheme.secondaryInk(for: colorScheme))
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(
+                isActive ? CharkleTheme.accentButtonFill(for: colorScheme, source: accentSource) : Color.clear,
+                in: Capsule(style: .continuous)
+            )
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help(tooltip)
+        .charkleTooltip(tooltip, group: "pinterest-controls", edge: .top)
     }
 
     // MARK: - Floating Shopping-Cart Collection Tray ("托盘")
@@ -637,11 +654,13 @@ public struct PinterestExploreWorkspaceView: View {
                 Image(systemName: "cart.fill")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(activeAccent)
-                Text("Pinterest 采集托盘")
+                Text("采集托盘")
                     .font(CharkleTheme.text(.body, weight: .semibold))
-                Text("已勾选 \(controller.selectedTrayCount) / \(controller.trayCount) 项，点击卡片查看详情")
-                    .font(CharkleTheme.text(.caption))
-                    .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
+                if controller.trayCount > 0 {
+                    Text("\(controller.selectedTrayCount)/\(controller.trayCount)")
+                        .font(CharkleTheme.text(.caption).monospacedDigit())
+                        .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
+                }
 
                 Spacer()
 
@@ -687,11 +706,8 @@ public struct PinterestExploreWorkspaceView: View {
                     Image(systemName: "cart")
                         .font(.system(size: 26, weight: .light))
                         .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme).opacity(0.72))
-                    Text("托盘还是空的")
+                    Text("托盘为空")
                         .font(CharkleTheme.text(.body, weight: .medium))
-                    Text("悬停卡片点击右上角「+」，或切换到左下角「快选入托盘」模式批量点选加入")
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: 150)
@@ -754,7 +770,7 @@ public struct PinterestExploreWorkspaceView: View {
                         Image(systemName: "tag")
                             .font(.system(size: 11))
                             .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme).opacity(0.72))
-                        TextField("附加标签（逗号分隔，可选）", text: $trayExtraTagsText)
+                        TextField("附加标签…", text: $trayExtraTagsText)
                             .textFieldStyle(.plain)
                             .font(CharkleTheme.text(.caption))
                             .frame(width: 170)
@@ -782,8 +798,8 @@ public struct PinterestExploreWorkspaceView: View {
                             Image(systemName: "square.and.arrow.down")
                                 .font(.system(size: 12, weight: .semibold))
                             Text(controller.isImportingTray
-                                 ? "正在导入…"
-                                 : "批量导入已选 (\(controller.selectedTrayCount)) 到素材库")
+                                 ? "导入中…"
+                                 : "导入 \(controller.selectedTrayCount) 项")
                                 .font(CharkleTheme.text(.body, weight: .semibold))
                         }
                     }
@@ -831,7 +847,7 @@ public struct PinterestExploreWorkspaceView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help("点击打开此素材的 Pinterest 条目详情与相似灵感")
+                .charkleTooltip("查看详情", group: "pinterest-controls", edge: .top)
 
                 HStack {
                     Button {
@@ -843,7 +859,8 @@ public struct PinterestExploreWorkspaceView: View {
                             .background(Circle().fill(Color.black.opacity(isSelected ? 0.65 : 0.40)).padding(2))
                     }
                     .buttonStyle(.plain)
-                    .help(isSelected ? "取消勾选此项" : "勾选此项以批量导入或移除")
+                    .accessibilityLabel(isSelected ? "取消勾选" : "勾选")
+                    .charkleTooltip(isSelected ? "取消勾选" : "勾选", group: "pinterest-controls", edge: .top)
 
                     Spacer()
 
@@ -857,7 +874,8 @@ public struct PinterestExploreWorkspaceView: View {
                             .background(Color.black.opacity(0.56), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("从托盘移除")
+                    .accessibilityLabel("从托盘移除")
+                    .charkleTooltip("从托盘移除", group: "pinterest-controls", edge: .top)
                 }
                 .padding(6)
 
@@ -912,9 +930,10 @@ public struct PinterestExploreWorkspaceView: View {
                     }
                     .buttonStyle(.plain)
                     .charkleLiquidGlass(.regular, in: Circle(), interactive: true)
+                    .accessibilityLabel("展开左侧边栏")
+                    .charkleTooltip("展开左侧边栏", group: "pinterest-controls", edge: .bottom)
                     .padding(.leading, 86)
                     .padding(.top, 8)
-                    .help("展开左侧边栏")
                 }
             }
             Spacer()
@@ -922,27 +941,14 @@ public struct PinterestExploreWorkspaceView: View {
                 ZStack {
                     Circle()
                         .fill(activeAccent.opacity(colorScheme == .dark ? 0.20 : 0.12))
-                        .frame(width: 68, height: 68)
+                        .frame(width: 64, height: 64)
                     Image(systemName: "sparkles.rectangle.stack")
-                        .font(.system(size: 28, weight: .semibold))
+                        .font(.system(size: 26, weight: .semibold))
                         .foregroundStyle(activeAccent)
                 }
 
-                VStack(spacing: 6) {
-                    Text("在 Charkle 无限空间中浏览 Pinterest")
-                        .font(CharkleTheme.text(.title, weight: .semibold))
-                    Text("登录 Pinterest 后，可在无限画布中浏览灵感、批量加入托盘，或将画板按目录导入素材库。")
-                        .font(CharkleTheme.text(.body))
-                        .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 460)
-                }
-
-                HStack(spacing: 12) {
-                    featureChip(icon: "hand.draw", text: "360° 无限空间 & 锚点缩放")
-                    featureChip(icon: "cart.badge.plus", text: "批量加托盘挑选入库")
-                    featureChip(icon: "folder.badge.plus", text: "画板收藏按目录整批导入")
-                }
+                Text("Pinterest 灵感空间")
+                    .font(CharkleTheme.text(.title, weight: .semibold))
 
                 Button {
                     controller.isLoginSheetPresented = true
@@ -950,21 +956,15 @@ public struct PinterestExploreWorkspaceView: View {
                     HStack(spacing: 7) {
                         Image(systemName: "person.crop.circle.badge.plus")
                             .font(.system(size: 14, weight: .semibold))
-                        Text("登录 Pinterest 账号")
+                        Text("登录 Pinterest")
                             .font(CharkleTheme.text(.body, weight: .semibold))
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 12)
                 }
                 .buttonStyle(CharkleButtonStyle(.accent, size: .md, cornerRadius: 999))
-                .padding(.top, 4)
-
-                if !controller.trayPins.isEmpty {
-                    Text("你的采集托盘中仍保留着上次挑选的 \(controller.trayPins.count) 项素材，登录后可继续管理与入库。")
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme).opacity(0.72))
-                }
             }
-            .padding(32)
+            .padding(.horizontal, 44)
+            .padding(.vertical, 34)
             .background(
                 RoundedRectangle(cornerRadius: CharkleTheme.Radius.dockOuter, style: .continuous)
                     .fill(CharkleTheme.surfaceElevated(for: colorScheme))
@@ -978,26 +978,11 @@ public struct PinterestExploreWorkspaceView: View {
         }
     }
 
-    private func featureChip(icon: String, text: String) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(activeAccent)
-            Text(text)
-                .font(CharkleTheme.text(.caption, weight: .medium))
-                .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(CharkleTheme.surfaceSubtle(for: colorScheme), in: Capsule())
-    }
-
     // MARK: - Helpers & Actions
 
     private var selectedTrayFolderTitle: String {
-        guard let id = trayTargetFolderID else { return "导入到：收件箱" }
-        let name = library.folders.first(where: { $0.id == id })?.name ?? "收件箱"
-        return "导入到：\(name)"
+        guard let id = trayTargetFolderID else { return "收件箱" }
+        return library.folders.first(where: { $0.id == id })?.name ?? "收件箱"
     }
 
     private func parsedExtraTags(_ raw: String) -> [String] {
@@ -1156,14 +1141,16 @@ private struct PinterestPinDetailOverlayMac: View {
                                 .font(.system(size: 12.5, weight: .medium))
                         }
                         .buttonStyle(CharkleButtonStyle(.subtle, size: .icon, iconDimension: 28))
-                        .help("在浏览器打开 Pinterest 原条目页")
+                        .accessibilityLabel("在浏览器打开 Pinterest 原条目页")
+                        .charkleTooltip("在浏览器打开 Pinterest 原条目页", group: "pinterest-controls", edge: .bottom)
 
                         Button(action: onClose) {
                             Image(systemName: "xmark")
                                 .font(.system(size: 12, weight: .semibold))
                         }
                         .buttonStyle(CharkleButtonStyle(.subtle, size: .icon, iconDimension: 28))
-                        .help("关闭 (Esc)")
+                        .accessibilityLabel("关闭")
+                        .charkleTooltip("关闭", shortcut: "Esc", group: "pinterest-controls", edge: .bottom)
                     }
                     .padding(.horizontal, 18)
                     .padding(.vertical, 12)
@@ -1284,7 +1271,7 @@ private struct PinterestPinDetailOverlayMac: View {
                 }
             }
             .buttonStyle(.plain)
-            .help("点击查看大图预览")
+            .charkleTooltip("点击查看大图预览", group: "pinterest-controls", edge: .top)
 
             // Right: Metadata & Shopping-Cart / Import Actions
             VStack(alignment: .leading, spacing: 12) {
@@ -1341,7 +1328,7 @@ private struct PinterestPinDetailOverlayMac: View {
                         HStack(spacing: 7) {
                             Image(systemName: isInTray ? "checkmark.circle.fill" : "cart.badge.plus")
                                 .font(.system(size: 13, weight: .semibold))
-                            Text(isInTray ? "已在采集托盘中（点击移出）" : "加入采集托盘")
+                            Text(isInTray ? "移出托盘" : "加入托盘")
                                 .font(CharkleTheme.text(.body, weight: .semibold))
                         }
                         .frame(maxWidth: .infinity)
@@ -1420,7 +1407,7 @@ private struct PinterestPinDetailOverlayMac: View {
                 if controller.isLoadingDetail {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.mini)
-                        Text("正在获取相似灵感…")
+                        Text("加载中…")
                             .font(CharkleTheme.text(.caption))
                             .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                     }
@@ -1428,7 +1415,7 @@ private struct PinterestPinDetailOverlayMac: View {
             }
 
             if controller.detailSimilarPins.isEmpty && !controller.isLoadingDetail {
-                Text("暂未获取到该条目的类似推荐，可点击右上角「在无限空间展开相似」或刷新重试。")
+                Text("暂无相似推荐")
                     .font(CharkleTheme.text(.body))
                     .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                     .padding(.vertical, 16)
@@ -1454,7 +1441,7 @@ private struct PinterestPinDetailOverlayMac: View {
                                 if controller.isLoadingMoreSimilar {
                                     ProgressView().controlSize(.mini)
                                 }
-                                Text(controller.isLoadingMoreSimilar ? "正在加载…" : "加载更多类似素材")
+                                Text(controller.isLoadingMoreSimilar ? "加载中…" : "加载更多")
                                     .font(CharkleTheme.text(.body, weight: .medium))
                             }
                             .padding(.horizontal, 16)
@@ -1503,8 +1490,9 @@ private struct PinterestPinDetailOverlayMac: View {
                     .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: CharkleTheme.hairlineWidth))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(inTray ? "移出采集托盘" : "加入采集托盘")
+            .charkleTooltip(inTray ? "移出采集托盘" : "加入采集托盘", group: "pinterest-controls", edge: .top)
             .padding(7)
-            .help(inTray ? "移出采集托盘" : "加入采集托盘")
         }
     }
 
@@ -1546,9 +1534,9 @@ private struct PinterestBoardImportSheetMac: View {
         var id: String { rawValue }
         var label: String {
             switch self {
-            case .pinterestRoot: "新建/复用「Pinterest」父文件夹，按画板分子目录（推荐）"
-            case .libraryRoot: "直接在素材库根目录按画板名称建文件夹"
-            case .existingFolder: "存放到指定的已有文件夹内（按画板分子目录）"
+            case .pinterestRoot: "存入「Pinterest」目录（推荐）"
+            case .libraryRoot: "存入素材库根目录"
+            case .existingFolder: "存入指定文件夹"
             }
         }
     }
@@ -1568,13 +1556,8 @@ private struct PinterestBoardImportSheetMac: View {
                 Image(systemName: "square.and.arrow.down.on.square")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(accent)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("批量导入 Pinterest 收藏（按画板分目录）")
-                        .font(CharkleTheme.text(.headline, weight: .semibold))
-                    Text("勾选画板后，自动按画板名称建立或复用目录并去重。")
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
-                }
+                Text("导入画板收藏")
+                    .font(CharkleTheme.text(.headline, weight: .semibold))
                 Spacer()
                 Button {
                     if !controller.isImportingBoards {
@@ -1595,13 +1578,13 @@ private struct PinterestBoardImportSheetMac: View {
             // Board Checklist
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("我的 Pinterest 画板（共 \(controller.boards.count) 个）")
+                    Text("我的画板（\(controller.boards.count)）")
                         .font(CharkleTheme.text(.body, weight: .semibold))
                     Spacer()
                     if controller.isLoadingBoards {
                         ProgressView().controlSize(.mini)
                     } else {
-                        Button("刷新列表") {
+                        Button("刷新") {
                             Task {
                                 await controller.refreshBoards()
                                 syncDefaultSelectionIfNeeded()
@@ -1630,11 +1613,8 @@ private struct PinterestBoardImportSheetMac: View {
                         Image(systemName: "rectangle.3.group")
                             .font(.system(size: 24, weight: .light))
                             .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme).opacity(0.72))
-                        Text("未发现可导入的 Pinterest 画板")
+                        Text("暂无可导入画板")
                             .font(CharkleTheme.text(.body, weight: .medium))
-                        Text("请确认你的 Pinterest 账号下已有保存的画板，或点击右上角「刷新列表」重试。")
-                            .font(CharkleTheme.text(.caption))
-                            .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                     }
                     .frame(maxWidth: .infinity)
                     .frame(height: 170)
@@ -1696,7 +1676,7 @@ private struct PinterestBoardImportSheetMac: View {
                     }
 
                     HStack(spacing: 14) {
-                        Toggle("跳过素材库中已存在的 Pin（增量同步）", isOn: $skipDuplicates)
+                        Toggle("跳过已存在素材", isOn: $skipDuplicates)
                             .toggleStyle(.checkbox)
                             .font(CharkleTheme.text(.caption))
                             .disabled(controller.isImportingBoards)
@@ -1707,7 +1687,7 @@ private struct PinterestBoardImportSheetMac: View {
                             Image(systemName: "tag")
                                 .font(.system(size: 11))
                                 .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme).opacity(0.72))
-                            TextField("附加标签（可选）", text: $extraTagsText)
+                            TextField("附加标签…", text: $extraTagsText)
                                 .textFieldStyle(.plain)
                                 .font(CharkleTheme.text(.caption))
                                 .frame(width: 140)
@@ -1745,7 +1725,7 @@ private struct PinterestBoardImportSheetMac: View {
 
             // Footer CTA
             HStack(spacing: 10) {
-                Text("已选 \(selectedBoards.count) 个画板（约 \(totalEstimatedPins) 项收藏）")
+                Text("已选 \(selectedBoards.count) 个画板（约 \(totalEstimatedPins) 项）")
                     .font(CharkleTheme.text(.caption).monospacedDigit())
                     .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
 
@@ -1768,7 +1748,7 @@ private struct PinterestBoardImportSheetMac: View {
                         HStack(spacing: 6) {
                             Image(systemName: "square.and.arrow.down.on.square")
                                 .font(.system(size: 12, weight: .semibold))
-                            Text("开始按画板导入")
+                            Text("导入画板")
                                 .font(CharkleTheme.text(.body, weight: .semibold))
                         }
                     }

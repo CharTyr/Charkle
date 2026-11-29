@@ -301,7 +301,8 @@ public final class NotchShelfController {
     private var pollTimer: Timer?
     private var pollTimerInterval: TimeInterval = 0
     private var hideWorkItem: DispatchWorkItem?
-    private var hoverExpandWorkItem: DispatchWorkItem?
+    private var hoverExpandTask: Task<Void, Never>?
+    private let hoverVelocityTracker = PointerVelocityTracker()
     private var panelOrderOutWorkItem: DispatchWorkItem?
     private var bannerResetTask: Task<Void, Never>?
     private let promiseQueue = OperationQueue()
@@ -587,38 +588,74 @@ public final class NotchShelfController {
         guard !shelfState.isExpanded,
               coordinator.notchShelfEnabled,
               coordinator.notchHoverTriggerEnabled,
+              !isHiddenForMissionControl,
               NSEvent.pressedMouseButtons == 0,
-              hoverExpandWorkItem == nil else { return }
+              hoverExpandTask == nil else { return }
 
-        let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.hoverExpandWorkItem = nil
-            guard !self.shelfState.isExpanded,
-                  self.coordinator.notchShelfEnabled,
-                  self.coordinator.notchHoverTriggerEnabled,
-                  NSEvent.pressedMouseButtons == 0 else { return }
-            let loc = NSEvent.mouseLocation
-            guard let screen = self.screenUnderCursor(at: loc) else { return }
-            let metrics = self.notchMetrics(for: screen)
-            let stillInHover = NotchDropGeometry.isPointInHoverTriggerZone(
-                loc,
-                screenFrame: screen.frame,
-                hasPhysicalNotch: metrics.hasPhysicalNotch,
-                notchWidth: metrics.notchWidth,
-                notchHeight: metrics.notchHeight
-            )
-            if stillInHover {
-                self.expand(trigger: .hover)
+        let initialNow = ProcessInfo.processInfo.systemUptime
+        hoverVelocityTracker.reset()
+        hoverVelocityTracker.record(NSEvent.mouseLocation, at: initialNow)
+
+        hoverExpandTask = Task { @MainActor [weak self] in
+            var dwellAnchor = initialNow
+            let requiredDwell = CharkleHoverTimings.previewPanelOpenDelaySeconds
+
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(30))
+                guard let self, !Task.isCancelled else { return }
+                guard !self.shelfState.isExpanded,
+                      self.coordinator.notchShelfEnabled,
+                      self.coordinator.notchHoverTriggerEnabled,
+                      !self.isHiddenForMissionControl,
+                      NSEvent.pressedMouseButtons == 0 else {
+                    self.hoverExpandTask = nil
+                    self.hoverVelocityTracker.reset()
+                    return
+                }
+
+                let now = ProcessInfo.processInfo.systemUptime
+                let loc = NSEvent.mouseLocation
+                guard let screen = self.screenUnderCursor(at: loc) else {
+                    self.hoverExpandTask = nil
+                    self.hoverVelocityTracker.reset()
+                    return
+                }
+                let metrics = self.notchMetrics(for: screen)
+                let stillInHover = NotchDropGeometry.isPointInHoverTriggerZone(
+                    loc,
+                    screenFrame: screen.frame,
+                    hasPhysicalNotch: metrics.hasPhysicalNotch,
+                    notchWidth: metrics.notchWidth,
+                    notchHeight: metrics.notchHeight
+                )
+                guard stillInHover else {
+                    self.hoverExpandTask = nil
+                    self.hoverVelocityTracker.reset()
+                    return
+                }
+
+                self.hoverVelocityTracker.record(loc, at: now)
+                // Moving swiftly across the menu bar / notch (> 0.1 pt/ms over 90ms window)
+                // continuously resets the 900ms empty-cursor dwell clock so pass-through sweeps never expand.
+                if self.hoverVelocityTracker.isFast(at: now) {
+                    dwellAnchor = now
+                    continue
+                }
+
+                if (now - dwellAnchor) >= requiredDwell - 0.005 {
+                    self.hoverExpandTask = nil
+                    self.hoverVelocityTracker.reset()
+                    self.expand(trigger: .hover)
+                    return
+                }
             }
         }
-        hoverExpandWorkItem = item
-        // 240ms dwell debounce prevents accidental pop-open when casually moving past the menu bar/notch
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: item)
     }
 
     private func cancelHoverExpand() {
-        hoverExpandWorkItem?.cancel()
-        hoverExpandWorkItem = nil
+        hoverExpandTask?.cancel()
+        hoverExpandTask = nil
+        hoverVelocityTracker.reset()
     }
 
     public func toggleFullGallery(_ expanded: Bool) {
@@ -658,7 +695,7 @@ public final class NotchShelfController {
             try? await Task.sleep(for: .seconds(1.8))
             guard !Task.isCancelled, let self else { return }
             self.shelfState.statusBanner = nil
-            self.scheduleAutoCollapse(delay: 0.45)
+            self.scheduleAutoCollapse(delay: CharkleHoverTimings.previewPanelLeaveGraceSeconds)
         }
     }
 
@@ -1132,6 +1169,7 @@ public final class NotchShelfController {
         let now = CFAbsoluteTimeGetCurrent()
         switch event.type {
         case .leftMouseDown:
+            cancelHoverExpand()
             // Record pre-drag pasteboard baseline and start coordinates without waking any idle timer on clicks.
             let loc = NSEvent.mouseLocation
             resetDragMotionTracking()
@@ -1380,7 +1418,16 @@ public final class NotchShelfController {
             let velocity = NotchDropGeometry.recentDragVelocity(from: dragMotionSamples)
             return velocity.dy >= -80
         }()
+        // Bridge the top bezel / notch trigger strip continuously down into the expanded panel
+        // so moving between the trigger zone, bezel gap, and expanded panel always counts as inside.
+        let hoverPanelBridgeRect = NSRect(
+            x: strictCardRect.minX,
+            y: strictCardRect.minY,
+            width: strictCardRect.width,
+            height: max(strictCardRect.height, anchoredScreen.frame.maxY - strictCardRect.minY)
+        )
         let insideActiveArea = strictCardRect.contains(loc)
+            || (!isMouseButtonDown && hoverPanelBridgeRect.contains(loc))
             || inPredictiveApproachGrace
             || (isMouseButtonDown ? inDragTrigger : inHoverTrigger)
 
@@ -1417,7 +1464,9 @@ public final class NotchShelfController {
         if insideActiveArea {
             cancelAutoCollapse()
         } else if hideWorkItem == nil {
-            scheduleAutoCollapse(delay: isMouseButtonDown ? 0.14 : 0.45)
+            scheduleAutoCollapse(
+                delay: isMouseButtonDown ? 0.14 : CharkleHoverTimings.previewPanelLeaveGraceSeconds
+            )
         }
     }
 
@@ -1433,7 +1482,7 @@ public final class NotchShelfController {
         hideWorkItem = nil
     }
 
-    private func scheduleAutoCollapse(delay: TimeInterval = 0.55) {
+    private func scheduleAutoCollapse(delay: TimeInterval = CharkleHoverTimings.previewPanelLeaveGraceSeconds) {
         cancelAutoCollapse()
         let item = DispatchWorkItem { [weak self] in
             self?.hideWorkItem = nil
@@ -1623,7 +1672,7 @@ public final class NotchShelfController {
         pollTimer?.invalidate()
         bannerResetTask?.cancel()
         hideWorkItem?.cancel()
-        hoverExpandWorkItem?.cancel()
+        hoverExpandTask?.cancel()
         panelOrderOutWorkItem?.cancel()
         for window in sensorWindows {
             window.orderOut(nil)

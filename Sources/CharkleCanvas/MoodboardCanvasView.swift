@@ -478,18 +478,18 @@ public struct MoodboardCanvasView: View {
                     Button {
                         callbacks.onPasteIntoBoard(BoardPoint(camera.center))
                     } label: {
-                        Label("粘贴到情绪板", systemImage: "doc.on.clipboard")
+                        Label("粘贴", systemImage: "doc.on.clipboard")
                     }
                     Divider()
                     Button {
                         addNoteNode()
                     } label: {
-                        Label("添加灵感便签", systemImage: "note.text.badge.plus")
+                        Label("新建便签", systemImage: "note.text.badge.plus")
                     }
                     Button {
                         addGroupFrameNode()
                     } label: {
-                        Label("添加区域分组框", systemImage: "rectangle.dashed")
+                        Label("新建分组框", systemImage: "rectangle.dashed")
                     }
                 }
 
@@ -903,7 +903,7 @@ public struct MoodboardCanvasView: View {
                         }
                     }
             )
-            .help("拖拽自由旋转（按住 ⇧ 以 15° 吸附，双击归零）")
+            .charkleTooltip("拖拽旋转", group: "moodboard-handles", edge: .top)
 
             Rectangle()
                 .fill(Color.accentColor.opacity(0.75))
@@ -932,10 +932,10 @@ public struct MoodboardCanvasView: View {
                 Divider().frame(height: 16)
             }
 
-            transformPillButton(icon: "rotate.left", label: "逆时针 90° (⇧R)") {
+            transformPillButton(icon: "rotate.left", label: "逆时针旋转 90°") {
                 rotateSelectedNodes(by: -90)
             }
-            transformPillButton(icon: "rotate.right", label: "顺时针 90° (R)") {
+            transformPillButton(icon: "rotate.right", label: "顺时针旋转 90°") {
                 rotateSelectedNodes(by: 90)
             }
 
@@ -956,14 +956,14 @@ public struct MoodboardCanvasView: View {
                     .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: CanvasSurface.Radius.chip, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .help("点击重置旋转角度至 0°")
+                .charkleTooltip("重置角度", group: "moodboard-transform", edge: .top)
             }
 
             Divider().frame(height: 16).padding(.horizontal, 2)
 
             transformPillButton(
                 icon: "arrow.left.and.right.righttriangle.left.righttriangle.right",
-                label: "水平翻转 (⇧H)",
+                label: "水平翻转",
                 isActive: anyFlippedH
             ) {
                 flipSelectedNodes(horizontal: true)
@@ -971,7 +971,7 @@ public struct MoodboardCanvasView: View {
 
             transformPillButton(
                 icon: "arrow.up.and.down.righttriangle.up.righttriangle.down",
-                label: "上下翻转 (⇧V)",
+                label: "垂直翻转",
                 isActive: anyFlippedV
             ) {
                 flipSelectedNodes(horizontal: false)
@@ -999,7 +999,8 @@ public struct MoodboardCanvasView: View {
                 )
         }
         .buttonStyle(.plain)
-        .help(label)
+        .accessibilityLabel(label)
+        .charkleTooltip(label, group: "moodboard-transform", edge: .top)
     }
 
     // MARK: - Selection & Quick Look Helpers
@@ -1452,7 +1453,7 @@ public struct MoodboardCanvasView: View {
                                 commitResizeWithGroupReflow(for: node.id)
                             }
                     )
-                    .help("左右拖拽实时缩放并自动重排框内素材")
+                    .charkleTooltip("缩放并重排", group: "moodboard-handles", edge: .top)
                 }
             }
 
@@ -1558,11 +1559,7 @@ public struct MoodboardCanvasView: View {
                             commitResizeWithGroupReflow(for: node.id)
                         }
                 )
-                .help(
-                    node.referencedAssetID != nil
-                        ? "拖拽调整尺寸（按住 ⇧ 自由拉伸）"
-                        : "拖拽自由调整尺寸（按住 ⇧ 锁定比例）"
-                )
+                .charkleTooltip("调整尺寸", group: "moodboard-handles", edge: .top)
             }
         }
     }
@@ -2009,7 +2006,8 @@ public struct MoodboardCanvasView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .help(swatch.name)
+                .accessibilityLabel(swatch.name)
+                .charkleTooltip(swatch.name, group: "moodboard-dock", edge: .top)
             }
             Picker("", selection: $inkWidth) {
                 Text("细").tag(2.0)
@@ -2046,7 +2044,7 @@ public struct MoodboardCanvasView: View {
                     )
             }
             .buttonStyle(.plain)
-            .help("切换连线实线 / 虚线样式")
+            .charkleTooltip("虚线", group: "moodboard-dock", edge: .top)
         }
     }
 
@@ -2083,7 +2081,8 @@ public struct MoodboardCanvasView: View {
                             )
                     }
                     .buttonStyle(.plain)
-                    .help("\(tool.label) (\(tool.shortcutHint))")
+                    .accessibilityLabel(tool.label)
+                    .charkleTooltip(tool.label, shortcut: tool.shortcutHint, group: "moodboard-dock", edge: .top)
                 }
 
                 // Contextual Ink Pen swatch & width controls (inline on wide displays)
@@ -2101,27 +2100,27 @@ public struct MoodboardCanvasView: View {
                 dockDivider
 
                 // Insert Nodes (Note / Group Frame / Palette Strip)
-                dockIconButton(systemName: "note.text.badge.plus", help: "添加便签卡片", side: actionSide, iconSize: iconSize, cornerRadius: dockItemRadius) {
+                dockIconButton(systemName: "note.text.badge.plus", help: "新建便签", side: actionSide, iconSize: iconSize, cornerRadius: dockItemRadius) {
                     addNoteNode()
                 }
-                dockIconButton(systemName: "rectangle.dashed", help: "添加区域分组框", side: actionSide, iconSize: iconSize, cornerRadius: dockItemRadius) {
+                dockIconButton(systemName: "rectangle.dashed", help: "新建分组框", side: actionSide, iconSize: iconSize, cornerRadius: dockItemRadius) {
                     addGroupFrameNode()
                 }
-                dockIconButton(systemName: "paintpalette", help: "添加全板色卡条", side: actionSide, iconSize: iconSize, cornerRadius: dockItemRadius) {
+                dockIconButton(systemName: "paintpalette", help: "新建色卡条", side: actionSide, iconSize: iconSize, cornerRadius: dockItemRadius) {
                     addPaletteStripNode()
                 }
 
-                dockIconButton(systemName: "sparkles.rectangle.stack", help: "重新整齐排版", side: actionSide, iconSize: iconSize, cornerRadius: dockItemRadius) {
+                dockIconButton(systemName: "sparkles.rectangle.stack", help: "整理排版", side: actionSide, iconSize: iconSize, cornerRadius: dockItemRadius) {
                     tidyFreeformNodes()
                 }
 
                 dockDivider
 
                 // Undo / Redo
-                dockIconButton(systemName: "arrow.uturn.backward", help: "撤销 (⌘Z)", disabled: !canUndo, side: actionSide, iconSize: iconSize, cornerRadius: dockItemRadius) {
+                dockIconButton(systemName: "arrow.uturn.backward", help: "撤销", shortcut: "⌘Z", disabled: !canUndo, side: actionSide, iconSize: iconSize, cornerRadius: dockItemRadius) {
                     callbacks.onUndo()
                 }
-                dockIconButton(systemName: "arrow.uturn.forward", help: "重做 (⇧⌘Z)", disabled: !canRedo, side: actionSide, iconSize: iconSize, cornerRadius: dockItemRadius) {
+                dockIconButton(systemName: "arrow.uturn.forward", help: "重做", shortcut: "⇧⌘Z", disabled: !canRedo, side: actionSide, iconSize: iconSize, cornerRadius: dockItemRadius) {
                     callbacks.onRedo()
                 }
 
@@ -2132,40 +2131,40 @@ public struct MoodboardCanvasView: View {
                     Button {
                         callbacks.onExportFigmaBundle(currentExportOptions)
                     } label: {
-                        Label("导出到 Figma / FigJam（可编辑独立图层）…", systemImage: "square.stack.3d.up")
+                        Label("导出到 Figma / FigJam…", systemImage: "square.stack.3d.up")
                     }
                     Button {
                         callbacks.onOpenFigmaPluginGuide()
                     } label: {
-                        Label("安装 / 获取 Figma Bridge 插件…", systemImage: "puzzlepiece.extension")
+                        Label("Figma 插件…", systemImage: "puzzlepiece.extension")
                     }
                     Divider()
                     Button {
                         callbacks.onOpenInPureRef()
                     } label: {
-                        Label("在 PureRef 中打开当前情绪板", systemImage: "arrow.up.forward.app")
+                        Label("在 PureRef 中打开", systemImage: "arrow.up.forward.app")
                     }
                     Button {
                         callbacks.onExportPureRef()
                     } label: {
-                        Label("导出为 PureRef 场景 (.pur)…", systemImage: "square.grid.2x2")
+                        Label("导出为 .pur…", systemImage: "square.grid.2x2")
                     }
                     Divider()
-                    Button("复制 2× 高清图（直接 ⌘V 到 Figma / Keynote）") {
+                    Button("复制 2× 高清图") {
                         let opts = currentExportOptions
                         Task {
                             await MoodboardExporter.preloadImages(for: document, loader: loader)
                             callbacks.onCopyExportedImage(opts)
                         }
                     }
-                    Button("导出 2× Retina PNG…") {
+                    Button("导出 PNG…") {
                         let opts = currentExportOptions
                         Task {
                             await MoodboardExporter.preloadImages(for: document, loader: loader)
                             callbacks.onSaveExportedImage(.png, opts)
                         }
                     }
-                    Button("导出 2× Retina JPG…") {
+                    Button("导出 JPG…") {
                         let opts = currentExportOptions
                         Task {
                             await MoodboardExporter.preloadImages(for: document, loader: loader)
@@ -2173,8 +2172,8 @@ public struct MoodboardCanvasView: View {
                         }
                     }
                     Divider()
-                    Toggle("包含连线与手绘批注", isOn: $exportIncludeAnnotations)
-                    Toggle("包含顶部板内色卡", isOn: $exportIncludePalette)
+                    Toggle("包含批注与连线", isOn: $exportIncludeAnnotations)
+                    Toggle("包含色卡", isOn: $exportIncludePalette)
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "square.and.arrow.up")
@@ -2193,7 +2192,7 @@ public struct MoodboardCanvasView: View {
                 .buttonStyle(CanvasMenuTriggerButtonStyle())
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help("导出情绪板或复制到 Figma")
+                .charkleTooltip("导出", group: "moodboard-dock", edge: .top)
             }
             .padding(dockPadding)
             .canvasLiquidGlass(in: RoundedRectangle(cornerRadius: dockRadius, style: .continuous))
@@ -2203,6 +2202,7 @@ public struct MoodboardCanvasView: View {
     private func dockIconButton(
         systemName: String,
         help: String,
+        shortcut: String? = nil,
         disabled: Bool = false,
         side: CGFloat = 28,
         iconSize: CGFloat = 13,
@@ -2218,7 +2218,8 @@ public struct MoodboardCanvasView: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-        .help(help)
+        .accessibilityLabel(help)
+        .charkleTooltip(help, shortcut: shortcut, group: "moodboard-dock", edge: .top)
     }
 
     private var dockDivider: some View {
@@ -2228,16 +2229,13 @@ public struct MoodboardCanvasView: View {
     }
 
     private var emptyBoardPlaceholder: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             Image(systemName: "rectangle.3.group.bubble")
-                .font(.system(size: 36, weight: .light))
+                .font(.system(size: 32, weight: .light))
                 .foregroundStyle(.secondary.opacity(0.6))
-            Text("把素材拖进来，或从右侧候选池点击加入")
+            Text("拖入图片开始排版")
                 .font(CanvasSurface.text(.body, weight: .medium))
                 .foregroundStyle(.secondary)
-            Text("支持直接从 Finder / 浏览器拖入新图（自动保存在 /Charkle/Inbox/ 并引用上板）")
-                .font(CanvasSurface.text(.caption))
-                .foregroundStyle(.tertiary)
         }
         .multilineTextAlignment(.center)
         .padding(32)
@@ -2245,9 +2243,9 @@ public struct MoodboardCanvasView: View {
 
     private var connectorLabelEditorPopover: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("连线标签与样式")
+            Text("连线样式")
                 .font(CanvasSurface.text(.caption, weight: .semibold))
-            TextField("输入说明文字（如：色彩呼应、材质参考）", text: $connectorLabelDraft)
+            TextField("标签文字", text: $connectorLabelDraft)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 240)
             Picker("线型", selection: $connectorStyleDraft) {
@@ -2256,7 +2254,7 @@ public struct MoodboardCanvasView: View {
                 Text("直线").tag(ConnectorStyle.straight)
             }
             .pickerStyle(.segmented)
-            Toggle("虚线样式", isOn: $connectorDashedDraft)
+            Toggle("虚线", isOn: $connectorDashedDraft)
                 .font(CanvasSurface.text(.caption))
             HStack {
                 Button("删除连线", role: .destructive) {
@@ -2476,16 +2474,11 @@ public struct MoodboardCanvasView: View {
                 Image(systemName: "text.viewfinder")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("语义裁切")
-                        .font(CanvasSurface.text(.body, weight: .semibold))
-                    Text("输入想聚焦的局部元素，非破坏性裁切到目标区域，随时可还原。")
-                        .font(CanvasSurface.text(.caption))
-                        .foregroundStyle(.secondary)
-                }
+                Text("语义裁切")
+                    .font(CanvasSurface.text(.body, weight: .semibold))
             }
 
-            TextField("例如：黄铜台灯、右上角玻璃按钮、海报主标题、模特鞋履…", text: $semanticCropQuery)
+            TextField("输入要聚焦的元素…", text: $semanticCropQuery)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit {
                     submitSemanticCrop()
@@ -2497,7 +2490,7 @@ public struct MoodboardCanvasView: View {
                 }
                 .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("定位并裁切") {
+                Button("裁切") {
                     submitSemanticCrop()
                 }
                 .buttonStyle(.borderedProminent)
@@ -2506,7 +2499,7 @@ public struct MoodboardCanvasView: View {
             }
         }
         .padding(20)
-        .frame(width: 400)
+        .frame(width: 380)
     }
 
     private func submitSemanticCrop() {
@@ -2555,17 +2548,12 @@ public struct MoodboardCanvasView: View {
                 Image(systemName: "photo.on.rectangle.angled")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("以图找局部")
-                        .font(CanvasSurface.text(.body, weight: .semibold))
-                    Text("选择一张参考图，自动在当前画面中定位最匹配的局部并裁切。")
-                        .font(CanvasSurface.text(.caption))
-                        .foregroundStyle(.secondary)
-                }
+                Text("按参考图裁切")
+                    .font(CanvasSurface.text(.body, weight: .semibold))
             }
 
             if candidates.isEmpty {
-                Text("当前没有其他可选参考图片，请先导入更多图片素材。")
+                Text("暂无可选参考图")
                     .font(CanvasSurface.text(.caption))
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 24)
@@ -2618,28 +2606,23 @@ public struct MoodboardCanvasView: View {
                 Image(systemName: "scope")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("指物批注")
-                        .font(CanvasSurface.text(.body, weight: .semibold))
-                    Text("定位画面中的目标元素，并在旁侧自动生成便签与精准指向箭头。")
-                        .font(CanvasSurface.text(.caption))
-                        .foregroundStyle(.secondary)
-                }
+                Text("指向批注")
+                    .font(CanvasSurface.text(.body, weight: .semibold))
             }
 
             VStack(alignment: .leading, spacing: 5) {
-                Text("要指向的图内元素")
+                Text("目标元素")
                     .font(CanvasSurface.text(.caption, weight: .medium))
                     .foregroundStyle(.secondary)
-                TextField("例如：主标题衬线字、玻璃高光边缘、左下角徽章…", text: $pinpointTargetQuery)
+                TextField("输入画面元素…", text: $pinpointTargetQuery)
                     .textFieldStyle(.roundedBorder)
             }
 
             VStack(alignment: .leading, spacing: 5) {
-                Text("批注内容（留空则自动以元素名为标题）")
+                Text("批注内容")
                     .font(CanvasSurface.text(.caption, weight: .medium))
                     .foregroundStyle(.secondary)
-                TextField("例如：这里的材质反光层次和留白比例值得借鉴", text: $pinpointNoteDraft)
+                TextField("可选说明…", text: $pinpointNoteDraft)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit {
                         submitPinpointAnnotate()
@@ -2652,7 +2635,7 @@ public struct MoodboardCanvasView: View {
                 }
                 .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("定位并添加批注") {
+                Button("添加批注") {
                     submitPinpointAnnotate()
                 }
                 .buttonStyle(.borderedProminent)
@@ -2661,7 +2644,7 @@ public struct MoodboardCanvasView: View {
             }
         }
         .padding(20)
-        .frame(width: 420)
+        .frame(width: 400)
     }
 
     private func submitPinpointAnnotate() {
@@ -2683,7 +2666,7 @@ public struct MoodboardCanvasView: View {
         var nextDoc = document
         let spawn = camera.center
         let node = BoardNode(
-            kind: .note(title: "灵感便签", text: "记录构图、材质、光影或排版思路…", style: .warm, fontSize: 14),
+            kind: .note(title: "便签", text: "输入便签…", style: .warm, fontSize: 14),
             frame: BoardRect(x: Double(spawn.x - 130), y: Double(spawn.y - 90), width: 260, height: 180),
             zIndex: (nextDoc.nodes.map(\.zIndex).max() ?? 0) + 1,
             editorialOrder: nextDoc.nodes.count
@@ -2697,7 +2680,7 @@ public struct MoodboardCanvasView: View {
         var nextDoc = document
         let spawn = camera.center
         let node = BoardNode(
-            kind: .groupFrame(title: "构图参考区", tint: .sand),
+            kind: .groupFrame(title: "分组", tint: .sand),
             frame: BoardRect(x: Double(spawn.x - 220), y: Double(spawn.y - 160), width: 440, height: 320),
             zIndex: -10,
             editorialOrder: nextDoc.nodes.count
@@ -4366,7 +4349,8 @@ private struct FreeformZoomControlsPill: View {
                     .frame(width: btnSide, height: btnSide)
             }
             .buttonStyle(.plain)
-            .help("缩小画布")
+            .accessibilityLabel("缩小")
+            .charkleTooltip("缩小", group: "moodboard-dock", edge: .top)
 
             Button {
                 onResetZoom()
@@ -4377,7 +4361,7 @@ private struct FreeformZoomControlsPill: View {
                     .frame(minWidth: compact ? 36 : 42)
             }
             .buttonStyle(.plain)
-            .help("重置为 100%")
+            .charkleTooltip("重置缩放", group: "moodboard-dock", edge: .top)
 
             Button {
                 onZoomStep(1.22)
@@ -4387,7 +4371,8 @@ private struct FreeformZoomControlsPill: View {
                     .frame(width: btnSide, height: btnSide)
             }
             .buttonStyle(.plain)
-            .help("放大画布")
+            .accessibilityLabel("放大")
+            .charkleTooltip("放大", group: "moodboard-dock", edge: .top)
 
             Rectangle()
                 .fill(CanvasSurface.hairline(for: colorScheme))
@@ -4401,7 +4386,8 @@ private struct FreeformZoomControlsPill: View {
                     .frame(width: btnSide, height: btnSide)
             }
             .buttonStyle(.plain)
-            .help("适配全板视图")
+            .accessibilityLabel("适合画布")
+            .charkleTooltip("适合画布", group: "moodboard-dock", edge: .top)
         }
         .padding(.horizontal, compact ? 6 : 8)
         .padding(.vertical, compact ? 4 : 5)

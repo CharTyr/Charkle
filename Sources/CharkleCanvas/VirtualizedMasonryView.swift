@@ -695,6 +695,18 @@ public nonisolated enum MasonryLayoutEngine {
 
 // MARK: - Context Menu & Interaction Callbacks
 
+public struct ContextMenuMoodboardItem: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let title: String
+    public let isActive: Bool
+
+    public init(id: UUID, title: String, isActive: Bool = false) {
+        self.id = id
+        self.title = title
+        self.isActive = isActive
+    }
+}
+
 public struct MasonryCallbacks {
     public var onOpenQuickLook: (AssetRecord) -> Void
     public var onDropExternalInputs: ([CaptureInput]) -> Void
@@ -718,6 +730,9 @@ public struct MasonryCallbacks {
     public var onSetPrimaryVersion: (UUID) -> Void
     public var onUnstackVersion: (UUID) -> Void
     public var onOpenVersionDiff: (AssetRecord) -> Void
+    public var onOpenSourceURL: ((URL) -> Void)?
+    public var onAddToSpecificMoodboard: (([UUID], UUID) -> Void)?
+    public var onCreateMoodboardWithAssets: (([UUID]) -> Void)?
 
     public init(
         onOpenQuickLook: @escaping (AssetRecord) -> Void = { _ in },
@@ -741,7 +756,10 @@ public struct MasonryCallbacks {
         onMergeIntoVersionStack: @escaping ([UUID], UUID?) -> Void = { _, _ in },
         onSetPrimaryVersion: @escaping (UUID) -> Void = { _ in },
         onUnstackVersion: @escaping (UUID) -> Void = { _ in },
-        onOpenVersionDiff: @escaping (AssetRecord) -> Void = { _ in }
+        onOpenVersionDiff: @escaping (AssetRecord) -> Void = { _ in },
+        onOpenSourceURL: ((URL) -> Void)? = nil,
+        onAddToSpecificMoodboard: (([UUID], UUID) -> Void)? = nil,
+        onCreateMoodboardWithAssets: (([UUID]) -> Void)? = nil
     ) {
         self.onOpenQuickLook = onOpenQuickLook
         self.onDropExternalInputs = onDropExternalInputs
@@ -765,6 +783,9 @@ public struct MasonryCallbacks {
         self.onSetPrimaryVersion = onSetPrimaryVersion
         self.onUnstackVersion = onUnstackVersion
         self.onOpenVersionDiff = onOpenVersionDiff
+        self.onOpenSourceURL = onOpenSourceURL
+        self.onAddToSpecificMoodboard = onAddToSpecificMoodboard
+        self.onCreateMoodboardWithAssets = onCreateMoodboardWithAssets
     }
 }
 
@@ -808,6 +829,8 @@ public struct VirtualizedMasonryView: View {
     public let isOverlayPresented: Bool
     public let revealRequest: MasonryRevealRequest?
     public let backgroundOverride: Color?
+    public let moodboardMenuItems: [ContextMenuMoodboardItem]
+    public let folderIconProvider: ((String?, Bool) -> NSImage)?
     public let callbacks: MasonryCallbacks
 
     @State private var isExternalDropTargeted: Bool = false
@@ -830,6 +853,8 @@ public struct VirtualizedMasonryView: View {
         isOverlayPresented: Bool = false,
         revealRequest: MasonryRevealRequest? = nil,
         backgroundOverride: Color? = nil,
+        moodboardMenuItems: [ContextMenuMoodboardItem] = [],
+        folderIconProvider: ((String?, Bool) -> NSImage)? = nil,
         callbacks: MasonryCallbacks = MasonryCallbacks()
     ) {
         self.assets = assets
@@ -849,6 +874,8 @@ public struct VirtualizedMasonryView: View {
         self.isOverlayPresented = isOverlayPresented
         self.revealRequest = revealRequest
         self.backgroundOverride = backgroundOverride
+        self.moodboardMenuItems = moodboardMenuItems
+        self.folderIconProvider = folderIconProvider
         self.callbacks = callbacks
     }
 
@@ -867,6 +894,8 @@ public struct VirtualizedMasonryView: View {
                     lastID: assets.last?.id
                 ),
                 folders: folders,
+                moodboardMenuItems: moodboardMenuItems,
+                folderIconProvider: folderIconProvider,
                 loader: loader,
                 loaderInvalidationVersion: invalidation,
                 selectedAssetIDs: $selectedAssetIDs,
@@ -901,6 +930,8 @@ private struct AppKitMasonryRepresentable: NSViewRepresentable {
     let assets: [AssetRecord]
     let assetsSignature: MasonryAssetsSignature
     let folders: [FolderRecord]
+    let moodboardMenuItems: [ContextMenuMoodboardItem]
+    let folderIconProvider: ((String?, Bool) -> NSImage)?
     let loader: ThumbnailImageLoader
     let loaderInvalidationVersion: Int
     @Binding var selectedAssetIDs: Set<UUID>
@@ -933,6 +964,8 @@ private struct AppKitMasonryRepresentable: NSViewRepresentable {
             assets: assets,
             signature: assetsSignature,
             folders: folders,
+            moodboardMenuItems: moodboardMenuItems,
+            folderIconProvider: folderIconProvider,
             loaderInvalidationVersion: loaderInvalidationVersion,
             selectedIDs: selectedAssetIDs,
             cutIDs: cutAssetIDs,
@@ -965,6 +998,8 @@ private struct AppKitMasonryRepresentable: NSViewRepresentable {
             assets: assets,
             signature: assetsSignature,
             folders: folders,
+            moodboardMenuItems: moodboardMenuItems,
+            folderIconProvider: folderIconProvider,
             loaderInvalidationVersion: loaderInvalidationVersion,
             selectedIDs: selectedAssetIDs,
             cutIDs: cutAssetIDs,
@@ -2487,6 +2522,8 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
     private var assetsSignature = MasonryAssetsSignature(revision: -1, count: -1, firstID: nil, lastID: nil)
     private var assetIndexByID: [UUID: Int] = [:]
     private var folders: [FolderRecord] = []
+    private var moodboardMenuItems: [ContextMenuMoodboardItem] = []
+    private var folderIconProvider: ((String?, Bool) -> NSImage)?
     private var loaderInvalidationVersion: Int = -1
     private var selectedAssetIDs: Set<UUID> = []
     private var cutAssetIDs: Set<UUID> = []
@@ -2656,10 +2693,14 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
         trackingAreaRef = area
     }
 
-    private func clearHoverState() {
+    private func clearHoverState(animatedMediaExit: Bool = false) {
         hoveredAssetID = nil
         hoverOverlayLayer.hide()
-        hoverMediaPreview.stop()
+        if animatedMediaExit {
+            hoverMediaPreview.stopForHoverLeave()
+        } else {
+            hoverMediaPreview.stop()
+        }
     }
 
     override func viewDidMoveToWindow() {
@@ -2820,6 +2861,8 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
         assets: [AssetRecord],
         signature: MasonryAssetsSignature,
         folders: [FolderRecord],
+        moodboardMenuItems: [ContextMenuMoodboardItem] = [],
+        folderIconProvider: ((String?, Bool) -> NSImage)? = nil,
         loaderInvalidationVersion: Int,
         selectedIDs: Set<UUID>,
         cutIDs: Set<UUID>,
@@ -2890,6 +2933,8 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
         self.assets = assets
         self.assetsSignature = signature
         self.folders = folders
+        self.moodboardMenuItems = moodboardMenuItems
+        self.folderIconProvider = folderIconProvider
         self.loaderInvalidationVersion = loaderInvalidationVersion
         self.selectedAssetIDs = selectedIDs
         self.cutAssetIDs = cutIDs
@@ -4241,12 +4286,15 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
               !isLiveScrolling,
               activeQuickLookID == nil,
               window?.occlusionState.contains(.visible) != false,
-              NSApp?.isHidden != true,
-              let asset,
+              NSApp?.isHidden != true else {
+            hoverMediaPreview.stop()
+            return
+        }
+        guard let asset,
               let frame,
               let loader,
               HoverMediaPreviewLayerController.supportsHoverPlayback(asset) else {
-            hoverMediaPreview.stop()
+            hoverMediaPreview.stopForHoverLeave()
             return
         }
         hoverMediaPreview.schedulePreview(
@@ -4268,7 +4316,9 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
             clearHoverState()
             return
         }
-        let loc = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        let windowPoint = window.mouseLocationOutsideOfEventStream
+        hoverMediaPreview.recordPointerPosition(windowPoint)
+        let loc = convert(windowPoint, from: nil)
         guard visibleRect.contains(loc), let hit = hitTestCard(at: loc) else {
             clearHoverState()
             return
@@ -4291,10 +4341,11 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
             return
         }
         guard !isLiveScrolling, !isPinching, !isInPaneTransition else { return }
+        hoverMediaPreview.recordPointerPosition(event.locationInWindow)
         let point = convert(event.locationInWindow, from: nil)
         guard let hit = hitTestCard(at: point) else {
             if hoveredAssetID != nil {
-                clearHoverState()
+                clearHoverState(animatedMediaExit: true)
             }
             return
         }
@@ -4313,7 +4364,7 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
     }
 
     override func mouseExited(with event: NSEvent) {
-        clearHoverState()
+        clearHoverState(animatedMediaExit: true)
     }
 
     // MARK: - Selection, Double-Click, Marquee & Drag Out
@@ -4637,15 +4688,29 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
 
     // MARK: - Lazy Right-Click Context Menu (Zero Per-Card Allocation During Scroll)
 
-    private func makeMenuItem(title: String, symbol: String? = nil, action: @escaping () -> Void) -> NSMenuItem {
+    private func makeMenuItem(
+        title: String,
+        symbol: String? = nil,
+        image: NSImage? = nil,
+        action: @escaping () -> Void
+    ) -> NSMenuItem {
         let target = MasonryMenuActionTarget(action)
         let item = NSMenuItem(title: title, action: #selector(MasonryMenuActionTarget.performAction), keyEquivalent: "")
         item.target = target
         item.representedObject = target
-        if let symbol {
+        if let image {
+            item.image = image
+        } else if let symbol {
             item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         }
         return item
+    }
+
+    private func resolvedFolderMenuIcon(colorHex: String?) -> NSImage? {
+        if let provider = folderIconProvider {
+            return provider(colorHex, isDarkMode)
+        }
+        return NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -4662,61 +4727,70 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
 
         let asset = hit.asset
         let targets = effectiveSelection(including: asset.id)
+        let isMulti = targets.count > 1
 
-        menu.addItem(makeMenuItem(
-            title: asset.isExternalWebLink ? "在默认浏览器中打开 (Space)" : "快速预览 (Space)",
-            symbol: asset.isExternalWebLink ? "safari" : "eye"
-        ) { [weak self] in
-            self?.callbacks.onOpenQuickLook(asset)
-        })
+        // 1. Primary Viewing Group
+        if asset.isExternalWebLink {
+            menu.addItem(makeMenuItem(title: "在浏览器中打开", symbol: "safari") { [weak self] in
+                self?.callbacks.onOpenQuickLook(asset)
+            })
+        } else {
+            menu.addItem(makeMenuItem(title: "快速预览", symbol: "eye") { [weak self] in
+                self?.callbacks.onOpenQuickLook(asset)
+            })
+            if let rawURL = asset.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawURL.isEmpty,
+               let webURL = URL(string: rawURL),
+               webURL.scheme != nil {
+                menu.addItem(makeMenuItem(title: "打开来源网页", symbol: "safari") { [weak self] in
+                    if let customOpen = self?.callbacks.onOpenSourceURL {
+                        customOpen(webURL)
+                    } else {
+                        NSWorkspace.shared.open(webURL)
+                    }
+                })
+            }
+        }
         menu.addItem(makeMenuItem(title: "在访达中显示", symbol: "folder") { [weak self] in
             self?.callbacks.onRevealInFinder(asset.id)
         })
 
+        // 2. Trashed vs Active Operations
         if asset.isTrashed {
             menu.addItem(.separator())
-            menu.addItem(makeMenuItem(title: "放回原处", symbol: "arrow.uturn.backward") { [weak self] in
+            menu.addItem(makeMenuItem(
+                title: isMulti ? "放回原处（\(targets.count) 项）" : "放回原处",
+                symbol: "arrow.uturn.backward"
+            ) { [weak self] in
                 self?.callbacks.onRestoreAssets(targets)
             })
-            menu.addItem(makeMenuItem(title: "彻底删除", symbol: "trash.slash") { [weak self] in
+            menu.addItem(makeMenuItem(
+                title: isMulti ? "彻底删除（\(targets.count) 项）…" : "彻底删除…",
+                symbol: "trash.slash"
+            ) { [weak self] in
                 self?.callbacks.onPermanentlyDeleteAssets(targets)
             })
         } else {
+            // Clipboard Group
             menu.addItem(.separator())
-            menu.addItem(makeMenuItem(title: "拷贝", symbol: "doc.on.doc") { [weak self] in
+            menu.addItem(makeMenuItem(
+                title: isMulti ? "拷贝 \(targets.count) 项" : "拷贝",
+                symbol: "doc.on.doc"
+            ) { [weak self] in
                 self?.callbacks.onCopyAssets(targets)
             })
-            menu.addItem(makeMenuItem(title: "剪切", symbol: "scissors") { [weak self] in
+            menu.addItem(makeMenuItem(
+                title: isMulti ? "剪切 \(targets.count) 项" : "剪切",
+                symbol: "scissors"
+            ) { [weak self] in
                 self?.callbacks.onCutAssets(targets)
             })
+
+            // Organization & Actions Group
             menu.addItem(.separator())
-            menu.addItem(makeMenuItem(title: "加入情绪板…", symbol: "rectangle.3.group") { [weak self] in
-                self?.callbacks.onAddToMoodboard(targets)
-            })
 
-            let pureRefItem = NSMenuItem(
-                title: targets.count > 1 ? "发送到 PureRef（\(targets.count) 项）" : "发送到 PureRef",
-                action: nil,
-                keyEquivalent: ""
-            )
-            pureRefItem.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil)
-            let pureRefSubmenu = NSMenu()
-            pureRefSubmenu.addItem(makeMenuItem(title: "在 PureRef 中打开", symbol: "arrow.up.forward.app") { [weak self] in
-                self?.callbacks.onOpenInPureRef(targets)
-            })
-            pureRefSubmenu.addItem(makeMenuItem(title: "导出为 PureRef (.pur)…", symbol: "square.and.arrow.up") { [weak self] in
-                self?.callbacks.onExportToPureRef(targets)
-            })
-            pureRefItem.submenu = pureRefSubmenu
-            menu.addItem(pureRefItem)
-            menu.addItem(makeMenuItem(
-                title: targets.count > 1 ? "AI 批量重新打标（\(targets.count) 项）" : "AI 重新打标",
-                symbol: "sparkles"
-            ) { [weak self] in
-                self?.callbacks.onRetagAssets(targets)
-            })
-
-            let moveItem = NSMenuItem(title: "移动到文件夹", action: nil, keyEquivalent: "")
+            // 移动到 ▸
+            let moveItem = NSMenuItem(title: "移动到", action: nil, keyEquivalent: "")
             moveItem.image = NSImage(systemSymbolName: "folder.badge.plus", accessibilityDescription: nil)
             let moveSubmenu = NSMenu()
             let currentSingleFolderID: UUID? = targets.count == 1 ? asset.folderID : nil
@@ -4742,41 +4816,133 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
             moveItem.submenu = moveSubmenu
             menu.addItem(moveItem)
 
-            menu.addItem(makeMenuItem(
-                title: asset.pinnedOffline ? "取消始终保留在本地" : "始终保留在本地",
+            // 加入情绪板 ▸
+            let hasBoardSubmenu = !moodboardMenuItems.isEmpty
+                || callbacks.onAddToSpecificMoodboard != nil
+                || callbacks.onCreateMoodboardWithAssets != nil
+            if hasBoardSubmenu {
+                let boardItem = NSMenuItem(title: "加入情绪板", action: nil, keyEquivalent: "")
+                boardItem.image = NSImage(systemSymbolName: "rectangle.3.group", accessibilityDescription: nil)
+                let boardSubmenu = NSMenu()
+                let activeBoards = moodboardMenuItems.filter(\.isActive)
+                let otherBoards = moodboardMenuItems.filter { !$0.isActive }
+                for board in activeBoards {
+                    boardSubmenu.addItem(makeMenuItem(title: board.title, symbol: "star.fill") { [weak self] in
+                        if let specific = self?.callbacks.onAddToSpecificMoodboard {
+                            specific(targets, board.id)
+                        } else {
+                            self?.callbacks.onAddToMoodboard(targets)
+                        }
+                    })
+                }
+                for board in otherBoards {
+                    boardSubmenu.addItem(makeMenuItem(title: board.title) { [weak self] in
+                        if let specific = self?.callbacks.onAddToSpecificMoodboard {
+                            specific(targets, board.id)
+                        } else {
+                            self?.callbacks.onAddToMoodboard(targets)
+                        }
+                    })
+                }
+                if !moodboardMenuItems.isEmpty {
+                    boardSubmenu.addItem(.separator())
+                }
+                boardSubmenu.addItem(makeMenuItem(title: "新建情绪板…", symbol: "plus") { [weak self] in
+                    if let create = self?.callbacks.onCreateMoodboardWithAssets {
+                        create(targets)
+                    } else {
+                        self?.callbacks.onAddToMoodboard(targets)
+                    }
+                })
+                boardItem.submenu = boardSubmenu
+                menu.addItem(boardItem)
+            } else {
+                menu.addItem(makeMenuItem(title: "加入情绪板…", symbol: "rectangle.3.group") { [weak self] in
+                    self?.callbacks.onAddToMoodboard(targets)
+                })
+            }
+
+            // 版本 ▸ (only when multi-selected OR in a version stack)
+            if targets.count >= 2 {
+                let versionItem = NSMenuItem(title: "版本", action: nil, keyEquivalent: "")
+                versionItem.image = NSImage(systemSymbolName: "square.stack.3d.up", accessibilityDescription: nil)
+                let versionSubmenu = NSMenu()
+                versionSubmenu.addItem(makeMenuItem(title: "合并版本（\(targets.count) 项）", symbol: "square.stack.3d.up") { [weak self] in
+                    self?.callbacks.onMergeIntoVersionStack(targets, asset.id)
+                })
+                versionItem.submenu = versionSubmenu
+                menu.addItem(versionItem)
+            } else if let stack = asset.richMetadata?.versionStack {
+                let versionItem = NSMenuItem(title: "版本", action: nil, keyEquivalent: "")
+                versionItem.image = NSImage(systemSymbolName: "square.stack.3d.up", accessibilityDescription: nil)
+                let versionSubmenu = NSMenu()
+                versionSubmenu.addItem(makeMenuItem(title: "对比差异", symbol: "arrow.left.arrow.right") { [weak self] in
+                    self?.callbacks.onOpenVersionDiff(asset)
+                })
+                if stack.isPinnedPrimary {
+                    let primaryItem = NSMenuItem(title: "设为主版本", action: nil, keyEquivalent: "")
+                    primaryItem.state = .on
+                    primaryItem.isEnabled = false
+                    versionSubmenu.addItem(primaryItem)
+                } else {
+                    versionSubmenu.addItem(makeMenuItem(title: "设为主版本", symbol: "pin") { [weak self] in
+                        self?.callbacks.onSetPrimaryVersion(asset.id)
+                    })
+                }
+                versionSubmenu.addItem(makeMenuItem(title: "拆分为独立素材", symbol: "rectangle.portrait.and.arrow.right") { [weak self] in
+                    self?.callbacks.onUnstackVersion(asset.id)
+                })
+                versionItem.submenu = versionSubmenu
+                menu.addItem(versionItem)
+            }
+
+            // 更多操作 ▸
+            let moreItem = NSMenuItem(title: "更多操作", action: nil, keyEquivalent: "")
+            moreItem.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: nil)
+            let moreSubmenu = NSMenu()
+
+            moreSubmenu.addItem(makeMenuItem(
+                title: isMulti ? "AI 重新打标（\(targets.count) 项）" : "AI 重新打标",
+                symbol: "sparkles"
+            ) { [weak self] in
+                self?.callbacks.onRetagAssets(targets)
+            })
+
+            if let rawHex = asset.dominantColors.first?.hex.uppercased(), !rawHex.isEmpty {
+                let displayHex = rawHex.hasPrefix("#") ? rawHex : "#\(rawHex)"
+                moreSubmenu.addItem(makeMenuItem(title: "复制主色 \(displayHex)", symbol: "paintpalette") { [weak self] in
+                    self?.callbacks.onCopyColorHex(displayHex)
+                })
+            }
+
+            moreSubmenu.addItem(makeMenuItem(
+                title: asset.pinnedOffline ? "取消保留在本地" : "保留在本地",
                 symbol: asset.pinnedOffline ? "icloud" : "arrow.down.circle"
             ) { [weak self] in
                 self?.callbacks.onTogglePinOffline(targets, !asset.pinnedOffline)
             })
 
-            if let hex = asset.dominantColors.first?.hex.uppercased() {
-                menu.addItem(makeMenuItem(title: "复制主色 \(hex)", symbol: "paintpalette") { [weak self] in
-                    self?.callbacks.onCopyColorHex(hex)
-                })
-            }
+            let pureRefItem = NSMenuItem(title: "发送到 PureRef", action: nil, keyEquivalent: "")
+            pureRefItem.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil)
+            let pureRefSubmenu = NSMenu()
+            pureRefSubmenu.addItem(makeMenuItem(title: "在 PureRef 中打开", symbol: "arrow.up.forward.app") { [weak self] in
+                self?.callbacks.onOpenInPureRef(targets)
+            })
+            pureRefSubmenu.addItem(makeMenuItem(title: "导出为 .pur…", symbol: "square.and.arrow.up") { [weak self] in
+                self?.callbacks.onExportToPureRef(targets)
+            })
+            pureRefItem.submenu = pureRefSubmenu
+            moreSubmenu.addItem(pureRefItem)
 
-            if targets.count >= 2 {
-                menu.addItem(.separator())
-                menu.addItem(makeMenuItem(title: "合并版本（\(targets.count) 项）", symbol: "square.stack.3d.up") { [weak self] in
-                    self?.callbacks.onMergeIntoVersionStack(targets, asset.id)
-                })
-            } else if let stack = asset.richMetadata?.versionStack {
-                menu.addItem(.separator())
-                menu.addItem(makeMenuItem(title: "打开版本差异对比", symbol: "arrow.left.arrow.right") { [weak self] in
-                    self?.callbacks.onOpenVersionDiff(asset)
-                })
-                if !stack.isPinnedPrimary {
-                    menu.addItem(makeMenuItem(title: "设为主版本（锁定对外发送）", symbol: "pin.fill") { [weak self] in
-                        self?.callbacks.onSetPrimaryVersion(asset.id)
-                    })
-                }
-                menu.addItem(makeMenuItem(title: "拆分为独立素材", symbol: "rectangle.portrait.and.arrow.right") { [weak self] in
-                    self?.callbacks.onUnstackVersion(asset.id)
-                })
-            }
+            moreItem.submenu = moreSubmenu
+            menu.addItem(moreItem)
 
+            // Destructive Group
             menu.addItem(.separator())
-            menu.addItem(makeMenuItem(title: "移至废纸篓", symbol: "trash") { [weak self] in
+            menu.addItem(makeMenuItem(
+                title: isMulti ? "移至废纸篓（\(targets.count) 项）" : "移至废纸篓",
+                symbol: "trash"
+            ) { [weak self] in
                 self?.callbacks.onTrashAssets(targets)
             })
         }
@@ -4792,6 +4958,7 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
     ) {
         for node in nodes {
             let folder = node.folder
+            let folderIcon = resolvedFolderMenuIcon(colorHex: folder.colorHex)
             if node.hasChildren {
                 let isBranchSelected = highlightCurrent && node.contains(folderID: currentFolderID)
                 let parentItem = NSMenuItem(
@@ -4799,10 +4966,10 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
                     action: nil,
                     keyEquivalent: ""
                 )
-                parentItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+                parentItem.image = folderIcon
 
                 let submenu = NSMenu()
-                let selfItem = makeMenuItem(title: "放入「\(folder.name)」", symbol: "folder.badge.plus") { [weak self] in
+                let selfItem = makeMenuItem(title: "放入「\(folder.name)」", image: folderIcon) { [weak self] in
                     self?.callbacks.onMoveToFolder(targets, folder.id)
                 }
                 if highlightCurrent && currentFolderID == folder.id {
@@ -4820,7 +4987,7 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
                 parentItem.submenu = submenu
                 menu.addItem(parentItem)
             } else {
-                let leafItem = makeMenuItem(title: folder.name, symbol: "folder") { [weak self] in
+                let leafItem = makeMenuItem(title: folder.name, image: folderIcon) { [weak self] in
                     self?.callbacks.onMoveToFolder(targets, folder.id)
                 }
                 if highlightCurrent && currentFolderID == folder.id {

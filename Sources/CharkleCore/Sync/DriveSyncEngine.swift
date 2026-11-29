@@ -9,23 +9,45 @@ public struct SyncExecutionOptions: Sendable {
     public var deferOpPruning: Bool
     public var deferProjectionClearing: Bool
     public var progressPrefix: String?
+    /// Suppresses intermediate `.scanning` / `.downloading (12%)` status broadcasts during background
+    /// probes until actual remote downloads or local uploads begin.
+    public var silentUntilActivity: Bool
+    /// Allows a single-request `changes.list` no-op check when the transport supports a global Drive
+    /// change feed, layout is warm in memory, and local pending queues are empty.
+    public var allowFastPathNoOp: Bool
+    /// Maximum age (seconds) of a cached layout verification before a background sync runs a full
+    /// directory/thumbnail reconciliation safety check (default: 30 minutes).
+    public var fastPathFullVerifyIntervalSeconds: TimeInterval
 
     public init(
         backendID: UUID? = nil,
         isPrimaryBackend: Bool = true,
         deferOpPruning: Bool = false,
         deferProjectionClearing: Bool = false,
-        progressPrefix: String? = nil
+        progressPrefix: String? = nil,
+        silentUntilActivity: Bool = false,
+        allowFastPathNoOp: Bool = false,
+        fastPathFullVerifyIntervalSeconds: TimeInterval = 1_800
     ) {
         self.backendID = backendID
         self.isPrimaryBackend = isPrimaryBackend
         self.deferOpPruning = deferOpPruning
         self.deferProjectionClearing = deferProjectionClearing
         self.progressPrefix = progressPrefix
+        self.silentUntilActivity = silentUntilActivity
+        self.allowFastPathNoOp = allowFastPathNoOp
+        self.fastPathFullVerifyIntervalSeconds = fastPathFullVerifyIntervalSeconds
     }
 }
 
 public final actor DriveSyncEngine {
+    private struct CachedFastPathSession {
+        let account: DriveAccountInfo
+        let layout: Layout
+        let scope: String
+        var lastFullVerifyAt: Date
+    }
+
     private let database: LibraryDatabase
     private let media: MediaPipeline
     private let intelligence: IntelligenceEngine
@@ -38,6 +60,8 @@ public final actor DriveSyncEngine {
     private var currentStatus = SyncStatus()
     private var activeProgressPrefix: String? = nil
     private var running = false
+    private var suppressProgressBroadcasts = false
+    private var cachedFastPathSessions: [String: CachedFastPathSession] = [:]
     private var originalDownloads: [UUID: Task<URL, Error>] = [:]
     private var lastStatusBroadcastAt: ContinuousClock.Instant?
 
@@ -47,12 +71,21 @@ public final actor DriveSyncEngine {
         self.intelligence = intelligence
     }
 
+    private func revealProgressIfSilent() {
+        suppressProgressBroadcasts = false
+    }
+
+    func resetFastPathCache() {
+        cachedFastPathSessions.removeAll()
+    }
+
     private func updateProgress(
         phase: SyncPhase? = nil,
         detail: String? = nil,
         progress: Double? = nil,
         forceBroadcast: Bool = false
     ) {
+        guard !suppressProgressBroadcasts else { return }
         let phaseChanged = phase.map { $0 != currentStatus.phase } ?? false
         if let phase { currentStatus.phase = phase }
         if let prefix = activeProgressPrefix, let detail, !detail.isEmpty {
@@ -122,6 +155,7 @@ public final actor DriveSyncEngine {
         } else {
             currentStatus.lastSyncedAt = nil
             currentStatus.phase = .idle
+            cachedFastPathSessions.removeAll()
         }
         try? await database.setState("lastSyncStatus", currentStatus)
     }
@@ -158,9 +192,11 @@ public final actor DriveSyncEngine {
         guard !running else { throw DriveTransportError.notConfigured("当前已有同步任务正在运行，请稍候。") }
         running = true
         activeProgressPrefix = options.progressPrefix
+        suppressProgressBroadcasts = options.silentUntilActivity
         defer {
             running = false
             activeProgressPrefix = nil
+            suppressProgressBroadcasts = false
         }
 
         if !options.isPrimaryBackend {
@@ -174,12 +210,31 @@ public final actor DriveSyncEngine {
 
         currentStatus.activeMode = config.mode
         currentStatus.lastError = nil
-        updateProgress(phase: .scanning, detail: "正在连接\(config.mode.localizedLabel)…", progress: 0.04, forceBroadcast: true)
         let start = ContinuousClock.now
         let opCursorKey = options.backendID.map { "backend.opCursor.\($0.uuidString)" }
+        let sharedRootID = config.mode == .directAPIWithGDirect ? config.resolvedSharedFolderID : nil
+        let rootPath = Self.resolvedRootPath(for: config)
+        let fastPathKey = "\(options.backendID?.uuidString ?? "primary"):\(config.mode.rawValue):\(transport.displayName):\(rootPath):\(sharedRootID ?? "")"
+
         do {
-            let sharedRootID = config.mode == .directAPIWithGDirect ? config.resolvedSharedFolderID : nil
-            let rootPath = Self.resolvedRootPath(for: config)
+            if options.allowFastPathNoOp,
+               sharedRootID == nil,
+               transport.supportsGlobalChangeFeedFastPath,
+               let cached = cachedFastPathSessions[fastPathKey],
+               Date().timeIntervalSince(cached.lastFullVerifyAt) < options.fastPathFullVerifyIntervalSeconds,
+               let noOpReport = try await tryFastPathNoOp(
+                   cached: cached,
+                   fastPathKey: fastPathKey,
+                   transport: transport,
+                   config: config,
+                   options: options,
+                   opCursorKey: opCursorKey,
+                   start: start
+               ) {
+                return noOpReport
+            }
+
+            updateProgress(phase: .scanning, detail: "正在连接\(config.mode.localizedLabel)…", progress: 0.04, forceBroadcast: true)
             updateProgress(phase: .scanning, detail: "正在连接\(config.mode.localizedLabel)并检查目录…", progress: 0.06, forceBroadcast: true)
             async let accountTask = transport.accountInfo()
             async let layoutTask = makeLayout(using: transport, rootPath: rootPath, sharedRootID: sharedRootID)
@@ -268,6 +323,7 @@ public final actor DriveSyncEngine {
             }
 
             if !pending.isEmpty {
+                revealProgressIfSilent()
                 updateProgress(phase: .uploading(completed: 0, total: pending.count), detail: "准备上传本地新增与变更…", progress: 0.68, forceBroadcast: true)
                 let uploadResult = try await uploadPhysical(for: pending.map { $0.1 }, layout: layout, transport: transport, scope: scope)
                 var inventoryMutated = false
@@ -323,6 +379,7 @@ public final actor DriveSyncEngine {
                 }
             }
             if !publishable.isEmpty {
+                revealProgressIfSilent()
                 updateProgress(phase: .uploading(completed: 0, total: publishable.count), detail: "正在上传同步日志…", progress: 0.82, forceBroadcast: true)
                 report.uploadedOps = try await pushOps(
                     publishable,
@@ -382,6 +439,14 @@ public final actor DriveSyncEngine {
             currentStatus.phase = .idle
             currentStatus.currentDetail = nil
             currentStatus.progressFraction = nil
+            if sharedRootID == nil && transport.supportsGlobalChangeFeedFastPath {
+                cachedFastPathSessions[fastPathKey] = CachedFastPathSession(
+                    account: account,
+                    layout: layout,
+                    scope: scope,
+                    lastFullVerifyAt: Date()
+                )
+            }
             try await database.setState("lastSyncStatus", currentStatus)
             broadcastCurrentStatus()
             return report
@@ -763,6 +828,92 @@ public final actor DriveSyncEngine {
         }
     }
 
+    /// Executes a single-request Google Drive `changes.list` check when the transport supports a global
+    /// change feed, layout/scope is warm in memory, and all local upload queues & pinned originals are clean.
+    /// Returns an empty `SyncReport` on a confirmed zero-change no-op; returns `nil` to fall back to full sync.
+    private func tryFastPathNoOp(
+        cached: CachedFastPathSession,
+        fastPathKey: String,
+        transport: any DriveTransport,
+        config: DriveSyncConfig,
+        options: SyncExecutionOptions,
+        opCursorKey: String?,
+        start: ContinuousClock.Instant
+    ) async throws -> SyncReport? {
+        guard let previous: SavedInventory = try await database.state(cached.scope + ".inventory") else {
+            return nil
+        }
+        guard (try await database.state(cached.scope + ".boardsSynced", as: Bool.self) ?? false) else {
+            return nil
+        }
+        let cursorSeq: Int64 = if options.deferOpPruning, let opCursorKey {
+            (try? await database.state(opCursorKey, as: Int64.self)) ?? 0
+        } else {
+            0
+        }
+        let pending = options.deferOpPruning
+            ? try await database.pendingOps(afterSeq: cursorSeq, as: SyncOperation.self, limit: 1)
+            : try await database.pendingOps(as: SyncOperation.self, limit: 1)
+        guard pending.isEmpty else { return nil }
+
+        let dirtyBoards: [String: String] = (try? await database.state("projection.boards")) ?? [:]
+        guard dirtyBoards.isEmpty else { return nil }
+        if config.syncThumbnails {
+            let dirtyThumbs: [String: String] = (try? await database.state("projection.thumbnails")) ?? [:]
+            guard dirtyThumbs.isEmpty else { return nil }
+        }
+        if config.syncEmbeddings {
+            let dirtyEmbeddings: [String: String] = (try? await database.state("projection.embeddings")) ?? [:]
+            guard dirtyEmbeddings.isEmpty else { return nil }
+        }
+        guard !(try await hasMissingPinnedOriginals()) else { return nil }
+
+        let page: DriveChangePage
+        do {
+            page = try await transport.listChanges(pageToken: previous.startPageToken)
+        } catch DriveTransportError.httpError(statusCode: 410, message: _) {
+            cachedFastPathSessions.removeValue(forKey: fastPathKey)
+            return nil
+        } catch {
+            cachedFastPathSessions.removeValue(forKey: fastPathKey)
+            throw error
+        }
+
+        guard page.changes.isEmpty, page.nextPageToken == nil else {
+            return nil
+        }
+
+        if let newToken = page.newStartPageToken, newToken != previous.startPageToken {
+            let updated = SavedInventory(files: previous.files, startPageToken: newToken)
+            try await database.setState(cached.scope + ".inventory", updated)
+        }
+
+        var report = SyncReport()
+        let duration = start.duration(to: .now).components
+        report.durationSeconds = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
+        currentStatus.account = cached.account
+        currentStatus.lastSyncedAt = Date()
+        currentStatus.lastError = nil
+        currentStatus.pendingOpCount = 0
+        currentStatus.phase = .idle
+        currentStatus.currentDetail = nil
+        currentStatus.progressFraction = nil
+        try await database.setState("lastSyncStatus", currentStatus)
+        broadcastCurrentStatus()
+        return report
+    }
+
+    private func hasMissingPinnedOriginals() async throws -> Bool {
+        for id in try await database.protectedAssetIDs() {
+            if let asset = try await database.asset(id: id),
+               asset.driveFileID != nil,
+               media.cachedOriginal(for: asset) == nil {
+                return true
+            }
+        }
+        return false
+    }
+
     private func fetchPinnedOriginals(using transport: any DriveTransport) async throws {
         var missing: [UUID] = []
         for id in try await database.protectedAssetIDs() {
@@ -771,6 +922,7 @@ public final actor DriveSyncEngine {
             missing.append(id)
         }
         guard !missing.isEmpty else { return }
+        revealProgressIfSilent()
         let limit = Self.concurrencyLimit(for: transport, directDefault: 4)
         let total = missing.count
         var done = 0
@@ -1019,8 +1171,15 @@ public final actor DriveSyncEngine {
         var boards = Set<UUID>()
 
         if !pendingEntries.isEmpty {
+            revealProgressIfSilent()
             let concurrency = Self.concurrencyLimit(for: transport, directDefault: 10)
             let totalShards = pendingEntries.count
+            updateProgress(
+                phase: .downloading(completed: 0, total: totalShards),
+                detail: "正在拉取增量元数据…",
+                progress: 0.16,
+                forceBroadcast: true
+            )
             var completedShards = 0
             // Download unseen op shards in bounded parallel chunks, then sort operations by global
             // HLC `(stamp.time, stamp.device, seq)` and commit each chunk + cursor update atomically.
@@ -1195,6 +1354,9 @@ public final actor DriveSyncEngine {
         let dirty: [String: String] = try await database.state("projection.boards") ?? [:]
         let initialized = try await database.state(scope + ".boardsSynced", as: Bool.self) ?? false
         guard !dirty.isEmpty || !changedBoards.isEmpty || !initialized else { return }
+        if !dirty.isEmpty || !changedBoards.isEmpty {
+            revealProgressIfSilent()
+        }
 
         let files = keyedByName(try await transport.listFiles(inFolderID: layout.boards))
         let documents = try await database.fetchBoards()
@@ -1261,6 +1423,7 @@ public final actor DriveSyncEngine {
     ) async throws {
         let dirty: [String: String] = try await database.state("projection.embeddings") ?? [:]
         guard !dirty.isEmpty else { return }
+        revealProgressIfSilent()
         let files = keyedByName(try await transport.listFiles(inFolderID: layout.embeddings))
         let vectors = try await database.vectors()
         let grouped = Dictionary(grouping: dirty.keys) { String($0.lowercased().prefix(2)) }
@@ -1425,6 +1588,7 @@ public final actor DriveSyncEngine {
             ))
         }
         if !uploadJobs.isEmpty {
+            revealProgressIfSilent()
             let totalUploads = uploadJobs.count
             var completedUploads = 0
             var clearedBatch: [(String, String)] = []
@@ -1579,6 +1743,7 @@ public final actor DriveSyncEngine {
         }
 
         if !downloadJobs.isEmpty {
+            revealProgressIfSilent()
             let concurrency = Self.concurrencyLimit(for: transport, directDefault: 12)
             let totalDownloads = downloadJobs.count
             var completedDownloads = 0
@@ -2525,6 +2690,7 @@ extension DriveSyncEngine {
 
         // Phase 1.5: fast parallel Google Drive `thumbnailLink` hydration for synced assets lacking `.charkle/thumbnails/<uuid>.jpg`.
         if !thumbnailLinkJobs.isEmpty {
+            revealProgressIfSilent()
             let thumbConcurrency = Self.concurrencyLimit(for: transport, directDefault: 12)
             let media = self.media
             let fallbackResults = try await Self.runBounded(items: thumbnailLinkJobs, maxConcurrent: thumbConcurrency) { job -> (ThumbnailLinkFallbackJob, Bool) in
@@ -2551,6 +2717,7 @@ extension DriveSyncEngine {
 
         // Phase 2: bounded parallel remote download + thumbnail rendering + Apple Vision analysis
         if !downloadJobs.isEmpty {
+            revealProgressIfSilent()
             let concurrency = Self.concurrencyLimit(for: transport, directDefault: 6)
             let totalDownloads = downloadJobs.count
             var completedDownloads = 0

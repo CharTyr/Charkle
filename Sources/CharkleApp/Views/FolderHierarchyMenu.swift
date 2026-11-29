@@ -152,6 +152,107 @@ private struct FolderHierarchyMenuBranch: View {
     }
 }
 
+/// Native AppKit `NSMenu` builder sharing the exact same cached tree order, colored 16×16 non-template
+/// folder icons (`CharkleIconCache.shared.menuFolderIcon`), inbox item, and active-folder checkmark
+/// semantics as `CharkleHierarchicalFolderMenuContent`.
+public enum CharkleAppKitFolderMenuBuilder {
+    public static func populate(
+        _ menu: NSMenu,
+        folders: [FolderRecord],
+        currentFolderID: UUID?,
+        highlightCurrent: Bool,
+        isDark: Bool,
+        iconProvider: ((String?, Bool) -> NSImage)? = nil,
+        makeActionItem: (_ title: String, _ image: NSImage?, _ handler: @escaping () -> Void) -> NSMenuItem,
+        onSelectFolder: @escaping (UUID?) -> Void
+    ) {
+        let resolveIcon: (String?) -> NSImage = { hex in
+            if let iconProvider {
+                return iconProvider(hex, isDark)
+            }
+            return CharkleIconCache.shared.menuFolderIcon(colorHex: hex, isDark: isDark)
+        }
+
+        let inboxItem = makeActionItem(
+            "收件箱",
+            NSImage(systemSymbolName: "tray", accessibilityDescription: nil)
+        ) {
+            onSelectFolder(nil)
+        }
+        if highlightCurrent && currentFolderID == nil {
+            inboxItem.state = .on
+        }
+        menu.addItem(inboxItem)
+
+        let roots = FolderHierarchyMenuTreeCache.roots(for: folders)
+        if !roots.isEmpty {
+            menu.addItem(.separator())
+            populateBranch(
+                menu,
+                nodes: roots,
+                currentFolderID: currentFolderID,
+                highlightCurrent: highlightCurrent,
+                resolveIcon: resolveIcon,
+                makeActionItem: makeActionItem,
+                onSelectFolder: onSelectFolder
+            )
+        }
+    }
+
+    private static func populateBranch(
+        _ menu: NSMenu,
+        nodes: [FolderHierarchyNode],
+        currentFolderID: UUID?,
+        highlightCurrent: Bool,
+        resolveIcon: (String?) -> NSImage,
+        makeActionItem: (_ title: String, _ image: NSImage?, _ handler: @escaping () -> Void) -> NSMenuItem,
+        onSelectFolder: @escaping (UUID?) -> Void
+    ) {
+        for node in nodes {
+            let folder = node.folder
+            let folderIcon = resolveIcon(folder.colorHex)
+            if node.hasChildren {
+                let isBranchSelected = highlightCurrent && node.contains(folderID: currentFolderID)
+                let parentItem = NSMenuItem(
+                    title: isBranchSelected ? "\(folder.name) •" : folder.name,
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                parentItem.image = folderIcon
+
+                let submenu = NSMenu()
+                let selfItem = makeActionItem("放入「\(folder.name)」", folderIcon) {
+                    onSelectFolder(folder.id)
+                }
+                if highlightCurrent && currentFolderID == folder.id {
+                    selfItem.state = .on
+                }
+                submenu.addItem(selfItem)
+                submenu.addItem(.separator())
+                populateBranch(
+                    submenu,
+                    nodes: node.children,
+                    currentFolderID: currentFolderID,
+                    highlightCurrent: highlightCurrent,
+                    resolveIcon: resolveIcon,
+                    makeActionItem: makeActionItem,
+                    onSelectFolder: onSelectFolder
+                )
+                parentItem.submenu = submenu
+                menu.addItem(parentItem)
+            } else {
+                let leafItem = makeActionItem(folder.name, folderIcon) {
+                    onSelectFolder(folder.id)
+                }
+                if highlightCurrent && currentFolderID == folder.id {
+                    leafItem.state = .on
+                }
+                menu.addItem(leafItem)
+            }
+        }
+    }
+}
+
 /// Compact collapsible multi-select hierarchical folder tree (e.g. Moodboard Generator scope selector).
 public struct CharkleHierarchicalFolderScopeTree: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -187,7 +288,7 @@ public struct CharkleHierarchicalFolderScopeTree: View {
             // "All Assets" root option
             scopeRow(
                 id: nil,
-                title: "全部素材（全库检索）",
+                title: "全部素材",
                 depth: 0,
                 hasChildren: false,
                 colorHex: nil,

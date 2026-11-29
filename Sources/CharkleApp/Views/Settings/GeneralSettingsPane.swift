@@ -29,8 +29,7 @@ public struct GeneralSettingsPane: View {
         VStack(alignment: .leading, spacing: 18) {
             SettingsSection("外观与图标") {
                 SettingsRow(
-                    title: "强调色来源",
-                    subtitle: coordinator.accentSource.subtitle
+                    title: "强调色来源"
                 ) {
                     HStack(spacing: 10) {
                         ZStack {
@@ -46,7 +45,6 @@ public struct GeneralSettingsPane: View {
                                 )
                         }
                         .animation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion), value: coordinator.accentSource)
-                        .help(coordinator.accentSource == .studio ? "当前：工作室钴蓝" : "当前：跟随 macOS 系统强调色")
 
                         CharkleSegmentedControl(
                             selection: Binding(
@@ -54,11 +52,6 @@ public struct GeneralSettingsPane: View {
                                 set: { newSource in
                                     guard coordinator.accentSource != newSource else { return }
                                     coordinator.accentSource = newSource
-                                    coordinator.showToast(
-                                        "强调色已切换为「\(newSource.displayTitle)」",
-                                        icon: "paintpalette",
-                                        tone: .success
-                                    )
                                 }
                             ),
                             options: CharkleAccentSource.allCases,
@@ -72,13 +65,8 @@ public struct GeneralSettingsPane: View {
                 SettingsCardDivider()
 
                 VStack(alignment: .leading, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2.5) {
-                        Text("应用图标")
-                            .font(CharkleTheme.text(.body, weight: .medium))
-                        Text("切换 Charkle 在程序坞与切换器中的图标风格，点击立即生效。")
-                            .font(CharkleTheme.text(.caption))
-                            .foregroundStyle(.secondary)
-                    }
+                    Text("应用图标")
+                        .font(CharkleTheme.text(.body, weight: .medium))
 
                     HStack(spacing: 10) {
                         ForEach(CharkleAppIconVariant.allCases) { variant in
@@ -90,8 +78,6 @@ public struct GeneralSettingsPane: View {
                                 withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
                                     appIconManager.select(variant)
                                 }
-                                syncAndAI.errorMessage = nil
-                                syncAndAI.statusMessage = "已切换应用图标为「\(variant.title)」"
                             } label: {
                                 HStack(spacing: 11) {
                                     ZStack(alignment: .topTrailing) {
@@ -100,7 +86,7 @@ public struct GeneralSettingsPane: View {
                                                 .resizable()
                                                 .interpolation(.high)
                                                 .aspectRatio(contentMode: .fit)
-                                                .frame(width: 46, height: 46)
+                                                .frame(width: 44, height: 44)
                                                 .clipShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.popoverInner, style: .continuous))
                                                 .shadow(color: Color.black.opacity(0.14), radius: 5, y: 2)
                                         }
@@ -112,14 +98,9 @@ public struct GeneralSettingsPane: View {
                                         }
                                     }
 
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(variant.title)
-                                            .font(CharkleTheme.text(.body, weight: selected ? .semibold : .medium))
-                                            .foregroundStyle(.primary)
-                                        Text(variant.subtitle)
-                                            .font(CharkleTheme.text(.caption))
-                                            .foregroundStyle(.secondary)
-                                    }
+                                    Text(variant.title)
+                                        .font(CharkleTheme.text(.body, weight: selected ? .semibold : .medium))
+                                        .foregroundStyle(.primary)
                                     Spacer(minLength: 0)
                                 }
                                 .padding(.horizontal, 10)
@@ -155,19 +136,13 @@ public struct GeneralSettingsPane: View {
                 SettingsCardDivider()
 
                 SettingsRow(
-                    title: "画廊默认排布",
-                    subtitle: "打开全部素材或未单独记忆偏好的目录时默认采用的浏览视图"
+                    title: "画廊默认排布"
                 ) {
                     Picker("", selection: Binding(
                         get: { coordinator.defaultGalleryLayoutMode },
                         set: { newMode in
                             guard coordinator.defaultGalleryLayoutMode != newMode || coordinator.galleryLayoutMode != newMode else { return }
                             coordinator.setDefaultGalleryLayoutMode(newMode)
-                            coordinator.showToast(
-                                "画廊默认排布已切换为「\(newMode.localizedLabel)」",
-                                icon: newMode == .compactList ? "list.bullet" : "square.grid.2x2.fill",
-                                tone: .success
-                            )
                         }
                     )) {
                         ForEach(GalleryLayoutMode.allCases, id: \.self) { mode in
@@ -180,10 +155,9 @@ public struct GeneralSettingsPane: View {
                 }
             }
 
-            SettingsSection("入门与帮助") {
+            SettingsSection("引导") {
                 SettingsRow(
-                    title: "快速上手引导",
-                    subtitle: "重新配置存储位置、刘海浮窗、AI 与外观偏好"
+                    title: "首次使用引导"
                 ) {
                     Button("重新查看") {
                         coordinator.closeSettings()
