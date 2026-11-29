@@ -1,3 +1,6 @@
+#if canImport(AppKit)
+import AppKit
+#endif
 import AVFoundation
 import CoreGraphics
 import CoreText
@@ -123,6 +126,18 @@ public nonisolated struct MediaPipeline: Sendable {
         }
     }
 
+    public static let richLayoutDocumentExtensions: Set<String> = [
+        "docx", "doc", "wps",
+        "xlsx", "xls", "et", "ods",
+        "pptx", "ppt", "dps", "odp",
+        "rtf", "pages", "numbers", "key",
+        "odt", "epub", "ofd"
+    ]
+
+    public static func isRichLayoutDocumentExtension(_ ext: String) -> Bool {
+        richLayoutDocumentExtensions.contains(ext.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
     static func fileExistsFast(_ url: URL) -> Bool {
         url.withUnsafeFileSystemRepresentation { path in
             guard let path else { return false }
@@ -236,6 +251,7 @@ public nonisolated struct MediaPipeline: Sendable {
     struct Import: Sendable {
         var asset: AssetRecord
         let original: URL
+        var parsedDocument: DocumentParserEngine.ParsedDocumentBundle?
     }
 
     @concurrent
@@ -319,8 +335,8 @@ public nonisolated struct MediaPipeline: Sendable {
             mimeType: mime, fileSizeBytes: digests.bytes, sourceURL: source?.absoluteString,
             sourceDomain: source?.host(), notes: notes, isLocalOriginalCached: true
         )
-        try await render(file, for: &asset, preferredTitle: title)
-        return Import(asset: asset, original: try installOriginal(file, for: asset))
+        let parsedDoc = try await render(file, for: &asset, preferredTitle: title)
+        return Import(asset: asset, original: try installOriginal(file, for: asset), parsedDocument: parsedDoc)
     }
 
     /// Creates a `.webloc` web bookmark asset from an already-resolved `WebBookmark` in a single pass
@@ -373,9 +389,11 @@ public nonisolated struct MediaPipeline: Sendable {
         return result
     }
 
-    private func render(_ file: URL, for asset: inout AssetRecord, preferredTitle: String?) async throws {
+    @discardableResult
+    private func render(_ file: URL, for asset: inout AssetRecord, preferredTitle: String?) async throws -> DocumentParserEngine.ParsedDocumentBundle? {
         let ext = (asset.fileName as NSString).pathExtension.lowercased()
         var render: MediaRender? = nil
+        var parsedDocument: DocumentParserEngine.ParsedDocumentBundle? = nil
         switch asset.mediaKind {
         case .image, .animatedImage:
             render = Self.raster(file)
@@ -411,22 +429,70 @@ public nonisolated struct MediaPipeline: Sendable {
                 }
             }
         case .document:
-            if ext == "pdf" { render = Self.pdf(file) }
-            if ["md", "markdown", "txt", "rtf", "json", "yaml", "yml", "toml", "csv"].contains(ext) {
-                let handle = try FileHandle(forReadingFrom: file)
-                defer { try? handle.close() }
-                if let data = try handle.read(upToCount: 65_536) {
-                    let text = String(decoding: data, as: UTF8.self)
-                    var rich = asset.richMetadata ?? AssetRichMetadata()
-                    rich.textExcerpt = String(text.prefix(1_200))
-                    rich.isMarkdown = (ext == "md" || ext == "markdown")
-                    asset.richMetadata = rich
-                    if let card = MediaArtwork.card(title: asset.title, label: ext.uppercased(), text: text) {
-                        render = MediaRender(card, text: String(text.prefix(8_000)))
-                    }
+            parsedDocument = try? await DocumentParserEngine.parse(
+                fileURL: file,
+                assetID: asset.id,
+                preferredTitle: preferredTitle ?? asset.title,
+                performOCRIfScanned: false
+            )
+            var rich = asset.richMetadata ?? AssetRichMetadata()
+            if var docMeta = parsedDocument?.richMetadata {
+                // Preserve existing diffSummary if re-rendering an already-stacked version
+                if docMeta.diffSummary == nil {
+                    docMeta.diffSummary = rich.document?.diffSummary
+                }
+                rich.document = docMeta
+            }
+            let plain = parsedDocument?.payload.plainText ?? ""
+            if !plain.isEmpty {
+                rich.textExcerpt = String(plain.prefix(1_200))
+            }
+            rich.isMarkdown = (ext == "md" || ext == "markdown")
+            asset.richMetadata = rich
+
+            let excerptForAssetRecord = plain.isEmpty ? nil : String(plain.prefix(2_000))
+            if ext == "pdf" {
+                if let pdfRender = Self.pdf(file) {
+                    render = MediaRender(
+                        pdfRender.poster,
+                        width: pdfRender.width,
+                        height: pdfRender.height,
+                        duration: pdfRender.duration,
+                        text: excerptForAssetRecord ?? pdfRender.text
+                    )
+                } else if let ql = await Self.quickLook(file, scale: 2), ql.width >= 160, ql.height >= 160 {
+                    render = MediaRender(ql.poster, width: ql.width, height: ql.height, text: excerptForAssetRecord)
+                }
+            } else if Self.isRichLayoutDocumentExtension(ext) {
+                if let ql = await Self.quickLook(file, scale: 2), ql.width >= 160, ql.height >= 160 {
+                    render = MediaRender(
+                        ql.poster,
+                        width: ql.width,
+                        height: ql.height,
+                        text: excerptForAssetRecord
+                    )
+                } else if let docCard = MediaArtwork.documentCard(
+                    title: asset.title,
+                    fileExtension: ext,
+                    payload: parsedDocument?.payload,
+                    firstPageImage: nil,
+                    versionStack: rich.versionStack
+                ) {
+                    render = MediaRender(docCard, text: excerptForAssetRecord)
+                }
+            } else {
+                if let docCard = MediaArtwork.documentCard(
+                    title: asset.title,
+                    fileExtension: ext,
+                    payload: parsedDocument?.payload,
+                    firstPageImage: nil,
+                    versionStack: rich.versionStack
+                ) {
+                    render = MediaRender(docCard, text: excerptForAssetRecord)
+                } else if let ql = await Self.quickLook(file, scale: 2), ql.width >= 160, ql.height >= 160 {
+                    render = MediaRender(ql.poster, width: ql.width, height: ql.height, text: excerptForAssetRecord)
                 }
             }
-            if render == nil { render = await Self.quickLook(file) }
         case .designFile:
             render = Self.raster(file)
             if render == nil { render = await Self.quickLook(file) }
@@ -479,6 +545,7 @@ public nonisolated struct MediaPipeline: Sendable {
                 asset.dominantColors = ColorExtractor.extractDominantColors(from: grid)
             }
         }
+        return parsedDocument
     }
 
     private static func attachExtractedImageMetadata(from file: URL, to asset: inout AssetRecord) {
@@ -597,14 +664,128 @@ public nonisolated struct MediaPipeline: Sendable {
                            text: String(text.prefix(8_000)))
     }
 
-    private static func quickLook(_ url: URL) async -> MediaRender? {
+    static func quickLook(_ url: URL, scale: CGFloat = 2) async -> MediaRender? {
         let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 1_400, height: 1_400),
-                                                    scale: 1, representationTypes: .thumbnail)
-        return await withCheckedContinuation { continuation in
+                                                    scale: scale, representationTypes: .thumbnail)
+        let qlRender: MediaRender? = await withCheckedContinuation { continuation in
             QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { image, _ in
                 continuation.resume(returning: image.map { MediaRender($0.cgImage) })
             }
         }
+        if let qlRender, qlRender.width >= 160, qlRender.height >= 160 {
+            return qlRender
+        }
+        if let officeFallback = renderOfficeAttributedPage(url: url, ext: url.pathExtension) {
+            return officeFallback
+        }
+        return qlRender
+    }
+
+    /// Renders page 1 of rich text / Word documents (`docx`, `doc`, `rtf`, `odt`) onto an opaque white
+    /// A4 bitmap (`990 × 1400` px with `99pt` margins and `792 × 1120` text container) when `QLThumbnailGenerator`
+    /// has no third-party Office thumbnail provider installed on macOS.
+    static func renderOfficeAttributedPage(url: URL, ext: String? = nil) -> MediaRender? {
+        #if canImport(AppKit)
+        let resolvedExt = (ext ?? url.pathExtension).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard ["docx", "doc", "rtf", "odt"].contains(resolvedExt) else { return nil }
+        return autoreleasepool {
+            let pageWidth = 990
+            let pageHeight = 1_400
+            let margin: CGFloat = 99
+            let containerSize = CGSize(width: 792, height: 1_120)
+            let layoutScale: CGFloat = 1.65
+
+            var renderedImage: CGImage?
+            let aqua = NSAppearance(named: .aqua)
+            let renderBlock = {
+                guard let rawAttributed = try? NSAttributedString(url: url, options: [:], documentAttributes: nil),
+                      !rawAttributed.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return
+                }
+
+                let mutable = NSMutableAttributedString(attributedString: rawAttributed)
+                let fullRange = NSRange(location: 0, length: mutable.length)
+                let defaultInk = NSColor(calibratedWhite: 0.10, alpha: 1.0)
+                let defaultFont = NSFont.systemFont(ofSize: 12 * layoutScale)
+
+                mutable.enumerateAttribute(.font, in: fullRange, options: []) { value, range, _ in
+                    if let font = value as? NSFont {
+                        let scaledSize = max(14, min(72, font.pointSize * layoutScale))
+                        let scaledFont = NSFontManager.shared.convert(font, toSize: scaledSize)
+                        mutable.addAttribute(.font, value: scaledFont, range: range)
+                    } else {
+                        mutable.addAttribute(.font, value: defaultFont, range: range)
+                    }
+                }
+                mutable.enumerateAttribute(.foregroundColor, in: fullRange, options: []) { value, range, _ in
+                    if value == nil {
+                        mutable.addAttribute(.foregroundColor, value: defaultInk, range: range)
+                    }
+                }
+                mutable.enumerateAttribute(.paragraphStyle, in: fullRange, options: []) { value, range, _ in
+                    if let style = (value as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle {
+                        style.firstLineHeadIndent *= layoutScale
+                        style.headIndent *= layoutScale
+                        style.tailIndent *= layoutScale
+                        style.paragraphSpacing *= layoutScale
+                        style.paragraphSpacingBefore *= layoutScale
+                        style.lineSpacing = max(style.lineSpacing * layoutScale, 4)
+                        if style.minimumLineHeight > 0 { style.minimumLineHeight *= layoutScale }
+                        if style.maximumLineHeight > 0 { style.maximumLineHeight *= layoutScale }
+                        mutable.addAttribute(.paragraphStyle, value: style, range: range)
+                    } else {
+                        let fallbackStyle = NSMutableParagraphStyle()
+                        fallbackStyle.lineSpacing = 5
+                        fallbackStyle.paragraphSpacing = 8
+                        mutable.addAttribute(.paragraphStyle, value: fallbackStyle, range: range)
+                    }
+                }
+
+                let textStorage = NSTextStorage(attributedString: mutable)
+                let layoutManager = NSLayoutManager()
+                let textContainer = NSTextContainer(size: containerSize)
+                textContainer.lineFragmentPadding = 0
+                layoutManager.addTextContainer(textContainer)
+                textStorage.addLayoutManager(layoutManager)
+                layoutManager.ensureLayout(for: textContainer)
+
+                let glyphRange = layoutManager.glyphRange(for: textContainer)
+                guard glyphRange.length > 0,
+                      let cgCtx = MediaArtwork.context(width: pageWidth, height: pageHeight) else {
+                    return
+                }
+
+                cgCtx.setFillColor(CGColor(gray: 1.0, alpha: 1.0))
+                cgCtx.fill(CGRect(x: 0, y: 0, width: pageWidth, height: pageHeight))
+
+                cgCtx.saveGState()
+                cgCtx.translateBy(x: 0, y: CGFloat(pageHeight))
+                cgCtx.scaleBy(x: 1, y: -1)
+
+                let previousContext = NSGraphicsContext.current
+                let nsContext = NSGraphicsContext(cgContext: cgCtx, flipped: true)
+                NSGraphicsContext.current = nsContext
+                let origin = NSPoint(x: margin, y: margin)
+                layoutManager.drawBackground(forGlyphRange: glyphRange, at: origin)
+                layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: origin)
+                NSGraphicsContext.current = previousContext
+                cgCtx.restoreGState()
+
+                renderedImage = cgCtx.makeImage()
+            }
+
+            if let aqua {
+                aqua.performAsCurrentDrawingAppearance(renderBlock)
+            } else {
+                renderBlock()
+            }
+
+            guard let image = renderedImage else { return nil }
+            return MediaRender(image, width: pageWidth, height: pageHeight)
+        }
+        #else
+        return nil
+        #endif
     }
 
     func writeCustomPoster(_ image: CGImage, for asset: inout AssetRecord) throws {

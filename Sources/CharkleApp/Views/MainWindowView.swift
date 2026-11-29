@@ -50,6 +50,7 @@ public struct MainWindowView: View {
     @State private var inspectorDragStartWidth: CGFloat = AppCoordinatorStore.defaultInspectorWidth
     @State private var isInspectorDividerHovered: Bool = false
     @State private var isDraggingInspectorDivider: Bool = false
+    @State private var isInboxTrashHovered: Bool = false
     @FocusState private var isSubfolderFieldFocused: Bool
 
     private var activeAccent: Color {
@@ -621,8 +622,10 @@ public struct MainWindowView: View {
         let activeFolderID: UUID? = if case .folder(let fid) = coordinator.selectedDestination { fid } else { nil }
         let activeFolderChildren: [FolderRecord] = activeFolderID.map { library.childFolders(of: $0) } ?? []
         let showFolderSubbar = activeFolderID != nil && (!activeFolderChildren.isEmpty || galleryViewportWidth < 680)
+        let hasWorkspaceStackPrompt = coordinator.pendingVersionStackPrompt?.source == .mainWorkspace
         let topInset: CGFloat = {
             var base: CGFloat = 62
+            if hasWorkspaceStackPrompt { base += 52 }
             if isInbox && !library.assets.isEmpty { base += 50 }
             if isTrash && !library.assets.isEmpty { base += 50 }
             if showFolderSubbar { base += 50 }
@@ -698,20 +701,11 @@ public struct MainWindowView: View {
                         }
                     },
                     onTrashAssets: { ids in
-                        Task {
-                            await library.trashAssets(ids)
-                            coordinator.showToast(
-                                "已移至废纸篓 (\(ids.count) 项)",
-                                icon: "trash",
-                                actionTitle: "撤销",
-                                onAction: {
-                                    Task {
-                                        await library.restoreAssets(ids)
-                                        coordinator.showToast("已放回原处 (\(ids.count) 项)", icon: "arrow.uturn.backward", tone: .success)
-                                    }
-                                }
-                            )
-                        }
+                        let nextID = MasonryLayoutEngine.nextFocusAssetIDAfterDeleting(
+                            deletedIDs: Set(ids),
+                            in: library.assets.map(\.id)
+                        )
+                        trashGalleryAssetsWithUndo(ids, nextFocusSelectionID: nextID)
                     },
                     onRestoreAssets: { ids in
                         Task {
@@ -798,20 +792,11 @@ public struct MainWindowView: View {
                         triggerAIRetagging(for: ids)
                     },
                     onTrashAssets: { ids in
-                        Task {
-                            await library.trashAssets(ids)
-                            coordinator.showToast(
-                                "已移至废纸篓 (\(ids.count) 项)",
-                                icon: "trash",
-                                actionTitle: "撤销",
-                                onAction: {
-                                    Task {
-                                        await library.restoreAssets(ids)
-                                        coordinator.showToast("已放回原处 (\(ids.count) 项)", icon: "arrow.uturn.backward", tone: .success)
-                                    }
-                                }
-                            )
-                        }
+                        let nextID = MasonryLayoutEngine.nextFocusAssetIDAfterDeleting(
+                            deletedIDs: Set(ids),
+                            in: library.assets.map(\.id)
+                        )
+                        trashGalleryAssetsWithUndo(ids, nextFocusSelectionID: nextID)
                     },
                     onRestoreAssets: { ids in
                         Task {
@@ -854,6 +839,67 @@ public struct MainWindowView: View {
                     },
                     onFocusedAssetChanged: { focusedID in
                         coordinator.focusedStageAssetID = focusedID
+                    }
+                )
+            } else if coordinator.galleryLayoutMode == .compactList {
+                CompactIndexGalleryView(
+                    assets: library.assets,
+                    coordinator: coordinator,
+                    library: library,
+                    moodboards: moodboards,
+                    topContentInset: topInset,
+                    bottomContentInset: library.selectedAssetIDs.count >= 2 ? 104 : 44,
+                    viewportWidth: galleryViewportWidth,
+                    isOverlayPresented: coordinator.isModalOverlayPresented || showInboxBatchTriageSheet,
+                    onOpenQuickLook: { asset in
+                        openQuickLook(asset)
+                    },
+                    onOpenDiff: { representative, baseID, targetID in
+                        let playlist = library.assets.map(\.id)
+                        withAnimation(CharkleMotion.accessible(CharkleMotion.enterMd, reduced: reduceMotion)) {
+                            coordinator.openQuickLookInDiff(
+                                assetID: targetID ?? representative.id,
+                                baseAssetID: baseID,
+                                targetAssetID: targetID,
+                                playlist: playlist.isEmpty ? [representative.id] : playlist
+                            )
+                        }
+                    },
+                    onDropExternalInputs: { inputs in
+                        let folderID: UUID? = if case .folder(let id) = coordinator.selectedDestination { id } else { nil }
+                        handleExternalDrop(inputs, targetFolderID: folderID)
+                    },
+                    onDropFilesOntoAsset: { urls, targetAsset in
+                        handleDropFilesOntoAssetForStack(urls: urls, targetAsset: targetAsset)
+                    },
+                    onMergeIntoVersionStack: { ids, anchorID in
+                        mergeSelectedAssetsIntoStack(ids, anchorID: anchorID)
+                    },
+                    onSetPrimaryVersion: { assetID in
+                        Task {
+                            _ = await library.setPrimaryVersion(assetID)
+                            let vNum = library.allAssetsByID[assetID]?.richMetadata?.versionStack?.versionNumber ?? 1
+                            coordinator.showToast(
+                                "已将 v\(vNum) 锁定为主版本，直接拖拽/拷贝均指向此版",
+                                icon: "pin.fill",
+                                tone: .success
+                            )
+                        }
+                    },
+                    onUnstackVersion: { assetID in
+                        Task {
+                            _ = await library.unstackVersion(assetID)
+                            coordinator.showToast("已拆分为独立素材", icon: "rectangle.portrait.and.arrow.right")
+                        }
+                    },
+                    onRetagAssets: { ids in
+                        triggerAIRetagging(for: ids)
+                    },
+                    onRequestPermanentDelete: { ids in
+                        pendingPermanentDeleteIDs = ids
+                    },
+                    onPasteIntoCurrentFolder: {
+                        pasteIntoCurrentGalleryFolder()
                     }
                 )
             } else {
@@ -948,20 +994,11 @@ public struct MainWindowView: View {
                             triggerAIRetagging(for: ids)
                         },
                         onTrashAssets: { ids in
-                            Task {
-                                await library.trashAssets(ids)
-                                coordinator.showToast(
-                                    "已移至废纸篓 (\(ids.count) 项)",
-                                    icon: "trash",
-                                    actionTitle: "撤销",
-                                    onAction: {
-                                        Task {
-                                            await library.restoreAssets(ids)
-                                            coordinator.showToast("已放回原处 (\(ids.count) 项)", icon: "arrow.uturn.backward", tone: .success)
-                                        }
-                                    }
-                                )
-                            }
+                            let nextID = MasonryLayoutEngine.nextFocusAssetIDAfterDeleting(
+                                deletedIDs: Set(ids),
+                                in: library.assets.map(\.id)
+                            )
+                            trashGalleryAssetsWithUndo(ids, nextFocusSelectionID: nextID)
                         },
                         onRestoreAssets: { ids in
                             Task {
@@ -973,17 +1010,49 @@ public struct MainWindowView: View {
                             pendingPermanentDeleteIDs = ids
                         },
                         onResolveDragFileURL: { assetID in
+                            if let primaryURL = library.cachedPrimaryDragFileURL(for: assetID) {
+                                return primaryURL
+                            }
                             if let asset = library.allAssetsByID[assetID],
                                let original = library.engine.cachedOriginalURL(for: asset) {
                                 return original
                             }
-                            return library.engine.cachedThumbnailURL(for: assetID, tier: .preview1400)
-                                ?? library.engine.cachedThumbnailURL(for: assetID, tier: .grid520)
+                            return nil
                         },
                         onZoomColumnWidth: { newWidth in
                             let clamped = Double(max(130, min(420, newWidth)))
                             if abs(coordinator.targetColumnWidth - clamped) >= 0.5 {
                                 coordinator.targetColumnWidth = clamped
+                            }
+                        },
+                        onMergeIntoVersionStack: { ids, anchorID in
+                            mergeSelectedAssetsIntoStack(ids, anchorID: anchorID)
+                        },
+                        onSetPrimaryVersion: { assetID in
+                            Task {
+                                _ = await library.setPrimaryVersion(assetID)
+                                let vNum = library.allAssetsByID[assetID]?.richMetadata?.versionStack?.versionNumber ?? 1
+                                coordinator.showToast("已将 v\(vNum) 锁定为主版本", icon: "pin.fill", tone: .success)
+                            }
+                        },
+                        onUnstackVersion: { assetID in
+                            Task {
+                                _ = await library.unstackVersion(assetID)
+                                coordinator.showToast("已拆分为独立素材", icon: "rectangle.portrait.and.arrow.right")
+                            }
+                        },
+                        onOpenVersionDiff: { asset in
+                            let siblings = library.versionStackSiblings(for: asset.id)
+                            let baseID = siblings.count >= 2 ? siblings[siblings.count - 2].id : siblings.first?.id
+                            let targetID = siblings.last?.id ?? asset.id
+                            let playlist = library.assets.map(\.id)
+                            withAnimation(CharkleMotion.accessible(CharkleMotion.enterMd, reduced: reduceMotion)) {
+                                coordinator.openQuickLookInDiff(
+                                    assetID: targetID,
+                                    baseAssetID: baseID,
+                                    targetAssetID: targetID,
+                                    playlist: playlist
+                                )
                             }
                         }
                     )
@@ -998,6 +1067,11 @@ public struct MainWindowView: View {
                             .padding(.top, -10)
                             .padding(.horizontal, -18)
                     }
+
+                if let stackPrompt = coordinator.pendingVersionStackPrompt, stackPrompt.source == .mainWorkspace {
+                    versionStackDropPromptBanner(stackPrompt)
+                        .transition(CharkleMotion.originTransition(anchor: .top, scale: 0.98, reduced: reduceMotion))
+                }
 
                 if isInbox && !library.assets.isEmpty {
                     inboxTriageBar
@@ -1481,7 +1555,7 @@ public struct MainWindowView: View {
                     ForEach(GalleryLayoutMode.allCases, id: \.self) { mode in
                         Button {
                             withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
-                                coordinator.galleryLayoutMode = mode
+                                coordinator.selectGalleryLayoutModeForCurrentDestination(mode)
                             }
                         } label: {
                             if coordinator.galleryLayoutMode == mode {
@@ -1520,7 +1594,7 @@ public struct MainWindowView: View {
                 CharkleSegmentedControl(
                     selection: Binding(
                         get: { coordinator.galleryLayoutMode },
-                        set: { coordinator.galleryLayoutMode = $0 }
+                        set: { coordinator.selectGalleryLayoutModeForCurrentDestination($0) }
                     ),
                     options: GalleryLayoutMode.allCases,
                     size: .compact,
@@ -1928,15 +2002,17 @@ public struct MainWindowView: View {
         case .horizontalJustified: "rectangle.split.1x2"
         case .galleryFilmstrip: "film"
         case .ringGallery: "square.stack.3d.forward.dottedline"
+        case .compactList: "list.bullet"
         }
     }
 
     private static func layoutModeHelpText(for mode: GalleryLayoutMode) -> String {
         switch mode {
-        case .verticalMasonry: "纵向瀑布流"
-        case .horizontalJustified: "横向等高瀑布流（竖图自动对齐）"
-        case .galleryFilmstrip: "画廊视图（底部胶片挑图）"
-        case .ringGallery: "环形画廊（3D 外圈景深浏览）"
+        case .verticalMasonry: "纵向瀑布流 (1)"
+        case .horizontalJustified: "横向等高瀑布流（竖图自动对齐，2）"
+        case .galleryFilmstrip: "画廊视图（底部胶片挑图，3）"
+        case .ringGallery: "环形画廊（3D 外圈景深浏览，4）"
+        case .compactList: "紧凑视图（单列列表 / 双列网格，5）"
         }
     }
 
@@ -2117,7 +2193,7 @@ public struct MainWindowView: View {
 
     private var inboxTriageBar: some View {
         let targetIDs: [UUID] = if !library.selectedAssetIDs.isEmpty {
-            Array(library.selectedAssetIDs)
+            orderedTargetAssetIDs(from: library.selectedAssetIDs)
         } else if let first = library.assets.first {
             [first.id]
         } else {
@@ -2299,6 +2375,44 @@ public struct MainWindowView: View {
             .buttonStyle(CharkleMenuTriggerButtonStyle())
             .menuIndicator(.hidden)
             .fixedSize()
+
+            CharkleHairlineDivider(axis: .vertical).frame(height: 15)
+
+            Button(role: .destructive) {
+                let nextID = MasonryLayoutEngine.nextFocusAssetIDAfterDeleting(
+                    deletedIDs: Set(targetIDs),
+                    in: library.assets.map(\.id)
+                )
+                trashGalleryAssetsWithUndo(
+                    targetIDs,
+                    nextFocusSelectionID: nextID,
+                    selectNextWhenUnselected: !library.selectedAssetIDs.isEmpty
+                )
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(
+                        isInboxTrashHovered && !targetIDs.isEmpty
+                            ? CharkleTheme.destructive(for: colorScheme)
+                            : CharkleTheme.secondaryInk(for: colorScheme)
+                    )
+                    .frame(width: 26, height: 26)
+                    .background(
+                        isInboxTrashHovered && !targetIDs.isEmpty
+                            ? CharkleTheme.destructive(for: colorScheme).opacity(colorScheme == .dark ? 0.16 : 0.10)
+                            : Color.primary.opacity(0.06),
+                        in: Circle()
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(CharkleTactileButtonStyle())
+            .disabled(targetIDs.isEmpty)
+            .onHover { hovering in
+                if isInboxTrashHovered != hovering {
+                    isInboxTrashHovered = hovering
+                }
+            }
+            .help("将当前选中或首项移至废纸篓 (Delete)")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, barVerticalPadding)
@@ -2627,6 +2741,23 @@ public struct MainWindowView: View {
                         }
                     }
                     .buttonStyle(CharkleButtonStyle(.accent, size: .xs, cornerRadius: 999))
+
+                    Button {
+                        mergeSelectedAssetsIntoStack(ids, anchorID: selectedAssets.last?.id)
+                    } label: {
+                        if isCompactPill {
+                            Image(systemName: "square.stack.3d.up")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .frame(width: 26, height: 26)
+                        } else {
+                            Label("合并版本", systemImage: "square.stack.3d.up")
+                                .font(CharkleTheme.text(.caption, weight: .medium))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("将所选素材合并为历史版本")
 
                     Menu {
                         CharkleHierarchicalFolderMenuContent(
@@ -3383,6 +3514,7 @@ public struct MainWindowView: View {
         case .pinterest:
             Task { await pinterestController.bootstrap(engine: library.engine) }
         default:
+            coordinator.applySavedLayoutMode(for: destination)
             searchDebounceTask?.cancel()
             if !library.filter.searchQuery.isEmpty {
                 library.filter.searchQuery = ""
@@ -3424,11 +3556,13 @@ public struct MainWindowView: View {
         }
 
         coordinator.selectedDestination = targetDestination
+        coordinator.applySavedLayoutMode(for: targetDestination)
 
         Task {
             await library.applyDestination(targetDestination)
+            let visibleID = asset.isTrashed ? assetID : library.primaryVersionAssetID(for: assetID)
 
-            if !library.assets.contains(where: { $0.id == assetID }) {
+            if !library.assets.contains(where: { $0.id == visibleID }) {
                 searchDraft = ""
                 library.filter.searchQuery = ""
                 library.filter.kinds.removeAll()
@@ -3442,14 +3576,15 @@ public struct MainWindowView: View {
                 await library.applyDestination(targetDestination)
             }
 
-            if !library.assets.contains(where: { $0.id == assetID }), targetDestination != .allItems {
+            if !library.assets.contains(where: { $0.id == visibleID }), targetDestination != .allItems {
                 coordinator.selectedDestination = .allItems
+                coordinator.applySavedLayoutMode(for: .allItems)
                 resolvedLabel = "全部素材"
                 await library.applyDestination(.allItems)
             }
 
-            library.selectedAssetIDs = [assetID]
-            coordinator.requestRevealAssetInGallery(assetID)
+            library.selectedAssetIDs = [visibleID]
+            coordinator.requestRevealAssetInGallery(visibleID)
 
             if let sourceBoardID {
                 coordinator.showToast(
@@ -3557,6 +3692,33 @@ public struct MainWindowView: View {
             }
         }
 
+        // Gallery layout shortcuts 1-5 (unmodified when not in Inbox triage / text editing, or ⌘1-⌘5 anywhere in gallery)
+        if (primaryModifiers.isEmpty || primaryModifiers == [.command]),
+           event.window === hostWindow,
+           isInGalleryStage,
+           !coordinator.isModalOverlayPresented,
+           !showInboxBatchTriageSheet,
+           !isEditingText(in: hostWindow),
+           !isComposingIME(in: hostWindow),
+           let chars = event.charactersIgnoringModifiers,
+           chars.count == 1,
+           let digit = Int(chars),
+           (1...GalleryLayoutMode.allCases.count).contains(digit) {
+            // In Inbox, unmodified 1-9 belong to folder triage when folders exist; ⌘1-⌘5 always switches layout
+            let yieldsToInboxTriage = primaryModifiers.isEmpty
+                && coordinator.selectedDestination == .inbox
+                && !library.folders.isEmpty
+            if !yieldsToInboxTriage {
+                if !event.isARepeat {
+                    let targetMode = GalleryLayoutMode.allCases[digit - 1]
+                    withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
+                        coordinator.selectGalleryLayoutModeForCurrentDestination(targetMode)
+                    }
+                }
+                return nil
+            }
+        }
+
         // Support ⌘V paste in Gallery Filmstrip & 3D Ring Gallery (Masonry & Moodboard handle ⌘V directly)
         if primaryModifiers == [.command],
            event.charactersIgnoringModifiers?.lowercased() == "v",
@@ -3569,6 +3731,66 @@ public struct MainWindowView: View {
             if !event.isARepeat {
                 pasteIntoCurrentGalleryFolder()
             }
+            return nil
+        }
+
+        // Window-wide Delete (51), Forward Delete (117), and ⌘Delete (⌘⌫) across Quick Look and Gallery
+        if (event.keyCode == 51 || event.keyCode == 117),
+           (primaryModifiers.isEmpty || primaryModifiers == [.command]) {
+            guard !coordinator.isOnboardingPresented,
+                  !coordinator.isSettingsPresented,
+                  !coordinator.isJumpAnywherePresented,
+                  !coordinator.isMoodboardGeneratorPresented,
+                  !coordinator.isSmartFolderEditorPresented,
+                  !showInboxBatchTriageSheet,
+                  pendingPermanentDeleteIDs.isEmpty else {
+                return event
+            }
+
+            if coordinator.quickLookAssetID != nil {
+                guard !coordinator.isSmartDeduplicationPresented,
+                      !isEditingText(in: event.window),
+                      !isEditingText(in: hostWindow),
+                      !isComposingIME(in: event.window),
+                      !isComposingIME(in: hostWindow),
+                      let qlID = coordinator.quickLookAssetID,
+                      let asset = library.allAssetsByID[qlID] ?? library.assets.first(where: { $0.id == qlID }),
+                      !asset.isTrashed else {
+                    return event
+                }
+                if event.isARepeat { return nil }
+                trashQuickLookAssetWithUndo(asset)
+                return nil
+            }
+
+            guard event.window === hostWindow,
+                  isInGalleryStage,
+                  !coordinator.isModalOverlayPresented,
+                  !showInboxBatchTriageSheet,
+                  !showBatchTagPopover,
+                  !showCreateSubfolderPopover,
+                  pendingPermanentDeleteIDs.isEmpty,
+                  !isEditingText(in: hostWindow),
+                  !isComposingIME(in: hostWindow) else {
+                return event
+            }
+
+            let targetIDs = orderedTargetAssetIDs(from: library.selectedAssetIDs)
+            guard !targetIDs.isEmpty else { return event }
+            if event.isARepeat { return nil }
+
+            let targetRecords = targetIDs.compactMap { library.allAssetsByID[$0] }
+            if coordinator.selectedDestination == .trash
+                || (!targetRecords.isEmpty && targetRecords.allSatisfy(\.isTrashed)) {
+                pendingPermanentDeleteIDs = targetIDs
+                return nil
+            }
+
+            let nextAdjacentID = MasonryLayoutEngine.nextFocusAssetIDAfterDeleting(
+                deletedIDs: Set(targetIDs),
+                in: library.assets.map(\.id)
+            )
+            trashGalleryAssetsWithUndo(targetIDs, nextFocusSelectionID: nextAdjacentID)
             return nil
         }
 
@@ -3638,6 +3860,102 @@ public struct MainWindowView: View {
         return event
     }
 
+    private func orderedTargetAssetIDs(from rawIDs: Set<UUID>) -> [UUID] {
+        guard !rawIDs.isEmpty else { return [] }
+        let ordered = library.assets.compactMap { rawIDs.contains($0.id) ? $0.id : nil }
+        if ordered.count == rawIDs.count {
+            return ordered
+        }
+        let orderedSet = Set(ordered)
+        return ordered + rawIDs.filter { !orderedSet.contains($0) }
+    }
+
+    private func trashGalleryAssetsWithUndo(
+        _ targetIDs: [UUID],
+        nextFocusSelectionID: UUID? = nil,
+        selectNextWhenUnselected: Bool = false
+    ) {
+        guard !targetIDs.isEmpty else { return }
+        let hadDeletedSelection = !library.selectedAssetIDs.isDisjoint(with: targetIDs)
+        Task {
+            await library.trashAssets(targetIDs)
+            if (hadDeletedSelection || selectNextWhenUnselected),
+               library.selectedAssetIDs.isEmpty,
+               let nextID = nextFocusSelectionID,
+               library.assets.contains(where: { $0.id == nextID }) {
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    library.selectedAssetIDs = [nextID]
+                    coordinator.focusedStageAssetID = nextID
+                }
+            }
+            coordinator.showToast(
+                "已移至废纸篓 (\(targetIDs.count) 项)",
+                icon: "trash",
+                actionTitle: "撤销",
+                onAction: {
+                    Task {
+                        await library.restoreAssets(targetIDs)
+                        coordinator.showToast(
+                            targetIDs.count == 1 ? "已放回原处" : "已放回原处 (\(targetIDs.count) 项)",
+                            icon: "arrow.uturn.backward",
+                            tone: .success
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    private func trashQuickLookAssetWithUndo(_ asset: AssetRecord) {
+        let id = asset.id
+        let playlist = coordinator.quickLookPlaylist
+        let remainingPlaylist = playlist.filter { $0 != id }
+        let nextGalleryFocusID = MasonryLayoutEngine.nextFocusAssetIDAfterDeleting(
+            deletedIDs: [id],
+            in: library.assets.map(\.id)
+        )
+
+        if playlist.count > 1,
+           let nextQLID = MasonryLayoutEngine.nextFocusAssetIDAfterDeleting(deletedIDs: [id], in: playlist),
+           !remainingPlaylist.isEmpty {
+            coordinator.openQuickLook(assetID: nextQLID, playlist: remainingPlaylist)
+            library.selectedAssetIDs = [nextQLID]
+            coordinator.focusedStageAssetID = nextQLID
+        } else {
+            withAnimation(CharkleMotion.accessible(CharkleMotion.exitSm, reduced: reduceMotion)) {
+                coordinator.closeQuickLook()
+            }
+        }
+
+        Task {
+            await library.trashAssets([id])
+            if coordinator.quickLookAssetID == nil,
+               library.selectedAssetIDs.isEmpty,
+               let nextFocusID = nextGalleryFocusID,
+               library.assets.contains(where: { $0.id == nextFocusID }) {
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    library.selectedAssetIDs = [nextFocusID]
+                    coordinator.focusedStageAssetID = nextFocusID
+                }
+            }
+            coordinator.showToast(
+                "已移至废纸篓",
+                icon: "trash",
+                actionTitle: "撤销",
+                onAction: {
+                    Task {
+                        await library.restoreAssets([id])
+                        coordinator.showToast("已放回原处", icon: "arrow.uturn.backward", tone: .success)
+                    }
+                }
+            )
+        }
+    }
+
     private func triggerInboxQuickTriage(digit: Int, in window: NSWindow?) -> Bool {
         let orderedFolders = library.flattenedFolderHierarchy.map(\.folder)
         guard coordinator.selectedDestination == .inbox,
@@ -3681,7 +3999,13 @@ public struct MainWindowView: View {
                 coordinator.showToast("正在解析网页缩略图…", icon: "safari")
             }
             Task {
-                let created = await library.ingest(inputs, targetFolderID: targetFolderID, targetBoardID: nil)
+                let created = await library.ingestAndDetectStackPrompt(
+                    inputs,
+                    targetFolderID: targetFolderID,
+                    targetBoardID: nil,
+                    source: .mainWorkspace,
+                    coordinator: coordinator
+                )
                 guard !created.isEmpty else {
                     coordinator.showToast(library.lastError ?? "粘贴导入失败或素材已存在", icon: "exclamationmark.triangle", tone: .warning)
                     return
@@ -3902,13 +4226,138 @@ public struct MainWindowView: View {
             coordinator.showToast("正在解析网页缩略图…", icon: "safari")
         }
         Task {
-            let created = await library.ingest(regularInputs, targetFolderID: targetFolderID, targetBoardID: nil)
+            let created = await library.ingestAndDetectStackPrompt(
+                regularInputs,
+                targetFolderID: targetFolderID,
+                targetBoardID: nil,
+                source: .mainWorkspace,
+                coordinator: coordinator
+            )
             if created.isEmpty {
                 coordinator.showToast(library.lastError ?? "导入失败或素材已存在", icon: "exclamationmark.triangle", tone: .warning)
-            } else {
+            } else if coordinator.pendingVersionStackPrompt == nil {
                 coordinator.showToast("已导入 \(created.count) 项素材", icon: "arrow.down.circle.fill", tone: .success)
             }
         }
+    }
+
+    private func mergeSelectedAssetsIntoStack(_ ids: [UUID], anchorID: UUID?) {
+        guard ids.count >= 2 else { return }
+        Task {
+            let merged = await library.mergeAssetsIntoVersionStack(ids, targetAssetID: anchorID)
+            if !merged.isEmpty {
+                coordinator.showToast("已将 \(ids.count) 项合并为历史版本", icon: "square.stack.3d.up.fill", tone: .success)
+            }
+        }
+    }
+
+    private func handleDropFilesOntoAssetForStack(urls: [URL], targetAsset: AssetRecord) {
+        guard !urls.isEmpty else { return }
+        let destFolderID = targetAsset.folderID
+        Task {
+            let created = await library.ingest(
+                urls.map { .fileURL($0) },
+                targetFolderID: destFolderID,
+                targetBoardID: nil
+            )
+            guard !created.isEmpty else {
+                coordinator.showToast(library.lastError ?? "导入失败", icon: "exclamationmark.triangle", tone: .warning)
+                return
+            }
+            var idsToMerge = created.map(\.id)
+            idsToMerge.append(targetAsset.id)
+            _ = await library.mergeAssetsIntoVersionStack(idsToMerge, targetAssetID: targetAsset.id)
+            let nextCount = library.versionStackSiblings(for: targetAsset.id).count
+            coordinator.showToast(
+                "已归入《\(targetAsset.title)》历史版本（共 \(nextCount) 版）",
+                icon: "square.stack.3d.up.fill",
+                tone: .success
+            )
+        }
+    }
+
+    private func versionStackDropPromptBanner(_ prompt: AppCoordinatorStore.PendingVersionStackPrompt) -> some View {
+        let folderHint: String? = prompt.candidate.targetFolderID.flatMap { fid in
+            library.folder(byID: fid).map { "归入「\($0.name)」" }
+        }
+        return HStack(spacing: 8) {
+            Image(systemName: "square.stack.3d.up.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(activeAccent)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("归入《\(prompt.candidate.targetTitle)》历史版本 (v\(prompt.candidate.nextVersionNumber))？")
+                    .font(CharkleTheme.text(.caption, weight: .semibold))
+                    .monospacedDigit()
+                    .lineLimit(1)
+
+                if let folderHint {
+                    Text(folderHint)
+                        .font(CharkleTheme.text(.caption))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            TextField(
+                "修改人",
+                text: Binding(
+                    get: { coordinator.pendingVersionStackPrompt?.editorNameDraft ?? "" },
+                    set: { coordinator.pendingVersionStackPrompt?.editorNameDraft = $0 }
+                )
+            )
+            .textFieldStyle(.plain)
+            .font(CharkleTheme.text(.caption))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .frame(width: 84)
+            .background(
+                CharkleTheme.surfaceSubtle(for: colorScheme),
+                in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous)
+            )
+            .onSubmit {
+                Task { _ = await library.confirmPendingVersionStackPrompt(coordinator: coordinator) }
+            }
+
+            TextField(
+                "备注（可选）",
+                text: Binding(
+                    get: { coordinator.pendingVersionStackPrompt?.changeNoteDraft ?? "" },
+                    set: { coordinator.pendingVersionStackPrompt?.changeNoteDraft = $0 }
+                )
+            )
+            .textFieldStyle(.plain)
+            .font(CharkleTheme.text(.caption))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .frame(minWidth: 112, maxWidth: 200)
+            .background(
+                CharkleTheme.surfaceSubtle(for: colorScheme),
+                in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous)
+            )
+            .onSubmit {
+                Task { _ = await library.confirmPendingVersionStackPrompt(coordinator: coordinator) }
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                Task { _ = await library.confirmPendingVersionStackPrompt(coordinator: coordinator) }
+            } label: {
+                Text("归入版本 ↵")
+            }
+            .buttonStyle(.charkle(.accent, size: .xs))
+
+            Button {
+                library.dismissPendingVersionStackPrompt(coordinator: coordinator, announce: true)
+            } label: {
+                Text("单独保留")
+            }
+            .buttonStyle(.charkle(.standard, size: .xs))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .charkleLiquidGlass(.regular, in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.cardOuter, style: .continuous))
     }
 
     private func exportFolderToPureRef(_ folder: FolderRecord, openInPureRef: Bool) {
@@ -4058,11 +4507,13 @@ public struct MainWindowView: View {
         case .asset:
             if let id = match.targetUUID {
                 coordinator.selectedDestination = .allItems
+                coordinator.applySavedLayoutMode(for: .allItems)
                 Task {
                     await library.applyDestination(.allItems)
-                    library.selectedAssetIDs = [id]
-                    coordinator.requestRevealAssetInGallery(id)
-                    if let asset = library.allAssetsByID[id] ?? library.assets.first(where: { $0.id == id }) {
+                    let visibleID = library.primaryVersionAssetID(for: id)
+                    library.selectedAssetIDs = [visibleID]
+                    coordinator.requestRevealAssetInGallery(visibleID)
+                    if let asset = library.allAssetsByID[id] ?? library.assets.first(where: { $0.id == visibleID }) {
                         openQuickLook(asset)
                     }
                 }

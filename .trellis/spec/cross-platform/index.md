@@ -29,9 +29,49 @@
      - `ops/ops-<deviceId>-<seq>.jsonl` (newline-delimited `SyncOperation` JSON objects)
      - `boards/<UUID>.json` (per-board `MoodboardDocument`)
      - `vectors/` (binary vector shards)
-4. **Swift Keyed-Enum Payloads**:
+4. **Swift Keyed-Enum & Rich Metadata Payloads**:
    - `BoardLayoutMode`: `{"autoEditorial":{"_0":{...}}}` or `{"freeform":{}}` (MUST remain decodable on all platforms even when default creation is `freeform`).
    - `BoardNodeKind`: `{"assetRef":{...}}`, `{"note":{...}}`, `{"groupFrame":{...}}`, `{"paletteStrip":{...}}`.
+   - `GalleryLayoutMode`: `"verticalMasonry" | "horizontalJustified" | "galleryFilmstrip" | "ringGallery" | "compactList"` (`"compactList"` = 5th universal Tactile Studio Compact View `"紧凑视图"`).
+   - `MediaKind.document` canonical extension & MIME detection: `"pdf" | "md" | "markdown" | "txt" | "rtf" | "doc" | "docx" | "wps" | "et" | "dps" | "xlsx" | "xls" | "pptx" | "ppt" | "odt" | "ods" | "odp" | "epub" | "ofd" | "key" | "pages" | "numbers" | "json" | "yaml" | "yml" | "toml" | "csv"` (plus MIME fallbacks matching `application/pdf`, `text/*`, `*officedocument*`, `*msword*`, `*ms-excel*`, `*ms-powerpoint*`, `*opendocument*`, and `application/epub+zip`).
+   - `AssetRichMetadata.versionStack` (`AssetVersionStackMetadata`, optional, media-agnostic across documents, images, design files, etc.):
+     ```json
+     {
+       "groupID": "UPPERCASE-RFC4122-UUID",
+       "versionNumber": 4,
+       "parentAssetID": "UPPERCASE-RFC4122-UUID",
+       "versionLabel": "v4 · 张主任改",
+       "editorName": "张主任",
+       "changeNote": "核定第三部分预算数字",
+       "isPinnedPrimary": true
+     }
+     ```
+     - `groupID` (required `UUID`, uppercase RFC-4122), `versionNumber` (`Int >= 1`, default `1`), `parentAssetID` (`UUID?`, uppercase RFC-4122), `versionLabel` (`String?`), `editorName` (`String?`), `changeNote` (`String?`), `isPinnedPrimary` (`Bool`, default `false`).
+     - Canonical sibling ordering: ascending by `(versionNumber, createdAt, id)`. Canonical Primary Version (`resolvePrimaryAsset`): last sibling in sorted order with `isPinnedPrimary == true`, falling back to the highest `versionNumber` sibling when none is pinned.
+   - `AssetRichMetadata.document` (`DocumentRichMetadata` + optional `DocumentDiffSummary`):
+     ```json
+     {
+       "formatFamily": "docx",
+       "wordCount": 3420,
+       "pageCount": 6,
+       "sheetNames": ["2026预算汇总", "部门明细"],
+       "hasNativeRevisions": true,
+       "hasTextLayer": true,
+       "diffSummary": {
+         "comparedToAssetID": "UPPERCASE-RFC4122-UUID",
+         "addedBlocks": 2,
+         "removedBlocks": 1,
+         "modifiedBlocks": 5,
+         "movedBlocks": 1,
+         "highRiskNumberChanges": 2,
+         "highRiskDateChanges": 1,
+         "minimapBuckets": [0, 0, 1, 0, 0, 2, 2, 0, 1, 0, 2, 0]
+       }
+     }
+     ```
+     - `formatFamily` (`String`, known values: `"docx" | "xlsx" | "pptx" | "pdf" | "markdown" | "plainText" | "legacyOffice" | "epub" | "ofd" | "other"`, open-string tolerant so future tokens map safely to `"other"` without failing sync decode), `wordCount` (`Int >= 0`, default `0`), `pageCount` (`Int >= 0`, default `0`), `sheetNames` (`[String]`, default `[]`), `hasNativeRevisions` (`Bool`, default `false`), `hasTextLayer` (`Bool`, default `true`), `diffSummary` (`DocumentDiffSummary?`).
+     - `DocumentDiffSummary`: `comparedToAssetID` (required `UUID`, uppercase RFC-4122), `addedBlocks` / `removedBlocks` / `modifiedBlocks` / `movedBlocks` / `highRiskNumberChanges` / `highRiskDateChanges` (`Int >= 0`, default `0`), and `minimapBuckets` (`[Int]` normalized to `12` buckets clamped to `0 | 1 | 2`, where `0` = unchanged, `1` = normal add/modify/move, `2` = high-risk number/currency/percentage/date mutation).
+     - **Sync Log Hygiene Invariant**: Full extracted document plain text and structured block/sheet payloads MUST stay in a strictly local SQLite derived table (`document_content_cache` keyed by `(asset_id, content_hash)` feeding `assets_fts` + Pinyin/initials) and MUST NEVER be written into `AssetRecord` wire payloads or `/.charkle/ops/*.jsonl`.
    - `SyncOperation`: `{ "stamp": { "time": Int64, "device": String }, "change": { "<case>": { ... } }, "projectLocation"?: false }`.
    - `AssetChanges.fields` & `BoardChanges.fields`: map of `{ [fieldName]: "<base64-encoded-json-fragment>" }`, excluding `ASSET_SYNC_EXCLUDED_FIELDS` (`id`, `tags`, `isLocalOriginalCached`, `updatedAt`, `updatedHLC`) and `BOARD_SYNC_EXCLUDED_FIELDS` (`id`, `nodes`, `connectors`, `inkStrokes`, `updatedAt`, `updatedHLC`).
 5. **Conflict Resolution & Deletion Invariants**:
@@ -50,9 +90,9 @@
 - **Bad (Prevented)**: Encoding Unix milliseconds instead of Cocoa seconds shifts every synced asset date by 31+ years on macOS; decoding `SocialPlatform` as a closed enum aborts and rolls back an entire 40-shard sync transaction on the first unknown platform string.
 
 ### 6. Tests Required
-- macOS: `Tests/CharkleTests/DriveSyncTests.swift`
+- macOS: `Tests/CharkleTests/DriveSyncTests.swift`, `Tests/CharkleTests/DocumentCoreAndVersionStackTests.swift`, `Tests/CharkleTests/CompactGalleryAndDocumentUITests.swift`
 - Web: `web/packages/shared/tests/swift-codec.test.ts` (`swift-codec` round-trip verification)
-- Windows: `windows/crates/charkle-core/tests/wire_codec_tests.rs`, `windows/crates/charkle-core/tests/sync_engine_tests.rs`, and `windows/crates/charkle-core/tests/douyin_sync_tests.rs` (including `SocialPlatform::Unknown(String)` round-trip through `SyncFields::merge` and `apply_op_shard`)
+- Windows: `windows/crates/charkle-core/tests/wire_codec_tests.rs`, `windows/crates/charkle-core/tests/sync_engine_tests.rs`, `windows/crates/charkle-core/tests/douyin_sync_tests.rs`, and `windows/crates/charkle-core/tests/document_and_version_stack_tests.rs` (including `SocialPlatform::Unknown(String)`, `AssetRichMetadata.versionStack`, and `AssetRichMetadata.document` round-trip through `SyncFields::merge` and `apply_op_shard`)
 
 ### 7. Wrong vs Correct
 ```ts
@@ -152,6 +192,28 @@
       - Both desktop Rust (`windows/crates/charkle-core/src/media/douyin.rs::douyin_classification_tag`, `pipeline.rs`, `bridge.rs`) and the extension (`content.js` / `background.js`) automatically append deduplicated **`抖音视频`** (`hasVideo === true`) or **`抖音图文`** (`hasVideo === false`) tags across batch, picker, author-media, single-page, and desktop-paste ingest. When `douyinAutoClassify === true`, `background.js` lazily creates/reuses (`POST /api/v1/folders` with `reuseExisting: true`, cached per parent) `视频` / `图文` subfolders ONLY when items of that type are actually ingested — never creating empty folders and preventing `视频/视频` re-nesting (batch/picker Inbox targets lazily create `<suggestedFolderName>` first; single-page Inbox captures stay in Inbox with tags only).
       - The `批量` tab provides built-in multi-select **「挑选导入」** (`SCAN_DOUYIN_PICKER_ITEMS` supporting `{ scrollMore: true }` on `.route-scroll-container`, `FETCH_EXISTING_SOURCES` `alreadyImported` status, `全选未导入` / `清空` / `加载更多` / `导入所选`), and the `抓图` tab displays a neutral top hint (`#images-social-hint` + `去挑选导入`) on Douyin/Xiaohongshu collection pages so users do not mistakenly clip bare cover images.
     - **Cross-platform extension mirror invariant**: Keep `Resources/BrowserExtension/lib/url-detect.js` self-contained (for Safari's classic Service Worker bundler), mirror every non-test runtime file in `Resources/BrowserExtension/` byte-identically to `windows/src-tauri/resources/BrowserExtension/`, and register all files 1:1 in `windows/src-tauri/tauri.conf.json` (`bundle.resources`).
+11. **5th Gallery View Mode (`compactList`), Media-Agnostic Version History (`历史版本`) & Scheme B Continuous Paper Diff / 2-Way Merge**:
+    - **Pure Neutral Surface & Plain Everyday Chinese Grammar**:
+      - Use pure neutral studio surfaces (`galleryGround` Light `#F5F5F6` / Dark `#141518`; `surfaceElevated` & `inspectorBackground` Light `#FFFFFF` / Dark `#1C1D20`; `surfaceSubtle` & `inspectorFieldSurface` Light `#F4F4F5` / Dark `#25262B`), quiet monochromatic segmented controls (pure-white floating active pill over `#F4F4F5` track), and standard everyday Chinese terminology (`全部 / 文档 / 媒体`, `单列 / 双列`, `历史版本`, `合并版本`, `归入历史版本`, `拆分为独立素材`, `阅读 / 对比 / 合并`, `以新版为准 / 以旧版为准`, `合并预览`, `保存为新版本` — zero coined jargon and zero tutorial banners).
+    - **Studio Compact View (`GalleryLayoutMode.compactList`, desktop shortcut `5` / `Ctrl+5`)**:
+      - Universal across all 8 `MediaKind`s with local **per-destination layout mode memory** (per folder / Inbox, falling back to global default layout). Minimal sub-toolbar renders category pills (`全部 / 文档 / 媒体`) ONLY when mixing documents and visual/audio media (otherwise a quiet `"{N} 项"` count), plus an icon-only `单列` (`list.bullet`) ⇄ `双列` (`square.grid.2x2`) switcher on desktop / iPad regular width.
+      - **1-Column Mode (`columns == 1`)**: Unified elevated hairline tracklist table (`surfaceElevated`, single outer `0.5pt`/`1px` hairline border, `0.5pt` inset dividers at `leading: 60` suppressed around hovered/selected rows, inset `9pt` rounded row highlight). Each single-axis row displays a crisp squircle artwork/page cover (`36×46` docs / `38×44` media with `0.5pt` inner optical rim, delicate print shadow, single subtle offset back-sheet for versioned items, and minimal paper tag for plain `.md/.txt` without cartoon red/blue bars), 1-line title + quiet `#tag` pills, open middle marquee-selection zone, quiet `vN/M ▾` trigger capsule, **audio-only** waveform sparkbar (**zero 12-stick red/green document barcode in Compact View rows**, while keeping `minimapBuckets` in the wire schema), concise spec summary, and right-aligned `tabular-nums` timestamp column.
+      - **2-Column Mode (`columns == 2`)**: Tight `8pt`/`8px` **non-splitting** Bento grid of `58pt`/`58px`-tall horizontal tiles (`.pair` rows NEVER split into full-width single rows).
+      - **Universal Vertical Version History Popover / Flyout**: Clicking/tapping `vN/M ▾` in **either** 1-col or 2-col mode opens an anchored newest-first (`vN → v1`) vertical timeline Popover/Flyout (`历史版本` header + count + `对比差异` button; `1pt`/`1px` spine with filled accent `●` on primary and hollow `○` on historical versions; deduplicated non-boilerplate labels suppressing `"本机"` / `"初稿"` / `"修订版"`; inline `Δ N` diff trigger ONLY when `N > 0`; and 1-click/tap `pin` primary lock) — matched 1:1 in the `300pt/300px` `Inspector` (`历史版本` section).
+      - Preserves 100% gallery parity: single/`Shift`/`⌘`/`Ctrl` multi-selection, desktop rubber-band marquee box multi-selection, `↑/↓` `0ms` keyboard navigation, unmodified `Space` Quick Look toggle, drag-out of the **Primary Version** original file, and drag-drop onto a row/tile to merge versions.
+    - **Media-Agnostic Version History & Anti-Mis-Send Primary Lock (`isPinnedPrimary`)**:
+      - Gallery views collapse assets sharing `versionStack.groupID` into a single visible representative resolved via `AssetVersionStackMetadata.resolvePrimaryAsset` (`isPinnedPrimary == true` preferred; otherwise highest `versionNumber`).
+      - Appending a newer `vN+1` onto a stack with a pinned primary `vK` MUST NEVER silently override `vK`; outbound drag (`NSPasteboard` / Win32 OLE `DoDragDrop`), clipboard file copy (`⌘C` / `Ctrl+C` `CF_HDROP`), Top-Edge Shelf drag-out, and iOS Share sheets MUST ALWAYS export the Primary Version's original file.
+      - Dropping/importing files runs `< 150ms` offline candidate detection (Chinese office filename stem normalizer + 64-bit paragraph SimHash similarity `>= 0.45`) and presents a concise non-blocking prompt (`归入《…》历史版本 (vN)？`) while keeping flat independent files on disk (zero wrapper folders).
+    - **Universal Quick Jump File Copy (`⌘J / Ctrl+J` -> `⌘C / Ctrl+C`), Local FTS5 Document Cache & Real A4 Office Page Thumbnails**:
+      - Pressing `⌘C` / `Ctrl+C` on an asset row in Jump Anywhere copies the Primary Version's original file entity directly to the OS clipboard (`NSPasteboard` file URL / Win32 `CF_HDROP`).
+      - Native offline parsers extract `.docx / .xlsx / .pptx / .pdf / .md / .txt(UTF-8/UTF-16/GB18030)` (plus OS-native plain-text fallback for legacy `.doc/.wps/.xls/.et` via `NSAttributedString`/`textutil` on macOS and Win32 `IFilter` on Windows), caching structured blocks and full text in local `document_content_cache` to feed `assets_fts` + Pinyin without polluting `/.charkle/ops/*.jsonl`.
+      - Real A4 Office page thumbnails render first (`QLThumbnailGenerator` + AppKit `NSAttributedString` `990×1400` page-1 renderer fallback on macOS; `IShellItemImageFactory` + `docx-preview` page capture on Windows) so documents display authentic formatted pages instead of generic placeholders.
+    - **Document Studio: Single Unified Header, Continuous Paper Diff, Lockstep Split Sheet & Interactive Paper Merge**:
+      - Quick Look (`300pt/300px` synchronized pure `#FFFFFF`/`#1C1D20` Inspector 1:1 preserved) uses a **single unified header** (`阅读 | 对比 | 合并` segmented control + compact `vN ▾` version dropdown menu in reader mode, zero second horizontal pill bar).
+      - `阅读`: Full-bleed true-layout Office preview (`QLPreviewView` with `dismantleNSView` `close()` teardown on macOS, inline `QLPreviewController` on iOS/iPadOS, and offline `docx-preview` over `http://charkle-media.localhost/original/<uuid>` on Windows) paired with a floating vibrancy **`原版版式` ⇄ `正文批注` / `数据表格`** toggle, alongside `.xlsx`, `.pdf`, and `.md/.txt` readers (zero instructional banners).
+      - `对比`: Slim diff control bar (`v1 ▾ → v2 ▾`, compact monochromatic filter chips `全部 / 数字 / 时间 / 表格 / 批注`, `审阅 | 双栏` or `文本 | 叠层 | 卷帘`, `仅看改动`, `↑/↓` / `J/K`) above a **Continuous Paper Sheet** (`maxWidth: 780`, `3pt`/`3px` left margin status bar per paragraph + inline word-level token diff + `"⋯ 省略未改动段落"` inline fold dividers instead of separate boxy cards) and a **Lockstep 2-Column Split Paper** (`maxWidth: 980`, sticky `− vBase | + vTarget` header, synchronized row-by-row horizontal alignment), plus Excel Primary-Key row-aligned cell/formula diff and scanned PDF offline OCR + Red-Cyan (`● 旧版 / ● 新版` compact legend) / Split Curtain visual diff.
+      - `合并` (Scheme B 2-Way Merge): Interactive Continuous Paper Merge (`底稿：以新版为准 | 以旧版为准`, direct click/tap-to-pick `−` / `+` selective-token rows on the paper sheet, collapsible `"合并预览"`, empty default note `""` with placeholder `"备注（可选）"`, primary CTA `"保存为新版本"`) producing a new `vN+1` sibling via lossless `.md/.txt` merge and **ZIP-preserving `.docx` plain-paragraph `<w:p>` surgical replacement** (marking complex `vMerge`/`gridSpan` tables, `fldComplex`, SmartArt, OLE, `.xlsx`, and `.pdf` as read-only protected structures).
 
 ---
 
