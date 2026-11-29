@@ -66,6 +66,7 @@ public struct BoardPaletteHeaderStrip: View {
     public let onSearchColor: (String) -> Void
 
     @State private var copiedHex: String?
+    @State private var copyResetTask: Task<Void, Never>?
 
     public init(
         colors: [LabColor],
@@ -93,8 +94,10 @@ public struct BoardPaletteHeaderStrip: View {
                         withAnimation(CanvasMotion.accessible(CanvasMotion.microOvershoot, reduced: reduceMotion)) {
                             copiedHex = hex
                         }
-                        Task {
+                        copyResetTask?.cancel()
+                        copyResetTask = Task {
                             try? await Task.sleep(for: .seconds(1.2))
+                            guard !Task.isCancelled else { return }
                             if copiedHex == hex {
                                 withAnimation(CanvasMotion.accessible(CanvasMotion.exitSm, reduced: reduceMotion)) {
                                     copiedHex = nil
@@ -136,6 +139,10 @@ public struct BoardPaletteHeaderStrip: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .canvasLiquidGlass(in: Capsule(style: .continuous))
+            .onDisappear {
+                copyResetTask?.cancel()
+                copyResetTask = nil
+            }
         }
     }
 }
@@ -145,6 +152,7 @@ public struct BoardPaletteHeaderStrip: View {
 struct BoardAssetNodeView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.charkleOverlayInteractionSuspended) private var isOverlayInteractionSuspended
 
     let node: BoardNode
     let asset: AssetRecord?
@@ -152,6 +160,7 @@ struct BoardAssetNodeView: View {
     let isSelected: Bool
     let isSwapTarget: Bool
     let isAutoEditorial: Bool
+    let isHoverSuspended: Bool
     let heroNamespace: Namespace.ID
     let onToggleHero: () -> Void
     let onTriggerSwap: () -> Void
@@ -189,8 +198,13 @@ struct BoardAssetNodeView: View {
     private let outerRadius: CGFloat = 12
     private var innerBadgeRadius: CGFloat { 6 }
 
+    private var hoverDisabled: Bool {
+        isHoverSuspended || isOverlayInteractionSuspended
+    }
+
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: outerRadius, style: .continuous)
+        let effectiveHovered = isHovered && !hoverDisabled
         ZStack {
             if let asset {
                 AssetThumbnailSurface(
@@ -198,8 +212,9 @@ struct BoardAssetNodeView: View {
                     loader: loader,
                     tier: weight >= 2 ? .preview1400 : .grid520,
                     cornerRadius: outerRadius,
-                    isHovered: isHovered,
-                    crop: crop
+                    isHovered: effectiveHovered,
+                    crop: crop,
+                    enableHoverPlayback: !hoverDisabled
                 )
                 .scaleEffect(
                     x: node.flipHorizontal ? -1 : 1,
@@ -222,7 +237,7 @@ struct BoardAssetNodeView: View {
             }
 
             // Hover quick controls (clean, restrained, never permanent clutter)
-            if isHovered || isSwapTarget {
+            if effectiveHovered || isSwapTarget {
                 VStack {
                     HStack(spacing: 6) {
                         if weight >= 2 || isAutoEditorial {
@@ -328,8 +343,15 @@ struct BoardAssetNodeView: View {
         )
         .contentShape(shape)
         .onHover { hovering in
+            let next = hoverDisabled ? false : hovering
+            guard isHovered != next else { return }
             withAnimation(CanvasMotion.accessible(CanvasMotion.hoverPress, reduced: reduceMotion)) {
-                isHovered = hovering
+                isHovered = next
+            }
+        }
+        .onChange(of: hoverDisabled) { _, disabled in
+            if disabled && isHovered {
+                isHovered = false
             }
         }
         .contextMenu {
@@ -431,6 +453,7 @@ struct BoardNoteNodeView: View {
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.charkleOverlayInteractionSuspended) private var isOverlayInteractionSuspended
 
     let node: BoardNode
     let title: String?
@@ -438,11 +461,18 @@ struct BoardNoteNodeView: View {
     let style: NoteStyle
     let fontSize: Double
     let isSelected: Bool
+    let isHoverSuspended: Bool
     let onUpdate: (String?, String, NoteStyle, Double) -> Void
     let onDelete: () -> Void
 
+    private var hoverDisabled: Bool {
+        isHoverSuspended || isOverlayInteractionSuspended
+    }
+
     @State private var draftTitle: String = ""
     @State private var draftText: String = ""
+    @State private var lastCommittedTitle: String? = nil
+    @State private var lastCommittedText: String? = nil
     @State private var isHovered: Bool = false
     @State private var commitTask: Task<Void, Never>?
     @FocusState private var focusedField: FocusField?
@@ -461,6 +491,8 @@ struct BoardNoteNodeView: View {
         commitTask = nil
         let normalizedTitle = draftTitle.isEmpty ? nil : draftTitle
         if normalizedTitle != title || draftText != text {
+            lastCommittedTitle = normalizedTitle
+            lastCommittedText = draftText
             onUpdate(normalizedTitle, draftText, style, fontSize)
         }
     }
@@ -468,7 +500,10 @@ struct BoardNoteNodeView: View {
     private func commitStyleChange(style nextStyle: NoteStyle, fontSize nextSize: Double) {
         commitTask?.cancel()
         commitTask = nil
-        onUpdate(draftTitle.isEmpty ? nil : draftTitle, draftText, nextStyle, nextSize)
+        let normalizedTitle = draftTitle.isEmpty ? nil : draftTitle
+        lastCommittedTitle = normalizedTitle
+        lastCommittedText = draftText
+        onUpdate(normalizedTitle, draftText, nextStyle, nextSize)
     }
 
     var body: some View {
@@ -490,7 +525,7 @@ struct BoardNoteNodeView: View {
                         }
                     }
 
-                if isHovered || isSelected {
+                if (isHovered && !hoverDisabled) || isSelected {
                     HStack(spacing: 3) {
                         ForEach(NoteStyle.allCases, id: \.self) { candidate in
                             let c = NoteStylePalette.colors(for: candidate)
@@ -544,6 +579,8 @@ struct BoardNoteNodeView: View {
         .onAppear {
             draftTitle = title ?? ""
             draftText = text
+            lastCommittedTitle = title
+            lastCommittedText = text
         }
         .onDisappear {
             flushDraftIfDirty()
@@ -555,14 +592,37 @@ struct BoardNoteNodeView: View {
         }
         .onChange(of: title) { _, newVal in
             let target = newVal ?? ""
-            if commitTask == nil && draftTitle != target { draftTitle = target }
+            if newVal != lastCommittedTitle {
+                // External mutation (Undo/Redo/reload): cancel any pending stale debounce commit
+                commitTask?.cancel()
+                commitTask = nil
+                lastCommittedTitle = newVal
+                if draftTitle != target { draftTitle = target }
+            } else if commitTask == nil && draftTitle != target {
+                draftTitle = target
+            }
         }
         .onChange(of: text) { _, newVal in
-            if commitTask == nil && draftText != newVal { draftText = newVal }
+            if newVal != lastCommittedText {
+                // External mutation (Undo/Redo/reload): cancel any pending stale debounce commit
+                commitTask?.cancel()
+                commitTask = nil
+                lastCommittedText = newVal
+                if draftText != newVal { draftText = newVal }
+            } else if commitTask == nil && draftText != newVal {
+                draftText = newVal
+            }
         }
         .onHover { hovering in
+            let next = hoverDisabled ? false : hovering
+            guard isHovered != next else { return }
             withAnimation(CanvasMotion.accessible(CanvasMotion.hoverPress, reduced: reduceMotion)) {
-                isHovered = hovering
+                isHovered = next
+            }
+        }
+        .onChange(of: hoverDisabled) { _, disabled in
+            if disabled && isHovered {
+                isHovered = false
             }
         }
         .contextMenu {
@@ -595,16 +655,23 @@ struct BoardNoteNodeView: View {
 struct BoardGroupFrameView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.charkleOverlayInteractionSuspended) private var isOverlayInteractionSuspended
 
     let title: String
     let tint: GroupTint
     let itemCount: Int
     let isSelected: Bool
+    let isHoverSuspended: Bool
     let onUpdate: (String, GroupTint) -> Void
     let onReflowInside: () -> Void
     let onDelete: () -> Void
 
+    private var hoverDisabled: Bool {
+        isHoverSuspended || isOverlayInteractionSuspended
+    }
+
     @State private var draftTitle: String = ""
+    @State private var lastCommittedTitle: String? = nil
     @State private var isHovered: Bool = false
     @State private var commitTask: Task<Void, Never>?
     @FocusState private var isEditingTitle: Bool
@@ -622,6 +689,7 @@ struct BoardGroupFrameView: View {
         commitTask?.cancel()
         commitTask = nil
         if draftTitle != title {
+            lastCommittedTitle = draftTitle
             onUpdate(draftTitle, tint)
         }
     }
@@ -629,6 +697,7 @@ struct BoardGroupFrameView: View {
     private func commitTintChange(_ nextTint: GroupTint) {
         commitTask?.cancel()
         commitTask = nil
+        lastCommittedTitle = draftTitle
         onUpdate(draftTitle, nextTint)
     }
 
@@ -662,7 +731,7 @@ struct BoardGroupFrameView: View {
 
                 Spacer()
 
-                if isHovered || isSelected {
+                if (isHovered && !hoverDisabled) || isSelected {
                     HStack(spacing: 6) {
                         if itemCount > 0 {
                             Button(action: onReflowInside) {
@@ -715,17 +784,34 @@ struct BoardGroupFrameView: View {
                 lineWidth: isSelected ? 1.8 : 1.15
             )
         )
-        .onAppear { draftTitle = title }
+        .onAppear {
+            draftTitle = title
+            lastCommittedTitle = title
+        }
         .onDisappear { flushTitleIfDirty() }
         .onChange(of: isEditingTitle) { _, editing in
             if !editing { flushTitleIfDirty() }
         }
         .onChange(of: title) { _, newVal in
-            if commitTask == nil && draftTitle != newVal { draftTitle = newVal }
+            if newVal != lastCommittedTitle {
+                commitTask?.cancel()
+                commitTask = nil
+                lastCommittedTitle = newVal
+                if draftTitle != newVal { draftTitle = newVal }
+            } else if commitTask == nil && draftTitle != newVal {
+                draftTitle = newVal
+            }
         }
         .onHover { hovering in
+            let next = hoverDisabled ? false : hovering
+            guard isHovered != next else { return }
             withAnimation(CanvasMotion.accessible(CanvasMotion.hoverPress, reduced: reduceMotion)) {
-                isHovered = hovering
+                isHovered = next
+            }
+        }
+        .onChange(of: hoverDisabled) { _, disabled in
+            if disabled && isHovered {
+                isHovered = false
             }
         }
         .contextMenu {

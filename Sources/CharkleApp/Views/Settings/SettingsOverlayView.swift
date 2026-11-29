@@ -52,8 +52,10 @@ public struct SettingsOverlayView: View {
             CharkleModalBackdrop(onTap: onClose)
 
             GeometryReader { geo in
-                let modalWidth = min(max(680, geo.size.width - 72), 880)
-                let modalHeight = min(max(500, geo.size.height - 68), 640)
+                let maxAvailableWidth = max(360, geo.size.width - 24)
+                let maxAvailableHeight = max(320, geo.size.height - 24)
+                let modalWidth = min(max(560, geo.size.width - 72), min(880, maxAvailableWidth))
+                let modalHeight = min(max(440, geo.size.height - 68), min(640, maxAvailableHeight))
 
                 let cardShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous)
                 SettingsContentShell(
@@ -110,6 +112,7 @@ public struct SettingsContentShell: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @State private var hoveredTab: CharkleSettingsTab? = nil
+    @State private var fallbackLibrary: LibraryStore? = nil
     @Namespace private var navSelectionNamespace
 
     public let coordinator: AppCoordinatorStore
@@ -175,6 +178,15 @@ public struct SettingsContentShell: View {
                 guard !Task.isCancelled else { return }
             }
             await syncAndAI.loadAll()
+        }
+        .onChange(of: syncAndAI.lastFeedbackEvent) { _, event in
+            guard let event else { return }
+            coordinator.showToast(
+                event.message,
+                icon: event.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                tone: event.isError ? .error : .success,
+                duration: event.isError ? 4.2 : nil
+            )
         }
     }
 
@@ -282,9 +294,7 @@ public struct SettingsContentShell: View {
     // MARK: - Right Content Column
 
     private var contentColumn: some View {
-        let hasFeedbackBanner = syncAndAI.statusMessage != nil || syncAndAI.errorMessage != nil
-
-        return VStack(spacing: 0) {
+        VStack(spacing: 0) {
             // Fixed pane title header + close button
             HStack(spacing: 10) {
                 Text(coordinator.selectedSettingsTab.label)
@@ -311,24 +321,11 @@ public struct SettingsContentShell: View {
 
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 18) {
-                    if let status = syncAndAI.statusMessage {
-                        feedbackBanner(status, isError: false)
-                            .transition(CharkleMotion.originTransition(anchor: .top, scale: 0.97, reduced: reduceMotion))
-                    }
-                    if let err = syncAndAI.errorMessage {
-                        feedbackBanner(err, isError: true)
-                            .transition(CharkleMotion.originTransition(anchor: .top, scale: 0.97, reduced: reduceMotion))
-                    }
-
                     activePane
                 }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 18)
                 .charkleCleanScrollbars(hidden: false)
-                .animation(
-                    CharkleMotion.enterExit(hasFeedbackBanner, reduced: reduceMotion),
-                    value: "\(syncAndAI.statusMessage ?? "")|\(syncAndAI.errorMessage ?? "")"
-                )
             }
             .scrollIndicators(.automatic)
         }
@@ -367,44 +364,21 @@ public struct SettingsContentShell: View {
         case .extensions:
             ExtensionsSettingsPane(coordinator: coordinator, syncAndAI: syncAndAI)
         case .advancedAbout:
-            if let library {
-                AdvancedAboutSettingsPane(library: library, syncAndAI: syncAndAI, appUpdater: appUpdater)
-            } else {
+            if let resolvedLibrary = library ?? fallbackLibrary {
                 AdvancedAboutSettingsPane(
-                    library: LibraryStore(engine: syncAndAI.engine),
+                    library: resolvedLibrary,
                     syncAndAI: syncAndAI,
-                    appUpdater: appUpdater
+                    appUpdater: appUpdater,
+                    coordinator: coordinator
                 )
+            } else {
+                Color.clear
+                    .onAppear {
+                        if fallbackLibrary == nil {
+                            fallbackLibrary = LibraryStore(engine: syncAndAI.engine)
+                        }
+                    }
             }
         }
-    }
-
-    private func feedbackBanner(_ text: String, isError: Bool) -> some View {
-        let tint = isError
-            ? SettingsPalette.destructiveInk(for: colorScheme)
-            : SettingsPalette.positiveInk(for: colorScheme)
-        let shape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsInner, style: .continuous)
-        return HStack(spacing: 8) {
-            Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                .foregroundStyle(tint)
-            Text(text)
-                .font(.system(size: 12, weight: .medium))
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer()
-            Button {
-                if isError { syncAndAI.errorMessage = nil } else { syncAndAI.statusMessage = nil }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(tint.opacity(0.11), in: shape)
-        .overlay(
-            shape.strokeBorder(tint.opacity(0.22), lineWidth: CharkleTheme.hairlineWidth)
-        )
     }
 }

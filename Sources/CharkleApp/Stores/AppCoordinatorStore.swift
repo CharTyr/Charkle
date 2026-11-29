@@ -68,6 +68,8 @@ public final class AppCoordinatorStore {
 
     public var quickLookAssetID: UUID?
     public var quickLookPlaylist: [UUID] = []
+    public private(set) var quickLookDismissRequestToken: UInt64 = 0
+    @ObservationIgnored public var focusedStageAssetID: UUID? = nil
     public var pendingGalleryReveal: MasonryRevealRequest?
 
     public var isJumpAnywherePresented: Bool = false
@@ -80,6 +82,7 @@ public final class AppCoordinatorStore {
     public var editingSmartFolder: SmartFolderRecord?
     public var isSmartDeduplicationPresented: Bool = false
     public var deduplicationInitialFolderID: UUID? = nil
+    public var isPinterestDetailImageExpanded: Bool = false
 
     /// Centered Settings overlay state & deep-link tab routing.
     public var isSettingsPresented: Bool = false
@@ -187,6 +190,10 @@ public final class AppCoordinatorStore {
         didSet { UserDefaults.standard.set(notchHoverTriggerEnabled, forKey: Keys.notchHoverTriggerEnabled) }
     }
 
+    public var notchPresentationMode: NotchShelfPresentationMode {
+        didSet { UserDefaults.standard.set(notchPresentationMode.rawValue, forKey: Keys.notchPresentationMode) }
+    }
+
     public var globalHotkeysEnabled: Bool {
         didSet { UserDefaults.standard.set(globalHotkeysEnabled, forKey: Keys.globalHotkeysEnabled) }
     }
@@ -231,12 +238,16 @@ public final class AppCoordinatorStore {
         var startedAt: Date?
     }
 
+    public static let maxQueuedToasts: Int = 24
+
     @ObservationIgnored private var toastTimers: [UUID: ToastTimerRecord] = [:]
     @ObservationIgnored private var toastActions: [UUID: @MainActor () -> Void] = [:]
+    @ObservationIgnored private var isToastStackPaused: Bool = false
 
     private enum Keys {
         static let notchShelfEnabled = "charkle.notchShelfEnabled"
         static let notchHoverTriggerEnabled = "charkle.notchHoverTriggerEnabled"
+        static let notchPresentationMode = "charkle.notchPresentationMode"
         static let globalHotkeysEnabled = "charkle.globalHotkeysEnabled"
         static let defaultNotchTargetMode = "charkle.defaultNotchTargetMode"
         static let launchInMinimalCaptureMode = "charkle.launchInMinimalCaptureMode"
@@ -254,6 +265,8 @@ public final class AppCoordinatorStore {
         let defaults = UserDefaults.standard
         self.notchShelfEnabled = defaults.object(forKey: Keys.notchShelfEnabled) as? Bool ?? true
         self.notchHoverTriggerEnabled = defaults.object(forKey: Keys.notchHoverTriggerEnabled) as? Bool ?? true
+        self.notchPresentationMode = defaults.string(forKey: Keys.notchPresentationMode)
+            .flatMap(NotchShelfPresentationMode.init(rawValue:)) ?? .alwaysShowRecent
         self.globalHotkeysEnabled = defaults.object(forKey: Keys.globalHotkeysEnabled) as? Bool ?? true
         self.defaultNotchTargetMode = defaults.string(forKey: Keys.defaultNotchTargetMode)
             .flatMap(NotchTargetMode.init(rawValue:)) ?? .inbox
@@ -340,6 +353,7 @@ public final class AppCoordinatorStore {
             selectedSettingsTab = tab
         }
         closeQuickLook()
+        closeSmartDeduplication()
         if isJumpAnywherePresented { isJumpAnywherePresented = false }
         if isOnboardingPresented { isOnboardingPresented = false }
         if !isSettingsPresented { isSettingsPresented = true }
@@ -388,6 +402,11 @@ public final class AppCoordinatorStore {
         quickLookAssetID = assetID
     }
 
+    public func requestQuickLookDismiss() {
+        guard quickLookAssetID != nil else { return }
+        quickLookDismissRequestToken &+= 1
+    }
+
     public func closeQuickLook() {
         if quickLookAssetID != nil {
             quickLookAssetID = nil
@@ -426,17 +445,21 @@ public final class AppCoordinatorStore {
             tone: tone,
             actionTitle: actionTitle,
             duration: resolvedDuration,
-            isPaused: false
+            isPaused: isToastStackPaused
         )
         toasts.append(toast)
         if let onAction {
             toastActions[toast.id] = onAction
         }
-        while toasts.count > 3 {
+        while toasts.count > Self.maxQueuedToasts {
             let evicted = toasts.removeFirst()
             cleanupToastResources(evicted.id)
         }
-        scheduleToastDismiss(id: toast.id, remaining: resolvedDuration)
+        if isToastStackPaused {
+            toastTimers[toast.id] = ToastTimerRecord(task: nil, remaining: resolvedDuration, startedAt: nil)
+        } else {
+            scheduleToastDismiss(id: toast.id, remaining: resolvedDuration)
+        }
         return toast.id
     }
 
@@ -461,6 +484,28 @@ public final class AppCoordinatorStore {
         scheduleToastDismiss(id: id, remaining: remaining)
     }
 
+    public func pauseAllToasts() {
+        isToastStackPaused = true
+        for toast in toasts {
+            pauseToast(toast.id)
+        }
+    }
+
+    public func resumeAllToasts() {
+        isToastStackPaused = false
+        for toast in toasts {
+            resumeToast(toast.id)
+        }
+    }
+
+    public func dismissAllToasts() {
+        isToastStackPaused = false
+        for toast in toasts {
+            cleanupToastResources(toast.id)
+        }
+        toasts.removeAll()
+    }
+
     public func triggerToastAction(_ id: UUID) {
         let action = toastActions.removeValue(forKey: id)
         dismissToast(id)
@@ -470,6 +515,9 @@ public final class AppCoordinatorStore {
     public func dismissToast(_ id: UUID) {
         cleanupToastResources(id)
         toasts.removeAll { $0.id == id }
+        if toasts.isEmpty {
+            isToastStackPaused = false
+        }
     }
 
     private func scheduleToastDismiss(id: UUID, remaining: Double) {
