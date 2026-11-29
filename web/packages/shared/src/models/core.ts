@@ -433,6 +433,18 @@ export function isAIGenerationEmpty(ai?: AIGenerationMetadata | null): boolean {
   );
 }
 
+export interface VideoClipAnnotation {
+  id: UUID;
+  startSeconds: number;
+  endSeconds: number;
+  title?: string | null;
+  note: string;
+  colorHex?: string | null;
+  hasThumbnail: boolean;
+  createdAt: ISODateString;
+  updatedAt: ISODateString;
+}
+
 export interface AssetRichMetadata {
   githubRepo?: GitHubRepoMetadata | null;
   socialPost?: SocialPostMetadata | null;
@@ -441,6 +453,9 @@ export interface AssetRichMetadata {
   textExcerpt?: string | null;
   isMarkdown: boolean;
   model3DFormat?: string | null;
+  videoClipAnnotations?: VideoClipAnnotation[];
+  /** Lossless pass-through bucket for optional cross-platform keys not yet modeled in Web UI (e.g. webPage, versionStack, document). */
+  extraFields?: Record<string, unknown>;
 }
 
 // MARK: - AspectShape

@@ -20,6 +20,7 @@ import {
   type SyncOperationChange,
   type SyncStamp,
   type UUID,
+  type VideoClipAnnotation,
 } from '@charkle/shared';
 import { bytesToHex, sha256BytesSync } from '../runtime/web-crypto-utils.js';
 
@@ -64,8 +65,26 @@ export function createSyncClocks(): SyncClocks {
   return { clocks: {} };
 }
 
+function sortVideoClipsCanonical(clips: VideoClipAnnotation[]): VideoClipAnnotation[] {
+  return [...clips].sort((a, b) => {
+    if (a.startSeconds !== b.startSeconds) return a.startSeconds - b.startSeconds;
+    if (a.endSeconds !== b.endSeconds) return a.endSeconds - b.endSeconds;
+    const ca = Date.parse(a.createdAt) || 0;
+    const cb = Date.parse(b.createdAt) || 0;
+    if (ca !== cb) return ca - cb;
+    return toSwiftUUID(a.id).localeCompare(toSwiftUUID(b.id));
+  });
+}
+
 export function diffAssetChanges(value: AssetRecord, previous: AssetRecord | null): AssetChanges {
   const fields = diffSwiftSyncFields('asset', value, previous, ASSET_SYNC_EXCLUDED_FIELDS);
+  const videoClipAnnotations =
+    'richMetadata' in fields
+      ? diffCollectionChanges(
+          value.richMetadata?.videoClipAnnotations ?? [],
+          previous?.richMetadata?.videoClipAnnotations ?? [],
+        )
+      : undefined;
   const oldMap = tagMap(previous?.tags ?? []);
   const newMap = tagMap(value.tags);
 
@@ -84,19 +103,28 @@ export function diffAssetChanges(value: AssetRecord, previous: AssetRecord | nul
     }
   }
 
-  return {
+  const out: AssetChanges = {
     id: toSwiftUUID(value.id),
     fields,
     tagsAdded,
     tagsRemoved,
   };
+  if (videoClipAnnotations !== undefined) {
+    out.videoClipAnnotations = videoClipAnnotations;
+  }
+  return out;
 }
 
 export function isAssetChangesEmpty(delta: AssetChanges): boolean {
+  const clipsEmpty =
+    !delta.videoClipAnnotations ||
+    (delta.videoClipAnnotations.updated.length === 0 &&
+      delta.videoClipAnnotations.removed.length === 0);
   return (
     Object.keys(delta.fields).length === 0 &&
     delta.tagsAdded.length === 0 &&
-    delta.tagsRemoved.length === 0
+    delta.tagsRemoved.length === 0 &&
+    clipsEmpty
   );
 }
 
@@ -275,6 +303,52 @@ export function applySyncOperation(store: SyncOperationStore, op: SyncOperation)
       }
 
       const merged = mergeSyncFields(change.delta.fields, current, excluded, stamp, clocks);
+
+      // Apply incremental HLC videoClipAnnotations delta (or merge legacy richMetadata snapshots without resurrecting deletions)
+      const clipKey = 'videoClipAnnotations:';
+      const legacyClips = merged.richMetadata?.videoClipAnnotations ?? [];
+      const currentClips = current.richMetadata?.videoClipAnnotations ?? [];
+      if (change.delta.videoClipAnnotations != null) {
+        const clipDelta = change.delta.videoClipAnnotations;
+        if (clipDelta.updated.length > 0 || clipDelta.removed.length > 0) {
+          acceptClock(clocks, stamp, clipKey);
+        }
+        const appliedClips = sortVideoClipsCanonical(
+          applyCollectionChanges(clipDelta, currentClips, clipKey, stamp, clocks),
+        );
+        if (appliedClips.length > 0 || merged.richMetadata != null) {
+          merged.richMetadata = {
+            isMarkdown: false,
+            ...(merged.richMetadata ?? {}),
+            videoClipAnnotations: appliedClips,
+          };
+        }
+      } else if ('richMetadata' in change.delta.fields && clocks.clocks[clipKey] !== undefined) {
+        const byId = new Map<UUID, VideoClipAnnotation>();
+        for (const c of currentClips) byId.set(toSwiftUUID(c.id), c);
+        for (const clip of legacyClips) {
+          const cid = toSwiftUUID(clip.id);
+          const existing = byId.get(cid);
+          if (existing && Date.parse(clip.updatedAt) <= Date.parse(existing.updatedAt)) {
+            continue;
+          }
+          if (!existing && clocks.clocks[clipKey + cid] !== undefined) {
+            continue;
+          }
+          if (acceptClock(clocks, stamp, clipKey + cid)) {
+            byId.set(cid, { ...clip, id: cid });
+          }
+        }
+        const mergedClips = sortVideoClipsCanonical(Array.from(byId.values()));
+        if (mergedClips.length > 0 || merged.richMetadata != null) {
+          merged.richMetadata = {
+            isMarkdown: false,
+            ...(merged.richMetadata ?? {}),
+            videoClipAnnotations: mergedClips,
+          };
+        }
+      }
+
       const tags = tagMap(current.tags);
       for (const removed of change.delta.tagsRemoved) {
         const key = normalizeSearchText(removed);

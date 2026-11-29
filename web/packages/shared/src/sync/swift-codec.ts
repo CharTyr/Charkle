@@ -7,6 +7,7 @@ import type {
   ISODateString,
   PhotoExifMetadata,
   UUID,
+  VideoClipAnnotation,
 } from '../models/core.js';
 import type { AssetVector, EmbeddingPrecision } from '../models/media.js';
 import type {
@@ -702,22 +703,100 @@ export function decodeSwiftSocialPostMetadata(
   };
 }
 
-export function encodeSwiftAssetRichMetadata(meta: AssetRichMetadata): Record<string, unknown> {
+const KNOWN_RICH_METADATA_KEYS = new Set([
+  'githubRepo',
+  'socialPost',
+  'photoExif',
+  'aiGeneration',
+  'textExcerpt',
+  'isMarkdown',
+  'model3DFormat',
+  'videoClipAnnotations',
+]);
+
+export function encodeSwiftVideoClipAnnotation(clip: VideoClipAnnotation): Record<string, unknown> {
   const out: Record<string, unknown> = {
-    isMarkdown: meta.isMarkdown,
+    createdAt: isoToCocoaSeconds(clip.createdAt),
+    endSeconds: clip.endSeconds,
+    hasThumbnail: Boolean(clip.hasThumbnail),
+    id: toSwiftUUID(clip.id),
+    note: clip.note ?? '',
+    startSeconds: clip.startSeconds,
+    updatedAt: isoToCocoaSeconds(clip.updatedAt),
   };
+  if (clip.title != null && clip.title.trim().length > 0) {
+    out.title = clip.title.trim();
+  }
+  if (clip.colorHex != null && clip.colorHex.trim().length > 0) {
+    out.colorHex = clip.colorHex.trim().toUpperCase();
+  }
+  return out;
+}
+
+export function decodeSwiftVideoClipAnnotation(raw: unknown): VideoClipAnnotation {
+  const obj = asRecord(raw, 'VideoClipAnnotation');
+  const startSeconds =
+    typeof obj.startSeconds === 'number' && Number.isFinite(obj.startSeconds)
+      ? Math.max(0, obj.startSeconds)
+      : 0;
+  const endSeconds =
+    typeof obj.endSeconds === 'number' && Number.isFinite(obj.endSeconds)
+      ? Math.max(startSeconds, obj.endSeconds)
+      : startSeconds;
+  const title =
+    typeof obj.title === 'string' && obj.title.trim().length > 0 ? obj.title.trim() : null;
+  const colorHex =
+    typeof obj.colorHex === 'string' && obj.colorHex.trim().length > 0
+      ? obj.colorHex.trim().toUpperCase()
+      : null;
+  return {
+    id: toSwiftUUID(String(obj.id)),
+    startSeconds,
+    endSeconds,
+    title,
+    note: typeof obj.note === 'string' ? obj.note : '',
+    colorHex,
+    hasThumbnail: Boolean(obj.hasThumbnail),
+    createdAt: decodeWireDate(obj.createdAt),
+    updatedAt: decodeWireDate(obj.updatedAt),
+  };
+}
+
+export function encodeSwiftAssetRichMetadata(meta: AssetRichMetadata): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  // Preserve unrecognized cross-platform optional metadata fields verbatim first
+  if (meta.extraFields) {
+    for (const [k, v] of Object.entries(meta.extraFields)) {
+      if (!KNOWN_RICH_METADATA_KEYS.has(k) && v !== undefined) {
+        out[k] = v;
+      }
+    }
+  }
+  out.isMarkdown = meta.isMarkdown;
   if (meta.githubRepo != null) out.githubRepo = encodeSwiftGitHubRepoMetadata(meta.githubRepo);
   if (meta.socialPost != null) out.socialPost = encodeSwiftSocialPostMetadata(meta.socialPost);
   if (meta.photoExif != null) out.photoExif = encodeSwiftPhotoExifMetadata(meta.photoExif);
   if (meta.aiGeneration != null) out.aiGeneration = encodeSwiftAIGenerationMetadata(meta.aiGeneration);
   if (meta.textExcerpt != null) out.textExcerpt = meta.textExcerpt;
   if (meta.model3DFormat != null) out.model3DFormat = meta.model3DFormat;
+  if (meta.videoClipAnnotations && meta.videoClipAnnotations.length > 0) {
+    out.videoClipAnnotations = meta.videoClipAnnotations.map(encodeSwiftVideoClipAnnotation);
+  }
   return out;
 }
 
 export function decodeSwiftAssetRichMetadata(raw: unknown): AssetRichMetadata {
   const obj = asRecord(raw, 'AssetRichMetadata');
-  return {
+  const extraFields: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (!KNOWN_RICH_METADATA_KEYS.has(k) && v !== undefined) {
+      extraFields[k] = v;
+    }
+  }
+  const clips = Array.isArray(obj.videoClipAnnotations)
+    ? obj.videoClipAnnotations.map(decodeSwiftVideoClipAnnotation)
+    : [];
+  const result: AssetRichMetadata = {
     githubRepo: obj.githubRepo != null ? decodeSwiftGitHubRepoMetadata(obj.githubRepo) : null,
     socialPost: obj.socialPost != null ? decodeSwiftSocialPostMetadata(obj.socialPost) : null,
     photoExif: obj.photoExif != null ? decodeSwiftPhotoExifMetadata(obj.photoExif) : null,
@@ -726,6 +805,13 @@ export function decodeSwiftAssetRichMetadata(raw: unknown): AssetRichMetadata {
     isMarkdown: typeof obj.isMarkdown === 'boolean' ? obj.isMarkdown : false,
     model3DFormat: typeof obj.model3DFormat === 'string' ? obj.model3DFormat : null,
   };
+  if (clips.length > 0) {
+    result.videoClipAnnotations = clips;
+  }
+  if (Object.keys(extraFields).length > 0) {
+    result.extraFields = extraFields;
+  }
+  return result;
 }
 
 export function encodeSwiftAssetRecord(asset: AssetRecord): Record<string, unknown> {
@@ -1024,23 +1110,38 @@ function decodeCollectionChanges<T extends { id: UUID }>(
 }
 
 export function encodeSwiftAssetChanges(delta: AssetChanges): Record<string, unknown> {
-  return {
+  const out: Record<string, unknown> = {
     fields: encodeSwiftSyncFields('asset', delta.fields),
     id: toSwiftUUID(delta.id),
     tagsAdded: delta.tagsAdded,
     tagsRemoved: delta.tagsRemoved,
   };
+  if (delta.videoClipAnnotations != null) {
+    out.videoClipAnnotations = encodeCollectionChanges(
+      delta.videoClipAnnotations,
+      encodeSwiftVideoClipAnnotation,
+    );
+  }
+  return out;
 }
 
 export function decodeSwiftAssetChanges(raw: unknown): AssetChanges {
   const obj = asRecord(raw, 'AssetChanges');
   const wireFields = asRecord(obj.fields ?? {}, 'AssetChanges.fields') as Record<string, string>;
-  return {
+  const decoded: AssetChanges = {
     id: toSwiftUUID(String(obj.id)),
     fields: decodeSwiftSyncFields('asset', wireFields),
     tagsAdded: Array.isArray(obj.tagsAdded) ? obj.tagsAdded.map(String) : [],
     tagsRemoved: Array.isArray(obj.tagsRemoved) ? obj.tagsRemoved.map(String) : [],
   };
+  if (obj.videoClipAnnotations != null) {
+    decoded.videoClipAnnotations = decodeCollectionChanges(
+      obj.videoClipAnnotations,
+      decodeSwiftVideoClipAnnotation,
+      'AssetChanges.videoClipAnnotations',
+    );
+  }
+  return decoded;
 }
 
 export function encodeSwiftBoardChanges(delta: BoardChanges): Record<string, unknown> {

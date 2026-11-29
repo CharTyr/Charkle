@@ -1,4 +1,4 @@
-import type { FolderRecord, ISODateString, UUID } from './core.js';
+import type { FolderRecord, ISODateString, UUID, VideoClipAnnotation } from './core.js';
 import type { AssetVector } from './media.js';
 import type { BoardConnector, BoardNode, InkStroke } from './moodboard.js';
 
@@ -433,6 +433,8 @@ export interface AssetChanges {
   fields: Record<string, unknown>;
   tagsAdded: string[];
   tagsRemoved: string[];
+  /** Optional incremental HLC delta for `AssetRichMetadata.videoClipAnnotations`. */
+  videoClipAnnotations?: CollectionChanges<VideoClipAnnotation> | null;
 }
 
 export interface BoardChanges {

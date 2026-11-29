@@ -11,6 +11,7 @@ import {
   SwiftWireCodec,
   toSwiftUUID,
   type AssetRecord,
+  type AssetRichMetadata,
   type AssetVector,
   type DriveAccountInfo,
   type DriveSyncConfig,
@@ -308,6 +309,16 @@ export class DriveSyncEngine implements IDriveSyncEngine {
       const layout = await this.ensureLayout(transport, rootPath, sharedRootID);
       const scope = `remote.${stableUUID(`${transport.displayName}:${account.email}:${layout.root}`)}`;
 
+      // Detect sync target/root switches (e.g. root A -> empty root B) before reconciling inventory
+      // so stale driveFileID bindings from the previous target never trigger local trashing or
+      // mutate files in the old root.
+      const previousScope = this.resolvePreviousSyncScope(scope);
+      if (previousScope && previousScope !== scope) {
+        this.db.retargetSyncScope(scope, config.syncThumbnails, config.syncEmbeddings);
+      } else if (!previousScope) {
+        this.db.setState('activeSyncScope', scope);
+      }
+
       const report: SyncReport = {
         uploadedOps: 0,
         downloadedOps: 0,
@@ -337,6 +348,7 @@ export class DriveSyncEngine implements IDriveSyncEngine {
       const reconciled = await this.reconcileInventory(
         transport,
         layout,
+        scope,
         inventory,
         pendingBeforeReconcile,
       );
@@ -346,17 +358,35 @@ export class DriveSyncEngine implements IDriveSyncEngine {
 
       // 3. Upload pending physical files/folders for local ops
       const pendingBeforeUpload = this.db.pendingOps(10_000);
+      const maxPhysicalSeq =
+        pendingBeforeUpload.length > 0
+          ? pendingBeforeUpload[pendingBeforeUpload.length - 1].seq
+          : 0;
+      let bindingSeqs = new Set<number>();
       if (pendingBeforeUpload.length > 0) {
         this.updateProgress(
           { type: 'uploading', completed: 0, total: pendingBeforeUpload.length },
           '正在同步本地文件与文件夹…',
           0.6,
         );
-        await this.uploadPhysicalChanges(transport, layout, pendingBeforeUpload, inventory);
+        bindingSeqs = await this.uploadPhysicalChanges(
+          transport,
+          layout,
+          scope,
+          pendingBeforeUpload,
+          inventory,
+        );
       }
 
-      // 4. Push local op shards (`ops-<device>-<endSeq>.jsonl`, max 200 ops/shard) encoded via SwiftWireCodec
-      const readyOps = this.db.pendingOps(10_000);
+      // 4. Push local op shards (`ops-<device>-<endSeq>.jsonl`, max 200 ops/shard) encoded via SwiftWireCodec.
+      // Strictly bound the pushed/acknowledged prefix to ops whose physical files were included in
+      // `pendingBeforeUpload` (plus the drive-ID binding ops emitted by `uploadPhysicalChanges`),
+      // so concurrent imports arriving during upload are never prematurely acknowledged before upload.
+      const readyOps = this.selectReadyOpsForPush(
+        this.db.pendingOps(10_000),
+        maxPhysicalSeq,
+        bindingSeqs,
+      );
       if (readyOps.length > 0) {
         this.updateProgress(
           { type: 'uploading', completed: 0, total: readyOps.length },
@@ -615,9 +645,75 @@ export class DriveSyncEngine implements IDriveSyncEngine {
     return { files, folders };
   }
 
+  private resolvePreviousSyncScope(currentScope: string): string | null {
+    const stored = this.db.getState<string>('activeSyncScope');
+    if (stored) return stored;
+    // Legacy upgrade fallback: check existing per-scope deviceSeq keys written before activeSyncScope existed
+    const states = this.db.getStatesWithPrefix<number>('remote.');
+    let firstLegacyScope: string | null = null;
+    for (const entry of states) {
+      const idx = entry.key.indexOf('.deviceSeq.');
+      if (idx <= 0) continue;
+      const legacyScope = entry.key.slice(0, idx);
+      if (legacyScope === currentScope) return currentScope;
+      if (!firstLegacyScope) firstLegacyScope = legacyScope;
+    }
+    return firstLegacyScope;
+  }
+
+  private selectReadyOpsForPush(
+    pending: SyncLogLine[],
+    maxPhysicalSeq: number,
+    bindingSeqs: ReadonlySet<number>,
+  ): SyncLogLine[] {
+    if (pending.length === 0) return [];
+    const ready: SyncLogLine[] = [];
+    for (const line of pending) {
+      if (line.seq <= maxPhysicalSeq || bindingSeqs.has(line.seq)) {
+        ready.push(line);
+      } else {
+        // Stop at the first op that arrived after the physical upload snapshot (e.g. concurrent import B)
+        // so monotonic acknowledgeOps(endSeq) can never skip or prematurely confirm it before its file uploads.
+        break;
+      }
+    }
+    return ready;
+  }
+
+  private hasPendingLocationMutation(assetID: UUID): boolean {
+    const uid = toSwiftUUID(assetID);
+    const pending = this.db.pendingOps(10_000);
+    for (const line of pending) {
+      const ch = line.operation.change;
+      if (
+        ch.type === 'asset' &&
+        line.operation.projectLocation !== false &&
+        toSwiftUUID(ch.delta.id) === uid &&
+        assetChangesTouchesLocation(ch.delta)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static mergeRefreshedRichMetadata(
+    current: AssetRichMetadata | null | undefined,
+    refreshed: AssetRichMetadata | null | undefined,
+  ): AssetRichMetadata | null {
+    if (!refreshed) return current ?? null;
+    if (!current) return refreshed;
+    return {
+      ...current,
+      photoExif: refreshed.photoExif ?? current.photoExif,
+      aiGeneration: refreshed.aiGeneration ?? current.aiGeneration,
+    };
+  }
+
   private async reconcileInventory(
     transport: DriveTransport,
     layout: SyncLayout,
+    scope: string,
     inventory: CrawledInventory,
     pendingOps: readonly SyncLogLine[] = [],
   ): Promise<{ discoveredIDs: UUID[]; reconciledRenames: number }> {
@@ -779,18 +875,22 @@ export class DriveSyncEngine implements IDriveSyncEngine {
           // Detect remote file content edit via md5Checksum / size change (`P0-15`)
           const remoteSig = `${rf.md5Checksum ?? ''}:${rf.size ?? ''}`;
           const prevSig = this.db.getState<string>(`remote.sig.${existingByDrive.id}`);
+          const needsRetry = Boolean(this.db.getState<boolean>(`remote.retry.${existingByDrive.id}`));
           const contentEdited =
+            needsRetry ||
             (rf.md5Checksum != null && prevSig != null && prevSig !== remoteSig) ||
             (rf.size != null &&
               rf.size > 0 &&
               existingByDrive.fileSizeBytes > 0 &&
               rf.size !== existingByDrive.fileSizeBytes &&
               prevSig !== remoteSig);
+          let sigVerified = !contentEdited;
           if (contentEdited) {
             try {
               const latestBytes = await transport.downloadFile(remoteID);
               const latestSha = sha256HexSync(latestBytes);
-              if (latestSha !== existingByDrive.contentHash) {
+              const currentBeforeWrite = this.db.getAsset(existingByDrive.id);
+              if (currentBeforeWrite && latestSha !== currentBeforeWrite.contentHash) {
                 const reingested = await this.media.ingestUploadedFile(
                   latestBytes,
                   rf.name,
@@ -798,33 +898,46 @@ export class DriveSyncEngine implements IDriveSyncEngine {
                   targetFolderID,
                   existingByDrive.id,
                 );
-                this.db.saveAssetLocally(
-                  {
-                    ...existingByDrive,
-                    fileName: rf.name,
-                    folderID: targetFolderID,
+                this.db.transaction(() => {
+                  const latest = this.db.getAsset(existingByDrive.id);
+                  if (!latest || this.db.isTombstoned('asset', existingByDrive.id)) {
+                    return;
+                  }
+                  const merged: AssetRecord = {
+                    ...latest,
                     driveFileID: remoteID,
                     contentHash: reingested.asset.contentHash,
                     fileSizeBytes: reingested.asset.fileSizeBytes,
                     pixelWidth: reingested.asset.pixelWidth,
                     pixelHeight: reingested.asset.pixelHeight,
                     dominantColors: reingested.asset.dominantColors,
+                    richMetadata: DriveSyncEngine.mergeRefreshedRichMetadata(
+                      latest.richMetadata,
+                      reingested.asset.richMetadata,
+                    ),
                     isLocalOriginalCached: true,
                     updatedAt: new Date().toISOString(),
-                  },
-                  false,
-                );
-                if (reingested.vector) {
-                  this.db.saveVector(existingByDrive.id, reingested.vector);
-                }
-                this.db.markProjection('thumbnails', existingByDrive.id);
+                  };
+                  this.db.saveAssetLocally(merged, false);
+                  if (reingested.vector) {
+                    this.db.saveVector(existingByDrive.id, reingested.vector);
+                  }
+                  this.db.markProjection('thumbnails', existingByDrive.id);
+                });
               }
+              this.db.setState(`remote.retry.${existingByDrive.id}`, null);
+              sigVerified = true;
             } catch {
-              // ignore transient download error; retry next sync
+              // Keep retry marker and do NOT overwrite remote.sig so the next sync retries automatically.
+              this.db.setState(`remote.retry.${existingByDrive.id}`, true);
+              sigVerified = false;
             }
           }
-          if (rf.md5Checksum != null || rf.size != null) {
-            this.db.setState(`remote.sig.${existingByDrive.id}`, remoteSig);
+          if (sigVerified) {
+            this.db.setState(`remote.scope.${existingByDrive.id}`, scope);
+            if (rf.md5Checksum != null || rf.size != null) {
+              this.db.setState(`remote.sig.${existingByDrive.id}`, remoteSig);
+            }
           }
         }
         continue;
@@ -845,12 +958,18 @@ export class DriveSyncEngine implements IDriveSyncEngine {
       }
 
       // Match existing asset by contentHash whose old driveFileID is absent/unbound -> rename/re-upload tracking!
-      const hashMatches = this.db.getAssetsByContentHash(sha256);
-      const reconcilable = hashMatches.find(
-        (a) => !a.driveFileID || !remoteFileIDs.has(a.driveFileID),
-      );
-      if (reconcilable) {
-        if (pendingAssetMoves.has(reconcilable.id)) {
+      const reconciledExisting = this.db.transaction(() => {
+        const hashMatches = this.db.getAssetsByContentHash(sha256);
+        const reconcilable = hashMatches.find(
+          (a) => !a.driveFileID || !remoteFileIDs.has(a.driveFileID),
+        );
+        if (!reconcilable || this.db.isTombstoned('asset', reconcilable.id)) {
+          return false;
+        }
+        const hasPendingMove =
+          pendingAssetMoves.has(reconcilable.id) ||
+          this.hasPendingLocationMutation(reconcilable.id);
+        if (hasPendingMove) {
           this.db.saveAssetLocally({ ...reconcilable, driveFileID: remoteID }, false);
         } else {
           const nameChanged = reconcilable.fileName !== rf.name;
@@ -874,12 +993,17 @@ export class DriveSyncEngine implements IDriveSyncEngine {
             reconciledRenames++;
           }
         }
+        this.db.setState(`remote.scope.${reconcilable.id}`, scope);
+        this.db.setState(`remote.retry.${reconcilable.id}`, null);
         if (rf.md5Checksum != null || rf.size != null) {
           this.db.setState(
             `remote.sig.${reconcilable.id}`,
             `${rf.md5Checksum ?? ''}:${rf.size ?? ''}`,
           );
         }
+        return true;
+      });
+      if (reconciledExisting) {
         continue;
       }
 
@@ -895,19 +1019,30 @@ export class DriveSyncEngine implements IDriveSyncEngine {
         targetFolderID,
         discoveredID,
       );
-      ingested.asset.driveFileID = remoteID;
-      this.db.saveAssetLocally(ingested.asset, false);
-      if (ingested.vector) {
-        this.db.saveVector(ingested.asset.id, ingested.vector);
+      const committedDiscovery = this.db.transaction(() => {
+        if (this.db.isTombstoned('asset', discoveredID) || this.db.getAsset(discoveredID)) {
+          return false;
+        }
+        ingested.asset.driveFileID = remoteID;
+        this.db.saveAssetLocally(ingested.asset, false);
+        if (ingested.vector) {
+          this.db.saveVector(ingested.asset.id, ingested.vector);
+        }
+        this.db.setState(`remote.scope.${ingested.asset.id}`, scope);
+        if (rf.md5Checksum != null || rf.size != null) {
+          this.db.setState(
+            `remote.sig.${ingested.asset.id}`,
+            `${rf.md5Checksum ?? ''}:${rf.size ?? ''}`,
+          );
+        }
+        this.db.touchOriginal(ingested.asset.id);
+        return true;
+      });
+      if (committedDiscovery) {
+        discoveredIDs.push(ingested.asset.id);
+      } else {
+        await this.media.removeFiles(ingested.asset).catch(() => undefined);
       }
-      if (rf.md5Checksum != null || rf.size != null) {
-        this.db.setState(
-          `remote.sig.${ingested.asset.id}`,
-          `${rf.md5Checksum ?? ''}:${rf.size ?? ''}`,
-        );
-      }
-      this.db.touchOriginal(ingested.asset.id);
-      discoveredIDs.push(ingested.asset.id);
     }
 
     // 3. Remote deletion detection (`P0-15`): move previously cloud-bound local assets whose remote file disappeared to local Trash
@@ -916,7 +1051,9 @@ export class DriveSyncEngine implements IDriveSyncEngine {
       if (!asset.driveFileID) continue;
       if (asset.driveFileID.startsWith('mounted-')) continue;
       if (remoteFileIDs.has(asset.driveFileID)) continue;
-      if (pendingAssetMoves.has(asset.id)) continue;
+      if (pendingAssetMoves.has(asset.id) || this.hasPendingLocationMutation(asset.id)) continue;
+      const boundScope = this.db.getState<string>(`remote.scope.${asset.id}`);
+      if (boundScope && boundScope !== scope) continue;
       this.db.saveAssetLocally(
         {
           ...asset,
@@ -926,6 +1063,8 @@ export class DriveSyncEngine implements IDriveSyncEngine {
         },
         false,
       );
+      this.db.setState(`remote.scope.${asset.id}`, null);
+      this.db.setState(`remote.retry.${asset.id}`, null);
     }
 
     return { discoveredIDs, reconciledRenames };
@@ -945,7 +1084,10 @@ export class DriveSyncEngine implements IDriveSyncEngine {
       ? await this.ensureRemoteFolder(transport, layout, folder.parentID)
       : layout.root;
     const created = await transport.findOrCreateFolder(folder.name, parentRemoteID);
-    this.db.putFolder({ ...folder, driveFolderID: created.id });
+    const latestFolder = this.db.getFolder(folder.id);
+    if (latestFolder) {
+      this.db.putFolder({ ...latestFolder, driveFolderID: created.id });
+    }
     return created.id;
   }
 
@@ -980,9 +1122,11 @@ export class DriveSyncEngine implements IDriveSyncEngine {
   private async uploadPhysicalChanges(
     transport: DriveTransport,
     layout: SyncLayout,
+    scope: string,
     pending: SyncLogLine[],
     inventory?: CrawledInventory,
-  ): Promise<void> {
+  ): Promise<Set<number>> {
+    const bindingSeqs = new Set<number>();
     const usedNamesByParent = new Map<string, Set<string>>();
     if (inventory) {
       for (const rf of inventory.files.values()) {
@@ -995,6 +1139,51 @@ export class DriveSyncEngine implements IDriveSyncEngine {
         set.add(rf.name.toLowerCase());
       }
     }
+
+    const bindFolderDriveID = (folderID: UUID, driveFolderID: string): void => {
+      const latestFolder = this.db.getFolder(folderID);
+      if (latestFolder) {
+        this.db.putFolder({ ...latestFolder, driveFolderID });
+      }
+    };
+
+    const bindAssetDriveID = (
+      assetID: UUID,
+      expectedFileName: string,
+      uploadedFileName: string | null,
+      driveFileID: string,
+      remoteSig: string | null,
+    ): void => {
+      this.db.transaction(() => {
+        const latest = this.db.getAsset(assetID);
+        if (!latest || this.db.isTombstoned('asset', assetID)) {
+          return;
+        }
+        // Only apply a collision-disambiguated fileName if the user didn't concurrently rename it
+        const nextFileName =
+          uploadedFileName && uploadedFileName !== expectedFileName && latest.fileName === expectedFileName
+            ? uploadedFileName
+            : latest.fileName;
+        const beforeSeq = this.db.lastPendingOpSeq();
+        this.db.saveAssetLocally(
+          {
+            ...latest,
+            fileName: nextFileName,
+            driveFileID,
+          },
+          false,
+        );
+        const afterSeq = this.db.lastPendingOpSeq();
+        for (let s = beforeSeq + 1; s <= afterSeq; s++) {
+          bindingSeqs.add(s);
+        }
+        this.db.setState(`remote.scope.${assetID}`, scope);
+        this.db.setState(`remote.retry.${assetID}`, null);
+        if (remoteSig !== null) {
+          this.db.setState(`remote.sig.${assetID}`, remoteSig);
+        }
+      });
+    };
 
     let completed = 0;
     const total = pending.length;
@@ -1010,7 +1199,7 @@ export class DriveSyncEngine implements IDriveSyncEngine {
               : layout.root;
             if (!folder.driveFolderID) {
               const created = await transport.findOrCreateFolder(folder.name, parentRemoteID);
-              this.db.putFolder({ ...folder, driveFolderID: created.id });
+              bindFolderDriveID(folder.id, created.id);
             } else {
               try {
                 const moved = await transport.moveOrRenameFile({
@@ -1019,11 +1208,11 @@ export class DriveSyncEngine implements IDriveSyncEngine {
                   newParentID: parentRemoteID,
                 });
                 if (moved.id !== folder.driveFolderID) {
-                  this.db.putFolder({ ...folder, driveFolderID: moved.id });
+                  bindFolderDriveID(folder.id, moved.id);
                 }
               } catch {
                 const created = await transport.findOrCreateFolder(folder.name, parentRemoteID);
-                this.db.putFolder({ ...folder, driveFolderID: created.id });
+                bindFolderDriveID(folder.id, created.id);
               }
             }
           }
@@ -1053,18 +1242,11 @@ export class DriveSyncEngine implements IDriveSyncEngine {
                 mimeType: asset.mimeType,
                 parentID: targetParentID,
               });
-              const updatedAsset: AssetRecord = {
-                ...asset,
-                fileName: uploadName,
-                driveFileID: uploaded.id,
-              };
-              this.db.saveAssetLocally(updatedAsset, false);
-              if (uploaded.md5Checksum != null || uploaded.size != null) {
-                this.db.setState(
-                  `remote.sig.${asset.id}`,
-                  `${uploaded.md5Checksum ?? ''}:${uploaded.size ?? ''}`,
-                );
-              }
+              const remoteSig =
+                uploaded.md5Checksum != null || uploaded.size != null
+                  ? `${uploaded.md5Checksum ?? ''}:${uploaded.size ?? ''}`
+                  : null;
+              bindAssetDriveID(asset.id, asset.fileName, uploadName, uploaded.id, remoteSig);
             }
           } else if (
             line.operation.projectLocation !== false &&
@@ -1077,7 +1259,7 @@ export class DriveSyncEngine implements IDriveSyncEngine {
                 newParentID: targetParentID,
               });
               if (moved.id !== asset.driveFileID) {
-                this.db.saveAssetLocally({ ...asset, driveFileID: moved.id }, false);
+                bindAssetDriveID(asset.id, asset.fileName, null, moved.id, null);
               }
             } catch {
               // If remote file disappeared, stream re-upload if local/R2 original exists
@@ -1095,10 +1277,11 @@ export class DriveSyncEngine implements IDriveSyncEngine {
                   mimeType: asset.mimeType,
                   parentID: targetParentID,
                 });
-                this.db.saveAssetLocally(
-                  { ...asset, fileName: uploadName, driveFileID: uploaded.id },
-                  false,
-                );
+                const remoteSig =
+                  uploaded.md5Checksum != null || uploaded.size != null
+                    ? `${uploaded.md5Checksum ?? ''}:${uploaded.size ?? ''}`
+                    : null;
+                bindAssetDriveID(asset.id, asset.fileName, uploadName, uploaded.id, remoteSig);
               }
             }
           }
@@ -1129,6 +1312,8 @@ export class DriveSyncEngine implements IDriveSyncEngine {
         0.6 + 0.14 * (completed / Math.max(1, total)),
       );
     }
+
+    return bindingSeqs;
   }
 
   private async pushLocalOps(
@@ -1437,8 +1622,11 @@ export class DriveSyncEngine implements IDriveSyncEngine {
       if (await this.media.hasOriginal(asset)) continue;
       try {
         await this.downloadOriginalViaStream(transport, asset);
-        this.db.putAsset({ ...asset, isLocalOriginalCached: true });
-        this.db.touchOriginal(asset.id);
+        const latest = this.db.getAsset(asset.id);
+        if (latest) {
+          this.db.putAsset({ ...latest, isLocalOriginalCached: true });
+          this.db.touchOriginal(latest.id);
+        }
       } catch {
         // retry on next sync
       }
@@ -1465,8 +1653,11 @@ export class DriveSyncEngine implements IDriveSyncEngine {
     const config = this.configStore.getSyncConfig();
     const transport = this.createTransportForConfig(config);
     const installed = await this.downloadOriginalViaStream(transport, asset);
-    this.db.putAsset({ ...asset, isLocalOriginalCached: true });
-    this.db.touchOriginal(asset.id);
+    const latest = this.db.getAsset(asset.id);
+    if (latest) {
+      this.db.putAsset({ ...latest, isLocalOriginalCached: true });
+      this.db.touchOriginal(latest.id);
+    }
     return installed;
   }
 
@@ -1543,8 +1734,11 @@ export class DriveSyncEngine implements IDriveSyncEngine {
       for (const asset of missingOriginals) {
         if (!asset.driveFileID) continue;
         await this.downloadOriginalViaStream(sourceTransport, asset);
-        this.db.putAsset({ ...asset, isLocalOriginalCached: true });
-        this.db.touchOriginal(asset.id);
+        const latest = this.db.getAsset(asset.id);
+        if (latest) {
+          this.db.putAsset({ ...latest, isLocalOriginalCached: true });
+          this.db.touchOriginal(latest.id);
+        }
         downloadedOriginals++;
       }
     }

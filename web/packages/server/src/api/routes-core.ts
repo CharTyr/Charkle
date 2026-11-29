@@ -43,7 +43,7 @@ import {
 } from '@charkle/shared';
 import { AuthError } from '../auth/auth-service.js';
 import { LoginRateLimiter } from '../auth/rate-limiter.js';
-import type { AuthenticatedPrincipal, ServerContext } from '../context.js';
+import type { AuthenticatedPrincipal, MediaIngestResult, ServerContext } from '../context.js';
 import { LibraryDatabaseError } from '../db/library-database.js';
 import { MoodboardCurator } from '../intelligence/moodboard-curator.js';
 import { guessMimeType, sanitizeFileName } from '../media/media-pipeline.js';
@@ -179,9 +179,9 @@ function appendAssetsToBoard(
   ctx: ServerContext,
   boardID: UUID,
   assets: readonly AssetRecord[],
-): void {
+): boolean {
   const board = ctx.db.getBoard(boardID);
-  if (!board || assets.length === 0) return;
+  if (!board || assets.length === 0) return false;
 
   const existingIDs = new Set(
     board.nodes
@@ -257,8 +257,18 @@ function appendAssetsToBoard(
           )
         : board.extractedPalette;
     ctx.db.saveBoardLocally({ ...board, nodes: newNodes, extractedPalette, updatedAt: now });
-    ctx.events.emitBoardUpdated(board.id);
+    return true;
   }
+  return false;
+}
+
+async function cleanupPreparedIngestResults(
+  ctx: ServerContext,
+  prepared: readonly MediaIngestResult[],
+): Promise<void> {
+  await Promise.all(
+    prepared.map((item) => ctx.media.removeFiles(item.asset).catch(() => undefined)),
+  );
 }
 
 function persistAssetVector(
@@ -650,26 +660,42 @@ export function registerCoreRoutes(
       if (targetBoardID && !ctx.db.getBoard(targetBoardID)) {
         return c.json({ error: '目标情绪板不存在。', code: 'BOARD_NOT_FOUND' }, 404);
       }
-      const created: AssetRecord[] = [];
+      const prepared: MediaIngestResult[] = [];
+      let created: AssetRecord[] = [];
+      let boardUpdated = false;
+      try {
+        for (const input of inputs) {
+          prepared.push(await ctx.media.ingest(input, targetFolderID));
+        }
 
-      for (const input of inputs) {
-        const res = await ctx.media.ingest(input, targetFolderID);
-        if (res.asset.contentHash) {
-          ctx.db.setState(`deleted.content.${res.asset.contentHash}`, null);
-        }
-        const saved = ctx.db.saveAssetLocally(res.asset);
-        if (res.vector) {
-          persistAssetVector(ctx, saved.id, res.vector);
-        }
-        ctx.db.touchOriginal(saved.id);
-        ctx.db.markProjection('thumbnails', saved.id);
-        created.push(saved);
+        created = ctx.db.transaction(() => {
+          const savedBatch: AssetRecord[] = [];
+          for (const res of prepared) {
+            if (res.asset.contentHash) {
+              ctx.db.setState(`deleted.content.${res.asset.contentHash}`, null);
+            }
+            const saved = ctx.db.saveAssetLocally(res.asset);
+            if (res.vector) {
+              persistAssetVector(ctx, saved.id, res.vector);
+            }
+            ctx.db.touchOriginal(saved.id);
+            ctx.db.markProjection('thumbnails', saved.id);
+            savedBatch.push(saved);
+          }
+          if (targetBoardID) {
+            boardUpdated = appendAssetsToBoard(ctx, targetBoardID, savedBatch);
+          }
+          return savedBatch;
+        });
+      } catch (err) {
+        await cleanupPreparedIngestResults(ctx, prepared);
+        throw err;
       }
 
-      if (targetBoardID) {
-        appendAssetsToBoard(ctx, targetBoardID, created);
-      }
       const createdIDs = created.map((a) => a.id);
+      if (targetBoardID && boardUpdated) {
+        ctx.events.emitBoardUpdated(targetBoardID);
+      }
       ctx.events.emitLibraryChanged('ingest', createdIDs);
       scheduleAutoAnalyzeIfEnabled(ctx, aiRuntime, createdIDs);
       scheduleAutoEvict(ctx, new Set(createdIDs));
@@ -709,34 +735,53 @@ export function registerCoreRoutes(
 
       const preprocessedList = parsePreprocessedFormField(form, fileEntries.length);
 
-      const created: AssetRecord[] = [];
-      for (let i = 0; i < fileEntries.length; i++) {
-        const file = fileEntries[i];
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        const res = await ctx.media.ingestUploadedFile(
-          bytes,
-          file.name || 'upload',
-          file.type || null,
-          targetFolderID,
-          undefined,
-          preprocessedList[i] ?? null,
-        );
-        if (res.asset.contentHash) {
-          ctx.db.setState(`deleted.content.${res.asset.contentHash}`, null);
+      const prepared: MediaIngestResult[] = [];
+      let created: AssetRecord[] = [];
+      let boardUpdated = false;
+      try {
+        for (let i = 0; i < fileEntries.length; i++) {
+          const file = fileEntries[i];
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          prepared.push(
+            await ctx.media.ingestUploadedFile(
+              bytes,
+              file.name || 'upload',
+              file.type || null,
+              targetFolderID,
+              undefined,
+              preprocessedList[i] ?? null,
+            ),
+          );
         }
-        const saved = ctx.db.saveAssetLocally(res.asset);
-        if (res.vector) {
-          persistAssetVector(ctx, saved.id, res.vector);
-        }
-        ctx.db.touchOriginal(saved.id);
-        ctx.db.markProjection('thumbnails', saved.id);
-        created.push(saved);
+
+        created = ctx.db.transaction(() => {
+          const savedBatch: AssetRecord[] = [];
+          for (const res of prepared) {
+            if (res.asset.contentHash) {
+              ctx.db.setState(`deleted.content.${res.asset.contentHash}`, null);
+            }
+            const saved = ctx.db.saveAssetLocally(res.asset);
+            if (res.vector) {
+              persistAssetVector(ctx, saved.id, res.vector);
+            }
+            ctx.db.touchOriginal(saved.id);
+            ctx.db.markProjection('thumbnails', saved.id);
+            savedBatch.push(saved);
+          }
+          if (targetBoardID) {
+            boardUpdated = appendAssetsToBoard(ctx, targetBoardID, savedBatch);
+          }
+          return savedBatch;
+        });
+      } catch (err) {
+        await cleanupPreparedIngestResults(ctx, prepared);
+        throw err;
       }
 
-      if (targetBoardID) {
-        appendAssetsToBoard(ctx, targetBoardID, created);
-      }
       const createdIDs = created.map((a) => a.id);
+      if (targetBoardID && boardUpdated) {
+        ctx.events.emitBoardUpdated(targetBoardID);
+      }
       ctx.events.emitLibraryChanged('upload', createdIDs);
       scheduleAutoAnalyzeIfEnabled(ctx, aiRuntime, createdIDs);
       scheduleAutoEvict(ctx, new Set(createdIDs));
@@ -979,7 +1024,9 @@ export function registerCoreRoutes(
       ctx.db.setState(stateKey, null);
 
       if (session.targetBoardID) {
-        appendAssetsToBoard(ctx, session.targetBoardID, [saved]);
+        if (appendAssetsToBoard(ctx, session.targetBoardID, [saved])) {
+          ctx.events.emitBoardUpdated(session.targetBoardID);
+        }
       }
       ctx.events.emitLibraryChanged('upload', [saved.id]);
       scheduleAutoAnalyzeIfEnabled(ctx, aiRuntime, [saved.id]);
