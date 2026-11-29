@@ -6,22 +6,23 @@ Universal native SwiftUI + UIKit client for **iPadOS 18+** and **iOS 18+**, dire
 
 ---
 
-## Capabilities (`v1.5.1`)
+## Capabilities (`main`)
 
-- **Universal Adaptive Shell**：
-  - **iPad**：`NavigationSplitView` 侧栏（素材库、收件箱、最近、未标记、回收站、多级折叠文件夹、智能文件夹、标签云、同步状态）+ 多列纯图瀑布流 + 320pt 停靠检查器 + 外接键盘快捷键（`⌘N`、`⌘R`、`⇧⌘V`）。
+- **Universal Adaptive Shell & Pure Neutral Studio Palette**：
+  - **iPad**：`NavigationSplitView` 侧栏（素材库、收件箱、最近、未标记、回收站、多级折叠文件夹、智能文件夹、标签云、同步状态）+ 全出血可回缩顶栏 + 多列纯图瀑布流 / **紧凑索引视图（`compactList`）** + 320pt 停靠检查器 + 外接键盘快捷键（`⌘N`、`⌘R`、`⇧⌘V`）。
   - **iPhone**：原生 Liquid Glass 变形悬浮底栏（`LiquidGlassMorphingTabBar`）与横向手势切换 + 上滑目录抽屉 + 沉浸全屏预览与层级目录选择器（`HierarchicalFolderPicker`）。
 - **Multi-Source Capture & Share Extension**：
-  - 系统分享扩展 **`CharkleShareExtension`**：从小红书、X、Safari、相册与文件 App 一键保存到收件箱或任意同步文件夹。
-  - 应用内采集：相册多选（图/视频）、相机速拍、文件导入、一键剪贴板、小红书/X/YouTube/B站/通用网页链接解析与批量提取。
-- **Browse, Visual Search & Video Preview**：
+  - 系统分享扩展 **`CharkleShareExtension`**：从小红书、抖音、X、Safari、相册与文件 App 一键保存到收件箱或任意同步文件夹。
+  - 应用内采集：相册多选（图/视频）、相机速拍、文件导入、一键剪贴板、小红书/抖音/X/YouTube/B站/通用网页链接解析与批量提取。
+- **Browse, Document Studio & Video Preview**：
   - 全文 + 中文拼音 + 离线 OCR 检索、10 枚 `DESIGN.md` 标定色板 + 色轮 + 容差筛选、格式/比例/评分排序、Apple Vision 本机相似素材搜索。
-  - 原生 `UIScrollView` 缩放协同预览、长图全宽滚动、EXIF / AI 绘图提示词查看；**v1.5.1 新增**视频书签零下载内联流式播放与本地/流式视频一键「设当前帧为封面」。
+  - **文档版本历史与差异工作室**：支持 `历史版本` 堆叠（含收件箱原子性）、真排版 Office/PDF 阅读、纸感多模态差异对比、高风险数字/日期雷达与 Scheme B 双向合并。
+  - 原生 `UIScrollView` 缩放协同预览、长图全宽滚动、EXIF / AI 绘图提示词查看、**抖音 900×1440 竖卡与未知平台无损容错**、视频书签零下载内联流式播放与本地/流式视频「设当前帧为封面」。
 - **Moodboard Studio & Pinterest Spatial Explorer**：
   - 完整情绪板工作室（读写 `/.charkle/boards/<UUID>.json`，自由画布与自动排版切换、便签/分组/色卡/连线/手绘笔迹、导出高清 PNG / `.charkleboard` / PureRef `.pur`）。
   - **Pinterest 无限 2D 空间浏览器**（双指锚定连续缩放、托盘、WebView 登录桥接与按 Board 批量建文件夹导入）。
 - **Multi-Backend Bidirectional Sync**：
-  - 支持 **Google Drive**（RFC 8252 `ASWebAuthenticationSession` + PKCE `S256` + 共享目录协作）、**iCloud Drive**（原生容器）、**WebDAV** 与 **本地目录**多后端并存，渐进式缩略图优先加载、删除墓碑防复活、LRU 原图缓存上限与离线置顶。
+  - 支持 **Google Drive**（RFC 8252 `ASWebAuthenticationSession` + PKCE `S256` + 共享目录协作 + 零变更快速短路）、**iCloud Drive**（原生容器）、**WebDAV** 与 **本地目录**多后端并存，渐进式缩略图优先加载、删除墓碑防复活、片段标注无损同步契约、LRU 原图缓存上限与离线置顶。
 
 ---
 

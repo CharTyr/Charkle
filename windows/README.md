@@ -14,8 +14,9 @@ windows/
 ├── crates/
 │   ├── charkle-core/                # 100% OS-agnostic Rust domain core (ALSO shared by Android via UniFFI!)
 │   │                                # SQLite WAL+FTS5+Pinyin, 8-kind Media Pipeline, EXIF/AI prompt,
-│   │                                # Smart Dedup, .eaglepack/.library & PureRef .pur, Pinterest,
-│   │                                # Multi-backend /.charkle/ HLC Sync, Cloud AI & 20-tool MCP service
+│   │                                # Smart Dedup, .eaglepack/.library & PureRef .pur, Pinterest, Douyin,
+│   │                                # Video Studio (clips/auth/toolchain/temp cache), Jev closed-set tagging,
+│   │                                # Multi-backend /.charkle/ HLC Sync, Cloud AI & Pure MCP v2 (10 tools)
 │   ├── charkle-platform-win/        # Win32/WinRT native seams: Mica/Acrylic, DPAPI/Credential Manager,
 │   │                                # WinRT OCR, Shell thumbnails (STA COM), Top-Edge Shelf, OLE DoDragDrop,
 │   │                                # multi-DPI capture, clipboard listener, cross-process wake event
@@ -33,16 +34,16 @@ windows/
 
 ---
 
-## Shipped Capabilities (`v1.5.1`)
+## Shipped Capabilities (`main`)
 
 - **Fluent 2 原生桌面体验**：Windows 11 22H2+ Mica Alt / Acrylic 悬浮材质（Win10 及关闭透明效果时无损实色降级）、原生 Snap Layouts、可调宽度侧栏与 300px 检查器、应用内自动更新。
 - **4 视图画廊与统一搜图**：纵向瀑布流（锚定缩放）、横向等高、胶片挑图与 3D 环形画廊；FTS5 + 中文拼音 + WinRT 离线 OCR + CIELAB 筛色 + 本机视觉相似检索；`Ctrl+J` 随处跳转与收件箱 `1–9` 闪电归档。
-- **视频书签零下载流式播放与选帧设封面（`v1.5.1`）**：Quick Look 支持 YouTube / B站 / 视频网页书签的零下载两级内联流式播放（原生直链代理 + 官方 Embed 自动回退），并支持对本地视频和流式视频书签一键「设当前帧为封面」并同步跨端缩略图。
+- **视频工作室与 Quick Look 影院模式**：YouTube / B站 / 抖音与视频网页书签支持零下载两级内联流式播放与「设当前帧为封面」；支持原位高清下载与可回收临时缓存（含 LRU 回收）、非破坏性视频片段标注（`videoClipAnnotations` + `<=480px` 局部缩略图 + FTS5/SmartFolder/去重合并）、DPAPI 加密平台登录 + RAII 临时 Cookie、SHA-256 托管 `yt-dlp`/`FFmpeg` 工具链，以及 Quick Look 左侧放大（`fillLeft`）⇄ 影院模式（`cinema`）与 8 类格式覆盖规则。
 - **零摩擦原生采集与跨窗拖放**：屏幕顶边悬浮抽屉（含紧凑/瀑布模式与 `CharkleShelfDropCatcher`）、全局热键（`Alt+Shift+A/S/V`）、区域截图、剪贴板监听、支持 `Alt+Tab` 切窗的 OLE `DoDragDrop`（`CF_HDROP`）原图拖出。
 - **双模情绪板与多格式互通**：自动排版 ⇄ 自由无限画布、高清 PNG / `.charkleboard`（Figma/FigJam）/ **PureRef `.pur`** 双向编解码、**`.eaglepack` / `.library`** 无损素材包导入、**无 AI 全媒体智能去重**。
-- **Pinterest 空间探索 & 6 平台社媒扩展桥接**：无限 2D 空间浏览器 + 托盘 + 按 Board 批量导入；同机免密配对 Chromium/Edge 浏览器扩展（`Resources/BrowserExtension` `v1.3.0`）；视频书签与通用网页解析器。
-- **多后端无损双向同步**：Google Drive（API v3 + 可选 `gdirect.exe`）、Windows iCloud Drive、WebDAV、挂载盘与纯本地目录，支持多后端并存与删除墓碑防复活。
-- **独立 CLI & MCP**：随安装程序附带 `charkle-cli.exe`，支持低 Token 20 工具 MCP 协议。
+- **Pinterest 空间探索 & 7 平台社媒扩展桥接**：无限 2D 空间浏览器 + 托盘 + 按 Board 批量导入；同机免密配对 Chromium/Edge 浏览器扩展（`Resources/BrowserExtension` `v1.4.0`，覆盖 X/Pixiv/Bluesky/Threads/Instagram/小红书/抖音）；视频书签与通用网页解析器。
+- **多后端无损双向同步**：Google Drive（API v3 + 可选 `gdirect.exe`）、Windows iCloud Drive、WebDAV、挂载盘与纯本地目录，支持多后端并存、未知社媒平台无损透传与删除墓碑防复活。
+- **TypeSafe Jev 闭集打标 & Pure MCP v2**：内置 Jev 零幻觉闭集自动打标（VLM 跳过加速），并随安装程序附带 `charkle-cli.exe` 支持 **Pure MCP v2 双通道协议（10 工具，stdio + Streamable HTTP + `rollback_run`）**。
 
 ---
 

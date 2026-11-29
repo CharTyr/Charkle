@@ -50,6 +50,7 @@
 - [`docs/PLATFORM_MATRIX.md`](PLATFORM_MATRIX.md) — 全平台版本、功能对齐矩阵、共享核心耦合表与待办清单
 - [`docs/RELEASE_AND_COLLABORATION.md`](RELEASE_AND_COLLABORATION.md) — 多端版本号同步、预检打包与 GitHub Release 协同发布手册
 - [`docs/MOTION_AND_ICON_SPEC.md`](MOTION_AND_ICON_SPEC.md) — 动效曲线 Token、连续圆角与双色/分层图标规范
+- [`docs/WINDOWS_DOCUMENT_SYNC_SPEC.md`](WINDOWS_DOCUMENT_SYNC_SPEC.md) — 文档版本历史、多模态差异对比、Scheme B 双向合并与紧凑视图跨端同步规格
 - [`docs/BLUEPRINT.md`](BLUEPRINT.md) — （历史归档）v1.0 初始蓝图规划稿
 
 ### 各子项目 README
@@ -58,7 +59,7 @@
 - [`windows/AGENTS.md`](../windows/AGENTS.md) — Windows Win32/OLE、Mica 与本地视觉引擎工程不变量
 - [`android/README.md`](../android/README.md) — Android 原生端（Kotlin + Compose M3 Expressive + UniFFI）说明
 - [`web/README.md`](../web/README.md) — Web 全栈与 Cloudflare Workers 部署说明
-- [`Resources/BrowserExtension/README.md`](../Resources/BrowserExtension/README.md) — Safari / Chromium 6 平台社媒采集扩展说明
+- [`Resources/BrowserExtension/README.md`](../Resources/BrowserExtension/README.md) — Safari / Chromium 7 平台社媒采集扩展（`v1.4.0`，含抖音）说明
 - [`Resources/AgentSkill/charkle/SKILL.md`](../Resources/AgentSkill/charkle/SKILL.md) — 低 Token CLI/MCP 检索与策展工作流说明
 
 ### `.trellis/` 规范、任务与发版技能
