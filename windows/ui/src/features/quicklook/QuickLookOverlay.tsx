@@ -4,6 +4,7 @@ import {
   ArrowClockwise16Regular,
   ArrowCounterclockwise16Regular,
   ArrowDownload16Regular,
+  ArrowLeft16Regular,
   ArrowUndo16Regular,
   Board16Regular,
   Camera16Regular,
@@ -14,15 +15,14 @@ import {
   Cloud16Regular,
   Copy16Regular,
   Delete16Regular,
-  Dismiss16Regular,
   DocumentBulletList16Regular,
   FlipHorizontal16Regular,
   FlipVertical16Regular,
   FolderOpen16Regular,
   MoreHorizontal16Regular,
   Open16Regular,
-  PanelRight16Filled,
-  PanelRight16Regular,
+  PanelRight20Filled,
+  PanelRight20Regular,
   Pause16Regular,
   Play16Filled,
   ScaleFit16Regular,
@@ -79,6 +79,10 @@ import {
   type SocialMediaAttachment,
 } from '../../types/domain';
 import { PaneResizeDivider } from '../chrome/PaneResizeDivider';
+import {
+  WindowCaptionControls,
+  toggleWindowMaximizeWithSync,
+} from '../chrome/WindowCaptionControls';
 import { InspectorView } from '../inspector/InspectorView';
 import { AudioStudioViewer } from './AudioStudioViewer';
 import { DocumentMarkdownViewer } from './DocumentMarkdownViewer';
@@ -198,7 +202,7 @@ function computeConnectedFlipDelta(
   const vh = window.innerHeight || 800;
   const stageW = inspectorOpen ? Math.max(320, vw - inspectorWidth) : vw;
   const padX = inspectorOpen ? 56 : 96;
-  const headerH = 56;
+  const headerH = 40;
   const hudH = 72;
   const availW = Math.max(160, stageW - padX);
   const availH = Math.max(160, vh - headerH - hudH - 24);
@@ -365,7 +369,8 @@ const QuickLookVideoStage: React.FC<{
  *   `.win-smoke-scrim` + subtle radial ambient tint (`computeAmbientTintStyle`)
  * - Closes back toward live `[data-asset-card-id]` when visible in viewport, or soft scale-down (0.96) + fade out
  * - Instant 0ms keyboard stepping (Space / Esc / Arrows / R / Shift+H/V / 0 / +/-)
- * - Full-height 300px synchronized Right Inspector (`InspectorView`) & `.win-acrylic-dark` HUD
+ * - Full-width 40px native Windows Titlebar (draggable, double-click maximize, Win11 caption controls)
+ *   above the synchronized draggable Right Inspector (`InspectorView`) & `.win-acrylic-dark` HUD
  */
 export const QuickLookOverlay: React.FC = () => {
   const quickLookAssetId = useCoordinatorStore((s) => s.quickLookAssetId);
@@ -440,6 +445,7 @@ export const QuickLookOverlay: React.FC = () => {
     index: number;
   } | null>(null);
 
+  const titlebarRef = useRef<HTMLElement | null>(null);
   const boardBtnRef = useRef<HTMLButtonElement | null>(null);
   const freezeAnimRef = useRef<(() => void) | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -1397,6 +1403,39 @@ export const QuickLookOverlay: React.FC = () => {
     );
   };
 
+  const hasBottomHud = Boolean(
+    asset &&
+      (supportsVisualTransform ||
+        (asset.mediaKind === 'video' && !asset.richMetadata?.socialPost) ||
+        !effectiveInspectorOpen),
+  );
+
+  const assetKindLabel = asset
+    ? asset.richMetadata?.socialPost?.platform === 'xiaohongshu'
+      ? '小红书笔记'
+      : asset.richMetadata?.socialPost?.platform === 'douyin'
+        ? '抖音作品'
+        : asset.richMetadata?.socialPost?.platform === 'bilibili'
+          ? 'Bilibili'
+          : asset.richMetadata?.socialPost?.platform === 'youtube'
+            ? 'YouTube'
+            : asset.richMetadata?.socialPost?.platform === 'pixiv'
+              ? 'Pixiv'
+              : asset.richMetadata?.socialPost?.platform === 'x'
+                ? 'X'
+                : asset.richMetadata?.socialPost?.platform === 'threads'
+                  ? 'Threads'
+                  : asset.richMetadata?.socialPost?.platform === 'bluesky'
+                    ? 'Bluesky'
+                    : asset.richMetadata?.socialPost?.platform === 'instagram'
+                      ? 'Instagram'
+                      : asset.richMetadata?.githubRepo
+                        ? 'GitHub 仓库'
+                        : asset.mediaKind === 'document'
+                          ? documentFormatLabel(asset) || mediaKindLabel(asset.mediaKind)
+                          : mediaKindLabel(asset.mediaKind)
+    : '';
+
   return createPortal(
     <AnimatePresence>
       {asset && (
@@ -1410,78 +1449,102 @@ export const QuickLookOverlay: React.FC = () => {
           initial={{ opacity: 0 }}
           animate={{ opacity: 1, transition: WIN_TRANSITION_FAST }}
           exit={{ opacity: 0, transition: WIN_TRANSITION_EXIT }}
-          className="fixed inset-0 z-[130] flex overflow-hidden"
+          className="fixed inset-0 z-[130] flex flex-col overflow-hidden"
         >
-          {/* Left Hero Ambient Stage (Smoke scrim + subtle radial ambient tint, pure composited layer) */}
-          <div
-            onClick={closeQuickLook}
-            style={{
-              backgroundColor:
-                previewMode === 'cinema'
-                  ? 'rgba(6, 7, 10, 0.94)'
-                  : isDark
-                    ? 'rgba(10, 11, 14, 0.86)'
-                    : 'rgba(18, 20, 24, 0.78)',
-              ...computeAmbientTintStyle(asset.dominantColors[0]?.hex, true, 'quicklook'),
+          {/* Full-Width 40px Native Windows Titlebar (draggable, double-click maximize, Win11 caption controls) */}
+          <header
+            ref={titlebarRef}
+            data-testid="quicklook-titlebar"
+            data-tauri-drag-region
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => {
+              if (
+                (e.target as HTMLElement).closest(
+                  'button, input, [data-tauri-drag-region="false"]',
+                )
+              ) {
+                return;
+              }
+              void toggleWindowMaximizeWithSync();
             }}
-            className="win-smoke-scrim relative flex-1 min-w-0 h-full flex flex-col"
+            className="h-[40px] shrink-0 flex items-center justify-between gap-2 pl-2 pr-0 bg-[var(--win-workspace-top)] border-b border-[var(--win-stroke-divider)] text-[var(--text-primary)] select-none z-20"
           >
-            {/* Top Minimal Header Bar */}
-            <header
-              onClick={(e) => e.stopPropagation()}
-              className={[
-                'shrink-0 flex items-center justify-between gap-3 z-20',
-                previewMode === 'cinema' ? 'px-5 pt-2.5 pb-1' : 'px-5 pt-3 pb-1.5',
-              ].join(' ')}
+            {/* Left: Back to Gallery + Draggable Asset Context */}
+            <div
+              data-tauri-drag-region
+              className="flex-1 min-w-0 h-full flex items-center gap-2 pr-2"
             >
-              <div className="flex items-center gap-2.5 min-w-0">
+              <Tooltip content="返回画廊" shortcut="Space / Esc" side="bottom">
+                <button
+                  type="button"
+                  data-testid="quicklook-close-btn"
+                  data-tauri-drag-region="false"
+                  aria-label="关闭快速预览"
+                  onClick={closeQuickLook}
+                  className="charkle-pressable h-[28px] px-2 rounded-[var(--win-radius-control)] inline-flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
+                >
+                  <ArrowLeft16Regular className="w-3.5 h-3.5 shrink-0" />
+                  <span>返回</span>
+                </button>
+              </Tooltip>
+
+              <span
+                aria-hidden="true"
+                data-tauri-drag-region
+                className="w-px h-3.5 bg-[var(--win-stroke-divider)] shrink-0"
+              />
+
+              <div
+                data-tauri-drag-region
+                className="flex items-center gap-2 min-w-0 flex-1 h-full"
+              >
                 {asset.richMetadata?.socialPost?.platform === 'xiaohongshu' && (
-                  <span className="px-2 py-0.5 rounded-[var(--win-radius-control)] bg-[#FF2442] text-white text-[10.5px] font-semibold shrink-0">
+                  <span
+                    data-tauri-drag-region
+                    className="px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[#FF2442] text-white text-[10.5px] font-semibold shrink-0 leading-none"
+                  >
                     小红书
                   </span>
                 )}
                 {asset.richMetadata?.socialPost?.platform === 'douyin' && (
-                  <span className="px-2 py-0.5 rounded-[var(--win-radius-control)] bg-[#161823] border border-white/18 text-white text-[10.5px] font-semibold shrink-0">
+                  <span
+                    data-tauri-drag-region
+                    className="px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[#161823] border border-white/18 text-white text-[10.5px] font-semibold shrink-0 leading-none"
+                  >
                     抖音
                   </span>
                 )}
-                <h2 className="text-[14px] font-semibold text-white/95 truncate">{asset.title}</h2>
-                <span className="text-[11.5px] charkle-mono text-white/62 charkle-tabular shrink-0">
+                <h2
+                  data-tauri-drag-region
+                  title={asset.title}
+                  className="text-[13px] font-semibold text-[var(--text-primary)] truncate min-w-0"
+                >
+                  {asset.title}
+                </h2>
+                <span
+                  data-tauri-drag-region
+                  className="text-[11.5px] charkle-mono text-[var(--text-tertiary)] charkle-tabular shrink-0 max-w-[280px] truncate"
+                >
                   {hasAssetPixelDimensions(asset)
                     ? `${asset.pixelWidth} × ${asset.pixelHeight} · `
                     : ''}
-                  {asset.richMetadata?.socialPost?.platform === 'xiaohongshu'
-                    ? '小红书笔记'
-                    : asset.richMetadata?.socialPost?.platform === 'douyin'
-                      ? '抖音作品'
-                      : asset.richMetadata?.socialPost?.platform === 'bilibili'
-                        ? 'Bilibili'
-                        : asset.richMetadata?.socialPost?.platform === 'youtube'
-                          ? 'YouTube'
-                          : asset.richMetadata?.socialPost?.platform === 'pixiv'
-                            ? 'Pixiv'
-                            : asset.richMetadata?.socialPost?.platform === 'x'
-                              ? 'X'
-                              : asset.richMetadata?.socialPost?.platform === 'threads'
-                                ? 'Threads'
-                                : asset.richMetadata?.socialPost?.platform === 'bluesky'
-                                  ? 'Bluesky'
-                                  : asset.richMetadata?.socialPost?.platform === 'instagram'
-                                    ? 'Instagram'
-                                    : asset.richMetadata?.githubRepo
-                                      ? 'GitHub 仓库'
-                                      : asset.mediaKind === 'document'
-                                        ? documentFormatLabel(asset) || mediaKindLabel(asset.mediaKind)
-                                        : mediaKindLabel(asset.mediaKind)}
+                  {assetKindLabel}
                   {canStep ? ` · ${activeIndex + 1} / ${assets.length}` : ''}
                 </span>
+                <div data-tauri-drag-region className="flex-1 min-w-[24px] h-full" />
               </div>
+            </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
+            {/* Right: Cinema Indicator + Inspector Toggle + Native Win11 Caption Controls */}
+            <div data-tauri-drag-region="false" className="flex items-center h-full shrink-0">
+              <div
+                data-tauri-drag-region="false"
+                className="flex items-center gap-1 pr-1.5 shrink-0"
+              >
                 {previewMode === 'cinema' && (
                   <span
                     data-testid="quicklook-cinema-badge"
-                    className="win-acrylic-dark h-8 px-2.5 rounded-[var(--win-radius-control)] inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-white/90 select-none"
+                    className="h-[24px] px-2 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] border border-[var(--win-stroke-control)] inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--accent)] select-none"
                   >
                     <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />
                     <span>影院模式</span>
@@ -1495,53 +1558,82 @@ export const QuickLookOverlay: React.FC = () => {
                       : '展开右侧详情栏，占满左侧预览'
                   }
                   shortcut="Ctrl+I"
+                  side="bottom"
                 >
                   <button
                     type="button"
                     data-testid="quicklook-toggle-inspector-btn"
+                    data-tauri-drag-region="false"
+                    aria-pressed={effectiveInspectorOpen}
                     onClick={handleToggleQuickLookHideBar}
                     aria-label={effectiveInspectorOpen ? '隐藏右侧详情栏' : '显示右侧详情栏'}
                     className={[
-                      'charkle-pressable win-acrylic-dark w-8 h-8 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
+                      'charkle-pressable h-[30px] w-[30px] shrink-0 inline-flex items-center justify-center rounded-[var(--win-radius-control)] cursor-pointer',
+                      'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]',
                       effectiveInspectorOpen
-                        ? 'text-[var(--accent)]'
-                        : 'text-white/85 hover:text-white',
+                        ? 'text-[var(--accent)] bg-[var(--win-subtle-active)]'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)]',
                     ].join(' ')}
                   >
                     {effectiveInspectorOpen ? (
-                      <PanelRight16Filled className="w-4 h-4" />
+                      <PanelRight20Filled className="w-4 h-4" />
                     ) : (
-                      <PanelRight16Regular className="w-4 h-4" />
+                      <PanelRight20Regular className="w-4 h-4" />
                     )}
                   </button>
                 </Tooltip>
-
-                <Tooltip content="关闭预览" shortcut="Space / Esc">
-                  <button
-                    type="button"
-                    aria-label="关闭快速预览"
-                    onClick={closeQuickLook}
-                    className="charkle-pressable win-acrylic-dark w-8 h-8 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/85 hover:text-white cursor-pointer"
-                  >
-                    <Dismiss16Regular className="w-4 h-4" />
-                  </button>
-                </Tooltip>
               </div>
-            </header>
 
-            {/* Center Media Stage with Shared-Element FLIP Connected Animation */}
+              <span
+                aria-hidden="true"
+                className="w-px h-3.5 bg-[var(--win-stroke-divider)] mr-0.5 shrink-0"
+              />
+
+              <WindowCaptionControls
+                observeRef={titlebarRef}
+                syncKey={`${effectiveInspectorOpen}:${effectiveInspectorWidth}`}
+                testIdPrefix="quicklook-window"
+              />
+            </div>
+          </header>
+
+          {/* Body Split Below 40px Windows Titlebar: Hero Ambient Media Stage + Synchronized Right Inspector */}
+          <div className="flex-1 min-h-0 flex overflow-hidden">
+            {/* Left Hero Ambient Stage (Smoke scrim + subtle radial ambient tint, pure composited layer) */}
             <div
-              className={[
-                'relative flex-1 min-h-0 flex items-center justify-center overflow-hidden',
-                previewMode === 'cinema'
-                  ? canStep
-                    ? 'px-12 py-1'
-                    : 'px-3 py-1'
-                  : canStep
-                    ? 'px-12 py-1'
-                    : 'px-4 py-1',
-              ].join(' ')}
+              onClick={closeQuickLook}
+              style={{
+                backgroundColor:
+                  previewMode === 'cinema'
+                    ? 'rgba(6, 7, 10, 0.94)'
+                    : isDark
+                      ? 'rgba(10, 11, 14, 0.86)'
+                      : 'rgba(18, 20, 24, 0.78)',
+                ...computeAmbientTintStyle(asset.dominantColors[0]?.hex, true, 'quicklook'),
+              }}
+              className="win-smoke-scrim relative flex-1 min-w-0 h-full flex flex-col"
             >
+              {/* Center Media Stage with Shared-Element FLIP Connected Animation */}
+              <div
+                className={[
+                  'relative flex-1 min-h-0 flex items-center justify-center overflow-hidden',
+                  previewMode === 'cinema'
+                    ? canStep
+                      ? hasBottomHud
+                        ? 'px-12 pt-2.5 pb-1'
+                        : 'px-12 py-3'
+                      : hasBottomHud
+                        ? 'px-4 pt-2.5 pb-1'
+                        : 'px-4 py-3'
+                    : canStep
+                      ? hasBottomHud
+                        ? 'px-12 pt-3 pb-1'
+                        : 'px-12 py-3.5'
+                      : hasBottomHud
+                        ? 'px-5 pt-3 pb-1'
+                        : 'px-5 py-3.5',
+                ].join(' ')}
+              >
               <m.div
                 data-testid="quicklook-flip-stage"
                 variants={stageVariants}
@@ -1589,9 +1681,7 @@ export const QuickLookOverlay: React.FC = () => {
             {/* Floating Fluent 2 Dark Acrylic Bottom HUD:
                 - When Right Inspector is open: ONLY stage media viewing controls (hidden completely if none apply)
                 - In Cinema Mode (!effectiveInspectorOpen): supplements minimal high-frequency actions (Stars + Moodboard + ···) */}
-            {(supportsVisualTransform ||
-              (asset.mediaKind === 'video' && !asset.richMetadata?.socialPost) ||
-              !effectiveInspectorOpen) && (
+            {hasBottomHud && (
               <div
                 onClick={(e) => e.stopPropagation()}
                 data-testid="quicklook-bottom-hud"
@@ -2067,6 +2157,7 @@ export const QuickLookOverlay: React.FC = () => {
                 onRequestCloseQuickLook={closeQuickLook}
               />
             </div>
+          </div>
           </div>
 
           {/* Permanent Delete Confirm Dialog at z-[180] (above Quick Look z-[130]) */}

@@ -37,6 +37,8 @@ async function loadTokensCss(): Promise<string> {
 }
 import {
   DEFAULT_INSPECTOR_CARD_ORDER,
+  DEFAULT_INSPECTOR_EXPANDED_GROUPS,
+  DEFAULT_INSPECTOR_GROUP_ORDER,
   normalizeMoodboardDocument,
   useCoordinatorStore,
   useLibraryStore,
@@ -62,6 +64,8 @@ function resetAllStores() {
     inspectorOpen: true,
     inspectorTab: 'info',
     inspectorCardOrder: [...DEFAULT_INSPECTOR_CARD_ORDER],
+    inspectorGroupOrder: [...DEFAULT_INSPECTOR_GROUP_ORDER],
+    inspectorExpandedGroups: [...DEFAULT_INSPECTOR_EXPANDED_GROUPS],
     visualFilterBarOpen: false,
     layoutMode: 'verticalMasonry',
     cardScale: 236,
@@ -265,19 +269,20 @@ describe('Full macOS Parity Regressions (Inspector, Onboarding, Gallery Glass, M
     const asset = makeAsset({});
     render(<InspectorView pinnedAsset={asset} />);
 
-    // Right-click "色板与标签" header and move to top
-    const colorsCard = document.querySelector('[data-inspector-card="colorsAndTags"]')!;
-    const header = colorsCard.firstElementChild as HTMLElement;
-    fireEvent.contextMenu(header, { clientX: 120, clientY: 160 });
+    // Right-click "色板与标签" major category header and move to top
+    const colorsHeader = document.querySelector('[data-inspector-group-header="colorsAndTags"]')!;
+    fireEvent.contextMenu(colorsHeader, { clientX: 120, clientY: 160 });
 
     const topBtn = await screen.findByRole('button', { name: /移到最顶部/ });
     fireEvent.click(topBtn);
 
-    expect(useCoordinatorStore.getState().inspectorCardOrder[0]).toBe('colorsAndTags');
+    expect(useCoordinatorStore.getState().inspectorGroupOrder[0]).toBe('colorsAndTags');
 
-    const resetBtn = await screen.findByRole('button', { name: /恢复信息栏默认排序/ });
+    const resetBtn = await screen.findByRole('button', { name: /恢复分类默认排序/ });
     fireEvent.click(resetBtn);
-    expect(useCoordinatorStore.getState().inspectorCardOrder).toEqual(DEFAULT_INSPECTOR_CARD_ORDER);
+    expect(useCoordinatorStore.getState().inspectorGroupOrder).toEqual(
+      DEFAULT_INSPECTOR_GROUP_ORDER,
+    );
   });
 
   // -------------------------------------------------------------------------

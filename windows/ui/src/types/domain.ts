@@ -1278,6 +1278,8 @@ export type BackdropKind = 'mica' | 'solidFallback';
 
 export type AccentSource = 'studio' | 'windows';
 
+export type WorkspaceTintSource = 'backdrop' | 'neutral';
+
 export interface WindowSurfaceState {
   buildNumber: number;
   backdrop: BackdropKind;
@@ -1286,6 +1288,7 @@ export interface WindowSurfaceState {
   animationsEnabled: boolean;
   snapLayoutsSupported: boolean;
   systemAccentHex?: string | null;
+  desktopBackdropHex?: string | null;
 }
 
 export interface ClientRect {

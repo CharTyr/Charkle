@@ -34,32 +34,17 @@ impl MediaArtwork {
     }
 
     /// Renders a clean neutral editorial poster card for text/document/audio/bookmark assets.
-    pub fn card(_title: &str, _label: &str, text: &str, waveform: &[f32]) -> DynamicImage {
-        let (w, h) = if !waveform.is_empty() {
-            (800, 516) // 1.55 audio aspect ratio
-        } else {
-            (800, 640)
-        };
-        let mut img = RgbaImage::from_pixel(w, h, Rgba([246, 246, 245, 255]));
-        fill_rect(&mut img, 28, 28, w - 56, h - 56, Rgba([255, 255, 255, 255]));
-        draw_rect_outline(
-            &mut img,
-            28,
-            28,
-            w - 56,
-            h - 56,
-            2,
-            Rgba([229, 229, 226, 255]),
-        );
-
-        // Header accent pill
-        fill_rect(&mut img, 64, 68, 132, 28, Rgba([237, 237, 233, 255]));
-        fill_rect(&mut img, 64, 120, 420, 20, Rgba([24, 25, 28, 255]));
-
+    pub fn card(title: &str, label: &str, text: &str, waveform: &[f32]) -> DynamicImage {
         if !waveform.is_empty() {
+            let (w, h) = (800u32, 516u32);
+            let mut img = RgbaImage::from_pixel(w, h, Rgba([26, 28, 34, 255]));
+            draw_rect_outline(&mut img, 0, 0, w, h, 2, Rgba([58, 63, 75, 255]));
+            fill_rect(&mut img, 52, 56, 132, 24, Rgba([44, 48, 58, 255]));
+            fill_rect(&mut img, 52, 102, 420, 18, Rgba([232, 236, 244, 255]));
+
             let bars = waveform.len().min(48);
-            let area_x = 64u32;
-            let area_w = w - 128;
+            let area_x = 52u32;
+            let area_w = w - 104;
             let mid_y = 310u32;
             let max_half_h = 115.0_f32;
             let slot = (area_w as f32) / (bars.max(1) as f32);
@@ -71,31 +56,206 @@ impl MediaArtwork {
                 let by = mid_y.saturating_sub(half_h);
                 let bh = (half_h * 2).max(6);
                 let color = if idx < bars / 3 {
-                    Rgba([42, 96, 224, 255])
+                    Rgba([91, 141, 239, 255])
                 } else {
-                    Rgba([92, 96, 105, 255])
+                    Rgba([148, 163, 184, 255])
                 };
                 fill_rect(&mut img, bx, by, bar_w, bh, color);
             }
+            return DynamicImage::ImageRgba8(img);
+        }
+        Self::document_card(title, label, text)
+    }
+
+    /// Renders a dark-safe, high-readability editorial document poster card (`800×952`)
+    /// showing the document format header, title, and main extracted paragraphs with a crisp
+    /// readable border and zero outer white margins.
+    pub fn document_card(title: &str, format_label: &str, excerpt: &str) -> DynamicImage {
+        const W: u32 = 800;
+        const H: u32 = 952;
+
+        let clean_fmt = {
+            let trimmed = format_label.trim().to_ascii_uppercase();
+            if trimmed.is_empty() {
+                "DOC".to_string()
+            } else {
+                truncate_chars(&trimmed, 8)
+            }
+        };
+        let accent_hex = match clean_fmt.as_str() {
+            "DOCX" | "DOCM" | "DOC" | "ODT" | "WPS" | "RTF" => "#4F86F7",
+            "XLSX" | "XLSM" | "XLS" | "XLSB" | "ODS" | "ET" | "CSV" | "TSV" => "#2EAD6B",
+            "PPTX" | "PPTM" | "PPSX" | "PPT" | "PPS" | "ODP" | "DPS" => "#E08A3C",
+            "PDF" => "#E05A50",
+            _ => "#7C8AA5",
+        };
+        let is_word = matches!(
+            clean_fmt.as_str(),
+            "DOCX" | "DOCM" | "DOC" | "ODT" | "WPS" | "RTF"
+        );
+        let display_title = {
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                "未命名文档"
+            } else {
+                trimmed
+            }
+        };
+
+        let title_lines = wrap_cjk_aware_ellipsis(display_title, 28, 2);
+        let clean_excerpt = excerpt.trim();
+        let body_lines: Vec<String> = if clean_excerpt.is_empty() {
+            Vec::new()
         } else {
-            // Minimalist typographic placeholder lines reflecting excerpt density
-            let line_count = text.lines().count().clamp(4, 9);
-            for i in 0..line_count {
-                let y = 176 + (i as u32) * 38;
-                let lw = if i % 3 == 2 {
-                    460
-                } else {
-                    640 - ((i as u32 * 37) % 140)
-                };
-                let tone = if i == 0 {
-                    Rgba([92, 96, 105, 255])
-                } else {
-                    Rgba([214, 216, 220, 255])
-                };
-                fill_rect(&mut img, 64, y, lw, 14, tone);
+            // Skip repeating the exact title if paragraph 1 matches the document title.
+            let mut filtered_paragraphs = Vec::new();
+            let mut skipped_title = false;
+            for line in clean_excerpt.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if !skipped_title && t.eq_ignore_ascii_case(display_title) {
+                    skipped_title = true;
+                    continue;
+                }
+                skipped_title = true;
+                filtered_paragraphs.push(t);
+            }
+            let joined = filtered_paragraphs.join("\n");
+            if joined.is_empty() {
+                wrap_cjk_aware_ellipsis(clean_excerpt, 44, 12)
+            } else {
+                wrap_cjk_aware_ellipsis(&joined, 44, 12)
+            }
+        };
+
+        let mut svg = String::with_capacity(4096);
+        svg.push_str(&format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">
+  <rect x="0" y="0" width="{W}" height="{H}" fill="#1E2128"/>
+  <rect x="0" y="0" width="{W}" height="8" fill="{accent_hex}"/>
+  <rect x="1.5" y="1.5" width="797" height="949" fill="none" stroke="#454C5C" stroke-width="3"/>
+"##
+        ));
+
+        // Compact Word `W` emblem or document badge + format pill header
+        if is_word {
+            svg.push_str(&format!(
+                r##"  <rect x="44" y="42" width="46" height="46" rx="10" ry="10" fill="{accent_hex}"/>
+  <text x="67" y="73" text-anchor="middle" font-family="Segoe UI, Microsoft YaHei UI, sans-serif" font-size="26" font-weight="700" fill="#FFFFFF">W</text>
+"##
+            ));
+        } else {
+            svg.push_str(&format!(
+                r##"  <rect x="44" y="42" width="46" height="46" rx="10" ry="10" fill="{accent_hex}" fill-opacity="0.22" stroke="{accent_hex}" stroke-opacity="0.55" stroke-width="2"/>
+  <rect x="55" y="57" width="24" height="3.5" rx="1.75" fill="{accent_hex}"/>
+  <rect x="55" y="66" width="18" height="3.5" rx="1.75" fill="{accent_hex}"/>
+  <rect x="55" y="75" width="21" height="3.5" rx="1.75" fill="{accent_hex}"/>
+"##
+            ));
+        }
+
+        let badge_w = ((clean_fmt.chars().count() as u32) * 15 + 34).clamp(78, 152);
+        let badge_x = W - 44 - badge_w;
+        svg.push_str(&format!(
+            r##"  <rect x="{badge_x}" y="47" width="{badge_w}" height="36" rx="8" ry="8" fill="#2A2F3A" stroke="#4B5366" stroke-width="1.5"/>
+  <text x="{}" y="71" text-anchor="middle" font-family="Consolas, Segoe UI, sans-serif" font-size="18" font-weight="700" fill="#E5E9F0">{}</text>
+"##,
+            badge_x + badge_w / 2,
+            escape_svg_xml(&clean_fmt)
+        ));
+
+        let mut cursor_y = 148u32;
+        for line in &title_lines {
+            svg.push_str(&format!(
+                r##"  <text x="44" y="{cursor_y}" font-family="Microsoft YaHei UI, Segoe UI, sans-serif" font-size="36" font-weight="700" fill="#F4F6FA">{}</text>
+"##,
+                escape_svg_xml(line)
+            ));
+            cursor_y += 48;
+        }
+
+        let divider_y = cursor_y.saturating_sub(14);
+        svg.push_str(&format!(
+            r##"  <rect x="44" y="{divider_y}" width="712" height="2" fill="#323745"/>
+"##
+        ));
+
+        let mut body_y = divider_y + 44;
+        if body_lines.is_empty() {
+            let widths = [640u32, 580, 610, 480, 540, 390];
+            for (idx, lw) in widths.iter().enumerate() {
+                let y = body_y + (idx as u32) * 42;
+                let fill = if idx == 0 { "#4A5264" } else { "#313644" };
+                svg.push_str(&format!(
+                    r##"  <rect x="44" y="{y}" width="{lw}" height="14" rx="7" ry="7" fill="{fill}"/>
+"##
+                ));
+            }
+        } else {
+            for line in &body_lines {
+                if body_y > H - 56 {
+                    break;
+                }
+                svg.push_str(&format!(
+                    r##"  <text x="44" y="{body_y}" font-family="Microsoft YaHei UI, Segoe UI, sans-serif" font-size="25" font-weight="400" fill="#C9D0DC">{}</text>
+"##,
+                    escape_svg_xml(line)
+                ));
+                body_y += 44;
             }
         }
-        DynamicImage::ImageRgba8(img)
+        svg.push_str("</svg>");
+
+        Self::render_svg_with_fonts(svg.as_bytes(), H).unwrap_or_else(|| {
+            let mut fb = RgbaImage::from_pixel(W, H, Rgba([30, 33, 40, 255]));
+            let accent = parse_hex_rgb(accent_hex).unwrap_or([79, 134, 247]);
+            fill_rect(
+                &mut fb,
+                0,
+                0,
+                W,
+                8,
+                Rgba([accent[0], accent[1], accent[2], 255]),
+            );
+            draw_rect_outline(&mut fb, 0, 0, W, H, 3, Rgba([69, 76, 92, 255]));
+            DynamicImage::ImageRgba8(fb)
+        })
+    }
+
+    /// Renders a clean dark-safe studio card (`800×800`) for design files lacking a shell preview.
+    pub fn design_file_card(title: &str, format_label: &str) -> DynamicImage {
+        const W: u32 = 800;
+        const H: u32 = 800;
+        let clean_fmt = {
+            let trimmed = format_label.trim().to_ascii_uppercase();
+            if trimmed.is_empty() {
+                "DESIGN".to_string()
+            } else {
+                truncate_chars(&trimmed, 8)
+            }
+        };
+        let display_title = truncate_chars(title.trim(), 26);
+        let badge_w = ((clean_fmt.chars().count() as u32) * 26 + 64).clamp(140, 280);
+        let badge_x = (W - badge_w) / 2;
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">
+  <rect x="0" y="0" width="{W}" height="{H}" fill="#1E2026"/>
+  <rect x="1.5" y="1.5" width="797" height="797" fill="none" stroke="#454C5C" stroke-width="3"/>
+  <rect x="44" y="44" width="712" height="712" rx="18" ry="18" fill="none" stroke="#363B48" stroke-width="2" stroke-dasharray="10 10"/>
+  <rect x="{badge_x}" y="324" width="{badge_w}" height="74" rx="14" ry="14" fill="#2A60E0"/>
+  <text x="400" y="373" text-anchor="middle" font-family="Consolas, Segoe UI, sans-serif" font-size="34" font-weight="700" fill="#FFFFFF">{}</text>
+  <text x="400" y="458" text-anchor="middle" font-family="Microsoft YaHei UI, Segoe UI, sans-serif" font-size="24" font-weight="500" fill="#CBD2DF">{}</text>
+</svg>"##,
+            escape_svg_xml(&clean_fmt),
+            escape_svg_xml(&display_title)
+        );
+        Self::render_svg_with_fonts(svg.as_bytes(), W).unwrap_or_else(|| {
+            let mut fb = RgbaImage::from_pixel(W, H, Rgba([30, 32, 38, 255]));
+            draw_rect_outline(&mut fb, 0, 0, W, H, 3, Rgba([69, 76, 92, 255]));
+            DynamicImage::ImageRgba8(fb)
+        })
     }
 
     /// Renders a crisp light editorial poster card for a social post (800×920 with cover or 800×620 text-only).
@@ -1108,6 +1268,16 @@ impl MediaArtwork {
         image.resize(dst_w, dst_h, image::imageops::FilterType::Lanczos3)
     }
 
+    /// Returns `true` when `image` has an alpha channel with at least one visibly translucent or
+    /// transparent pixel (`alpha < 250`), so display thumbnails can preserve alpha without baking
+    /// bright white margins in dark mode.
+    pub fn has_transparency(image: &DynamicImage) -> bool {
+        if !image.color().has_alpha() {
+            return false;
+        }
+        image.to_rgba8().pixels().any(|px| px.0[3] < 250)
+    }
+
     /// Encodes `image` to RGB JPEG bytes (`quality`: 1..=100, compositing transparency on neutral light ground).
     pub fn encode_jpeg(image: &DynamicImage, quality: u8) -> CoreResult<Vec<u8>> {
         let rgba = image.to_rgba8();
@@ -1661,5 +1831,35 @@ mod tests {
 
         let text_only = MediaArtwork::social_post_card_with_avatar(&meta, None, None);
         assert_eq!((text_only.width(), text_only.height()), (800, 620));
+    }
+
+    #[test]
+    fn document_card_has_dark_surface_with_readable_border_and_detects_transparency() {
+        let card = MediaArtwork::document_card(
+            "风扇控制系统",
+            "DOCX",
+            "风扇控制 & 温度\n根据传感器回传曲线自动调节占空比。",
+        );
+        assert_eq!((card.width(), card.height()), (800, 952));
+        let rgba = card.to_rgba8();
+        // Top accent bar uses Word cobalt blue (not white)
+        let top_accent = rgba.get_pixel(400, 4).0;
+        assert!(top_accent[2] > top_accent[0] && top_accent[2] > 180);
+        // Card surface is calm dark slate (no glaring #FFFFFF / #F6F6F6)
+        let surface = rgba.get_pixel(700, 900).0;
+        assert!(surface[0] < 60 && surface[1] < 60 && surface[2] < 70);
+        // Perimeter border is brighter than surface for dark-mode readability
+        let border = rgba.get_pixel(1, 500).0;
+        assert!(border[0] > surface[0] + 15);
+
+        let opaque =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(16, 16, Rgba([40, 80, 120, 255])));
+        assert!(!MediaArtwork::has_transparency(&opaque));
+
+        let mut semi = RgbaImage::from_pixel(16, 16, Rgba([40, 80, 120, 255]));
+        semi.put_pixel(0, 0, Rgba([40, 80, 120, 0]));
+        assert!(MediaArtwork::has_transparency(&DynamicImage::ImageRgba8(
+            semi
+        )));
     }
 }

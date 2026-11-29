@@ -210,7 +210,7 @@ export const PinterestWorkspace: React.FC = () => {
   return (
     <div
       data-testid="pinterest-workspace"
-      className="relative flex-1 min-w-0 min-h-0 h-full overflow-hidden bg-[var(--bg-gallery)]"
+      className="charkle-canvas-surface relative flex-1 min-w-0 min-h-0 h-full overflow-hidden"
     >
       {/* Full-bleed 2D Infinite Spatial Canvas */}
       <PinterestInfiniteCanvas

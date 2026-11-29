@@ -128,6 +128,7 @@ pub struct LiveCharkleEngine {
     dedup_cache: std::sync::Mutex<Option<HashMap<Uuid, CachedDedupFingerprintEntry>>>,
     closed_set_funnel_cache:
         std::sync::Mutex<Option<(Arc<ClosedSetTagFunnel>, std::time::Instant)>>,
+    alpha_thumb_checked: std::sync::Mutex<HashSet<Uuid>>,
 }
 
 impl LiveCharkleEngine {
@@ -190,6 +191,7 @@ impl LiveCharkleEngine {
             events,
             dedup_cache: std::sync::Mutex::new(None),
             closed_set_funnel_cache: std::sync::Mutex::new(None),
+            alpha_thumb_checked: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -3682,6 +3684,49 @@ impl LiveCharkleEngine {
         self.media
             .thumbnail_url(asset_id, tier)
             .or_else(|| self.media.thumbnail_url(asset_id, ThumbnailTier::Grid520))
+    }
+
+    /// Resolves the best local display thumbnail path for the desktop UI protocol, preferring
+    /// alpha-preserving `.png` sidecars (and lazily generating them once for already-imported
+    /// transparent local images/SVGs) so dark mode never displays baked white margins.
+    pub fn cached_display_thumbnail_path(
+        &self,
+        asset_id: Uuid,
+        tier: ThumbnailTier,
+    ) -> Option<PathBuf> {
+        let requested_alpha = self.media.alpha_thumbnail_path(asset_id, tier);
+        if requested_alpha.is_file() {
+            return Some(requested_alpha);
+        }
+        if tier == ThumbnailTier::Preview1400 && self.media.thumbnail_url(asset_id, tier).is_none()
+        {
+            let grid_alpha = self
+                .media
+                .alpha_thumbnail_path(asset_id, ThumbnailTier::Grid520);
+            if grid_alpha.is_file() {
+                return Some(grid_alpha);
+            }
+        }
+        let should_probe = {
+            let mut guard = self
+                .alpha_thumb_checked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert(asset_id)
+        };
+        if should_probe {
+            if let Ok(Some(asset)) = self.db.asset(asset_id) {
+                if let Some(alpha_path) = self.media.ensure_alpha_thumbnail(&asset, tier) {
+                    return Some(alpha_path);
+                }
+            }
+        }
+        self.media
+            .display_thumbnail_url(asset_id, tier)
+            .or_else(|| {
+                self.media
+                    .display_thumbnail_url(asset_id, ThumbnailTier::Grid520)
+            })
     }
 
     pub fn cached_clip_thumbnail_path(&self, asset_id: Uuid, clip_id: Uuid) -> Option<PathBuf> {

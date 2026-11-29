@@ -142,9 +142,108 @@ impl MediaPipeline {
         dir.join(format!("{}.jpg", format_swift_uuid(&id)))
     }
 
+    /// Sidecar alpha-preserving PNG thumbnail path written alongside `.jpg` when a source image
+    /// or design file contains real transparency, preventing baked white borders in dark mode
+    /// while preserving `.jpg` compatibility for cross-platform sync.
+    pub fn alpha_thumbnail_path(&self, id: Uuid, tier: ThumbnailTier) -> PathBuf {
+        let dir = match tier {
+            ThumbnailTier::Grid520 => &self.thumbnails,
+            ThumbnailTier::Preview1400 => &self.previews,
+        };
+        dir.join(format!("{}.png", format_swift_uuid(&id)))
+    }
+
     pub fn thumbnail_url(&self, id: Uuid, tier: ThumbnailTier) -> Option<PathBuf> {
         let path = self.thumbnail_path(id, tier);
         path.is_file().then_some(path)
+    }
+
+    /// Returns the preferred local display thumbnail path (`.png` when alpha-preserved, else `.jpg`).
+    pub fn display_thumbnail_url(&self, id: Uuid, tier: ThumbnailTier) -> Option<PathBuf> {
+        let alpha_path = self.alpha_thumbnail_path(id, tier);
+        if alpha_path.is_file() {
+            return Some(alpha_path);
+        }
+        self.thumbnail_url(id, tier)
+    }
+
+    /// Returns `true` if `file_name` has an extension capable of carrying alpha transparency.
+    pub fn may_have_alpha_extension(file_name: &str) -> bool {
+        let ext = Path::new(file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        matches!(
+            ext.as_str(),
+            "png" | "svg" | "webp" | "gif" | "apng" | "ico" | "tif" | "tiff"
+        )
+    }
+
+    /// Lazily generates alpha-preserving `.png` thumbnails for an already-imported local asset
+    /// when its original carries real transparency, recovering dark-mode alpha without re-import.
+    pub fn ensure_alpha_thumbnail(
+        &self,
+        asset: &AssetRecord,
+        tier: ThumbnailTier,
+    ) -> Option<PathBuf> {
+        let existing_png = self.alpha_thumbnail_path(asset.id, tier);
+        if existing_png.is_file() {
+            return Some(existing_png);
+        }
+        if !matches!(
+            asset.media_kind,
+            MediaKind::Image | MediaKind::AnimatedImage | MediaKind::DesignFile
+        ) || !Self::may_have_alpha_extension(&asset.file_name)
+        {
+            return None;
+        }
+        let original = self.cached_original(asset)?;
+        const MAX_LAZY_ALPHA_BYTES: u64 = 20 * 1024 * 1024;
+        if fs::metadata(&original).ok()?.len() > MAX_LAZY_ALPHA_BYTES {
+            return None;
+        }
+        let raw_bytes = fs::read(&original).ok()?;
+        let ext = Path::new(&asset.file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let decoded = if ext == "svg" {
+            MediaArtwork::render_svg(&raw_bytes, 1400)?
+        } else {
+            image::load_from_memory(&raw_bytes).ok()?
+        };
+        if !MediaArtwork::has_transparency(&decoded) {
+            return None;
+        }
+        let grid_max_side = ThumbnailTier::Grid520.max_side();
+        let grid = MediaArtwork::resize(&decoded, grid_max_side);
+        if MediaArtwork::has_transparency(&grid) {
+            if let Ok(grid_png) = MediaArtwork::encode_png(&grid) {
+                let _ = write_atomic(
+                    &self.alpha_thumbnail_path(asset.id, ThumbnailTier::Grid520),
+                    &grid_png,
+                );
+            }
+        }
+        if decoded.width().max(decoded.height()) > grid_max_side {
+            let preview = MediaArtwork::resize(&decoded, ThumbnailTier::Preview1400.max_side());
+            if MediaArtwork::has_transparency(&preview) {
+                if let Ok(preview_png) = MediaArtwork::encode_png(&preview) {
+                    let _ = write_atomic(
+                        &self.alpha_thumbnail_path(asset.id, ThumbnailTier::Preview1400),
+                        &preview_png,
+                    );
+                }
+            }
+        }
+        let requested = self.alpha_thumbnail_path(asset.id, tier);
+        if requested.is_file() {
+            return Some(requested);
+        }
+        let grid_fallback = self.alpha_thumbnail_path(asset.id, ThumbnailTier::Grid520);
+        grid_fallback.is_file().then_some(grid_fallback)
     }
 
     pub fn clip_thumbnail_dir(&self, asset_id: Uuid) -> PathBuf {
@@ -270,8 +369,10 @@ impl MediaPipeline {
         if let Some(p) = self.cached_original(asset) {
             let _ = fs::remove_file(p);
         }
-        let _ = fs::remove_file(self.thumbnail_path(asset.id, ThumbnailTier::Grid520));
-        let _ = fs::remove_file(self.thumbnail_path(asset.id, ThumbnailTier::Preview1400));
+        for tier in [ThumbnailTier::Grid520, ThumbnailTier::Preview1400] {
+            let _ = fs::remove_file(self.thumbnail_path(asset.id, tier));
+            let _ = fs::remove_file(self.alpha_thumbnail_path(asset.id, tier));
+        }
         let _ = self.remove_all_clip_thumbnails(asset.id);
     }
 
@@ -287,6 +388,9 @@ impl MediaPipeline {
         for &id in ids {
             for tier in [ThumbnailTier::Grid520, ThumbnailTier::Preview1400] {
                 if let Err(err) = remove_if_present(&self.thumbnail_path(id, tier)) {
+                    first_err.get_or_insert(err);
+                }
+                if let Err(err) = remove_if_present(&self.alpha_thumbnail_path(id, tier)) {
                     first_err.get_or_insert(err);
                 }
             }
@@ -322,15 +426,19 @@ impl MediaPipeline {
         }
         for &id in ids {
             for tier in [ThumbnailTier::Grid520, ThumbnailTier::Preview1400] {
-                let path = self.thumbnail_path(id, tier);
-                if let Err(err) = remove_if_present(&path) {
-                    tracing::warn!(
-                        asset_id = %id,
-                        path = %path.display(),
-                        error = %err,
-                        "Deferred locked thumbnail cleanup on Windows"
-                    );
-                    retry_ids.insert(id);
+                for path in [
+                    self.thumbnail_path(id, tier),
+                    self.alpha_thumbnail_path(id, tier),
+                ] {
+                    if let Err(err) = remove_if_present(&path) {
+                        tracing::warn!(
+                            asset_id = %id,
+                            path = %path.display(),
+                            error = %err,
+                            "Deferred locked thumbnail cleanup on Windows"
+                        );
+                        retry_ids.insert(id);
+                    }
                 }
             }
             if let Err(err) = self.remove_all_clip_thumbnails(id) {
@@ -1285,7 +1393,10 @@ impl MediaPipeline {
                         Self::attach_extracted_metadata(&raw_bytes, asset);
                     }
                     if poster.is_none() {
-                        poster = self.try_shell_thumbnail(file, 1400).await;
+                        poster = self
+                            .try_shell_thumbnail(file, 1400)
+                            .await
+                            .or_else(|| Some(MediaArtwork::design_file_card(&asset.title, &ext)));
                     }
                 }
                 MediaKind::Video => {
@@ -1356,15 +1467,54 @@ impl MediaPipeline {
                             rich.is_markdown = is_md;
                             asset.rich_metadata = Some(rich);
                             asset.ocr_text = Some(plain.chars().take(8_000).collect());
-                            poster = Some(MediaArtwork::card(
+                            poster = Some(MediaArtwork::document_card(
                                 &asset.title,
                                 &ext.to_ascii_uppercase(),
-                                &raw_text,
-                                &[],
+                                &plain,
+                            ));
+                        } else {
+                            poster = Some(MediaArtwork::document_card(
+                                &asset.title,
+                                &ext.to_ascii_uppercase(),
+                                &asset.notes,
+                            ));
+                        }
+                    } else if let Some(doc_format) = DocumentTextFormat::for_asset(asset)
+                        .filter(|fmt| fmt.is_embedded_text_format())
+                    {
+                        if let Some(raw_text) = doc_format.read(file, 65_536) {
+                            let excerpt =
+                                DocumentTextFormat::normalize_excerpt_text(&raw_text, 1_200);
+                            if !excerpt.is_empty() {
+                                let mut rich = asset.rich_metadata.clone().unwrap_or_default();
+                                rich.text_excerpt = Some(excerpt.clone());
+                                asset.rich_metadata = Some(rich);
+                                asset.ocr_text = Some(raw_text.chars().take(8_000).collect());
+                            }
+                            poster = Some(MediaArtwork::document_card(
+                                &asset.title,
+                                &ext.to_ascii_uppercase(),
+                                if excerpt.is_empty() {
+                                    &asset.notes
+                                } else {
+                                    &excerpt
+                                },
+                            ));
+                        } else {
+                            poster = Some(MediaArtwork::document_card(
+                                &asset.title,
+                                &ext.to_ascii_uppercase(),
+                                &asset.notes,
                             ));
                         }
                     } else {
-                        poster = self.try_shell_thumbnail(file, 1400).await;
+                        poster = self.try_shell_thumbnail(file, 1400).await.or_else(|| {
+                            Some(MediaArtwork::document_card(
+                                &asset.title,
+                                &ext.to_ascii_uppercase(),
+                                &asset.notes,
+                            ))
+                        });
                     }
                 }
                 MediaKind::Audio => {
@@ -1409,26 +1559,49 @@ impl MediaPipeline {
         } else {
             ThumbnailTier::Grid520.max_side()
         };
-        let grid = MediaArtwork::resize(&image, grid_max_side);
-        let grid_jpeg = MediaArtwork::encode_jpeg(&grid, 86)?;
-        write_atomic(
-            &self.thumbnail_path(asset.id, ThumbnailTier::Grid520),
-            &grid_jpeg,
-        )?;
-
-        let preview_path = self.thumbnail_path(asset.id, ThumbnailTier::Preview1400);
-        if image.width().max(image.height()) > grid_max_side {
-            let preview = MediaArtwork::resize(&image, ThumbnailTier::Preview1400.max_side());
-            let preview_jpeg = MediaArtwork::encode_jpeg(&preview, 88)?;
-            write_atomic(&preview_path, &preview_jpeg)?;
-        } else {
-            remove_if_present(&preview_path)?;
-        }
+        let grid = self.write_thumbnail_tiers(asset.id, &image, grid_max_side)?;
 
         if !matches!(asset.media_kind, MediaKind::Audio | MediaKind::Document) {
             asset.dominant_colors = ColorExtractor::extract_dominant_colors(&grid, 6);
         }
         Ok(())
+    }
+
+    fn write_thumbnail_tiers(
+        &self,
+        id: Uuid,
+        image: &DynamicImage,
+        grid_max_side: u32,
+    ) -> CoreResult<DynamicImage> {
+        let grid = MediaArtwork::resize(image, grid_max_side);
+        let grid_jpeg = MediaArtwork::encode_jpeg(&grid, 86)?;
+        write_atomic(&self.thumbnail_path(id, ThumbnailTier::Grid520), &grid_jpeg)?;
+        let grid_alpha_path = self.alpha_thumbnail_path(id, ThumbnailTier::Grid520);
+        let has_alpha = MediaArtwork::has_transparency(&grid);
+        if has_alpha {
+            let grid_png = MediaArtwork::encode_png(&grid)?;
+            write_atomic(&grid_alpha_path, &grid_png)?;
+        } else {
+            remove_if_present(&grid_alpha_path)?;
+        }
+
+        let preview_path = self.thumbnail_path(id, ThumbnailTier::Preview1400);
+        let preview_alpha_path = self.alpha_thumbnail_path(id, ThumbnailTier::Preview1400);
+        if image.width().max(image.height()) > grid_max_side {
+            let preview = MediaArtwork::resize(image, ThumbnailTier::Preview1400.max_side());
+            let preview_jpeg = MediaArtwork::encode_jpeg(&preview, 88)?;
+            write_atomic(&preview_path, &preview_jpeg)?;
+            if MediaArtwork::has_transparency(&preview) {
+                let preview_png = MediaArtwork::encode_png(&preview)?;
+                write_atomic(&preview_alpha_path, &preview_png)?;
+            } else {
+                remove_if_present(&preview_alpha_path)?;
+            }
+        } else {
+            remove_if_present(&preview_path)?;
+            remove_if_present(&preview_alpha_path)?;
+        }
+        Ok(grid)
     }
 
     pub(crate) async fn try_shell_thumbnail(
@@ -1570,6 +1743,7 @@ impl MediaPipeline {
         tier: ThumbnailTier,
         bytes: &[u8],
     ) -> CoreResult<()> {
+        let _ = remove_if_present(&self.alpha_thumbnail_path(id, tier));
         write_atomic(&self.thumbnail_path(id, tier), bytes)
     }
 
@@ -1579,22 +1753,9 @@ impl MediaPipeline {
         image: &DynamicImage,
         asset: &mut AssetRecord,
     ) -> CoreResult<()> {
-        let grid = MediaArtwork::resize(image, 720);
-        let grid_jpeg = MediaArtwork::encode_jpeg(&grid, 86)?;
         asset.pixel_width = image.width() as i32;
         asset.pixel_height = image.height() as i32;
-        write_atomic(
-            &self.thumbnail_path(asset.id, ThumbnailTier::Grid520),
-            &grid_jpeg,
-        )?;
-        let preview_path = self.thumbnail_path(asset.id, ThumbnailTier::Preview1400);
-        if image.width().max(image.height()) > 720 {
-            let large = MediaArtwork::resize(image, ThumbnailTier::Preview1400.max_side());
-            let preview_jpeg = MediaArtwork::encode_jpeg(&large, 88)?;
-            write_atomic(&preview_path, &preview_jpeg)?;
-        } else {
-            remove_if_present(&preview_path)?;
-        }
+        let grid = self.write_thumbnail_tiers(asset.id, image, 720)?;
         asset.dominant_colors = ColorExtractor::extract_dominant_colors(&grid, 6);
         Ok(())
     }

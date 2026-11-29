@@ -17,7 +17,7 @@ Charkle 是面向视觉创作者的**灵感收集库与 10 秒情绪板工作台
    - 整套产品只允许一套颜色 Token、一套 4pt 空间网格、一套清晰同心圆角阶梯、一套 4 阶 ≥12pt 字体层级、一套 4 变体按钮家族与一套动效体系。
    - 禁止在业务页面散落手写十六进制色值、临时像素圆角（如 `5px` / `7px` / `9px` / `11px` / `13px`）或重复造同职责的弹窗/提示组件。
    - **宿主原生壳层适配**：五端严格共享品牌哲学、高纯度中性画布、默认工作室钴蓝 + 可选跟随系统双强调色与核心交互契约；macOS 端遵循 [`.trellis/spec/macos/native-design-system.md`](.trellis/spec/macos/native-design-system.md)；iOS / iPadOS 端复用 `MobileTheme` / `MobileControls`（iPad `NavigationSplitView` + 320pt 停靠检查器，iPhone Liquid Glass 变形底栏 + 自适应弹窗）；Windows 端遵循 [`.trellis/spec/windows/fluent2-design-system.md`](.trellis/spec/windows/fluent2-design-system.md)；Android 端遵循 [`.trellis/spec/android/m3-expressive-design-system.md`](.trellis/spec/android/m3-expressive-design-system.md)。
-   - Windows 深色工作区的导航栏、标题栏和底部状态栏使用低饱和深青色，区分窗口控件与中性素材画布。实色降级使用对应的深青色底面，浅色模式沿用中性色，强调色继续由外观设置控制。
+   - Windows 工作区的侧边栏、标题栏、底部状态栏、主内容画廊与右侧检查器统一采用 Windows 11 Mica Alt 透色材质，并默认自动提取 Windows 桌面壁纸或桌面纯色背景的主色派生低饱和浅/深色统一色阶（可在「设置 → 通用 → 外观」切换为纯中性灰磨砂），实色降级与减弱透明下回退至对应实色；强调色继续由外观设置独立控制。
 3. **克制的光学材质，绝不玻璃叠玻璃**
    - 液态玻璃（macOS Liquid Glass / Web `backdrop-filter` / Windows 11 Mica & Acrylic）**仅限悬浮在媒体与画布之上的控制层**（顶部筛选胶囊、情绪板底部工具坞、多选批处理浮条、Quick Look 控制栏、顶部收纳浮窗）。
    - 绝不在纯色背景上使用半透明毛玻璃（会发灰发脏），绝不玻璃叠玻璃，并始终提供 `Reduce Transparency` 高对比度实色降级。

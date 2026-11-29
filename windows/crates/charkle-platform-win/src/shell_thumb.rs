@@ -195,7 +195,10 @@ fn generate_thumbnail_on_sta(file_path: &Path, max_side: u32) -> Result<Option<V
         .and_then(|ext| ext.to_str())
         .unwrap_or("");
     let mut flags = SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK;
-    if MediaKind::detect(ext, None) == MediaKind::Document {
+    if matches!(
+        MediaKind::detect(ext, None),
+        MediaKind::Document | MediaKind::DesignFile | MediaKind::Model3D
+    ) {
         flags |= SIIGBF_THUMBNAILONLY;
     }
     // SAFETY: `factory` is a valid COM interface on this STA thread; returned HBITMAP is
@@ -262,19 +265,7 @@ fn generate_thumbnail_on_sta(file_path: &Path, max_side: u32) -> Result<Option<V
         return Ok(None);
     }
 
-    // Convert BGRA -> RGBA and fix fully-zero alpha channels on opaque bitmaps
-    let mut has_nonzero_alpha = false;
-    for px in bgra.chunks_exact_mut(4) {
-        px.swap(0, 2);
-        if px[3] != 0 {
-            has_nonzero_alpha = true;
-        }
-    }
-    if !has_nonzero_alpha {
-        for px in bgra.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
-    }
+    normalize_gdi_bgra_to_rgba(&mut bgra);
 
     let Some(rgba_img) = RgbaImage::from_raw(width, height, bgra) else {
         return Ok(None);
@@ -290,6 +281,51 @@ fn generate_thumbnail_on_sta(file_path: &Path, max_side: u32) -> Result<Option<V
 #[cfg(not(target_os = "windows"))]
 fn generate_thumbnail_on_sta(_file_path: &Path, _max_side: u32) -> Result<Option<Vec<u8>>, String> {
     Ok(None)
+}
+
+/// Converts a 32-bit GDI `BGRA` DIB buffer into straight `RGBA`:
+/// - Swaps B and R channels
+/// - Promotes fully-zero alpha buffers (opaque GDI bitmaps) to `alpha = 255`
+/// - Un-premultiplies premultiplied alpha pixels (`r <= a && g <= a && b <= a`) to prevent
+///   dark or white edge halos when preserved as alpha PNG thumbnails in dark mode.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn normalize_gdi_bgra_to_rgba(bgra: &mut [u8]) {
+    let mut has_nonzero_alpha = false;
+    let mut has_partial_alpha = false;
+    let mut looks_premultiplied = true;
+
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        let a = px[3];
+        if a != 0 {
+            has_nonzero_alpha = true;
+        }
+        if a > 0 && a < 255 {
+            has_partial_alpha = true;
+        }
+        if px[0] > a || px[1] > a || px[2] > a {
+            looks_premultiplied = false;
+        }
+    }
+
+    if !has_nonzero_alpha {
+        for px in bgra.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        return;
+    }
+
+    if has_partial_alpha && looks_premultiplied {
+        for px in bgra.chunks_exact_mut(4) {
+            let a = px[3];
+            if a > 0 && a < 255 {
+                let af = f32::from(a) / 255.0;
+                px[0] = (f32::from(px[0]) / af).round().clamp(0.0, 255.0) as u8;
+                px[1] = (f32::from(px[1]) / af).round().clamp(0.0, 255.0) as u8;
+                px[2] = (f32::from(px[2]) / af).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -350,5 +386,23 @@ mod tests {
                 "GDI handle leak detected across 500 thumbnail calls: before={gdi_before}, after={gdi_after}"
             );
         }
+    }
+
+    #[test]
+    fn normalize_gdi_bgra_promotes_zero_alpha_and_unpremultiplies_alpha_edges() {
+        // 1. All-zero alpha opaque GDI bitmap -> swaps B/R and promotes alpha to 255
+        let mut opaque_bgra = vec![224u8, 96, 42, 0, 10, 20, 30, 0];
+        normalize_gdi_bgra_to_rgba(&mut opaque_bgra);
+        assert_eq!(opaque_bgra, vec![42, 96, 224, 255, 30, 20, 10, 255]);
+
+        // 2. Premultiplied semi-transparent BGRA -> un-premultiplies cleanly to straight RGBA
+        // Original straight RGBA (200, 100, 50, 128) premultiplied in BGRA is ~(25, 50, 100, 128)
+        let mut premul_bgra = vec![25u8, 50, 100, 128, 0, 0, 0, 0];
+        normalize_gdi_bgra_to_rgba(&mut premul_bgra);
+        assert_eq!(premul_bgra[3], 128);
+        assert!((i16::from(premul_bgra[0]) - 199).abs() <= 2);
+        assert!((i16::from(premul_bgra[1]) - 100).abs() <= 2);
+        assert!((i16::from(premul_bgra[2]) - 50).abs() <= 2);
+        assert_eq!(&premul_bgra[4..8], &[0, 0, 0, 0]);
     }
 }

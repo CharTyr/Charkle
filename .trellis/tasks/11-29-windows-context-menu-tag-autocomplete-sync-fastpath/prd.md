@@ -56,6 +56,8 @@ Complementing [`11-29-windows-hover-tooltip-standard`](../11-29-windows-hover-to
 
 ### 2.4 Google Drive Zero-Change Fast-Path, Silent Background Polling & Unified Cooldown (`8cc3674`)
 
+> **增量进度注记（`fcf2e81` / PR #13）**：Rust Core 层的 **Google Drive 单请求零变更快速短路（`try_fast_path_no_op`）**已随 `fcf2e81` 合入 `main`；本节仍待补齐的是**后台静默巡检状态降噪**、**前后台统一冷却时钟**与**设置页自动同步间隔选择器（含「仅手动」）**。
+
 - **macOS Reference**:
   - `Sources/CharkleCore/Contracts/SyncModels.swift` (`defaultAutoSyncIntervalSeconds = 300`, `autoSyncIntervalOptions`, `foregroundSyncCooldownSeconds(for:)`, `DriveTransport.supportsGlobalChangeFeedFastPath`)
   - `Sources/CharkleCore/Sync/DirectAPITransport.swift` (`supportsGlobalChangeFeedFastPath = true`)

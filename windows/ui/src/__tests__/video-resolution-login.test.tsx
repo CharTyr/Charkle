@@ -205,6 +205,7 @@ describe('Windows high-resolution video download, resolution picker & platform l
     useCoordinatorStore.setState({ selectedAssetIds: [ytAsset.id] });
 
     render(<InspectorView />);
+    fireEvent.click(screen.getByTestId('inspector-group-toggle-sourceMedia'));
     fireEvent.click(screen.getByRole('button', { name: '下载视频到本地' }));
     expect(await screen.findByTestId('video-download-modal')).toBeInTheDocument();
     expect(await screen.findByTestId('video-download-toolchain-card')).toBeInTheDocument();

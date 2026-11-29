@@ -1155,6 +1155,8 @@ export const GeneralSettingsPane: React.FC = () => {
   const setThemeMode = useCoordinatorStore((s) => s.setThemeMode);
   const accentSource = useCoordinatorStore((s) => s.accentSource);
   const setAccentSource = useCoordinatorStore((s) => s.setAccentSource);
+  const workspaceTintSource = useCoordinatorStore((s) => s.workspaceTintSource);
+  const setWorkspaceTintSource = useCoordinatorStore((s) => s.setWorkspaceTintSource);
   const surfaceState = useCoordinatorStore((s) => s.surfaceState);
   const layoutMode = useCoordinatorStore((s) => s.layoutMode);
   const setLayoutMode = useCoordinatorStore((s) => s.setLayoutMode);
@@ -1185,6 +1187,9 @@ export const GeneralSettingsPane: React.FC = () => {
   const systemAccentHex = surfaceState?.systemAccentHex?.trim() || null;
   const activeAccentHex =
     followWindowsAccent && systemAccentHex ? systemAccentHex.toUpperCase() : defaultStudioHex;
+  const followDesktopBackdrop = workspaceTintSource === 'backdrop';
+  const sampledBackdropHex =
+    (surfaceState?.desktopBackdropHex?.trim() || systemAccentHex || '').toUpperCase() || null;
 
   useEffect(() => {
     void getTransport()
@@ -1280,6 +1285,51 @@ export const GeneralSettingsPane: React.FC = () => {
             </div>
           </>
         )}
+
+        <SettingsCardDivider />
+
+        <div data-testid="settings-backdrop-tint-controls">
+          <SettingsRow
+            title="跟随桌面背景自动取色"
+            subtitle={
+              followDesktopBackdrop
+                ? sampledBackdropHex
+                  ? '已自动提取 Windows 桌面背景主色，统一装点侧边栏、标题栏、画廊与检查器'
+                  : '已开启桌面背景自动取色，暂未读取到壁纸主色时将保持中性磨砂质感'
+                : '关闭后窗口与内容面板将保持纯中性灰磨砂质感，不随桌面壁纸变色'
+            }
+          >
+            <span
+              data-testid="settings-backdrop-tint-swatch"
+              className="inline-flex items-center gap-1.5 h-7 px-2 rounded-[var(--win-radius-control)] bg-[var(--settings-subtle)] border border-[var(--win-stroke-card)] text-[11.5px] font-medium charkle-mono text-[var(--text-primary)] shrink-0"
+            >
+              <span
+                aria-hidden="true"
+                style={{
+                  backgroundColor:
+                    followDesktopBackdrop && sampledBackdropHex
+                      ? sampledBackdropHex
+                      : isDark
+                        ? '#1D1F24'
+                        : '#F3F3F3',
+                }}
+                className="w-3 h-3 rounded-[3px] border border-black/15 dark:border-white/20 shrink-0"
+              />
+              <span>{followDesktopBackdrop && sampledBackdropHex ? sampledBackdropHex : '中性'}</span>
+            </span>
+            <Switch
+              checked={followDesktopBackdrop}
+              ariaLabel="跟随桌面背景自动取色"
+              onCheckedChange={(checked) => {
+                setWorkspaceTintSource(checked ? 'backdrop' : 'neutral');
+                setStatusFeedback(
+                  checked ? '已开启跟随桌面背景自动取色' : '已切换为纯中性灰磨砂背景',
+                  null,
+                );
+              }}
+            />
+          </SettingsRow>
+        </div>
 
         <SettingsCardDivider />
 

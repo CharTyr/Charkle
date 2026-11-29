@@ -280,8 +280,8 @@ export const ImageStageViewer: React.FC<ImageStageViewerProps> = ({
           onError={handleImgError}
           draggable={false}
           className={`max-w-full ${
-            previewMode === 'cinema' ? 'max-h-[86vh]' : 'max-h-[80vh]'
-          } object-contain rounded-[var(--win-radius-card)] shadow-[0_20px_54px_rgba(0,0,0,0.44)] ${
+            previewMode === 'cinema' ? 'max-h-[calc(100vh-124px)]' : 'max-h-[calc(100vh-138px)]'
+          } object-contain rounded-[var(--win-radius-card)] ring-1 ring-white/14 shadow-[0_20px_54px_rgba(0,0,0,0.44)] ${
             pausedAnim ? 'opacity-0' : 'opacity-100'
           }`}
         />

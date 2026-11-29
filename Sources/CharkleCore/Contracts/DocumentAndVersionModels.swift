@@ -240,13 +240,13 @@ public enum DocumentFormatFamily: String, Codable, CaseIterable, Hashable, Senda
 
     public static func detect(fileExtension ext: String) -> DocumentFormatFamily {
         switch ext.lowercased() {
-        case "docx", "odt": return .docx
-        case "xlsx", "ods", "csv": return .xlsx
-        case "pptx", "ppt", "odp", "dps", "key": return .pptx
+        case "docx", "docm", "odt": return .docx
+        case "xlsx", "xlsm", "ods", "csv": return .xlsx
+        case "pptx", "pptm", "ppsx", "ppt", "pps", "odp", "dps", "key": return .pptx
         case "pdf": return .pdf
         case "md", "markdown": return .markdown
-        case "txt", "json", "yaml", "yml", "toml", "rtf": return .plainText
-        case "doc", "wps", "xls", "et", "pages", "numbers": return .legacyOffice
+        case "txt", "json", "yaml", "yml", "toml", "tsv", "log", "xml", "ini": return .plainText
+        case "doc", "wps", "xls", "xlsb", "et", "rtf", "pages", "numbers": return .legacyOffice
         case "epub": return .epub
         case "ofd": return .ofd
         default: return .other

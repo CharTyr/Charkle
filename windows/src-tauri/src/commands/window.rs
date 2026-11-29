@@ -1,7 +1,8 @@
 use charkle_platform_win::windowing::{
-    apply_window_chrome, register_surface_change_callback, start_native_window_resize,
-    update_maximize_button_rect, BackdropKind, ClientRect, WindowSurfaceState, HIT_BOTTOM,
-    HIT_BOTTOMLEFT, HIT_BOTTOMRIGHT, HIT_LEFT, HIT_RIGHT, HIT_TOP, HIT_TOPLEFT, HIT_TOPRIGHT,
+    apply_window_chrome, read_desktop_backdrop_hex, register_surface_change_callback,
+    start_native_window_resize, update_cached_window_desktop_backdrop, update_maximize_button_rect,
+    BackdropKind, ClientRect, WindowSurfaceState, HIT_BOTTOM, HIT_BOTTOMLEFT, HIT_BOTTOMRIGHT,
+    HIT_LEFT, HIT_RIGHT, HIT_TOP, HIT_TOPLEFT, HIT_TOPRIGHT,
 };
 use tauri::window::Color;
 use tauri::{Emitter, Manager, WebviewWindow};
@@ -53,11 +54,12 @@ pub fn attach_surface_change_emitter(window: &WebviewWindow) {
 }
 
 #[tauri::command]
-pub fn set_window_theme(window: WebviewWindow, is_dark: bool) -> WindowSurfaceState {
+pub async fn set_window_theme(window: WebviewWindow, is_dark: bool) -> WindowSurfaceState {
     if window.label() == "main" {
         attach_surface_change_emitter(&window);
     }
-    let surface = apply_window_chrome(raw_hwnd(&window), is_dark);
+    let hwnd = raw_hwnd(&window);
+    let mut surface = apply_window_chrome(hwnd, is_dark);
     let bg = match surface.backdrop {
         BackdropKind::Mica => Color(0, 0, 0, 0),
         BackdropKind::SolidFallback => {
@@ -69,6 +71,16 @@ pub fn set_window_theme(window: WebviewWindow, is_dark: bool) -> WindowSurfaceSt
         }
     };
     let _ = window.set_background_color(Some(bg));
+    // Sample desktop wallpaper / solid background off the WebView2 UI thread so initial sync
+    // returns the live desktop backdrop color without risking a UI hitch on large wallpapers.
+    let sampled = tokio::task::spawn_blocking(read_desktop_backdrop_hex)
+        .await
+        .ok()
+        .flatten();
+    if let Some(hex) = sampled {
+        surface.desktop_backdrop_hex = Some(hex.clone());
+        let _ = update_cached_window_desktop_backdrop(hwnd, Some(hex));
+    }
     surface
 }
 
@@ -191,6 +203,7 @@ mod tests {
             animations_enabled: false,
             snap_layouts_supported: true,
             system_accent_hex: Some("#0078D4".to_string()),
+            desktop_backdrop_hex: Some("#2E6E6B".to_string()),
         };
         let json = serde_json::to_value(&with_accent).expect("serialize with accent");
         assert_eq!(json["buildNumber"], 26100);
@@ -200,6 +213,7 @@ mod tests {
         assert_eq!(json["animationsEnabled"], false);
         assert_eq!(json["snapLayoutsSupported"], true);
         assert_eq!(json["systemAccentHex"], "#0078D4");
+        assert_eq!(json["desktopBackdropHex"], "#2E6E6B");
 
         let round_trip: WindowSurfaceState =
             serde_json::from_value(json).expect("deserialize with accent");
@@ -207,12 +221,14 @@ mod tests {
 
         let without_accent = WindowSurfaceState {
             system_accent_hex: None,
+            desktop_backdrop_hex: None,
             ..with_accent
         };
         let null_json = serde_json::to_value(&without_accent).expect("serialize without accent");
         assert!(null_json["systemAccentHex"].is_null());
+        assert!(null_json["desktopBackdropHex"].is_null());
 
-        // Backwards compatibility when older payload omits systemAccentHex
+        // Backwards compatibility when older payload omits systemAccentHex & desktopBackdropHex
         let legacy_json = serde_json::json!({
             "buildNumber": 19045,
             "backdrop": "solidFallback",
@@ -224,5 +240,6 @@ mod tests {
         let parsed: WindowSurfaceState =
             serde_json::from_value(legacy_json).expect("deserialize legacy payload");
         assert_eq!(parsed.system_accent_hex, None);
+        assert_eq!(parsed.desktop_backdrop_hex, None);
     }
 }

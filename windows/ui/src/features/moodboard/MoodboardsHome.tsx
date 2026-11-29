@@ -180,7 +180,7 @@ export const MoodboardsHome: React.FC = () => {
     }
     if (openBoardFailedId === destination.id) {
       return (
-        <div className="flex-1 min-w-0 min-h-0 flex flex-col items-center justify-center gap-3 bg-[var(--bg-gallery)] p-6 text-center">
+        <div className="charkle-canvas-surface flex-1 min-w-0 min-h-0 flex flex-col items-center justify-center gap-3 p-6 text-center">
           <EmptyStateVignette kind="emptyMoodboards" compact />
           <div className="text-[14px] font-semibold text-[var(--text-primary)]">
             未找到该情绪板
@@ -201,7 +201,7 @@ export const MoodboardsHome: React.FC = () => {
     return (
       <div
         data-testid="moodboard-loading-stage"
-        className="flex-1 min-w-0 min-h-0 flex flex-col bg-[var(--bg-gallery)] overflow-hidden"
+        className="charkle-canvas-surface flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden"
       >
         {showBoardSkeleton && <BoardLoadingSkeleton />}
       </div>
@@ -256,7 +256,7 @@ export const MoodboardsHome: React.FC = () => {
   return (
     <div
       data-testid="moodboards-home"
-      className="flex-1 min-w-0 min-h-0 flex flex-col bg-[var(--bg-gallery)] overflow-hidden"
+      className="charkle-canvas-surface flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden"
     >
       <div className="flex-1 overflow-y-auto charkle-scroll p-6">
         <div className="flex flex-col gap-5">

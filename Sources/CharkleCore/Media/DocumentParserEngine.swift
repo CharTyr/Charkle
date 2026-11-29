@@ -112,14 +112,15 @@ public nonisolated enum DocumentParserEngine {
 
         var payload: StructuredDocumentPayload
         switch ext {
-        case "docx":
+        case "docx", "docm":
             payload = try parseDOCX(url: fileURL, assetID: assetID, fallbackTitle: fallbackTitle)
-        case "xlsx":
+        case "xlsx", "xlsm":
             payload = try parseXLSX(url: fileURL, assetID: assetID, fallbackTitle: fallbackTitle)
-        case "pptx":
+        case "pptx", "pptm", "ppsx":
             payload = try parsePPTX(url: fileURL, assetID: assetID, fallbackTitle: fallbackTitle)
-        case "odt":
-            payload = try parseODT(url: fileURL, assetID: assetID, fallbackTitle: fallbackTitle)
+        case "odt", "ods", "odp":
+            let family: DocumentFormatFamily = ext == "ods" ? .xlsx : (ext == "odp" ? .pptx : .docx)
+            payload = try parseODT(url: fileURL, assetID: assetID, fallbackTitle: fallbackTitle, formatFamily: family)
         case "epub":
             payload = try parseEPUB(url: fileURL, assetID: assetID, fallbackTitle: fallbackTitle)
         case "pdf":
@@ -136,10 +137,10 @@ public nonisolated enum DocumentParserEngine {
         case "csv":
             let data = try Data(contentsOf: fileURL, options: [.mappedIfSafe])
             payload = parseCSV(data: data, assetID: assetID, fallbackTitle: fallbackTitle)
-        case "txt", "json", "yaml", "yml", "toml":
+        case "txt", "json", "yaml", "yml", "toml", "tsv", "log", "xml", "ini":
             let data = try Data(contentsOf: fileURL, options: [.mappedIfSafe])
             payload = parsePlainText(data: data, assetID: assetID, fallbackTitle: fallbackTitle)
-        case "doc", "wps", "xls", "et", "dps", "rtf", "ofd", "pages", "numbers", "key", "ppt":
+        case "doc", "wps", "xls", "xlsb", "et", "dps", "rtf", "ofd", "pages", "numbers", "key", "ppt", "pps":
             payload = await parseLegacyOrFallbackDocument(url: fileURL, ext: ext, assetID: assetID, fallbackTitle: fallbackTitle)
         default:
             let data = (try? Data(contentsOf: fileURL, options: [.mappedIfSafe])) ?? Data()
@@ -416,15 +417,20 @@ public nonisolated enum DocumentParserEngine {
 
     // MARK: - .odt & .epub Parsers
 
-    public static func parseODT(url: URL, assetID: UUID, fallbackTitle: String) throws -> StructuredDocumentPayload {
+    public static func parseODT(
+        url: URL,
+        assetID: UUID,
+        fallbackTitle: String,
+        formatFamily: DocumentFormatFamily = .docx
+    ) throws -> StructuredDocumentPayload {
         let reader = try ZipArchiveReader(url: url)
         guard let contentXML = try reader.readEntry("content.xml") else {
-            throw ZipArchiveError.invalidArchive("缺少 ODT content.xml")
+            throw ZipArchiveError.invalidArchive("缺少 OpenDocument content.xml")
         }
         let lines = GenericXMLParagraphExtractor.extract(contentXML, paragraphLocalNames: ["p", "h"])
         return buildParagraphPayload(
             lines: lines,
-            formatFamily: DocumentFormatFamily.docx.rawValue,
+            formatFamily: formatFamily.rawValue,
             assetID: assetID,
             title: fallbackTitle,
             markProtected: true

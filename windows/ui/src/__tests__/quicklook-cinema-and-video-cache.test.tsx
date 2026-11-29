@@ -620,4 +620,80 @@ describe('Quick Look enlarged layout, hide bar, Cinema Mode, per-format settings
     await useLibraryStore.getState().releaseAllDownloadedVideoCache(false);
     expect(localVideoEl.getAttribute('src')).toContain('/original/LOCAL-SAFE-KEEP');
   });
+
+  it('preserves a full-width 40px draggable Windows titlebar with native caption controls and a distinct back button in Quick Look', async () => {
+    const bili = makeBiliVideoAsset({ id: 'BILI-TITLEBAR-1' });
+    mock.seedAssets([bili]);
+    useLibraryStore.setState({ assets: [bili], allAssets: [bili] });
+    useCoordinatorStore.setState({
+      quickLookAssetId: bili.id,
+      inspectorOpen: true,
+      windowMaximized: false,
+    });
+
+    const minSpy = vi.spyOn(mock, 'windowMinimize');
+    const maxSpy = vi.spyOn(mock, 'windowToggleMaximize');
+    const closeWinSpy = vi.spyOn(mock, 'windowClose');
+
+    render(<QuickLookOverlay />);
+
+    const overlay = screen.getByTestId('quicklook-overlay');
+    const titlebar = screen.getByTestId('quicklook-titlebar');
+    const backBtn = screen.getByTestId('quicklook-close-btn');
+    const inspectorToggle = screen.getByTestId('quicklook-toggle-inspector-btn');
+    const minBtn = screen.getByTestId('quicklook-window-minimize-btn');
+    const maxBtn = screen.getByTestId('quicklook-window-maximize-btn');
+    const closeWinBtn = screen.getByTestId('quicklook-window-close-window-btn');
+
+    // Vertical stack layout: 40px full-width Windows titlebar sits above the stage + inspector split
+    expect(overlay.className).toContain('flex-col');
+    expect(titlebar.className).toContain('h-[40px]');
+    expect(titlebar.hasAttribute('data-tauri-drag-region')).toBe(true);
+    expect(titlebar.getAttribute('data-tauri-drag-region')).not.toBe('false');
+
+    // Asset title inside the titlebar is also marked draggable so users can drag the window from it
+    const titleHeading = within(titlebar).getByRole('heading', { level: 2 });
+    expect(titleHeading).toHaveTextContent(bili.title);
+    expect(titleHeading.hasAttribute('data-tauri-drag-region')).toBe(true);
+
+    // Every interactive control opts out of window dragging
+    for (const btn of [backBtn, inspectorToggle, minBtn, maxBtn, closeWinBtn]) {
+      expect(btn.getAttribute('data-tauri-drag-region')).toBe('false');
+    }
+
+    // Clicking titlebar empty area does NOT close Quick Look
+    fireEvent.click(titlebar);
+    expect(useCoordinatorStore.getState().quickLookAssetId).toBe(bili.id);
+
+    // Double-clicking a button inside titlebar does NOT maximize; double-clicking the bar itself DOES
+    fireEvent.doubleClick(inspectorToggle);
+    expect(maxSpy).not.toHaveBeenCalled();
+
+    fireEvent.doubleClick(titlebar);
+    await waitFor(() => {
+      expect(maxSpy).toHaveBeenCalledTimes(1);
+      expect(useCoordinatorStore.getState().windowMaximized).toBe(true);
+    });
+
+    // Native Win11 caption controls work directly from Quick Look
+    fireEvent.click(minBtn);
+    expect(minSpy).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(maxBtn);
+    await waitFor(() => {
+      expect(maxSpy).toHaveBeenCalledTimes(2);
+      expect(useCoordinatorStore.getState().windowMaximized).toBe(false);
+    });
+
+    fireEvent.click(closeWinBtn);
+    expect(closeWinSpy).toHaveBeenCalledTimes(1);
+
+    // Clicking top-left Back button closes Quick Look without closing the app window
+    expect(backBtn).toHaveAttribute('aria-label', '关闭快速预览');
+    fireEvent.click(backBtn);
+    await waitFor(() => {
+      expect(useCoordinatorStore.getState().quickLookAssetId).toBeNull();
+    });
+    expect(closeWinSpy).toHaveBeenCalledTimes(1);
+  });
 });

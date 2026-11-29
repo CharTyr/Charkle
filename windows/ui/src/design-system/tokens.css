@@ -7,15 +7,23 @@
      Fluent 2 Desktop Surface, Control & Stroke Tokens — Light Mode
      Canonical authority: .trellis/spec/windows/fluent2-design-system.md §4
      ========================================================================= */
-  --win-mica-tint: rgba(243, 243, 243, 0.16);
+  --win-mica-tint: rgba(243, 243, 243, 0.52);
   --win-solid-base: #F3F3F3;
   --win-layer-default: rgba(255, 255, 255, 0.72);
-  --win-workspace-rail: var(--win-solid-base);
-  --win-workspace-top: var(--win-solid-base);
-  --win-workspace-mica-rail: var(--win-mica-tint);
-  --win-workspace-mica-top: var(--win-mica-tint);
-  --win-workspace-nav-selected: var(--win-subtle-active);
-  --win-workspace-search: var(--win-control-fill);
+  --win-workspace-rail: #F3F3F3;
+  --win-workspace-top: #F5F5F5;
+  --win-workspace-canvas: #F6F6F5;
+  --win-workspace-inspector: #F3F3F2;
+  --win-workspace-mica-rail: rgb(243 243 243 / 52%);
+  --win-workspace-mica-top: rgb(245 245 245 / 50%);
+  --win-workspace-mica-canvas: rgb(246 246 245 / 56%);
+  --win-workspace-mica-inspector: rgb(243 243 242 / 54%);
+  --win-workspace-nav-selected: rgba(0, 0, 0, 0.06);
+  --win-workspace-search: rgba(255, 255, 255, 0.72);
+  --win-workspace-search-hover: rgba(249, 249, 249, 0.84);
+  --win-workspace-card: rgba(255, 255, 255, 0.72);
+  --win-workspace-card-solid: #FFFFFF;
+  --win-workspace-field: rgba(255, 255, 255, 0.88);
 
   /* Gallery-First Neutral Surfaces (DESIGN.md §2.1 & Fluent 2 §4.1) */
   --bg-gallery: #F6F6F5;
@@ -41,6 +49,19 @@
   --win-stroke-control-bevel: rgba(0, 0, 0, 0.16);
   --win-stroke-card: rgba(0, 0, 0, 0.06);
   --win-stroke-surface-card: var(--win-stroke-card);
+  --win-card-frame-stroke: rgba(0, 0, 0, 0.11);
+  --win-card-frame-stroke-hover: rgba(0, 0, 0, 0.22);
+  --win-card-inset-stroke: rgba(0, 0, 0, 0.08);
+  --win-doc-surface: #FFFFFF;
+  --win-doc-header-surface: #F7F8FA;
+  --win-doc-border: rgba(0, 0, 0, 0.13);
+  --win-doc-border-hover: rgba(0, 0, 0, 0.24);
+  --win-doc-divider: rgba(0, 0, 0, 0.08);
+  --win-doc-page-outline: rgba(0, 0, 0, 0.10);
+  --win-doc-word-accent: #2A60E0;
+  --win-doc-word-accent-soft: rgba(42, 96, 224, 0.11);
+  --win-alpha-stage-a: #F4F5F7;
+  --win-alpha-stage-b: #E9EBEF;
   --win-stroke-flyout: rgba(0, 0, 0, 0.08);
   --win-stroke-divider: rgba(0, 0, 0, 0.06);
   --win-stroke-accent-top: rgba(255, 255, 255, 0.12);
@@ -84,6 +105,7 @@
 
   /* Fluent 2 Desktop Geometry (4px grid) */
   --win-radius-control: 4px;
+  --win-radius-search: 8px;
   --win-radius-card: 8px;
   --win-radius-overlay: 8px;
   --win-radius-dialog: 10px;
@@ -172,15 +194,23 @@
 
 :root[data-theme="dark"],
 .dark {
-  --win-mica-tint: rgba(24, 25, 29, 0.24);
-  --win-solid-base: #1C1D21;
+  --win-mica-tint: rgba(27, 28, 32, 0.78);
+  --win-solid-base: #1B1C20;
   --win-layer-default: rgba(42, 44, 50, 0.42);
-  --win-workspace-rail: #102322;
-  --win-workspace-top: #142C2B;
-  --win-workspace-mica-rail: rgb(16 35 34 / 90%);
-  --win-workspace-mica-top: rgb(20 44 43 / 90%);
-  --win-workspace-nav-selected: #274441;
-  --win-workspace-search: #274441;
+  --win-workspace-rail: #1B1C20;
+  --win-workspace-top: #202227;
+  --win-workspace-canvas: #1D1F24;
+  --win-workspace-inspector: #1C1E22;
+  --win-workspace-mica-rail: rgb(27 28 32 / 78%);
+  --win-workspace-mica-top: rgb(32 34 39 / 78%);
+  --win-workspace-mica-canvas: rgb(29 31 36 / 78%);
+  --win-workspace-mica-inspector: rgb(28 30 34 / 78%);
+  --win-workspace-nav-selected: rgba(255, 255, 255, 0.09);
+  --win-workspace-search: rgba(255, 255, 255, 0.07);
+  --win-workspace-search-hover: rgba(255, 255, 255, 0.11);
+  --win-workspace-card: rgb(42 44 50 / 56%);
+  --win-workspace-card-solid: #24262C;
+  --win-workspace-field: rgb(31 33 39 / 72%);
 
   --bg-gallery: #141517;
   --bg-elevated: #24262C;
@@ -202,6 +232,19 @@
   --win-stroke-control-bevel: rgba(255, 255, 255, 0.10);
   --win-stroke-card: rgba(255, 255, 255, 0.075);
   --win-stroke-surface-card: var(--win-stroke-card);
+  --win-card-frame-stroke: rgba(255, 255, 255, 0.16);
+  --win-card-frame-stroke-hover: rgba(255, 255, 255, 0.30);
+  --win-card-inset-stroke: rgba(255, 255, 255, 0.14);
+  --win-doc-surface: #1E2027;
+  --win-doc-header-surface: #252832;
+  --win-doc-border: rgba(255, 255, 255, 0.20);
+  --win-doc-border-hover: rgba(255, 255, 255, 0.34);
+  --win-doc-divider: rgba(255, 255, 255, 0.11);
+  --win-doc-page-outline: rgba(255, 255, 255, 0.14);
+  --win-doc-word-accent: #5B8DEF;
+  --win-doc-word-accent-soft: rgba(91, 141, 239, 0.18);
+  --win-alpha-stage-a: #1F2229;
+  --win-alpha-stage-b: #272B34;
   --win-stroke-flyout: rgba(255, 255, 255, 0.11);
   --win-stroke-divider: rgba(255, 255, 255, 0.08);
   --win-stroke-accent-top: rgba(255, 255, 255, 0.14);
@@ -293,7 +336,7 @@ body,
 
 :root[data-backdrop="solidFallback"]:not([data-transparent-window="true"]) body,
 :root:not([data-backdrop="mica"]):not([data-transparent-window="true"]) body {
-  background-color: var(--win-solid-base);
+  background-color: var(--win-workspace-rail);
 }
 
 :root[data-transparent-window="true"],
@@ -364,7 +407,9 @@ textarea {
 }
 
 /* =========================================================================
-   Windows 11 Mica Alt Shell & Elevated Layer Surface (§3 & §4.1)
+   Windows 11 Mica Alt Shell & Unified Desktop-Backdrop Tinted Surfaces (§3 & §4.1)
+   Each workspace pane composites as ONE single layer directly over Mica Alt
+   (zero alpha stacking between rail, titlebar, center canvas, and inspector).
    ========================================================================= */
 .charkle-mica-chrome {
   background-color: var(--win-workspace-top);
@@ -375,19 +420,68 @@ textarea {
   background-color: var(--win-workspace-rail);
 }
 
+.charkle-canvas-surface {
+  background-color: var(--win-workspace-canvas);
+}
+
+.charkle-inspector-surface {
+  background-color: var(--win-workspace-inspector);
+}
+
+.charkle-inspector-card {
+  background-color: var(--win-workspace-card);
+}
+
 :root[data-backdrop="mica"] .charkle-mica-chrome {
   background-color: var(--win-workspace-mica-top);
 }
 
-:root[data-backdrop="mica"] .charkle-sidebar-surface {
+:root[data-backdrop="mica"] .charkle-sidebar-surface,
+:root[data-backdrop="mica"] .charkle-workspace-status {
   background-color: var(--win-workspace-mica-rail);
+}
+
+:root[data-backdrop="mica"] .charkle-canvas-surface {
+  background-color: var(--win-workspace-mica-canvas);
+}
+
+:root[data-backdrop="mica"] .charkle-inspector-surface {
+  background-color: var(--win-workspace-mica-inspector);
 }
 
 :root[data-backdrop="mica"] .charkle-mica-titlebar {
   border-bottom-color: transparent;
 }
 
-/* Elevated Layer Canvas framing the right workspace under the fused 40px Titlebar */
+/* Outer top-left corner filler outside rounded-tl-[8px] with zero interior alpha stacking */
+.charkle-gallery-surface-frame {
+  position: relative;
+}
+
+.charkle-gallery-surface-frame::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--win-radius-overlay);
+  height: var(--win-radius-overlay);
+  pointer-events: none;
+  background: radial-gradient(
+    circle at 100% 100%,
+    transparent calc(var(--win-radius-overlay) - 0.5px),
+    var(--win-workspace-top) var(--win-radius-overlay)
+  );
+}
+
+:root[data-backdrop="mica"] .charkle-gallery-surface-frame::before {
+  background: radial-gradient(
+    circle at 100% 100%,
+    transparent calc(var(--win-radius-overlay) - 0.5px),
+    var(--win-workspace-mica-top) var(--win-radius-overlay)
+  );
+}
+
+/* Rounded structural frame housing Center Canvas + Right Inspector under the 40px Titlebar */
 .charkle-gallery-surface {
   border-top-left-radius: var(--win-radius-overlay);
   border-top: 1px solid var(--win-stroke-card);
@@ -437,6 +531,27 @@ textarea {
   border-color: var(--win-stroke-control);
   border-bottom-color: var(--accent);
   box-shadow: inset 0 -1px 0 0 var(--accent);
+}
+
+/* Titlebar workspace search: softly rounded 1px perimeter stroke, zero bottom bevel or shadow */
+.win-workspace-search {
+  background-color: var(--win-workspace-search);
+  border: 1px solid var(--win-stroke-control);
+  box-shadow: none;
+  transition:
+    background-color var(--win-duration-faster) var(--win-ease-out),
+    border-color var(--win-duration-faster) var(--win-ease-out);
+}
+
+.win-workspace-search:hover:not(:focus-within) {
+  background-color: var(--win-workspace-search-hover);
+  border-color: var(--win-stroke-flyout);
+}
+
+.win-workspace-search:focus-within {
+  background-color: var(--win-control-fill-input-active);
+  border-color: var(--accent);
+  box-shadow: none;
 }
 
 /* =========================================================================
@@ -511,8 +626,29 @@ textarea {
     background-color: var(--win-workspace-top);
   }
 
-  :root[data-backdrop="mica"] .charkle-sidebar-surface {
+  :root[data-backdrop="mica"] .charkle-sidebar-surface,
+  :root[data-backdrop="mica"] .charkle-workspace-status {
     background-color: var(--win-workspace-rail);
+  }
+
+  :root[data-backdrop="mica"] .charkle-canvas-surface {
+    background-color: var(--win-workspace-canvas);
+  }
+
+  :root[data-backdrop="mica"] .charkle-inspector-surface {
+    background-color: var(--win-workspace-inspector);
+  }
+
+  :root[data-backdrop="mica"] .charkle-gallery-surface-frame::before {
+    background: radial-gradient(
+      circle at 100% 100%,
+      transparent calc(var(--win-radius-overlay) - 0.5px),
+      var(--win-workspace-top) var(--win-radius-overlay)
+    );
+  }
+
+  .charkle-inspector-card {
+    background-color: var(--win-workspace-card-solid);
   }
 
   .win-acrylic {
@@ -527,7 +663,7 @@ textarea {
   .win-acrylic-header {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
-    background-color: var(--bg-gallery);
+    background-color: var(--win-workspace-canvas);
     border-bottom: 1px solid var(--win-stroke-divider);
   }
 
@@ -549,6 +685,10 @@ textarea {
   }
 }
 
+:root[data-backdrop="solidFallback"] .charkle-inspector-card {
+  background-color: var(--win-workspace-card-solid);
+}
+
 :root[data-backdrop="solidFallback"] .win-acrylic {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
@@ -561,7 +701,7 @@ textarea {
 :root[data-backdrop="solidFallback"] .win-acrylic-header {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
-  background-color: var(--bg-gallery);
+  background-color: var(--win-workspace-canvas);
   border-bottom: 1px solid var(--win-stroke-divider);
 }
 
@@ -587,6 +727,11 @@ textarea {
     --win-stroke-control: rgba(0, 0, 0, 0.24);
     --win-stroke-control-bevel: rgba(0, 0, 0, 0.38);
     --win-stroke-card: rgba(0, 0, 0, 0.24);
+    --win-card-frame-stroke: rgba(0, 0, 0, 0.34);
+    --win-card-frame-stroke-hover: rgba(0, 0, 0, 0.52);
+    --win-card-inset-stroke: rgba(0, 0, 0, 0.24);
+    --win-doc-border: rgba(0, 0, 0, 0.34);
+    --win-doc-page-outline: rgba(0, 0, 0, 0.26);
     --win-stroke-flyout: rgba(0, 0, 0, 0.32);
     --win-stroke-divider: rgba(0, 0, 0, 0.24);
     --border-hairline: rgba(0, 0, 0, 0.24);
@@ -598,6 +743,11 @@ textarea {
     --win-stroke-control: rgba(255, 255, 255, 0.24);
     --win-stroke-control-bevel: rgba(255, 255, 255, 0.36);
     --win-stroke-card: rgba(255, 255, 255, 0.24);
+    --win-card-frame-stroke: rgba(255, 255, 255, 0.34);
+    --win-card-frame-stroke-hover: rgba(255, 255, 255, 0.54);
+    --win-card-inset-stroke: rgba(255, 255, 255, 0.26);
+    --win-doc-border: rgba(255, 255, 255, 0.36);
+    --win-doc-page-outline: rgba(255, 255, 255, 0.28);
     --win-stroke-flyout: rgba(255, 255, 255, 0.32);
     --win-stroke-divider: rgba(255, 255, 255, 0.24);
     --border-hairline: rgba(255, 255, 255, 0.24);
@@ -1042,6 +1192,30 @@ textarea {
   transition: transform 200ms var(--win-ease-out);
 }
 
+/* Calm neutral studio matte for alpha-transparent PNG / SVG / WebP / GIF / Design assets:
+   eliminates glaring white margins in dark mode while keeping both dark and light strokes legible */
+.charkle-alpha-stage {
+  background-color: var(--win-alpha-stage-a);
+  background-image: conic-gradient(
+    var(--win-alpha-stage-b) 25%,
+    var(--win-alpha-stage-a) 0 50%,
+    var(--win-alpha-stage-b) 0 75%,
+    var(--win-alpha-stage-a) 0
+  );
+  background-size: 14px 14px;
+}
+
+/* Readable document page card surface & border (light paper / calm dark slate-paper) */
+.charkle-doc-card {
+  background-color: var(--win-doc-surface);
+  box-shadow: inset 0 0 0 1px var(--win-doc-border);
+}
+
+.charkle-doc-card-sheet {
+  border: 1px solid var(--win-doc-page-outline);
+  background-color: var(--win-doc-surface);
+}
+
 @media (hover: hover) and (pointer: fine) {
   .group:hover .charkle-media-zoom {
     transform: scale(1.02);
@@ -1296,6 +1470,143 @@ textarea {
     opacity 180ms var(--win-ease-out);
 }
 
+/* Inspector category drag-to-reorder animations (finite one-shot, 0% idle CPU) */
+@keyframes win-inspector-pill-in {
+  from {
+    opacity: 0;
+    transform: scale(0.92) translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes win-inspector-pill-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+}
+
+@keyframes win-inspector-pill-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes win-inspector-pill-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes win-inspector-drop-bar-in {
+  from {
+    opacity: 0;
+    transform: scaleX(0.72);
+  }
+  to {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+}
+
+@keyframes win-inspector-group-settle {
+  0% {
+    box-shadow: 0 0 0 1.5px var(--accent), 0 4px 14px var(--accent-soft);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent, 0 0 0 transparent;
+  }
+}
+
+.win-inspector-group-card {
+  transition:
+    transform var(--win-duration-fast) var(--win-ease-out),
+    opacity var(--win-duration-fast) var(--win-ease-out),
+    border-color var(--win-duration-fast) var(--win-ease-out),
+    background-color var(--win-duration-fast) var(--win-ease-out),
+    box-shadow var(--win-duration-fast) var(--win-ease-out);
+}
+
+.win-inspector-group-card[data-pressing="true"] {
+  transition-duration: var(--win-duration-faster);
+  transform: scale(0.994);
+}
+
+.win-inspector-group-card[data-dragging-self="true"] {
+  opacity: 0.44;
+  transform: scale(0.985);
+}
+
+.win-inspector-group-card[data-just-dropped="true"] {
+  animation: win-inspector-group-settle 340ms var(--win-ease-out) 1 both;
+}
+
+.win-inspector-drop-indicator {
+  transform-origin: center;
+  animation: win-inspector-drop-bar-in var(--win-duration-fast) var(--win-ease-out) both;
+}
+
+.win-inspector-drag-pill {
+  transform-origin: top left;
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.16),
+    0 0 0 1px var(--win-stroke-flyout);
+  animation: win-inspector-pill-in var(--win-duration-fast) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.dark .win-inspector-drag-pill {
+  box-shadow:
+    0 12px 30px rgba(0, 0, 0, 0.48),
+    0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+
+.win-inspector-drag-pill[data-leaving="true"] {
+  animation: win-inspector-pill-out var(--win-duration-exit) var(--win-ease-out) both;
+}
+
+/* Sidebar major-section drag-to-reorder animations (1:1 Inspector Fluent 2 rhythm, 0% idle CPU) */
+.win-sidebar-section-card {
+  transition:
+    transform var(--win-duration-fast) var(--win-ease-out),
+    opacity var(--win-duration-fast) var(--win-ease-out),
+    border-color var(--win-duration-fast) var(--win-ease-out),
+    background-color var(--win-duration-fast) var(--win-ease-out),
+    box-shadow var(--win-duration-fast) var(--win-ease-out);
+}
+
+.win-sidebar-section-card[data-pressing="true"] {
+  transition-duration: var(--win-duration-faster);
+  transform: scale(0.994);
+}
+
+.win-sidebar-section-card[data-dragging-self="true"] {
+  opacity: 0.44;
+  transform: scale(0.985);
+}
+
+.win-sidebar-section-card[data-just-dropped="true"] {
+  animation: win-inspector-group-settle 340ms var(--win-ease-out) 1 both;
+}
+
+.win-sidebar-section-header {
+  transition:
+    background-color var(--win-duration-faster) var(--win-ease-out),
+    color var(--win-duration-faster) var(--win-ease-out);
+}
+
 /* =========================================================================
    Reduced Motion (prefers-reduced-motion & SPI_GETCLIENTAREAANIMATION)
    150ms pure opacity cross-fade, zero displacement / springs / shimmer.
@@ -1387,6 +1698,43 @@ textarea {
   .win-clip-handle[data-dragging="true"] {
     transform: none !important;
     transition: none !important;
+  }
+
+  .win-inspector-group-card,
+  .win-inspector-group-card[data-pressing="true"],
+  .win-inspector-group-card[data-dragging-self="true"] {
+    transform: none !important;
+    transition:
+      opacity 150ms linear,
+      border-color 150ms linear,
+      background-color 150ms linear;
+  }
+
+  .win-inspector-group-card[data-just-dropped="true"],
+  .win-inspector-drop-indicator {
+    animation: none;
+  }
+
+  .win-inspector-drag-pill {
+    animation: win-inspector-pill-fade-in 120ms linear both;
+  }
+
+  .win-inspector-drag-pill[data-leaving="true"] {
+    animation: win-inspector-pill-fade-out 120ms linear both;
+  }
+
+  .win-sidebar-section-card,
+  .win-sidebar-section-card[data-pressing="true"],
+  .win-sidebar-section-card[data-dragging-self="true"] {
+    transform: none !important;
+    transition:
+      opacity 150ms linear,
+      border-color 150ms linear,
+      background-color 150ms linear;
+  }
+
+  .win-sidebar-section-card[data-just-dropped="true"] {
+    animation: none;
   }
 }
 
@@ -1481,6 +1829,43 @@ textarea {
   transform: scale(1) !important;
 }
 
+:root[data-animations="disabled"] .win-inspector-group-card,
+:root[data-animations="disabled"] .win-inspector-group-card[data-pressing="true"],
+:root[data-animations="disabled"] .win-inspector-group-card[data-dragging-self="true"] {
+  transform: none !important;
+  transition:
+    opacity 150ms linear,
+    border-color 150ms linear,
+    background-color 150ms linear;
+}
+
+:root[data-animations="disabled"] .win-inspector-group-card[data-just-dropped="true"],
+:root[data-animations="disabled"] .win-inspector-drop-indicator {
+  animation: none;
+}
+
+:root[data-animations="disabled"] .win-inspector-drag-pill {
+  animation: win-inspector-pill-fade-in 120ms linear both;
+}
+
+:root[data-animations="disabled"] .win-inspector-drag-pill[data-leaving="true"] {
+  animation: win-inspector-pill-fade-out 120ms linear both;
+}
+
+:root[data-animations="disabled"] .win-sidebar-section-card,
+:root[data-animations="disabled"] .win-sidebar-section-card[data-pressing="true"],
+:root[data-animations="disabled"] .win-sidebar-section-card[data-dragging-self="true"] {
+  transform: none !important;
+  transition:
+    opacity 150ms linear,
+    border-color 150ms linear,
+    background-color 150ms linear;
+}
+
+:root[data-animations="disabled"] .win-sidebar-section-card[data-just-dropped="true"] {
+  animation: none;
+}
+
 /* =========================================================================
    Calm Minimal Scrollbars (Windows 11 Overlay Style)
    ========================================================================= */
@@ -1496,6 +1881,10 @@ textarea {
 .charkle-scroll {
   scrollbar-width: thin;
   scrollbar-color: rgba(128, 132, 142, 0.28) transparent;
+}
+
+.charkle-scroll-stable {
+  scrollbar-gutter: stable;
 }
 
 .charkle-scroll::-webkit-scrollbar {

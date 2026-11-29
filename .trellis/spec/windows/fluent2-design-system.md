@@ -51,7 +51,7 @@ Charkle 在 macOS、Web、Windows 三端共享同一产品灵魂，但桌面外�
 
 ### 3.1 总体几何布局
 
-窗口采用左侧 Mica 导航、右侧圆角工作画布和贯穿底边的状态栏。深色模式在导航栏、标题栏和状态栏使用低饱和深青色，素材画布维持中性色。
+窗口采用全区统一的 Windows 11 Mica Alt 透色材质，涵盖左侧导航轨、顶部融合标题栏、中间主内容区（画廊 / 情绪板 / Pinterest）、右侧检查器与底部状态栏；并默认自动读取 Windows 桌面壁纸或纯色背景主色，派生低饱和浅/深色统一色阶装饰全区表面（可在「设置 → 通用 → 外观」关闭并切回纯中性灰磨砂）。每个区域仅在透明窗口根容器上叠加单一半透明校准层，避免多层透明度叠加导致画面发灰变暗。
 
 ```text
 ┌───────────────────────────┬─────────────────────────────────────────────────────────┐
@@ -86,7 +86,7 @@ Charkle 在 macOS、Web、Windows 三端共享同一产品灵魂，但桌面外�
 2. **右侧融合顶条（`40px`，`Titlebar` 瘦身重构）**
    - 仅跨越右侧内容区上方（不再横穿左侧栏），承载于 Mica Alt 底层，保留完整窗口拖拽与双击最大化能力。
    - 文件夹路径和情绪板返回操作与搜索框并排。空间吃紧时上下文先收窄，保留搜索、拖动区和窗口按钮。
-   - `WorkspaceSearch` 使用 `32px` 高的胶囊输入框和 Fluent 焦点下划线。保留 `120ms` 防抖、回车立即搜索、清空、现有筛选范围和统一语义检索。`Ctrl+F` 只聚焦输入框，侧栏保持当前展开状态。空输入显示 `Ctrl+J` 入口。
+   - `WorkspaceSearch` 使用 `32px` 高、圆角 `--win-radius-search`（`8px`）的柔圆角输入框，采用 `.win-workspace-search` 均匀 `1px` 细描边且无底边投影或下划线（聚焦时切换为强调色均匀描边）。保留 `120ms` 防抖、回车立即搜索、清空、现有筛选范围和统一语义检索。`Ctrl+F` 只聚焦输入框，侧栏保持当前展开状态。空输入显示同心圆角（`--win-radius-control` / `4px`）的 `Ctrl+J` 入口。
    - **右侧工具槽（最多 4 个高价值系统微按钮 + 原生三键）**：
      - 区域截图采集（`Alt+Shift+A`）
      - 顶部悬浮窗开关（`Alt+Shift+S`）
@@ -94,15 +94,15 @@ Charkle 在 macOS、Web、Windows 三端共享同一产品灵魂，但桌面外�
      - **设置中心（`Ctrl+,`）**，打开现有居中浮窗。
      - 右端紧贴 `46 × 40px` × 3 个标准 Win11 窗口控制键（最小化 / 最大化含 `HTMAXBUTTON` Snap Layouts 同步 / 关闭悬停 `#C42B1C` 白字），使用精雕细线几何图标对齐 Windows 11 原生比例。
 
-3. **圆角抬升主内容画布（Elevated Layer Surface）**
-   - 紧贴融合顶条下方、导航轨右侧：设置 `border-top-left-radius: 8px`、`border-top: 1px solid var(--win-stroke-surface-card)`、`border-left: 1px solid var(--win-stroke-surface-card)`，背景采用高纯度中性灰层次面（Light `#F5F5F6` / Dark `#141518`），确保作品色彩零偏移且与左侧 Mica 形成清晰克制的前后景层次。
+3. **圆角主内容区（Unified Mica Canvas Surface）**
+   - 紧贴融合顶条下方、导航轨右侧：设置 `border-top-left-radius: 8px`、`border-top: 1px solid var(--win-stroke-surface-card)`、`border-left: 1px solid var(--win-stroke-surface-card)`，采用 `.charkle-canvas-surface` 与左侧导航轨一致的单层 Mica Alt 透色 + 桌面背景自动取色低饱和校准层（通过 `--win-workspace-mica-canvas` / `--win-workspace-canvas` 控制，外角使用 `8×8px` `radial-gradient` 零重叠补角，杜绝双层半透明叠加）。
    - **画廊可折叠吸顶头部（Collapsible Sticky Header）**：
      - 展开时显示 `28px / 600` 分区标题和筛选、排序、视图控件。视图弹层承载四种画廊模式及适用的密度控件。
      - **吸顶态（`scrollTop >= 36px`）**：大标题平滑上移并淡出，标题文字微缩移入吸顶条左侧，工具条背景平滑显现 `Acrylic` 半透明毛玻璃 + 1px 底分隔线（高度收敛为 `48px`），卡片在吸顶条后顺滑穿行。
      - 筛选、收件箱分拣和回收站沿用现有上下文工具条。现有子文件夹快捷入口以一行圆角卡片呈现，使用文件夹图标、名称和素材数；同一行保留新建子文件夹操作。
 
 4. **右侧检查器（`300px` Inspector Panel）**
-   - 与主画布并排于右侧抬升区域内，通过柔和的 `1px var(--win-stroke-divider)` 与略微降阶的表面色（`--win-surface-inspector`）区分层级，顶部平齐融合顶条下方；与 Quick Look 内的检查器保持 100% 组件复用与状态同步。
+   - 与主画布并排于右侧圆角工作区内，通过柔和的 `1px var(--win-stroke-divider)` 分隔，采用 `.charkle-inspector-surface`（`--win-workspace-mica-inspector` / `--win-workspace-inspector`）与左侧导航轨、中间主画布保持完全一致的单层 Mica Alt 桌面取色质感，内部信息卡使用 `.charkle-inspector-card`（`--win-workspace-card`）与输入槽 `--win-workspace-field` 协调呼应；内嵌于 Quick Look 浮层时自动使用不透明实色 `--win-workspace-inspector`，避免底层画廊卡片透出干扰阅读。
 
 5. **底部状态栏（`40px`）**
    - 状态栏占据独立布局行。画廊视图左侧显示当前结果数或选中数，右侧同步入口打开 Acrylic 详情浮层，沿用手动同步、传输进度、待传队列和存储设置。
@@ -129,9 +129,10 @@ Charkle 在 macOS、Web、Windows 三端共享同一产品灵魂，但桌面外�
 
 | 语义角色 | CSS Token | Light Mode | Dark Mode | 职责与说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| 工作区 Mica 校准层 | `--win-workspace-mica-rail` / `--win-workspace-mica-top` | `--win-mica-tint` | 对应深青实色的 `90%` 不透明度 | Win11 Mica Alt 开启时的侧栏和顶条 |
-| 工作区实色底面 | `--win-workspace-rail` / `--win-workspace-top` | `--win-solid-base` | `#102322` / `#142C2B` | 导航与顶条实色降级，底栏使用导航色 |
-| 导航选中与搜索填充 | `--win-workspace-nav-selected` / `--win-workspace-search` | `--win-subtle-active` / `--win-control-fill` | `#274441` | 导航选中行和常态搜索底面 |
+| 工作区 Mica 校准层 | `--win-workspace-mica-{rail,top,canvas,inspector}` | 动态桌面背景派生色（`50%–58%` 不透明度）；中性默认 `rgb(243..246 / 50–56%)` | 动态桌面背景派生色（`82%` 不透明度）；中性默认 `rgb(27..32 / 78%)` | Win11 Mica Alt 开启时的侧栏、顶条、底栏、主画廊与右侧检查器统一单层透色 |
+| 工作区实色底面 | `--win-workspace-{rail,top,canvas,inspector}` | 动态桌面背景派生浅色；中性默认 `#F3F3F3`–`#F6F6F5` | 动态桌面背景派生深色；中性默认 `#1B1C20`–`#202227` | Win10 / 减弱透明实色降级与 Quick Look 内嵌检查器底面 |
+| 导航选中与搜索填充 | `--win-workspace-nav-selected` / `--win-workspace-search` | 动态轻染 `14%` / 柔白 `62%` | 动态桌面背景派生深色控件阶（`L ≈ 21%`）；中性默认 `rgba(255,255,255,0.07–0.09)` | 导航选中行和常态搜索底面 |
+| 工作区检查器卡片与输入槽 | `--win-workspace-card` / `--win-workspace-field` | `rgba(255,255,255,0.66–0.82)` | 动态桌面背景派生微透卡面（`56%` / `72%`） | 右侧检查器分组卡片与输入框，随桌面色系柔和融入 |
 | 主画廊中性画布 | `--bg-gallery` | `#F5F5F6` | `#141518` | 主画廊与情绪板底色，与 `DESIGN.md` 高纯度中性灰严格一致 |
 | 抬升内容面（Layer） | `--win-layer-default` | `rgba(255, 255, 255, 0.72)` | `rgba(42, 44, 50, 0.42)` | 叠加在 Mica/次底面上的卡片容器与内容区 |
 | 浮起实面 / 弹窗底 | `--bg-elevated` | `#FFFFFF` | `#1C1D20` | ContentDialog、设置浮窗内容区、实色降级浮层 |
@@ -193,10 +194,11 @@ Windows 11 控件精致感的核心来源是**顶部/底部微光差的 1px 立�
 
 - **圆角体系（4px 基准，取消全屏泛滥的 20px 超级椭圆胶囊）**：
   - `--win-radius-control`: `4px`（按钮、输入框、Select、侧栏导航行、菜单项、小标签）
+  - `--win-radius-search`: `8px`（顶栏工作区搜索框外框；内部 `Ctrl+J` 快捷键徽章与清空按钮遵循同心原则使用 `--win-radius-control` `4px`）
   - `--win-radius-card`: `8px`（画廊素材卡片、检查器信息卡、设置分组卡、情绪板缩略卡）
   - `--win-radius-overlay`: `8px`（右键菜单壳、Popover、Dropdown、Toast、多选浮条、主画布左上角）
   - `--win-radius-dialog`: `10px`（`ContentDialog` 与居中设置浮窗外壳；内部子卡遵循同心原则 `6px`–`8px`）
-  - 开关轨道、激活竖条、状态指示点、顶栏搜索和计数徽章使用胶囊圆角。
+  - 开关轨道、激活竖条、状态指示点和计数徽章使用胶囊圆角；顶栏搜索框使用 `--win-radius-search`（`8px`）柔圆角，内部快捷键徽章与清空按钮使用 `--win-radius-control`（`4px`）同心圆角。
 - **字体栈与字阶**：
   - 正文与控件：`"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif`
   - 大标题：`"Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif`

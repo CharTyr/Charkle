@@ -423,6 +423,7 @@ describe('Code Review Fixes Regression Suite', () => {
 
     render(<InspectorView active />);
 
+    fireEvent.click(screen.getByTestId('inspector-group-toggle-sourceMedia'));
     expect(await screen.findByText('网页摘要与媒体提取')).toBeInTheDocument();
     expect(screen.getByText('一篇关于版式节奏与视觉层级的长文摘要。')).toBeInTheDocument();
 

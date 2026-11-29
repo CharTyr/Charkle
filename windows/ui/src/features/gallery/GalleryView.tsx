@@ -332,7 +332,7 @@ export const GalleryView: React.FC = () => {
         if (e.currentTarget === e.target) setHtmlDragHovering(false);
       }}
       onDrop={(e) => void handleExternalDrop(e)}
-      className="relative flex-1 min-w-0 min-h-0 flex flex-col bg-[var(--bg-gallery)] overflow-hidden"
+      className="charkle-canvas-surface relative flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden"
     >
       {/* Full-Height Gallery Content Stage with Fluent Entrance / Drill-in transitions */}
       <m.div

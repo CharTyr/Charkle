@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { App } from '../App';
 import { InMemoryMockTransport, setTransport } from '../api/transport';
 import {
+  DEFAULT_INSPECTOR_EXPANDED_GROUPS,
+  DEFAULT_INSPECTOR_GROUP_ORDER,
   useCoordinatorStore,
   useLibraryStore,
   useMoodboardStore,
@@ -18,6 +20,8 @@ function resetAllStores() {
     sidebarCollapsed: false,
     inspectorOpen: true,
     inspectorTab: 'info',
+    inspectorGroupOrder: [...DEFAULT_INSPECTOR_GROUP_ORDER],
+    inspectorExpandedGroups: [...DEFAULT_INSPECTOR_EXPANDED_GROUPS],
     visualFilterBarOpen: false,
     layoutMode: 'verticalMasonry',
     cardScale: 236,
@@ -94,16 +98,18 @@ describe('macOS Native Parity: Quick Look Inspector Sync, Moodboard Reveal-in-Li
       expect(screen.getByTestId('quicklook-overlay')).toBeInTheDocument();
     });
 
-    // Switch Inspector tab to "类似项目" inside Quick Look and verify coordinator store stays synchronized
-    const similarButtons = screen.getAllByRole('radio', { name: /类似项目/ });
-    fireEvent.click(similarButtons[similarButtons.length - 1]);
-    expect(useCoordinatorStore.getState().inspectorTab).toBe('similar');
+    // Top two-tab switcher is removed; Similar Assets is merged as a unified collapsible category synced 1:1 with main workspace
+    expect(screen.queryByRole('radiogroup', { name: '检查器标签页' })).toBeNull();
+    const similarToggles = screen.getAllByTestId('inspector-group-toggle-similar');
+    fireEvent.click(similarToggles[similarToggles.length - 1]);
+    expect(useCoordinatorStore.getState().inspectorExpandedGroups).toContain('similar');
 
     // Spacebar closes Quick Look cleanly
     fireEvent.keyDown(window, { code: 'Space', key: ' ' });
     await waitFor(() => {
       expect(useCoordinatorStore.getState().quickLookAssetId).toBeNull();
     });
+    expect(useCoordinatorStore.getState().inspectorExpandedGroups).toContain('similar');
   });
 
   it('supports Moodboard node right-click "在素材库中定位" with return-to-board toast CTA', async () => {
