@@ -316,7 +316,8 @@ public struct SidebarView: View {
                         .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                 }
                 .buttonStyle(CharkleButtonStyle(.subtle, size: .icon, iconDimension: 34))
-                .help("展开侧边栏 (⌘\\)")
+                .accessibilityLabel("展开侧边栏")
+                .charkleTooltip("展开侧边栏", shortcut: "⌘\\", group: "sidebar-rail", edge: .trailing)
 
                 Button {
                     coordinator.isJumpAnywherePresented = true
@@ -329,7 +330,8 @@ public struct SidebarView: View {
                         .contentShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
                 }
                 .buttonStyle(CharkleTactileButtonStyle())
-                .help("快速跳转 (⌘J)")
+                .accessibilityLabel("快速跳转")
+                .charkleTooltip("快速跳转", shortcut: "⌘J", group: "sidebar-rail", edge: .trailing)
             }
             .padding(.top, 2)
             .padding(.bottom, 8)
@@ -414,7 +416,11 @@ public struct SidebarView: View {
                                 )
                             }
                             .buttonStyle(.plain)
-                            .help("\(folder.name) (\(library.subtreeAssetCount(for: folder.id)))")
+                            .charkleTooltip(
+                                "\(folder.name) (\(library.subtreeAssetCount(for: folder.id)))",
+                                group: "sidebar-rail",
+                                edge: .trailing
+                            )
                             .onDrop(
                                 of: [.plainText, .fileURL, .url, .image],
                                 isTargeted: Binding(
@@ -454,7 +460,8 @@ public struct SidebarView: View {
                                 )
                         }
                         .buttonStyle(.plain)
-                        .help("全部标签 (\(library.tagCounts.count))")
+                        .accessibilityLabel("全部标签")
+                        .charkleTooltip("全部标签 (\(library.tagCounts.count))", group: "sidebar-rail", edge: .trailing)
                         .popover(isPresented: $isAllTagsPopoverPresented, arrowEdge: .trailing) {
                             allTagsPopoverContent
                                 .environment(\.charkleAccentSource, accentSource)
@@ -504,7 +511,8 @@ public struct SidebarView: View {
                     .foregroundStyle(coordinator.isSettingsPresented ? activeAccent : CharkleTheme.secondaryInk(for: colorScheme))
                     .frame(width: 38, height: 34)
             }
-            .help("设置 (⌘,)")
+            .accessibilityLabel("设置")
+            .charkleTooltip("设置", shortcut: "⌘,", group: "sidebar-rail", edge: .trailing)
             .padding(.vertical, 8)
         }
     }
@@ -563,7 +571,8 @@ public struct SidebarView: View {
             )
         }
         .buttonStyle(.plain)
-        .help(tooltip)
+        .accessibilityLabel(tooltip)
+        .charkleTooltip(tooltip, group: "sidebar-rail", edge: .trailing)
     }
 
     // MARK: - Expanded Full Sidebar (232pt)
@@ -594,7 +603,7 @@ public struct SidebarView: View {
                         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous))
                     }
                     .buttonStyle(CharkleTactileButtonStyle())
-                    .help("快速跳转 (⌘J)")
+                    .charkleTooltip("快速跳转", shortcut: "⌘J", group: "sidebar-top", edge: .bottom)
 
                     Button {
                         coordinator.isSidebarCollapsed = true
@@ -604,7 +613,8 @@ public struct SidebarView: View {
                             .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                     }
                     .buttonStyle(CharkleButtonStyle(.subtle, size: .icon, iconDimension: 26))
-                    .help("收起侧边栏 (⌘\\)")
+                    .accessibilityLabel("收起侧边栏")
+                    .charkleTooltip("收起侧边栏", shortcut: "⌘\\", group: "sidebar-top", edge: .bottom)
                 }
                 .padding(.horizontal, 12)
             }
@@ -643,7 +653,8 @@ public struct SidebarView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .help("智能去重 (⇧⌘D)")
+                            .accessibilityLabel("智能去重")
+                            .charkleTooltip("智能去重", shortcut: "⇧⌘D", group: "sidebar-headers", edge: .trailing)
                         }
                     }
                     .padding(.trailing, 10)
@@ -738,7 +749,7 @@ public struct SidebarView: View {
                             }
                         }
                         .buttonStyle(CharkleButtonStyle(.subtle, size: .xs, cornerRadius: 999))
-                        .help("新建情绪板 (⌘N)")
+                        .charkleTooltip("新建情绪板", shortcut: "⌘N", group: "sidebar-headers", edge: .trailing)
                     }
                     .padding(.trailing, 10)
 
@@ -821,7 +832,8 @@ public struct SidebarView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("新建智能文件夹")
+                        .accessibilityLabel("新建智能文件夹")
+                        .charkleTooltip("新建智能文件夹", group: "sidebar-headers", edge: .trailing)
                     }
                     .padding(.trailing, 10)
 
@@ -903,7 +915,8 @@ public struct SidebarView: View {
                             .menuIndicator(.hidden)
                             .fixedSize()
                             .frame(width: 20)
-                            .help("排序文件夹")
+                            .accessibilityLabel("排序文件夹")
+                            .charkleTooltip("排序文件夹", group: "sidebar-headers", edge: .trailing)
                         }
                         if let onImportMaterialPackage {
                             Button {
@@ -916,7 +929,8 @@ public struct SidebarView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .help("导入素材包 (⇧⌘I)")
+                            .accessibilityLabel("导入素材包")
+                            .charkleTooltip("导入素材包", shortcut: "⇧⌘I", group: "sidebar-headers", edge: .trailing)
                         }
                         Button {
                             toggleFolderCreation(target: .root)
@@ -928,7 +942,8 @@ public struct SidebarView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("新建文件夹")
+                        .accessibilityLabel("新建文件夹")
+                        .charkleTooltip("新建文件夹", group: "sidebar-headers", edge: .trailing)
                     }
                     .padding(.trailing, 10)
                     .padding(.vertical, 2)
@@ -1063,9 +1078,9 @@ public struct SidebarView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
             }
+            .charkleTooltip("设置", shortcut: "⌘,", group: "sidebar-footer", edge: .top)
             .padding(.horizontal, 8)
             .padding(.vertical, 7)
-            .help("设置 (⌘,)")
         }
     }
 
@@ -1108,7 +1123,11 @@ public struct SidebarView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(isTagsSectionExpanded ? "收起标签" : "展开标签")
+                .charkleTooltip(
+                    isTagsSectionExpanded ? "收起标签" : "展开标签",
+                    group: "sidebar-headers",
+                    edge: .top
+                )
 
                 Button {
                     isAllTagsPopoverPresented = true
@@ -1123,13 +1142,13 @@ public struct SidebarView: View {
                         .contentShape(Capsule(style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .charkleTooltip("全部标签 (\(library.tagCounts.count))", group: "sidebar-headers", edge: .trailing)
                 .padding(.bottom, 4)
                 .popover(isPresented: $isAllTagsPopoverPresented, arrowEdge: .trailing) {
                     allTagsPopoverContent
                         .environment(\.charkleAccentSource, accentSource)
                         .tint(activeAccent)
                 }
-                .help("全部标签 (\(library.tagCounts.count))")
 
                 Button {
                     withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
@@ -1144,9 +1163,14 @@ public struct SidebarView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(isTagsSectionExpanded ? "收起标签" : "展开标签")
+                .charkleTooltip(
+                    isTagsSectionExpanded ? "收起标签" : "展开标签",
+                    group: "sidebar-headers",
+                    edge: .trailing
+                )
                 .padding(.trailing, 8)
                 .padding(.bottom, 4)
-                .help(isTagsSectionExpanded ? "收起标签" : "展开标签")
             }
 
             if isTagsSectionExpanded {
@@ -1440,7 +1464,7 @@ public struct SidebarView: View {
                         Image(systemName: "arrow.down.circle.fill")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
-                            .help("已保留在本地")
+                            .charkleTooltip("已保留在本地", group: "sidebar-folder-actions", edge: .top)
                     }
 
                     let displayCount = library.subtreeAssetCount(for: folder.id)
@@ -1469,7 +1493,8 @@ public struct SidebarView: View {
                         .onTapGesture {
                             toggleFolderCreation(target: .subfolder(folder.id))
                         }
-                        .help("新建子文件夹")
+                        .accessibilityLabel("新建子文件夹")
+                        .charkleTooltip("新建子文件夹", group: "sidebar-folder-actions", edge: .trailing)
                 }
             }
             .padding(.leading, 4 + indent)
@@ -2109,14 +2134,14 @@ extension SidebarView {
                     Circle()
                         .fill(CharkleTheme.positive(for: colorScheme))
                         .frame(width: 6, height: 6)
-                        .help("当前活跃情绪板")
+                        .charkleTooltip("当前活跃情绪板", group: "sidebar-row-badges", edge: .top)
                 }
 
                 if isPinnedOffline {
                     Image(systemName: "arrow.down.circle.fill")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                        .help("已保留在本地")
+                        .charkleTooltip("已保留在本地", group: "sidebar-row-badges", edge: .top)
                 }
 
                 if let count = badgeCount, count > 0 {

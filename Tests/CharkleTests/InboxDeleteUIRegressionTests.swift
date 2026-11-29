@@ -130,17 +130,17 @@ struct InboxDeleteUIRegressionTests {
         // 2. MainWindowView: window-wide Delete + Inbox Triage Bar trailing Trash button + Undo helper
         #expect(mainWindow.contains("trashGalleryAssetsWithUndo("))
         #expect(mainWindow.contains("trashQuickLookAssetWithUndo("))
-        #expect(mainWindow.contains("移至废纸篓 (⌫)"))
+        #expect(mainWindow.contains(".charkleTooltip(\"移至废纸篓\", shortcut: \"⌫\", group: \"inbox-triage\""))
 
-        // 3. InspectorView: single-asset Quick Actions 4th subtle segment Delete button
-        #expect(inspector.contains("Label(\"删除\", systemImage: \"trash\")"))
-        #expect(inspector.contains(".help(\"移至废纸篓 (Delete)\")"))
+        // 3. InspectorView: single-asset Quick Actions 4th subtle icon-only Delete button
+        #expect(inspector.contains("Image(systemName: \"trash\")") && inspector.contains("InspectorQuickActionButtonStyle(isDestructive: true)"))
+        #expect(inspector.contains(".charkleTooltip(\"移至废纸篓\", shortcut: \"⌫\", group: \"inspector-quick-actions\""))
         #expect(inspector.contains("library.trashAssets([id])"))
 
         // 4. CompactIndexGalleryView: quiet hover Trash & Permanent Delete buttons + keyboard delete
         #expect(compactGallery.contains("let onTrashAsset: () -> Void"))
         #expect(compactGallery.contains("trashCompactAssetsWithUndo("))
-        #expect(compactGallery.contains(".help(\"移至废纸篓\")"))
+        #expect(compactGallery.contains(".charkleTooltip(\"移至废纸篓\", shortcut: \"⌫\", group: \"compact-row-actions\""))
 
         // 5. VirtualizedMasonryView: performKeyEquivalent (⌘⌫) + keyDown (51/117) fallback
         #expect(masonry.contains("triggerKeyboardDeleteSelection()"))
@@ -148,7 +148,7 @@ struct InboxDeleteUIRegressionTests {
         #expect(masonry.contains("callbacks.onPermanentlyDeleteAssets(targets)"))
 
         // 6. QuickLookOverlayView: bottom HUD trash button + keyboard Delete
-        #expect(quickLook.contains("hudIconButton(\"trash\", help: \"移至废纸篓 (Delete)\")"))
+        #expect(quickLook.contains("hudIconButton(\"trash\", help: \"移至废纸篓\", shortcut: \"⌫\")"))
         #expect(quickLook.contains("trashCurrentQuickLookAsset()"))
 
         // 7. CharkleAppEntry: Edit menu 移至废纸篓 (⌘⌫) under CommandGroup(after: .pasteboard)

@@ -1,4 +1,5 @@
 import AppKit
+import CharkleCanvas
 import CharkleCore
 import SwiftUI
 
@@ -295,7 +296,8 @@ public struct PinterestExploreWorkspaceView: View {
                     }
                     .buttonStyle(.plain)
                     .charkleLiquidGlass(.regular, in: Circle(), interactive: true)
-                    .help("展开左侧边栏")
+                    .accessibilityLabel("展开左侧边栏")
+                    .charkleTooltip("展开左侧边栏", group: "pinterest-controls", edge: .bottom)
                 }
 
                 // Feed Source & Boards Switcher
@@ -416,7 +418,7 @@ public struct PinterestExploreWorkspaceView: View {
                 }
                 .buttonStyle(.plain)
                 .charkleLiquidGlass(.regular, in: Capsule(style: .continuous), interactive: true)
-                .help("导入画板收藏")
+                .charkleTooltip("导入画板收藏", group: "pinterest-controls", edge: .bottom)
 
                 // Zoom Controls & Reset Camera Capsule
                 HStack(spacing: 2) {
@@ -429,7 +431,8 @@ public struct PinterestExploreWorkspaceView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("缩小")
+                    .accessibilityLabel("缩小")
+                    .charkleTooltip("缩小", group: "pinterest-controls", edge: .bottom)
 
                     Button {
                         cameraCommand = PinterestCameraCommandMac(action: .resetCenter)
@@ -440,7 +443,7 @@ public struct PinterestExploreWorkspaceView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("重置视图")
+                    .charkleTooltip("重置视图", group: "pinterest-controls", edge: .bottom)
 
                     Button {
                         cameraCommand = PinterestCameraCommandMac(action: .zoomBy(1.28))
@@ -451,7 +454,8 @@ public struct PinterestExploreWorkspaceView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("放大")
+                    .accessibilityLabel("放大")
+                    .charkleTooltip("放大", group: "pinterest-controls", edge: .bottom)
                 }
                 .padding(.horizontal, 4)
                 .frame(height: 36)
@@ -570,7 +574,7 @@ public struct PinterestExploreWorkspaceView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help(tooltip)
+        .charkleTooltip(tooltip, group: "pinterest-controls", edge: .top)
     }
 
     // MARK: - Floating Shopping-Cart Collection Tray ("托盘")
@@ -843,7 +847,7 @@ public struct PinterestExploreWorkspaceView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help("查看详情")
+                .charkleTooltip("查看详情", group: "pinterest-controls", edge: .top)
 
                 HStack {
                     Button {
@@ -855,7 +859,8 @@ public struct PinterestExploreWorkspaceView: View {
                             .background(Circle().fill(Color.black.opacity(isSelected ? 0.65 : 0.40)).padding(2))
                     }
                     .buttonStyle(.plain)
-                    .help(isSelected ? "取消勾选" : "勾选")
+                    .accessibilityLabel(isSelected ? "取消勾选" : "勾选")
+                    .charkleTooltip(isSelected ? "取消勾选" : "勾选", group: "pinterest-controls", edge: .top)
 
                     Spacer()
 
@@ -869,7 +874,8 @@ public struct PinterestExploreWorkspaceView: View {
                             .background(Color.black.opacity(0.56), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("从托盘移除")
+                    .accessibilityLabel("从托盘移除")
+                    .charkleTooltip("从托盘移除", group: "pinterest-controls", edge: .top)
                 }
                 .padding(6)
 
@@ -924,9 +930,10 @@ public struct PinterestExploreWorkspaceView: View {
                     }
                     .buttonStyle(.plain)
                     .charkleLiquidGlass(.regular, in: Circle(), interactive: true)
+                    .accessibilityLabel("展开左侧边栏")
+                    .charkleTooltip("展开左侧边栏", group: "pinterest-controls", edge: .bottom)
                     .padding(.leading, 86)
                     .padding(.top, 8)
-                    .help("展开左侧边栏")
                 }
             }
             Spacer()
@@ -1134,14 +1141,16 @@ private struct PinterestPinDetailOverlayMac: View {
                                 .font(.system(size: 12.5, weight: .medium))
                         }
                         .buttonStyle(CharkleButtonStyle(.subtle, size: .icon, iconDimension: 28))
-                        .help("在浏览器打开 Pinterest 原条目页")
+                        .accessibilityLabel("在浏览器打开 Pinterest 原条目页")
+                        .charkleTooltip("在浏览器打开 Pinterest 原条目页", group: "pinterest-controls", edge: .bottom)
 
                         Button(action: onClose) {
                             Image(systemName: "xmark")
                                 .font(.system(size: 12, weight: .semibold))
                         }
                         .buttonStyle(CharkleButtonStyle(.subtle, size: .icon, iconDimension: 28))
-                        .help("关闭 (Esc)")
+                        .accessibilityLabel("关闭")
+                        .charkleTooltip("关闭", shortcut: "Esc", group: "pinterest-controls", edge: .bottom)
                     }
                     .padding(.horizontal, 18)
                     .padding(.vertical, 12)
@@ -1262,7 +1271,7 @@ private struct PinterestPinDetailOverlayMac: View {
                 }
             }
             .buttonStyle(.plain)
-            .help("点击查看大图预览")
+            .charkleTooltip("点击查看大图预览", group: "pinterest-controls", edge: .top)
 
             // Right: Metadata & Shopping-Cart / Import Actions
             VStack(alignment: .leading, spacing: 12) {
@@ -1481,8 +1490,9 @@ private struct PinterestPinDetailOverlayMac: View {
                     .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: CharkleTheme.hairlineWidth))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(inTray ? "移出采集托盘" : "加入采集托盘")
+            .charkleTooltip(inTray ? "移出采集托盘" : "加入采集托盘", group: "pinterest-controls", edge: .top)
             .padding(7)
-            .help(inTray ? "移出采集托盘" : "加入采集托盘")
         }
     }
 

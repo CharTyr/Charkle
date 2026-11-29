@@ -338,7 +338,8 @@ public struct QuickLookOverlayView: View {
                                 .charkleLiquidGlass(.darkNotch, in: Circle(), interactive: true)
                         }
                         .buttonStyle(CharkleTactileButtonStyle())
-                        .help("切换详情栏 (⌘⌥I)")
+                        .accessibilityLabel("切换详情栏")
+                        .charkleTooltip("切换详情栏", shortcut: "⌥⌘I", group: "quicklook-top", edge: .bottom)
 
                         Button(action: performDismiss) {
                             Image(systemName: "xmark")
@@ -348,7 +349,8 @@ public struct QuickLookOverlayView: View {
                                 .charkleLiquidGlass(.darkNotch, in: Circle(), interactive: true)
                         }
                         .buttonStyle(CharkleTactileButtonStyle())
-                        .help("关闭 (Space)")
+                        .accessibilityLabel("关闭")
+                        .charkleTooltip("关闭", shortcut: "Space", group: "quicklook-top", edge: .bottom)
                     }
                     .padding(.leading, 88)
                     .padding(.trailing, 20)
@@ -998,13 +1000,13 @@ public struct QuickLookOverlayView: View {
                             )
                         }
                         .buttonStyle(CharkleTactileButtonStyle())
-                        .help("长图滚动 / 适应窗口")
+                        .charkleTooltip("长图滚动 / 适应窗口", group: "quicklook-hud", edge: .top)
 
                         hudDivider
                     }
 
                     HStack(spacing: 4) {
-                        hudIconButton("minus.magnifyingglass", help: "缩小") {
+                        hudIconButton("minus.magnifyingglass", help: "缩小", shortcut: "-") {
                             stepZoom(by: 0.8)
                         }
                         Text("\(Int((zoomScale * 100).rounded()))%")
@@ -1012,10 +1014,10 @@ public struct QuickLookOverlayView: View {
                             .monospacedDigit()
                             .foregroundStyle(.white.opacity(0.88))
                             .frame(minWidth: 42)
-                        hudIconButton("plus.magnifyingglass", help: "放大") {
+                        hudIconButton("plus.magnifyingglass", help: "放大", shortcut: "+") {
                             stepZoom(by: 1.25)
                         }
-                        hudIconButton("1.magnifyingglass", help: "重置缩放 (0)") {
+                        hudIconButton("1.magnifyingglass", help: "重置缩放", shortcut: "0") {
                             resetViewTransform()
                         }
                     }
@@ -1023,22 +1025,24 @@ public struct QuickLookOverlayView: View {
                     hudDivider
 
                     HStack(spacing: 2) {
-                        hudIconButton("rotate.left", help: "左旋 90° (⇧R)") {
+                        hudIconButton("rotate.left", help: "左旋 90°", shortcut: "⇧R") {
                             rotatePreview(by: -90)
                         }
-                        hudIconButton("rotate.right", help: "右旋 90° (R)") {
+                        hudIconButton("rotate.right", help: "右旋 90°", shortcut: "R") {
                             rotatePreview(by: 90)
                         }
                         hudIconButton(
                             "arrow.left.and.right.righttriangle.left.righttriangle.right",
-                            help: "水平翻转 (⇧H)",
+                            help: "水平翻转",
+                            shortcut: "⇧H",
                             isActive: flipHorizontal
                         ) {
                             toggleFlip(horizontal: true)
                         }
                         hudIconButton(
                             "arrow.up.and.down.righttriangle.up.righttriangle.down",
-                            help: "上下翻转 (⇧V)",
+                            help: "上下翻转",
+                            shortcut: "⇧V",
                             isActive: flipVertical
                         ) {
                             toggleFlip(horizontal: false)
@@ -1066,7 +1070,7 @@ public struct QuickLookOverlayView: View {
                                 )
                             }
                             .buttonStyle(CharkleTactileButtonStyle())
-                            .help("还原变换")
+                            .charkleTooltip("还原变换", group: "quicklook-hud", edge: .top)
                             .transition(CharkleMotion.originTransition(anchor: .trailing, scale: 0.94, reduced: reduceMotion))
                         }
                     }
@@ -1108,7 +1112,7 @@ public struct QuickLookOverlayView: View {
                     }
                     .buttonStyle(CharkleTactileButtonStyle())
                     .disabled(isCapturingCoverFrame)
-                    .help("设当前帧为封面")
+                    .charkleTooltip("设当前帧为封面", group: "quicklook-hud", edge: .top)
 
                     hudDivider
                 }
@@ -1215,7 +1219,8 @@ public struct QuickLookOverlayView: View {
                     .buttonStyle(CharkleMenuTriggerButtonStyle())
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .help("加入情绪板")
+                    .accessibilityLabel("加入情绪板")
+                    .charkleTooltip("加入情绪板", group: "quicklook-hud", edge: .top)
                 }
 
                 if originalURL != nil {
@@ -1223,7 +1228,7 @@ public struct QuickLookOverlayView: View {
                         Task { _ = await library.revealInFinder(assetID: asset.id) }
                     }
                     if !asset.isTrashed {
-                        hudIconButton("doc.on.doc", help: "拷贝") {
+                        hudIconButton("doc.on.doc", help: "拷贝", shortcut: "⌘C") {
                             Task {
                                 _ = await library.copyAssetsToPasteboard([asset.id])
                                 coordinator.showToast("已拷贝到剪贴板", icon: "doc.on.doc")
@@ -1242,7 +1247,7 @@ public struct QuickLookOverlayView: View {
                 if !asset.isTrashed {
                     hudDivider
 
-                    hudIconButton("trash", help: "移至废纸篓 (Delete)") {
+                    hudIconButton("trash", help: "移至废纸篓", shortcut: "⌫") {
                         trashCurrentQuickLookAsset()
                     }
                 }
@@ -1443,7 +1448,13 @@ public struct QuickLookOverlayView: View {
         return event
     }
 
-    private func hudIconButton(_ systemName: String, help: String, isActive: Bool = false, action: @escaping () -> Void) -> some View {
+    private func hudIconButton(
+        _ systemName: String,
+        help: String,
+        shortcut: String? = nil,
+        isActive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 13, weight: .medium))
@@ -1455,7 +1466,8 @@ public struct QuickLookOverlayView: View {
                 )
         }
         .buttonStyle(CharkleTactileButtonStyle())
-        .help(help)
+        .accessibilityLabel(help)
+        .charkleTooltip(help, shortcut: shortcut, group: "quicklook-hud", edge: .top)
     }
 
     private var hudDivider: some View {

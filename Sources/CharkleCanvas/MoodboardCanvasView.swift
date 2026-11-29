@@ -903,7 +903,7 @@ public struct MoodboardCanvasView: View {
                         }
                     }
             )
-            .help("拖拽旋转")
+            .charkleTooltip("拖拽旋转", group: "moodboard-handles", edge: .top)
 
             Rectangle()
                 .fill(Color.accentColor.opacity(0.75))
@@ -956,7 +956,7 @@ public struct MoodboardCanvasView: View {
                     .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: CanvasSurface.Radius.chip, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .help("重置角度")
+                .charkleTooltip("重置角度", group: "moodboard-transform", edge: .top)
             }
 
             Divider().frame(height: 16).padding(.horizontal, 2)
@@ -999,7 +999,8 @@ public struct MoodboardCanvasView: View {
                 )
         }
         .buttonStyle(.plain)
-        .help(label)
+        .accessibilityLabel(label)
+        .charkleTooltip(label, group: "moodboard-transform", edge: .top)
     }
 
     // MARK: - Selection & Quick Look Helpers
@@ -1452,7 +1453,7 @@ public struct MoodboardCanvasView: View {
                                 commitResizeWithGroupReflow(for: node.id)
                             }
                     )
-                    .help("缩放并重排")
+                    .charkleTooltip("缩放并重排", group: "moodboard-handles", edge: .top)
                 }
             }
 
@@ -1558,7 +1559,7 @@ public struct MoodboardCanvasView: View {
                             commitResizeWithGroupReflow(for: node.id)
                         }
                 )
-                .help("调整尺寸")
+                .charkleTooltip("调整尺寸", group: "moodboard-handles", edge: .top)
             }
         }
     }
@@ -2005,7 +2006,8 @@ public struct MoodboardCanvasView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .help(swatch.name)
+                .accessibilityLabel(swatch.name)
+                .charkleTooltip(swatch.name, group: "moodboard-dock", edge: .top)
             }
             Picker("", selection: $inkWidth) {
                 Text("细").tag(2.0)
@@ -2042,7 +2044,7 @@ public struct MoodboardCanvasView: View {
                     )
             }
             .buttonStyle(.plain)
-            .help("虚线")
+            .charkleTooltip("虚线", group: "moodboard-dock", edge: .top)
         }
     }
 
@@ -2079,7 +2081,8 @@ public struct MoodboardCanvasView: View {
                             )
                     }
                     .buttonStyle(.plain)
-                    .help("\(tool.label) (\(tool.shortcutHint))")
+                    .accessibilityLabel(tool.label)
+                    .charkleTooltip(tool.label, shortcut: tool.shortcutHint, group: "moodboard-dock", edge: .top)
                 }
 
                 // Contextual Ink Pen swatch & width controls (inline on wide displays)
@@ -2114,10 +2117,10 @@ public struct MoodboardCanvasView: View {
                 dockDivider
 
                 // Undo / Redo
-                dockIconButton(systemName: "arrow.uturn.backward", help: "撤销", disabled: !canUndo, side: actionSide, iconSize: iconSize, cornerRadius: dockItemRadius) {
+                dockIconButton(systemName: "arrow.uturn.backward", help: "撤销", shortcut: "⌘Z", disabled: !canUndo, side: actionSide, iconSize: iconSize, cornerRadius: dockItemRadius) {
                     callbacks.onUndo()
                 }
-                dockIconButton(systemName: "arrow.uturn.forward", help: "重做", disabled: !canRedo, side: actionSide, iconSize: iconSize, cornerRadius: dockItemRadius) {
+                dockIconButton(systemName: "arrow.uturn.forward", help: "重做", shortcut: "⇧⌘Z", disabled: !canRedo, side: actionSide, iconSize: iconSize, cornerRadius: dockItemRadius) {
                     callbacks.onRedo()
                 }
 
@@ -2189,7 +2192,7 @@ public struct MoodboardCanvasView: View {
                 .buttonStyle(CanvasMenuTriggerButtonStyle())
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help("导出")
+                .charkleTooltip("导出", group: "moodboard-dock", edge: .top)
             }
             .padding(dockPadding)
             .canvasLiquidGlass(in: RoundedRectangle(cornerRadius: dockRadius, style: .continuous))
@@ -2199,6 +2202,7 @@ public struct MoodboardCanvasView: View {
     private func dockIconButton(
         systemName: String,
         help: String,
+        shortcut: String? = nil,
         disabled: Bool = false,
         side: CGFloat = 28,
         iconSize: CGFloat = 13,
@@ -2214,7 +2218,8 @@ public struct MoodboardCanvasView: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-        .help(help)
+        .accessibilityLabel(help)
+        .charkleTooltip(help, shortcut: shortcut, group: "moodboard-dock", edge: .top)
     }
 
     private var dockDivider: some View {
@@ -4344,7 +4349,8 @@ private struct FreeformZoomControlsPill: View {
                     .frame(width: btnSide, height: btnSide)
             }
             .buttonStyle(.plain)
-            .help("缩小")
+            .accessibilityLabel("缩小")
+            .charkleTooltip("缩小", group: "moodboard-dock", edge: .top)
 
             Button {
                 onResetZoom()
@@ -4355,7 +4361,7 @@ private struct FreeformZoomControlsPill: View {
                     .frame(minWidth: compact ? 36 : 42)
             }
             .buttonStyle(.plain)
-            .help("重置缩放")
+            .charkleTooltip("重置缩放", group: "moodboard-dock", edge: .top)
 
             Button {
                 onZoomStep(1.22)
@@ -4365,7 +4371,8 @@ private struct FreeformZoomControlsPill: View {
                     .frame(width: btnSide, height: btnSide)
             }
             .buttonStyle(.plain)
-            .help("放大")
+            .accessibilityLabel("放大")
+            .charkleTooltip("放大", group: "moodboard-dock", edge: .top)
 
             Rectangle()
                 .fill(CanvasSurface.hairline(for: colorScheme))
@@ -4379,7 +4386,8 @@ private struct FreeformZoomControlsPill: View {
                     .frame(width: btnSide, height: btnSide)
             }
             .buttonStyle(.plain)
-            .help("适合画布")
+            .accessibilityLabel("适合画布")
+            .charkleTooltip("适合画布", group: "moodboard-dock", edge: .top)
         }
         .padding(.horizontal, compact ? 6 : 8)
         .padding(.vertical, compact ? 4 : 5)

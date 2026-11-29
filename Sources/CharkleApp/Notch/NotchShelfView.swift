@@ -311,7 +311,8 @@ public struct NotchShelfView: View {
                             .background(Color.white.opacity(shelfState.isPinnedOpen ? 0.16 : 0.08), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help(shelfState.isPinnedOpen ? "取消固定" : "固定展开")
+                    .accessibilityLabel(shelfState.isPinnedOpen ? "取消固定" : "固定展开")
+                    .charkleTooltip(shelfState.isPinnedOpen ? "取消固定" : "固定展开", group: "notch-controls", edge: .bottom)
 
                     Button(action: onOpenMainWindow) {
                         Image(systemName: "arrow.up.right.square")
@@ -321,7 +322,8 @@ public struct NotchShelfView: View {
                             .background(Color.white.opacity(0.08), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("打开主窗口")
+                    .accessibilityLabel("打开主窗口")
+                    .charkleTooltip("打开主窗口", group: "notch-controls", edge: .bottom)
 
                     Button(action: onClose) {
                         Image(systemName: "xmark")
@@ -331,7 +333,8 @@ public struct NotchShelfView: View {
                             .background(Color.white.opacity(0.10), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("收起")
+                    .accessibilityLabel("收起")
+                    .charkleTooltip("收起", group: "notch-controls", edge: .bottom)
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
@@ -434,7 +437,7 @@ public struct NotchShelfView: View {
                             .background(Color.white.opacity(0.08), in: Capsule(style: .continuous))
                         }
                         .buttonStyle(.plain)
-                        .help("仅保留收集窗")
+                        .charkleTooltip("仅保留收集窗", group: "notch-controls", edge: .bottom)
 
                         if shelfState.isMinimalCaptureOnly {
                             Button {
@@ -453,7 +456,7 @@ public struct NotchShelfView: View {
                                 .background(Color.white.opacity(0.09), in: Capsule(style: .continuous))
                             }
                             .buttonStyle(.plain)
-                            .help("退出极简模式")
+                            .charkleTooltip("退出极简模式", group: "notch-controls", edge: .bottom)
                         } else {
                             Button {
                                 onToggleFullGallery(true)
@@ -472,7 +475,7 @@ public struct NotchShelfView: View {
                                 .background(Color.white.opacity(0.10), in: Capsule(style: .continuous))
                             }
                             .buttonStyle(.plain)
-                            .help("展开瀑布流")
+                            .charkleTooltip("展开瀑布流", group: "notch-controls", edge: .bottom)
                         }
                     }
 
@@ -533,7 +536,7 @@ public struct NotchShelfView: View {
                         .background(Color.white.opacity(0.11), in: Capsule(style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .help("展开最近素材")
+                    .charkleTooltip("展开最近素材", group: "notch-controls", edge: .bottom)
                 }
                 .frame(height: 26)
                 .transition(.opacity)
@@ -1170,7 +1173,8 @@ private struct NotchRecentFilmstripCard: View {
                                 .background(Color.black.opacity(0.72), in: Circle())
                         }
                         .buttonStyle(.plain)
-                        .help("拷贝")
+                        .accessibilityLabel("拷贝")
+                        .charkleTooltip("拷贝", group: "notch-controls", edge: .bottom)
 
                         Button(action: onOpenAssetInQuickLook) {
                             Image(systemName: asset.isExternalWebLink ? "safari" : "eye")
@@ -1180,7 +1184,12 @@ private struct NotchRecentFilmstripCard: View {
                                 .background(Color.black.opacity(0.72), in: Circle())
                         }
                         .buttonStyle(.plain)
-                        .help(asset.isExternalWebLink ? "在浏览器中打开" : "快速预览")
+                        .accessibilityLabel(asset.isExternalWebLink ? "在浏览器中打开" : "快速预览")
+                        .charkleTooltip(
+                            asset.isExternalWebLink ? "在浏览器中打开" : "快速预览",
+                            group: "notch-controls",
+                            edge: .bottom
+                        )
                     }
                     .padding(5)
                     .transition(.opacity)

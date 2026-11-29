@@ -2693,10 +2693,14 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
         trackingAreaRef = area
     }
 
-    private func clearHoverState() {
+    private func clearHoverState(animatedMediaExit: Bool = false) {
         hoveredAssetID = nil
         hoverOverlayLayer.hide()
-        hoverMediaPreview.stop()
+        if animatedMediaExit {
+            hoverMediaPreview.stopForHoverLeave()
+        } else {
+            hoverMediaPreview.stop()
+        }
     }
 
     override func viewDidMoveToWindow() {
@@ -4282,12 +4286,15 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
               !isLiveScrolling,
               activeQuickLookID == nil,
               window?.occlusionState.contains(.visible) != false,
-              NSApp?.isHidden != true,
-              let asset,
+              NSApp?.isHidden != true else {
+            hoverMediaPreview.stop()
+            return
+        }
+        guard let asset,
               let frame,
               let loader,
               HoverMediaPreviewLayerController.supportsHoverPlayback(asset) else {
-            hoverMediaPreview.stop()
+            hoverMediaPreview.stopForHoverLeave()
             return
         }
         hoverMediaPreview.schedulePreview(
@@ -4309,7 +4316,9 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
             clearHoverState()
             return
         }
-        let loc = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        let windowPoint = window.mouseLocationOutsideOfEventStream
+        hoverMediaPreview.recordPointerPosition(windowPoint)
+        let loc = convert(windowPoint, from: nil)
         guard visibleRect.contains(loc), let hit = hitTestCard(at: loc) else {
             clearHoverState()
             return
@@ -4332,10 +4341,11 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
             return
         }
         guard !isLiveScrolling, !isPinching, !isInPaneTransition else { return }
+        hoverMediaPreview.recordPointerPosition(event.locationInWindow)
         let point = convert(event.locationInWindow, from: nil)
         guard let hit = hitTestCard(at: point) else {
             if hoveredAssetID != nil {
-                clearHoverState()
+                clearHoverState(animatedMediaExit: true)
             }
             return
         }
@@ -4354,7 +4364,7 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
     }
 
     override func mouseExited(with event: NSEvent) {
-        clearHoverState()
+        clearHoverState(animatedMediaExit: true)
     }
 
     // MARK: - Selection, Double-Click, Marquee & Drag Out

@@ -239,7 +239,8 @@ public struct GalleryRingView: View {
                             .charkleLiquidGlass(.regular, in: Capsule(style: .continuous), interactive: true)
                         }
                         .buttonStyle(CharkleTactileButtonStyle())
-                        .help("视图参数")
+                        .accessibilityLabel("视图参数")
+                        .charkleTooltip("视图参数", group: "ring-hud", edge: .top)
                     }
                 }
                 .padding(.horizontal, 18)
@@ -297,7 +298,8 @@ public struct GalleryRingView: View {
             }
             .buttonStyle(CharkleTactileButtonStyle())
             .disabled(assets.count <= 1)
-            .help("上一张")
+            .accessibilityLabel("上一张")
+            .charkleTooltip("上一张", shortcut: "←", group: "ring-hud", edge: .top)
 
             VStack(spacing: 1) {
                 Text(asset.title)
@@ -325,7 +327,8 @@ public struct GalleryRingView: View {
             }
             .buttonStyle(CharkleTactileButtonStyle())
             .disabled(assets.count <= 1)
-            .help("下一张")
+            .accessibilityLabel("下一张")
+            .charkleTooltip("下一张", shortcut: "→", group: "ring-hud", edge: .top)
 
             Rectangle()
                 .fill(CharkleTheme.hairline(for: colorScheme))
@@ -353,7 +356,12 @@ public struct GalleryRingView: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(CharkleTactileButtonStyle())
-            .help(asset.isExternalWebLink ? "在浏览器中打开" : "快速预览")
+            .charkleTooltip(
+                asset.isExternalWebLink ? "在浏览器中打开" : "快速预览",
+                shortcut: asset.isExternalWebLink ? nil : "Space",
+                group: "ring-hud",
+                edge: .top
+            )
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)

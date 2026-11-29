@@ -361,7 +361,8 @@ public struct CompactIndexGalleryView: View {
                     ],
                     size: .compact,
                     fullWidth: false,
-                    useAccentForSelected: false
+                    useAccentForSelected: false,
+                    tooltipGroup: "compact-column-mode"
                 )
                 .onGeometryChange(for: CGRect.self) { proxy in
                     proxy.frame(in: .named("compactStage"))
@@ -1382,7 +1383,7 @@ private struct CompactPrecisionItemCell: View {
                         Image(systemName: "arrow.down.circle.fill")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.tertiary)
-                            .help("已保留在本地")
+                            .charkleTooltip("已保留在本地", group: "compact-row-badges", edge: .top)
                     }
 
                     ForEach(asset.tags.prefix(2), id: \.self) { tag in
@@ -1596,7 +1597,8 @@ private struct CompactPrecisionItemCell: View {
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .buttonStyle(.charkle(.subtle, size: .icon, iconDimension: 24))
-                .help("拷贝")
+                .accessibilityLabel("拷贝")
+                .charkleTooltip("拷贝", shortcut: "⌘C", group: "compact-row-actions", edge: .top)
                 .opacity(isHovered ? 1 : 0)
                 .allowsHitTesting(isHovered)
 
@@ -1605,7 +1607,8 @@ private struct CompactPrecisionItemCell: View {
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .buttonStyle(.charkle(.subtle, size: .icon, iconDimension: 24))
-                .help("移至废纸篓")
+                .accessibilityLabel("移至废纸篓")
+                .charkleTooltip("移至废纸篓", shortcut: "⌫", group: "compact-row-actions", edge: .top)
                 .opacity(isHovered ? 1 : 0)
                 .allowsHitTesting(isHovered)
             } else {
@@ -1614,7 +1617,8 @@ private struct CompactPrecisionItemCell: View {
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .buttonStyle(.charkle(.subtle, size: .icon, iconDimension: 24))
-                .help("彻底删除")
+                .accessibilityLabel("彻底删除")
+                .charkleTooltip("彻底删除", group: "compact-row-actions", edge: .top)
                 .opacity(isHovered ? 1 : 0)
                 .allowsHitTesting(isHovered)
             }
@@ -1680,7 +1684,7 @@ private struct CompactPrecisionItemCell: View {
                 isBadgeHovered = hovering
             }
         }
-        .help("查看历史版本")
+        .charkleTooltip("查看历史版本", group: "compact-row-actions", edge: .top)
         .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
             VersionTimelinePopoverView(
                 primaryAsset: asset,
@@ -1962,7 +1966,7 @@ private struct VersionTimelineRow: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("预览 v\(vNum)")
+                .charkleTooltip("预览 v\(vNum)", group: "compact-version-actions", edge: .top)
 
                 if changedCount > 0 {
                     let deltaInk = hasHighRisk
@@ -1983,7 +1987,7 @@ private struct VersionTimelineRow: View {
                     }
                     .buttonStyle(CharkleTactileButtonStyle())
                     .fixedSize()
-                    .help("对比此版本改动")
+                    .charkleTooltip("对比此版本改动", group: "compact-version-actions", edge: .top)
                 }
 
                 if !isPrimary {
@@ -1993,7 +1997,8 @@ private struct VersionTimelineRow: View {
                     }
                     .buttonStyle(.charkle(.subtle, size: .icon, iconDimension: 24))
                     .opacity(isHovered ? 1.0 : 0.45)
-                    .help("设为主版本")
+                    .accessibilityLabel("设为主版本")
+                    .charkleTooltip("设为主版本", group: "compact-version-actions", edge: .top)
                 }
             }
             .padding(.horizontal, 10)

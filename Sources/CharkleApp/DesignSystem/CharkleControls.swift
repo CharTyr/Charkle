@@ -357,6 +357,7 @@ public struct CharkleSegmentedControl<Option: Hashable>: View {
         public let systemImage: String?
         public let badge: String?
         public let helpText: String?
+        public let shortcut: String?
 
         public var id: Option { value }
 
@@ -365,13 +366,15 @@ public struct CharkleSegmentedControl<Option: Hashable>: View {
             title: String? = nil,
             systemImage: String? = nil,
             badge: String? = nil,
-            helpText: String? = nil
+            helpText: String? = nil,
+            shortcut: String? = nil
         ) {
             self.value = value
             self.title = title
             self.systemImage = systemImage
             self.badge = badge
             self.helpText = helpText
+            self.shortcut = shortcut
         }
     }
 
@@ -385,10 +388,14 @@ public struct CharkleSegmentedControl<Option: Hashable>: View {
     public let size: CharkleSegmentedSize
     public let fullWidth: Bool
     public let useAccentForSelected: Bool
+    public let showsTrack: Bool
+    public let tooltipGroup: String?
+    public let tooltipEdge: CharkleTooltipEdge
     public let onSelect: ((Option) -> Void)?
 
     @Namespace private var thumbNamespace
     @State private var hoveredOption: Option? = nil
+    @State private var fallbackTooltipGroupID: String = "segmented-\(UUID().uuidString)"
 
     public init(
         selection: Binding<Option>,
@@ -396,6 +403,9 @@ public struct CharkleSegmentedControl<Option: Hashable>: View {
         size: CharkleSegmentedSize = .regular,
         fullWidth: Bool = true,
         useAccentForSelected: Bool = false,
+        showsTrack: Bool = true,
+        tooltipGroup: String? = nil,
+        tooltipEdge: CharkleTooltipEdge = .bottom,
         onSelect: ((Option) -> Void)? = nil
     ) {
         self._selection = selection
@@ -403,6 +413,9 @@ public struct CharkleSegmentedControl<Option: Hashable>: View {
         self.size = size
         self.fullWidth = fullWidth
         self.useAccentForSelected = useAccentForSelected
+        self.showsTrack = showsTrack
+        self.tooltipGroup = tooltipGroup
+        self.tooltipEdge = tooltipEdge
         self.onSelect = onSelect
     }
 
@@ -412,10 +425,14 @@ public struct CharkleSegmentedControl<Option: Hashable>: View {
         size: CharkleSegmentedSize = .regular,
         fullWidth: Bool = true,
         useAccentForSelected: Bool = false,
+        showsTrack: Bool = true,
+        tooltipGroup: String? = nil,
+        tooltipEdge: CharkleTooltipEdge = .bottom,
         title: (Option) -> String? = { _ in nil },
         systemImage: (Option) -> String? = { _ in nil },
         badge: (Option) -> String? = { _ in nil },
         helpText: (Option) -> String? = { _ in nil },
+        shortcut: (Option) -> String? = { _ in nil },
         onSelect: ((Option) -> Void)? = nil
     ) {
         self._selection = selection
@@ -425,12 +442,16 @@ public struct CharkleSegmentedControl<Option: Hashable>: View {
                 title: title(option),
                 systemImage: systemImage(option),
                 badge: badge(option),
-                helpText: helpText(option)
+                helpText: helpText(option),
+                shortcut: shortcut(option)
             )
         }
         self.size = size
         self.fullWidth = fullWidth
         self.useAccentForSelected = useAccentForSelected
+        self.showsTrack = showsTrack
+        self.tooltipGroup = tooltipGroup
+        self.tooltipEdge = tooltipEdge
         self.onSelect = onSelect
     }
 
@@ -438,14 +459,22 @@ public struct CharkleSegmentedControl<Option: Hashable>: View {
         size == .compact ? CharkleTheme.Radius.chip : CharkleTheme.Radius.popoverInner
     }
 
-    private var trackPadding: CGFloat { 2 }
+    private var trackPadding: CGFloat {
+        showsTrack ? 2 : 0
+    }
 
     private var innerRadius: CGFloat {
-        CharkleTheme.Radius.concentricInner(outer: outerRadius, padding: trackPadding)
+        showsTrack
+            ? CharkleTheme.Radius.concentricInner(outer: outerRadius, padding: trackPadding)
+            : outerRadius
     }
 
     private var segmentHeight: CGFloat {
         size == .compact ? 22 : 26
+    }
+
+    private var resolvedTooltipGroup: String {
+        tooltipGroup ?? fallbackTooltipGroupID
     }
 
     public var body: some View {
@@ -519,7 +548,12 @@ public struct CharkleSegmentedControl<Option: Hashable>: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .modifier(OptionalHelpModifier(helpText: item.helpText))
+                .charkleTooltip(
+                    item.helpText,
+                    shortcut: item.shortcut,
+                    group: item.helpText == nil ? nil : resolvedTooltipGroup,
+                    edge: tooltipEdge
+                )
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
                 .onHover { hovering in
                     if hovering {
@@ -533,7 +567,7 @@ public struct CharkleSegmentedControl<Option: Hashable>: View {
         .padding(trackPadding)
         .background(trackFillColor, in: trackShape)
         .overlay {
-            if reduceTransparency {
+            if showsTrack && reduceTransparency {
                 trackShape
                     .strokeBorder(CharkleTheme.hairline(for: colorScheme), lineWidth: 1.0)
                     .allowsHitTesting(false)
@@ -543,7 +577,7 @@ public struct CharkleSegmentedControl<Option: Hashable>: View {
     }
 
     private var trackFillColor: Color {
-        CharkleTheme.surfaceSubtle(for: colorScheme)
+        showsTrack ? CharkleTheme.surfaceSubtle(for: colorScheme) : .clear
     }
 
     private var thumbFillColor: Color {
@@ -728,7 +762,7 @@ public struct CharkleInspectorSection<HeaderTrailing: View, Content: View>: View
                     if showReorderGrip || reorderActions != nil {
                         if let reorderActions {
                             CharkleReorderGrip(isHighlighted: isReorderHighlighted || isHeaderHovered || isSectionHovered)
-                                .help("拖拽排序，右键调整")
+                                .charkleTooltip("拖拽排序，右键调整", edge: .top)
                                 .onDrag(reorderActions.onBeginDrag, preview: {
                                     dragPreviewPill
                                 })
@@ -812,7 +846,7 @@ public struct CharkleInspectorSection<HeaderTrailing: View, Content: View>: View
                 if shouldShowGrip {
                     if let reorderActions {
                         CharkleReorderGrip(isHighlighted: isReorderHighlighted || isHeaderHovered || isSectionHovered)
-                            .help("拖拽排序，右键调整")
+                            .charkleTooltip("拖拽排序，右键调整", edge: .top)
                             .onDrag(reorderActions.onBeginDrag, preview: {
                                 dragPreviewPill
                             })
@@ -850,7 +884,7 @@ public struct CharkleInspectorSection<HeaderTrailing: View, Content: View>: View
 
             if let reorderActions {
                 staticHeader
-                    .help("拖拽排序，右键调整")
+                    .charkleTooltip("拖拽排序，右键调整", edge: .top)
                     .onDrag(reorderActions.onBeginDrag, preview: {
                         dragPreviewPill
                     })
@@ -1009,7 +1043,7 @@ public struct CharkleColorSwatchStrip: View {
                         }
                     }
                 }
-                .help("复制 \(hex)")
+                .charkleTooltip("复制 \(hex)", group: "inspector-swatches", edge: .top)
             }
         }
         .clipShape(stripShape)
@@ -1092,7 +1126,7 @@ public struct CharkleSpecRow: View {
                 .onHover { hovering in
                     isHovered = hovering
                 }
-                .help("复制\(label)")
+                .charkleTooltip("复制\(label)", group: "inspector-spec-rows", edge: .top)
                 .task(id: copyFeedbackToken) {
                     guard copyFeedbackToken > 0 else { return }
                     try? await Task.sleep(for: .seconds(1.2))
@@ -1273,7 +1307,7 @@ public struct CharkleFilterTokenChip: View {
             }
             .buttonStyle(.plain)
             .onHover { isRemoveHovered = $0 }
-            .help("移除 \(token.label)")
+            .charkleTooltip("移除 \(token.label)", group: "search-filter-tokens", edge: .bottom)
         }
         .padding(.leading, 6)
         .padding(.trailing, 3)
@@ -1449,7 +1483,7 @@ public struct CharkleTokenSearchField<FilterTrigger: View>: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .help("清除搜索")
+                .charkleTooltip("清除搜索", edge: .bottom)
             }
 
             if hasFilterTrigger {
@@ -1638,7 +1672,7 @@ public struct CharkleColorFilterPopover: View {
                             hoveredSwatch = hovering ? hex : (hoveredSwatch == hex ? nil : hoveredSwatch)
                         }
                     }
-                    .help("筛选 \(hex.uppercased())")
+                    .charkleTooltip("筛选 \(hex.uppercased())", group: "filter-swatches", edge: .top)
                 }
             }
 
@@ -1656,7 +1690,7 @@ public struct CharkleColorFilterPopover: View {
                 }
                 .buttonStyle(CharkleButtonStyle(.standard, size: .sm))
                 .fixedSize(horizontal: true, vertical: false)
-                .help("屏幕取色")
+                .charkleTooltip("屏幕取色", edge: .bottom)
 
                 HStack(spacing: 5) {
                     Circle()
@@ -1789,18 +1823,6 @@ public struct CharkleColorFilterPopover: View {
 }
 
 // MARK: - Private ViewModifier Helpers
-
-private struct OptionalHelpModifier: ViewModifier {
-    let helpText: String?
-
-    func body(content: Content) -> some View {
-        if let helpText, !helpText.isEmpty {
-            content.help(helpText)
-        } else {
-            content
-        }
-    }
-}
 
 private struct OptionalFocusBindingModifier: ViewModifier {
     let binding: FocusState<Bool>.Binding?

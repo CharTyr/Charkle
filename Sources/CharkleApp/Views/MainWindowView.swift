@@ -1249,7 +1249,6 @@ public struct MainWindowView: View {
         let supportsDensity = coordinator.galleryLayoutMode == .verticalMasonry || coordinator.galleryLayoutMode == .horizontalJustified
         let showDensitySlider = galleryViewportWidth >= 960 && supportsDensity
         let showFilterText = galleryViewportWidth >= 1180
-        let showFullSyncLabel = galleryViewportWidth >= 1280
         let showSortLabel = galleryViewportWidth >= 1320
         let barSpacing: CGFloat = isUltraCompact ? 6 : 8
 
@@ -1277,10 +1276,9 @@ public struct MainWindowView: View {
                     showSortLabel: showSortLabel
                 )
 
-                // Island 3: Moodboard Generator CTA, Isolated Sync Pill & Inspector Toggle
+                // Island 3: Moodboard Generator CTA, Fixed-Width Sync Indicator & Inspector Toggle
                 actionSyncInspectorIsland(
-                    isUltraCompact: isUltraCompact,
-                    showFullSyncLabel: showFullSyncLabel
+                    isUltraCompact: isUltraCompact
                 )
             }
             .frame(minWidth: 0, maxWidth: .infinity)
@@ -1360,7 +1358,8 @@ public struct MainWindowView: View {
                             .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
                     }
                     .buttonStyle(CharkleButtonStyle(.subtle, size: .icon, iconDimension: 24))
-                    .help("新建子文件夹")
+                    .accessibilityLabel("新建子文件夹")
+                    .charkleTooltip("新建子文件夹", group: "topbar-context", edge: .bottom)
                     .popover(isPresented: $showCreateSubfolderPopover, arrowEdge: .bottom) {
                         createSubfolderPopoverContent(parentID: folderID)
                             .environment(\.charkleAccentSource, coordinator.accentSource)
@@ -1369,7 +1368,6 @@ public struct MainWindowView: View {
                 }
             }
             .padding(.leading, 2)
-            .help(library.folderDisplayPath(for: folderID))
         } else {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(currentDestinationTitle)
@@ -1475,7 +1473,7 @@ public struct MainWindowView: View {
         .buttonStyle(CharkleMenuTriggerButtonStyle())
         .menuIndicator(.hidden)
         .fixedSize()
-        .help(fullAncestorPath)
+        .charkleTooltip(fullAncestorPath, group: "topbar-context", edge: .bottom)
     }
 
     private func parentFolderCrumbButton(_ crumb: FolderRecord, maxWidth: CGFloat?) -> some View {
@@ -1491,6 +1489,7 @@ public struct MainWindowView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .charkleTooltip(library.folderDisplayPath(for: crumb.id), group: "topbar-context", edge: .bottom)
     }
 
     private func currentFolderCrumbButton(_ crumb: FolderRecord, fixedFullWidth: Bool) -> some View {
@@ -1516,6 +1515,7 @@ public struct MainWindowView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .charkleTooltip(library.folderDisplayPath(for: crumb.id), group: "topbar-context", edge: .bottom)
     }
 
     private var activeFilterTokens: [CharkleFilterToken] {
@@ -1631,7 +1631,7 @@ public struct MainWindowView: View {
             }
             .buttonStyle(CharkleTactileButtonStyle())
             .fixedSize(horizontal: true, vertical: false)
-            .help("筛选 (⇧⌘S)")
+            .charkleTooltip("筛选", shortcut: "⇧⌘S", group: "topbar-search", edge: .bottom)
             .popover(
                 isPresented: Binding(
                     get: { coordinator.isVisualFilterBarPresented },
@@ -1704,7 +1704,7 @@ public struct MainWindowView: View {
                 .buttonStyle(CharkleMenuTriggerButtonStyle())
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help("视图与缩放")
+                .charkleTooltip("视图与缩放", group: "topbar-view-modes", edge: .bottom)
             } else {
                 CharkleSegmentedControl(
                     selection: Binding(
@@ -1715,8 +1715,12 @@ public struct MainWindowView: View {
                     size: .compact,
                     fullWidth: false,
                     useAccentForSelected: true,
+                    showsTrack: false,
+                    tooltipGroup: "topbar-view-modes",
+                    tooltipEdge: .bottom,
                     systemImage: { Self.layoutModeSymbol(for: $0) },
-                    helpText: { Self.layoutModeHelpText(for: $0) }
+                    helpText: { Self.layoutModeHelpText(for: $0) },
+                    shortcut: { Self.layoutModeShortcut(for: $0) }
                 )
             }
 
@@ -1765,7 +1769,7 @@ public struct MainWindowView: View {
             .buttonStyle(CharkleMenuTriggerButtonStyle())
             .menuIndicator(.hidden)
             .fixedSize()
-            .help("排序：\(library.filter.sortBy.localizedLabel)")
+            .charkleTooltip("排序：\(library.filter.sortBy.localizedLabel)", group: "topbar-view-modes", edge: .bottom)
 
             // Compact Density Control (inline slider >= 840pt; compact menu on 600..<840pt)
             if supportsDensity && !isUltraCompact {
@@ -1784,7 +1788,8 @@ public struct MainWindowView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("缩小卡片")
+                        .accessibilityLabel("缩小卡片")
+                        .charkleTooltip("缩小卡片", group: "topbar-view-modes", edge: .bottom)
 
                         Slider(
                             value: Binding(
@@ -1795,6 +1800,7 @@ public struct MainWindowView: View {
                         )
                         .controlSize(.mini)
                         .frame(width: galleryViewportWidth >= 1180 ? 64 : 50)
+                        .charkleTooltip("卡片密度", group: "topbar-view-modes", edge: .bottom)
 
                         Button {
                             stepGalleryDensity(direction: 1)
@@ -1806,10 +1812,10 @@ public struct MainWindowView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("放大卡片")
+                        .accessibilityLabel("放大卡片")
+                        .charkleTooltip("放大卡片", group: "topbar-view-modes", edge: .bottom)
                     }
                     .fixedSize(horizontal: true, vertical: false)
-                    .help("卡片密度")
                 } else {
                     Menu {
                         Button("放大卡片") {
@@ -1833,7 +1839,8 @@ public struct MainWindowView: View {
                     .buttonStyle(CharkleMenuTriggerButtonStyle())
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .help("卡片密度")
+                    .accessibilityLabel("卡片密度")
+                    .charkleTooltip("卡片密度", group: "topbar-view-modes", edge: .bottom)
                 }
             }
         }
@@ -1843,7 +1850,7 @@ public struct MainWindowView: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    private func actionSyncInspectorIsland(isUltraCompact: Bool, showFullSyncLabel: Bool) -> some View {
+    private func actionSyncInspectorIsland(isUltraCompact: Bool) -> some View {
         let ctaLabel: String? = if galleryViewportWidth >= 1180 {
             "新建情绪板"
         } else if galleryViewportWidth >= 900 {
@@ -1877,15 +1884,15 @@ public struct MainWindowView: View {
             }
             .buttonStyle(CharkleTactileButtonStyle())
             .fixedSize(horizontal: true, vertical: false)
-            .help("新建情绪板 (⌘N)")
+            .charkleTooltip("新建情绪板", shortcut: "⌘N", group: "topbar-actions", edge: .bottom)
 
             CharkleHairlineDivider(axis: .vertical)
                 .frame(height: 15)
 
-            // Isolated Sync Status Pill so 20Hz live sync progress updates never re-render MainWindowView or VirtualizedMasonryView
+            // Isolated fixed-width sync indicator so 20Hz live sync progress updates never re-render
+            // MainWindowView or resize the top glass toolbar island
             FloatingSyncStatusPill(
                 syncAndAI: syncAndAI,
-                compact: !showFullSyncLabel,
                 embeddedInIsland: true,
                 onOpenSettings: {
                     let targetTab: CharkleSettingsTab = syncAndAI.syncConfig.mode == .localOnly ? .library : .sync
@@ -1911,7 +1918,8 @@ public struct MainWindowView: View {
                     .contentShape(Circle())
             }
             .buttonStyle(CharkleTactileButtonStyle())
-            .help("检查器 (⌥⌘I)")
+            .accessibilityLabel("检查器")
+            .charkleTooltip("检查器", shortcut: "⌥⌘I", group: "topbar-actions", edge: .bottom)
         }
         .padding(.horizontal, isUltraCompact ? 6 : 8)
         .frame(height: 34)
@@ -2074,7 +2082,7 @@ public struct MainWindowView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("\(star) 星及以上")
+                        .charkleTooltip("\(star) 星及以上", group: "filter-rating", edge: .top)
                     }
                 }
 
@@ -2121,11 +2129,21 @@ public struct MainWindowView: View {
 
     private static func layoutModeHelpText(for mode: GalleryLayoutMode) -> String {
         switch mode {
-        case .verticalMasonry: "纵向瀑布流 (1)"
-        case .horizontalJustified: "横向等高流 (2)"
-        case .galleryFilmstrip: "画廊胶片 (3)"
-        case .ringGallery: "环形画廊 (4)"
-        case .compactList: "紧凑列表 (5)"
+        case .verticalMasonry: "纵向瀑布流"
+        case .horizontalJustified: "横向等高流"
+        case .galleryFilmstrip: "画廊胶片"
+        case .ringGallery: "环形画廊"
+        case .compactList: "紧凑列表"
+        }
+    }
+
+    private static func layoutModeShortcut(for mode: GalleryLayoutMode) -> String {
+        switch mode {
+        case .verticalMasonry: "1"
+        case .horizontalJustified: "2"
+        case .galleryFilmstrip: "3"
+        case .ringGallery: "4"
+        case .compactList: "5"
         }
     }
 
@@ -2355,7 +2373,7 @@ public struct MainWindowView: View {
                     .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(CharkleTactileButtonStyle())
-                .help(suggestion.reason)
+                .charkleTooltip(suggestion.reason, group: "inbox-triage", edge: .bottom)
             }
 
             // Batch Inbox Smart Triage
@@ -2382,7 +2400,7 @@ public struct MainWindowView: View {
                 }
                 .buttonStyle(CharkleTactileButtonStyle())
                 .disabled(library.isRunningInboxTriage)
-                .help("智能分拣")
+                .charkleTooltip("智能分拣", group: "inbox-triage", edge: .bottom)
             }
 
             // Quick 1–9 Folder Archive Chips (in deterministic tree order + full hierarchical menu)
@@ -2413,7 +2431,7 @@ public struct MainWindowView: View {
                             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: innerChipRadius, style: .continuous))
                         }
                         .buttonStyle(CharkleTactileButtonStyle())
-                        .help(library.folderDisplayPath(for: folder.id))
+                        .charkleTooltip(library.folderDisplayPath(for: folder.id), shortcut: "\(idx + 1)", group: "inbox-triage", edge: .bottom)
                     }
 
                     if !library.folders.isEmpty {
@@ -2526,7 +2544,8 @@ public struct MainWindowView: View {
                     isInboxTrashHovered = hovering
                 }
             }
-            .help("移至废纸篓 (⌫)")
+            .accessibilityLabel("移至废纸篓")
+            .charkleTooltip("移至废纸篓", shortcut: "⌫", group: "inbox-triage", edge: .bottom)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, barVerticalPadding)
@@ -2860,7 +2879,7 @@ public struct MainWindowView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .help("合并为版本")
+                    .charkleTooltip("合并为版本", group: "multi-select-bar", edge: .top)
 
                     Menu {
                         CharkleHierarchicalFolderMenuContent(
@@ -2890,7 +2909,7 @@ public struct MainWindowView: View {
                     .buttonStyle(CharkleMenuTriggerButtonStyle())
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .help("移动到文件夹")
+                    .charkleTooltip("移动到文件夹", group: "multi-select-bar", edge: .top)
 
                     Button {
                         showBatchTagPopover.toggle()
@@ -2907,24 +2926,33 @@ public struct MainWindowView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .help("添加标签")
+                    .charkleTooltip("添加标签", group: "multi-select-bar", edge: .top)
                     .popover(isPresented: $showBatchTagPopover) {
+                        let batchAssets = ids.compactMap { library.allAssetsByID[$0] }
+                        let batchTagContext = TagAutocomplete.batchContext(for: batchAssets)
                         VStack(alignment: .leading, spacing: 8) {
                             Text("为 \(ids.count) 项素材添加标签")
                                 .font(CharkleTheme.text(.caption, weight: .semibold))
-                            TextField("输入标签回车…", text: $quickBatchTagDraft)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 200)
-                                .onSubmit {
-                                    let val = quickBatchTagDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    quickBatchTagDraft = ""
-                                    showBatchTagPopover = false
-                                    guard !val.isEmpty else { return }
-                                    Task {
-                                        await library.addTags([val], to: ids)
-                                        coordinator.showToast("已为 \(ids.count) 项添加标签 #\(val)", icon: "tag")
-                                    }
+                            CharkleTagAutocompleteField(
+                                placeholder: "输入标签回车…",
+                                text: $quickBatchTagDraft,
+                                libraryTags: library.tagCounts,
+                                recentTagNames: library.recentTagNames,
+                                tagUsageFrequency: library.tagUsageFrequencies,
+                                suggestedAssetTags: batchTagContext.suggestedTags,
+                                excludedTags: batchTagContext.excludedTags,
+                                autoFocus: true,
+                                keepFocusAfterCommit: false,
+                                resetID: ids
+                            ) { tags in
+                                showBatchTagPopover = false
+                                let label = tags.map { "#\($0)" }.joined(separator: " ")
+                                Task {
+                                    await library.addTags(tags, to: ids)
+                                    coordinator.showToast("已为 \(ids.count) 项添加标签 \(label)", icon: "tag")
                                 }
+                            }
+                            .frame(width: 248)
                         }
                         .padding(12)
                     }
@@ -2956,7 +2984,11 @@ public struct MainWindowView: View {
                         .padding(.vertical, isCompactPill && !library.isEnrichingTags ? 0 : 5)
                     }
                     .buttonStyle(.plain)
-                    .help(library.isEnrichingTags ? "停止打标" : "AI 重新打标")
+                    .charkleTooltip(
+                        library.isEnrichingTags ? "停止打标" : "AI 重新打标",
+                        group: "multi-select-bar",
+                        edge: .top
+                    )
 
                     let extractableLinkAssets = selectedAssets.filter(\.hasExtractableLinkMedia)
                     if !extractableLinkAssets.isEmpty {
@@ -2993,7 +3025,7 @@ public struct MainWindowView: View {
                             }
                         }
                         .buttonStyle(.plain)
-                        .help("提取链接媒体")
+                        .charkleTooltip("提取链接媒体", group: "multi-select-bar", edge: .top)
                     }
 
                     Menu {
@@ -3023,7 +3055,7 @@ public struct MainWindowView: View {
                     .buttonStyle(CharkleMenuTriggerButtonStyle())
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .help("发送到 PureRef")
+                    .charkleTooltip("发送到 PureRef", group: "multi-select-bar", edge: .top)
 
                     Menu {
                         ForEach(1...5, id: \.self) { star in
@@ -3048,7 +3080,7 @@ public struct MainWindowView: View {
                     .buttonStyle(CharkleMenuTriggerButtonStyle())
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .help("评分")
+                    .charkleTooltip("评分", group: "multi-select-bar", edge: .top)
 
                     Button {
                         let nextPinned = !allKeptLocally
@@ -3067,7 +3099,12 @@ public struct MainWindowView: View {
                             .frame(width: 26, height: 26)
                     }
                     .buttonStyle(.plain)
-                    .help(allKeptLocally ? "取消本地保留" : "保留在本地")
+                    .accessibilityLabel(allKeptLocally ? "取消本地保留" : "保留在本地")
+                    .charkleTooltip(
+                        allKeptLocally ? "取消本地保留" : "保留在本地",
+                        group: "multi-select-bar",
+                        edge: .top
+                    )
 
                     Button(role: .destructive) {
                         Task {
@@ -3091,7 +3128,8 @@ public struct MainWindowView: View {
                             .frame(width: 26, height: 26)
                     }
                     .buttonStyle(.plain)
-                    .help("移至废纸篓")
+                    .accessibilityLabel("移至废纸篓")
+                    .charkleTooltip("移至废纸篓", shortcut: "⌫", group: "multi-select-bar", edge: .top)
                 }
 
                 Button {
@@ -3103,7 +3141,8 @@ public struct MainWindowView: View {
                         .frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
-                .help("取消选择 (Esc)")
+                .accessibilityLabel("取消选择")
+                .charkleTooltip("取消选择", shortcut: "Esc", group: "multi-select-bar", edge: .top)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -3127,7 +3166,7 @@ public struct MainWindowView: View {
                         Label("导入 PureRef", systemImage: "square.grid.2x2")
                     }
                     .buttonStyle(CharkleButtonStyle(.standard, size: .sm))
-                    .help("导入 PureRef (.pur)")
+                    .charkleTooltip("导入 PureRef (.pur)", group: "moodboards-home-header", edge: .bottom)
 
                     Button {
                         Task {
@@ -3297,7 +3336,7 @@ public struct MainWindowView: View {
                         Image(systemName: "arrow.down.circle.fill")
                             .font(.system(size: 11))
                             .foregroundStyle(activeAccent)
-                            .help("已保留在本地")
+                            .charkleTooltip("已保留在本地", group: "moodboards-home-cards", edge: .top)
                     }
                 }
 
@@ -3576,7 +3615,12 @@ public struct MainWindowView: View {
                     .charkleLiquidGlass(.regular, in: Capsule(style: .continuous), interactive: true)
                 }
                 .buttonStyle(CharkleTactileButtonStyle())
-                .help(coordinator.isInspectorVisible ? "收起面板 (⌥⌘I)" : "画板面板 (⌥⌘I)")
+                .charkleTooltip(
+                    coordinator.isInspectorVisible ? "收起面板" : "画板面板",
+                    shortcut: "⌥⌘I",
+                    group: "topbar-actions",
+                    edge: .bottom
+                )
                 .padding(.top, 10)
                 .padding(.trailing, 14)
             }
@@ -4670,14 +4714,14 @@ public struct MainWindowView: View {
     }
 }
 
-/// Isolated top-bar sync pill & progress popover so frequent live sync progress broadcasts
-/// update only this compact control rather than triggering full Gallery / MainWindowView diffs.
+/// Isolated top-bar sync indicator & progress popover with constant geometry (`26×24pt`) so
+/// frequent live sync progress broadcasts never trigger MainWindowView diffs or top-bar width jitter.
 private struct FloatingSyncStatusPill: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.charkleAccentSource) private var accentSource
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let syncAndAI: SyncAndAIStore
-    var compact: Bool = false
     var embeddedInIsland: Bool = true
     let onOpenSettings: () -> Void
     let onTriggerManualSync: () -> Void
@@ -4700,71 +4744,17 @@ private struct FloatingSyncStatusPill: View {
             }
         } label: {
             if embeddedInIsland {
-                if compact {
-                    ZStack {
-                        if syncAndAI.syncStatus.isSyncing || syncAndAI.isBusy {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Circle()
-                                .fill(syncDotColor)
-                                .frame(width: 7.5, height: 7.5)
-                        }
-                    }
-                    .frame(width: 24, height: 24)
+                syncIndicatorGlyph
+                    .frame(width: 26, height: 24)
                     .contentShape(Circle())
-                } else {
-                    HStack(spacing: 5) {
-                        if syncAndAI.syncStatus.isSyncing || syncAndAI.isBusy {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Circle()
-                                .fill(syncDotColor)
-                                .frame(width: 7, height: 7)
-                        }
-                        Text(syncPillLabel)
-                            .font(CharkleTheme.text(.caption, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(.primary.opacity(0.88))
-                            .lineLimit(1)
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 5)
-                    .frame(height: 24)
-                    .contentShape(Capsule(style: .continuous))
-                }
-            } else if compact {
-                ZStack {
-                    if syncAndAI.syncStatus.isSyncing || syncAndAI.isBusy {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Circle()
-                            .fill(syncDotColor)
-                            .frame(width: 8, height: 8)
-                    }
-                }
-                .frame(width: 30, height: 30)
-                .charkleLiquidGlass(.regular, in: Circle(), interactive: true)
             } else {
-                HStack(spacing: 5) {
-                    if syncAndAI.syncStatus.isSyncing || syncAndAI.isBusy {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Circle()
-                            .fill(syncDotColor)
-                            .frame(width: 7, height: 7)
-                    }
-                    Text(syncPillLabel)
-                        .font(CharkleTheme.text(.caption, weight: .medium))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .charkleLiquidGlass(.regular, in: Capsule(style: .continuous), interactive: true)
+                syncIndicatorGlyph
+                    .frame(width: 30, height: 30)
+                    .charkleLiquidGlass(.regular, in: Circle(), interactive: true)
             }
         }
         .buttonStyle(CharkleTactileButtonStyle())
+        .accessibilityLabel(syncPillLabel)
         .popover(isPresented: $showSyncPopover, arrowEdge: .bottom) {
             cloudSyncProgressPopover
                 .environment(\.charkleAccentSource, accentSource)
@@ -4785,7 +4775,61 @@ private struct FloatingSyncStatusPill: View {
                 Label("同步设置…", systemImage: "gearshape")
             }
         }
-        .help(syncPillLabel)
+        .charkleTooltip(syncPillLabel, group: "topbar-actions", edge: .bottom)
+    }
+
+    @ViewBuilder
+    private var syncIndicatorGlyph: some View {
+        let status = syncAndAI.syncStatus
+        let isSyncing = status.isSyncing || syncAndAI.isBusy
+        ZStack {
+            if isSyncing {
+                if let fraction = status.progressFraction {
+                    let clamped = max(0.06, min(1.0, fraction))
+                    ZStack {
+                        Circle()
+                            .stroke(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.12), lineWidth: 1.8)
+                        Circle()
+                            .trim(from: 0, to: clamped)
+                            .stroke(activeAccent, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                            .animation(
+                                reduceMotion ? nil : .easeOut(duration: 0.18),
+                                value: clamped
+                            )
+                        Circle()
+                            .fill(activeAccent)
+                            .frame(width: 4, height: 4)
+                    }
+                    .frame(width: 15, height: 15)
+                } else {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+            } else if case .error = status.phase {
+                Image(systemName: "exclamationmark.icloud.fill")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(CharkleTheme.destructive(for: colorScheme))
+            } else if syncAndAI.syncConfig.mode == .localOnly {
+                Image(systemName: "externaldrive")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
+            } else if status.pendingOpCount > 0 {
+                Image(systemName: "icloud.and.arrow.up")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(CharkleTheme.warning(for: colorScheme))
+            } else {
+                ZStack(alignment: .bottomTrailing) {
+                    Image(systemName: "checkmark.icloud")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
+                    Circle()
+                        .fill(CharkleTheme.positive(for: colorScheme))
+                        .frame(width: 5.5, height: 5.5)
+                        .offset(x: 2, y: 1)
+                }
+            }
+        }
     }
 
     private var syncDotColor: Color {

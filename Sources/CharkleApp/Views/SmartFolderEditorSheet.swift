@@ -147,13 +147,22 @@ public struct SmartFolderEditorSheet: View {
                                 }
                             }
 
-                            HStack(spacing: 8) {
-                                TextField("输入标签后回车…", text: $customTagInput)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(CharkleTheme.text(.caption))
-                                    .onSubmit { addCustomTag() }
+                            HStack(alignment: .top, spacing: 8) {
+                                CharkleTagAutocompleteField(
+                                    placeholder: "输入标签后回车…",
+                                    text: $customTagInput,
+                                    libraryTags: library.tagCounts,
+                                    recentTagNames: library.recentTagNames,
+                                    tagUsageFrequency: library.tagUsageFrequencies,
+                                    excludedTags: selectedTags,
+                                    showRecentWhenEmpty: false,
+                                    resetID: selectedTags.count
+                                ) { tags in
+                                    appendSelectedTags(tags)
+                                }
                                 Button("添加") { addCustomTag() }
                                     .buttonStyle(.charkle(.standard, size: .xs))
+                                    .frame(height: 28)
                                     .disabled(customTagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             }
 
@@ -392,12 +401,21 @@ public struct SmartFolderEditorSheet: View {
     }
 
     private func addCustomTag() {
-        let cleaned = customTagInput
-            .trimmingCharacters(in: CharacterSet(charactersIn: "#＃").union(.whitespacesAndNewlines))
+        let tags = TagAutocomplete.commitTags(
+            selecting: nil,
+            rawInput: customTagInput,
+            libraryTags: library.tagCounts
+        )
         customTagInput = ""
-        guard !cleaned.isEmpty,
-              !selectedTags.contains(where: { $0.caseInsensitiveCompare(cleaned) == .orderedSame }) else { return }
-        selectedTags.append(cleaned)
+        appendSelectedTags(tags)
+    }
+
+    private func appendSelectedTags(_ tags: [String]) {
+        for tag in tags where !tag.isEmpty {
+            if !selectedTags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+                selectedTags.append(tag)
+            }
+        }
     }
 
     private func toggleColor(_ hex: String) {

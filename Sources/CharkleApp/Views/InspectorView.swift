@@ -188,6 +188,7 @@ public struct InspectorView: View {
                 options: InspectorDetailTab.allCases,
                 size: .regular,
                 fullWidth: true,
+                tooltipGroup: "inspector-tabs",
                 title: { tab in
                     switch tab {
                     case .info: "信息"
@@ -345,7 +346,13 @@ public struct InspectorView: View {
                             .onDrag {
                                 NSItemProvider(object: CharkleDragIdentifiers.encode(assetIDs: [scored.asset.id]) as NSString)
                             }
-                            .help(scored.matchReasons.isEmpty ? scored.asset.title : "\(scored.asset.title)（\(scored.matchReasons.joined(separator: " / "))）")
+                            .charkleTooltip(
+                                scored.matchReasons.isEmpty
+                                    ? scored.asset.title
+                                    : "\(scored.asset.title)（\(scored.matchReasons.joined(separator: " / "))）",
+                                group: "inspector-similar",
+                                edge: .leading
+                            )
                         }
                     }
                 }
@@ -617,7 +624,11 @@ public struct InspectorView: View {
                     .onTapGesture {
                         onOpenQuickLook(asset)
                     }
-                    .help(asset.isExternalWebLink ? "在浏览器中打开" : "快速预览")
+                    .charkleTooltip(
+                        asset.isExternalWebLink ? "在浏览器中打开" : "快速预览",
+                        group: "inspector-preview",
+                        edge: .bottom
+                    )
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
@@ -696,7 +707,11 @@ public struct InspectorView: View {
                                 )
                             }
                             .buttonStyle(CharkleTactileButtonStyle())
-                            .help(asset.pinnedOffline ? "取消本地保留" : "保留在本地")
+                            .charkleTooltip(
+                                asset.pinnedOffline ? "取消本地保留" : "保留在本地",
+                                group: "inspector-preview",
+                                edge: .top
+                            )
                         }
                     }
                 }
@@ -772,7 +787,11 @@ public struct InspectorView: View {
                         .menuStyle(.button)
                         .buttonStyle(CharkleButtonStyle(.standard, size: .sm, fullWidth: true))
                         .menuIndicator(.hidden)
-                        .help(asset.folderID.map { library.folderDisplayPath(for: $0) } ?? "收件箱")
+                        .charkleTooltip(
+                            asset.folderID.map { library.folderDisplayPath(for: $0) } ?? "收件箱",
+                            group: "inspector-organize",
+                            edge: .top
+                        )
 
                         Menu {
                             ForEach(moodboards.boards) { board in
@@ -808,10 +827,12 @@ public struct InspectorView: View {
                                 }
                             }
                         } label: {
-                            Label("访达", systemImage: "folder")
-                                .lineLimit(1)
+                            Image(systemName: "folder")
+                                .font(.system(size: 13, weight: .medium))
                         }
-                        .buttonStyle(.charkle(.subtle, size: .xs, fullWidth: true))
+                        .buttonStyle(InspectorQuickActionButtonStyle(isDestructive: false))
+                        .accessibilityLabel("在访达中显示")
+                        .charkleTooltip("在访达中显示", group: "inspector-quick-actions", edge: .top)
 
                         Button {
                             Task {
@@ -819,10 +840,12 @@ public struct InspectorView: View {
                                 coordinator.showToast("已拷贝到剪贴板", icon: "doc.on.doc")
                             }
                         } label: {
-                            Label("拷贝", systemImage: "doc.on.doc")
-                                .lineLimit(1)
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 13, weight: .medium))
                         }
-                        .buttonStyle(.charkle(.subtle, size: .xs, fullWidth: true))
+                        .buttonStyle(InspectorQuickActionButtonStyle(isDestructive: false))
+                        .accessibilityLabel("拷贝")
+                        .charkleTooltip("拷贝", shortcut: "⌘C", group: "inspector-quick-actions", edge: .top)
 
                         Button {
                             Task {
@@ -830,10 +853,12 @@ public struct InspectorView: View {
                                 coordinator.showToast("已剪切", icon: "scissors")
                             }
                         } label: {
-                            Label("剪切", systemImage: "scissors")
-                                .lineLimit(1)
+                            Image(systemName: "scissors")
+                                .font(.system(size: 13, weight: .medium))
                         }
-                        .buttonStyle(.charkle(.subtle, size: .xs, fullWidth: true))
+                        .buttonStyle(InspectorQuickActionButtonStyle(isDestructive: false))
+                        .accessibilityLabel("剪切")
+                        .charkleTooltip("剪切", shortcut: "⌘X", group: "inspector-quick-actions", edge: .top)
 
                         Button(role: .destructive) {
                             let id = asset.id
@@ -882,11 +907,12 @@ public struct InspectorView: View {
                                 )
                             }
                         } label: {
-                            Label("删除", systemImage: "trash")
-                                .lineLimit(1)
+                            Image(systemName: "trash")
+                                .font(.system(size: 13, weight: .medium))
                         }
-                        .buttonStyle(.charkle(.subtle, size: .xs, fullWidth: true))
-                        .help("移至废纸篓 (Delete)")
+                        .buttonStyle(InspectorQuickActionButtonStyle(isDestructive: true))
+                        .accessibilityLabel("移至废纸篓")
+                        .charkleTooltip("移至废纸篓", shortcut: "⌫", group: "inspector-quick-actions", edge: .top)
                     }
                     .padding(2)
                     .background(CharkleTheme.inspectorFieldSurface(for: colorScheme), in: row2ContainerShape)
@@ -944,7 +970,7 @@ public struct InspectorView: View {
                                         .foregroundStyle(accentColor)
                                 }
                                 .buttonStyle(.plain)
-                                .help("提取主体色板")
+                                .charkleTooltip("提取主体色板", group: "inspector-colors-tags", edge: .top)
                             }
                         }
 
@@ -988,7 +1014,7 @@ public struct InspectorView: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(isRetaggingThis)
-                            .help("重新生成建议标签")
+                            .charkleTooltip("重新生成建议标签", group: "inspector-colors-tags", edge: .top)
                         }
                     }
 
@@ -1017,11 +1043,17 @@ public struct InspectorView: View {
                         }
                     }
 
-                    inspectorTextField(placeholder: "添加标签…", text: $newTagInput, systemImage: "number") {
-                        let val = newTagInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        newTagInput = ""
-                        guard !val.isEmpty else { return }
-                        Task { await library.addTags([val], to: [asset.id]) }
+                    CharkleTagAutocompleteField(
+                        placeholder: "添加标签…",
+                        text: $newTagInput,
+                        libraryTags: library.tagCounts,
+                        recentTagNames: library.recentTagNames,
+                        tagUsageFrequency: library.tagUsageFrequencies,
+                        suggestedAssetTags: asset.suggestedTags,
+                        excludedTags: asset.tags,
+                        resetID: asset.id
+                    ) { tags in
+                        Task { await library.addTags(tags, to: [asset.id]) }
                     }
 
                     if !asset.suggestedTags.isEmpty {
@@ -1073,7 +1105,7 @@ public struct InspectorView: View {
                                             Task { await library.dismissSuggestedTag(tag, for: asset.id) }
                                         }
                                     }
-                                    .help("点击采纳，右键忽略")
+                                    .charkleTooltip("点击采纳，右键忽略", group: "inspector-suggested-tags", edge: .top)
                                 }
                             }
                         }
@@ -1268,7 +1300,8 @@ public struct InspectorView: View {
                                     .font(.system(size: 11, weight: .semibold))
                             }
                             .buttonStyle(.charkle(.standard, size: .icon, iconDimension: 24))
-                            .help("刷新缩略图")
+                            .accessibilityLabel("刷新缩略图")
+                            .charkleTooltip("刷新缩略图", group: "inspector-media-specs", edge: .top)
                         }
                         .padding(.top, 6)
                     }
@@ -1709,7 +1742,7 @@ public struct InspectorView: View {
                                             .monospacedDigit()
                                     }
                                 }
-                                .help("在地图中查看")
+                                .charkleTooltip("在地图中查看", group: "inspector-exif", edge: .top)
                             } else {
                                 Text(coordText)
                                     .font(CharkleTheme.text(.caption, design: .monospaced))
@@ -1828,16 +1861,24 @@ public struct InspectorView: View {
                             CharkleHairlineDivider()
 
                             VStack(alignment: .leading, spacing: 6) {
+                                let batchTagContext = TagAutocomplete.batchContext(for: selectedAssets)
                                 Text("添加标签")
                                     .font(CharkleTheme.text(.caption, weight: .medium))
                                     .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
-                                inspectorTextField(placeholder: "添加标签…", text: $batchTagInput, systemImage: "number") {
-                                    let val = batchTagInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    batchTagInput = ""
-                                    guard !val.isEmpty else { return }
+                                CharkleTagAutocompleteField(
+                                    placeholder: "添加标签…",
+                                    text: $batchTagInput,
+                                    libraryTags: library.tagCounts,
+                                    recentTagNames: library.recentTagNames,
+                                    tagUsageFrequency: library.tagUsageFrequencies,
+                                    suggestedAssetTags: batchTagContext.suggestedTags,
+                                    excludedTags: batchTagContext.excludedTags,
+                                    resetID: ids
+                                ) { tags in
+                                    let label = tags.map { "#\($0)" }.joined(separator: " ")
                                     Task {
-                                        await library.addTags([val], to: ids)
-                                        coordinator.showToast("已为 \(ids.count) 项添加标签 #\(val)")
+                                        await library.addTags(tags, to: ids)
+                                        coordinator.showToast("已为 \(ids.count) 项添加标签 \(label)")
                                     }
                                 }
                             }
@@ -1873,7 +1914,7 @@ public struct InspectorView: View {
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                     }
                                     .buttonStyle(.charkle(.standard, size: .sm, fullWidth: true))
-                                    .help("重新生成建议标签")
+                                    .charkleTooltip("重新生成建议标签", group: "inspector-batch", edge: .top)
                                 }
 
                                 let assetsWithSuggestions = selectedAssets.filter { !$0.suggestedTags.isEmpty }
@@ -2079,7 +2120,11 @@ public struct InspectorView: View {
                                 )
                             }
                             .buttonStyle(CharkleTactileButtonStyle())
-                            .help(board.pinnedOffline ? "取消整板本地保留" : "保留整板在本地")
+                            .charkleTooltip(
+                                board.pinnedOffline ? "取消整板本地保留" : "保留整板在本地",
+                                group: "inspector-board-header",
+                                edge: .bottom
+                            )
                     }
                 }
                 .padding(.horizontal, 16)
@@ -2177,7 +2222,7 @@ public struct InspectorView: View {
                                         .frame(width: 96, height: 74)
                                         .clipShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
                                     }
-                                    .help(candidate.asset.title)
+                                    .charkleTooltip(candidate.asset.title, group: "inspector-board-candidates", edge: .leading)
                                 }
                             }
                         }
@@ -2201,7 +2246,7 @@ public struct InspectorView: View {
                         .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("重新提取色板")
+                    .charkleTooltip("重新提取色板", group: "inspector-board-palette", edge: .top)
                 } content: {
                     if board.extractedPalette.isEmpty {
                         Text("暂无色板")
@@ -2256,7 +2301,7 @@ public struct InspectorView: View {
                                         .frame(width: 84, height: 64)
                                         .clipShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous))
                                     }
-                                    .help(asset.title)
+                                    .charkleTooltip(asset.title, group: "inspector-board-quickadd", edge: .leading)
                                 }
                             }
                         } else if !quickAddQuery.isEmpty {
@@ -2281,7 +2326,7 @@ public struct InspectorView: View {
                         .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("Figma 插件说明")
+                    .charkleTooltip("Figma 插件说明", group: "inspector-board-export", edge: .top)
                 } content: {
                     VStack(spacing: 7) {
                         Button(action: onExportFigmaBundle) {
@@ -2290,7 +2335,7 @@ public struct InspectorView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .buttonStyle(.charkle(.accent, size: .sm, fullWidth: true))
-                        .help("导出 .charkleboard 文件")
+                        .charkleTooltip("导出 .charkleboard 文件", group: "inspector-board-export", edge: .top)
 
                         HStack(spacing: 6) {
                             Button(action: onOpenInPureRef) {
@@ -2298,14 +2343,14 @@ public struct InspectorView: View {
                                     .lineLimit(1)
                             }
                             .buttonStyle(.charkle(.standard, size: .xs, fullWidth: true))
-                            .help("在 PureRef 中打开")
+                            .charkleTooltip("在 PureRef 中打开", group: "inspector-board-export", edge: .top)
 
                             Button(action: onExportPureRef) {
                                 Label("导出 .pur", systemImage: "square.grid.2x2")
                                     .lineLimit(1)
                             }
                             .buttonStyle(.charkle(.standard, size: .xs, fullWidth: true))
-                            .help("导出 .pur 文件")
+                            .charkleTooltip("导出 .pur 文件", group: "inspector-board-export", edge: .top)
                         }
 
                         Button(action: onCopyBoardImage) {
@@ -2399,7 +2444,7 @@ public struct InspectorView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("撤销 (⌘Z)")
+                .charkleTooltip("撤销", shortcut: "⌘Z", group: "inspector-board-curator", edge: .top)
             }
         } content: {
             VStack(alignment: .leading, spacing: 8) {
@@ -2437,7 +2482,8 @@ public struct InspectorView: View {
                     }
                     .buttonStyle(.charkle(.accent, size: .icon, iconDimension: 28))
                     .disabled(boardRefinementDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || moodboards.isRefiningActiveBoard)
-                    .help("执行编排")
+                    .accessibilityLabel("执行编排")
+                    .charkleTooltip("执行编排", group: "inspector-board-curator", edge: .top)
                 }
 
                 CharkleFlowLayout(spacing: 5, lineSpacing: 5) {
@@ -3004,7 +3050,7 @@ public struct InspectorView: View {
                                         }
                                         .buttonStyle(.plain)
                                         .fixedSize()
-                                        .help("查看 \(changedBlocks) 处差异")
+                                        .charkleTooltip("查看 \(changedBlocks) 处差异", group: "inspector-version-actions", edge: .top)
                                     }
 
                                     if !isPrimary {
@@ -3018,7 +3064,8 @@ public struct InspectorView: View {
                                                 .font(.system(size: 10.5, weight: .medium))
                                         }
                                         .buttonStyle(.charkle(.subtle, size: .icon, iconDimension: 22))
-                                        .help("设为主版本")
+                                        .accessibilityLabel("设为主版本")
+                                        .charkleTooltip("设为主版本", group: "inspector-version-actions", edge: .top)
                                     }
                                 }
                                 .padding(.horizontal, 7)
@@ -3062,7 +3109,8 @@ public struct InspectorView: View {
                                 .font(.system(size: 10.5, weight: .bold))
                         }
                         .buttonStyle(.charkle(.standard, size: .icon, iconDimension: 26))
-                        .help("保存版本备注")
+                        .accessibilityLabel("保存版本备注")
+                        .charkleTooltip("保存版本备注", group: "inspector-version-actions", edge: .top)
                     }
 
                     if siblings.count > 1 {
@@ -3160,6 +3208,76 @@ private struct InspectorSectionDropDelegate: DropDelegate {
                 draggingSection = nil
                 dropTargetSection = nil
             }
+        }
+    }
+}
+
+/// Equal-width icon-only quick action button for the 300pt Inspector row.
+/// Stays calm monochrome at rest; destructive variant tints subtle red on hover/press.
+private struct InspectorQuickActionButtonStyle: ButtonStyle {
+    let isDestructive: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        BodyView(configuration: configuration, isDestructive: isDestructive)
+    }
+
+    private struct BodyView: View {
+        @Environment(\.colorScheme) private var colorScheme
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+        let configuration: Configuration
+        let isDestructive: Bool
+        @State private var isHovered: Bool = false
+
+        var body: some View {
+            let pressed = configuration.isPressed
+            let hovered = isHovered
+            let cornerRadius = CharkleTheme.Radius.concentricInner(outer: CharkleTheme.Radius.chip, padding: 2)
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+            let foreground: Color = {
+                if isDestructive && (hovered || pressed) {
+                    return CharkleTheme.destructive(for: colorScheme)
+                }
+                return Color.primary.opacity(hovered || pressed ? 0.96 : 0.78)
+            }()
+
+            let background: Color = {
+                guard hovered || pressed else { return .clear }
+                if isDestructive {
+                    let red = CharkleTheme.destructive(for: colorScheme)
+                    if reduceTransparency {
+                        return red.opacity(pressed ? 0.22 : 0.15)
+                    }
+                    return red.opacity(colorScheme == .dark ? (pressed ? 0.20 : 0.14) : (pressed ? 0.14 : 0.09))
+                }
+                if reduceTransparency {
+                    return pressed
+                        ? CharkleTheme.surfaceSubtle(for: colorScheme)
+                        : CharkleTheme.surfaceElevated(for: colorScheme)
+                }
+                if colorScheme == .dark {
+                    return Color.white.opacity(pressed ? 0.13 : 0.08)
+                } else {
+                    return Color.black.opacity(pressed ? 0.095 : 0.055)
+                }
+            }()
+
+            configuration.label
+                .foregroundStyle(foreground)
+                .frame(maxWidth: .infinity)
+                .frame(height: 26)
+                .background(background, in: shape)
+                .scaleEffect(pressed && !reduceMotion ? 0.97 : 1.0)
+                .contentShape(shape)
+                .onHover { hovering in
+                    if isHovered != hovering {
+                        isHovered = hovering
+                    }
+                }
+                .animation(CharkleMotion.accessible(CharkleMotion.hoverPress, reduced: reduceMotion), value: pressed)
+                .animation(CharkleMotion.accessible(CharkleMotion.hoverPress, reduced: reduceMotion), value: hovered)
         }
     }
 }

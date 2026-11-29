@@ -146,7 +146,7 @@ public struct BoardPaletteHeaderStrip: View {
                             Label("按此色筛选", systemImage: "line.3.horizontal.decrease.circle")
                         }
                     }
-                    .help("复制 \(hex)")
+                    .charkleTooltip("复制 \(hex)", group: "moodboard-palette", edge: .bottom)
                 }
             }
             .padding(.horizontal, 12)
@@ -273,7 +273,7 @@ struct BoardAssetNodeView: View {
                                 )
                             }
                             .buttonStyle(.plain)
-                            .help("主图 2× 权重")
+                            .charkleTooltip("主图 2× 权重", group: "moodboard-node-actions", edge: .top)
                         }
 
                         Spacer(minLength: 4)
@@ -294,7 +294,7 @@ struct BoardAssetNodeView: View {
                             )
                         }
                         .buttonStyle(.plain)
-                        .help("替换素材")
+                        .charkleTooltip("替换素材", group: "moodboard-node-actions", edge: .top)
                     }
                     .padding(badgeInset)
 
@@ -322,7 +322,7 @@ struct BoardAssetNodeView: View {
                                 .background(Color.black.opacity(0.58), in: RoundedRectangle(cornerRadius: innerBadgeRadius, style: .continuous))
                             }
                             .buttonStyle(.plain)
-                            .help("还原完整画面")
+                            .charkleTooltip("还原完整画面", group: "moodboard-node-actions", edge: .top)
                         }
                         Spacer()
                         if asset != nil {
@@ -334,7 +334,12 @@ struct BoardAssetNodeView: View {
                                     .background(Color.black.opacity(0.54), in: RoundedRectangle(cornerRadius: innerBadgeRadius, style: .continuous))
                             }
                             .buttonStyle(.plain)
-                            .help(asset?.isExternalWebLink == true ? "在浏览器中打开" : "快速预览")
+                            .accessibilityLabel(asset?.isExternalWebLink == true ? "在浏览器中打开" : "快速预览")
+                            .charkleTooltip(
+                                asset?.isExternalWebLink == true ? "在浏览器中打开" : "快速预览",
+                                group: "moodboard-node-actions",
+                                edge: .top
+                            )
                         }
                     }
                     .padding(badgeInset)
@@ -627,7 +632,8 @@ struct BoardNoteNodeView: View {
                                     )
                             }
                             .buttonStyle(.plain)
-                            .help(NoteStylePalette.label(for: candidate))
+                            .accessibilityLabel(NoteStylePalette.label(for: candidate))
+                            .charkleTooltip(NoteStylePalette.label(for: candidate), group: "moodboard-note-style", edge: .top)
                         }
                     }
                     .fixedSize()
@@ -852,7 +858,7 @@ struct BoardGroupFrameView: View {
                                 .background(accent.opacity(0.14), in: Capsule(style: .continuous))
                             }
                             .buttonStyle(.plain)
-                            .help("整理框内素材")
+                            .charkleTooltip("整理框内素材", group: "moodboard-group-actions", edge: .top)
                         }
 
                         HStack(spacing: 4) {
@@ -868,7 +874,8 @@ struct BoardGroupFrameView: View {
                                         )
                                 }
                                 .buttonStyle(.plain)
-                                .help(GroupTintPalette.label(for: candidate))
+                                .accessibilityLabel(GroupTintPalette.label(for: candidate))
+                                .charkleTooltip(GroupTintPalette.label(for: candidate), group: "moodboard-group-actions", edge: .top)
                             }
                         }
                     }
@@ -1016,7 +1023,7 @@ struct BoardPaletteStripNodeView: View {
                         Label("移除色卡条", systemImage: "trash")
                     }
                 }
-                .help("复制 \(hex)")
+                .charkleTooltip("复制 \(hex)", group: "moodboard-palette", edge: .top)
             }
         }
         .clipShape(shape)

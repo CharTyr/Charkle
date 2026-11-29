@@ -699,7 +699,7 @@ public struct GalleryFilmstripView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .help("重置缩放")
+                            .charkleTooltip("重置缩放", group: "filmstrip-hud", edge: .top)
 
                             controlIconButton("plus.magnifyingglass", help: "放大") {
                                 stepZoom(by: 1.25)
@@ -753,7 +753,7 @@ public struct GalleryFilmstripView: View {
                                     .background(Color.accentColor, in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
                                 }
                                 .buttonStyle(CharkleTactileButtonStyle())
-                                .help("重置视图")
+                                .charkleTooltip("重置视图", group: "filmstrip-hud", edge: .top)
                                 .transition(CharkleMotion.originTransition(anchor: .trailing, scale: 0.94, reduced: reduceMotion))
                             }
                         }
@@ -774,7 +774,7 @@ public struct GalleryFilmstripView: View {
                             .contentShape(Capsule())
                         }
                         .buttonStyle(CharkleTactileButtonStyle())
-                        .help("快速预览")
+                        .charkleTooltip("快速预览", shortcut: "Space", group: "filmstrip-hud", edge: .top)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
@@ -859,7 +859,8 @@ public struct GalleryFilmstripView: View {
                 .contentShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
         }
         .buttonStyle(CharkleTactileButtonStyle())
-        .help(help)
+        .accessibilityLabel(help)
+        .charkleTooltip(help, group: "filmstrip-hud", edge: .top)
     }
 
     private var controlDivider: some View {
