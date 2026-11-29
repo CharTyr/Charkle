@@ -755,4 +755,131 @@ struct VideoStudioClipsAuthCacheTests {
         #expect(VideoClipAnnotation.parseTimestamp("bad") == nil)
         #expect(VideoClipAnnotation.parseTimestamp("01:75") == nil)
     }
+
+    // MARK: - AC-6: Windows f42f258 Security, Cookie, Portrait Bucketing & Document Parity Hardening
+
+    @Test("VideoNetworkSafety blocks SSRF targets, HTTPS downgrades, and strips Cookie/Auth on cross-host redirects")
+    func videoNetworkSafetyAndRedirectGuards() throws {
+        // SSRF IP & hostname guards
+        #expect(!VideoNetworkSafety.isPublicIPAddress("127.0.0.1"))
+        #expect(!VideoNetworkSafety.isPublicIPAddress("10.0.0.8"))
+        #expect(!VideoNetworkSafety.isPublicIPAddress("172.16.4.1"))
+        #expect(!VideoNetworkSafety.isPublicIPAddress("192.168.1.20"))
+        #expect(!VideoNetworkSafety.isPublicIPAddress("169.254.169.254"))
+        #expect(!VideoNetworkSafety.isPublicIPAddress("100.64.0.1"))
+        #expect(!VideoNetworkSafety.isPublicIPAddress("::1"))
+        #expect(!VideoNetworkSafety.isPublicIPAddress("fe80::1"))
+        #expect(!VideoNetworkSafety.isPublicIPAddress("fc00::1"))
+        #expect(VideoNetworkSafety.isPublicIPAddress("1.1.1.1"))
+        #expect(VideoNetworkSafety.isPublicIPAddress("2606:4700:4700::1111"))
+
+        #expect(!VideoNetworkSafety.isAllowedPublicURL(URL(string: "http://127.0.0.1:8080/video.mp4")!))
+        #expect(!VideoNetworkSafety.isAllowedPublicURL(URL(string: "http://169.254.169.254/latest/meta-data")!))
+        #expect(!VideoNetworkSafety.isAllowedPublicURL(URL(string: "https://router.local/video.mp4")!))
+        #expect(!VideoNetworkSafety.isAllowedPublicURL(URL(string: "file:///etc/passwd")!))
+        #expect(VideoNetworkSafety.isAllowedPublicURL(URL(string: "https://api.bilibili.com/x/web-interface/nav")!))
+
+        // Redirect policy: blocks HTTPS -> HTTP downgrade & strips Cookie across hosts
+        var origReq = URLRequest(url: URL(string: "https://api.bilibili.com/x/player/playurl")!)
+        origReq.setValue("SESSDATA=secret", forHTTPHeaderField: "Cookie")
+        origReq.setValue("Bearer token", forHTTPHeaderField: "Authorization")
+
+        let downgrade = URLRequest(url: URL(string: "http://api.bilibili.com/x/player/playurl")!)
+        #expect(VideoNetworkSafety.sanitizedRedirectRequest(originalRequest: origReq, proposedRequest: downgrade, validateDNS: false) == nil)
+
+        var crossHost = URLRequest(url: URL(string: "https://upos-sz-mirror.bilivideo.com/stream.m4s")!)
+        crossHost.setValue("SESSDATA=secret", forHTTPHeaderField: "Cookie")
+        crossHost.setValue("Bearer token", forHTTPHeaderField: "Authorization")
+        let sanitizedCross = try #require(
+            VideoNetworkSafety.sanitizedRedirectRequest(originalRequest: origReq, proposedRequest: crossHost, validateDNS: false)
+        )
+        #expect(sanitizedCross.value(forHTTPHeaderField: "Cookie") == nil)
+        #expect(sanitizedCross.value(forHTTPHeaderField: "Authorization") == nil)
+
+        var sameOrigin = URLRequest(url: URL(string: "https://api.bilibili.com/x/player/wbi/playurl")!)
+        sameOrigin.setValue("SESSDATA=secret", forHTTPHeaderField: "Cookie")
+        let sanitizedSame = try #require(
+            VideoNetworkSafety.sanitizedRedirectRequest(originalRequest: origReq, proposedRequest: sameOrigin, validateDNS: false)
+        )
+        #expect(sanitizedSame.value(forHTTPHeaderField: "Cookie") == "SESSDATA=secret")
+    }
+
+    @Test("Cookie hardening, startup sweep, Bilibili tri-state verify, yt-dlp guards, portrait bucketing, 7-day clip cap & doc parity")
+    func videoAuthProberClipAndDocumentHardening() throws {
+        // Control chars, expired check, host-only vs subdomain, path matching
+        #expect(VideoAuthCookieCodec.sanitizeToken("abc\u{0007}\u{001B}\u{007F}def") == "abcdef")
+        let hostOnly = VideoCookieEntry(domain: "www.bilibili.com", includeSubdomains: false, path: "/", name: "SESSDATA", value: "v1")
+        let restrictedPath = VideoCookieEntry(domain: ".bilibili.com", includeSubdomains: true, path: "/admin", name: "ADMIN", value: "v2")
+        let expiredAuth = VideoCookieEntry(domain: ".bilibili.com", includeSubdomains: true, path: "/", expires: 50, name: "SESSDATA", value: "old")
+
+        #expect(!VideoAuthCookieCodec.hasAuthenticatedCookies(for: .bilibili, cookies: [expiredAuth], nowUnix: 100))
+        #expect(VideoAuthCookieCodec.buildHTTPCookieHeader(cookies: [hostOnly, restrictedPath], host: "api.bilibili.com", requestPath: "/", nowUnix: 100) == nil)
+        #expect(VideoAuthCookieCodec.buildHTTPCookieHeader(cookies: [hostOnly], host: "www.bilibili.com", requestPath: "/", nowUnix: 100) == "SESSDATA=v1")
+        #expect(VideoAuthCookieCodec.buildHTTPCookieHeader(cookies: [restrictedPath], host: "api.bilibili.com", requestPath: "/admin/panel", nowUnix: 100) == "ADMIN=v2")
+
+        // Startup stale cookie sweep
+        let tempDir = try makeTempDir(prefix: "charkle-ck-sweep")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let stale1 = tempDir.appending(path: ".charkle-ck-stale.txt")
+        let stale2 = tempDir.appending(path: "charkle-ck-win.txt")
+        let keep = tempDir.appending(path: "keep.txt")
+        try Data("secret".utf8).write(to: stale1)
+        try Data("secret".utf8).write(to: stale2)
+        try Data("keep".utf8).write(to: keep)
+        #expect(EphemeralCookieFile.sweepStaleFiles(in: tempDir) == 2)
+        #expect(!FileManager.default.fileExists(atPath: stale1.path))
+        #expect(!FileManager.default.fileExists(atPath: stale2.path))
+        #expect(FileManager.default.fileExists(atPath: keep.path))
+
+        // Bilibili tri-state verification
+        let okData = Data(#"{"code":0,"data":{"isLogin":true,"uname":"Creator","vipStatus":1,"vip_label":{"text":"年度大会员"}}}"#.utf8)
+        let loggedOutData = Data(#"{"code":-101,"message":"账号未登录"}"#.utf8)
+        let badGatewayData = Data("<html>502 Bad Gateway</html>".utf8)
+        #expect(VideoAuthVaultStore.parseBilibiliNavVerifyPayload(okData) == .authenticated(displayName: "Creator", avatarURL: nil, isVIP: true, vipLabel: "年度大会员"))
+        #expect(VideoAuthVaultStore.parseBilibiliNavVerifyPayload(loggedOutData) == .unauthenticated(code: -101))
+        if case .networkError = VideoAuthVaultStore.parseBilibiliNavVerifyPayload(badGatewayData) {
+            // expected
+        } else {
+            Issue.record("Expected .networkError for non-JSON error payload")
+        }
+
+        // yt-dlp selector & MIME guards
+        #expect(VideoDownloadProber.isValidBilibiliVideoID("BV1xx411c7mD"))
+        #expect(!VideoDownloadProber.isValidBilibiliVideoID("BV1xx;rm -rf /"))
+        #expect(VideoDownloadProber.isSafeYtDlpFormatID("137"))
+        #expect(!VideoDownloadProber.isSafeYtDlpFormatID("--exec=id"))
+        #expect(VideoDownloadProber.isSafeYtDlpFormatSelector("bestvideo[height<=1080]+bestaudio/best[height<=1080]"))
+        #expect(!VideoDownloadProber.isSafeYtDlpFormatSelector("-o /tmp/pwn"))
+        #expect(!VideoDownloadProber.isSafeYtDlpFormatSelector("best; rm -rf /"))
+        #expect(VideoDownloadProber.isAllowedVideoStreamContentType("video/mp4"))
+        #expect(VideoDownloadProber.isAllowedVideoStreamContentType("application/octet-stream"))
+        #expect(!VideoDownloadProber.isAllowedVideoStreamContentType("text/html; charset=utf-8"))
+
+        // Portrait short-edge bucketing (1080x1920 vertical Short resolves to 1080p, not 2160p)
+        let portraitOptions = VideoDownloadProber.buildYouTubeQualityOptions(ytDlpFormats: [
+            ["width": 1080, "height": 1920, "vcodec": "avc1.640028", "acodec": "none", "fps": 30, "ext": "mp4"],
+            ["vcodec": "none", "acodec": "mp4a.40.2", "abr": 128.0, "filesize": 1_000_000]
+        ])
+        #expect(portraitOptions.map(\.height) == [1080])
+
+        // Video clip 7-day timestamp upper bound
+        #expect(throws: Error.self) {
+            _ = try VideoClipAnnotation.validated(
+                from: VideoClipAnnotationInput(startSeconds: 0, endSeconds: VideoClipAnnotation.maxTimestampSeconds + 1, title: "Too long"),
+                hasThumbnail: false
+            )
+        }
+
+        // Extended document MediaKind, plain-text exclusion of RTF, and MIME parity
+        for ext in ["docm", "xlsm", "xlsb", "pptm", "pps", "ppsx", "tsv", "log", "xml", "ini"] {
+            #expect(MediaKind.detect(fileExtension: ext) == .document, "Expected .\(ext) to map to .document")
+        }
+        let rtfAsset = AssetRecord(title: "Notes", fileName: "notes.rtf", mediaKind: .document, mimeType: "application/rtf")
+        let xmlAsset = AssetRecord(title: "Manifest", fileName: "manifest.xml", mediaKind: .document, mimeType: "application/xml")
+        let tsvAsset = AssetRecord(title: "Table", fileName: "table.tsv", mediaKind: .document, mimeType: "text/tab-separated-values")
+        #expect(!rtfAsset.isPlainTextDocument, "RTF contains control words and must not render as raw plain text")
+        #expect(xmlAsset.isPlainTextDocument)
+        #expect(tsvAsset.isPlainTextDocument)
+        #expect(MediaPipeline.mimeType(fileName: "deck.ppsx") == "application/vnd.openxmlformats-officedocument.presentationml.slideshow")
+    }
 }

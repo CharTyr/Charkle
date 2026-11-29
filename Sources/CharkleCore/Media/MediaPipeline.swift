@@ -126,12 +126,13 @@ public nonisolated struct MediaPipeline: Sendable {
         for location in [originals, thumbnails, previews, clipThumbnails, staging] {
             try FileManager.default.createDirectory(at: location, withIntermediateDirectories: true)
         }
+        _ = EphemeralCookieFile.sweepStaleFiles(in: staging)
     }
 
     public static let richLayoutDocumentExtensions: Set<String> = [
-        "docx", "doc", "wps",
-        "xlsx", "xls", "et", "ods",
-        "pptx", "ppt", "dps", "odp",
+        "docx", "doc", "docm", "wps",
+        "xlsx", "xls", "xlsm", "xlsb", "et", "ods",
+        "pptx", "ppt", "pptm", "pps", "ppsx", "dps", "odp",
         "rtf", "pages", "numbers", "key",
         "odt", "epub", "ofd"
     ]
@@ -369,7 +370,38 @@ public nonisolated struct MediaPipeline: Sendable {
     }
 
     static func mimeType(fileName: String) -> String {
-        UTType(filenameExtension: (fileName as NSString).pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        if let utMime = UTType(filenameExtension: ext)?.preferredMIMEType {
+            return utMime
+        }
+        switch ext {
+        case "doc": return "application/msword"
+        case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        case "docm": return "application/vnd.ms-word.document.macroEnabled.12"
+        case "xls": return "application/vnd.ms-excel"
+        case "xlsx": return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        case "xlsm": return "application/vnd.ms-excel.sheet.macroEnabled.12"
+        case "xlsb": return "application/vnd.ms-excel.sheet.binary.macroEnabled.12"
+        case "ppt", "pps": return "application/vnd.ms-powerpoint"
+        case "pptx": return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        case "pptm": return "application/vnd.ms-powerpoint.presentation.macroEnabled.12"
+        case "ppsx": return "application/vnd.openxmlformats-officedocument.presentationml.slideshow"
+        case "odt": return "application/vnd.oasis.opendocument.text"
+        case "ods": return "application/vnd.oasis.opendocument.spreadsheet"
+        case "odp": return "application/vnd.oasis.opendocument.presentation"
+        case "rtf": return "application/rtf"
+        case "epub": return "application/epub+zip"
+        case "ofd": return "application/ofd"
+        case "wps": return "application/vnd.ms-works"
+        case "et": return "application/vnd.ms-excel"
+        case "dps": return "application/vnd.ms-powerpoint"
+        case "tsv": return "text/tab-separated-values"
+        case "log", "ini": return "text/plain"
+        case "xml": return "application/xml"
+        case "webm": return "video/webm"
+        case "mov": return "video/quicktime"
+        default: return "application/octet-stream"
+        }
     }
 
     struct Import: Sendable {

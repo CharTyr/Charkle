@@ -168,6 +168,7 @@
    - 由于 `charkle-core` 保持了全部模块的 `pub use` 重导出，Android FFI Rust 源码无需改动；后续在 Android 侧跑 `cargo check` / `./android/scripts/verify-android.sh` 时注意保留新的 `Cargo.lock` 依赖图，并可直接复用 `charkle_core::media::document` 做离线文档文本预览。
 2. **macOS / iOS / Web 端（视频工作台对齐参考）**：
    - 建议对照核查本次 Windows 侧落地的视频安全与边界加固点：`PublicDnsResolver` DNS 层防 SSRF、有界管道排空防大 JSON 死锁、第三方 CDN 不透传 `SESSDATA`、`yt-dlp` 格式 ID/选择器白名单、竖屏短边分桶与 `acodec: null` 处理、B 站三态验证避免断网误清凭据、`clearExisting` 账号切换，以及 `title` 或 `note` 至少一项非空的片段校验。
+   - **macOS / iOS 跟进状态（已落地）**：已核验 `fcf2e81` 同步可靠项（H1–H4、Drive 零变更短路、MCP 代理头与 Figma 非有限值防护）在 `Sources/CharkleCore` / `Sources/CharkleCanvas` 中已完整具备，并将 `f42f258` 新增加固全部同步落地到 `Sources/CharkleCore`（`VideoNetworkSafety` DNS 公网校验与 `SafeVideoRedirectDelegate` 跨主机剥离 Cookie/禁 HTTPS 降级、`VideoAuthCookieCodec` 全控制字符/过期/host-only/路径过滤与 `MediaPipeline.init` 启动清扫残留 Cookie、`BilibiliSessionVerifyOutcome` 三态验证、`VideoDownloadProber` `yt-dlp` 参数白名单/MIME 校验/竖屏短边分桶/无音轨 `.m4s` 封装/拒绝高清静默降级、`VideoClipAnnotation` 7 天时间戳上界与 `MediaKind.detect`/`isPlainTextDocument`/`MediaPipeline.mimeType` 文档格式对齐；macOS `VideoPlatformLoginSheet` 已使用 `.nonPersistent()` 隔离数据存储天然支持无残留切换账号）。Web 端待后续跟进。
 3. **Windows 既有待办任务单的增量对齐点**：
    - **[`11-28-windows-document-stack-diff-and-compact-view-parity`](../11-28-windows-document-stack-diff-and-compact-view-parity/prd.md)**：
      - **已提前落地的基础**：`MediaKind::Document` 扩展、`charkle-media/src/document.rs`（OOXML/ODF/UTF-8+GB18030 解析）、`charkle-platform-win/src/document_filter.rs`（Win32 `IFilter` 旧格式解析）、文档假分辨率/主色/AI 视觉隔离、`DocumentMarkdownViewer` 多格式文本预览。

@@ -347,8 +347,7 @@ public struct SidebarView: View {
                     railButton(
                         destination: .inbox,
                         symbolName: "tray.and.arrow.down",
-                        tooltip: "收件箱 (\(library.inboxCount))",
-                        showDot: library.inboxCount > 0,
+                        tooltip: library.inboxCount > 0 ? "收件箱 (\(library.inboxCount))" : "收件箱",
                         isDropHighlighted: dropTargetedInbox
                     )
                     .onDrop(of: [.plainText, .fileURL, .url, .image], isTargeted: $dropTargetedInbox) { providers in
@@ -562,7 +561,6 @@ public struct SidebarView: View {
         destination: SidebarDestination,
         symbolName: String,
         tooltip: String,
-        showDot: Bool = false,
         isDropHighlighted: Bool = false
     ) -> some View {
         let isSelected = coordinator.selectedDestination == destination
@@ -572,37 +570,28 @@ public struct SidebarView: View {
                 onSelectDestination(destination)
             }
         } label: {
-            ZStack(alignment: .topTrailing) {
-                Image(systemName: symbolName)
-                    .font(.system(size: 15.5, weight: isSelected ? .semibold : .medium))
-                    .symbolVariant(isSelected ? .fill : .none)
-                    .foregroundStyle(isSelected ? activeAccent : CharkleTheme.secondaryInk(for: colorScheme))
-                    .frame(width: 38, height: 34)
-                    .background {
-                        if isSelected {
-                            shape
-                                .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09))
-                                .matchedGeometryEffect(id: "sidebar-collapsed-selection-pill", in: collapsedSelectionNamespace)
-                        } else if isDropHighlighted {
-                            shape
-                                .fill(activeAccent.opacity(0.18))
-                                .overlay(shape.strokeBorder(activeAccent, lineWidth: 1.5))
-                        }
+            Image(systemName: symbolName)
+                .font(.system(size: 15.5, weight: isSelected ? .semibold : .medium))
+                .symbolVariant(isSelected ? .fill : .none)
+                .foregroundStyle(isSelected ? activeAccent : CharkleTheme.secondaryInk(for: colorScheme))
+                .frame(width: 38, height: 34)
+                .background {
+                    if isSelected {
+                        shape
+                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09))
+                            .matchedGeometryEffect(id: "sidebar-collapsed-selection-pill", in: collapsedSelectionNamespace)
+                    } else if isDropHighlighted {
+                        shape
+                            .fill(activeAccent.opacity(0.18))
+                            .overlay(shape.strokeBorder(activeAccent, lineWidth: 1.5))
                     }
-
-                if showDot {
-                    Circle()
-                        .fill(activeAccent)
-                        .frame(width: 7, height: 7)
-                        .offset(x: -5, y: 5)
                 }
-            }
-            .contentShape(shape)
-            .charkleContinuousHoverTarget(
-                id: Self.hoverTargetID(for: destination),
-                in: Self.collapsedHoverScope,
-                controller: collapsedHoverController
-            )
+                .contentShape(shape)
+                .charkleContinuousHoverTarget(
+                    id: Self.hoverTargetID(for: destination),
+                    in: Self.collapsedHoverScope,
+                    controller: collapsedHoverController
+                )
         }
         .buttonStyle(.plain)
         .accessibilityLabel(tooltip)
@@ -703,7 +692,6 @@ public struct SidebarView: View {
                         symbolName: "tray.and.arrow.down",
                         title: "收件箱",
                         badgeCount: library.inboxCount,
-                        emphasizeBadge: library.inboxCount > 0,
                         isDropHighlighted: dropTargetedInbox
                     )
                     .onDrop(of: [.plainText, .fileURL, .url, .image], isTargeted: $dropTargetedInbox) { providers in
@@ -2130,7 +2118,6 @@ extension SidebarView {
         symbolName: String,
         title: String,
         badgeCount: Int? = nil,
-        emphasizeBadge: Bool = false,
         isActiveMoodboard: Bool = false,
         isPinnedOffline: Bool = false,
         isDropHighlighted: Bool = false,
@@ -2180,21 +2167,11 @@ extension SidebarView {
 
                 if let count = badgeCount, count > 0 {
                     Text("\(count)")
-                        .font(CharkleTheme.text(.caption, weight: emphasizeBadge ? .semibold : .medium, design: .rounded))
+                        .font(CharkleTheme.text(.caption, weight: .medium, design: .rounded))
                         .monospacedDigit()
-                        .foregroundStyle(
-                            emphasizeBadge
-                                ? CharkleTheme.accentButtonForeground(for: colorScheme, source: accentSource)
-                                : CharkleTheme.secondaryInk(for: colorScheme)
-                        )
-                        .padding(.horizontal, emphasizeBadge ? 6 : 4)
-                        .padding(.vertical, emphasizeBadge ? 2 : 1)
-                        .background {
-                            if emphasizeBadge {
-                                Capsule(style: .continuous)
-                                    .fill(CharkleTheme.accentButtonFill(for: colorScheme, source: accentSource))
-                            }
-                        }
+                        .foregroundStyle(CharkleTheme.tertiaryInk(for: colorScheme))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
                 }
             }
             .padding(.horizontal, 10)

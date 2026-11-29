@@ -3543,15 +3543,26 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     ) async throws -> VideoPlatformAccountStatus {
         let store = VideoAuthVaultStore(keychain: intelligence.keychain)
         if platform == .bilibili {
-            let profile = await VideoAuthVaultStore.probeBilibiliAccountProfile(cookies: cookies)
-            return try store.saveSession(
-                platform: platform,
-                cookies: cookies,
-                displayName: profile.displayName ?? "Bilibili 账号",
-                avatarURL: profile.avatarURL,
-                isVIP: profile.isVIP,
-                vipLabel: profile.vipLabel
-            )
+            switch await VideoAuthVaultStore.verifyBilibiliSession(cookies: cookies) {
+            case .authenticated(let displayName, let avatarURL, let isVIP, let vipLabel):
+                return try store.saveSession(
+                    platform: platform,
+                    cookies: cookies,
+                    displayName: displayName ?? "Bilibili 账号",
+                    avatarURL: avatarURL,
+                    isVIP: isVIP,
+                    vipLabel: vipLabel
+                )
+            case .unauthenticated:
+                throw LibraryDatabaseError("Bilibili 登录态无效或已过期，请重新完成登录后再保存。")
+            case .networkError:
+                // Transient offline/network error during profile enrichment: preserve validated cookies cleanly.
+                return try store.saveSession(
+                    platform: platform,
+                    cookies: cookies,
+                    displayName: "Bilibili 账号"
+                )
+            }
         }
         return try store.saveSession(
             platform: platform,

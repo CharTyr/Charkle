@@ -6,7 +6,7 @@ import Foundation
 /// Mirrors the cross-platform three-tier timing ladder:
 /// - **Label (Tooltip)**: `500ms` cold open · `0ms` close · `400ms` group warm window · `140ms` in / `60ms` out.
 /// - **Card (Hover Card / Submenu)**: `700ms` open · `300ms` close grace · `60ms` slow-rest swap · `200ms` in / `120ms` out.
-/// - **Preview (Notch Shelf / Hover Media)**: `900ms` Notch empty-cursor dwell / `400ms` leave grace · `500ms` video/GIF dwell / `60ms` sibling slow-rest swap · `250ms` in / `140ms` out.
+/// - **Preview (Notch Shelf / Hover Media)**: `500ms` Notch empty-cursor dwell / `400ms` leave grace · `500ms` video/GIF dwell / `60ms` sibling slow-rest swap · `250ms` in / `140ms` out.
 public nonisolated enum CharkleHoverTimings: Sendable {
     // MARK: - Label (Tooltip)
 
@@ -34,7 +34,7 @@ public nonisolated enum CharkleHoverTimings: Sendable {
     // MARK: - Preview (Notch Shelf Empty-Cursor Hover & Video/GIF Card Preview)
 
     /// Empty-cursor hover dwell before opening the MacBook Notch Shelf (drag-to-edge stays instant).
-    public static let previewPanelOpenDelayMs: Int = 900
+    public static let previewPanelOpenDelayMs: Int = 500
     /// Leave grace before auto-collapsing an unpinned, non-drag Notch Shelf.
     public static let previewPanelLeaveGraceMs: Int = 400
     /// Initial dwell before starting muted hover video/GIF playback on gallery cards.
