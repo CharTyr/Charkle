@@ -65,8 +65,8 @@ pub struct OriginalEntry {
     pub bytes: i64,
 }
 
-/// Manages local media storage (`Originals/`, `Thumbnails/`, `Previews/`, `Staging/`),
-/// thumbnail generation, metadata extraction, rich URL resolution, and LRU eviction.
+/// Manages local media storage (`Originals/`, `Thumbnails/`, `Previews/`, `ClipThumbnails/`,
+/// `Staging/`), thumbnail generation, metadata extraction, rich URL resolution, and LRU eviction.
 #[derive(Clone)]
 pub struct MediaPipeline {
     pub directory: PathBuf,
@@ -74,6 +74,7 @@ pub struct MediaPipeline {
     pub staging: PathBuf,
     thumbnails: PathBuf,
     previews: PathBuf,
+    clip_thumbnails: PathBuf,
     shell_thumb: Arc<dyn ShellThumbnailProvider>,
     web_snapshotter: Option<Arc<dyn WebPageSnapshotProvider>>,
 }
@@ -91,8 +92,15 @@ impl MediaPipeline {
         let originals = directory.join("Originals");
         let thumbnails = directory.join("Thumbnails");
         let previews = directory.join("Previews");
+        let clip_thumbnails = directory.join("ClipThumbnails");
         let staging = directory.join("Staging");
-        for dir in [&originals, &thumbnails, &previews, &staging] {
+        for dir in [
+            &originals,
+            &thumbnails,
+            &previews,
+            &clip_thumbnails,
+            &staging,
+        ] {
             fs::create_dir_all(dir)?;
         }
         Ok(Self {
@@ -101,6 +109,7 @@ impl MediaPipeline {
             staging,
             thumbnails,
             previews,
+            clip_thumbnails,
             shell_thumb,
             web_snapshotter: None,
         })
@@ -127,6 +136,55 @@ impl MediaPipeline {
     pub fn thumbnail_url(&self, id: Uuid, tier: ThumbnailTier) -> Option<PathBuf> {
         let path = self.thumbnail_path(id, tier);
         path.is_file().then_some(path)
+    }
+
+    pub fn clip_thumbnail_dir(&self, asset_id: Uuid) -> PathBuf {
+        self.clip_thumbnails.join(format_swift_uuid(&asset_id))
+    }
+
+    pub fn clip_thumbnail_path(&self, asset_id: Uuid, clip_id: Uuid) -> PathBuf {
+        self.clip_thumbnail_dir(asset_id)
+            .join(format!("{}.jpg", format_swift_uuid(&clip_id)))
+    }
+
+    pub fn clip_thumbnail_url(&self, asset_id: Uuid, clip_id: Uuid) -> Option<PathBuf> {
+        let path = self.clip_thumbnail_path(asset_id, clip_id);
+        path.is_file().then_some(path)
+    }
+
+    /// Writes a bounded keyframe thumbnail (`<= 480px` longest side) for a video clip annotation.
+    pub fn write_clip_thumbnail(
+        &self,
+        asset_id: Uuid,
+        clip_id: Uuid,
+        image: &DynamicImage,
+    ) -> CoreResult<PathBuf> {
+        let dir = self.clip_thumbnail_dir(asset_id);
+        fs::create_dir_all(&dir)?;
+        let resized = MediaArtwork::resize(image, 480);
+        let jpeg = MediaArtwork::encode_jpeg(&resized, 84)?;
+        let path = self.clip_thumbnail_path(asset_id, clip_id);
+        write_atomic(&path, &jpeg)?;
+        Ok(path)
+    }
+
+    pub fn remove_clip_thumbnail(&self, asset_id: Uuid, clip_id: Uuid) -> CoreResult<()> {
+        let path = self.clip_thumbnail_path(asset_id, clip_id);
+        remove_if_present(&path)?;
+        let dir = self.clip_thumbnail_dir(asset_id);
+        if dir.is_dir() && fs::read_dir(&dir).is_ok_and(|mut it| it.next().is_none()) {
+            let _ = fs::remove_dir(&dir);
+        }
+        Ok(())
+    }
+
+    pub fn remove_all_clip_thumbnails(&self, asset_id: Uuid) -> CoreResult<()> {
+        let dir = self.clip_thumbnail_dir(asset_id);
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 
     pub fn original_path(&self, asset: &AssetRecord) -> PathBuf {
@@ -205,6 +263,7 @@ impl MediaPipeline {
         }
         let _ = fs::remove_file(self.thumbnail_path(asset.id, ThumbnailTier::Grid520));
         let _ = fs::remove_file(self.thumbnail_path(asset.id, ThumbnailTier::Preview1400));
+        let _ = self.remove_all_clip_thumbnails(asset.id);
     }
 
     pub fn remove_files_for_ids(&self, ids: &HashSet<Uuid>) -> CoreResult<()> {
@@ -221,6 +280,9 @@ impl MediaPipeline {
                 if let Err(err) = remove_if_present(&self.thumbnail_path(id, tier)) {
                     first_err.get_or_insert(err);
                 }
+            }
+            if let Err(err) = self.remove_all_clip_thumbnails(id) {
+                first_err.get_or_insert(err);
             }
         }
         match first_err {
@@ -261,6 +323,14 @@ impl MediaPipeline {
                     );
                     retry_ids.insert(id);
                 }
+            }
+            if let Err(err) = self.remove_all_clip_thumbnails(id) {
+                tracing::warn!(
+                    asset_id = %id,
+                    error = %err,
+                    "Deferred locked clip thumbnail cleanup on Windows"
+                );
+                retry_ids.insert(id);
             }
         }
         retry_ids
@@ -1343,7 +1413,11 @@ impl MediaPipeline {
         Ok(())
     }
 
-    async fn try_shell_thumbnail(&self, file: &Path, max_side: u32) -> Option<DynamicImage> {
+    pub(crate) async fn try_shell_thumbnail(
+        &self,
+        file: &Path,
+        max_side: u32,
+    ) -> Option<DynamicImage> {
         let png_bytes = self
             .shell_thumb
             .generate_thumbnail_png(file, max_side)
@@ -1510,12 +1584,22 @@ impl MediaPipeline {
     // =========================================================================
 
     pub fn thumbnail_bytes(&self) -> i64 {
-        [&self.thumbnails, &self.previews]
+        let base_bytes: i64 = [&self.thumbnails, &self.previews]
             .into_iter()
             .flat_map(|dir| fs::read_dir(dir).ok().into_iter().flatten())
             .flatten()
             .filter_map(|e| e.metadata().ok().map(|m| m.len() as i64))
-            .sum()
+            .sum();
+        let clip_bytes: i64 = fs::read_dir(&self.clip_thumbnails)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flat_map(|asset_dir| fs::read_dir(asset_dir.path()).ok().into_iter().flatten())
+            .flatten()
+            .filter_map(|e| e.metadata().ok().map(|m| m.len() as i64))
+            .sum();
+        base_bytes + clip_bytes
     }
 
     pub fn original_entries(&self) -> Vec<OriginalEntry> {
@@ -1547,8 +1631,153 @@ impl MediaPipeline {
         Ok(clamped)
     }
 
+    /// Reverts a `WebBookmark` asset holding a locally downloaded video back to its lightweight
+    /// `.md` / `.url` bookmark stub, deleting the local video file and returning net freed bytes.
+    ///
+    /// Preserves the asset UUID, title, tags, notes, rating, cover artwork, `rich_metadata`
+    /// (including `social_post`, `web_page`, and `video_clip_annotations`), and clip thumbnails.
+    pub fn revert_bookmark_video_original_to_stub(
+        &self,
+        asset: &mut AssetRecord,
+    ) -> CoreResult<i64> {
+        if asset.media_kind != MediaKind::WebBookmark || !asset.has_attached_video_file() {
+            return Err(CoreError::InvalidOperation(
+                "仅支持释放已合并到网页/视频书签的本地视频缓存。".to_string(),
+            ));
+        }
+
+        let old_video_path = self.cached_original(asset);
+        let old_bytes = old_video_path
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok().map(|m| m.len() as i64))
+            .unwrap_or_else(|| asset.file_size_bytes.max(0));
+
+        let stem_src = if !asset.title.trim().is_empty() {
+            asset.title.trim().to_string()
+        } else {
+            Path::new(&asset.file_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Bookmark")
+                .to_string()
+        };
+        let clean_stem = Self::clean_name(&stem_src);
+
+        let (stub_ext, stub_mime, stub_bytes): (&str, &str, Vec<u8>) = if let Some(post) = asset
+            .rich_metadata
+            .as_ref()
+            .and_then(|r| r.social_post.as_ref())
+        {
+            let resolved = ResolvedSocialPost {
+                metadata: post.clone(),
+                primary_media_download_url: None,
+                primary_media_kind: None,
+                primary_thumbnail_url: None,
+                extracted_tags: Vec::new(),
+            };
+            (
+                "md",
+                "text/markdown",
+                resolved.markdown_document().into_bytes(),
+            )
+        } else {
+            let target_url = asset
+                .source_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    asset
+                        .rich_metadata
+                        .as_ref()
+                        .and_then(|r| r.web_page.as_ref())
+                        .and_then(|w| w.canonical_url.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("https://charkle.app");
+            (
+                "url",
+                "text/uri-list",
+                format!("[InternetShortcut]\r\nURL={target_url}\r\n").into_bytes(),
+            )
+        };
+
+        let staged_stub = self.staging.join(format!(
+            "release-stub-{}.{stub_ext}",
+            Uuid::new_v4().simple()
+        ));
+        fs::write(&staged_stub, &stub_bytes)?;
+        let digests = match Self::digests(&staged_stub) {
+            Ok(d) => d,
+            Err(err) => {
+                let _ = fs::remove_file(&staged_stub);
+                return Err(err);
+            }
+        };
+
+        let new_file_name = format!("{clean_stem}.{stub_ext}");
+        let new_dest = self
+            .originals
+            .join(format!("{}.{stub_ext}", format_swift_uuid(&asset.id)));
+
+        // Remove the old video file with brief retries for transient Windows sharing locks
+        // (e.g. an HTML5 `<video>` element tearing down its range reader).
+        if let Some(ref old_path) = old_video_path {
+            if old_path != &new_dest && old_path.exists() {
+                let mut last_err: Option<std::io::Error> = None;
+                let mut removed = false;
+                for attempt in 0..4 {
+                    match fs::remove_file(old_path) {
+                        Ok(()) => {
+                            removed = true;
+                            break;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            removed = true;
+                            break;
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                            if attempt < 3 {
+                                std::thread::sleep(std::time::Duration::from_millis(80));
+                            }
+                        }
+                    }
+                }
+                if !removed {
+                    let _ = fs::remove_file(&staged_stub);
+                    let detail = last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "文件正被占用".to_string());
+                    return Err(CoreError::Media(format!(
+                        "本地视频文件正被占用，暂时无法释放空间，请暂停播放后重试：{detail}"
+                    )));
+                }
+            }
+        }
+
+        if let Err(err) = replace_file_atomic(&staged_stub, &new_dest) {
+            let _ = fs::remove_file(&staged_stub);
+            return Err(err);
+        }
+
+        asset.file_name = new_file_name;
+        asset.mime_type = stub_mime.to_string();
+        asset.content_hash = digests.sha256;
+        asset.file_size_bytes = digests.bytes;
+        asset.is_local_original_cached = true;
+        asset.pinned_offline = false;
+
+        Ok((old_bytes - digests.bytes).max(0))
+    }
+
     /// Computes live cache stats and optionally runs LRU eviction when `original_cache_bytes > budget`.
-    /// Never evicts assets protected by `pinned_offline` (asset or pinned Moodboard) or lacking `drive_file_id`.
+    /// Never evicts assets protected by `pinned_offline` (asset or pinned Moodboard) or unbacked local files.
+    /// Downloaded video bookmarks (`WebBookmark` with bound video) are treated as reclaimable temporary cache
+    /// when unpinned, reverting cleanly to lightweight online bookmark stubs on eviction.
     pub fn cache_stats_and_evict(
         &self,
         db: &LibraryDatabase,
@@ -1570,6 +1799,20 @@ impl MediaPipeline {
         let mut total_size: i64 = files.iter().map(|e| e.bytes).sum();
         let mut count = files.len();
 
+        // Identify locally cached downloaded video bookmarks so they participate in both
+        // cache breakdown stats and optional LRU / manual cache reclamation.
+        let mut bookmark_video_ids: HashSet<Uuid> = HashSet::new();
+        for entry in &files {
+            if let Some(asset) = db.asset(entry.id)? {
+                if !asset.is_trashed
+                    && asset.media_kind == MediaKind::WebBookmark
+                    && asset.has_attached_video_file()
+                {
+                    bookmark_video_ids.insert(entry.id);
+                }
+            }
+        }
+
         if evict && total_size > budget {
             let recoverable: HashSet<Uuid> = db
                 .asset_drive_bindings()?
@@ -1583,7 +1826,7 @@ impl MediaPipeline {
                 .filter(|e| {
                     !pinned.contains(&e.id)
                         && !keeping.contains(&e.id)
-                        && recoverable.contains(&e.id)
+                        && (recoverable.contains(&e.id) || bookmark_video_ids.contains(&e.id))
                 })
                 .collect();
 
@@ -1598,6 +1841,17 @@ impl MediaPipeline {
                 if total_size <= budget {
                     break;
                 }
+                if bookmark_video_ids.contains(&entry.id) {
+                    if let Some(mut asset) = db.asset(entry.id)? {
+                        if let Ok(freed) = self.revert_bookmark_video_original_to_stub(&mut asset) {
+                            asset.drive_file_id = None;
+                            let _ = db.save_asset_locally(&asset, true);
+                            total_size = (total_size - freed).max(0);
+                            bookmark_video_ids.remove(&entry.id);
+                        }
+                    }
+                    continue;
+                }
                 remove_if_present(&entry.path)?;
                 total_size -= entry.bytes;
                 count = count.saturating_sub(1);
@@ -1608,19 +1862,47 @@ impl MediaPipeline {
             }
         }
 
-        let pinned_bytes: i64 = files
+        let live_files = if evict {
+            self.original_entries()
+        } else {
+            files
+        };
+        let live_total_size: i64 = live_files.iter().map(|e| e.bytes).sum();
+        let live_count = live_files.len();
+        let pinned_bytes: i64 = live_files
             .iter()
             .filter(|e| pinned.contains(&e.id))
             .map(|e| e.bytes)
             .sum();
 
+        let mut downloaded_video_bytes: i64 = 0;
+        let mut downloaded_video_count: usize = 0;
+        let mut reclaimable_video_bytes: i64 = 0;
+        let mut reclaimable_video_count: usize = 0;
+        for entry in &live_files {
+            if bookmark_video_ids.contains(&entry.id) {
+                downloaded_video_bytes += entry.bytes;
+                downloaded_video_count += 1;
+                if !pinned.contains(&entry.id) {
+                    reclaimable_video_bytes += entry.bytes;
+                    reclaimable_video_count += 1;
+                }
+            }
+        }
+
+        let _ = (total_size, count);
+
         Ok(CacheStats {
             thumbnail_bytes: self.thumbnail_bytes(),
-            original_cache_bytes: total_size,
+            original_cache_bytes: live_total_size,
             pinned_offline_bytes: pinned_bytes,
             budget_bytes: budget,
-            cached_original_count: count,
+            cached_original_count: live_count,
             pinned_asset_count: pinned.len(),
+            downloaded_video_bytes,
+            downloaded_video_count,
+            reclaimable_video_bytes,
+            reclaimable_video_count,
         })
     }
 }

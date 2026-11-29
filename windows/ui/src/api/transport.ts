@@ -6,7 +6,8 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import {
   backendLocationSummary,
-  isZeroDownloadVideoBookmark,
+  extractableLinkAttachments,
+  hasLocalVideoOriginal,
   matchesSmartFolderRule,
   msToCocoaSeconds,
   resolveBackends,
@@ -34,14 +35,17 @@ import {
   type DeduplicationScanScope,
   type DeduplicationSensitivity,
   type DesktopIntegrationStatus,
+  type DownloadedVideoCacheItem,
   type DragOutOutcome,
   type DriveSyncConfig,
   type DuplicateDisposalMode,
   type EditorialLayoutResult,
   type ExtensionBridgeStateDto,
+  type ExternalAgentAccessLevel,
   type ExternalAgentConfig,
   type ExternalAgentSelfCheckDto,
   type ExternalAgentStateDto,
+  type ExternalAgentToken,
   type FigmaBridgeExportReport,
   type FilterCriteria,
   type FolderRecord,
@@ -53,6 +57,7 @@ import {
   type InboxTriageRecommendation,
   type MaterialPackageImportResult,
   type MediaKind,
+  type MintExternalAgentTokenDto,
   type MoodboardAgentStep,
   type MoodboardCurationRequest,
   type MoodboardDocument,
@@ -74,6 +79,7 @@ import {
   type PureRefExportReport,
   type PureRefImportResult,
   type QuickJumpMatch,
+  type ReleaseLocalVideoReport,
   type RebuildIndexResultDto,
   type ScoredAsset,
   type ShelfDockEdge,
@@ -97,7 +103,18 @@ import {
   type UpdateDownloadProgress,
   type UpdatePreferencesDto,
   type VerifiedUpdateInstaller,
+  type VideoAuthChangedEvent,
+  type VideoAuthPlatform,
+  type VideoClipAnnotation,
+  type VideoClipAnnotationDraftInput,
+  type VideoDownloadPreference,
+  type VideoDownloadProbeResult,
+  type VideoDownloadToolchainStatus,
+  type VideoPlatformAccountStatus,
+  type VideoQualityOption,
   type VideoStreamPlaybackPlan,
+  type VideoToolInstallProgress,
+  type VideoToolsInstallResult,
   type WebdavTestResultDto,
   type WindowSurfaceState,
 } from '../types/domain';
@@ -147,6 +164,8 @@ export interface CharkleEventHandlers {
   onPinterestAuthChanged?: (autoCloseLogin: boolean) => void;
   onPinterestTrayImportProgress?: (progress: PinterestTrayImportProgress) => void;
   onPinterestBoardImportProgress?: (progress: PinterestBoardImportProgress) => void;
+  onVideoAuthChanged?: (event: VideoAuthChangedEvent) => void;
+  onVideoToolsInstallProgress?: (progress: VideoToolInstallProgress) => void;
 }
 
 export interface CharkleTransport {
@@ -154,6 +173,7 @@ export interface CharkleTransport {
 
   // Media zero-copy URL builders
   thumbnailUrl(assetId: string, tier?: ThumbnailTier): string;
+  clipThumbnailUrl(assetId: string, clipId: string): string;
   originalUrl(assetId: string, opts?: { cachedOnly?: boolean }): string;
   captureFrameUrl(token: string): string;
   videoStreamProxyUrl(
@@ -199,10 +219,27 @@ export interface CharkleTransport {
     attachmentUrl: string,
     attachmentKind: SocialMediaAttachmentKind,
     attachmentIndex?: number | null,
+    videoPreference?: VideoDownloadPreference | null,
   ): Promise<AssetRecord>;
   batchExtractLinkMedia(assetIds: string[]): Promise<BatchLinkMediaExtractionReport>;
   resolveVideoPlaybackPlan(assetId: string): Promise<VideoStreamPlaybackPlan>;
+  probeVideoDownloadOptions(
+    assetId: string,
+    attachmentUrl?: string | null,
+  ): Promise<VideoDownloadProbeResult>;
+  getVideoDownloadToolchainStatus(): Promise<VideoDownloadToolchainStatus>;
+  installVideoDownloadTools(forceReinstall?: boolean): Promise<VideoToolsInstallResult>;
+  videoAuthListAccounts(): Promise<VideoPlatformAccountStatus[]>;
+  videoAuthOpenLogin(platform: VideoAuthPlatform): Promise<void>;
+  videoAuthCloseLogin(): Promise<void>;
+  videoAuthCheckSession(platform: VideoAuthPlatform): Promise<VideoPlatformAccountStatus>;
+  videoAuthSignOut(platform: VideoAuthPlatform): Promise<VideoPlatformAccountStatus>;
   updateAssetCoverImage(assetId: string, imageBase64: string): Promise<AssetRecord>;
+  upsertVideoClipAnnotation(
+    assetId: string,
+    input: VideoClipAnnotationDraftInput,
+  ): Promise<AssetRecord>;
+  deleteVideoClipAnnotation(assetId: string, clipId: string): Promise<AssetRecord>;
   captureWebviewRegionJpeg(
     x: number,
     y: number,
@@ -248,6 +285,12 @@ export interface CharkleTransport {
   cacheStats(): Promise<CacheStats>;
   setCacheBudgetBytes(bytes: number): Promise<number>;
   evictCacheNow(): Promise<CacheStats>;
+  listDownloadedVideoCache(): Promise<DownloadedVideoCacheItem[]>;
+  releaseBookmarkLocalVideos(
+    assetIds: string[],
+    allowPinned?: boolean,
+  ): Promise<ReleaseLocalVideoReport>;
+  releaseAllDownloadedVideoCache(includePinned?: boolean): Promise<ReleaseLocalVideoReport>;
   readAssetTextContent(id: string): Promise<string | null>;
   revealInExplorer(id: string): Promise<void>;
   openDirectoryInExplorer(path: string): Promise<void>;
@@ -362,9 +405,16 @@ export interface CharkleTransport {
     opts?: { apiKey?: string | null; clearApiKey?: boolean },
   ): Promise<TypeSafeStateDto>;
   testTypesafeConnection(): Promise<TypeSafeTestResultDto>;
+  enrichAssets(assetIds: string[]): Promise<AssetRecord[]>;
   runInboxSmartTriage(assetIds?: string[], maxCount?: number): Promise<InboxTriageRecommendation[]>;
   getExternalAgentState(): Promise<ExternalAgentStateDto>;
   saveExternalAgentConfig(config: ExternalAgentConfig): Promise<ExternalAgentStateDto>;
+  mintExternalAgentToken(
+    name: string,
+    accessLevel: ExternalAgentAccessLevel,
+  ): Promise<MintExternalAgentTokenDto>;
+  toggleExternalAgentToken(tokenId: string, enabled: boolean): Promise<ExternalAgentStateDto>;
+  revokeExternalAgentToken(tokenId: string): Promise<ExternalAgentStateDto>;
   runExternalAgentSelfCheck(): Promise<ExternalAgentSelfCheckDto>;
   rebuildLocalVisualIndex(): Promise<RebuildIndexResultDto>;
   saveWebdavPassword(password: string): Promise<void>;
@@ -440,6 +490,10 @@ export class TauriTransport implements CharkleTransport {
 
   thumbnailUrl(assetId: string, tier: ThumbnailTier = 'grid520'): string {
     return `http://charkle-media.localhost/thumb/${encodeURIComponent(assetId)}/${tier}`;
+  }
+
+  clipThumbnailUrl(assetId: string, clipId: string): string {
+    return `http://charkle-media.localhost/clip-thumb/${encodeURIComponent(assetId)}/${encodeURIComponent(clipId)}`;
   }
 
   originalUrl(assetId: string, opts?: { cachedOnly?: boolean }): string {
@@ -567,12 +621,14 @@ export class TauriTransport implements CharkleTransport {
     attachmentUrl: string,
     attachmentKind: SocialMediaAttachmentKind,
     attachmentIndex?: number | null,
+    videoPreference?: VideoDownloadPreference | null,
   ): Promise<AssetRecord> {
     return invoke('extract_link_media_attachment', {
       assetId,
       attachmentUrl,
       attachmentKind,
       attachmentIndex: attachmentIndex ?? null,
+      videoPreference: videoPreference ?? null,
     });
   }
 
@@ -584,8 +640,67 @@ export class TauriTransport implements CharkleTransport {
     return invoke('resolve_video_playback_plan', { assetId });
   }
 
+  probeVideoDownloadOptions(
+    assetId: string,
+    attachmentUrl?: string | null,
+  ): Promise<VideoDownloadProbeResult> {
+    return invoke('probe_video_download_options', {
+      assetId,
+      attachmentUrl: attachmentUrl ?? null,
+    });
+  }
+
+  getVideoDownloadToolchainStatus(): Promise<VideoDownloadToolchainStatus> {
+    return invoke('get_video_download_toolchain_status');
+  }
+
+  installVideoDownloadTools(forceReinstall = false): Promise<VideoToolsInstallResult> {
+    return invoke('install_video_download_tools', { forceReinstall });
+  }
+
+  videoAuthListAccounts(): Promise<VideoPlatformAccountStatus[]> {
+    return invoke('video_auth_list_accounts');
+  }
+
+  videoAuthOpenLogin(platform: VideoAuthPlatform): Promise<void> {
+    return invoke('video_auth_open_login', { platform });
+  }
+
+  videoAuthCloseLogin(): Promise<void> {
+    return invoke('video_auth_close_login');
+  }
+
+  videoAuthCheckSession(platform: VideoAuthPlatform): Promise<VideoPlatformAccountStatus> {
+    return invoke('video_auth_check_session', { platform });
+  }
+
+  videoAuthSignOut(platform: VideoAuthPlatform): Promise<VideoPlatformAccountStatus> {
+    return invoke('video_auth_sign_out', { platform });
+  }
+
   updateAssetCoverImage(assetId: string, imageBase64: string): Promise<AssetRecord> {
     return invoke('update_asset_cover_image', { assetId, imageBase64 });
+  }
+
+  upsertVideoClipAnnotation(
+    assetId: string,
+    input: VideoClipAnnotationDraftInput,
+  ): Promise<AssetRecord> {
+    return invoke('upsert_video_clip_annotation', {
+      assetId,
+      clipId: input.clipId ?? null,
+      startSeconds: input.startSeconds,
+      endSeconds: input.endSeconds,
+      title: input.title ?? null,
+      note: input.note,
+      colorHex: input.colorHex ?? null,
+      thumbnailBase64: input.thumbnailBase64 ?? null,
+      removeThumbnail: input.removeThumbnail ?? false,
+    });
+  }
+
+  deleteVideoClipAnnotation(assetId: string, clipId: string): Promise<AssetRecord> {
+    return invoke('delete_video_clip_annotation', { assetId, clipId });
   }
 
   captureWebviewRegionJpeg(
@@ -721,6 +836,21 @@ export class TauriTransport implements CharkleTransport {
 
   evictCacheNow(): Promise<CacheStats> {
     return invoke('evict_cache_now');
+  }
+
+  listDownloadedVideoCache(): Promise<DownloadedVideoCacheItem[]> {
+    return invoke('list_downloaded_video_cache');
+  }
+
+  releaseBookmarkLocalVideos(
+    assetIds: string[],
+    allowPinned = true,
+  ): Promise<ReleaseLocalVideoReport> {
+    return invoke('release_bookmark_local_videos', { assetIds, allowPinned });
+  }
+
+  releaseAllDownloadedVideoCache(includePinned = false): Promise<ReleaseLocalVideoReport> {
+    return invoke('release_all_downloaded_video_cache', { includePinned });
   }
 
   readAssetTextContent(id: string): Promise<string | null> {
@@ -1086,6 +1216,10 @@ export class TauriTransport implements CharkleTransport {
     return invoke('test_typesafe_connection');
   }
 
+  enrichAssets(assetIds: string[]): Promise<AssetRecord[]> {
+    return invoke('enrich_assets', { assetIds });
+  }
+
   runInboxSmartTriage(
     assetIds?: string[],
     maxCount = 24,
@@ -1102,6 +1236,21 @@ export class TauriTransport implements CharkleTransport {
 
   saveExternalAgentConfig(config: ExternalAgentConfig): Promise<ExternalAgentStateDto> {
     return invoke('save_external_agent_config', { config });
+  }
+
+  mintExternalAgentToken(
+    name: string,
+    accessLevel: ExternalAgentAccessLevel,
+  ): Promise<MintExternalAgentTokenDto> {
+    return invoke('mint_external_agent_token', { name, accessLevel });
+  }
+
+  toggleExternalAgentToken(tokenId: string, enabled: boolean): Promise<ExternalAgentStateDto> {
+    return invoke('toggle_external_agent_token', { tokenId, enabled });
+  }
+
+  revokeExternalAgentToken(tokenId: string): Promise<ExternalAgentStateDto> {
+    return invoke('revoke_external_agent_token', { tokenId });
   }
 
   runExternalAgentSelfCheck(): Promise<ExternalAgentSelfCheckDto> {
@@ -1479,6 +1628,20 @@ export class TauriTransport implements CharkleTransport {
         }),
       );
     }
+    if (handlers.onVideoAuthChanged) {
+      registrations.push(() =>
+        listen<VideoAuthChangedEvent>('video-auth:changed', (e) => {
+          if (!disposed) handlers.onVideoAuthChanged?.(e.payload);
+        }),
+      );
+    }
+    if (handlers.onVideoToolsInstallProgress) {
+      registrations.push(() =>
+        listen<VideoToolInstallProgress>('video-tools:install-progress', (e) => {
+          if (!disposed) handlers.onVideoToolsInstallProgress?.(e.payload);
+        }),
+      );
+    }
 
     try {
       await Promise.all(
@@ -1531,6 +1694,8 @@ export class InMemoryMockTransport implements CharkleTransport {
   private boards: MoodboardDocument[] = [];
   private textContent = new Map<string, string>();
   private thumbs = new Map<string, string>();
+  private clipThumbs = new Map<string, string>();
+  private mockClipSeq = 0;
   private maximized = false;
   private shelfVisible = false;
   private shelfPinned = false;
@@ -1797,6 +1962,13 @@ export class InMemoryMockTransport implements CharkleTransport {
     return this.thumbs.get(assetId) ?? makeSvgDataUrl('#24272C', '#5B8DEF', 'Charkle');
   }
 
+  clipThumbnailUrl(assetId: string, clipId: string): string {
+    return (
+      this.clipThumbs.get(`${assetId}:${clipId}`) ??
+      makeSvgDataUrl('#181B20', '#2A60E0', 'Clip Frame', 320, 180)
+    );
+  }
+
   originalUrl(assetId: string): string {
     return this.thumbnailUrl(assetId);
   }
@@ -1842,7 +2014,14 @@ export class InMemoryMockTransport implements CharkleTransport {
     if (criteria.searchQuery.trim()) {
       const q = criteria.searchQuery.trim().toLowerCase();
       list = list.filter((a) =>
-        [a.title, a.fileName, a.notes, a.tags.join(' '), a.richMetadata?.githubRepo?.readmeMarkdown ?? '']
+        [
+          a.title,
+          a.fileName,
+          a.notes,
+          a.tags.join(' '),
+          a.richMetadata?.githubRepo?.readmeMarkdown ?? '',
+          ...(a.richMetadata?.videoClipAnnotations ?? []).map((c) => `${c.title ?? ''} ${c.note}`),
+        ]
           .join(' ')
           .toLowerCase()
           .includes(q),
@@ -2418,13 +2597,33 @@ export class InMemoryMockTransport implements CharkleTransport {
   }
 
   async cacheStats(): Promise<CacheStats> {
+    const downloadedVideos = this.assets.filter(
+      (a) => !a.isTrashed && a.mediaKind === 'webBookmark' && hasLocalVideoOriginal(a),
+    );
+    const downloadedVideoBytes = downloadedVideos.reduce(
+      (sum, a) => sum + Math.max(0, a.fileSizeBytes),
+      0,
+    );
+    const reclaimableVideos = downloadedVideos.filter((a) => !a.pinnedOffline);
+    const reclaimableVideoBytes = reclaimableVideos.reduce(
+      (sum, a) => sum + Math.max(0, a.fileSizeBytes),
+      0,
+    );
     return {
       thumbnailBytes: 1_200_000,
-      originalCacheBytes: 12_400_000,
-      pinnedOfflineBytes: 245_000,
+      originalCacheBytes: 12_400_000 + downloadedVideoBytes,
+      pinnedOfflineBytes:
+        245_000 +
+        downloadedVideos
+          .filter((a) => a.pinnedOffline)
+          .reduce((sum, a) => sum + Math.max(0, a.fileSizeBytes), 0),
       budgetBytes: 10 * 1024 * 1024 * 1024,
       cachedOriginalCount: this.assets.length,
       pinnedAssetCount: this.assets.filter((a) => a.pinnedOffline).length,
+      downloadedVideoBytes,
+      downloadedVideoCount: downloadedVideos.length,
+      reclaimableVideoBytes,
+      reclaimableVideoCount: reclaimableVideos.length,
     };
   }
 
@@ -2433,7 +2632,104 @@ export class InMemoryMockTransport implements CharkleTransport {
   }
 
   async evictCacheNow(): Promise<CacheStats> {
+    await this.releaseAllDownloadedVideoCache(false);
     return this.cacheStats();
+  }
+
+  async listDownloadedVideoCache(): Promise<DownloadedVideoCacheItem[]> {
+    return this.assets
+      .filter((a) => !a.isTrashed && a.mediaKind === 'webBookmark' && hasLocalVideoOriginal(a))
+      .map((a) => {
+        const post = a.richMetadata?.socialPost;
+        const platformLabel = post?.platform
+          ? post.platform === 'bilibili'
+            ? 'Bilibili'
+            : post.platform === 'youtube'
+              ? 'YouTube'
+              : post.platform === 'douyin'
+                ? '抖音'
+                : post.platform.toUpperCase()
+          : a.richMetadata?.webPage?.siteName || a.sourceDomain || '网页视频';
+        return {
+          assetId: a.id,
+          title: a.title,
+          platformLabel,
+          fileName: a.fileName,
+          fileSizeBytes: Math.max(0, a.fileSizeBytes),
+          durationSeconds: a.durationSeconds ?? null,
+          pinnedOffline: Boolean(a.pinnedOffline),
+          clipCount: a.richMetadata?.videoClipAnnotations?.length ?? 0,
+          sourceUrl: a.sourceURL ?? null,
+        };
+      })
+      .sort((a, b) => b.fileSizeBytes - a.fileSizeBytes || a.title.localeCompare(b.title));
+  }
+
+  async releaseBookmarkLocalVideos(
+    assetIds: string[],
+    allowPinned = true,
+  ): Promise<ReleaseLocalVideoReport> {
+    const idSet = new Set(assetIds);
+    const releasedAssetIds: string[] = [];
+    let freedBytes = 0;
+    let skippedPinnedCount = 0;
+    let skippedUnsupportedCount = 0;
+    const now = msToCocoaSeconds(Date.now());
+
+    this.assets = this.assets.map((asset) => {
+      if (!idSet.has(asset.id)) return asset;
+      if (asset.mediaKind !== 'webBookmark' || !hasLocalVideoOriginal(asset)) {
+        skippedUnsupportedCount += 1;
+        return asset;
+      }
+      if (!allowPinned && asset.pinnedOffline) {
+        skippedPinnedCount += 1;
+        return asset;
+      }
+      const isSocial = Boolean(asset.richMetadata?.socialPost);
+      const ext = isSocial ? 'md' : 'url';
+      const mimeType = isSocial ? 'text/markdown' : 'text/uri-list';
+      const cleanStem =
+        (asset.title || 'Bookmark').replace(/[<>:"/\\|?*]+/g, '_').trim() || 'Bookmark';
+      const stubBytes = 128;
+      freedBytes += Math.max(0, (asset.fileSizeBytes || 0) - stubBytes);
+      releasedAssetIds.push(asset.id);
+      return {
+        ...asset,
+        fileName: `${cleanStem}.${ext}`,
+        mimeType,
+        fileSizeBytes: stubBytes,
+        contentHash: `hash-stub-${asset.id}`,
+        isLocalOriginalCached: true,
+        pinnedOffline: false,
+        driveFileID: null,
+        updatedAt: now,
+        updatedHLC: Date.now(),
+      };
+    });
+
+    for (const id of idSet) {
+      if (!this.assets.some((a) => a.id === id)) {
+        skippedUnsupportedCount += 1;
+      }
+    }
+
+    const cacheStats = await this.cacheStats();
+    return {
+      releasedAssetIds,
+      freedBytes,
+      skippedPinnedCount,
+      skippedUnsupportedCount,
+      cacheStats,
+    };
+  }
+
+  async releaseAllDownloadedVideoCache(includePinned = false): Promise<ReleaseLocalVideoReport> {
+    const items = await this.listDownloadedVideoCache();
+    return this.releaseBookmarkLocalVideos(
+      items.map((item) => item.assetId),
+      includePinned,
+    );
   }
 
   async readAssetTextContent(id: string): Promise<string | null> {
@@ -3074,14 +3370,20 @@ export class InMemoryMockTransport implements CharkleTransport {
       enableSemanticSearch: true,
       enableInboxSmartTriage: true,
       enableCuratorVisualRerank: true,
+      enableClosedSetTagging: true,
+      autoApplyHighConfidenceTags: false,
+      highConfidenceTagThreshold: 0.82,
+      suggestedTagThreshold: 0.52,
     },
     hasApiKey: false,
   };
 
   private mockAgentConfig: ExternalAgentConfig = {
     mcpEnabled: true,
-    cliEnabled: true,
+    httpMCPEnabled: true,
+    allowRemoteHTTPMCP: false,
     accessLevel: 'readOnly',
+    tokens: [],
   };
 
   async getAiProviderState(): Promise<AIProviderStateDto> {
@@ -3188,6 +3490,57 @@ export class InMemoryMockTransport implements CharkleTransport {
     };
   }
 
+  async enrichAssets(assetIds: string[]): Promise<AssetRecord[]> {
+    const ts = this.mockTypesafeState;
+    const ai = this.mockAiState;
+    const canJev = Boolean(ts.config.enabled && ts.config.enableClosedSetTagging && ts.hasApiKey);
+    const canVlm =
+      ai.config.provider !== 'disabled' &&
+      (ai.config.provider === 'chatGPTSubscription'
+        ? ai.chatgptSession.sharingEnabled
+        : ai.hasApiKey);
+    if (!canJev && !canVlm) return [];
+
+    // Canonical pool from existing assets for zero-hallucination mock behavior
+    const vocabCounts = new Map<string, number>();
+    for (const a of this.assets) {
+      if (a.isTrashed) continue;
+      for (const t of a.tags) {
+        const clean = t.trim();
+        if (clean) vocabCounts.set(clean, (vocabCounts.get(clean) ?? 0) + 1);
+      }
+    }
+    const topCanonical = [...vocabCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([name]) => name);
+
+    const updated: AssetRecord[] = [];
+    for (const id of assetIds) {
+      const idx = this.assets.findIndex((a) => a.id === id);
+      if (idx < 0 || this.assets[idx].isTrashed) continue;
+      const cur = { ...this.assets[idx] };
+      const existingLower = new Set(cur.tags.map((t) => t.toLowerCase()));
+      const candidates = topCanonical.filter((t) => !existingLower.has(t.toLowerCase())).slice(0, 2);
+
+      if (canVlm && (!canJev || !cur.aiDescription?.trim())) {
+        cur.aiDescription = cur.aiDescription?.trim() || `AI 画面摘要：${cur.title}`;
+      }
+      if (canJev && candidates.length > 0) {
+        if (ts.config.autoApplyHighConfidenceTags) {
+          cur.tags = [...new Set([...cur.tags, candidates[0]])].sort();
+          cur.suggestedTags = candidates.slice(1);
+        } else {
+          cur.suggestedTags = candidates;
+        }
+      } else if (canVlm) {
+        cur.suggestedTags = candidates.length > 0 ? candidates : ['视觉参考'];
+      }
+      this.assets[idx] = cur;
+      updated.push(structuredClone(cur));
+    }
+    return updated;
+  }
+
   async runInboxSmartTriage(
     assetIds?: string[],
     maxCount = 24,
@@ -3232,8 +3585,12 @@ export class InMemoryMockTransport implements CharkleTransport {
   async getExternalAgentState(): Promise<ExternalAgentStateDto> {
     const cliBinaryPath = 'C:\\Program Files\\Charkle\\charkle-cli.exe';
     const libraryDir = '%LOCALAPPDATA%\\Charkle';
+    const httpMcpEndpointUrl = 'http://127.0.0.1:41937/api/v1/mcp';
     return {
-      config: { ...this.mockAgentConfig },
+      config: {
+        ...this.mockAgentConfig,
+        tokens: this.mockAgentConfig.tokens.map((t) => ({ ...t })),
+      },
       cliBinaryPath,
       libraryDir,
       mcpConfigJson: JSON.stringify(
@@ -3248,14 +3605,78 @@ export class InMemoryMockTransport implements CharkleTransport {
         null,
         2,
       ),
-      readToolCount: 12,
-      writeToolCount: 8,
-      resourceCount: 6,
+      httpMcpEndpointUrl,
+      httpMcpRunning: this.mockAgentConfig.httpMCPEnabled,
+      httpMcpConfigJson: JSON.stringify(
+        {
+          mcpServers: {
+            'charkle-http': {
+              type: 'http',
+              url: httpMcpEndpointUrl,
+              headers: {
+                Authorization: 'Bearer <YOUR_SCOPED_MCP_TOKEN>',
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      readToolCount: 4,
+      writeToolCount: 6,
+      resourceCount: 7,
     };
   }
 
   async saveExternalAgentConfig(config: ExternalAgentConfig): Promise<ExternalAgentStateDto> {
-    this.mockAgentConfig = { ...config };
+    this.mockAgentConfig = {
+      ...config,
+      tokens: (config.tokens ?? this.mockAgentConfig.tokens).map((t) => ({ ...t })),
+    };
+    return this.getExternalAgentState();
+  }
+
+  async mintExternalAgentToken(
+    name: string,
+    accessLevel: ExternalAgentAccessLevel,
+  ): Promise<MintExternalAgentTokenDto> {
+    const rawHex = crypto.randomUUID().replace(/-/g, '') + '0123456789abcdef';
+    const plaintext = `ck_mcp_${rawHex.slice(0, 48)}`;
+    const token: ExternalAgentToken = {
+      id: crypto.randomUUID().toUpperCase(),
+      name: name.trim() || '远程 Agent 密钥',
+      tokenPrefix: plaintext.slice(0, 15),
+      tokenHash: `mock_sha256_${rawHex.slice(0, 32)}`,
+      accessLevel,
+      isEnabled: true,
+      createdAt: new Date().toISOString(),
+    };
+    this.mockAgentConfig = {
+      ...this.mockAgentConfig,
+      tokens: [...this.mockAgentConfig.tokens, token],
+    };
+    const state = await this.getExternalAgentState();
+    return { state, token, plaintext };
+  }
+
+  async toggleExternalAgentToken(
+    tokenId: string,
+    enabled: boolean,
+  ): Promise<ExternalAgentStateDto> {
+    this.mockAgentConfig = {
+      ...this.mockAgentConfig,
+      tokens: this.mockAgentConfig.tokens.map((t) =>
+        t.id === tokenId ? { ...t, isEnabled: enabled } : t,
+      ),
+    };
+    return this.getExternalAgentState();
+  }
+
+  async revokeExternalAgentToken(tokenId: string): Promise<ExternalAgentStateDto> {
+    this.mockAgentConfig = {
+      ...this.mockAgentConfig,
+      tokens: this.mockAgentConfig.tokens.filter((t) => t.id !== tokenId),
+    };
     return this.getExternalAgentState();
   }
 
@@ -3600,6 +4021,14 @@ export class InMemoryMockTransport implements CharkleTransport {
     if (gdirectHandler) {
       this.gdirectProgressListeners.add(gdirectHandler);
     }
+    const videoAuthHandler = handlers?.onVideoAuthChanged;
+    if (videoAuthHandler) {
+      this.videoAuthListeners.add(videoAuthHandler);
+    }
+    const videoToolsHandler = handlers?.onVideoToolsInstallProgress;
+    if (videoToolsHandler) {
+      this.videoToolsProgressListeners.add(videoToolsHandler);
+    }
     return () => {
       if (surfaceHandler) {
         this.surfaceListeners.delete(surfaceHandler);
@@ -3612,6 +4041,12 @@ export class InMemoryMockTransport implements CharkleTransport {
       }
       if (gdirectHandler) {
         this.gdirectProgressListeners.delete(gdirectHandler);
+      }
+      if (videoAuthHandler) {
+        this.videoAuthListeners.delete(videoAuthHandler);
+      }
+      if (videoToolsHandler) {
+        this.videoToolsProgressListeners.delete(videoToolsHandler);
       }
     };
   }
@@ -3644,6 +4079,7 @@ export class InMemoryMockTransport implements CharkleTransport {
     attachmentUrl: string;
     attachmentKind: SocialMediaAttachmentKind;
     attachmentIndex: number | null;
+    videoPreference?: VideoDownloadPreference | null;
   }> = [];
   public mockBatchExtractedAssetIds: string[][] = [];
 
@@ -3762,14 +4198,67 @@ export class InMemoryMockTransport implements CharkleTransport {
     attachmentUrl: string,
     attachmentKind: SocialMediaAttachmentKind,
     attachmentIndex?: number | null,
+    videoPreference?: VideoDownloadPreference | null,
   ): Promise<AssetRecord> {
     this.mockExtractedAttachments.push({
       assetId,
       attachmentUrl,
       attachmentKind,
       attachmentIndex: attachmentIndex ?? null,
+      videoPreference: videoPreference ?? null,
     });
     const parent = this.assets.find((a) => a.id === assetId);
+    const bindVideoToParent =
+      parent != null &&
+      parent.mediaKind === 'webBookmark' &&
+      attachmentKind === 'video' &&
+      (!hasLocalVideoOriginal(parent) || (attachmentIndex ?? 0) === 0);
+
+    if (bindVideoToParent && parent) {
+      const cleanStem =
+        (parent.title || 'video').replace(/[<>:"/\\|?*]+/g, '_').trim() || 'video';
+      const now = msToCocoaSeconds(Date.now());
+      const nextRich = { ...(parent.richMetadata ?? {}) };
+      if (nextRich.socialPost) {
+        nextRich.socialPost = {
+          ...nextRich.socialPost,
+          hasVideo: true,
+          mediaFetchFailed: false,
+        };
+      } else if (nextRich.webPage) {
+        nextRich.webPage = {
+          ...nextRich.webPage,
+          hasVideo: true,
+        };
+      } else if (!nextRich.githubRepo) {
+        nextRich.webPage = {
+          siteName: parent.sourceDomain ?? null,
+          summary: parent.notes.trim() || null,
+          attachments: [],
+          hasVideo: true,
+          durationSeconds: parent.durationSeconds ?? null,
+          canonicalURL: parent.sourceURL ?? attachmentUrl,
+        };
+      }
+      const updated: AssetRecord = {
+        ...parent,
+        fileName: `${cleanStem}.mp4`,
+        mimeType: 'video/mp4',
+        contentHash: `hash-video-${parent.id}`,
+        fileSizeBytes: Math.max(parent.fileSizeBytes || 0, 4 * 1024 * 1024),
+        durationSeconds: parent.durationSeconds ?? 120,
+        isLocalOriginalCached: true,
+        pinnedOffline:
+          videoPreference?.pinOffline != null ? Boolean(videoPreference.pinOffline) : parent.pinnedOffline,
+        driveFileID: null,
+        richMetadata: nextRich,
+        updatedAt: now,
+        updatedHLC: Date.now(),
+      };
+      this.assets = this.assets.map((a) => (a.id === updated.id ? updated : a));
+      return updated;
+    }
+
     const suffix = attachmentIndex != null ? ` (${attachmentIndex + 1})` : '';
     const title = `${parent?.title ?? '提取素材'}${suffix}`;
     const ext = attachmentKind === 'video' ? 'mp4' : attachmentKind === 'gif' ? 'gif' : 'jpg';
@@ -3824,28 +4313,20 @@ export class InMemoryMockTransport implements CharkleTransport {
     let skippedCount = 0;
     for (const id of assetIds) {
       const parent = this.assets.find((a) => a.id === id);
-      const post = parent?.richMetadata?.socialPost;
-      const web = parent?.richMetadata?.webPage;
-      const atts = post?.attachments?.length
-        ? post.attachments
-        : web?.attachments?.length
-          ? web.attachments
-          : post && isZeroDownloadVideoBookmark(post)
-            ? [
-                {
-                  id: 'vid-0',
-                  kind: 'video' as const,
-                  url: post.videoURL?.trim() || post.originalURL,
-                  thumbnailURL: null,
-                },
-              ]
-            : [];
+      const atts = extractableLinkAttachments(parent);
       if (!parent || atts.length === 0) {
         skippedCount += 1;
         continue;
       }
-      sourceAssetCount += 1;
+      const alreadyHasLocalVideo =
+        parent.mediaKind === 'webBookmark' && hasLocalVideoOriginal(parent);
+      const firstVideoIdx = atts.findIndex((a) => a.kind === 'video');
+      let processedAny = false;
       for (let i = 0; i < atts.length; i += 1) {
+        if (alreadyHasLocalVideo && atts[i].kind === 'video' && i === firstVideoIdx) {
+          continue;
+        }
+        processedAny = true;
         const created = await this.extractLinkMediaAttachment(
           id,
           atts[i].url,
@@ -3853,6 +4334,11 @@ export class InMemoryMockTransport implements CharkleTransport {
           atts.length > 1 ? i : null,
         );
         extractedAssets.push(created);
+      }
+      if (processedAny) {
+        sourceAssetCount += 1;
+      } else {
+        skippedCount += 1;
       }
     }
     return {
@@ -4393,7 +4879,7 @@ export class InMemoryMockTransport implements CharkleTransport {
     if (post?.platform === 'youtube' || (rawUrl && /youtu\.?be/i.test(rawUrl))) {
       const idMatch = rawUrl?.match(/(?:v=|youtu\.be\/|shorts\/|embed\/)([A-Za-z0-9_-]{11})/);
       const vid = post?.videoID || idMatch?.[1] || 'dQw4w9WgXcQ';
-      const embedUrl = `https://www.youtube.com/embed/${vid}?autoplay=1&playsinline=1&rel=0&modestbranding=1&origin=https://charkle.app`;
+      const embedUrl = `https://www.youtube.com/embed/${vid}?autoplay=0&playsinline=1&rel=0&modestbranding=1&origin=https://charkle.app`;
       return {
         directStreams: [],
         embedPlayer: {
@@ -4409,7 +4895,7 @@ export class InMemoryMockTransport implements CharkleTransport {
       const bvMatch = rawUrl?.match(/(BV[0-9A-Za-z]{10})/);
       const bv = post?.videoID || bvMatch?.[1] || 'BV1GJ411x7h7';
       const cidQuery = post?.videoCID ? `&cid=${post.videoCID}` : '';
-      const embedUrl = `https://player.bilibili.com/player.html?bvid=${bv}${cidQuery}&autoplay=1&danmaku=0&high_quality=1`;
+      const embedUrl = `https://player.bilibili.com/player.html?bvid=${bv}${cidQuery}&autoplay=0&danmaku=0&high_quality=1`;
       return {
         directStreams: [],
         embedPlayer: {
@@ -4479,6 +4965,93 @@ export class InMemoryMockTransport implements CharkleTransport {
     return updated;
   }
 
+  async upsertVideoClipAnnotation(
+    assetId: string,
+    input: VideoClipAnnotationDraftInput,
+  ): Promise<AssetRecord> {
+    const found = this.assets.find((a) => a.id === assetId);
+    if (!found) throw new Error('Asset not found');
+    if (!Number.isFinite(input.startSeconds) || input.startSeconds < 0) {
+      throw new Error('片段开始时间必须是有效的非负秒数。');
+    }
+    if (!Number.isFinite(input.endSeconds) || input.endSeconds < input.startSeconds) {
+      throw new Error('片段结束时间不能早于开始时间。');
+    }
+    this.mockClipSeq += 1;
+    const clipId =
+      input.clipId?.trim().toUpperCase() ||
+      `40000000-0000-4000-8000-${String(this.mockClipSeq).padStart(12, '0')}`;
+    const thumbKey = `${assetId}:${clipId}`;
+    let hasThumbnail = false;
+    if (input.thumbnailBase64?.trim()) {
+      const clean = input.thumbnailBase64.includes(',')
+        ? input.thumbnailBase64.split(',')[1]
+        : input.thumbnailBase64;
+      this.clipThumbs.set(thumbKey, `data:image/jpeg;base64,${clean.trim()}`);
+      hasThumbnail = true;
+    } else if (input.removeThumbnail) {
+      this.clipThumbs.delete(thumbKey);
+      hasThumbnail = false;
+    } else {
+      hasThumbnail = this.clipThumbs.has(thumbKey);
+    }
+
+    const now = msToCocoaSeconds(Date.now() + this.mockClipSeq * 1000);
+    const existingList = found.richMetadata?.videoClipAnnotations ?? [];
+    const existing = existingList.find((c) => c.id.toUpperCase() === clipId);
+    const nextClip: VideoClipAnnotation = {
+      id: clipId,
+      startSeconds: Math.round(input.startSeconds * 1000) / 1000,
+      endSeconds: Math.round(input.endSeconds * 1000) / 1000,
+      title: input.title?.trim() || null,
+      note: input.note.trim(),
+      colorHex: input.colorHex?.trim() ? input.colorHex.trim().toUpperCase() : null,
+      hasThumbnail:
+        input.thumbnailBase64?.trim()
+          ? true
+          : input.removeThumbnail
+            ? false
+            : Boolean(existing?.hasThumbnail || hasThumbnail),
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+
+    const nextList = [
+      ...existingList.filter((c) => c.id.toUpperCase() !== clipId),
+      nextClip,
+    ].sort((a, b) => a.startSeconds - b.startSeconds || a.endSeconds - b.endSeconds);
+
+    const updated: AssetRecord = {
+      ...found,
+      updatedAt: now,
+      richMetadata: {
+        ...(found.richMetadata ?? {}),
+        videoClipAnnotations: nextList,
+      },
+    };
+    this.assets = this.assets.map((a) => (a.id === assetId ? updated : a));
+    return updated;
+  }
+
+  async deleteVideoClipAnnotation(assetId: string, clipId: string): Promise<AssetRecord> {
+    const found = this.assets.find((a) => a.id === assetId);
+    if (!found) throw new Error('Asset not found');
+    const canonical = clipId.trim().toUpperCase();
+    this.clipThumbs.delete(`${assetId}:${canonical}`);
+    const existingList = found.richMetadata?.videoClipAnnotations ?? [];
+    const nextList = existingList.filter((c) => c.id.toUpperCase() !== canonical);
+    const updated: AssetRecord = {
+      ...found,
+      updatedAt: msToCocoaSeconds(Date.now()),
+      richMetadata: {
+        ...(found.richMetadata ?? {}),
+        videoClipAnnotations: nextList,
+      },
+    };
+    this.assets = this.assets.map((a) => (a.id === assetId ? updated : a));
+    return updated;
+  }
+
   async captureWebviewRegionJpeg(
     _x: number,
     _y: number,
@@ -4487,6 +5060,417 @@ export class InMemoryMockTransport implements CharkleTransport {
     _devicePixelRatio = 1,
   ): Promise<string> {
     return this.mockCapturedRegionJpeg;
+  }
+
+  // MARK: - High-Resolution Video Download, Managed Toolchain & Platform Auth Mock
+  private videoAuthListeners = new Set<(event: VideoAuthChangedEvent) => void>();
+  private videoToolsProgressListeners = new Set<(progress: VideoToolInstallProgress) => void>();
+
+  public mockVideoToolchain: VideoDownloadToolchainStatus = {
+    ytDlpInstalled: true,
+    ytDlpPath: 'C:\\Users\\Demo\\AppData\\Local\\Charkle\\bin\\yt-dlp.exe',
+    ytDlpVersion: '2026.11.01',
+    ffmpegInstalled: true,
+    ffmpegPath: 'C:\\Users\\Demo\\AppData\\Local\\Charkle\\bin\\ffmpeg.exe',
+    ffmpegVersion: '7.1',
+    jsRuntime: 'node',
+    readyForHighRes: true,
+    installDir: 'C:\\Users\\Demo\\AppData\\Local\\Charkle\\bin',
+  };
+
+  public mockVideoAccounts: Record<VideoAuthPlatform, VideoPlatformAccountStatus> = {
+    bilibili: {
+      platform: 'bilibili',
+      signedIn: false,
+      displayName: null,
+      handle: null,
+      avatarUrl: null,
+      isVip: false,
+      vipLabel: null,
+      cookieCount: 0,
+      updatedAt: null,
+    },
+    youtube: {
+      platform: 'youtube',
+      signedIn: false,
+      displayName: null,
+      handle: null,
+      avatarUrl: null,
+      isVip: false,
+      vipLabel: null,
+      cookieCount: 0,
+      updatedAt: null,
+    },
+    douyin: {
+      platform: 'douyin',
+      signedIn: false,
+      displayName: null,
+      handle: null,
+      avatarUrl: null,
+      isVip: false,
+      vipLabel: null,
+      cookieCount: 0,
+      updatedAt: null,
+    },
+  };
+
+  public mockVideoProbeResults: Record<string, VideoDownloadProbeResult> = {};
+  public mockOpenedVideoLoginPlatforms: VideoAuthPlatform[] = [];
+  public mockAutoCompleteVideoLogin = false;
+
+  /** Test helper to simulate completing login inside the native WebView2 window. */
+  emitMockVideoAuthChanged(
+    platform: VideoAuthPlatform,
+    overrides: Partial<VideoPlatformAccountStatus> = {},
+    autoClosed = true,
+  ): VideoPlatformAccountStatus {
+    const defaultNames: Record<VideoAuthPlatform, string> = {
+      bilibili: 'Charkle 创作者',
+      youtube: 'Charkle Studio',
+      douyin: '抖音创作者',
+    };
+    const next: VideoPlatformAccountStatus = {
+      platform,
+      signedIn: true,
+      displayName: defaultNames[platform],
+      handle: platform === 'bilibili' ? 'UID 880123' : null,
+      avatarUrl: null,
+      isVip: false,
+      vipLabel: null,
+      cookieCount: 6,
+      updatedAt: new Date().toISOString(),
+      ...overrides,
+    };
+    this.mockVideoAccounts[platform] = next;
+    const evt: VideoAuthChangedEvent = { platform, status: next, autoClosed };
+    for (const listener of this.videoAuthListeners) {
+      listener(evt);
+    }
+    return next;
+  }
+
+  async probeVideoDownloadOptions(
+    assetId: string,
+    attachmentUrl?: string | null,
+  ): Promise<VideoDownloadProbeResult> {
+    if (this.mockVideoProbeResults[assetId]) {
+      return this.mockVideoProbeResults[assetId];
+    }
+    const found = this.assets.find((a) => a.id === assetId);
+    const post = found?.richMetadata?.socialPost;
+    const rawUrl = (
+      post?.originalURL ??
+      found?.sourceURL ??
+      attachmentUrl ??
+      ''
+    ).toLowerCase();
+
+    let platform: VideoAuthPlatform | null = null;
+    if (post?.platform === 'bilibili' || rawUrl.includes('bilibili.com') || rawUrl.includes('b23.tv')) {
+      platform = 'bilibili';
+    } else if (
+      post?.platform === 'youtube' ||
+      rawUrl.includes('youtube.com') ||
+      rawUrl.includes('youtu.be')
+    ) {
+      platform = 'youtube';
+    } else if (post?.platform === 'douyin' || rawUrl.includes('douyin.com')) {
+      platform = 'douyin';
+    }
+
+    const account = platform ? this.mockVideoAccounts[platform] : null;
+    const signedIn = Boolean(account?.signedIn);
+    const isVip = Boolean(account?.isVip);
+    const tc = this.mockVideoToolchain;
+
+    let options: VideoQualityOption[];
+    let loginGuidance: string | null = null;
+
+    if (platform === 'bilibili') {
+      options = [
+        {
+          id: 'bili:qn:120',
+          label: '4K 超清',
+          height: 2160,
+          width: 3840,
+          fps: 60,
+          codec: 'HEVC',
+          fileSizeBytes: 185 * 1024 * 1024,
+          formatSelector: 'bestvideo[height<=2160]+bestaudio/best',
+          bilibiliQn: 120,
+          requiresLogin: !signedIn,
+          requiresVip: !isVip,
+          requiresFfmpeg: true,
+          requiresYtDlp: false,
+          isProgressive: false,
+          badge: !signedIn ? '需登录' : !isVip ? '需大会员' : '4K',
+        },
+        {
+          id: 'bili:qn:80',
+          label: '1080P 高清',
+          height: 1080,
+          width: 1920,
+          fps: 30,
+          codec: 'H.264',
+          fileSizeBytes: 64 * 1024 * 1024,
+          formatSelector: 'bestvideo[height<=1080]+bestaudio/best',
+          bilibiliQn: 80,
+          requiresLogin: !signedIn,
+          requiresVip: false,
+          requiresFfmpeg: true,
+          requiresYtDlp: false,
+          isProgressive: false,
+          badge: !signedIn ? '需登录' : '高清',
+        },
+        {
+          id: 'bili:qn:64',
+          label: '720P 高清',
+          height: 720,
+          width: 1280,
+          fps: 30,
+          codec: 'H.264',
+          fileSizeBytes: 28 * 1024 * 1024,
+          formatSelector: 'best[height<=720][ext=mp4]/best',
+          bilibiliQn: 64,
+          requiresLogin: false,
+          requiresVip: false,
+          requiresFfmpeg: false,
+          requiresYtDlp: false,
+          isProgressive: true,
+          badge: '免组件直下',
+        },
+        {
+          id: 'bili:qn:32',
+          label: '480P 清晰',
+          height: 480,
+          width: 854,
+          fps: 30,
+          codec: 'H.264',
+          fileSizeBytes: 14 * 1024 * 1024,
+          formatSelector: 'best[height<=480][ext=mp4]/best',
+          bilibiliQn: 32,
+          requiresLogin: false,
+          requiresVip: false,
+          requiresFfmpeg: false,
+          requiresYtDlp: false,
+          isProgressive: true,
+          badge: null,
+        },
+      ];
+      if (!signedIn) {
+        loginGuidance =
+          '当前未登录 Bilibili，默认仅可下载 480P / 720P。登录 B 站账号可解锁 1080P 高清，大会员支持 1080P60 与 4K 超清。';
+      } else if (!isVip) {
+        loginGuidance =
+          '当前 B 站账号已解锁 1080P 高清；标有「大会员」的 1080P60 / 4K 规格需要大会员权限。';
+      }
+    } else if (platform === 'youtube') {
+      options = [
+        {
+          id: 'ytdlp:height:2160',
+          label: '4K 超清',
+          height: 2160,
+          width: 3840,
+          fps: 60,
+          codec: 'VP9',
+          fileSizeBytes: 210 * 1024 * 1024,
+          formatSelector: 'bestvideo[height<=2160]+bestaudio/best',
+          bilibiliQn: null,
+          requiresLogin: false,
+          requiresVip: false,
+          requiresFfmpeg: true,
+          requiresYtDlp: !tc.ytDlpInstalled,
+          isProgressive: false,
+          badge: '4K',
+        },
+        {
+          id: 'ytdlp:height:1080',
+          label: '1080P 高清',
+          height: 1080,
+          width: 1920,
+          fps: 60,
+          codec: 'H.264',
+          fileSizeBytes: 72 * 1024 * 1024,
+          formatSelector: 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best',
+          bilibiliQn: null,
+          requiresLogin: false,
+          requiresVip: false,
+          requiresFfmpeg: true,
+          requiresYtDlp: !tc.ytDlpInstalled,
+          isProgressive: false,
+          badge: '60fps',
+        },
+        {
+          id: 'ytdlp:height:720',
+          label: '720P 高清',
+          height: 720,
+          width: 1280,
+          fps: 30,
+          codec: 'H.264',
+          fileSizeBytes: 31 * 1024 * 1024,
+          formatSelector: 'best[height<=720][ext=mp4]/best',
+          bilibiliQn: null,
+          requiresLogin: false,
+          requiresVip: false,
+          requiresFfmpeg: false,
+          requiresYtDlp: false,
+          isProgressive: true,
+          badge: '免组件直下',
+        },
+      ];
+      if (!signedIn) {
+        loginGuidance =
+          '登录 YouTube / Google 账号可稳定获取 1080P / 2K / 4K 高清流，并支持受年龄或风控限制的视频。';
+      }
+    } else {
+      options = [
+        {
+          id: 'direct:default',
+          label: platform === 'douyin' ? '1080P 源流直下' : '默认高清直链',
+          height: 1080,
+          width: 1920,
+          fps: 30,
+          codec: 'H.264',
+          fileSizeBytes: 24 * 1024 * 1024,
+          formatSelector: null,
+          bilibiliQn: null,
+          requiresLogin: false,
+          requiresVip: false,
+          requiresFfmpeg: false,
+          requiresYtDlp: false,
+          isProgressive: true,
+          badge: '免组件直下',
+        },
+      ];
+      if (platform === 'douyin' && !signedIn) {
+        loginGuidance = '登录抖音账号后可获取更稳定的高清源流，避免游客链接过期导致下载失败。';
+      }
+    }
+
+    const recommended =
+      options.find(
+        (o) =>
+          !o.requiresLogin &&
+          !o.requiresVip &&
+          (!o.requiresFfmpeg || tc.ffmpegInstalled) &&
+          (!o.requiresYtDlp || tc.ytDlpInstalled),
+      ) ?? options[0];
+
+    const engineGuidance =
+      !tc.readyForHighRes && options.some((o) => o.requiresFfmpeg || o.requiresYtDlp)
+        ? '1080P 及以上高清视频为音视频分离流，一键安装高清下载组件（yt-dlp + FFmpeg）即可自动解析并无损合并为 MP4。'
+        : null;
+
+    return {
+      platform,
+      platformLabel:
+        platform === 'bilibili'
+          ? 'Bilibili'
+          : platform === 'youtube'
+            ? 'YouTube'
+            : platform === 'douyin'
+              ? '抖音'
+              : found?.sourceDomain ?? '网页视频',
+      title: post?.articleTitle ?? found?.title ?? '视频素材',
+      durationSeconds: post?.videoDurationSeconds ?? found?.durationSeconds ?? null,
+      account,
+      toolchain: { ...tc },
+      options,
+      recommendedOptionId: recommended?.id ?? null,
+      loginGuidance,
+      engineGuidance,
+    };
+  }
+
+  async getVideoDownloadToolchainStatus(): Promise<VideoDownloadToolchainStatus> {
+    return { ...this.mockVideoToolchain };
+  }
+
+  async installVideoDownloadTools(_forceReinstall = false): Promise<VideoToolsInstallResult> {
+    const emit = (progress: VideoToolInstallProgress) => {
+      for (const listener of this.videoToolsProgressListeners) {
+        listener(progress);
+      }
+    };
+    emit({
+      tool: 'yt-dlp',
+      phase: 'downloading',
+      message: '正在下载 yt-dlp.exe…',
+      downloadedBytes: 8_400_000,
+      totalBytes: 16_800_000,
+      fraction: 0.35,
+    });
+    emit({
+      tool: 'ffmpeg',
+      phase: 'extracting',
+      message: '正在解压并部署 FFmpeg…',
+      downloadedBytes: 82_000_000,
+      totalBytes: 82_000_000,
+      fraction: 0.92,
+    });
+    this.mockVideoToolchain = {
+      ...this.mockVideoToolchain,
+      ytDlpInstalled: true,
+      ytDlpPath: 'C:\\Users\\Demo\\AppData\\Local\\Charkle\\bin\\yt-dlp.exe',
+      ytDlpVersion: '2026.11.01',
+      ffmpegInstalled: true,
+      ffmpegPath: 'C:\\Users\\Demo\\AppData\\Local\\Charkle\\bin\\ffmpeg.exe',
+      ffmpegVersion: '7.1',
+      readyForHighRes: true,
+    };
+    emit({
+      tool: 'all',
+      phase: 'done',
+      message: '高清下载组件安装完成',
+      downloadedBytes: 0,
+      totalBytes: 0,
+      fraction: 1,
+    });
+    return {
+      toolchain: { ...this.mockVideoToolchain },
+      ytDlpVersion: this.mockVideoToolchain.ytDlpVersion,
+      ffmpegVersion: this.mockVideoToolchain.ffmpegVersion,
+    };
+  }
+
+  async videoAuthListAccounts(): Promise<VideoPlatformAccountStatus[]> {
+    return [
+      { ...this.mockVideoAccounts.bilibili },
+      { ...this.mockVideoAccounts.youtube },
+      { ...this.mockVideoAccounts.douyin },
+    ];
+  }
+
+  async videoAuthOpenLogin(platform: VideoAuthPlatform): Promise<void> {
+    this.mockOpenedVideoLoginPlatforms.push(platform);
+    if (this.mockAutoCompleteVideoLogin) {
+      this.emitMockVideoAuthChanged(platform);
+    }
+  }
+
+  async videoAuthCloseLogin(): Promise<void> {}
+
+  async videoAuthCheckSession(platform: VideoAuthPlatform): Promise<VideoPlatformAccountStatus> {
+    return { ...this.mockVideoAccounts[platform] };
+  }
+
+  async videoAuthSignOut(platform: VideoAuthPlatform): Promise<VideoPlatformAccountStatus> {
+    const signedOut: VideoPlatformAccountStatus = {
+      platform,
+      signedIn: false,
+      displayName: null,
+      handle: null,
+      avatarUrl: null,
+      isVip: false,
+      vipLabel: null,
+      cookieCount: 0,
+      updatedAt: null,
+    };
+    this.mockVideoAccounts[platform] = signedOut;
+    for (const listener of this.videoAuthListeners) {
+      listener({ platform, status: signedOut, autoClosed: false });
+    }
+    return signedOut;
   }
 
   /** Helper for tests inspecting smart folder evaluation. */

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowClockwise16Regular,
@@ -7,8 +7,12 @@ import {
   ArrowUndo16Regular,
   Board16Regular,
   Camera16Regular,
+  Checkmark16Regular,
+  ChevronLeft16Regular,
   ChevronLeft20Regular,
+  ChevronRight16Regular,
   ChevronRight20Regular,
+  Cloud16Regular,
   Copy16Regular,
   Delete16Regular,
   Dismiss16Regular,
@@ -40,7 +44,9 @@ import {
   WIN_TRANSITION_FAST,
   WIN_TRANSITION_NORMAL,
   computeAmbientTintStyle,
+  formatBytes,
   isLongStripImage,
+  isSystemMotionReduced,
   m,
   useResolvedIsDark,
 } from '../../design-system';
@@ -55,10 +61,16 @@ import {
   type QuickLookOriginRect,
 } from '../../stores';
 import {
+  classifyQuickLookAssetFormat,
   formatVideoDurationText,
+  hasExplicitQuickLookModePreference,
+  hasPlayableBoundVideo,
   isStreamableVideoUrl,
   mediaKindLabel,
+  resolveQuickLookPreviewMode,
   type AssetRecord,
+  type QuickLookPreviewMode,
+  type SocialMediaAttachment,
 } from '../../types/domain';
 import { PaneResizeDivider } from '../chrome/PaneResizeDivider';
 import { InspectorView } from '../inspector/InspectorView';
@@ -69,11 +81,14 @@ import { ImageStageViewer } from './ImageStageViewer';
 import { Model3DViewer } from './Model3DViewer';
 import { PdfDocumentViewer } from './PdfDocumentViewer';
 import {
+  QuickLookBoundLocalVideoView,
   QuickLookStreamingVideoView,
   captureVideoElementFrameJpeg,
   type CapturedVideoFrame,
 } from './QuickLookStreamingVideoView';
 import { SocialPostViewer } from './SocialPostViewer';
+import { VideoClipAnnotationPanel } from './VideoClipAnnotationPanel';
+import { VideoDownloadModal } from '../video/VideoDownloadModal';
 
 function isTypingInsideQuickLook(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null;
@@ -106,14 +121,23 @@ function formatQuickLookBookmarkDomain(
   return '网页';
 }
 
-function isMotionReducedNow(): boolean {
-  if (typeof document !== 'undefined' && document.documentElement.dataset.animations === 'disabled') {
-    return true;
-  }
-  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  }
+function isMediaOrSliderControl(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  if (el.tagName === 'VIDEO' || el.tagName === 'AUDIO') return true;
+  if (el.tagName === 'INPUT' && (el as HTMLInputElement).type === 'range') return true;
+  if (el.getAttribute('role') === 'slider' || Boolean(el.closest('[role="slider"]'))) return true;
   return false;
+}
+
+function isMediaPlaybackElement(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  return el.tagName === 'VIDEO' || el.tagName === 'AUDIO';
+}
+
+function isMotionReducedNow(): boolean {
+  return isSystemMotionReduced();
 }
 
 function isValidRect(rect: QuickLookOriginRect | null | undefined): rect is QuickLookOriginRect {
@@ -213,10 +237,23 @@ const QuickLookVideoStage: React.FC<{
   asset: AssetRecord;
   src: string;
   poster: string;
+  previewMode?: QuickLookPreviewMode;
   videoElRef?: React.MutableRefObject<HTMLVideoElement | null>;
-}> = ({ asset, src, poster, videoElRef }) => {
+}> = ({ asset, src, poster, previewMode = 'fillLeft', videoElRef }) => {
+  const autoPlayVideo = useCoordinatorStore((s) => s.quickLookPreviewPrefs.autoPlayVideo);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoElRefHolder = useRef(videoElRef);
+  videoElRefHolder.current = videoElRef;
+  const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
   const [failed, setFailed] = useState(false);
+
+  const handleVideoRef = useCallback((node: HTMLVideoElement | null) => {
+    videoRef.current = node;
+    if (videoElRefHolder.current) {
+      videoElRefHolder.current.current = node;
+    }
+    setVideoEl(node);
+  }, []);
 
   useEffect(() => {
     setFailed(false);
@@ -226,7 +263,11 @@ const QuickLookVideoStage: React.FC<{
     const el = videoRef.current;
     return () => {
       if (el) {
-        el.pause();
+        try {
+          el.pause();
+        } catch {
+          // Ignore in jsdom
+        }
         el.removeAttribute('src');
         try {
           el.load();
@@ -234,11 +275,11 @@ const QuickLookVideoStage: React.FC<{
           // Ignore in jsdom
         }
       }
-      if (videoElRef && videoElRef.current === el) {
-        videoElRef.current = null;
+      if (videoElRefHolder.current && videoElRefHolder.current.current === el) {
+        videoElRefHolder.current.current = null;
       }
     };
-  }, [asset.id, src, failed, videoElRef]);
+  }, [asset.id, src, failed]);
 
   if (failed) {
     return (
@@ -264,22 +305,39 @@ const QuickLookVideoStage: React.FC<{
   }
 
   return (
-    <video
-      ref={(node) => {
-        videoRef.current = node;
-        if (videoElRef) videoElRef.current = node;
-      }}
-      data-testid="quicklook-local-video"
-      src={src}
-      poster={poster}
-      crossOrigin="anonymous"
-      controls
-      autoPlay
-      playsInline
-      onError={() => setFailed(true)}
+    <div
+      data-testid="quicklook-local-video-stage"
+      data-preview-mode={previewMode}
       onClick={(e) => e.stopPropagation()}
-      className="max-w-[82vw] max-h-[74vh] rounded-[var(--win-radius-card)] shadow-[0_24px_60px_rgba(0,0,0,0.48)] bg-black"
-    />
+      className={[
+        'w-full max-h-full mx-auto overflow-y-auto charkle-scroll flex flex-col items-center gap-3 px-1',
+        previewMode === 'cinema' ? 'max-w-none' : 'max-w-[1440px]',
+      ].join(' ')}
+    >
+      <video
+        ref={handleVideoRef}
+        data-testid="quicklook-local-video"
+        src={src}
+        poster={poster}
+        crossOrigin="anonymous"
+        controls
+        preload="metadata"
+        autoPlay={autoPlayVideo}
+        playsInline
+        onError={() => setFailed(true)}
+        className={[
+          'w-full rounded-[var(--win-radius-card)] shadow-[0_24px_60px_rgba(0,0,0,0.48)] bg-black object-contain',
+          previewMode === 'cinema' ? 'max-h-[calc(100vh-156px)]' : 'max-h-[calc(100vh-220px)]',
+        ].join(' ')}
+      />
+      <VideoClipAnnotationPanel
+        asset={asset}
+        videoElement={videoEl}
+        canCaptureClips
+        fallbackDurationSeconds={asset.durationSeconds}
+        surface="stage"
+      />
+    </div>
   );
 };
 
@@ -306,6 +364,7 @@ export const QuickLookOverlay: React.FC = () => {
   const isResizingPane = useCoordinatorStore((s) => s.isResizingPane);
   const setResizingPane = useCoordinatorStore((s) => s.setResizingPane);
   const toggleInspector = useCoordinatorStore((s) => s.toggleInspector);
+  const quickLookPreviewPrefs = useCoordinatorStore((s) => s.quickLookPreviewPrefs);
   const openMoodboardGenerator = useCoordinatorStore((s) => s.openMoodboardGenerator);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
 
@@ -329,6 +388,7 @@ export const QuickLookOverlay: React.FC = () => {
   const bootstrapped = useLibraryStore((s) => s.bootstrapped);
   const updateAssets = useLibraryStore((s) => s.updateAssets);
   const updateAssetCoverImage = useLibraryStore((s) => s.updateAssetCoverImage);
+  const releaseBookmarkLocalVideos = useLibraryStore((s) => s.releaseBookmarkLocalVideos);
   const permanentlyDeleteAssets = useLibraryStore((s) => s.permanentlyDeleteAssets);
   const markAssetOpened = useLibraryStore((s) => s.markAssetOpened);
 
@@ -346,11 +406,26 @@ export const QuickLookOverlay: React.FC = () => {
   const [boardMenuOpen, setBoardMenuOpen] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [isCapturingCoverFrame, setIsCapturingCoverFrame] = useState(false);
+  const [webLocalVideoFailed, setWebLocalVideoFailed] = useState(false);
+  const [webBoundVideoEl, setWebBoundVideoEl] = useState<HTMLVideoElement | null>(null);
+  const [downloadingWebVideo, setDownloadingWebVideo] = useState(false);
+  const [releasingWebLocalVideo, setReleasingWebLocalVideo] = useState(false);
+  const [sidebarOverrideState, setSidebarOverrideState] = useState<{
+    scopeKey: string;
+    open: boolean | null;
+  }>({ scopeKey: '', open: null });
+  const [webVideoDownloadTarget, setWebVideoDownloadTarget] = useState<{
+    asset: AssetRecord;
+    attachment: SocialMediaAttachment;
+    index: number;
+  } | null>(null);
 
   const boardBtnRef = useRef<HTMLButtonElement | null>(null);
   const freezeAnimRef = useRef<(() => void) | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const lastActiveAssetRef = useRef<AssetRecord | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasQuickLookOpenRef = useRef<boolean>(false);
 
   const activeIndex = useMemo(() => {
     if (!quickLookAssetId) return -1;
@@ -366,6 +441,41 @@ export const QuickLookOverlay: React.FC = () => {
   if (asset) {
     lastActiveAssetRef.current = asset;
   }
+
+  const activeFormatKey = asset ? classifyQuickLookAssetFormat(asset) : null;
+  const configuredMode: QuickLookPreviewMode = asset
+    ? resolveQuickLookPreviewMode(asset, quickLookPreviewPrefs)
+    : 'fillLeft';
+  const hasExplicitFormatPref = asset
+    ? hasExplicitQuickLookModePreference(asset, quickLookPreviewPrefs)
+    : false;
+  const currentModeScopeKey =
+    asset && activeFormatKey
+      ? `${activeFormatKey}:${quickLookPreviewPrefs.globalMode}:${quickLookPreviewPrefs.formatModes[activeFormatKey]}`
+      : '';
+
+  const activeSidebarOverride =
+    sidebarOverrideState.scopeKey === currentModeScopeKey
+      ? sidebarOverrideState.open
+      : asset && hasExplicitFormatPref
+        ? configuredMode === 'fillLeft'
+        : null;
+
+  const effectiveInspectorOpen =
+    activeSidebarOverride !== null ? activeSidebarOverride : inspectorOpen;
+  const previewMode: QuickLookPreviewMode = effectiveInspectorOpen ? 'fillLeft' : 'cinema';
+
+  const handleToggleQuickLookHideBar = () => {
+    if (hasExplicitFormatPref) {
+      setSidebarOverrideState({
+        scopeKey: currentModeScopeKey,
+        open: !effectiveInspectorOpen,
+      });
+    } else {
+      setSidebarOverrideState({ scopeKey: currentModeScopeKey, open: null });
+      toggleInspector();
+    }
+  };
 
   const isSwatchAsset = Boolean(asset && asset.fileName.toLowerCase().endsWith('.swatch'));
   const isTallStrip = asset ? isLongStripImage(asset) : false;
@@ -392,10 +502,30 @@ export const QuickLookOverlay: React.FC = () => {
     }
   }, [quickLookAssetId, bootstrapped, asset, closeQuickLook]);
 
-  // Resign stale underlying text/button focus immediately upon entering Quick Look
+  // Save underlying focus on open, resign it for Quick Look, and restore cleanly on close
   useEffect(() => {
-    if (!quickLookAssetId) return;
-    (document.activeElement as HTMLElement | null)?.blur?.();
+    const isOpen = Boolean(quickLookAssetId);
+    const wasOpen = wasQuickLookOpenRef.current;
+    wasQuickLookOpenRef.current = isOpen;
+
+    if (isOpen && !wasOpen) {
+      const activeEl = document.activeElement as HTMLElement | null;
+      previousFocusRef.current =
+        activeEl && activeEl !== document.body && activeEl !== document.documentElement
+          ? activeEl
+          : null;
+      activeEl?.blur?.();
+    } else if (!isOpen && wasOpen) {
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        try {
+          prev.focus({ preventScroll: true });
+        } catch {
+          prev.focus?.();
+        }
+      }
+    }
   }, [quickLookAssetId]);
 
   useEffect(() => {
@@ -408,6 +538,9 @@ export const QuickLookOverlay: React.FC = () => {
     setPausedAnim(false);
     setBoardMenuOpen(false);
     setConfirmDeleteOpen(false);
+    setWebLocalVideoFailed(false);
+    setDownloadingWebVideo(false);
+    setReleasingWebLocalVideo(false);
     void markAssetOpened(asset.id);
   }, [asset?.id, markAssetOpened]);
 
@@ -460,11 +593,16 @@ export const QuickLookOverlay: React.FC = () => {
         return;
       }
 
-      // Let open Popovers or Inspector confirmation modals handle Escape first
+      // Let open Video Download Modal own all keyboard events cleanly
+      if (document.querySelector('[data-testid="video-download-modal"]')) {
+        return;
+      }
+
+      // Let open Popovers, Inspector confirmation modals, or inline video clip editors handle Escape first
       if (
         e.key === 'Escape' &&
         document.querySelector(
-          '[data-charkle-popover-open="true"], [data-inspector-delete-open="true"]',
+          '[data-charkle-popover-open="true"], [data-inspector-delete-open="true"], [data-clip-editor-open="true"]',
         )
       ) {
         return;
@@ -472,6 +610,15 @@ export const QuickLookOverlay: React.FC = () => {
 
       const mod = e.ctrlKey || e.metaKey;
       const hasPrimaryModifiers = mod || e.altKey || e.shiftKey;
+
+      // Ctrl+I toggles Quick Look's collapsible hide bar (Fill-Left <-> Cinema Mode)
+      if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'i') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        handleToggleQuickLookHideBar();
+        return;
+      }
 
       // Respect active text editing inside docked Inspector; Escape blurs field first
       if (isTypingInsideQuickLook(e.target)) {
@@ -481,6 +628,10 @@ export const QuickLookOverlay: React.FC = () => {
           e.stopImmediatePropagation();
           (e.target as HTMLElement).blur();
         }
+        return;
+      }
+
+      if (e.code === 'Space' && !hasPrimaryModifiers && isMediaPlaybackElement(e.target)) {
         return;
       }
 
@@ -502,6 +653,7 @@ export const QuickLookOverlay: React.FC = () => {
       }
 
       if (!hasPrimaryModifiers && e.key === 'ArrowLeft') {
+        if (isMediaOrSliderControl(e.target)) return;
         if (assets.length > 1 && activeIndex >= 0) {
           e.preventDefault();
           e.stopPropagation();
@@ -512,6 +664,7 @@ export const QuickLookOverlay: React.FC = () => {
       }
 
       if (!hasPrimaryModifiers && e.key === 'ArrowRight') {
+        if (isMediaOrSliderControl(e.target)) return;
         if (assets.length > 1 && activeIndex >= 0) {
           e.preventDefault();
           e.stopPropagation();
@@ -591,6 +744,10 @@ export const QuickLookOverlay: React.FC = () => {
     asset,
     destination,
     updateAssets,
+    hasExplicitFormatPref,
+    currentModeScopeKey,
+    effectiveInspectorOpen,
+    toggleInspector,
   ]);
 
   const openFlipDelta = useMemo(() => {
@@ -598,10 +755,10 @@ export const QuickLookOverlay: React.FC = () => {
     return computeConnectedFlipDelta(
       quickLookOriginRect,
       asset,
-      inspectorOpen,
+      effectiveInspectorOpen,
       effectiveInspectorWidth,
     );
-  }, [asset?.id, quickLookOriginRect, inspectorOpen, effectiveInspectorWidth]);
+  }, [asset?.id, quickLookOriginRect, effectiveInspectorOpen, effectiveInspectorWidth]);
 
   if (typeof document === 'undefined') return null;
 
@@ -643,7 +800,12 @@ export const QuickLookOverlay: React.FC = () => {
       const closingAsset = lastActiveAssetRef.current;
       if (closingAsset) {
         const liveCardRect = queryVisibleCardRect(closingAsset.id);
-        const exitDelta = computeConnectedFlipDelta(liveCardRect, closingAsset, inspectorOpen);
+        const exitDelta = computeConnectedFlipDelta(
+          liveCardRect,
+          closingAsset,
+          effectiveInspectorOpen,
+          effectiveInspectorWidth,
+        );
         if (exitDelta) {
           return {
             x: exitDelta.x,
@@ -678,11 +840,24 @@ export const QuickLookOverlay: React.FC = () => {
       thumbVersion,
     );
     const summaryText = web?.summary?.trim() || active.notes.trim();
+    const hasBoundLocalVideo = hasPlayableBoundVideo(active);
     const hasStreamableVideo = Boolean(
       web?.hasVideo ||
         webAttachments.some((att) => att.kind === 'video') ||
         isStreamableVideoUrl(active.sourceURL),
     );
+    const firstVideoAttIdx = webAttachments.findIndex((att) => att.kind === 'video');
+    const primaryWebVideoAttachment: SocialMediaAttachment | null =
+      firstVideoAttIdx >= 0
+        ? webAttachments[firstVideoAttIdx]
+        : hasStreamableVideo && (web?.canonicalURL?.trim() || active.sourceURL?.trim())
+          ? {
+              id: 'web-video-0',
+              kind: 'video',
+              url: web?.canonicalURL?.trim() || active.sourceURL!.trim(),
+              thumbnailURL: null,
+            }
+          : null;
     const durationText = formatVideoDurationText(web?.durationSeconds ?? active.durationSeconds);
 
     const openWebExternal = () => {
@@ -700,13 +875,69 @@ export const QuickLookOverlay: React.FC = () => {
         });
     };
 
+    const handleDownloadWebVideo = async (att: SocialMediaAttachment, idx: number) => {
+      if (downloadingWebVideo) return;
+      setDownloadingWebVideo(true);
+      try {
+        const result = await useLibraryStore
+          .getState()
+          .extractWebAttachment(active, att, idx, useCoordinatorStore.getState().destination);
+        if (result) {
+          if (result.id === active.id) {
+            setWebLocalVideoFailed(false);
+            pushToast({
+              message: '已下载视频并与当前来源网页合并保存',
+              tone: 'success',
+            });
+          } else {
+            pushToast({
+              message: `已提取「${result.title}」为独立素材`,
+              tone: 'success',
+            });
+          }
+        }
+      } finally {
+        setDownloadingWebVideo(false);
+      }
+    };
+
+    const handleReleaseWebLocalVideo = async () => {
+      if (releasingWebLocalVideo) return;
+      setReleasingWebLocalVideo(true);
+      try {
+        if (webBoundVideoEl) {
+          webBoundVideoEl.pause();
+          webBoundVideoEl.removeAttribute('src');
+          try {
+            webBoundVideoEl.load();
+          } catch {
+            // Ignore in jsdom
+          }
+        }
+        setWebBoundVideoEl(null);
+        await releaseBookmarkLocalVideos([active.id], destination, { allowPinned: true });
+      } finally {
+        setReleasingWebLocalVideo(false);
+      }
+    };
+
+    const isCinemaWeb = previewMode === 'cinema';
+    const isVideoWebCard = hasStreamableVideo || hasBoundLocalVideo;
+
     return (
       <div
         data-testid="quicklook-web-bookmark-card"
+        data-preview-mode={previewMode}
         onClick={(e) => e.stopPropagation()}
         className={[
-          'w-full max-h-[82vh] overflow-y-auto charkle-scroll p-5 rounded-[var(--win-radius-dialog)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-flyout)] shadow-[0_24px_60px_rgba(0,0,0,0.42)] flex flex-col gap-3.5',
-          hasStreamableVideo ? 'max-w-[760px]' : 'max-w-[680px]',
+          'w-full max-h-full overflow-y-auto charkle-scroll rounded-[var(--win-radius-dialog)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-flyout)] shadow-[0_24px_60px_rgba(0,0,0,0.42)] flex flex-col',
+          isVideoWebCard
+            ? isCinemaWeb
+              ? 'max-w-none p-3.5 gap-3'
+              : 'max-w-[1440px] p-4 gap-3'
+            : isCinemaWeb
+              ? 'max-w-[1200px] p-5 gap-3.5'
+              : 'max-w-[960px] p-5 gap-3.5',
         ].join(' ')}
       >
         <div className="flex items-center justify-between gap-3">
@@ -730,31 +961,80 @@ export const QuickLookOverlay: React.FC = () => {
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            {hasStreamableVideo && webAttachments.length > 0 && (
+            {hasBoundLocalVideo ? (
+              <>
+                <span
+                  data-testid="web-bookmark-local-video-badge"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold"
+                >
+                  <Checkmark16Regular className="w-3 h-3" />
+                  <span>
+                    已下载本地视频
+                    {active.fileSizeBytes > 0 ? ` (${formatBytes(active.fileSizeBytes)})` : ''}
+                    {active.pinnedOffline ? ' · 常驻' : ' · 临时缓存'}
+                  </span>
+                </span>
+                <Button
+                  variant="standard"
+                  size="xs"
+                  data-testid="web-bookmark-release-local"
+                  disabled={releasingWebLocalVideo}
+                  onClick={() => void handleReleaseWebLocalVideo()}
+                >
+                  <Cloud16Regular className="w-3.5 h-3.5" />
+                  {releasingWebLocalVideo ? '释放中…' : '释放本地空间'}
+                </Button>
+                <Button
+                  variant="standard"
+                  size="xs"
+                  data-testid="web-bookmark-redownload-quality"
+                  onClick={() => {
+                    if (primaryWebVideoAttachment) {
+                      setWebVideoDownloadTarget({
+                        asset: active,
+                        attachment: primaryWebVideoAttachment,
+                        index: firstVideoAttIdx >= 0 ? firstVideoAttIdx : 0,
+                      });
+                    }
+                  }}
+                >
+                  <ArrowDownload16Regular className="w-3.5 h-3.5" />
+                  切换清晰度
+                </Button>
+                <Button
+                  variant="standard"
+                  size="xs"
+                  onClick={() =>
+                    void transport.revealInExplorer(active.id).catch(() => {
+                      pushToast({ message: '无法定位本地视频文件', tone: 'error' });
+                    })
+                  }
+                >
+                  <FolderOpen16Regular className="w-3.5 h-3.5" />
+                  定位文件
+                </Button>
+              </>
+            ) : primaryWebVideoAttachment ? (
               <Button
                 variant="accent"
                 size="xs"
+                data-testid="web-bookmark-download-video-btn"
+                disabled={downloadingWebVideo}
                 onClick={() =>
-                  void useLibraryStore
-                    .getState()
-                    .batchExtractLinkMedia([active.id], useCoordinatorStore.getState().destination)
-                    .then((report) => {
-                      pushToast({
-                        message:
-                          report.extractedAssets.length > 0
-                            ? '已保存网页视频为独立素材'
-                            : '未能从该网页直接提取视频流',
-                        tone: report.extractedAssets.length > 0 ? 'success' : 'info',
-                      });
-                    })
+                  setWebVideoDownloadTarget({
+                    asset: active,
+                    attachment: primaryWebVideoAttachment,
+                    index: firstVideoAttIdx >= 0 ? firstVideoAttIdx : 0,
+                  })
                 }
               >
-                保存视频为独立素材
+                <ArrowDownload16Regular className="w-3.5 h-3.5" />
+                {downloadingWebVideo ? '正在下载视频…' : '下载视频到本地'}
               </Button>
-            )}
+            ) : null}
             {active.sourceURL && (
               <Button
-                variant={hasStreamableVideo && webAttachments.length > 0 ? 'standard' : 'accent'}
+                variant={!hasBoundLocalVideo && primaryWebVideoAttachment ? 'standard' : 'accent'}
                 size="xs"
                 onClick={openWebExternal}
               >
@@ -765,7 +1045,19 @@ export const QuickLookOverlay: React.FC = () => {
           </div>
         </div>
 
-        {hasStreamableVideo ? (
+        {hasBoundLocalVideo && !webLocalVideoFailed ? (
+          <QuickLookBoundLocalVideoView
+            src={transport.originalUrl(active.id)}
+            poster={previewUrl}
+            testId="web-bound-local-video"
+            previewMode={previewMode}
+            onError={() => setWebLocalVideoFailed(true)}
+            onSetCoverFrame={async (frame: CapturedVideoFrame) => {
+              await updateAssetCoverImage(active.id, frame.imageBase64, frame.timestampSeconds);
+            }}
+            onVideoElementChange={setWebBoundVideoEl}
+          />
+        ) : hasStreamableVideo ? (
           <QuickLookStreamingVideoView
             assetId={active.id}
             playbackKey={`web:${active.id}:${active.sourceURL ?? ''}`}
@@ -774,6 +1066,7 @@ export const QuickLookOverlay: React.FC = () => {
             durationText={durationText}
             watchUrl={active.sourceURL ?? null}
             openActionLabel="在默认浏览器中打开"
+            previewMode={previewMode}
             onOpenExternal={openWebExternal}
             onSetCoverFrame={async (frame: CapturedVideoFrame) => {
               await updateAssetCoverImage(active.id, frame.imageBase64, frame.timestampSeconds);
@@ -788,6 +1081,15 @@ export const QuickLookOverlay: React.FC = () => {
               className="w-full max-h-[340px] object-contain"
             />
           </div>
+        )}
+
+        {(hasBoundLocalVideo || Boolean(active.richMetadata?.videoClipAnnotations?.length)) && (
+          <VideoClipAnnotationPanel
+            asset={active}
+            videoElement={hasBoundLocalVideo && !webLocalVideoFailed ? webBoundVideoEl : null}
+            canCaptureClips={hasBoundLocalVideo && !webLocalVideoFailed}
+            fallbackDurationSeconds={web?.durationSeconds ?? active.durationSeconds}
+          />
         )}
 
         <h3 className="text-[18px] font-semibold text-[var(--text-primary)] charkle-heading">
@@ -813,7 +1115,7 @@ export const QuickLookOverlay: React.FC = () => {
           <div className="flex flex-col gap-2 pt-1 border-t border-[var(--win-stroke-divider)]">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[12px] font-semibold text-[var(--text-secondary)]">
-                网页内发现 {webAttachments.length} 个可提取媒体
+                网页内发现 {webAttachments.length} 个媒体资源
               </span>
               {webAttachments.length > 1 && (
                 <Button
@@ -824,53 +1126,59 @@ export const QuickLookOverlay: React.FC = () => {
                       .getState()
                       .batchExtractLinkMedia([active.id], useCoordinatorStore.getState().destination)
                       .then((report) => {
-                        pushToast({
-                          message: `已提取 ${report.extractedAssets.length} 项网页媒体为独立素材`,
-                          tone: 'success',
-                        });
+                        const merged = report.extractedAssets.filter((a) => a.id === active.id).length;
+                        const standalone = report.extractedAssets.length - merged;
+                        const msg =
+                          merged > 0 && standalone > 0
+                            ? `已合并本地视频，并提取 ${standalone} 项独立素材`
+                            : merged > 0
+                              ? '已下载视频并与当前来源网页合并保存'
+                              : `已提取 ${standalone} 项网页媒体为独立素材`;
+                        pushToast({ message: msg, tone: 'success' });
                       })
                   }
                 >
-                  全部提取为独立素材
+                  全部下载 / 提取
                 </Button>
               )}
             </div>
             <div className="flex flex-col gap-1.5">
-              {webAttachments.map((att, idx) => (
-                <div
-                  key={`${att.id}-${idx}`}
-                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)]/70 border border-[var(--win-stroke-card)]"
-                >
-                  <span className="text-[12px] text-[var(--text-primary)] truncate">
-                    {att.kind === 'video' ? '视频' : att.kind === 'gif' ? '动图' : '图片'} #{idx + 1} · {att.url}
-                  </span>
-                  <Button
-                    variant="subtle"
-                    size="xs"
-                    data-testid={`web-extract-att-${idx}`}
-                    onClick={() =>
-                      void useLibraryStore
-                        .getState()
-                        .extractWebAttachment(
-                          active,
-                          att,
-                          idx,
-                          useCoordinatorStore.getState().destination,
-                        )
-                        .then((created) => {
-                          if (created) {
-                            pushToast({
-                              message: `已提取「${created.title}」为独立素材`,
-                              tone: 'success',
-                            });
-                          }
-                        })
-                    }
+              {webAttachments.map((att, idx) => {
+                const isPrimaryBoundVideo =
+                  hasBoundLocalVideo && att.kind === 'video' && idx === firstVideoAttIdx;
+                return (
+                  <div
+                    key={`${att.id}-${idx}`}
+                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)]/70 border border-[var(--win-stroke-card)]"
                   >
-                    提取为独立素材
-                  </Button>
-                </div>
-              ))}
+                    <span className="text-[12px] text-[var(--text-primary)] truncate">
+                      {att.kind === 'video' ? '视频' : att.kind === 'gif' ? '动图' : '图片'} #{idx + 1} · {att.url}
+                    </span>
+                    {isPrimaryBoundVideo ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold shrink-0">
+                        <Checkmark16Regular className="w-3 h-3" />
+                        已合并到本地
+                      </span>
+                    ) : (
+                      <Button
+                        variant="subtle"
+                        size="xs"
+                        data-testid={`web-extract-att-${idx}`}
+                        disabled={att.kind === 'video' && downloadingWebVideo}
+                        onClick={() => {
+                          if (att.kind === 'video') {
+                            setWebVideoDownloadTarget({ asset: active, attachment: att, index: idx });
+                          } else {
+                            void handleDownloadWebVideo(att, idx);
+                          }
+                        }}
+                      >
+                        {att.kind === 'video' ? '下载并合并到此网页' : '提取为独立素材'}
+                      </Button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
@@ -928,7 +1236,7 @@ export const QuickLookOverlay: React.FC = () => {
           onClick={(e) => e.stopPropagation()}
           className="w-full h-full flex items-center justify-center"
         >
-          <GitHubRepoViewer asset={active} />
+          <GitHubRepoViewer asset={active} previewMode={previewMode} />
         </div>
       );
     }
@@ -938,7 +1246,7 @@ export const QuickLookOverlay: React.FC = () => {
           onClick={(e) => e.stopPropagation()}
           className="w-full h-full flex items-center justify-center"
         >
-          <SocialPostViewer asset={active} />
+          <SocialPostViewer asset={active} previewMode={previewMode} />
         </div>
       );
     }
@@ -961,6 +1269,7 @@ export const QuickLookOverlay: React.FC = () => {
             transport.thumbnailUrl(active.id, 'preview1400'),
             posterVersion,
           )}
+          previewMode={previewMode}
           videoElRef={localVideoRef}
         />
       );
@@ -968,7 +1277,7 @@ export const QuickLookOverlay: React.FC = () => {
     if (active.mediaKind === 'audio') {
       return (
         <div onClick={(e) => e.stopPropagation()} className="w-full flex justify-center">
-          <AudioStudioViewer asset={active} />
+          <AudioStudioViewer asset={active} previewMode={previewMode} />
         </div>
       );
     }
@@ -978,7 +1287,7 @@ export const QuickLookOverlay: React.FC = () => {
           onClick={(e) => e.stopPropagation()}
           className="w-full h-full flex items-center justify-center"
         >
-          <Model3DViewer asset={active} />
+          <Model3DViewer asset={active} previewMode={previewMode} />
         </div>
       );
     }
@@ -989,13 +1298,18 @@ export const QuickLookOverlay: React.FC = () => {
           onClick={(e) => e.stopPropagation()}
           className="w-full h-full flex items-center justify-center"
         >
-          {isPdf ? <PdfDocumentViewer asset={active} /> : <DocumentMarkdownViewer asset={active} />}
+          {isPdf ? (
+            <PdfDocumentViewer asset={active} />
+          ) : (
+            <DocumentMarkdownViewer asset={active} previewMode={previewMode} />
+          )}
         </div>
       );
     }
     return (
       <ImageStageViewer
         asset={active}
+        previewMode={previewMode}
         zoom={zoom}
         onZoomChange={(next) => {
           setLongStripMode(false);
@@ -1023,6 +1337,7 @@ export const QuickLookOverlay: React.FC = () => {
           aria-modal="true"
           aria-label={`快速预览：${asset.title}`}
           data-testid="quicklook-overlay"
+          data-preview-mode={previewMode}
           initial={{ opacity: 0 }}
           animate={{ opacity: 1, transition: WIN_TRANSITION_FAST }}
           exit={{ opacity: 0, transition: WIN_TRANSITION_EXIT }}
@@ -1032,7 +1347,12 @@ export const QuickLookOverlay: React.FC = () => {
           <div
             onClick={closeQuickLook}
             style={{
-              backgroundColor: isDark ? 'rgba(10, 11, 14, 0.86)' : 'rgba(18, 20, 24, 0.78)',
+              backgroundColor:
+                previewMode === 'cinema'
+                  ? 'rgba(6, 7, 10, 0.94)'
+                  : isDark
+                    ? 'rgba(10, 11, 14, 0.86)'
+                    : 'rgba(18, 20, 24, 0.78)',
               ...computeAmbientTintStyle(asset.dominantColors[0]?.hex, true, 'quicklook'),
             }}
             className="win-smoke-scrim relative flex-1 min-w-0 h-full flex flex-col"
@@ -1040,7 +1360,10 @@ export const QuickLookOverlay: React.FC = () => {
             {/* Top Minimal Header Bar */}
             <header
               onClick={(e) => e.stopPropagation()}
-              className="shrink-0 px-6 pt-4 pb-2 flex items-center justify-between gap-3 z-20"
+              className={[
+                'shrink-0 flex items-center justify-between gap-3 z-20',
+                previewMode === 'cinema' ? 'px-5 pt-2.5 pb-1' : 'px-5 pt-3 pb-1.5',
+              ].join(' ')}
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 {asset.richMetadata?.socialPost?.platform === 'xiaohongshu' && (
@@ -1070,17 +1393,37 @@ export const QuickLookOverlay: React.FC = () => {
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
-                <Tooltip content="显示 / 隐藏右侧详情栏" shortcut="Ctrl+I">
+                {previewMode === 'cinema' && (
+                  <span
+                    data-testid="quicklook-cinema-badge"
+                    className="win-acrylic-dark h-8 px-2.5 rounded-[var(--win-radius-control)] inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-white/90 select-none"
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />
+                    <span>影院模式</span>
+                  </span>
+                )}
+
+                <Tooltip
+                  content={
+                    effectiveInspectorOpen
+                      ? '隐藏右侧详情栏并进入影院模式'
+                      : '展开右侧详情栏，占满左侧预览'
+                  }
+                  shortcut="Ctrl+I"
+                >
                   <button
                     type="button"
-                    onClick={toggleInspector}
-                    aria-label={inspectorOpen ? '隐藏右侧详情栏' : '显示右侧详情栏'}
+                    data-testid="quicklook-toggle-inspector-btn"
+                    onClick={handleToggleQuickLookHideBar}
+                    aria-label={effectiveInspectorOpen ? '隐藏右侧详情栏' : '显示右侧详情栏'}
                     className={[
                       'charkle-pressable win-acrylic-dark w-8 h-8 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
-                      inspectorOpen ? 'text-[var(--accent)]' : 'text-white/85 hover:text-white',
+                      effectiveInspectorOpen
+                        ? 'text-[var(--accent)]'
+                        : 'text-white/85 hover:text-white',
                     ].join(' ')}
                   >
-                    {inspectorOpen ? (
+                    {effectiveInspectorOpen ? (
                       <PanelRight16Filled className="w-4 h-4" />
                     ) : (
                       <PanelRight16Regular className="w-4 h-4" />
@@ -1105,7 +1448,13 @@ export const QuickLookOverlay: React.FC = () => {
             <div
               className={[
                 'relative flex-1 min-h-0 flex items-center justify-center overflow-hidden',
-                inspectorOpen ? 'px-7' : 'px-12',
+                previewMode === 'cinema'
+                  ? canStep
+                    ? 'px-12 py-1'
+                    : 'px-3 py-1'
+                  : canStep
+                    ? 'px-12 py-1'
+                    : 'px-4 py-1',
               ].join(' ')}
             >
               <m.div
@@ -1129,7 +1478,7 @@ export const QuickLookOverlay: React.FC = () => {
                         e.stopPropagation();
                         stepPlaylist(-1);
                       }}
-                      className="charkle-pressable win-acrylic-dark absolute left-4 top-1/2 -translate-y-1/2 z-20 h-9 w-9 rounded-[var(--win-radius-overlay)] inline-flex items-center justify-center text-white/88 hover:text-white cursor-pointer"
+                      className="charkle-pressable win-acrylic-dark absolute left-2.5 top-1/2 -translate-y-1/2 z-20 h-9 w-9 rounded-[var(--win-radius-overlay)] inline-flex items-center justify-center text-white/88 hover:text-white cursor-pointer"
                     >
                       <ChevronLeft20Regular className="w-5 h-5" />
                     </button>
@@ -1143,19 +1492,60 @@ export const QuickLookOverlay: React.FC = () => {
                         e.stopPropagation();
                         stepPlaylist(1);
                       }}
-                      className="charkle-pressable win-acrylic-dark absolute right-4 top-1/2 -translate-y-1/2 z-20 h-9 w-9 rounded-[var(--win-radius-overlay)] inline-flex items-center justify-center text-white/88 hover:text-white cursor-pointer"
+                      className="charkle-pressable win-acrylic-dark absolute right-8 top-1/2 -translate-y-1/2 z-20 h-9 w-9 rounded-[var(--win-radius-overlay)] inline-flex items-center justify-center text-white/88 hover:text-white cursor-pointer"
                     >
                       <ChevronRight20Regular className="w-5 h-5" />
                     </button>
                   </Tooltip>
                 </>
               )}
+
+              {/* Collapsible Right-Edge Hide Bar ("隐藏栏"): hides Inspector -> Cinema Mode; expands -> Fill-Left */}
+              <Tooltip
+                content={
+                  effectiveInspectorOpen
+                    ? '收起右侧详情栏，切换至影院模式'
+                    : '展开右侧详情栏，恢复占满左侧预览'
+                }
+                shortcut="Ctrl+I"
+              >
+                <button
+                  type="button"
+                  data-testid="quicklook-sidebar-hide-bar"
+                  aria-expanded={effectiveInspectorOpen}
+                  aria-label={
+                    effectiveInspectorOpen
+                      ? '隐藏右侧详情栏并进入影院模式'
+                      : '展开右侧详情栏并退出影院模式'
+                  }
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleToggleQuickLookHideBar();
+                  }}
+                  className={[
+                    'charkle-pressable win-acrylic-dark absolute right-0 top-1/2 -translate-y-1/2 z-30 rounded-l-[var(--win-radius-overlay)] border-r-0 inline-flex flex-col items-center justify-center gap-1 text-white/80 hover:text-white cursor-pointer',
+                    effectiveInspectorOpen ? 'w-5 h-16' : 'w-6 h-20',
+                  ].join(' ')}
+                >
+                  {effectiveInspectorOpen ? (
+                    <ChevronRight16Regular className="w-3.5 h-3.5" />
+                  ) : (
+                    <>
+                      <span className="w-1 h-1 rounded-full bg-[var(--accent)]" />
+                      <ChevronLeft16Regular className="w-3.5 h-3.5" />
+                    </>
+                  )}
+                </button>
+              </Tooltip>
             </div>
 
             {/* Floating Fluent 2 Dark Acrylic Bottom HUD */}
             <div
               onClick={(e) => e.stopPropagation()}
-              className="shrink-0 pb-5 pt-2 flex justify-center z-20 px-4"
+              className={[
+                'shrink-0 flex justify-center z-20 px-4',
+                previewMode === 'cinema' ? 'pb-3 pt-1' : 'pb-3.5 pt-1.5',
+              ].join(' ')}
             >
               <div className="win-acrylic-dark rounded-[var(--win-radius-overlay)] px-2.5 py-1.5 flex items-center gap-1.5 flex-wrap justify-center">
                 {supportsVisualTransform && (
@@ -1570,8 +1960,8 @@ export const QuickLookOverlay: React.FC = () => {
             </Popover>
           </div>
 
-          {/* Synchronized Full-Height Draggable Right Inspector (1:1 synced with Main Workspace) */}
-          {inspectorOpen && (
+          {/* Synchronized Full-Height Draggable Right Inspector (hidden in Cinema Mode) */}
+          {effectiveInspectorOpen && (
             <PaneResizeDivider
               mode="inspector"
               currentWidth={effectiveInspectorWidth}
@@ -1593,25 +1983,26 @@ export const QuickLookOverlay: React.FC = () => {
           )}
 
           <div
-            aria-hidden={!inspectorOpen}
+            aria-hidden={!effectiveInspectorOpen}
             data-testid="quicklook-inspector-slot"
-            style={{ width: inspectorOpen ? effectiveInspectorWidth : 0 }}
+            style={{ width: effectiveInspectorOpen ? effectiveInspectorWidth : 0 }}
             className={[
               'charkle-drawer-slot shrink-0 min-h-0 h-full overflow-hidden flex justify-start',
-              inspectorOpen ? '' : 'pointer-events-none',
+              effectiveInspectorOpen ? '' : 'pointer-events-none',
             ].join(' ')}
           >
             <div
               className="win-drawer-content h-full shrink-0"
               style={{
                 width: effectiveInspectorWidth,
-                opacity: inspectorOpen ? 1 : 0,
-                transform: inspectorOpen ? 'translateX(0)' : 'translateX(16px)',
+                opacity: effectiveInspectorOpen ? 1 : 0,
+                transform: effectiveInspectorOpen ? 'translateX(0)' : 'translateX(16px)',
                 transition: isResizingPane === 'inspector' ? 'none' : undefined,
               }}
             >
               <InspectorView
                 pinnedAsset={asset}
+                active={effectiveInspectorOpen}
                 isQuickLookHosted
                 onRequestCloseQuickLook={closeQuickLook}
               />
@@ -1664,6 +2055,30 @@ export const QuickLookOverlay: React.FC = () => {
               </div>
             </div>
           )}
+
+          <VideoDownloadModal
+            open={webVideoDownloadTarget !== null}
+            asset={webVideoDownloadTarget?.asset ?? null}
+            attachment={webVideoDownloadTarget?.attachment ?? null}
+            attachmentIndex={webVideoDownloadTarget?.index ?? 0}
+            mode="web"
+            onClose={() => setWebVideoDownloadTarget(null)}
+            onDownloaded={(result, chosenOption) => {
+              const qualityNote = chosenOption ? `（${chosenOption.label}）` : '';
+              if (webVideoDownloadTarget && result.id === webVideoDownloadTarget.asset.id) {
+                setWebLocalVideoFailed(false);
+                pushToast({
+                  message: `已下载视频并与当前来源网页合并保存${qualityNote}`,
+                  tone: 'success',
+                });
+              } else {
+                pushToast({
+                  message: `已提取「${result.title}」为独立素材${qualityNote}`,
+                  tone: 'success',
+                });
+              }
+            }}
+          />
         </m.div>
       )}
     </AnimatePresence>,

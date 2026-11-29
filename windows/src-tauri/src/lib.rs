@@ -11,12 +11,13 @@ pub mod desktop;
 pub mod events;
 pub mod pinterest_bridge;
 pub mod protocol;
+pub mod video_auth_bridge;
 pub mod web_snapshot;
 
 use std::backtrace::Backtrace;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, AtomicUsize};
 use std::sync::{Arc, Mutex};
 
 use charkle_core::bridge::LocalExtensionBridgeServer;
@@ -224,6 +225,7 @@ pub fn run() {
             let shelf_pinned = Arc::new(AtomicBool::new(false));
             let shelf_drag_hovering = Arc::new(AtomicBool::new(false));
             let shelf_busy = Arc::new(AtomicBool::new(false));
+            let shelf_busy_count = Arc::new(AtomicUsize::new(0));
             let shelf_hold_until_ms = Arc::new(AtomicU64::new(0));
             let shelf_hwnd = Arc::new(AtomicIsize::new(0));
             let shelf_anim_gen = Arc::new(AtomicU64::new(0));
@@ -331,11 +333,8 @@ pub fn run() {
 
             let bridge_for_boot = Arc::clone(&extension_bridge);
             tauri::async_runtime::spawn(async move {
-                let status = bridge_for_boot.status().await;
-                if status.enabled {
-                    if let Err(err) = bridge_for_boot.start().await {
-                        tracing::warn!(%err, "Failed to start local browser extension bridge");
-                    }
+                if let Err(err) = bridge_for_boot.sync_mcp_network_binding().await {
+                    tracing::warn!(%err, "Failed to start local extension / HTTP MCP bridge");
                 }
             });
 
@@ -358,6 +357,11 @@ pub fn run() {
                 app.handle().clone(),
                 data_dir.clone(),
             ));
+            let video_auth = Arc::new(video_auth_bridge::VideoPlatformAuthBridge::new(
+                app.handle().clone(),
+                data_dir.clone(),
+                engine.video_auth_store(),
+            ));
             let pinterest_board_import_cancel = Arc::new(AtomicBool::new(false));
 
             app.manage(AppState {
@@ -365,6 +369,7 @@ pub fn run() {
                 extension_bridge,
                 updater,
                 pinterest,
+                video_auth,
                 pinterest_board_import_cancel,
                 data_dir,
                 usage_store,
@@ -378,6 +383,7 @@ pub fn run() {
                 shelf_pinned,
                 shelf_drag_hovering,
                 shelf_busy,
+                shelf_busy_count,
                 shelf_hold_until_ms,
                 shelf_hwnd,
                 shelf_anim_gen,
@@ -473,6 +479,9 @@ pub fn run() {
             commands::media::cache_stats,
             commands::media::set_cache_budget_bytes,
             commands::media::evict_cache_now,
+            commands::media::list_downloaded_video_cache,
+            commands::media::release_bookmark_local_videos,
+            commands::media::release_all_downloaded_video_cache,
             commands::media::read_asset_text_content,
             commands::media::reveal_in_explorer,
             commands::media::open_directory_in_explorer,
@@ -543,6 +552,8 @@ pub fn run() {
             commands::assets::resolve_video_playback_plan,
             commands::assets::update_asset_cover_image,
             commands::assets::capture_webview_region_jpeg,
+            commands::assets::upsert_video_clip_annotation,
+            commands::assets::delete_video_clip_annotation,
             // M5 Hybrid Cloud AI, TypeSafe Jev, External Agent, Migration & Diagnostics
             commands::settings::get_ai_provider_state,
             commands::settings::save_ai_provider_config,
@@ -553,9 +564,13 @@ pub fn run() {
             commands::settings::get_typesafe_state,
             commands::settings::save_typesafe_config,
             commands::settings::test_typesafe_connection,
+            commands::settings::enrich_assets,
             commands::settings::run_inbox_smart_triage,
             commands::settings::get_external_agent_state,
             commands::settings::save_external_agent_config,
+            commands::settings::mint_external_agent_token,
+            commands::settings::toggle_external_agent_token,
+            commands::settings::revoke_external_agent_token,
             commands::settings::run_external_agent_self_check,
             commands::settings::rebuild_local_visual_index,
             commands::settings::save_webdav_password,
@@ -592,6 +607,15 @@ pub fn run() {
             commands::pinterest::pinterest_import_pins,
             commands::pinterest::pinterest_import_boards,
             commands::pinterest::pinterest_cancel_board_import,
+            // High-Resolution Video Resolution Picker, Managed Toolchain & Platform Login
+            commands::video::probe_video_download_options,
+            commands::video::get_video_download_toolchain_status,
+            commands::video::install_video_download_tools,
+            commands::video::video_auth_list_accounts,
+            commands::video::video_auth_open_login,
+            commands::video::video_auth_close_login,
+            commands::video::video_auth_check_session,
+            commands::video::video_auth_sign_out,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Charkle desktop application")
@@ -612,6 +636,7 @@ pub fn run() {
             tauri::RunEvent::Exit => {
                 if let Some(state) = app_handle.try_state::<AppState>() {
                     state.pinterest.destroy_all_windows();
+                    state.video_auth.destroy_all_windows();
                     let bridge = Arc::clone(&state.extension_bridge);
                     tauri::async_runtime::block_on(async move {
                         let _ = bridge.stop().await;

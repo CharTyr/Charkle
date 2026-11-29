@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { extractWebUrlFromPaste } from '../App';
 import { InMemoryMockTransport, setTransport } from '../api/transport';
@@ -269,21 +269,48 @@ describe('Charkle Windows Douyin Favorites Sync UI (Wave 3)', () => {
     });
     expect(mock.mockCoverUpdates[0].assetId).toBe(dyVideoAsset.id);
 
-    // Explicit on-demand save ("保存视频为独立素材")
+    // Explicit on-demand download opens resolution picker and merges video directly into the source Douyin bookmark
     fireEvent.click(screen.getByTestId('video-bookmark-save-asset'));
+    const confirmDownloadBtn = await screen.findByTestId('video-download-confirm-btn');
+    await waitFor(() => {
+      expect(confirmDownloadBtn).not.toBeDisabled();
+    });
+    fireEvent.click(confirmDownloadBtn);
     await waitFor(() => {
       expect(extractSpy).toHaveBeenCalledTimes(1);
     });
-    expect(extractSpy).toHaveBeenCalledWith(dyVideoAsset.id, streamUrl, 'video', null);
+    expect(extractSpy).toHaveBeenCalledWith(
+      dyVideoAsset.id,
+      streamUrl,
+      'video',
+      null,
+      expect.objectContaining({ qualityId: 'direct:default', maxHeight: 1080 }),
+    );
     await waitFor(() => {
-      expect(updateSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          title: '日落建筑逆光运镜',
-          addTags: ['抖音'],
-          notes: expect.stringContaining('来源作品：空间造物影像 · 抖音'),
-        }),
-      );
+      expect(useLibraryStore.getState().assets).toHaveLength(1);
+      expect(useLibraryStore.getState().assets[0].mimeType).toBe('video/mp4');
     });
+    // Must NOT overwrite existing title/notes via standalone updateAssets patch
+    expect(updateSpy).not.toHaveBeenCalled();
+    const merged = useLibraryStore.getState().assets[0];
+    expect(merged.id).toBe(dyVideoAsset.id);
+    expect(merged.mediaKind).toBe('webBookmark');
+    expect(merged.sourceURL).toBe('https://www.douyin.com/video/7412345678901234567');
+    expect(merged.richMetadata?.socialPost?.platform).toBe('douyin');
+    expect(merged.fileName.endsWith('.mp4')).toBe(true);
+    expect(
+      useCoordinatorStore
+        .getState()
+        .toasts.some((t) => t.message.includes('已下载视频并与当前作品合并保存')),
+    ).toBe(true);
+
+    // Re-rendering SocialPostViewer with the merged asset switches seamlessly to local offline video + source info
+    cleanup();
+    render(<SocialPostViewer asset={merged} />);
+    expect(screen.getByTestId('bound-local-video-player')).toBeInTheDocument();
+    expect(screen.getByTestId('video-bookmark-local-badge')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: '在抖音中打开' }).length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByTestId('video-bookmark-save-asset')).not.toBeInTheDocument();
   });
 
   it('renders SocialPostViewer Douyin multi-image photo-note branch with 3:4 grid and extraction', async () => {
@@ -394,14 +421,14 @@ describe('Charkle Windows Douyin Favorites Sync UI (Wave 3)', () => {
     );
     expect(screen.getByText('抖音')).toBeInTheDocument();
 
-    // Inspector renders Douyin label and zero-download video save CTA even when attachments is empty
+    // Inspector renders Douyin label and video download CTA even when attachments is empty
     mock.seedAssets([dyZeroPixel]);
     useLibraryStore.setState({ assets: [dyZeroPixel], allAssets: [dyZeroPixel] });
     useCoordinatorStore.setState({ selectedAssetIds: [dyZeroPixel.id] });
     render(<InspectorView />);
     expect(screen.getByText('抖音作品')).toBeInTheDocument();
     expect(screen.getByText('视频作品保存')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '保存视频为独立素材' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '下载视频到本地' })).toBeInTheDocument();
 
     // Clipboard share-copy extraction supports v.douyin.com & modal_id
     expect(

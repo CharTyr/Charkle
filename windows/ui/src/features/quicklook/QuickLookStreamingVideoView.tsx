@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera16Regular,
   Globe16Regular,
@@ -7,7 +7,13 @@ import {
   VideoOff24Regular,
 } from '@fluentui/react-icons';
 import { getTransport, isTauriRuntime } from '../../api/transport';
-import type { VideoDirectStream, VideoStreamPlaybackPlan } from '../../types/domain';
+import { isAllowedVideoEmbedUrl } from '../../design-system';
+import { useCoordinatorStore } from '../../stores';
+import type {
+  QuickLookPreviewMode,
+  VideoDirectStream,
+  VideoStreamPlaybackPlan,
+} from '../../types/domain';
 
 export interface CapturedVideoFrame {
   imageBase64: string;
@@ -72,6 +78,151 @@ function supportsNativeHlsPlayback(): boolean {
   }
 }
 
+function applyEmbedAutoplayPreference(rawUrl: string, autoPlay: boolean): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    const isKnownPlayerHost =
+      host === 'www.youtube.com' ||
+      host === 'youtube.com' ||
+      host === 'www.youtube-nocookie.com' ||
+      host === 'player.bilibili.com' ||
+      host === 'player.vimeo.com' ||
+      host === 'geo.dailymotion.com';
+    const hasAutoplayParam = parsed.searchParams.has('autoplay');
+    if (!isKnownPlayerHost && !hasAutoplayParam) {
+      return rawUrl;
+    }
+    const targetValue = autoPlay ? '1' : '0';
+    const hashIdx = rawUrl.indexOf('#');
+    const base = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+    const hash = hashIdx >= 0 ? rawUrl.slice(hashIdx) : '';
+    if (/[?&]autoplay=[^&]*/i.test(base)) {
+      return `${base.replace(/([?&])autoplay=[^&]*/i, `$1autoplay=${targetValue}`)}${hash}`;
+    }
+    const sep = base.includes('?') ? '&' : '?';
+    return `${base}${sep}autoplay=${targetValue}${hash}`;
+  } catch {
+    return rawUrl;
+  }
+}
+
+export interface QuickLookBoundLocalVideoViewProps {
+  src: string;
+  poster?: string;
+  testId?: string;
+  previewMode?: QuickLookPreviewMode;
+  autoPlay?: boolean;
+  onError?: () => void;
+  onSetCoverFrame?: (frame: CapturedVideoFrame) => Promise<void> | void;
+  onVideoElementChange?: (video: HTMLVideoElement | null) => void;
+}
+
+/**
+ * Local offline video player mounted inside a website / social bookmark card once its video has
+ * been downloaded and merged directly onto the source bookmark asset. Matches the exact 16:9 stage
+ * geometry of `QuickLookStreamingVideoView` for zero layout jump and tears down media on unmount.
+ */
+export const QuickLookBoundLocalVideoView: React.FC<QuickLookBoundLocalVideoViewProps> = ({
+  src,
+  poster,
+  testId = 'bound-local-video-player',
+  previewMode = 'fillLeft',
+  autoPlay,
+  onError,
+  onSetCoverFrame,
+  onVideoElementChange,
+}) => {
+  const autoPlayPref = useCoordinatorStore((s) => s.quickLookPreviewPrefs.autoPlayVideo);
+  const effectiveAutoPlay = autoPlay ?? autoPlayPref;
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const onVideoElementChangeRef = useRef(onVideoElementChange);
+  onVideoElementChangeRef.current = onVideoElementChange;
+  const [capturing, setCapturing] = useState(false);
+
+  const handleVideoRef = useCallback((node: HTMLVideoElement | null) => {
+    videoRef.current = node;
+    onVideoElementChangeRef.current?.(node);
+  }, []);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (el) {
+      onVideoElementChangeRef.current?.(el);
+    }
+    return () => {
+      if (el) {
+        try {
+          el.pause();
+        } catch {
+          // Ignore in jsdom
+        }
+        el.removeAttribute('src');
+        try {
+          el.load();
+        } catch {
+          // Ignore in jsdom
+        }
+      }
+      onVideoElementChangeRef.current?.(null);
+    };
+  }, [src]);
+
+  const handleCapture = async () => {
+    if (!onSetCoverFrame || capturing) return;
+    setCapturing(true);
+    try {
+      const captured = captureVideoElementFrameJpeg(videoRef.current);
+      if (captured) {
+        await onSetCoverFrame(captured);
+      }
+    } finally {
+      setCapturing(false);
+    }
+  };
+
+  return (
+    <div
+      data-testid="quicklook-bound-local-video-stage"
+      className={[
+        'relative aspect-video w-full rounded-[var(--win-radius-card)] overflow-hidden bg-black',
+        previewMode === 'cinema'
+          ? 'max-h-[calc(100vh-176px)] min-h-[260px] border border-white/10 shadow-[0_24px_64px_rgba(0,0,0,0.6)]'
+          : 'max-h-[calc(100vh-248px)] min-h-[240px] border border-[var(--win-stroke-card)]',
+      ].join(' ')}
+    >
+      <video
+        ref={handleVideoRef}
+        data-testid={testId}
+        src={src}
+        poster={poster}
+        crossOrigin="anonymous"
+        controls
+        preload="metadata"
+        autoPlay={effectiveAutoPlay}
+        playsInline
+        onError={onError}
+        className="w-full h-full bg-black object-contain"
+      />
+      {onSetCoverFrame && (
+        <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="bound-video-set-cover-btn"
+            disabled={capturing}
+            title="截取当前播放画面作为此素材封面"
+            onClick={() => void handleCapture()}
+            className="win-acrylic-dark charkle-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold hover:brightness-110 disabled:opacity-60 cursor-pointer"
+          >
+            <Camera16Regular className="w-3.5 h-3.5" />
+            <span>{capturing ? '截取中…' : '设当前帧为封面'}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
+
 export interface QuickLookStreamingVideoViewProps {
   assetId: string;
   playbackKey: string;
@@ -80,6 +231,8 @@ export interface QuickLookStreamingVideoViewProps {
   durationText?: string | null;
   watchUrl?: string | null;
   openActionLabel: string;
+  previewMode?: QuickLookPreviewMode;
+  autoPlay?: boolean;
   onOpenExternal?: () => void;
   onSetCoverFrame?: (frame: CapturedVideoFrame) => Promise<void> | void;
   debounceMs?: number;
@@ -105,10 +258,14 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
   durationText,
   watchUrl,
   openActionLabel,
+  previewMode = 'fillLeft',
+  autoPlay,
   onOpenExternal,
   onSetCoverFrame,
   debounceMs = 120,
 }) => {
+  const autoPlayPref = useCoordinatorStore((s) => s.quickLookPreviewPrefs.autoPlayVideo);
+  const effectiveAutoPlay = autoPlay ?? autoPlayPref;
   const [plan, setPlan] = useState<VideoStreamPlaybackPlan | null>(null);
   const [isResolving, setIsResolving] = useState(true);
   const [directStreamIndex, setDirectStreamIndex] = useState(0);
@@ -121,6 +278,8 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const latestPlaybackKeyRef = useRef<string>(`${assetId}:${playbackKey}`);
+  latestPlaybackKeyRef.current = `${assetId}:${playbackKey}`;
 
   const nativeHlsSupported = useMemo(() => supportsNativeHlsPlayback(), []);
 
@@ -172,12 +331,20 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
       ? playableDirectStreams[directStreamIndex]
       : null;
 
+  const safeEmbedPlayer =
+    plan?.embedPlayer && isAllowedVideoEmbedUrl(plan.embedPlayer.url) ? plan.embedPlayer : null;
+
   const activeEmbed =
     !activeDirectStream &&
-    plan?.embedPlayer &&
+    safeEmbedPlayer &&
     (useEmbedMode || allDirectStreamsFailed || playableDirectStreams.length === 0)
-      ? plan.embedPlayer
+      ? safeEmbedPlayer
       : null;
+
+  const activeEmbedSrc = useMemo(
+    () => (activeEmbed ? applyEmbedAutoplayPreference(activeEmbed.url, effectiveAutoPlay) : null),
+    [activeEmbed, effectiveAutoPlay],
+  );
 
   const directVideoSrc = useMemo(() => {
     if (!activeDirectStream) return undefined;
@@ -195,7 +362,11 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
     const el = videoRef.current;
     return () => {
       if (el) {
-        el.pause();
+        try {
+          el.pause();
+        } catch {
+          // Ignore in jsdom
+        }
         el.removeAttribute('src');
         try {
           el.load();
@@ -217,20 +388,20 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
         }
       }
     };
-  }, [activeEmbed?.url, playbackKey]);
+  }, [activeEmbedSrc, playbackKey]);
 
   const canToggleModes = Boolean(
-    playableDirectStreams.length > 0 && !allDirectStreamsFailed && plan?.embedPlayer,
+    playableDirectStreams.length > 0 && !allDirectStreamsFailed && safeEmbedPlayer,
   );
   const isPlayerMounted = Boolean(activeDirectStream || activeEmbed);
-  const hasPlayableSource = Boolean(playableDirectStreams.length > 0 || plan?.embedPlayer);
+  const hasPlayableSource = Boolean(playableDirectStreams.length > 0 || safeEmbedPlayer);
 
   const handleDirectStreamError = () => {
     if (directStreamIndex + 1 < playableDirectStreams.length) {
       setDirectStreamIndex((i) => i + 1);
     } else {
       setAllDirectStreamsFailed(true);
-      if (plan?.embedPlayer) {
+      if (safeEmbedPlayer) {
         setUseEmbedMode(true);
       }
     }
@@ -238,12 +409,14 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
 
   const handleCaptureCover = async () => {
     if (!onSetCoverFrame || isCapturingCover) return;
+    const captureKey = latestPlaybackKeyRef.current;
     setIsCapturingCover(true);
     try {
       // 1. Direct HTML5 <video> frame capture via offscreen canvas (preserves exact MM:SS playhead)
       if (activeDirectStream && videoRef.current) {
         const directFrame = captureVideoElementFrameJpeg(videoRef.current);
         if (directFrame) {
+          if (latestPlaybackKeyRef.current !== captureKey) return;
           await onSetCoverFrame(directFrame);
           return;
         }
@@ -265,6 +438,7 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
         }
       });
 
+      if (latestPlaybackKeyRef.current !== captureKey) return;
       const dpr = typeof window !== 'undefined' && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
       const jpegBase64 = await getTransport().captureWebviewRegionJpeg(
         rect.left,
@@ -274,6 +448,7 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
         dpr,
       );
       setHideControlsForCapture(false);
+      if (latestPlaybackKeyRef.current !== captureKey) return;
       if (jpegBase64) {
         const ts =
           activeDirectStream && videoRef.current && Number.isFinite(videoRef.current.currentTime)
@@ -312,7 +487,12 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
     <div
       ref={stageRef}
       data-testid="quicklook-streaming-video-player"
-      className="relative aspect-video w-full rounded-[var(--win-radius-card)] overflow-hidden bg-black border border-[var(--win-stroke-card)]"
+      className={[
+        'relative aspect-video w-full rounded-[var(--win-radius-card)] overflow-hidden bg-black',
+        previewMode === 'cinema'
+          ? 'max-h-[calc(100vh-176px)] min-h-[260px] border border-white/10 shadow-[0_24px_64px_rgba(0,0,0,0.6)]'
+          : 'max-h-[calc(100vh-248px)] min-h-[240px] border border-[var(--win-stroke-card)]',
+      ].join(' ')}
     >
       {/* Active Player Layer */}
       {!isResolving && activeDirectStream && directVideoSrc ? (
@@ -324,20 +504,26 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
           poster={coverSrc}
           crossOrigin="anonymous"
           controls
-          autoPlay
+          preload="metadata"
+          autoPlay={effectiveAutoPlay}
           playsInline
           onError={handleDirectStreamError}
           className="w-full h-full bg-black object-contain"
         />
-      ) : !isResolving && activeEmbed ? (
+      ) : !isResolving && activeEmbed && activeEmbedSrc ? (
         <iframe
           ref={iframeRef}
-          key={`${playbackKey}:embed:${activeEmbed.url}`}
+          key={`${playbackKey}:embed:${activeEmbedSrc}`}
           data-testid="streaming-embed-iframe"
           title={coverAlt}
-          src={activeEmbed.url}
+          src={activeEmbedSrc}
           referrerPolicy="strict-origin-when-cross-origin"
-          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+          sandbox="allow-scripts allow-same-origin allow-presentation allow-popups"
+          allow={
+            effectiveAutoPlay
+              ? 'accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen'
+              : 'accelerometer; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen'
+          }
           allowFullScreen
           className="w-full h-full border-0 bg-black"
         />
@@ -348,8 +534,8 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
       {/* Resolving Overlay */}
       {isResolving && (
         <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-          <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-full bg-black/70 border border-white/20 text-white text-[12.5px] font-semibold backdrop-blur-md">
-            <span className="w-3.5 h-3.5 rounded-full border-2 border-white/30 border-t-white animate-spin" />
+          <div className="win-acrylic-dark inline-flex items-center gap-2 px-3.5 py-2 rounded-full text-[12.5px] font-semibold">
+            <span className="w-3.5 h-3.5 rounded-full border-2 border-white/30 border-t-white animate-spin motion-reduce:animate-none" />
             <span>正在连接流式播放…</span>
           </div>
         </div>
@@ -358,7 +544,7 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
       {/* Unplayable Fallback Overlay */}
       {!isResolving && !hasPlayableSource && (
         <div className="absolute inset-0 flex items-center justify-center">
-          <div className="flex flex-col items-center gap-2.5 px-5 py-4 rounded-[14px] bg-black/72 border border-white/15 text-center backdrop-blur-md">
+          <div className="win-acrylic-dark flex flex-col items-center gap-2.5 px-5 py-4 rounded-[14px] text-center">
             <VideoOff24Regular className="w-6 h-6 text-white/85" />
             <span className="text-[12.5px] font-medium text-white/92">
               暂无法直接流式播放此视频
@@ -390,7 +576,7 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
                 disabled={isCapturingCover}
                 title="截取当前播放画面作为此素材封面"
                 onClick={() => void handleCaptureCover()}
-                className="charkle-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/68 hover:bg-black/82 border border-white/22 text-white text-[11px] font-semibold backdrop-blur-md disabled:opacity-60 cursor-pointer"
+                className="win-acrylic-dark charkle-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold hover:brightness-110 disabled:opacity-60 cursor-pointer"
               >
                 <Camera16Regular className="w-3.5 h-3.5" />
                 <span>{isCapturingCover ? '截取中…' : '设当前帧为封面'}</span>
@@ -401,7 +587,7 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
                 type="button"
                 data-testid="streaming-toggle-mode-btn"
                 onClick={() => setUseEmbedMode((v) => !v)}
-                className="charkle-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/68 hover:bg-black/82 border border-white/22 text-white text-[11px] font-semibold backdrop-blur-md cursor-pointer"
+                className="win-acrylic-dark charkle-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold hover:brightness-110 cursor-pointer"
               >
                 {useEmbedMode ? (
                   <Play16Filled className="w-3 h-3" />

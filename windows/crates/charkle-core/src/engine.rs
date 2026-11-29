@@ -13,12 +13,17 @@ use tokio::sync::broadcast;
 use url::Url;
 use uuid::Uuid;
 
+use crate::agent::ExternalAgentStateStore;
 use crate::db::{search_text, LibraryDatabase};
 use crate::error::{CoreError, CoreResult};
 use crate::export::{
     BoardImageExporter, FigmaBridgeExportReport, FigmaBridgeExporter, MoodboardExportOptions,
 };
-use crate::intelligence::{MoodboardAgentHarness, TypeSafeImagePreparer};
+use crate::intelligence::{
+    build_cloud_ai_provider, canonicalize_suggested_tags, ClosedSetTagFunnel, CloudAIProvider,
+    CloudAIUsageStore, FolderOptionInput, MoodboardAgentHarness, TypeSafeImagePreparer,
+    VisualGroundingEngine,
+};
 use crate::layout::{EditorialLayoutResult, EditorialLayoutSolver};
 use crate::media::artwork::MediaArtwork;
 use crate::media::metadata::ImageMetadataExtractor;
@@ -33,15 +38,18 @@ use crate::media::{
     DuplicateDisposalMode, EaglePackImporter, IndexedMediaAsset, LocalVisualDescriptor,
     MaterialPackageImportResult, MediaPipeline, ParsedEagleFolder, PureRefAssetInput, PureRefCodec,
     PureRefExportReport, PureRefImportResult, SampleLibrarySeeder, SmartDeduplicator,
-    StagingDirGuard, VideoPlatformResolver, VideoPlatformURLParser,
+    StagingDirGuard, VideoAuthPlatform, VideoAuthVaultStore, VideoDownloadPreference,
+    VideoDownloadProbeResult, VideoPlatformResolver, VideoPlatformURLParser,
 };
 use crate::models::core::{
     AssetBatchPatch, AssetRecord, FilterCriteria, FolderRecord, FolderSuggestion, LabColor,
     MediaKind, QuickJumpMatch, ScoredAsset, SmartFolderRecord, SocialMediaAttachmentKind,
-    SocialPlatform, TagCount, WebPageRichMetadata,
+    SocialPlatform, TagCount, VideoClipAnnotation, VideoClipAnnotationInput, WebPageRichMetadata,
 };
 use crate::models::media::{
-    cosine_similarity, AssetVector, CacheStats, CaptureInput, ThumbnailTier,
+    cosine_similarity, AIProviderConfig, AssetVector, CacheStats, CaptureInput, ClosedSetTagOption,
+    ClosedSetTaggingResult, CloudAIProviderKind, CloudEnrichmentResult, DownloadedVideoCacheItem,
+    ReleaseLocalVideoReport, ThumbnailTier, TypeSafeExperimentalConfig,
 };
 use crate::models::moodboard::{
     AutoLayoutConfig, BoardLayoutMode, BoardNode, BoardNodeKind, BoardRect, MoodboardAgentStep,
@@ -118,6 +126,8 @@ pub struct LiveCharkleEngine {
     injected_transport: Option<Arc<dyn DriveTransport>>,
     events: broadcast::Sender<EngineEvent>,
     dedup_cache: std::sync::Mutex<Option<HashMap<Uuid, CachedDedupFingerprintEntry>>>,
+    closed_set_funnel_cache:
+        std::sync::Mutex<Option<(Arc<ClosedSetTagFunnel>, std::time::Instant)>>,
 }
 
 impl LiveCharkleEngine {
@@ -179,6 +189,7 @@ impl LiveCharkleEngine {
             injected_transport,
             events,
             dedup_cache: std::sync::Mutex::new(None),
+            closed_set_funnel_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -355,7 +366,6 @@ impl LiveCharkleEngine {
             .collect();
         let norm_full_query = search_text::normalize(trimmed);
 
-        let vectors = self.db.vectors().unwrap_or_default();
         let mut seed_assets = Vec::new();
         for &sid in seed_asset_ids {
             if let Some(a) = self.db.asset(sid)? {
@@ -369,6 +379,11 @@ impl LiveCharkleEngine {
             }
         }
         let need_visual = !seed_assets.is_empty() || !unlike_assets.is_empty();
+        let vectors = if need_visual {
+            self.db.vectors().unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
         let descriptors = if need_visual {
             let mut all_for_desc = candidates.clone();
             all_for_desc.extend(seed_assets.iter().cloned());
@@ -1006,7 +1021,7 @@ impl LiveCharkleEngine {
                                 mapped_folder_id,
                             )
                             .await
-                    } else {
+                    } else if crate::net_safety::is_safe_public_url(bm_url, false) {
                         self.media
                             .ingest(
                                 CaptureInput::WebUrl {
@@ -1018,6 +1033,9 @@ impl LiveCharkleEngine {
                                 None,
                             )
                             .await
+                    } else {
+                        skipped_missing_count += 1;
+                        continue;
                     }
                 } else {
                     skipped_missing_count += 1;
@@ -1353,6 +1371,12 @@ impl LiveCharkleEngine {
     pub fn update_assets(&self, patch: &AssetBatchPatch) -> CoreResult<Vec<AssetRecord>> {
         let changed = self.db.update_assets_locally(patch)?;
 
+        if !patch.add_tags.is_empty()
+            || !patch.remove_tags.is_empty()
+            || patch.accept_suggested_tags
+        {
+            self.invalidate_closed_set_funnel_cache();
+        }
         if patch.pinned_offline == Some(false) {
             let _ = self
                 .media
@@ -1362,6 +1386,605 @@ impl LiveCharkleEngine {
             self.emit(EngineEvent::LibraryChanged);
         }
         Ok(changed)
+    }
+
+    /// Clears the in-memory 45-second `ClosedSetTagFunnel` cache (called on manual tag edits).
+    pub fn invalidate_closed_set_funnel_cache(&self) {
+        if let Ok(mut guard) = self.closed_set_funnel_cache.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Returns a cached (45s TTL) or freshly constructed `ClosedSetTagFunnel` if the library
+    /// contains at least 2 eligible canonical tags.
+    pub fn resolve_closed_set_funnel(&self) -> Option<Arc<ClosedSetTagFunnel>> {
+        const FUNNEL_TTL: std::time::Duration = std::time::Duration::from_secs(45);
+        if let Ok(guard) = self.closed_set_funnel_cache.lock() {
+            if let Some((ref cached, built_at)) = *guard {
+                if built_at.elapsed() < FUNNEL_TTL {
+                    return (cached.eligible_tag_count() >= 2).then(|| Arc::clone(cached));
+                }
+            }
+        }
+        let active_assets = self
+            .db
+            .fetch_assets(
+                &FilterCriteria {
+                    include_trashed: false,
+                    ..FilterCriteria::default()
+                },
+                None,
+            )
+            .unwrap_or_default();
+        let folders = self.db.fetch_folders().unwrap_or_default();
+        // Zero-cost cached visual descriptor lookup (`max_extract = 0` avoids disk churn)
+        let descriptors = self.ensure_visual_descriptors(&active_assets, &[], 0);
+        let vectors = self.db.vectors().unwrap_or_default();
+        let taxonomy = ExternalAgentStateStore::load_taxonomy(&self.db);
+        let funnel = Arc::new(ClosedSetTagFunnel::new(
+            &active_assets,
+            &folders,
+            descriptors,
+            vectors,
+            &taxonomy,
+        ));
+        if let Ok(mut guard) = self.closed_set_funnel_cache.lock() {
+            *guard = Some((Arc::clone(&funnel), std::time::Instant::now()));
+        }
+        (funnel.eligible_tag_count() >= 2).then_some(funnel)
+    }
+
+    /// Enriches one or more assets via Hybrid Cloud AI and/or TypeSafe System One (`Jev`)
+    /// zero-hallucination closed-set multi-`Noul` auto-tagging.
+    ///
+    /// Mirrors `Sources/CharkleCore/LiveCharkleEngine.swift:enrichAssetsWithCloudAI`:
+    /// - Pure-Jev unlock: works even when `ai_config.provider == Disabled` if Jev closed-set tagging
+    ///   is enabled and a TypeSafe API key is provided.
+    /// - VLM-skip acceleration: skips slow generative VLM whenever Jev runs and `asset.ai_description`
+    ///   is already non-empty (runs VLM + Jev in parallel when description is missing).
+    /// - Dual-mode tag write: promotes `confirmed_tags` into formal `asset.tags` + HLC ops when
+    ///   `auto_apply_high_confidence_tags == true`, otherwise writes into `suggested_tags`.
+    /// - Bounded batch concurrency: `6` when Jev closed-set is active, `3` for pure generative VLM.
+    pub async fn enrich_assets_with_ai(
+        &self,
+        asset_ids: &[Uuid],
+        ai_config: &AIProviderConfig,
+        ai_secret: Option<String>,
+        ts_config: &TypeSafeExperimentalConfig,
+        ts_api_key: Option<String>,
+        usage_store: Arc<CloudAIUsageStore>,
+    ) -> CoreResult<Vec<AssetRecord>> {
+        let ts_cfg = ts_config.clone().sanitized();
+        let clean_ts_key = ts_api_key
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let can_use_jev =
+            ts_cfg.enabled && ts_cfg.enable_closed_set_tagging && clean_ts_key.is_some();
+
+        let provider: Option<Arc<dyn CloudAIProvider>> =
+            if ai_config.provider != CloudAIProviderKind::Disabled {
+                match build_cloud_ai_provider(ai_config, ai_secret, Arc::clone(&usage_store)) {
+                    Ok(Some(p)) => Some(Arc::from(p)),
+                    Ok(None) => None,
+                    Err(err) => {
+                        if !can_use_jev {
+                            return Err(err);
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+        if provider.is_none() && !can_use_jev {
+            return Ok(Vec::new());
+        }
+
+        let sync_cfg = self.sync_config();
+        let funnel = if can_use_jev {
+            self.resolve_closed_set_funnel()
+        } else {
+            None
+        };
+        let grounding = Arc::new(VisualGroundingEngine::new(usage_store));
+
+        struct EnrichJob {
+            before: AssetRecord,
+            candidate_tags: Vec<ClosedSetTagOption>,
+            should_run_jev: bool,
+            should_run_vlm: bool,
+            jev_jpeg: Option<Vec<u8>>,
+            vlm_jpeg: Option<Vec<u8>>,
+            vlm_prompt_text: String,
+        }
+
+        let mut visited = HashSet::new();
+        let mut jobs: Vec<EnrichJob> = Vec::new();
+        let mut cached_library_tags: Option<Vec<String>> = None;
+
+        for &id in asset_ids {
+            if !visited.insert(id) {
+                continue;
+            }
+            let Some(before) = self.db.asset(id)? else {
+                continue;
+            };
+            if before.is_trashed {
+                continue;
+            }
+            let candidate_tags = funnel
+                .as_ref()
+                .map(|f| f.select_candidates(&before, 20))
+                .unwrap_or_default();
+            let should_run_jev = can_use_jev && !candidate_tags.is_empty();
+            let has_existing_desc = before
+                .ai_description
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let should_run_vlm = provider.is_some() && (!should_run_jev || !has_existing_desc);
+            if !should_run_jev && !should_run_vlm {
+                continue;
+            }
+
+            let jev_jpeg = if should_run_jev {
+                self.prepare_visual_grounding_jpeg(&before, 320)
+            } else {
+                None
+            };
+            let vlm_jpeg = if should_run_vlm && ai_config.send_thumbnails_to_cloud {
+                self.media
+                    .thumbnail_url(before.id, ThumbnailTier::Grid520)
+                    .and_then(|p| std::fs::read(p).ok())
+                    .or_else(|| self.prepare_visual_grounding_jpeg(&before, 520))
+            } else {
+                None
+            };
+
+            let vlm_prompt_text = if should_run_vlm {
+                if cached_library_tags.is_none() {
+                    cached_library_tags = Some(
+                        self.db
+                            .fetch_tag_counts()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|t| t.name)
+                            .collect(),
+                    );
+                }
+                let tag_vocab = cached_library_tags
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .take(40)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "Title: {}\nNotes: {}\nExisting tags: {}\nPreferred library tags: {}",
+                    before.title,
+                    before.notes,
+                    before.tags.join(", "),
+                    tag_vocab
+                )
+            } else {
+                String::new()
+            };
+
+            jobs.push(EnrichJob {
+                before,
+                candidate_tags,
+                should_run_jev,
+                should_run_vlm,
+                jev_jpeg,
+                vlm_jpeg,
+                vlm_prompt_text,
+            });
+        }
+
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let concurrency = if can_use_jev { 6 } else { 3 };
+        let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
+        let mut handles = Vec::with_capacity(jobs.len());
+
+        for job in jobs {
+            let sem = Arc::clone(&sem);
+            let grounding = Arc::clone(&grounding);
+            let provider = provider.clone();
+            let ts_cfg = ts_cfg.clone();
+            let ts_key = clean_ts_key.clone();
+
+            handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let notes_ctx = format!(
+                    "{} {}",
+                    job.before.notes,
+                    job.before.ai_description.as_deref().unwrap_or("")
+                );
+
+                let mut vlm_out: Option<CloudEnrichmentResult> = None;
+                let mut jev_out: Option<ClosedSetTaggingResult> = None;
+                let mut fatal_err: Option<CoreError> = None;
+
+                match (
+                    job.should_run_vlm.then_some(provider).flatten(),
+                    job.should_run_jev.then_some(ts_key).flatten(),
+                ) {
+                    (Some(prov), Some(key)) => {
+                        let vlm_fut = prov.enrich(&job.vlm_prompt_text, job.vlm_jpeg.as_deref());
+                        let jev_fut = grounding.classify_closed_set_tags(
+                            &job.before.title,
+                            &job.before.tags,
+                            &notes_ctx,
+                            job.jev_jpeg.as_deref(),
+                            &job.candidate_tags,
+                            &ts_cfg,
+                            Some(&key),
+                            20,
+                            5,
+                            6,
+                        );
+                        let (vlm_res, jev_res) = tokio::join!(vlm_fut, jev_fut);
+                        match (vlm_res, jev_res) {
+                            (Ok(v), Ok(j)) => {
+                                vlm_out = Some(v);
+                                jev_out = Some(j);
+                            }
+                            (Ok(v), Err(_)) => {
+                                vlm_out = Some(v);
+                            }
+                            (Err(_), Ok(j)) => {
+                                jev_out = Some(j);
+                            }
+                            (Err(e), Err(_)) => {
+                                fatal_err = Some(e);
+                            }
+                        }
+                    }
+                    (None, Some(key)) => {
+                        match grounding
+                            .classify_closed_set_tags(
+                                &job.before.title,
+                                &job.before.tags,
+                                &notes_ctx,
+                                job.jev_jpeg.as_deref(),
+                                &job.candidate_tags,
+                                &ts_cfg,
+                                Some(&key),
+                                20,
+                                5,
+                                6,
+                            )
+                            .await
+                        {
+                            Ok(j) => jev_out = Some(j),
+                            Err(e) => fatal_err = Some(e),
+                        }
+                    }
+                    (Some(prov), None) => {
+                        match prov
+                            .enrich(&job.vlm_prompt_text, job.vlm_jpeg.as_deref())
+                            .await
+                        {
+                            Ok(v) => vlm_out = Some(v),
+                            Err(e) => fatal_err = Some(e),
+                        }
+                    }
+                    (None, None) => {}
+                }
+
+                (job.before, vlm_out, jev_out, fatal_err)
+            }));
+        }
+
+        let mut updated: Vec<AssetRecord> = Vec::new();
+        let mut first_err: Option<CoreError> = None;
+        let mut applied_formal_tags = false;
+        let fallback_vocab = cached_library_tags.unwrap_or_default();
+
+        for handle in handles {
+            let Ok((before, vlm_out, jev_out, err)) = handle.await else {
+                continue;
+            };
+            if let Some(e) = err {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                continue;
+            }
+            if vlm_out.is_none() && jev_out.is_none() {
+                continue;
+            }
+
+            let Some(mut asset) = self.db.asset(before.id)? else {
+                continue;
+            };
+            if asset.content_hash != before.content_hash {
+                continue;
+            }
+
+            if let Some(ref enrichment) = vlm_out {
+                if let Some(ref desc) = enrichment.description {
+                    let trimmed = desc.trim();
+                    if !trimmed.is_empty() {
+                        asset.ai_description = Some(trimmed.to_string());
+                    }
+                }
+                if let Some(ref emb) = enrichment.embedding {
+                    let vector = AssetVector {
+                        embedding: Some(emb.clone()),
+                        embedding_model: Some(
+                            provider
+                                .as_ref()
+                                .map(|p| p.embedding_identity())
+                                .unwrap_or_else(|| ai_config.embedding_model.clone()),
+                        ),
+                        ..AssetVector::default()
+                    };
+                    let _ = self.db.save_vector(asset.id, &vector);
+                    if sync_cfg.sync_embeddings {
+                        let _ = self.db.mark_projection("embeddings", asset.id);
+                    }
+                }
+            }
+
+            if let Some(jev) = jev_out.as_ref().filter(|j| j.evaluated_tag_count > 0) {
+                let mut existing_norm: HashSet<String> = asset
+                    .tags
+                    .iter()
+                    .map(|t| search_text::normalize(t))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let confirmed_names: Vec<String> =
+                    jev.confirmed_tags.iter().map(|m| m.tag.clone()).collect();
+                let borderline_names: Vec<String> =
+                    jev.suggested_tags.iter().map(|m| m.tag.clone()).collect();
+
+                if ts_cfg.auto_apply_high_confidence_tags && !confirmed_names.is_empty() {
+                    let mut merged = asset.tags.clone();
+                    for tag in &confirmed_names {
+                        let norm = search_text::normalize(tag);
+                        if !norm.is_empty() && existing_norm.insert(norm) {
+                            merged.push(tag.clone());
+                            applied_formal_tags = true;
+                        }
+                    }
+                    merged.sort();
+                    asset.tags = merged;
+
+                    let mut seen_sug = HashSet::new();
+                    asset.suggested_tags = borderline_names
+                        .into_iter()
+                        .filter(|t| {
+                            let norm = search_text::normalize(t);
+                            !norm.is_empty()
+                                && !existing_norm.contains(&norm)
+                                && seen_sug.insert(norm)
+                        })
+                        .take(6)
+                        .collect();
+                } else {
+                    let mut seen_sug = HashSet::new();
+                    asset.suggested_tags = confirmed_names
+                        .into_iter()
+                        .chain(borderline_names)
+                        .filter(|t| {
+                            let norm = search_text::normalize(t);
+                            !norm.is_empty()
+                                && !existing_norm.contains(&norm)
+                                && seen_sug.insert(norm)
+                        })
+                        .take(6)
+                        .collect();
+                }
+
+                // Cold-start safety: only fall back to VLM open-set tags when vocabulary had < 3
+                // evaluated candidates AND Jev matched 0 tags.
+                if jev.evaluated_tag_count < 3 && jev.all_matched_tag_names().is_empty() {
+                    if let Some(ref enrichment) = vlm_out {
+                        if !enrichment.suggested_tags.is_empty() {
+                            let latest_tags: Vec<String> = self
+                                .db
+                                .fetch_tag_counts()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|t| t.name)
+                                .collect();
+                            let vocab = if latest_tags.is_empty() {
+                                &fallback_vocab
+                            } else {
+                                &latest_tags
+                            };
+                            asset.suggested_tags = canonicalize_suggested_tags(
+                                &enrichment.suggested_tags,
+                                vocab,
+                                &asset.tags,
+                                6,
+                            );
+                        }
+                    }
+                }
+            } else if let Some(ref enrichment) = vlm_out {
+                let latest_tags: Vec<String> = self
+                    .db
+                    .fetch_tag_counts()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|t| t.name)
+                    .collect();
+                let vocab = if latest_tags.is_empty() {
+                    &fallback_vocab
+                } else {
+                    &latest_tags
+                };
+                asset.suggested_tags =
+                    canonicalize_suggested_tags(&enrichment.suggested_tags, vocab, &asset.tags, 6);
+            }
+
+            let saved = self.db.save_asset_locally(&asset, false)?;
+            self.emit(EngineEvent::AssetEnriched(saved.id));
+            updated.push(saved);
+        }
+
+        if applied_formal_tags {
+            self.invalidate_closed_set_funnel_cache();
+        }
+        if !updated.is_empty() {
+            self.emit(EngineEvent::LibraryChanged);
+            return Ok(updated);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(updated)
+    }
+
+    /// Concurrent multi-asset folder suggestion: builds `FolderOptionInput` **once** and fans out
+    /// up to 4 concurrent Jev `Choice + Noul` requests when `ts_config.enabled && ts_config.enable_inbox_smart_triage`
+    /// with a valid API key, falling back cleanly per-asset to offline `suggest_folders_for_assets`.
+    pub async fn suggest_folders_with_grounding(
+        &self,
+        targets: &[AssetRecord],
+        ts_config: &TypeSafeExperimentalConfig,
+        ts_api_key: Option<&str>,
+        usage_store: Arc<CloudAIUsageStore>,
+    ) -> CoreResult<Vec<(Uuid, Option<FolderSuggestion>)>> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let offline = self.suggest_folders_for_assets(targets)?;
+        let Some(key) = ts_api_key.map(str::trim).filter(|k| !k.is_empty()) else {
+            return Ok(offline);
+        };
+        if !ts_config.enabled || !ts_config.enable_inbox_smart_triage {
+            return Ok(offline);
+        }
+
+        let folders = self.db.fetch_folders()?;
+        if folders.is_empty() {
+            return Ok(offline);
+        }
+        let all_assets = self
+            .db
+            .fetch_assets(
+                &FilterCriteria {
+                    include_trashed: false,
+                    ..FilterCriteria::default()
+                },
+                None,
+            )
+            .unwrap_or_default();
+
+        // Build closed-set FolderOptionInput ONCE for the whole batch
+        let folder_by_id: HashMap<Uuid, &FolderRecord> =
+            folders.iter().map(|f| (f.id, f)).collect();
+        let mut tags_by_folder: HashMap<Uuid, HashMap<String, usize>> = HashMap::new();
+        let mut titles_by_folder: HashMap<Uuid, Vec<String>> = HashMap::new();
+        for a in &all_assets {
+            let Some(fid) = a.folder_id else { continue };
+            let entry = tags_by_folder.entry(fid).or_default();
+            for t in a.tags.iter().chain(a.suggested_tags.iter()) {
+                let clean = t.trim();
+                if !clean.is_empty() {
+                    *entry.entry(clean.to_string()).or_insert(0) += 1;
+                }
+            }
+            let titles = titles_by_folder.entry(fid).or_default();
+            if titles.len() < 4 && !a.title.trim().is_empty() {
+                titles.push(a.title.trim().chars().take(48).collect());
+            }
+        }
+        let options: Arc<Vec<FolderOptionInput>> = Arc::new(
+            folders
+                .iter()
+                .map(|folder| {
+                    let display_path = build_folder_display_path(folder.id, &folder_by_id);
+                    let mut pairs: Vec<(String, usize)> = tags_by_folder
+                        .remove(&folder.id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect();
+                    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    FolderOptionInput {
+                        id: folder.id,
+                        name: folder.name.clone(),
+                        display_path,
+                        sample_tags: pairs.into_iter().take(6).map(|(t, _)| t).collect(),
+                        sample_titles: titles_by_folder.remove(&folder.id).unwrap_or_default(),
+                    }
+                })
+                .collect(),
+        );
+        let folder_names: Arc<HashMap<Uuid, String>> =
+            Arc::new(folders.iter().map(|f| (f.id, f.name.clone())).collect());
+        let offline_map: HashMap<Uuid, Option<FolderSuggestion>> = offline.into_iter().collect();
+
+        let grounding = Arc::new(VisualGroundingEngine::new(usage_store));
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut handles = Vec::with_capacity(targets.len());
+
+        for asset in targets {
+            let jpeg = self.prepare_visual_grounding_jpeg(asset, 384);
+            let fb = offline_map.get(&asset.id).cloned().flatten();
+            let grounding = Arc::clone(&grounding);
+            let options = Arc::clone(&options);
+            let folder_names = Arc::clone(&folder_names);
+            let sem = Arc::clone(&sem);
+            let cfg = ts_config.clone();
+            let key = key.to_string();
+            let asset_id = asset.id;
+            let title = asset.title.clone();
+            let tags: Vec<String> = asset
+                .tags
+                .iter()
+                .chain(asset.suggested_tags.iter())
+                .cloned()
+                .collect();
+            let notes = format!(
+                "{} {}",
+                asset.notes,
+                asset.ai_description.as_deref().unwrap_or("")
+            );
+
+            handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                match grounding
+                    .classify_into_folders(
+                        &title,
+                        &tags,
+                        &notes,
+                        jpeg.as_deref(),
+                        &options,
+                        &cfg,
+                        &key,
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        let sug = res.folder_id.map(|fid| FolderSuggestion {
+                            folder_id: fid,
+                            folder_name: folder_names.get(&fid).cloned().unwrap_or_default(),
+                            confidence: res.confidence,
+                            reason: res.reason,
+                        });
+                        (asset_id, sug)
+                    }
+                    Err(_) => (asset_id, fb),
+                }
+            }));
+        }
+
+        let mut out = Vec::with_capacity(handles.len());
+        for handle in handles {
+            if let Ok(pair) = handle.await {
+                out.push(pair);
+            }
+        }
+        Ok(out)
     }
 
     /// Permanently deletes assets, records tombstones + anti-respawn content fingerprints,
@@ -1453,6 +2076,17 @@ impl LiveCharkleEngine {
                 let _ = std::fs::remove_file(&path);
             }
             let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    fn invalidate_dedup_fingerprint(&self, id: Uuid) {
+        let mut cache_map = self.load_dedup_cache_snapshot();
+        if cache_map.remove(&id).is_some() {
+            {
+                let mut guard = self.dedup_cache.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(cache_map.clone());
+            }
+            self.persist_dedup_cache_map(&cache_map);
         }
     }
 
@@ -2340,8 +2974,9 @@ impl LiveCharkleEngine {
                         }
                     }
                 }
-                merged_meta.media_fetch_failed =
-                    !merged_meta.effective_attachments().is_empty() && cover.is_none();
+                merged_meta.media_fetch_failed = !merged_meta.effective_attachments().is_empty()
+                    && cover.is_none()
+                    && !current.has_local_video_original();
                 let avatar = match merged_meta.author_avatar_url.as_deref() {
                     Some(av_url) if !av_url.trim().is_empty() => {
                         SocialPostResolver::fetch_avatar_image(av_url).await
@@ -2414,7 +3049,10 @@ impl LiveCharkleEngine {
             }
         }
 
-        if current.media_kind == MediaKind::WebBookmark && WebBookmarkResolver::is_web_url(&url) {
+        if current.media_kind == MediaKind::WebBookmark
+            && WebBookmarkResolver::is_web_url(&url)
+            && crate::net_safety::is_safe_public_url(&url, false)
+        {
             let bm =
                 WebBookmarkResolver::fetch_with_snapshot(&url, self.media.web_snapshotter()).await;
             let clean_domain = url
@@ -2646,7 +3284,177 @@ impl LiveCharkleEngine {
         if self.sync_config().sync_thumbnails {
             self.db.mark_projection("thumbnails", saved.id)?;
         }
+        self.invalidate_dedup_fingerprint(saved.id);
         let _ = self.index_local_visual_descriptor(&saved);
+        self.emit(EngineEvent::AssetEnriched(saved.id));
+        self.emit(EngineEvent::LibraryChanged);
+        Ok(saved)
+    }
+
+    /// Creates or updates a non-destructive time-range clip annotation on a video asset
+    /// (downloaded Bilibili/YouTube/Douyin/web bookmark video or standalone local `.video`),
+    /// optionally writing a bounded `<= 480px` keyframe JPEG to `<media>/ClipThumbnails/`.
+    pub fn upsert_video_clip_annotation(
+        &self,
+        asset_id: Uuid,
+        input: VideoClipAnnotationInput,
+        thumbnail_bytes: Option<&[u8]>,
+    ) -> CoreResult<AssetRecord> {
+        if !input.start_seconds.is_finite() || input.start_seconds < 0.0 {
+            return Err(CoreError::InvalidPayload(
+                "片段开始时间必须是有效的非负秒数。".to_string(),
+            ));
+        }
+        if !input.end_seconds.is_finite() || input.end_seconds < 0.0 {
+            return Err(CoreError::InvalidPayload(
+                "片段结束时间必须是有效的非负秒数。".to_string(),
+            ));
+        }
+        if input.end_seconds < input.start_seconds {
+            return Err(CoreError::InvalidPayload(
+                "片段结束时间不能早于开始时间。".to_string(),
+            ));
+        }
+
+        let start_seconds = (input.start_seconds * 1000.0).round() / 1000.0;
+        let end_seconds = (input.end_seconds * 1000.0).round() / 1000.0;
+
+        let clean_title: Option<String> = input
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(160).collect());
+        let clean_note: String = input.note.trim().chars().take(4_000).collect();
+
+        if end_seconds <= start_seconds && clean_title.is_none() && clean_note.is_empty() {
+            return Err(CoreError::InvalidPayload(
+                "请设置有效的片段时长或输入标注内容。".to_string(),
+            ));
+        }
+
+        let clean_color: Option<String> = match input.color_hex.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(raw) => {
+                let normalized = raw.strip_prefix('#').unwrap_or(raw);
+                if normalized.len() != 6 || !normalized.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(CoreError::InvalidPayload(
+                        "标注色值格式无效，应为 #RRGGBB。".to_string(),
+                    ));
+                }
+                Some(format!("#{}", normalized.to_ascii_uppercase()))
+            }
+        };
+
+        let clip_uuid = match input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Uuid::parse_str(raw)
+                .map_err(|_| CoreError::InvalidPayload("片段标注 ID 格式无效。".to_string()))?,
+            None => Uuid::new_v4(),
+        };
+        let canonical_clip_id = format_swift_uuid(&clip_uuid);
+
+        if self.db.asset(asset_id)?.is_none() {
+            return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
+        }
+
+        let mut wrote_thumbnail = false;
+        if let Some(bytes) = thumbnail_bytes.filter(|b| !b.is_empty()) {
+            const MAX_CLIP_THUMB_BYTES: usize = 4 * 1024 * 1024;
+            if bytes.len() > MAX_CLIP_THUMB_BYTES {
+                return Err(CoreError::InvalidPayload(
+                    "片段缩略图体积过大（上限 4 MB）。".to_string(),
+                ));
+            }
+            let decoded = image::load_from_memory(bytes)
+                .map_err(|_| CoreError::InvalidPayload("无法解析片段关键帧缩略图。".to_string()))?;
+            self.media
+                .write_clip_thumbnail(asset_id, clip_uuid, &decoded)?;
+            wrote_thumbnail = true;
+        } else if input.remove_thumbnail {
+            let _ = self.media.remove_clip_thumbnail(asset_id, clip_uuid);
+        }
+
+        let Some(mut latest) = self.db.asset(asset_id)? else {
+            return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
+        };
+        let now = Utc::now();
+        let mut rich = latest.rich_metadata.clone().unwrap_or_default();
+
+        if let Some(existing) = rich
+            .video_clip_annotations
+            .iter_mut()
+            .find(|c| c.id.eq_ignore_ascii_case(&canonical_clip_id))
+        {
+            existing.id = canonical_clip_id;
+            existing.start_seconds = start_seconds;
+            existing.end_seconds = end_seconds;
+            existing.title = clean_title;
+            existing.note = clean_note;
+            existing.color_hex = clean_color;
+            existing.has_thumbnail = if wrote_thumbnail {
+                true
+            } else if input.remove_thumbnail {
+                false
+            } else {
+                existing.has_thumbnail
+                    && self.media.clip_thumbnail_url(asset_id, clip_uuid).is_some()
+            };
+            existing.updated_at = now;
+        } else {
+            let has_thumbnail = wrote_thumbnail
+                || (!input.remove_thumbnail
+                    && self.media.clip_thumbnail_url(asset_id, clip_uuid).is_some());
+            rich.video_clip_annotations.push(VideoClipAnnotation {
+                id: canonical_clip_id,
+                start_seconds,
+                end_seconds,
+                title: clean_title,
+                note: clean_note,
+                color_hex: clean_color,
+                has_thumbnail,
+                created_at: now,
+                updated_at: now,
+            });
+        }
+
+        rich.video_clip_annotations.sort_by(|a, b| {
+            a.start_seconds
+                .total_cmp(&b.start_seconds)
+                .then_with(|| a.end_seconds.total_cmp(&b.end_seconds))
+                .then_with(|| a.created_at.cmp(&b.created_at))
+        });
+
+        latest.rich_metadata = Some(rich);
+        let saved = self.db.save_asset_locally(&latest, true)?;
+        self.emit(EngineEvent::AssetEnriched(saved.id));
+        self.emit(EngineEvent::LibraryChanged);
+        Ok(saved)
+    }
+
+    /// Removes a video clip annotation and deletes its cached keyframe thumbnail from disk.
+    pub fn delete_video_clip_annotation(
+        &self,
+        asset_id: Uuid,
+        clip_id: Uuid,
+    ) -> CoreResult<AssetRecord> {
+        let Some(mut latest) = self.db.asset(asset_id)? else {
+            return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
+        };
+        let canonical_clip_id = format_swift_uuid(&clip_id);
+        let _ = self.media.remove_clip_thumbnail(asset_id, clip_id);
+
+        if let Some(ref mut rich) = latest.rich_metadata {
+            let before = rich.video_clip_annotations.len();
+            rich.video_clip_annotations
+                .retain(|c| !c.id.eq_ignore_ascii_case(&canonical_clip_id));
+            if rich.video_clip_annotations.len() == before {
+                return Ok(latest);
+            }
+        } else {
+            return Ok(latest);
+        }
+
+        let saved = self.db.save_asset_locally(&latest, true)?;
         self.emit(EngineEvent::AssetEnriched(saved.id));
         self.emit(EngineEvent::LibraryChanged);
         Ok(saved)
@@ -2861,6 +3669,10 @@ impl LiveCharkleEngine {
             .or_else(|| self.media.thumbnail_url(asset_id, ThumbnailTier::Grid520))
     }
 
+    pub fn cached_clip_thumbnail_path(&self, asset_id: Uuid, clip_id: Uuid) -> Option<PathBuf> {
+        self.media.clip_thumbnail_url(asset_id, clip_id)
+    }
+
     pub fn cached_original_path(&self, asset: &AssetRecord) -> Option<PathBuf> {
         self.media.cached_original(asset)
     }
@@ -2940,8 +3752,200 @@ impl LiveCharkleEngine {
     }
 
     pub fn evict_cache_now(&self) -> CoreResult<CacheStats> {
-        self.media
-            .cache_stats_and_evict(&self.db, true, &HashSet::new(), None)
+        let before = self.cache_stats()?;
+        let _ = self
+            .media
+            .cache_stats_and_evict(&self.db, true, &HashSet::new(), Some(0))?;
+        let after = self.cache_stats()?;
+        if after.original_cache_bytes != before.original_cache_bytes
+            || after.downloaded_video_count != before.downloaded_video_count
+            || after.cached_original_count != before.cached_original_count
+        {
+            self.emit(EngineEvent::LibraryChanged);
+        }
+        Ok(after)
+    }
+
+    /// Lists all active `WebBookmark` assets currently storing a locally downloaded video file,
+    /// sorted largest-first so Settings can display exact space usage and per-video release controls.
+    pub fn list_downloaded_video_cache(&self) -> CoreResult<Vec<DownloadedVideoCacheItem>> {
+        let protected = self.db.protected_asset_ids()?;
+        let mut items = Vec::new();
+        for entry in self.media.original_entries() {
+            let Some(asset) = self.db.asset(entry.id)? else {
+                continue;
+            };
+            if asset.is_trashed
+                || asset.media_kind != MediaKind::WebBookmark
+                || !asset.has_attached_video_file()
+            {
+                continue;
+            }
+            let platform_label = asset
+                .rich_metadata
+                .as_ref()
+                .and_then(|r| r.social_post.as_ref())
+                .map(|p| p.platform.display_name().to_string())
+                .or_else(|| {
+                    asset
+                        .rich_metadata
+                        .as_ref()
+                        .and_then(|r| r.web_page.as_ref())
+                        .and_then(|w| w.site_name.clone())
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| asset.source_domain.clone())
+                .unwrap_or_else(|| "网页视频".to_string());
+            let clip_count = asset
+                .rich_metadata
+                .as_ref()
+                .map(|r| r.video_clip_annotations.len())
+                .unwrap_or(0);
+            items.push(DownloadedVideoCacheItem {
+                asset_id: asset.id,
+                title: asset.title,
+                platform_label,
+                file_name: asset.file_name,
+                file_size_bytes: entry.bytes.max(0),
+                duration_seconds: asset.duration_seconds,
+                pinned_offline: protected.contains(&asset.id),
+                clip_count,
+                source_url: asset.source_url,
+            });
+        }
+        items.sort_by(|a, b| {
+            b.file_size_bytes
+                .cmp(&a.file_size_bytes)
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        Ok(items)
+    }
+
+    /// Releases a single bookmark asset's locally downloaded video file back to a lightweight
+    /// zero-download online bookmark stub while preserving cover, notes, tags, rating, and clips.
+    pub fn release_bookmark_local_video(
+        &self,
+        asset_id: Uuid,
+        allow_pinned: bool,
+    ) -> CoreResult<(AssetRecord, i64)> {
+        let Some(mut asset) = self.db.asset(asset_id)? else {
+            return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
+        };
+        if asset.media_kind != MediaKind::WebBookmark || !asset.has_attached_video_file() {
+            return Err(CoreError::InvalidOperation(
+                "当前素材不是可释放的已下载视频书签。".to_string(),
+            ));
+        }
+        if !allow_pinned {
+            let protected = self.db.protected_asset_ids()?;
+            if protected.contains(&asset.id) {
+                return Err(CoreError::InvalidOperation(
+                    "该视频已设为「始终保留在本地」，取消固定后即可释放空间。".to_string(),
+                ));
+            }
+        }
+
+        let freed_bytes = self
+            .media
+            .revert_bookmark_video_original_to_stub(&mut asset)?;
+
+        // Clear stale remote `.mp4` binding so cloud sync treats the asset as a lightweight
+        // bookmark stub again rather than re-downloading the video file.
+        asset.drive_file_id = None;
+        let asset_id_str = format_swift_uuid(&asset.id);
+        for profile in self.sync_config().backends {
+            if profile.is_primary {
+                continue;
+            }
+            let key = format!("backend.remoteAssets.{}", format_swift_uuid(&profile.id));
+            if let Ok(Some(mut map)) = self.db.state::<HashMap<String, String>>(&key) {
+                if map.remove(&asset_id_str).is_some() {
+                    let _ = self.db.set_state(&key, Some(&map));
+                }
+            }
+        }
+
+        let saved = self.db.save_asset_locally(&asset, true)?;
+        self.invalidate_dedup_fingerprint(saved.id);
+        self.emit(EngineEvent::AssetEnriched(saved.id));
+        self.emit(EngineEvent::LibraryChanged);
+        Ok((saved, freed_bytes))
+    }
+
+    /// Releases locally downloaded video files across a set of bookmark assets.
+    pub fn release_bookmark_local_videos(
+        &self,
+        asset_ids: &[Uuid],
+        allow_pinned: bool,
+    ) -> CoreResult<ReleaseLocalVideoReport> {
+        let protected = self.db.protected_asset_ids()?;
+        let mut seen = HashSet::new();
+        let mut released_asset_ids = Vec::new();
+        let mut freed_bytes: i64 = 0;
+        let mut skipped_pinned_count = 0usize;
+        let mut skipped_unsupported_count = 0usize;
+        let mut last_error: Option<CoreError> = None;
+
+        for &asset_id in asset_ids {
+            if !seen.insert(asset_id) {
+                continue;
+            }
+            let Some(asset) = self.db.asset(asset_id)? else {
+                skipped_unsupported_count += 1;
+                continue;
+            };
+            if asset.media_kind != MediaKind::WebBookmark || !asset.has_attached_video_file() {
+                skipped_unsupported_count += 1;
+                continue;
+            }
+            if !allow_pinned && protected.contains(&asset_id) {
+                skipped_pinned_count += 1;
+                continue;
+            }
+            match self.release_bookmark_local_video(asset_id, allow_pinned) {
+                Ok((saved, freed)) => {
+                    released_asset_ids.push(format_swift_uuid(&saved.id));
+                    freed_bytes += freed.max(0);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        asset_id = %asset_id,
+                        error = %err,
+                        "Failed to release local video cache for bookmark asset"
+                    );
+                    last_error = Some(err);
+                }
+            }
+        }
+
+        if released_asset_ids.is_empty() && asset_ids.len() == 1 {
+            if let Some(err) = last_error {
+                return Err(err);
+            }
+        }
+
+        let cache_stats = self.cache_stats()?;
+        Ok(ReleaseLocalVideoReport {
+            released_asset_ids,
+            freed_bytes,
+            skipped_pinned_count,
+            skipped_unsupported_count,
+            cache_stats,
+        })
+    }
+
+    /// One-click reclamation of all downloaded video bookmark caches (skipping pinned items unless
+    /// `include_pinned` is explicitly `true`).
+    pub fn release_all_downloaded_video_cache(
+        &self,
+        include_pinned: bool,
+    ) -> CoreResult<ReleaseLocalVideoReport> {
+        let ids: Vec<Uuid> = self
+            .list_downloaded_video_cache()?
+            .into_iter()
+            .map(|item| item.asset_id)
+            .collect();
+        self.release_bookmark_local_videos(&ids, include_pinned)
     }
 
     pub async fn seed_sample_library_if_empty(&self) -> CoreResult<bool> {
@@ -3166,6 +4170,9 @@ impl LiveCharkleEngine {
         {
             return pwd;
         }
+        if backend_id != SyncBackendProfile::LEGACY_PRIMARY_ID {
+            return String::new();
+        }
         self.vault
             .get_secret(WEBDAV_PASSWORD_VAULT_KEY)
             .await
@@ -3307,6 +4314,7 @@ impl LiveCharkleEngine {
         profile: &SyncBackendProfile,
         base_config: &DriveSyncConfig,
         defer_op_pruning: bool,
+        defer_projection_clearing: bool,
         progress_prefix: Option<String>,
     ) -> CoreResult<SyncReport> {
         let single_config = profile.to_single_backend_config(base_config);
@@ -3322,6 +4330,7 @@ impl LiveCharkleEngine {
                     backend_id: Some(profile.id),
                     is_primary_backend: profile.is_primary,
                     defer_op_pruning,
+                    defer_projection_clearing,
                     progress_prefix,
                 },
             )
@@ -3347,6 +4356,7 @@ impl LiveCharkleEngine {
             .run_single_backend_sync(
                 &profile,
                 &config,
+                multi_count > 1,
                 multi_count > 1,
                 Some(format!("[{}]", profile.display_name())),
             )
@@ -3424,6 +4434,37 @@ impl LiveCharkleEngine {
         }
 
         let is_multi = enabled.len() > 1;
+        // In multi-backend mode, snapshot dirty projection versions before syncing so primary
+        // backend does not clear shared markers before secondary backends upload the same updates.
+        let initial_boards_dirty: std::collections::BTreeMap<String, String> = if is_multi {
+            self.db
+                .state("projection.boards")
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let initial_thumbs_dirty: std::collections::BTreeMap<String, String> =
+            if is_multi && config.sync_thumbnails {
+                self.db
+                    .state("projection.thumbnails")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            } else {
+                std::collections::BTreeMap::new()
+            };
+        let initial_embeddings_dirty: std::collections::BTreeMap<String, String> =
+            if is_multi && config.sync_embeddings {
+                self.db
+                    .state("projection.embeddings")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            } else {
+                std::collections::BTreeMap::new()
+            };
         let mut statuses = self.merged_backend_statuses(&config, &[]);
         let mut aggregated = SyncReport::default();
         let mut discovered_id_set = HashSet::new();
@@ -3463,7 +4504,7 @@ impl LiveCharkleEngine {
             }
 
             match self
-                .run_single_backend_sync(profile, &config, is_multi, prefix)
+                .run_single_backend_sync(profile, &config, is_multi, is_multi, prefix)
                 .await
             {
                 Ok(report) => {
@@ -3522,7 +4563,7 @@ impl LiveCharkleEngine {
             }
         }
 
-        // In multi-backend mode, prune `sync_ops` only through the minimum op cursor safely uploaded by ALL enabled backends.
+        // In multi-backend mode, prune `sync_ops` and clear shared dirty projections ONLY once ALL enabled backends succeed.
         if is_multi && succeeded_count == enabled.len() {
             let mut cursors = Vec::with_capacity(enabled.len());
             for profile in &enabled {
@@ -3534,6 +4575,18 @@ impl LiveCharkleEngine {
                 if safe_min > 0 {
                     let _ = self.db.acknowledge_ops(safe_min);
                 }
+            }
+            if !initial_boards_dirty.is_empty() {
+                let pairs: Vec<(String, String)> = initial_boards_dirty.into_iter().collect();
+                let _ = self.db.clear_projections("boards", &pairs);
+            }
+            if !initial_thumbs_dirty.is_empty() {
+                let pairs: Vec<(String, String)> = initial_thumbs_dirty.into_iter().collect();
+                let _ = self.db.clear_projections("thumbnails", &pairs);
+            }
+            if !initial_embeddings_dirty.is_empty() {
+                let pairs: Vec<(String, String)> = initial_embeddings_dirty.into_iter().collect();
+                let _ = self.db.clear_projections("embeddings", &pairs);
             }
         }
 
@@ -3974,14 +5027,295 @@ impl LiveCharkleEngine {
     // On-Demand Link Media & Video Extraction (Single & Multi-Select Batch)
     // =========================================================================
 
-    /// Extracts a single photo/GIF/video attachment from a social post, YouTube/Bilibili video
-    /// bookmark, or rich webpage bookmark into an independent first-class library asset.
+    /// Binds a downloaded local video file directly onto an existing website / social bookmark
+    /// asset instead of re-importing a separate standalone video asset.
+    ///
+    /// Preserves the asset's UUID, folder, tags, notes, `source_url`, `rich_metadata`, and cover
+    /// thumbnail while replacing the `.md`/`.url` stub original on disk with the downloaded video
+    /// and clearing stale remote stub bindings so the real video uploads on the next sync.
+    pub async fn attach_video_file_to_bookmark(
+        &self,
+        asset_id: Uuid,
+        video_path: &Path,
+        fallback_source_url: Option<&str>,
+    ) -> CoreResult<AssetRecord> {
+        self.attach_video_file_to_bookmark_with_options(
+            asset_id,
+            video_path,
+            fallback_source_url,
+            None,
+        )
+        .await
+    }
+
+    /// Binds a downloaded local video file directly onto an existing website / social bookmark
+    /// asset with optional offline pinning (`pin_offline: Some(true)` marks as permanent offline;
+    /// `None` / `Some(false)` stores as reclaimable temporary local cache by default).
+    pub async fn attach_video_file_to_bookmark_with_options(
+        &self,
+        asset_id: Uuid,
+        video_path: &Path,
+        fallback_source_url: Option<&str>,
+        pin_offline: Option<bool>,
+    ) -> CoreResult<AssetRecord> {
+        if !video_path.is_file() {
+            return Err(CoreError::Media(format!(
+                "视频文件不存在，无法绑定到来源素材：{}",
+                video_path.display()
+            )));
+        }
+        let Some(mut asset) = self.db.asset(asset_id)? else {
+            return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
+        };
+
+        let digests = MediaPipeline::digests(video_path)?;
+        let raw_ext = video_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let safe_ext = if matches!(
+            raw_ext.as_str(),
+            "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi"
+        ) {
+            raw_ext
+        } else {
+            "mp4".to_string()
+        };
+
+        let stem_src = if !asset.title.trim().is_empty() {
+            asset.title.trim().to_string()
+        } else {
+            Path::new(&asset.file_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("video")
+                .to_string()
+        };
+        let clean_stem = MediaPipeline::clean_name(&stem_src);
+        let new_file_name = format!("{clean_stem}.{safe_ext}");
+        let new_mime = MediaPipeline::mime_type(&new_file_name).to_string();
+
+        let content_changed = asset.content_hash != digests.sha256
+            || !asset.has_attached_video_file()
+            || !asset.file_name.eq_ignore_ascii_case(&new_file_name);
+
+        asset.file_name = new_file_name;
+        asset.mime_type = new_mime;
+        asset.content_hash = digests.sha256;
+        asset.file_size_bytes = digests.bytes;
+        asset.is_local_original_cached = true;
+        if let Some(pin) = pin_offline {
+            asset.pinned_offline = pin;
+        }
+
+        if asset.source_url.is_none() {
+            if let Some(raw) = fallback_source_url.map(str::trim).filter(|s| !s.is_empty()) {
+                asset.source_url = Some(raw.to_string());
+                if asset.source_domain.is_none() {
+                    asset.source_domain = Url::parse(raw)
+                        .ok()
+                        .and_then(|u| u.host_str().map(String::from));
+                }
+            }
+        }
+
+        // Update file_name first so `install_original` targets `originals/<UUID>.<video_ext>`
+        // and automatically removes the superseded `.md` / `.url` stub file.
+        let installed_path = self.media.install_original(video_path, &asset, false)?;
+
+        let mut rich = asset.rich_metadata.clone().unwrap_or_default();
+        if let Some(ref mut post) = rich.social_post {
+            post.has_video = true;
+            post.media_fetch_failed = false;
+            if asset.duration_seconds.is_none() {
+                asset.duration_seconds = post.video_duration_seconds.filter(|&d| d > 0.0);
+            }
+        } else if let Some(ref mut wp) = rich.web_page {
+            wp.has_video = true;
+            if asset.duration_seconds.is_none() {
+                asset.duration_seconds = wp.duration_seconds.filter(|&d| d > 0.0);
+            }
+        } else if rich.github_repo.is_none() {
+            rich.web_page = Some(WebPageRichMetadata {
+                site_name: asset.source_domain.clone(),
+                author_name: None,
+                published_at_text: None,
+                summary: (!asset.notes.trim().is_empty()).then(|| asset.notes.clone()),
+                attachments: Vec::new(),
+                has_video: true,
+                duration_seconds: asset.duration_seconds,
+                canonical_url: asset.source_url.clone(),
+            });
+        }
+        asset.rich_metadata = Some(rich);
+
+        // Preserve existing bookmark cover artwork; generate from video only when missing.
+        if self
+            .media
+            .thumbnail_url(asset.id, ThumbnailTier::Grid520)
+            .is_none()
+        {
+            if let Some(thumb) = self.media.try_shell_thumbnail(&installed_path, 1400).await {
+                let _ = self.media.write_custom_poster(&thumb, &mut asset);
+            }
+        }
+
+        // Reset stale remote stub bindings so the next sync uploads the downloaded video file
+        // instead of renaming the previous `.md` / `.url` placeholder on Drive/WebDAV.
+        if content_changed {
+            asset.drive_file_id = None;
+            let asset_id_str = format_swift_uuid(&asset.id);
+            for profile in self.sync_config().backends {
+                if profile.is_primary {
+                    continue;
+                }
+                let key = format!("backend.remoteAssets.{}", format_swift_uuid(&profile.id));
+                if let Ok(Some(mut map)) = self.db.state::<HashMap<String, String>>(&key) {
+                    if map.remove(&asset_id_str).is_some() {
+                        let _ = self.db.set_state(&key, Some(&map));
+                    }
+                }
+            }
+        }
+
+        let saved = self.db.save_asset_locally(&asset, true)?;
+        self.invalidate_dedup_fingerprint(saved.id);
+        self.emit(EngineEvent::AssetEnriched(saved.id));
+        self.emit(EngineEvent::LibraryChanged);
+        Ok(saved)
+    }
+
+    /// Returns the encrypted video platform session store backed by `SecretVault`.
+    pub fn video_auth_store(&self) -> VideoAuthVaultStore {
+        VideoAuthVaultStore::new(Arc::clone(&self.vault))
+    }
+
+    /// Probes available download resolutions, platform login status, and local high-res toolchain
+    /// readiness (`yt-dlp` + `FFmpeg`) for a video bookmark or webpage attachment.
+    pub async fn probe_video_download_options(
+        &self,
+        asset_id: Uuid,
+        attachment_url: Option<&str>,
+    ) -> CoreResult<VideoDownloadProbeResult> {
+        let Some(asset) = self.db.asset(asset_id)? else {
+            return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
+        };
+
+        let social_post = asset
+            .rich_metadata
+            .as_ref()
+            .and_then(|r| r.social_post.as_ref());
+        let web_page = asset
+            .rich_metadata
+            .as_ref()
+            .and_then(|r| r.web_page.as_ref());
+
+        let page_url = social_post
+            .map(|p| p.original_url.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                web_page
+                    .and_then(|w| w.canonical_url.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                asset
+                    .source_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| attachment_url.map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or("")
+            .to_string();
+
+        let direct_stream_url = attachment_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| Url::parse(s).ok())
+            .filter(VideoPlatformResolver::looks_like_direct_video_stream_url)
+            .or_else(|| {
+                social_post
+                    .and_then(|p| p.video_url.as_deref())
+                    .and_then(|s| Url::parse(s.trim()).ok())
+                    .filter(VideoPlatformResolver::looks_like_direct_video_stream_url)
+            });
+
+        let detected_platform = social_post
+            .and_then(|p| VideoAuthPlatform::from_social_platform(&p.platform))
+            .or_else(|| {
+                Url::parse(&page_url)
+                    .ok()
+                    .as_ref()
+                    .and_then(VideoAuthPlatform::detect_from_url)
+            });
+
+        let (account, cookies) = if let Some(plat) = detected_platform {
+            match self.video_auth_store().load_session(plat).await {
+                Ok(Some(sess)) => (Some(sess.status), sess.cookies),
+                _ => (
+                    Some(crate::media::VideoPlatformAccountStatus::signed_out(plat)),
+                    Vec::new(),
+                ),
+            }
+        } else {
+            (None, Vec::new())
+        };
+
+        let duration_hint = asset
+            .duration_seconds
+            .or_else(|| web_page.and_then(|w| w.duration_seconds));
+
+        Ok(VideoPlatformResolver::probe_video_download_options(
+            &page_url,
+            social_post,
+            direct_stream_url.as_ref(),
+            &asset.title,
+            duration_hint,
+            account,
+            &cookies,
+            &self.media.staging,
+        )
+        .await)
+    }
+
+    /// Downloads a photo/GIF/video attachment from a social post, YouTube/Bilibili/Douyin video
+    /// bookmark, or rich webpage bookmark.
+    ///
+    /// For videos belonging to a `WebBookmark` asset (when binding the primary video or when no
+    /// local video is attached yet), the downloaded video is combined directly onto the existing
+    /// source bookmark asset instead of re-importing a separate standalone video asset.
     pub async fn extract_link_media_attachment(
         &self,
         asset_id: Uuid,
         attachment_url: String,
         attachment_kind: SocialMediaAttachmentKind,
         attachment_index: Option<usize>,
+    ) -> CoreResult<AssetRecord> {
+        self.extract_link_media_attachment_with_options(
+            asset_id,
+            attachment_url,
+            attachment_kind,
+            attachment_index,
+            None,
+        )
+        .await
+    }
+
+    /// Downloads a link media attachment with optional high-resolution video quality preferences
+    /// and automatically injects any signed-in platform session cookies from `SecretVault`.
+    pub async fn extract_link_media_attachment_with_options(
+        &self,
+        asset_id: Uuid,
+        attachment_url: String,
+        attachment_kind: SocialMediaAttachmentKind,
+        attachment_index: Option<usize>,
+        video_preference: Option<VideoDownloadPreference>,
     ) -> CoreResult<AssetRecord> {
         let Some(parent) = self.db.asset(asset_id)? else {
             return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
@@ -4025,6 +5359,41 @@ impl LiveCharkleEngine {
                 }
             });
 
+        let auth_platform = social_platform
+            .as_ref()
+            .and_then(VideoAuthPlatform::from_social_platform)
+            .or_else(|| {
+                video_ref
+                    .as_ref()
+                    .and_then(|v| VideoAuthPlatform::from_social_platform(&v.platform()))
+            })
+            .or_else(|| {
+                parsed_parent_url
+                    .as_ref()
+                    .and_then(VideoAuthPlatform::detect_from_url)
+            })
+            .or_else(|| {
+                parsed_att_url
+                    .as_ref()
+                    .and_then(VideoAuthPlatform::detect_from_url)
+            });
+
+        let session_cookies = if attachment_kind == SocialMediaAttachmentKind::Video {
+            if let Some(plat) = auth_platform {
+                self.video_auth_store()
+                    .load_session(plat)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|s| s.cookies)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
         let base_title = {
             let clean = parent.title.trim();
             let stem = if clean.is_empty() {
@@ -4038,8 +5407,23 @@ impl LiveCharkleEngine {
             }
         };
 
-        let mut created_asset =
-            if let (SocialMediaAttachmentKind::Video, Some(vref)) = (attachment_kind, video_ref) {
+        // Combine downloaded videos directly onto the existing source website/bookmark asset
+        // rather than re-importing a disconnected duplicate video asset.
+        let bind_video_to_parent = parent.media_kind == MediaKind::WebBookmark
+            && attachment_kind == SocialMediaAttachmentKind::Video
+            && (!parent.has_local_video_original() || attachment_index.unwrap_or(0) == 0);
+
+        let prefer_quality_downloader = video_preference.as_ref().is_some_and(|p| {
+            p.format_selector
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || p.quality_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("ytdlp:"))
+        });
+
+        if bind_video_to_parent {
+            let staged_video_path = if let Some(vref) = video_ref {
                 let video_meta = parent
                     .rich_metadata
                     .as_ref()
@@ -4072,34 +5456,133 @@ impl LiveCharkleEngine {
                         video_id: None,
                         video_cid: None,
                     });
-                let dl_path = VideoPlatformResolver::download_video(
+                VideoPlatformResolver::download_video_with_options(
                     &video_meta,
                     &self.media.staging,
                     &base_title,
+                    video_preference.as_ref(),
+                    &session_cookies,
                 )
-                .await?;
-                let ingest_res = self
-                    .ingest(
-                        vec![CaptureInput::FilePath(dl_path.clone())],
-                        parent.folder_id,
-                        None,
+                .await?
+            } else if !prefer_quality_downloader {
+                if let Some((bytes, ext)) = SocialPostResolver::download_media_bytes_with_referer(
+                    &trimmed_url,
+                    SocialMediaAttachmentKind::Video,
+                    parent.source_url.as_deref(),
+                )
+                .await
+                {
+                    let tmp = self.media.staging.join(format!(
+                        "bind-video-{}.{}",
+                        Uuid::new_v4().simple(),
+                        if ext.is_empty() { "mp4" } else { ext.as_str() }
+                    ));
+                    std::fs::write(&tmp, &bytes)?;
+                    tmp
+                } else {
+                    let page_url = parent.source_url.as_deref().unwrap_or(&trimmed_url);
+                    VideoPlatformResolver::download_generic_web_video_with_options(
+                        page_url,
+                        parsed_att_url.as_ref(),
+                        &self.media.staging,
+                        &base_title,
+                        video_preference.as_ref(),
+                        &session_cookies,
                     )
-                    .await;
-                let _ = std::fs::remove_file(&dl_path);
-                let mut created = ingest_res?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| CoreError::Media("视频入库失败。".to_string()))?;
-                if let Some(dur) = parent.duration_seconds {
-                    if created.duration_seconds.is_none() {
-                        created.duration_seconds = Some(dur);
-                    }
+                    .await?
                 }
-                created
-            } else if matches!(
-                attachment_kind,
-                SocialMediaAttachmentKind::Video | SocialMediaAttachmentKind::Gif
-            ) {
+            } else {
+                let page_url = parent.source_url.as_deref().unwrap_or(&trimmed_url);
+                VideoPlatformResolver::download_generic_web_video_with_options(
+                    page_url,
+                    parsed_att_url.as_ref(),
+                    &self.media.staging,
+                    &base_title,
+                    video_preference.as_ref(),
+                    &session_cookies,
+                )
+                .await?
+            };
+
+            let pin_offline = video_preference.as_ref().and_then(|p| p.pin_offline);
+            let bind_res = self
+                .attach_video_file_to_bookmark_with_options(
+                    parent.id,
+                    &staged_video_path,
+                    Some(&trimmed_url),
+                    pin_offline,
+                )
+                .await;
+            let _ = std::fs::remove_file(&staged_video_path);
+            return bind_res;
+        }
+
+        let mut created_asset = if let (SocialMediaAttachmentKind::Video, Some(vref)) =
+            (attachment_kind, video_ref)
+        {
+            let video_meta = parent
+                .rich_metadata
+                .as_ref()
+                .and_then(|r| r.social_post.clone())
+                .filter(|p| p.platform.is_video_platform())
+                .unwrap_or_else(|| crate::models::core::SocialPostMetadata {
+                    platform: vref.platform(),
+                    author_name: parent.title.clone(),
+                    author_handle: String::new(),
+                    author_avatar_url: None,
+                    published_at_text: None,
+                    body_text: String::new(),
+                    quoted_author: None,
+                    quoted_text: None,
+                    article_title: Some(parent.title.clone()),
+                    media_urls: Vec::new(),
+                    media_thumbnail_urls: Vec::new(),
+                    attachments: Vec::new(),
+                    has_video: true,
+                    video_url: None,
+                    reply_count: None,
+                    repost_count: None,
+                    like_count: None,
+                    view_count: None,
+                    original_url: vref.canonical_url().to_string(),
+                    media_fetch_failed: false,
+                    video_duration_seconds: parent.duration_seconds,
+                    video_summary: None,
+                    video_outline: Vec::new(),
+                    video_id: None,
+                    video_cid: None,
+                });
+            let dl_path = VideoPlatformResolver::download_video_with_options(
+                &video_meta,
+                &self.media.staging,
+                &base_title,
+                video_preference.as_ref(),
+                &session_cookies,
+            )
+            .await?;
+            let ingest_res = self
+                .ingest(
+                    vec![CaptureInput::FilePath(dl_path.clone())],
+                    parent.folder_id,
+                    None,
+                )
+                .await;
+            let _ = std::fs::remove_file(&dl_path);
+            let mut created = ingest_res?
+                .into_iter()
+                .next()
+                .ok_or_else(|| CoreError::Media("视频入库失败。".to_string()))?;
+            if let Some(dur) = parent.duration_seconds {
+                if created.duration_seconds.is_none() {
+                    created.duration_seconds = Some(dur);
+                }
+            }
+            created
+        } else if matches!(
+            attachment_kind,
+            SocialMediaAttachmentKind::Video | SocialMediaAttachmentKind::Gif
+        ) {
+            if !prefer_quality_downloader {
                 if let Some((bytes, ext)) = SocialPostResolver::download_media_bytes_with_referer(
                     &trimmed_url,
                     attachment_kind,
@@ -4127,11 +5610,13 @@ impl LiveCharkleEngine {
                         .ok_or_else(|| CoreError::Media("媒体文件入库失败。".to_string()))?
                 } else if attachment_kind == SocialMediaAttachmentKind::Video {
                     let page_url = parent.source_url.as_deref().unwrap_or(&trimmed_url);
-                    let dl_path = VideoPlatformResolver::download_generic_web_video(
+                    let dl_path = VideoPlatformResolver::download_generic_web_video_with_options(
                         page_url,
                         parsed_att_url.as_ref(),
                         &self.media.staging,
                         &base_title,
+                        video_preference.as_ref(),
+                        &session_cookies,
                     )
                     .await?;
                     let ingest_res = self
@@ -4152,50 +5637,74 @@ impl LiveCharkleEngine {
                     ));
                 }
             } else {
-                let (bytes, ext) = SocialPostResolver::download_media_bytes_with_referer(
-                    &trimmed_url,
-                    SocialMediaAttachmentKind::Photo,
-                    parent.source_url.as_deref(),
+                let page_url = parent.source_url.as_deref().unwrap_or(&trimmed_url);
+                let dl_path = VideoPlatformResolver::download_generic_web_video_with_options(
+                    page_url,
+                    parsed_att_url.as_ref(),
+                    &self.media.staging,
+                    &base_title,
+                    video_preference.as_ref(),
+                    &session_cookies,
                 )
-                .await
-                .ok_or_else(|| {
-                    CoreError::Media("无法下载该图片附件，请检查网络连接后重试。".to_string())
-                })?;
-                let safe_ext = if ext.is_empty() { "jpg" } else { ext.as_str() };
-                let suggested = format!(
-                    "{}.{}",
-                    base_title
-                        .chars()
-                        .map(
-                            |c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' {
-                                c
-                            } else {
-                                '_'
-                            }
-                        )
-                        .take(64)
-                        .collect::<String>()
-                        .trim(),
-                    safe_ext
-                );
-                self.ingest(
-                    vec![CaptureInput::ImageData {
-                        data: bytes,
-                        suggested_name: if suggested.starts_with('.') {
-                            format!("extracted.{safe_ext}")
+                .await?;
+                let ingest_res = self
+                    .ingest(
+                        vec![CaptureInput::FilePath(dl_path.clone())],
+                        parent.folder_id,
+                        None,
+                    )
+                    .await;
+                let _ = std::fs::remove_file(&dl_path);
+                ingest_res?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| CoreError::Media("网页视频入库失败。".to_string()))?
+            }
+        } else {
+            let (bytes, ext) = SocialPostResolver::download_media_bytes_with_referer(
+                &trimmed_url,
+                SocialMediaAttachmentKind::Photo,
+                parent.source_url.as_deref(),
+            )
+            .await
+            .ok_or_else(|| {
+                CoreError::Media("无法下载该图片附件，请检查网络连接后重试。".to_string())
+            })?;
+            let safe_ext = if ext.is_empty() { "jpg" } else { ext.as_str() };
+            let suggested = format!(
+                "{}.{}",
+                base_title
+                    .chars()
+                    .map(
+                        |c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' {
+                            c
                         } else {
-                            suggested
-                        },
-                        source_url: parent.source_url.clone().or(Some(trimmed_url.clone())),
-                    }],
-                    parent.folder_id,
-                    None,
-                )
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| CoreError::Media("图片素材入库失败。".to_string()))?
-            };
+                            '_'
+                        }
+                    )
+                    .take(64)
+                    .collect::<String>()
+                    .trim(),
+                safe_ext
+            );
+            self.ingest(
+                vec![CaptureInput::ImageData {
+                    data: bytes,
+                    suggested_name: if suggested.starts_with('.') {
+                        format!("extracted.{safe_ext}")
+                    } else {
+                        suggested
+                    },
+                    source_url: parent.source_url.clone().or(Some(trimmed_url.clone())),
+                }],
+                parent.folder_id,
+                None,
+            )
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| CoreError::Media("图片素材入库失败。".to_string()))?
+        };
 
         created_asset.title = base_title;
         if created_asset.source_url.is_none() {
@@ -4223,8 +5732,9 @@ impl LiveCharkleEngine {
         Ok(saved)
     }
 
-    /// Batch-extracts all photos & videos from a multi-selected set of social, video, or webpage
-    /// bookmarks without aborting when an individual link fails.
+    /// Batch-processes media downloads across a multi-selected set of social, video, or webpage
+    /// bookmarks without aborting when an individual link fails. Already locally bound bookmark
+    /// videos are skipped cleanly without re-downloading or duplicating assets.
     pub async fn batch_extract_link_media(
         &self,
         asset_ids: &[Uuid],
@@ -4245,9 +5755,22 @@ impl LiveCharkleEngine {
                 report.skipped_count += 1;
                 continue;
             }
-            report.source_asset_count += 1;
+            let already_has_local_video = asset.media_kind == MediaKind::WebBookmark
+                && asset.has_local_video_original()
+                && self.media.cached_original(&asset).is_some();
+            let first_video_idx = attachments
+                .iter()
+                .position(|a| a.kind == SocialMediaAttachmentKind::Video);
             let multi = attachments.len() > 1;
+            let mut processed_any_for_asset = false;
             for (idx, att) in attachments.into_iter().enumerate() {
+                if already_has_local_video
+                    && att.kind == SocialMediaAttachmentKind::Video
+                    && first_video_idx == Some(idx)
+                {
+                    continue;
+                }
+                processed_any_for_asset = true;
                 match self
                     .extract_link_media_attachment(
                         asset_id,
@@ -4267,6 +5790,11 @@ impl LiveCharkleEngine {
                         report.failed_count += 1;
                     }
                 }
+            }
+            if processed_any_for_asset {
+                report.source_asset_count += 1;
+            } else {
+                report.skipped_count += 1;
             }
         }
 
@@ -5924,5 +7452,221 @@ mod tests {
             .unwrap();
         assert_eq!(perm_cleanup.removed_asset_count, 1);
         assert!(engine.fetch_asset(doc_remove[0]).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn secondary_webdav_password_never_falls_back_to_primary_secret() {
+        let dir = tempdir().unwrap();
+        let engine = LiveCharkleEngine::open(dir.path()).unwrap();
+        engine
+            .vault
+            .set_secret(WEBDAV_PASSWORD_VAULT_KEY, "primary-secret-123")
+            .await
+            .unwrap();
+
+        let primary_pwd = engine
+            .read_backend_webdav_password(SyncBackendProfile::LEGACY_PRIMARY_ID)
+            .await;
+        assert_eq!(primary_pwd, "primary-secret-123");
+
+        let secondary_id = Uuid::new_v4();
+        assert!(!engine.has_backend_webdav_password(secondary_id).await);
+        let secondary_pwd = engine.read_backend_webdav_password(secondary_id).await;
+        assert!(
+            secondary_pwd.is_empty(),
+            "secondary WebDAV backend without its own secret must never read primary password"
+        );
+    }
+
+    #[tokio::test]
+    async fn jev_closed_set_enrichment_unlocks_without_vlm_skips_vlm_when_described_and_emits_hlc_ops(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Mock Jev server counting requests and returning high-confidence t_0 + borderline t_1
+        let jev_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jev_addr = jev_listener.local_addr().unwrap();
+        let jev_hits = Arc::new(AtomicUsize::new(0));
+        let jev_hits_bg = Arc::clone(&jev_hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = jev_listener.accept().await {
+                jev_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 32768];
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(120),
+                    stream.read(&mut buf),
+                )
+                .await;
+                let body = r#"{"model":"jev-latest","answers":{"t_0":{"type":"noul","noul":0.91},"t_1":{"type":"noul","noul":0.63}},"usage":{"input_tokens":1200,"output_tokens":32}}"#;
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(http.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        // 2. Mock VLM server to verify it is SKIPPED whenever ai_description is already present
+        let vlm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vlm_addr = vlm_listener.local_addr().unwrap();
+        let vlm_hits = Arc::new(AtomicUsize::new(0));
+        let vlm_hits_bg = Arc::clone(&vlm_hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = vlm_listener.accept().await {
+                vlm_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 16384];
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(120),
+                    stream.read(&mut buf),
+                )
+                .await;
+                let body = r#"{"choices":[{"message":{"content":"{\"description\":\"生成描述\",\"tags\":[\"VLM标签\"]}"}}]}"#;
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(http.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let engine = LiveCharkleEngine::open(dir.path()).unwrap();
+
+        // Seed 2 existing tagged assets so ClosedSetTagFunnel has >= 2 canonical tags
+        let seed_assets = engine
+            .ingest(
+                vec![
+                    CaptureInput::TextSnippet {
+                        title: "Seed A".to_string(),
+                        text: "film sample".to_string(),
+                        source_url: None,
+                    },
+                    CaptureInput::TextSnippet {
+                        title: "Seed B".to_string(),
+                        text: "warm palette".to_string(),
+                        source_url: None,
+                    },
+                ],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        engine
+            .update_assets(&AssetBatchPatch {
+                asset_ids: vec![seed_assets[0].id],
+                add_tags: vec!["胶片".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .update_assets(&AssetBatchPatch {
+                asset_ids: vec![seed_assets[1].id],
+                add_tags: vec!["暖色调".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Target asset already has an ai_description -> VLM MUST be skipped even when configured
+        let target = engine
+            .ingest(
+                vec![CaptureInput::TextSnippet {
+                    title: "Described Poster".to_string(),
+                    text: "already described".to_string(),
+                    source_url: None,
+                }],
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut described = engine.fetch_asset(target.id).unwrap().unwrap();
+        described.ai_description = Some("已有暖色胶片海报描述".to_string());
+        engine.db.save_asset_locally(&described, false).unwrap();
+
+        let usage = Arc::new(CloudAIUsageStore::in_memory());
+        let ts_cfg_suggest_only = TypeSafeExperimentalConfig {
+            enabled: true,
+            base_url: format!("http://127.0.0.1:{}", jev_addr.port()),
+            enable_closed_set_tagging: true,
+            auto_apply_high_confidence_tags: false,
+            high_confidence_tag_threshold: 0.82,
+            suggested_tag_threshold: 0.52,
+            ..Default::default()
+        };
+
+        // Case A: Pure-Jev unlock with VLM Disabled + auto_apply = false -> fills suggested_tags, leaves tags untouched
+        let disabled_ai = AIProviderConfig::default();
+        let res_a = engine
+            .enrich_assets_with_ai(
+                &[target.id],
+                &disabled_ai,
+                None,
+                &ts_cfg_suggest_only,
+                Some("ts-key".to_string()),
+                Arc::clone(&usage),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_a.len(), 1);
+        assert!(res_a[0].tags.is_empty());
+        assert_eq!(res_a[0].suggested_tags.len(), 2);
+        assert_eq!(jev_hits.load(Ordering::SeqCst), 1);
+
+        // Case B: VLM configured + asset already has ai_description + auto_apply = true
+        // -> skips slow VLM completely (0 VLM hits!), promotes confirmed tag into formal `tags` + emits HLC op
+        let ops_before = engine
+            .db
+            .pending_ops::<crate::models::sync::SyncOperation>(500)
+            .unwrap()
+            .len();
+        let vlm_ai = AIProviderConfig {
+            provider: CloudAIProviderKind::OpenAiCompatible,
+            base_url: format!("http://127.0.0.1:{}/v1", vlm_addr.port()),
+            chat_model: "mock-vlm".to_string(),
+            send_thumbnails_to_cloud: false,
+            ..Default::default()
+        };
+        let ts_cfg_auto_apply = TypeSafeExperimentalConfig {
+            auto_apply_high_confidence_tags: true,
+            ..ts_cfg_suggest_only
+        };
+        let res_b = engine
+            .enrich_assets_with_ai(
+                &[target.id],
+                &vlm_ai,
+                Some("vlm-key".to_string()),
+                &ts_cfg_auto_apply,
+                Some("ts-key".to_string()),
+                Arc::clone(&usage),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_b.len(), 1);
+        assert_eq!(
+            vlm_hits.load(Ordering::SeqCst),
+            0,
+            "Slow generative VLM MUST be skipped when asset already has ai_description"
+        );
+        assert_eq!(jev_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(res_b[0].tags.len(), 1);
+        assert_eq!(res_b[0].suggested_tags.len(), 1);
+        let ops_after = engine
+            .db
+            .pending_ops::<crate::models::sync::SyncOperation>(500)
+            .unwrap()
+            .len();
+        assert!(
+            ops_after > ops_before,
+            "Auto-applied Jev formal tags MUST emit HLC sync ops"
+        );
     }
 }

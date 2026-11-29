@@ -1,7 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDownload16Regular,
   ArrowSync16Regular,
   Camera16Regular,
+  Checkmark16Regular,
+  Cloud16Regular,
+  FolderOpen16Regular,
   ImageAdd20Regular,
   ImageMultiple16Regular,
   ImageOff20Regular,
@@ -10,6 +14,7 @@ import {
   VideoClip24Regular,
 } from '@fluentui/react-icons';
 import { getTransport, isTauriRuntime } from '../../api/transport';
+import { formatBytes } from '../../design-system';
 import {
   getEffectiveSocialAttachments,
   useCoordinatorStore,
@@ -18,35 +23,64 @@ import {
 import {
   formatSocialDisplayHandle,
   formatVideoDurationText,
+  hasPlayableBoundVideo,
   isVerticalSocialFeedPlatform,
   isVideoSocialPlatform,
   isZeroDownloadVideoBookmark,
   resolveSocialMediaUrl,
   type AssetRecord,
+  type QuickLookPreviewMode,
   type SocialMediaAttachment,
 } from '../../types/domain';
 import {
+  QuickLookBoundLocalVideoView,
   QuickLookStreamingVideoView,
   captureVideoElementFrameJpeg,
   type CapturedVideoFrame,
 } from './QuickLookStreamingVideoView';
+import { VideoClipAnnotationPanel } from './VideoClipAnnotationPanel';
+import { VideoDownloadModal } from '../video/VideoDownloadModal';
 
 export interface SocialPostViewerProps {
   asset: AssetRecord;
+  previewMode?: QuickLookPreviewMode;
 }
 
 const SocialAttachmentVideo: React.FC<{
   src?: string;
   poster?: string;
+  previewMode?: QuickLookPreviewMode;
   onError: () => void;
   videoElRef?: React.MutableRefObject<HTMLVideoElement | null>;
-}> = ({ src, poster, onError, videoElRef }) => {
+  onVideoElementChange?: (video: HTMLVideoElement | null) => void;
+}> = ({ src, poster, previewMode = 'fillLeft', onError, videoElRef, onVideoElementChange }) => {
+  const autoPlayVideo = useCoordinatorStore((s) => s.quickLookPreviewPrefs.autoPlayVideo);
   const localRef = useRef<HTMLVideoElement | null>(null);
+  const videoElRefHolder = useRef(videoElRef);
+  videoElRefHolder.current = videoElRef;
+  const onVideoElementChangeRef = useRef(onVideoElementChange);
+  onVideoElementChangeRef.current = onVideoElementChange;
+
+  const handleVideoRef = useCallback((node: HTMLVideoElement | null) => {
+    localRef.current = node;
+    if (videoElRefHolder.current) {
+      videoElRefHolder.current.current = node;
+    }
+    onVideoElementChangeRef.current?.(node);
+  }, []);
+
   useEffect(() => {
     const el = localRef.current;
+    if (el) {
+      onVideoElementChangeRef.current?.(el);
+    }
     return () => {
       if (el) {
-        el.pause();
+        try {
+          el.pause();
+        } catch {
+          // Ignore in jsdom
+        }
         el.removeAttribute('src');
         try {
           el.load();
@@ -54,22 +88,25 @@ const SocialAttachmentVideo: React.FC<{
           // Ignore in jsdom
         }
       }
+      onVideoElementChangeRef.current?.(null);
     };
   }, [src]);
 
   return (
     <video
-      ref={(node) => {
-        localRef.current = node;
-        if (videoElRef) videoElRef.current = node;
-      }}
+      ref={handleVideoRef}
       src={src}
       poster={poster}
       crossOrigin="anonymous"
       controls
+      preload="metadata"
+      autoPlay={autoPlayVideo}
       playsInline
       onError={onError}
-      className="w-full max-h-[340px] rounded-[12px] bg-black border border-[var(--border-hairline)]"
+      className={[
+        'w-full rounded-[var(--win-radius-card)] bg-black border border-[var(--border-hairline)]',
+        previewMode === 'cinema' ? 'max-h-[68vh]' : 'max-h-[54vh]',
+      ].join(' ')}
     />
   );
 };
@@ -89,22 +126,33 @@ const PLATFORM_META: Record<
   douyin: { name: '抖音', openLabel: '在抖音中打开', badgeBg: '#161823', noun: '作品' },
 };
 
-export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({ asset }) => {
+export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({
+  asset,
+  previewMode = 'fillLeft',
+}) => {
   const post = asset.richMetadata?.socialPost;
   const destination = useCoordinatorStore((s) => s.destination);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
   const extractSocialAttachment = useLibraryStore((s) => s.extractSocialAttachment);
   const extractAllSocialAttachments = useLibraryStore((s) => s.extractAllSocialAttachments);
+  const releaseBookmarkLocalVideos = useLibraryStore((s) => s.releaseBookmarkLocalVideos);
   const refreshRichAsset = useLibraryStore((s) => s.refreshRichAsset);
   const updateAssetCoverImage = useLibraryStore((s) => s.updateAssetCoverImage);
 
   const [extractingKey, setExtractingKey] = useState<string | null>(null);
+  const [releasingLocalVideo, setReleasingLocalVideo] = useState(false);
+  const [videoDownloadTarget, setVideoDownloadTarget] = useState<{
+    attachment: SocialMediaAttachment;
+    index: number;
+  } | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [capturingInlineCover, setCapturingInlineCover] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
   const [failedMediaKeys, setFailedMediaKeys] = useState<Record<string, boolean>>({});
   const [fallbackThumbKeys, setFallbackThumbKeys] = useState<Record<string, boolean>>({});
   const [localVideoFailedKeys, setLocalVideoFailedKeys] = useState<Record<string, boolean>>({});
+  const [boundVideoEl, setBoundVideoEl] = useState<HTMLVideoElement | null>(null);
+  const [inlineVideoEl, setInlineVideoEl] = useState<HTMLVideoElement | null>(null);
   const primaryVideoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
@@ -114,8 +162,9 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({ asset }) => 
     setLocalVideoFailedKeys({});
     setRetrying(false);
     setExtractingKey(null);
+    setReleasingLocalVideo(false);
+    setVideoDownloadTarget(null);
     setCapturingInlineCover(false);
-    primaryVideoRef.current = null;
   }, [asset.id]);
 
   const attachments = useMemo(() => getEffectiveSocialAttachments(post), [post]);
@@ -134,6 +183,7 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({ asset }) => 
   const isVerticalFeed = isVerticalSocialFeedPlatform(post.platform);
   const isVideoPlatform = isVideoSocialPlatform(post.platform);
   const useStreamingVideoViewer = isZeroDownloadVideoBookmark(post);
+  const hasBoundLocalVideo = hasPlayableBoundVideo(asset);
   const displayHandle = formatSocialDisplayHandle(post);
   const videoDurationText = formatVideoDurationText(
     post.videoDurationSeconds ?? asset.durationSeconds,
@@ -180,20 +230,63 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({ asset }) => 
       });
   };
 
+  const revealLocalVideo = () => {
+    void getTransport()
+      .revealInExplorer(asset.id)
+      .catch(() => {
+        pushToast({ message: '无法定位本地视频文件', tone: 'error' });
+      });
+  };
+
+  const handleReleaseLocalVideo = async () => {
+    if (releasingLocalVideo) return;
+    setReleasingLocalVideo(true);
+    try {
+      // Tear down any live HTML5 `<video>` element first so Windows releases the file handle cleanly.
+      const activeEl = boundVideoEl ?? inlineVideoEl ?? primaryVideoRef.current;
+      if (activeEl) {
+        activeEl.pause();
+        activeEl.removeAttribute('src');
+        try {
+          activeEl.load();
+        } catch {
+          // Ignore in jsdom
+        }
+      }
+      setBoundVideoEl(null);
+      setInlineVideoEl(null);
+      await releaseBookmarkLocalVideos([asset.id], destination, { allowPinned: true });
+    } finally {
+      setReleasingLocalVideo(false);
+    }
+  };
+
   const handleExtractOne = async (att: SocialMediaAttachment, idx: number) => {
     const key = `${att.id}-${idx}`;
     setExtractingKey(key);
     try {
       const created = await extractSocialAttachment(asset, att, idx, destination);
       if (created) {
-        pushToast({
-          message: `已提取「${created.title}」并保留${platform.noun}来源`,
-          tone: 'success',
-        });
+        if (created.id === asset.id) {
+          setLocalVideoFailedKeys((prev) => ({
+            ...prev,
+            'video-bookmark-0': false,
+            [key]: false,
+          }));
+          pushToast({
+            message: `已下载视频并与当前${platform.noun}合并保存`,
+            tone: 'success',
+          });
+        } else {
+          pushToast({
+            message: `已提取「${created.title}」并保留${platform.noun}来源`,
+            tone: 'success',
+          });
+        }
       }
     } catch (err) {
       pushToast({
-        message: `提取${platform.noun}媒体失败：${err instanceof Error ? err.message : String(err)}`,
+        message: `下载${platform.noun}媒体失败：${err instanceof Error ? err.message : String(err)}`,
         tone: 'error',
       });
     } finally {
@@ -258,17 +351,42 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({ asset }) => 
     }
   };
 
+  const isCinema = previewMode === 'cinema';
+  const hasInlineVideoAttachment =
+    !useStreamingVideoViewer && attachments.some((a) => a.kind === 'video');
+  const containerMaxWidthClass = useStreamingVideoViewer
+    ? isCinema
+      ? 'max-w-none'
+      : 'max-w-[1440px]'
+    : hasInlineVideoAttachment
+      ? isCinema
+        ? 'max-w-[1440px]'
+        : 'max-w-[1200px]'
+      : isCinema
+        ? 'max-w-[1160px]'
+        : 'max-w-[960px]';
+
   return (
     <div
       data-testid="quicklook-social-viewer"
+      data-preview-mode={previewMode}
       onClick={(e) => e.stopPropagation()}
       className={[
-        'w-full max-h-[82vh] mx-auto rounded-[var(--win-radius-dialog)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-flyout)] shadow-[0_24px_60px_rgba(0,0,0,0.42)] flex flex-col overflow-hidden',
-        useStreamingVideoViewer ? 'max-w-[760px]' : 'max-w-[680px]',
+        'w-full max-h-full mx-auto rounded-[var(--win-radius-dialog)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-flyout)] shadow-[0_24px_60px_rgba(0,0,0,0.42)] flex flex-col overflow-hidden',
+        containerMaxWidthClass,
       ].join(' ')}
     >
-      <div className="flex-1 min-h-0 overflow-y-auto charkle-scroll p-6 flex flex-col gap-4">
-        {/* Author Header (1:1 macOS QuickLookSocialPostCard) */}
+      <div
+        className={[
+          'flex-1 min-h-0 overflow-y-auto charkle-scroll flex flex-col',
+          useStreamingVideoViewer
+            ? isCinema
+              ? 'p-3.5 gap-2.5'
+              : 'p-4 gap-3'
+            : 'p-5 gap-4',
+        ].join(' ')}
+      >
+        {/* Author Header (compact inline title in Cinema video mode to maximize video height) */}
         <div className="flex items-center gap-3">
           {avatarSrc && !avatarFailed ? (
             <img
@@ -276,12 +394,20 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({ asset }) => 
               alt={post.authorName}
               referrerPolicy="no-referrer"
               onError={() => setAvatarFailed(true)}
-              className="h-10 w-10 rounded-full object-cover bg-[var(--bg-subtle)] shrink-0"
+              className={[
+                'rounded-full object-cover bg-[var(--bg-subtle)] shrink-0',
+                useStreamingVideoViewer && isCinema ? 'h-8 w-8' : 'h-9 w-9',
+              ].join(' ')}
             />
           ) : (
             <div
               style={{ backgroundColor: platform.badgeBg }}
-              className="h-10 w-10 rounded-full text-white flex items-center justify-center font-bold text-[15px] shrink-0"
+              className={[
+                'rounded-full text-white flex items-center justify-center font-bold shrink-0',
+                useStreamingVideoViewer && isCinema
+                  ? 'h-8 w-8 text-[13px]'
+                  : 'h-9 w-9 text-[14px]',
+              ].join(' ')}
             >
               {(post.authorName || post.authorHandle.replace(/^@+/, '') || 'X')
                 .slice(0, 1)
@@ -290,23 +416,37 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({ asset }) => 
           )}
 
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span className="text-[14.5px] font-bold text-[var(--text-primary)] truncate">
-                {post.authorName}
-              </span>
-              {displayHandle && (
-                <span className="text-[12.5px] text-[var(--text-secondary)] truncate">
-                  {displayHandle}
+            {useStreamingVideoViewer && isCinema && post.articleTitle ? (
+              <div className="flex items-baseline gap-2.5 min-w-0">
+                <h3 className="text-[15.5px] font-bold text-[var(--text-primary)] truncate select-text charkle-heading">
+                  {post.articleTitle}
+                </h3>
+                <span className="text-[12px] text-[var(--text-secondary)] truncate shrink-0 max-w-[32%]">
+                  {post.authorName}
+                  {displayHandle ? ` · ${displayHandle}` : ''}
                 </span>
-              )}
-            </div>
-            {(post.publishedAtText || (videoDurationText && !useStreamingVideoViewer)) && (
-              <div className="flex items-center gap-2 text-[11.5px] text-[var(--text-tertiary)] truncate">
-                {post.publishedAtText && <span className="truncate">{post.publishedAtText}</span>}
-                {videoDurationText && !useStreamingVideoViewer && (
-                  <span className="shrink-0 charkle-mono charkle-tabular">{videoDurationText}</span>
-                )}
               </div>
+            ) : (
+              <>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-[14px] font-bold text-[var(--text-primary)] truncate">
+                    {post.authorName}
+                  </span>
+                  {displayHandle && (
+                    <span className="text-[12px] text-[var(--text-secondary)] truncate">
+                      {displayHandle}
+                    </span>
+                  )}
+                </div>
+                {(post.publishedAtText || (videoDurationText && !useStreamingVideoViewer)) && (
+                  <div className="flex items-center gap-2 text-[11.5px] text-[var(--text-tertiary)] truncate">
+                    {post.publishedAtText && <span className="truncate">{post.publishedAtText}</span>}
+                    {videoDurationText && !useStreamingVideoViewer && (
+                      <span className="shrink-0 charkle-mono charkle-tabular">{videoDurationText}</span>
+                    )}
+                  </div>
+                )}
+              </>
             )}
           </div>
 
@@ -319,59 +459,148 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({ asset }) => 
         </div>
 
         {/* Article / Note / Video Headline */}
-        {post.articleTitle && (
-          <h3 className="text-[17px] font-bold text-[var(--text-primary)] select-text charkle-heading">
+        {post.articleTitle && !(useStreamingVideoViewer && isCinema) && (
+          <h3 className="text-[16.5px] font-bold text-[var(--text-primary)] select-text charkle-heading">
             {post.articleTitle}
           </h3>
         )}
 
-        {/* Zero-Download Inline Streaming Player & Explicit On-Demand Save (YouTube / Bilibili / Douyin Video) */}
+        {/* Bound Local Video OR Zero-Download Inline Streaming Player (YouTube / Bilibili / Douyin Video) */}
         {useStreamingVideoViewer && (
           <div
             data-testid="video-bookmark-stage"
             className="flex flex-col gap-3"
           >
-            <QuickLookStreamingVideoView
-              assetId={asset.id}
-              playbackKey={`${asset.id}:${post.originalURL}`}
-              coverSrc={videoCoverSrc}
-              coverAlt={post.articleTitle ?? asset.title}
-              durationText={videoDurationText}
-              watchUrl={post.originalURL}
-              openActionLabel={platform.openLabel}
-              onOpenExternal={openOriginalPost}
-              onSetCoverFrame={handleApplyCapturedCover}
-            />
+            {hasBoundLocalVideo && !localVideoFailedKeys['video-bookmark-0'] ? (
+              <>
+                <QuickLookBoundLocalVideoView
+                  src={getTransport().originalUrl(asset.id)}
+                  poster={videoCoverSrc}
+                  testId="bound-local-video-player"
+                  previewMode={previewMode}
+                  onError={() =>
+                    setLocalVideoFailedKeys((prev) => ({ ...prev, 'video-bookmark-0': true }))
+                  }
+                  onSetCoverFrame={handleApplyCapturedCover}
+                  onVideoElementChange={setBoundVideoEl}
+                />
 
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <span className="text-[11.5px] text-[var(--text-secondary)]">
-                在线流式播放（不占用本地空间，可按需保存原视频）
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  data-testid="video-bookmark-save-asset"
-                  disabled={extractingKey !== null}
-                  onClick={() => void handleExtractOne(primaryStreamingVideoAttachment, 0)}
-                  className="charkle-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-text)] text-[12px] font-semibold disabled:opacity-50 cursor-pointer"
-                >
-                  <VideoClip16Regular className="w-3.5 h-3.5" />
-                  <span>
-                    {extractingKey === 'video-bookmark-0-0'
-                      ? '正在保存视频…'
-                      : '保存视频为独立素材'}
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span
+                    data-testid="video-bookmark-local-badge"
+                    className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--accent)]"
+                  >
+                    <Checkmark16Regular className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      已下载本地视频
+                      {asset.fileSizeBytes > 0 ? `（${formatBytes(asset.fileSizeBytes)}）` : ''}
+                      · {asset.pinnedOffline ? '已常驻本地' : '临时缓存'}，已与来源网站合并
+                    </span>
                   </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={openOriginalPost}
-                  className="charkle-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] text-[12px] font-medium cursor-pointer"
-                >
-                  <Open16Regular className="w-3.5 h-3.5" />
-                  <span>{platform.openLabel}</span>
-                </button>
-              </div>
-            </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      data-testid="video-bookmark-release-local"
+                      disabled={releasingLocalVideo}
+                      title="删除本地视频文件并释放磁盘空间，保留封面、笔记、标签与片段标注，可随时在线播放或重新下载"
+                      onClick={() => void handleReleaseLocalVideo()}
+                      className="charkle-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] text-[var(--text-primary)] text-[12px] font-medium disabled:opacity-55 cursor-pointer"
+                    >
+                      <Cloud16Regular className="w-3.5 h-3.5" />
+                      <span>{releasingLocalVideo ? '释放中…' : '释放本地空间'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="video-bookmark-redownload-quality"
+                      onClick={() =>
+                        setVideoDownloadTarget({
+                          attachment: primaryStreamingVideoAttachment,
+                          index: 0,
+                        })
+                      }
+                      className="charkle-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] text-[12px] font-medium cursor-pointer"
+                    >
+                      <ArrowDownload16Regular className="w-3.5 h-3.5" />
+                      <span>切换清晰度</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="video-bookmark-reveal-local"
+                      onClick={revealLocalVideo}
+                      className="charkle-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] text-[12px] font-medium cursor-pointer"
+                    >
+                      <FolderOpen16Regular className="w-3.5 h-3.5" />
+                      <span>在资源管理器中显示</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={openOriginalPost}
+                      className="charkle-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] text-[12px] font-medium cursor-pointer"
+                    >
+                      <Open16Regular className="w-3.5 h-3.5" />
+                      <span>{platform.openLabel}</span>
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <QuickLookStreamingVideoView
+                  assetId={asset.id}
+                  playbackKey={`${asset.id}:${post.originalURL}`}
+                  coverSrc={videoCoverSrc}
+                  coverAlt={post.articleTitle ?? asset.title}
+                  durationText={videoDurationText}
+                  watchUrl={post.originalURL}
+                  openActionLabel={platform.openLabel}
+                  previewMode={previewMode}
+                  onOpenExternal={openOriginalPost}
+                  onSetCoverFrame={handleApplyCapturedCover}
+                />
+
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[11.5px] text-[var(--text-secondary)]">
+                    在线流式播放（按需下载，默认作为临时缓存随时可释放空间）
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="video-bookmark-save-asset"
+                      disabled={extractingKey !== null}
+                      onClick={() =>
+                        setVideoDownloadTarget({
+                          attachment: primaryStreamingVideoAttachment,
+                          index: 0,
+                        })
+                      }
+                      className="charkle-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-text)] text-[12px] font-semibold disabled:opacity-50 cursor-pointer"
+                    >
+                      <ArrowDownload16Regular className="w-3.5 h-3.5" />
+                      <span>下载视频到本地</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={openOriginalPost}
+                      className="charkle-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] text-[12px] font-medium cursor-pointer"
+                    >
+                      <Open16Regular className="w-3.5 h-3.5" />
+                      <span>{platform.openLabel}</span>
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
+
+            <VideoClipAnnotationPanel
+              asset={asset}
+              videoElement={
+                hasBoundLocalVideo && !localVideoFailedKeys['video-bookmark-0']
+                  ? boundVideoEl
+                  : null
+              }
+              canCaptureClips={hasBoundLocalVideo && !localVideoFailedKeys['video-bookmark-0']}
+              fallbackDurationSeconds={post.videoDurationSeconds ?? asset.durationSeconds}
+            />
 
             {(videoSummaryText || videoOutlineItems.length > 0) && (
               <div
@@ -490,7 +719,7 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({ asset }) => 
                               className="inline-flex items-center gap-1 text-[var(--accent)] font-medium hover:underline disabled:opacity-50 cursor-pointer"
                             >
                               <ArrowSync16Regular
-                                className={`w-3.5 h-3.5 ${retrying ? 'animate-spin' : ''}`}
+                                className={`w-3.5 h-3.5 ${retrying ? 'animate-spin motion-reduce:animate-none' : ''}`}
                               />
                               <span>重试获取</span>
                             </button>
@@ -507,7 +736,9 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({ asset }) => 
                         <SocialAttachmentVideo
                           src={videoSrc}
                           poster={resolvedThumbUrl}
+                          previewMode={previewMode}
                           videoElRef={idx === 0 ? primaryVideoRef : undefined}
+                          onVideoElementChange={idx === 0 ? setInlineVideoEl : undefined}
                           onError={() => {
                             if (canUseCachedLocalVideo && resolvedMediaUrl) {
                               setLocalVideoFailedKeys((prev) => ({ ...prev, [key]: true }));
@@ -519,8 +750,17 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({ asset }) => 
                       )}
                       <div className="flex items-center justify-between gap-2 flex-wrap">
                         <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
-                          <VideoClip16Regular className="w-3.5 h-3.5" />
-                          {att.kind === 'gif' ? '动图媒体' : '视频媒体'}
+                          {canUseCachedLocalVideo ? (
+                            <>
+                              <Checkmark16Regular className="w-3.5 h-3.5 text-[var(--accent)]" />
+                              <span className="text-[var(--accent)]">已下载本地视频</span>
+                            </>
+                          ) : (
+                            <>
+                              <VideoClip16Regular className="w-3.5 h-3.5" />
+                              {att.kind === 'gif' ? '动图媒体' : '视频媒体'}
+                            </>
+                          )}
                         </span>
                         <div className="flex items-center gap-1.5">
                           {idx === 0 && !mediaFailed && (
@@ -535,17 +775,66 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({ asset }) => 
                               <span>{capturingInlineCover ? '截取中…' : '设当前帧为封面'}</span>
                             </button>
                           )}
-                          <button
-                            type="button"
-                            disabled={extractingKey !== null}
-                            onClick={() => void handleExtractOne(att, idx)}
-                            className="charkle-pressable inline-flex items-center gap-1 px-2.5 py-1 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] hover:brightness-95 text-[11.5px] font-semibold text-[var(--accent)] disabled:opacity-50 cursor-pointer"
-                          >
-                            <VideoClip16Regular className="w-3.5 h-3.5" />
-                            <span>{extractingKey === key ? '提取中…' : extractLabel}</span>
-                          </button>
+                          {canUseCachedLocalVideo ? (
+                            <>
+                              <button
+                                type="button"
+                                data-testid="social-video-release-local"
+                                disabled={releasingLocalVideo}
+                                onClick={() => void handleReleaseLocalVideo()}
+                                className="charkle-pressable inline-flex items-center gap-1 px-2.5 py-1 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] text-[11.5px] font-semibold text-[var(--text-primary)] disabled:opacity-55 cursor-pointer"
+                              >
+                                <Cloud16Regular className="w-3.5 h-3.5" />
+                                <span>{releasingLocalVideo ? '释放中…' : '释放本地空间'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={revealLocalVideo}
+                                className="charkle-pressable inline-flex items-center gap-1 px-2.5 py-1 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[11.5px] font-semibold text-[var(--text-primary)] cursor-pointer"
+                              >
+                                <FolderOpen16Regular className="w-3.5 h-3.5" />
+                                <span>定位本地视频</span>
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={extractingKey !== null}
+                              onClick={() => {
+                                if (att.kind === 'video') {
+                                  setVideoDownloadTarget({ attachment: att, index: idx });
+                                } else {
+                                  void handleExtractOne(att, idx);
+                                }
+                              }}
+                              className="charkle-pressable inline-flex items-center gap-1 px-2.5 py-1 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] hover:brightness-95 text-[11.5px] font-semibold text-[var(--accent)] disabled:opacity-50 cursor-pointer"
+                            >
+                              {att.kind === 'video' ? (
+                                <ArrowDownload16Regular className="w-3.5 h-3.5" />
+                              ) : (
+                                <VideoClip16Regular className="w-3.5 h-3.5" />
+                              )}
+                              <span>
+                                {att.kind === 'video'
+                                  ? extractingKey === key
+                                    ? '下载中…'
+                                    : '下载视频到本地'
+                                  : extractingKey === key
+                                    ? '提取中…'
+                                    : extractLabel}
+                              </span>
+                            </button>
+                          )}
                         </div>
                       </div>
+                      {idx === 0 && (canUseCachedLocalVideo || Boolean(asset.richMetadata?.videoClipAnnotations?.length)) && (
+                        <VideoClipAnnotationPanel
+                          asset={asset}
+                          videoElement={canUseCachedLocalVideo && !mediaFailed ? inlineVideoEl : null}
+                          canCaptureClips={canUseCachedLocalVideo && !mediaFailed}
+                          fallbackDurationSeconds={post.videoDurationSeconds ?? asset.durationSeconds}
+                        />
+                      )}
                     </div>
                   );
                 }
@@ -579,7 +868,7 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({ asset }) => 
                           className="inline-flex items-center gap-1 text-[var(--accent)] font-medium hover:underline disabled:opacity-50 cursor-pointer"
                         >
                           <ArrowSync16Regular
-                            className={`w-3.5 h-3.5 ${retrying ? 'animate-spin' : ''}`}
+                            className={`w-3.5 h-3.5 ${retrying ? 'animate-spin motion-reduce:animate-none' : ''}`}
                           />
                           <span>重试获取</span>
                         </button>
@@ -646,7 +935,7 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({ asset }) => 
               onClick={() => void handleRefreshPost()}
               className="charkle-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-text)] text-[12px] font-medium disabled:opacity-50 cursor-pointer"
             >
-              <ArrowSync16Regular className={`w-3.5 h-3.5 ${retrying ? 'animate-spin' : ''}`} />
+              <ArrowSync16Regular className={`w-3.5 h-3.5 ${retrying ? 'animate-spin motion-reduce:animate-none' : ''}`} />
               <span>重试获取</span>
             </button>
           </div>
@@ -698,7 +987,7 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({ asset }) => 
             onClick={() => void handleRefreshPost()}
             className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50 cursor-pointer"
           >
-            <ArrowSync16Regular className={`w-3.5 h-3.5 ${retrying ? 'animate-spin' : ''}`} />
+            <ArrowSync16Regular className={`w-3.5 h-3.5 ${retrying ? 'animate-spin motion-reduce:animate-none' : ''}`} />
             <span>{retrying ? '解析中…' : '刷新解析'}</span>
           </button>
 
@@ -712,6 +1001,33 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({ asset }) => 
           </button>
         </div>
       </div>
+
+      <VideoDownloadModal
+        open={videoDownloadTarget !== null}
+        asset={asset}
+        attachment={videoDownloadTarget?.attachment ?? null}
+        attachmentIndex={videoDownloadTarget?.index ?? 0}
+        mode="social"
+        onClose={() => setVideoDownloadTarget(null)}
+        onDownloaded={(created, chosenOption) => {
+          const qualityNote = chosenOption ? `（${chosenOption.label}）` : '';
+          if (created.id === asset.id) {
+            setLocalVideoFailedKeys((prev) => ({
+              ...prev,
+              'video-bookmark-0': false,
+            }));
+            pushToast({
+              message: `已下载视频并与当前${platform.noun}合并保存${qualityNote}`,
+              tone: 'success',
+            });
+          } else {
+            pushToast({
+              message: `已提取「${created.title}」并保留${platform.noun}来源${qualityNote}`,
+              tone: 'success',
+            });
+          }
+        }}
+      />
     </div>
   );
 };

@@ -16,11 +16,14 @@ import {
 import { getTransport } from '../../api/transport';
 import { Button, ModalShell, Popover, Tooltip } from '../../design-system';
 import {
+  moveAssetsToFolderWithUndo,
+  resolveEnrichEngineStatus,
   useCoordinatorStore,
   useLibraryStore,
   useMoodboardStore,
+  useSyncAIStore,
 } from '../../stores';
-import { extractableLinkAttachments } from '../../types/domain';
+import { extractableLinkAttachments, hasLocalVideoOriginal } from '../../types/domain';
 import { FolderMoveMenu } from '../sidebar/FolderMoveMenu';
 
 /**
@@ -47,9 +50,17 @@ export const BatchActionPill: React.FC = () => {
   const folders = useLibraryStore((s) => s.folders);
   const tagCounts = useLibraryStore((s) => s.tagCounts);
   const updateAssets = useLibraryStore((s) => s.updateAssets);
+  const enrichAssets = useLibraryStore((s) => s.enrichAssets);
+  const enrichingAssetIds = useLibraryStore((s) => s.enrichingAssetIds);
+  const enrichProgress = useLibraryStore((s) => s.enrichProgress);
+  const enrichEngineLabel = useLibraryStore((s) => s.enrichEngineLabel);
   const permanentlyDeleteAssets = useLibraryStore((s) => s.permanentlyDeleteAssets);
   const batchExtractLinkMedia = useLibraryStore((s) => s.batchExtractLinkMedia);
+  const releaseBookmarkLocalVideos = useLibraryStore((s) => s.releaseBookmarkLocalVideos);
   const exportAssetsToPureRef = useLibraryStore((s) => s.exportAssetsToPureRef);
+
+  const aiState = useSyncAIStore((s) => s.aiState);
+  const typesafeState = useSyncAIStore((s) => s.typesafeState);
 
   const boards = useMoodboardStore((s) => s.boards);
   const addAssetsToBoard = useMoodboardStore((s) => s.addAssetsToBoard);
@@ -61,6 +72,7 @@ export const BatchActionPill: React.FC = () => {
   const [tagDraft, setTagDraft] = useState('');
   const [permDeleteIds, setPermDeleteIds] = useState<string[] | null>(null);
   const [extractingBatch, setExtractingBatch] = useState(false);
+  const [releasingBatchVideos, setReleasingBatchVideos] = useState(false);
   const [exportingPureRef, setExportingPureRef] = useState(false);
 
   const moveBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -75,9 +87,29 @@ export const BatchActionPill: React.FC = () => {
   }, [assets, selectedAssetIds]);
 
   const extractableLinkAssets = useMemo(
-    () => selectedAssets.filter((a) => extractableLinkAttachments(a).length > 0),
+    () =>
+      selectedAssets.filter((a) => {
+        const atts = extractableLinkAttachments(a);
+        if (atts.length === 0) return false;
+        const alreadyHasBoundVideo = a.mediaKind === 'webBookmark' && hasLocalVideoOriginal(a);
+        if (!alreadyHasBoundVideo) return true;
+        const firstVideoIdx = atts.findIndex((att) => att.kind === 'video');
+        return atts.some((att, idx) => !(att.kind === 'video' && idx === firstVideoIdx));
+      }),
     [selectedAssets],
   );
+  const releasableVideoAssets = useMemo(
+    () =>
+      selectedAssets.filter(
+        (a) => !a.isTrashed && a.mediaKind === 'webBookmark' && hasLocalVideoOriginal(a),
+      ),
+    [selectedAssets],
+  );
+  const enrichStatus = useMemo(
+    () => resolveEnrichEngineStatus(aiState, typesafeState, selectedAssets),
+    [aiState, typesafeState, selectedAssets],
+  );
+  const isEnrichingBatch = enrichingAssetIds.length > 0;
 
   const showPill = selectedAssetIds.length >= 2 && !isModalOverlayActive;
   if (!showPill && permDeleteIds === null) return null;
@@ -93,25 +125,34 @@ export const BatchActionPill: React.FC = () => {
     setExtractingBatch(true);
     try {
       const ids = extractableLinkAssets.map((a) => a.id);
+      const idSet = new Set(ids);
       const report = await batchExtractLinkMedia(ids, destination);
       if (report.extractedAssets.length > 0) {
+        const mergedCount = report.extractedAssets.filter((a) => idSet.has(a.id)).length;
+        const standaloneCount = report.extractedAssets.length - mergedCount;
+        const failSuffix = report.failedCount > 0 ? `（${report.failedCount} 项失败）` : '';
+        let summaryMessage: string;
+        if (mergedCount > 0 && standaloneCount > 0) {
+          summaryMessage = `已合并 ${mergedCount} 个来源视频，并提取 ${standaloneCount} 项独立素材${failSuffix}`;
+        } else if (mergedCount > 0) {
+          summaryMessage = `已为 ${mergedCount} 条来源网站下载并合并本地视频${failSuffix}`;
+        } else {
+          summaryMessage = `已从 ${report.sourceAssetCount} 条链接提取 ${standaloneCount} 项独立素材${failSuffix}`;
+        }
         pushToast({
-          message:
-            report.failedCount > 0
-              ? `已从 ${report.sourceAssetCount} 条链接提取 ${report.extractedAssets.length} 项独立素材（${report.failedCount} 项失败）`
-              : `已从 ${report.sourceAssetCount} 条链接提取 ${report.extractedAssets.length} 项独立素材`,
+          message: summaryMessage,
           tone: 'success',
           durationMs: 4200,
         });
       } else {
         pushToast({
-          message: '未能提取所选链接中的媒体，请检查网络连接或重试',
+          message: '未能下载或提取所选链接中的媒体，请检查网络连接或重试',
           tone: 'info',
         });
       }
     } catch (err) {
       pushToast({
-        message: `批量提取媒体失败：${err instanceof Error ? err.message : String(err)}`,
+        message: `批量处理媒体失败：${err instanceof Error ? err.message : String(err)}`,
         tone: 'error',
       });
     } finally {
@@ -207,6 +248,27 @@ export const BatchActionPill: React.FC = () => {
                   <span>生成情绪板</span>
                 </Button>
 
+                {enrichStatus.canEnrich && (
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    loading={isEnrichingBatch}
+                    data-testid="batch-ai-tag"
+                    title={
+                      enrichStatus.label ? `当前引擎：${enrichStatus.label}` : '批量 AI 自动打标'
+                    }
+                    onClick={() => void enrichAssets([...selectedAssetIds], destination)}
+                    className="text-[var(--accent)] font-semibold"
+                  >
+                    <Tag16Regular className="w-3.5 h-3.5" />
+                    <span>
+                      {isEnrichingBatch
+                        ? `${enrichEngineLabel ?? 'AI 打标'} ${enrichProgress?.completed ?? 0}/${enrichProgress?.total ?? selectedAssetIds.length}`
+                        : 'AI 打标'}
+                    </span>
+                  </Button>
+                )}
+
                 {extractableLinkAssets.length > 0 && (
                   <Button
                     variant="subtle"
@@ -223,6 +285,38 @@ export const BatchActionPill: React.FC = () => {
                         : `提取媒体 (${extractableLinkAssets.length})`}
                     </span>
                   </Button>
+                )}
+
+                {releasableVideoAssets.length > 0 && (
+                  <Tooltip content="删除已下载的本地视频文件并释放磁盘空间，保留书签、笔记与片段标注">
+                    <Button
+                      variant="subtle"
+                      size="xs"
+                      loading={releasingBatchVideos}
+                      data-testid="batch-release-local-videos"
+                      onClick={async () => {
+                        if (releasingBatchVideos) return;
+                        setReleasingBatchVideos(true);
+                        try {
+                          await releaseBookmarkLocalVideos(
+                            releasableVideoAssets.map((a) => a.id),
+                            destination,
+                            { allowPinned: true },
+                          );
+                        } finally {
+                          setReleasingBatchVideos(false);
+                        }
+                      }}
+                      className="text-[var(--text-primary)]"
+                    >
+                      <Cloud16Regular className="w-3.5 h-3.5" />
+                      <span>
+                        {releasingBatchVideos
+                          ? '释放中…'
+                          : `释放视频空间 (${releasableVideoAssets.length})`}
+                      </span>
+                    </Button>
+                  </Tooltip>
                 )}
 
                 <Button
@@ -366,17 +460,7 @@ export const BatchActionPill: React.FC = () => {
             const destName = folderId
               ? folders.find((f) => f.id === folderId)?.name ?? '文件夹'
               : '收件箱';
-            void updateAssets(
-              {
-                assetIDs: ids,
-                folderAssignment: folderId ? { folder: folderId } : 'inbox',
-              },
-              destination,
-              {
-                undoMessage: `已移动 ${ids.length} 项至「${destName}」`,
-                undoPatch: { assetIDs: ids, folderAssignment: 'inbox' },
-              },
-            );
+            void moveAssetsToFolderWithUndo(ids, folderId, destName, destination);
           }}
         />
       </Popover>

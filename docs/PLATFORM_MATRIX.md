@@ -66,9 +66,12 @@
 ### 当前待推进 / 进行中重点任务
 | 任务目录 | 目标平台 | 状态 | 核心内容 |
 | :--- | :--- | :--- | :--- |
-| [`11-27-windows-shelf-presentation-modes-and-core-hardening`](../.trellis/tasks/11-27-windows-shelf-presentation-modes-and-core-hardening/prd.md) | Windows | **待落地** | 边缘浮窗「托盘展开形态」三档设置（始终完整 / 拖放极简 / 默认仅收集）+ Rust Core 多后端同步/WebDAV 凭据防串与稳定性对齐（对应 `dev` `935ed96`–`e45d340`） |
+| [`11-28-macos-ios-web-video-studio-clips-auth-cache-parity`](../.trellis/tasks/11-28-macos-ios-web-video-studio-clips-auth-cache-parity/prd.md) | macOS / iOS / Web / Android | **待对齐（Windows 已合入 `dev`）** | 视频书签原位合并与可回收临时缓存、非破坏性视频片段打点（`videoClipAnnotations`）、B站/YouTube/抖音高清清晰度选择与 Vault 加密登录、托管 `yt-dlp`/`FFmpeg` 工具链、Quick Look 影院模式与按格式预览规则 |
+| [`11-28-windows-document-stack-diff-and-compact-view-parity`](../.trellis/tasks/11-28-windows-document-stack-diff-and-compact-view-parity/prd.md) | Windows | **待落地（macOS / iOS 已合入 `dev`）** | 文档版本历史（`历史版本`）、原生 OOXML/PDF/GB18030 解析与多模态差异对比、Scheme B 双向合并、第 5 画廊模式「紧凑视图（`compactList`）」与纯中性灰工作室色板同步 |
+| [`11-27-windows-shelf-presentation-modes-and-core-hardening`](../.trellis/tasks/11-27-windows-shelf-presentation-modes-and-core-hardening/prd.md) | Windows | **Part 2 已落地，Part 1 待落地** | 边缘浮窗「托盘展开形态」三档设置（始终完整 / 拖放极简 / 默认仅收集）+ 流式视频本地自定义封面优先与空帧提示修复（Part 2 Rust Core 加固已于 `37d74f7` 合入 `dev`） |
 | [`11-27-android-m3-expressive-app`](../.trellis/tasks/11-27-android-m3-expressive-app/prd.md) | Android | **主干已落地，持续完善** | Phase 0–3：UniFFI 桥接 `charkle-core` + Material 3 Expressive 原生 UI + 对齐 iOS v1.5 能力 + Android 原生分享/磁贴/Glance 微件 |
-| [`11-23-web-windows-mcp-cli-v2-parity`](../.trellis/tasks/11-23-web-windows-mcp-cli-v2-parity/prd.md) | Web | **待对齐** | Web 端 `external-agent-service.ts` 与 `mcp-stdio.ts` 补齐 20 工具 MCP v2 契约（Windows 侧已在 `v1.2.2+` 完成） |
+| [`11-27-windows-web-pure-mcp-v2-parity`](../.trellis/tasks/11-27-windows-web-pure-mcp-v2-parity/prd.md) | Web（Windows 已合入 `dev`） | **Web 侧待对齐** | Pure MCP v2（10 工具、Streamable HTTP `/api/v1/mcp`、Scoped Tokens、`rollback_run`）；Windows 侧已于 `37d74f7` 合入 `dev` |
+| [`11-28-windows-web-jev-closed-set-tagging`](../.trellis/tasks/11-28-windows-web-jev-closed-set-tagging/prd.md) | Web（Windows 已合入 `dev`） | **Web 侧待对齐** | TypeSafe Jev 零幻觉闭集自动打标、Phase 1 开关门控与 VLM 跳过加速；Windows 侧已于 `37d74f7` 合入 `dev` |
 | [`11-23-web-design-motion-polish`](../.trellis/tasks/11-23-web-design-motion-polish/prd.md) | Web | **部分完成/待收口** | Web 端 `DESIGN.md` 交互细节、动效与桌面端体验持续对齐 |
 | [`11-24-web-windows-xhs-and-bookmark-sync-extension`](../.trellis/tasks/11-24-web-windows-xhs-and-bookmark-sync-extension/prd.md) | Web | **Web 侧待对齐** | Web 端小红书解析与扩展同步对齐（Windows 侧已在 `v1.1.0–v1.3.0` 完成） |
 

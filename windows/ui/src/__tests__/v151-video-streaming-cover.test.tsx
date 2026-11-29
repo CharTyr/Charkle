@@ -3,9 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { InMemoryMockTransport, setTransport } from '../api/transport';
 import { QuickLookOverlay } from '../features/quicklook/QuickLookOverlay';
 import { SocialPostViewer } from '../features/quicklook/SocialPostViewer';
-import { useCoordinatorStore, useLibraryStore } from '../stores';
+import { isPlainWebBookmark, useCoordinatorStore, useLibraryStore } from '../stores';
 import {
   formatVideoTimestamp,
+  hasLocalVideoOriginal,
   isStreamableVideoUrl,
   type AssetRecord,
 } from '../types/domain';
@@ -135,10 +136,11 @@ describe('Charkle Windows v1.5.1 parity (zero-download video streaming playback 
     // Resolving indicator appears immediately during 120ms debounce
     expect(screen.getByText('正在连接流式播放…')).toBeInTheDocument();
 
-    // After debounce resolves, Tier 1 native <video> mounts with both action pills
+    // After debounce resolves, Tier 1 native <video> mounts paused by default with both action pills
     const video = await screen.findByTestId('streaming-native-video');
     expect(video.getAttribute('src')).toContain('googlevideo.com/videoplayback');
     expect(video.getAttribute('crossorigin')).toBe('anonymous');
+    expect(video.hasAttribute('autoplay')).toBe(false);
 
     // Toggle between Tier 1 native stream and Tier 2 embed player
     const toggleBtn = screen.getByTestId('streaming-toggle-mode-btn');
@@ -148,6 +150,9 @@ describe('Charkle Windows v1.5.1 parity (zero-download video streaming playback 
     const iframe = await screen.findByTestId('streaming-embed-iframe');
     expect(iframe.getAttribute('src')).toContain('youtube.com/embed/dQw4w9WgXcQ');
     expect(iframe.getAttribute('src')).toContain('origin=https://charkle.app');
+    expect(iframe.getAttribute('src')).toContain('autoplay=0');
+    expect(iframe.getAttribute('src')).not.toContain('autoplay=1');
+    expect(iframe.getAttribute('allow') ?? '').not.toContain('autoplay');
     expect(iframe.getAttribute('referrerpolicy')).toBe('strict-origin-when-cross-origin');
     expect(screen.getByTestId('streaming-toggle-mode-btn').textContent).toContain('切换原生流式');
 
@@ -309,5 +314,37 @@ describe('Charkle Windows v1.5.1 parity (zero-download video streaming playback 
     expect(screen.getByTestId('quicklook-streaming-video-player')).toBeInTheDocument();
     const video = await screen.findByTestId('streaming-native-video');
     expect(video.getAttribute('src')).toBe('https://cdn.example.com/motion-reel.mp4');
+
+    // Downloading the webpage video opens resolution picker and merges it into the same webpage bookmark
+    fireEvent.click(screen.getByTestId('web-bookmark-download-video-btn'));
+    const confirmBtn = await screen.findByTestId('video-download-confirm-btn');
+    await waitFor(() => {
+      expect(confirmBtn).not.toBeDisabled();
+    });
+    fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('web-bound-local-video')).toBeInTheDocument();
+    });
+    const assetsAfter = useLibraryStore.getState().assets;
+    expect(assetsAfter).toHaveLength(1);
+    expect(assetsAfter[0].id).toBe(webVideoAsset.id);
+    expect(assetsAfter[0].mediaKind).toBe('webBookmark');
+    expect(assetsAfter[0].sourceURL).toBe('https://vimeo.com/987654321');
+    expect(assetsAfter[0].richMetadata?.webPage?.siteName).toBe('Vimeo');
+    expect(hasLocalVideoOriginal(assetsAfter[0])).toBe(true);
+    expect(screen.getByTestId('web-bookmark-local-video-badge')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '在默认浏览器中打开' })).toBeInTheDocument();
+    expect(screen.queryByTestId('web-bookmark-download-video-btn')).not.toBeInTheDocument();
+
+    // A plain bookmark with a bound local video is no longer treated as an external-only plain bookmark
+    const plainWithVideo = makeAsset({
+      id: 'PLAIN-VID-01',
+      mediaKind: 'webBookmark',
+      fileName: 'clip.mp4',
+      mimeType: 'video/mp4',
+      sourceURL: 'https://example.com/watch/1',
+      isLocalOriginalCached: true,
+    });
+    expect(isPlainWebBookmark(plainWithVideo)).toBe(false);
   });
 });

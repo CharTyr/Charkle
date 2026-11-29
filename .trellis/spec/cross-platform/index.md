@@ -72,6 +72,24 @@
      - `formatFamily` (`String`, known values: `"docx" | "xlsx" | "pptx" | "pdf" | "markdown" | "plainText" | "legacyOffice" | "epub" | "ofd" | "other"`, open-string tolerant so future tokens map safely to `"other"` without failing sync decode), `wordCount` (`Int >= 0`, default `0`), `pageCount` (`Int >= 0`, default `0`), `sheetNames` (`[String]`, default `[]`), `hasNativeRevisions` (`Bool`, default `false`), `hasTextLayer` (`Bool`, default `true`), `diffSummary` (`DocumentDiffSummary?`).
      - `DocumentDiffSummary`: `comparedToAssetID` (required `UUID`, uppercase RFC-4122), `addedBlocks` / `removedBlocks` / `modifiedBlocks` / `movedBlocks` / `highRiskNumberChanges` / `highRiskDateChanges` (`Int >= 0`, default `0`), and `minimapBuckets` (`[Int]` normalized to `12` buckets clamped to `0 | 1 | 2`, where `0` = unchanged, `1` = normal add/modify/move, `2` = high-risk number/currency/percentage/date mutation).
      - **Sync Log Hygiene Invariant**: Full extracted document plain text and structured block/sheet payloads MUST stay in a strictly local SQLite derived table (`document_content_cache` keyed by `(asset_id, content_hash)` feeding `assets_fts` + Pinyin/initials) and MUST NEVER be written into `AssetRecord` wire payloads or `/.charkle/ops/*.jsonl`.
+   - `AssetRichMetadata.videoClipAnnotations` (`[VideoClipAnnotation]`, optional, omitted on wire when empty):
+     ```json
+     [
+       {
+         "id": "UPPERCASE-RFC4122-UUID",
+         "startSeconds": 12.0,
+         "endSeconds": 26.0,
+         "title": "运镜转场",
+         "note": "赛博朋克霓虹打光参考",
+         "colorHex": "#2A60E0",
+         "hasThumbnail": true,
+         "createdAt": 786000000.0,
+         "updatedAt": 786000000.0
+       }
+     ]
+     ```
+     - `id` (uppercase RFC-4122 UUID string), `0 <= startSeconds <= endSeconds`, optional trimmed `title`, `note` (at least one of `title`/`note` non-empty), optional normalized `#RRGGBB` `colorHex`, `hasThumbnail` (default `false`), Cocoa Reference Epoch `createdAt`/`updatedAt`, sorted ascending by `(startSeconds, endSeconds, createdAt)`.
+     - Keyframe thumbnails (`<= 480px` JPEG) stay strictly local under `<MediaRoot>/ClipThumbnails/<ASSET_UUID>/<CLIP_UUID>.jpg` (served via local media protocol, NEVER inlined as Base64 in `AssetRecord` or `/.charkle/ops/*.jsonl`) and are cleaned up on clip or permanent asset deletion.
    - `SyncOperation`: `{ "stamp": { "time": Int64, "device": String }, "change": { "<case>": { ... } }, "projectLocation"?: false }`.
    - `AssetChanges.fields` & `BoardChanges.fields`: map of `{ [fieldName]: "<base64-encoded-json-fragment>" }`, excluding `ASSET_SYNC_EXCLUDED_FIELDS` (`id`, `tags`, `isLocalOriginalCached`, `updatedAt`, `updatedHLC`) and `BOARD_SYNC_EXCLUDED_FIELDS` (`id`, `nodes`, `connectors`, `inkStrokes`, `updatedAt`, `updatedHLC`).
 5. **Conflict Resolution & Deletion Invariants**:
@@ -237,3 +255,8 @@
    - **Single-Request Multi-`Noul` Wire Contract**: Closed-set tagging evaluates at most `20` canonical candidate tags per asset in ONE `POST /v1/systemone` multipart request using a single `320px`-long-side JPEG (`>= 280px` TypeSafe minimum) and lean `.noul` instructions (omitting verbose per-question `true/false` criteria boilerplate to keep token footprint ~1.2–1.8k tokens/asset). Output keys are strictly intersected with the submitted candidate map (physically zero hallucination), partitioned into `confirmedTags` (`>= highConfidenceTagThreshold`) and `suggestedTags` (`>= suggestedTagThreshold`).
    - **Two-Stage Local Funnel & Anti-Singleton Hygiene**: When a library has `>= 12` repeated tags (`count >= 2`), one-off singleton tags (`count == 1`) MUST be excluded from the closed-set pool unless explicitly referenced in `LibraryTaxonomyPolicy.tagAliases`. For libraries with `> 20` eligible canonical tags, build the per-asset 20-tag checklist locally using cached visual-neighbor similarity (up to 50%), current & parent folder tag priors (up to 35%), and global frequency backbone, attaching short co-occurring folder/tag/alias hints; cache the vocabulary index (~45s TTL) and invalidate on manual tag mutations.
    - **Zero-Redundancy VLM Skipping & HLC Sync**: When Jev closed-set tagging is active and an asset already has a non-empty `aiDescription`, batch/single retagging MUST skip the slow generative VLM completely (zero redundant LLM tokens; raise Jev-only batch concurrency up to `6` while displaying the active engine label in progress UI). Formal tags promoted via `autoApplyHighConfidenceTags` MUST persist via normal HLC sync ops so they replicate cleanly across devices; fall back to VLM open-set tags only on cold start (`< 3` eligible candidates and 0 Jev hits).
+6. **In-Place Bookmark Video Binding, Non-Destructive Video Clip Annotations, High-Res Auth/Toolchain & Quick Look Cinema Mode**:
+   - **In-Place Binding & Reclaimable Temporary Video Cache**: Downloading a video on a `webBookmark` (YouTube / Bilibili / Douyin / video-bearing webpage) binds the `.mp4`/`.webm`/`.mov` directly onto the source bookmark asset (preserving UUID, folder, tags, notes, `sourceURL`, cover, and `videoClipAnnotations`) and defaults to reclaimable temporary cache (`pinnedOffline = false`) unless explicitly pinned. Releasing a downloaded bookmark video (manually or via LRU eviction) reverts it cleanly to a lightweight online bookmark stub and clears stale remote `.mp4` sync bindings without losing metadata or clip annotations. `CacheStats` optionally reports `downloadedVideoBytes`, `downloadedVideoCount`, `reclaimableVideoBytes`, and `reclaimableVideoCount`.
+   - **Non-Destructive Clip Annotations**: `AssetRichMetadata.videoClipAnnotations` feeds SQLite `assets_fts` (Chinese + Pinyin), `SmartFolderRule.descriptionQuery`, and lossless `SmartDeduplicator` merge (clearing `hasThumbnail` on merged copies).
+   - **Encrypted Platform Video Auth & Verified Toolchain**: Platform login sessions (`video.auth.session.{bilibili,youtube,douyin}.v1`) reside strictly inside OS encrypted secret vaults (`WinCredentialVault` DPAPI / Keychain) — zero plaintext cookie files on disk; `yt-dlp` cookie files MUST use RAII ephemeral files zeroed and deleted on drop; managed `yt-dlp`/`FFmpeg` installs MUST enforce HTTPS official GitHub Releases + SHA-256 + Zip-Slip validation.
+   - **Quick Look Preview Modes & Default-Paused Playback**: Quick Look supports `fillLeft` vs. `cinema` layout modes with global + 8-format override preferences (`videoBookmark`, `localVideo`, `image`, `socialPost`, `webBookmark`, `document`, `audio`, `model3D`), defaulting video playback to paused (`autoPlayVideo = false`) with an opt-in Settings toggle.

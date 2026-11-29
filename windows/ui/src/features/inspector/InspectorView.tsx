@@ -5,11 +5,15 @@ import {
   AlignTop16Regular,
   ArrowCircleDown16Regular,
   ArrowDown16Regular,
+  ArrowDownload16Regular,
   ArrowReset20Regular,
   ArrowSync16Regular,
   ArrowUp16Regular,
+  Bookmark16Regular,
   Camera16Regular,
+  Checkmark16Regular,
   ChevronUpDown16Regular,
+  Cloud16Regular,
   Code16Regular,
   Color16Regular,
   Copy16Regular,
@@ -56,14 +60,22 @@ import {
   getFolderDisplayPath,
   isInspectorCardOrderCustomized,
   isPlainWebBookmark,
+  resolveEnrichEngineStatus,
   useCoordinatorStore,
   useLibraryStore,
   useMoodboardStore,
+  useSyncAIStore,
   type InspectorCardId,
   type InspectorTab,
 } from '../../stores';
 import {
   formatSocialDisplayHandle,
+  formatVideoClipRange,
+  getVideoClipAnnotations,
+  hasAttachedVideoFile,
+  hasLocalVideoOriginal,
+  hasPlayableBoundVideo,
+  isStreamableVideoUrl,
   isVideoSocialPlatform,
   isZeroDownloadVideoBookmark,
   mediaKindLabel,
@@ -76,6 +88,7 @@ import {
 } from '../../types/domain';
 import { beginPointerDrag, wasRecentPointerDrag } from '../dnd/PointerDragContext';
 import { FolderMoveMenu } from '../sidebar/FolderMoveMenu';
+import { VideoDownloadModal } from '../video/VideoDownloadModal';
 
 // ---------------------------------------------------------------------------
 // Formatting & Metadata Helpers (1:1 macOS CoreModels.swift parity)
@@ -340,12 +353,15 @@ export interface InspectorViewProps {
   /** When hosted inside Quick Look, pin directly to the active previewed asset. */
   pinnedAsset?: AssetRecord | null;
   isQuickLookHosted?: boolean;
+  /** False when hosted in a hidden drawer slot so background IPC/hydration pauses cleanly. */
+  active?: boolean;
   onRequestCloseQuickLook?: () => void;
 }
 
 export const InspectorView: React.FC<InspectorViewProps> = ({
   pinnedAsset = null,
   isQuickLookHosted = false,
+  active = true,
   onRequestCloseQuickLook,
 }) => {
   const destination = useCoordinatorStore((s) => s.destination);
@@ -360,6 +376,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const resetInspectorCardOrder = useCoordinatorStore((s) => s.resetInspectorCardOrder);
   const setSelection = useCoordinatorStore((s) => s.setSelection);
   const openQuickLook = useCoordinatorStore((s) => s.openQuickLook);
+  const requestVideoClipSeek = useCoordinatorStore((s) => s.requestVideoClipSeek);
   const setDestination = useCoordinatorStore((s) => s.setDestination);
   const setVisualFilterBarOpen = useCoordinatorStore((s) => s.setVisualFilterBarOpen);
   const openMoodboardGenerator = useCoordinatorStore((s) => s.openMoodboardGenerator);
@@ -374,11 +391,19 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const cutAssets = useLibraryStore((s) => s.cutAssets);
   const setCriteria = useLibraryStore((s) => s.setCriteria);
   const refreshRichAsset = useLibraryStore((s) => s.refreshRichAsset);
+  const enrichAssets = useLibraryStore((s) => s.enrichAssets);
+  const enrichingAssetIds = useLibraryStore((s) => s.enrichingAssetIds);
+  const enrichProgress = useLibraryStore((s) => s.enrichProgress);
+  const enrichEngineLabel = useLibraryStore((s) => s.enrichEngineLabel);
   const markAssetOpened = useLibraryStore((s) => s.markAssetOpened);
   const hydrateImageMetadata = useLibraryStore((s) => s.hydrateImageMetadata);
   const patchSingleAssetInMemory = useLibraryStore((s) => s.patchSingleAssetInMemory);
   const extractSocialAttachment = useLibraryStore((s) => s.extractSocialAttachment);
   const extractAllSocialAttachments = useLibraryStore((s) => s.extractAllSocialAttachments);
+  const releaseBookmarkLocalVideos = useLibraryStore((s) => s.releaseBookmarkLocalVideos);
+
+  const aiState = useSyncAIStore((s) => s.aiState);
+  const typesafeState = useSyncAIStore((s) => s.typesafeState);
 
   const boards = useMoodboardStore((s) => s.boards);
   const createBoard = useMoodboardStore((s) => s.createBoard);
@@ -408,6 +433,14 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const [refreshingRichAssetId, setRefreshingRichAssetId] = useState<string | null>(null);
   const [runningOcrAssetId, setRunningOcrAssetId] = useState<string | null>(null);
   const [extractingKey, setExtractingKey] = useState<string | null>(null);
+  const [releasingLocalVideoId, setReleasingLocalVideoId] = useState<string | null>(null);
+  const [videoDownloadTarget, setVideoDownloadTarget] = useState<{
+    asset: AssetRecord;
+    attachment: SocialMediaAttachment;
+    index: number;
+    mode: 'social' | 'web';
+    postNoun: string;
+  } | null>(null);
   const [creatingBatchBoard, setCreatingBatchBoard] = useState(false);
   const [previewFallbackThumb, setPreviewFallbackThumb] = useState(false);
   const [previewLoadFailed, setPreviewLoadFailed] = useState(false);
@@ -438,14 +471,26 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     }
   }, [selectedAssets.length]);
 
-  // Flush pending debounced notes deterministically on asset switch AND unmount
-  // so rapid Asset A -> Asset B switches NEVER drop Asset A's notes or leak into Asset B.
+  // Flush pending title & debounced notes deterministically on asset switch AND unmount
+  // so rapid Asset A -> Asset B switches NEVER drop Asset A's edits or leak into Asset B.
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingTitleRef = useRef<{ assetId: string; value: string; original: string } | null>(null);
   const notesTimerRef = useRef<number | null>(null);
   const pendingNotesRef = useRef<{ assetId: string; value: string } | null>(null);
   const lastSavedNotesRef = useRef<{ assetId: string | null; value: string }>({
     assetId: asset?.id ?? null,
     value: asset?.notes ?? '',
   });
+
+  const flushPendingTitle = useCallback(() => {
+    const pending = pendingTitleRef.current;
+    if (!pending) return;
+    pendingTitleRef.current = null;
+    const trimmed = pending.value.trim();
+    if (!trimmed || trimmed === pending.original) return;
+    const liveDest = useCoordinatorStore.getState().destination;
+    void updateAssets({ assetIDs: [pending.assetId], title: trimmed }, liveDest).catch(() => {});
+  }, [updateAssets]);
 
   const flushPendingNotes = useCallback(() => {
     if (notesTimerRef.current !== null) {
@@ -461,6 +506,15 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     );
   }, [updateAssets]);
 
+  // Synchronize external title / notes updates (e.g., Undo, sync, enrichment) when input is clean & unfocused
+  useEffect(() => {
+    if (!asset) return;
+    const isFocused = typeof document !== 'undefined' && document.activeElement === titleInputRef.current;
+    if (!isFocused && (!pendingTitleRef.current || pendingTitleRef.current.assetId !== asset.id)) {
+      setTitleDraft(asset.title);
+    }
+  }, [asset?.id, asset?.title]);
+
   useEffect(() => {
     // Sync lastSaved snapshot for current asset once any prior pending flush finishes
     if (!pendingNotesRef.current || pendingNotesRef.current.assetId !== (asset?.id ?? null)) {
@@ -468,14 +522,22 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         assetId: asset?.id ?? null,
         value: asset?.notes ?? '',
       };
+      const isEditingNotes =
+        typeof document !== 'undefined' &&
+        document.activeElement instanceof HTMLTextAreaElement &&
+        document.activeElement.getAttribute('aria-label') === '素材备注';
+      if (asset && !isEditingNotes) {
+        setNotesDraft(asset.notes);
+      }
     }
   }, [asset?.id, asset?.notes]);
 
   useEffect(() => {
     return () => {
+      flushPendingTitle();
       flushPendingNotes();
     };
-  }, [asset?.id, flushPendingNotes]);
+  }, [asset?.id, flushPendingTitle, flushPendingNotes]);
 
   // Menus & confirmations
   const [boardMenuOpen, setBoardMenuOpen] = useState(false);
@@ -499,8 +561,9 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const folderBtnRef = useRef<HTMLButtonElement | null>(null);
   const batchFolderBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  // Self-contained live pointer-capture drag-to-reorder (zero PointerDragContext unmount bugs!)
+  // Self-contained live pointer-capture drag-to-reorder (attaches window listeners ONLY during active drag)
   const [activeCardDrag, setActiveCardDrag] = useState<ActiveCardDragState | null>(null);
+  const [cardDragListening, setCardDragListening] = useState(false);
   const dragSessionRef = useRef<{
     cardId: InspectorCardId;
     title: string;
@@ -519,9 +582,20 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     const exif = asset.richMetadata?.photoExif;
     const aiGen = asset.richMetadata?.aiGeneration;
     const socialPost = asset.richMetadata?.socialPost;
-    const hasSocialMedia =
+    const webPage = !socialPost ? asset.richMetadata?.webPage : null;
+    const hasSocialOrWebMedia =
       getEffectiveSocialAttachments(socialPost).length > 0 ||
-      isZeroDownloadVideoBookmark(socialPost);
+      isZeroDownloadVideoBookmark(socialPost) ||
+      Boolean(
+        webPage &&
+          ((webPage.attachments?.length ?? 0) > 0 ||
+            webPage.summary?.trim() ||
+            webPage.hasVideo),
+      ) ||
+      (asset.mediaKind === 'webBookmark' &&
+        !socialPost &&
+        !asset.richMetadata?.githubRepo &&
+        (hasPlayableBoundVideo(asset) || isStreamableVideoUrl(asset.sourceURL)));
     return inspectorCardOrder.filter((section) => {
       switch (section) {
         case 'previewIdentity':
@@ -537,7 +611,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         case 'githubRepo':
           return Boolean(asset.richMetadata?.githubRepo);
         case 'socialMediaExtract':
-          return hasSocialMedia;
+          return hasSocialOrWebMedia;
       }
     });
   }, [asset, inspectorCardOrder]);
@@ -555,6 +629,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     }
     dragSessionRef.current = null;
     setActiveCardDrag(null);
+    setCardDragListening(false);
   }, []);
 
   useEffect(() => {
@@ -572,6 +647,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   }, [pendingDeleteIds.length]);
 
   useEffect(() => {
+    if (!cardDragListening) return;
     const handlePointerMove = (e: PointerEvent) => {
       const sess = dragSessionRef.current;
       if (!sess || e.pointerId !== sess.pointerId) return;
@@ -654,7 +730,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       window.removeEventListener('pointercancel', handlePointerUp, true);
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [finishCardDrag, moveInspectorCard]);
+  }, [cardDragListening, finishCardDrag, moveInspectorCard]);
 
   const handleStartHeaderDrag = useCallback(
     (
@@ -685,6 +761,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         lastSwappedTarget: null,
         lastSwapAt: 0,
       };
+      setCardDragListening(true);
     },
     [],
   );
@@ -703,11 +780,17 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const [loadingSimilar, setLoadingSimilar] = useState(false);
   const hydratedIdsRef = useRef<Set<string>>(new Set());
 
+  const hasExifOrAiMeta = Boolean(
+    asset?.richMetadata?.photoExif || asset?.richMetadata?.aiGeneration,
+  );
+
   useEffect(() => {
     let cancelled = false;
-    if (!asset) {
-      setSimilar([]);
-      setLoadingSimilar(false);
+    if (!active || !asset) {
+      if (!asset) {
+        setSimilar([]);
+        setLoadingSimilar(false);
+      }
       return;
     }
 
@@ -732,8 +815,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       (asset.mediaKind === 'image' ||
         asset.mediaKind === 'animatedImage' ||
         asset.mediaKind === 'designFile') &&
-      !asset.richMetadata?.photoExif &&
-      !asset.richMetadata?.aiGeneration &&
+      !hasExifOrAiMeta &&
       !hydratedIdsRef.current.has(asset.id)
     ) {
       hydratedIdsRef.current.add(asset.id);
@@ -743,14 +825,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [
-    asset?.id,
-    asset?.updatedAt,
-    asset?.mediaKind,
-    asset?.richMetadata?.photoExif,
-    asset?.richMetadata?.aiGeneration,
-    hydrateImageMetadata,
-  ]);
+  }, [active, asset?.id, asset?.mediaKind, hasExifOrAiMeta, hydrateImageMetadata]);
 
   const showSimilarSkeleton = useDelayedFlag(loadingSimilar && similar.length === 0, 300, 500);
 
@@ -777,6 +852,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   };
 
   const commitTitle = (targetAsset: AssetRecord) => {
+    pendingTitleRef.current = null;
     const trimmed = titleDraft.trim();
     if (!trimmed) {
       setTitleDraft(targetAsset.title);
@@ -857,6 +933,69 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   // -------------------------------------------------------------------------
   // Single Asset 9-Section Card Renderer
   // -------------------------------------------------------------------------
+
+  const renderClipAnnotationsSummary = (targetAsset: AssetRecord) => {
+    const clips = getVideoClipAnnotations(targetAsset);
+    if (clips.length === 0) return null;
+    return (
+      <div
+        data-testid="inspector-video-clips-summary"
+        className="flex flex-col gap-1.5 pt-1.5 border-t border-[var(--win-stroke-divider)]"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[var(--text-secondary)]">
+            <Bookmark16Regular className="w-3 h-3 text-[var(--accent)]" />
+            <span>片段标注</span>
+          </span>
+          <span className="text-[10px] font-medium text-[var(--text-tertiary)] charkle-tabular">
+            {clips.length} 个片段
+          </span>
+        </div>
+        <div className="flex flex-col gap-1">
+          {clips.slice(0, 5).map((clip) => (
+            <button
+              key={clip.id}
+              type="button"
+              data-testid={`inspector-clip-item-${clip.id}`}
+              onClick={() => {
+                requestVideoClipSeek({
+                  assetId: targetAsset.id,
+                  clipId: clip.id,
+                  startSeconds: clip.startSeconds,
+                  endSeconds: clip.endSeconds,
+                  autoplay: true,
+                });
+                if (!isQuickLookHosted) {
+                  openQuickLook(targetAsset.id, null);
+                }
+              }}
+              className="charkle-pressable w-full px-2 py-1 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)]/75 hover:bg-[var(--win-subtle-hover)] text-left flex items-center gap-1.5 min-w-0 cursor-pointer"
+            >
+              <span
+                className="w-1.5 h-1.5 rounded-full shrink-0"
+                style={{ backgroundColor: clip.colorHex || '#2A60E0' }}
+              />
+              <span className="text-[10.5px] font-semibold charkle-mono charkle-tabular text-[var(--accent)] shrink-0">
+                {formatVideoClipRange(clip.startSeconds, clip.endSeconds)}
+              </span>
+              <span className="text-[11px] text-[var(--text-primary)]/90 truncate flex-1 min-w-0">
+                {clip.title || clip.note || '未命名片段'}
+              </span>
+            </button>
+          ))}
+        </div>
+        {clips.length > 5 && !isQuickLookHosted && (
+          <button
+            type="button"
+            onClick={() => openQuickLook(targetAsset.id, null)}
+            className="text-[10.5px] font-medium text-[var(--accent)] hover:underline text-left cursor-pointer"
+          >
+            在详情页查看全部 {clips.length} 个片段
+          </button>
+        )}
+      </div>
+    );
+  };
 
   const renderSingleAssetCard = (section: InspectorCardId, targetAsset: AssetRecord) => {
     const isDraggingSelf = activeCardDrag?.cardId === section;
@@ -969,11 +1108,19 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
 
             <div className="flex flex-col gap-2">
               <input
+                ref={titleInputRef}
                 type="text"
                 value={titleDraft}
                 aria-label="素材标题"
                 placeholder="素材标题"
-                onChange={(e) => setTitleDraft(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setTitleDraft(val);
+                  pendingTitleRef.current =
+                    val.trim() && val.trim() !== targetAsset.title
+                      ? { assetId: targetAsset.id, value: val, original: targetAsset.title }
+                      : null;
+                }}
                 onBlur={() => commitTitle(targetAsset)}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -1159,7 +1306,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   >
                     <ArrowSync16Regular
                       className={`w-3 h-3 text-[var(--text-secondary)] shrink-0 ${
-                        refreshingRichAssetId === targetAsset.id ? 'animate-spin' : ''
+                        refreshingRichAssetId === targetAsset.id ? 'animate-spin motion-reduce:animate-none' : ''
                       }`}
                     />
                     <span>刷新缩略图</span>
@@ -1338,7 +1485,48 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             )}
 
             <div className="flex flex-col gap-[7px]">
-              <span className="text-[10.5px] font-medium text-[var(--text-secondary)]">标签</span>
+              {(() => {
+                const enrichStatus = resolveEnrichEngineStatus(aiState, typesafeState, [
+                  targetAsset,
+                ]);
+                const isEnrichingThis = enrichingAssetIds.includes(targetAsset.id);
+                const hasExistingTagging =
+                  targetAsset.suggestedTags.length > 0 || Boolean(targetAsset.aiDescription);
+                return (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10.5px] font-medium text-[var(--text-secondary)]">
+                      标签
+                    </span>
+                    {enrichStatus.canEnrich && (
+                      <button
+                        type="button"
+                        data-testid="inspector-ai-tag-btn"
+                        disabled={enrichingAssetIds.length > 0}
+                        title={
+                          enrichStatus.label
+                            ? `当前引擎：${enrichStatus.label}`
+                            : '运行 AI 自动打标'
+                        }
+                        onClick={() => void enrichAssets([targetAsset.id], destination)}
+                        className="charkle-pressable inline-flex items-center gap-1 text-[10.5px] font-medium text-[var(--accent)] hover:underline disabled:opacity-50 cursor-pointer"
+                      >
+                        <Sparkle16Regular className="w-3 h-3" />
+                        <span>
+                          {isEnrichingThis
+                            ? `${enrichEngineLabel ?? 'AI 打标'}中${
+                                enrichProgress && enrichProgress.total > 1
+                                  ? ` (${enrichProgress.completed}/${enrichProgress.total})`
+                                  : '…'
+                              }`
+                            : hasExistingTagging
+                              ? '重新打标'
+                              : 'AI 打标'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
 
               {targetAsset.tags.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
@@ -1878,7 +2066,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               >
                 <ArrowSync16Regular
                   className={`w-3 h-3 ${
-                    refreshingRichAssetId === targetAsset.id ? 'animate-spin' : ''
+                    refreshingRichAssetId === targetAsset.id ? 'animate-spin motion-reduce:animate-none' : ''
                   }`}
                 />
                 <span>刷新</span>
@@ -1932,7 +2120,19 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             <InspectorRowDivider />
             <SpecRow
               label="原文件状态"
-              value={targetAsset.isLocalOriginalCached ? '已缓存本地' : '云端按需拉取'}
+              value={
+                targetAsset.mediaKind === 'webBookmark' && hasLocalVideoOriginal(targetAsset)
+                  ? '本地视频已缓存'
+                  : targetAsset.mediaKind === 'webBookmark' &&
+                      !hasAttachedVideoFile(targetAsset) &&
+                      (isZeroDownloadVideoBookmark(targetAsset.richMetadata?.socialPost) ||
+                        targetAsset.richMetadata?.webPage?.hasVideo ||
+                        isStreamableVideoUrl(targetAsset.sourceURL))
+                    ? '仅在线书签（未下载视频）'
+                    : targetAsset.isLocalOriginalCached
+                      ? '已缓存本地'
+                      : '云端按需拉取'
+              }
             />
 
             {targetAsset.sourceURL && (
@@ -1955,6 +2155,11 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 </div>
               </>
             )}
+
+            {targetAsset.mediaKind === 'video' &&
+              !targetAsset.richMetadata?.socialPost &&
+              !targetAsset.richMetadata?.webPage &&
+              renderClipAnnotationsSummary(targetAsset)}
           </div>
         </InspectorSectionCard>
       );
@@ -2005,25 +2210,59 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     if (section === 'socialMediaExtract') {
       const post = targetAsset.richMetadata?.socialPost;
       const webPage = !post ? targetAsset.richMetadata?.webPage : null;
+      const hasBoundLocalVideo = hasPlayableBoundVideo(targetAsset);
+      const isGenericVideoWebBookmark =
+        !post &&
+        !targetAsset.richMetadata?.githubRepo &&
+        targetAsset.mediaKind === 'webBookmark' &&
+        (Boolean(webPage?.hasVideo) ||
+          Boolean(webPage?.attachments?.some((a) => a.kind === 'video')) ||
+          hasBoundLocalVideo ||
+          isStreamableVideoUrl(targetAsset.sourceURL));
 
-      if (!post && webPage && (webPage.attachments?.length > 0 || webPage.summary?.trim())) {
-        const webAttachments = webPage.attachments ?? [];
+      if (
+        !post &&
+        (isGenericVideoWebBookmark ||
+          (webPage && (webPage.attachments?.length > 0 || webPage.summary?.trim())))
+      ) {
+        const webAttachments = webPage?.attachments ?? [];
+        const firstVideoIdx = webAttachments.findIndex((a) => a.kind === 'video');
+        const primaryWebVideoAtt: SocialMediaAttachment | null =
+          firstVideoIdx >= 0
+            ? webAttachments[firstVideoIdx]
+            : isGenericVideoWebBookmark &&
+                (webPage?.canonicalURL?.trim() || targetAsset.sourceURL?.trim())
+              ? {
+                  id: 'web-video-0',
+                  kind: 'video',
+                  url: webPage?.canonicalURL?.trim() || targetAsset.sourceURL!.trim(),
+                  thumbnailURL: null,
+                }
+              : null;
+
         const handleExtractWebOne = async (att: SocialMediaAttachment, idx: number) => {
           const key = `web-${att.id}-${idx}`;
           setExtractingKey(key);
           try {
-            const created = await useLibraryStore
+            const result = await useLibraryStore
               .getState()
               .extractWebAttachment(targetAsset, att, idx, destination);
-            if (created) {
-              pushToast({
-                message: `已单独提取「${created.title}」并保留网页来源`,
-                tone: 'success',
-              });
+            if (result) {
+              if (result.id === targetAsset.id) {
+                pushToast({
+                  message: '已下载视频并与当前来源网页合并保存',
+                  tone: 'success',
+                });
+              } else {
+                pushToast({
+                  message: `已单独提取「${result.title}」并保留网页来源`,
+                  tone: 'success',
+                });
+              }
             }
           } catch (err) {
             pushToast({
-              message: `提取网页媒体失败：${err instanceof Error ? err.message : String(err)}`,
+              message: `下载网页媒体失败：${err instanceof Error ? err.message : String(err)}`,
               tone: 'error',
             });
           } finally {
@@ -2035,10 +2274,14 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           <InspectorSectionCard
             key="socialMediaExtract"
             cardId="socialMediaExtract"
-            title="网页摘要与媒体提取"
+            title={isGenericVideoWebBookmark ? '网页视频与摘要' : '网页摘要与媒体提取'}
             icon={<ImageMultiple16Regular className="w-3.5 h-3.5" />}
             trailing={
-              webAttachments.length > 0 ? (
+              hasBoundLocalVideo ? (
+                <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] text-[9.5px] font-semibold">
+                  本地视频
+                </span>
+              ) : webAttachments.length > 0 ? (
                 <span className="text-[10px] font-medium text-[var(--text-tertiary)] charkle-tabular">
                   {webAttachments.length} 项
                 </span>
@@ -2049,43 +2292,160 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             onHeaderContextMenu={handleHeaderContextMenu}
           >
             <div className="flex flex-col gap-2">
-              {(webPage.siteName || webPage.authorName || webPage.publishedAtText) && (
+              {(webPage?.siteName || webPage?.authorName || webPage?.publishedAtText) && (
                 <div className="text-[11px] text-[var(--text-secondary)] truncate">
                   {[webPage.siteName, webPage.authorName, webPage.publishedAtText]
                     .filter((v): v is string => Boolean(v?.trim()))
                     .join(' · ')}
                 </div>
               )}
-              {webPage.summary?.trim() && (
+              {webPage?.summary?.trim() && (
                 <p className="text-[11.5px] leading-relaxed text-[var(--text-primary)]/90 whitespace-pre-wrap select-text">
                   {webPage.summary.trim()}
                 </p>
               )}
+
+              {hasBoundLocalVideo ? (
+                <div className="flex flex-col gap-1.5">
+                  <div
+                    data-testid="inspector-web-local-video-status"
+                    className="px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)]/70 text-[var(--accent)] text-[11px] font-medium inline-flex items-center gap-1.5"
+                  >
+                    <Checkmark16Regular className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      已下载本地视频（{formatBytes(targetAsset.fileSizeBytes)} ·{' '}
+                      {targetAsset.pinnedOffline ? '常驻' : '临时缓存'}）
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="inspector-release-local-video-btn"
+                    disabled={releasingLocalVideoId === targetAsset.id}
+                    onClick={async () => {
+                      setReleasingLocalVideoId(targetAsset.id);
+                      try {
+                        await releaseBookmarkLocalVideos([targetAsset.id], destination, {
+                          allowPinned: true,
+                        });
+                      } finally {
+                        setReleasingLocalVideoId(null);
+                      }
+                    }}
+                    className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-55 cursor-pointer"
+                  >
+                    <Cloud16Regular className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {releasingLocalVideoId === targetAsset.id
+                        ? '正在释放空间…'
+                        : '释放本地视频空间'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void transport.revealInExplorer(targetAsset.id).catch(() => {
+                        pushToast({ message: '无法定位本地视频文件', tone: 'error' });
+                      })
+                    }
+                    className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <FolderOpen16Regular className="w-3.5 h-3.5 shrink-0" />
+                    <span>在资源管理器中显示视频</span>
+                  </button>
+                  {primaryWebVideoAtt && (
+                    <button
+                      type="button"
+                      data-testid="inspector-redownload-video-quality-btn"
+                      onClick={() =>
+                        setVideoDownloadTarget({
+                          asset: targetAsset,
+                          attachment: primaryWebVideoAtt,
+                          index: firstVideoIdx >= 0 ? firstVideoIdx : 0,
+                          mode: 'web',
+                          postNoun: '网页',
+                        })
+                      }
+                      className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <ArrowDownload16Regular className="w-3.5 h-3.5 shrink-0" />
+                      <span>切换清晰度 / 重新下载</span>
+                    </button>
+                  )}
+                </div>
+              ) : primaryWebVideoAtt && firstVideoIdx < 0 ? (
+                <button
+                  type="button"
+                  data-testid="inspector-web-download-video-btn"
+                  disabled={extractingKey !== null}
+                  onClick={() =>
+                    setVideoDownloadTarget({
+                      asset: targetAsset,
+                      attachment: primaryWebVideoAtt,
+                      index: 0,
+                      mode: 'web',
+                      postNoun: '网页',
+                    })
+                  }
+                  className="charkle-pressable w-full px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-text)] text-[11.5px] font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                >
+                  <ArrowDownload16Regular className="w-3.5 h-3.5 shrink-0" />
+                  <span>下载视频到本地</span>
+                </button>
+              ) : null}
+
               {webAttachments.map((att, idx) => {
+                if (hasBoundLocalVideo && att.kind === 'video' && idx === firstVideoIdx) {
+                  return null;
+                }
                 const kindText =
                   att.kind === 'video' ? '视频' : att.kind === 'gif' ? '动图' : '图片';
                 const key = `web-${att.id}-${idx}`;
+                const isVideo = att.kind === 'video';
                 return (
                   <button
                     key={key}
                     type="button"
                     disabled={extractingKey !== null}
-                    onClick={() => void handleExtractWebOne(att, idx)}
-                    className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] hover:bg-[var(--accent)]/20 text-[var(--accent)] text-[11.5px] font-medium inline-flex items-center gap-2 disabled:opacity-60 cursor-pointer"
+                    onClick={() => {
+                      if (isVideo) {
+                        setVideoDownloadTarget({
+                          asset: targetAsset,
+                          attachment: att,
+                          index: idx,
+                          mode: 'web',
+                          postNoun: '网页',
+                        });
+                      } else {
+                        void handleExtractWebOne(att, idx);
+                      }
+                    }}
+                    className={
+                      isVideo && idx === firstVideoIdx
+                        ? 'charkle-pressable w-full px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-text)] text-[11.5px] font-semibold inline-flex items-center gap-2 disabled:opacity-60 cursor-pointer'
+                        : 'charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] hover:bg-[var(--accent)]/20 text-[var(--accent)] text-[11.5px] font-medium inline-flex items-center gap-2 disabled:opacity-60 cursor-pointer'
+                    }
                   >
-                    {att.kind === 'video' ? (
-                      <Filmstrip16Regular className="w-3.5 h-3.5 shrink-0" />
+                    {isVideo ? (
+                      <ArrowDownload16Regular className="w-3.5 h-3.5 shrink-0" />
                     ) : (
                       <Image16Regular className="w-3.5 h-3.5 shrink-0" />
                     )}
                     <span className="truncate">
-                      {extractingKey === key
-                        ? `正在提取第 ${idx + 1} 个${kindText}…`
-                        : `提取第 ${idx + 1} 个${kindText}为独立素材`}
+                      {isVideo
+                        ? extractingKey === key
+                          ? '正在下载视频…'
+                          : idx === firstVideoIdx
+                            ? '下载视频到本地'
+                            : `下载第 ${idx + 1} 个视频`
+                        : extractingKey === key
+                          ? `正在提取第 ${idx + 1} 个${kindText}…`
+                          : `提取第 ${idx + 1} 个${kindText}为独立素材`}
                     </span>
                   </button>
                 );
               })}
+
+              {renderClipAnnotationsSummary(targetAsset)}
             </div>
           </InspectorSectionCard>
         );
@@ -2173,16 +2533,23 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         const key = `${att.id}-${idx}`;
         setExtractingKey(key);
         try {
-          const created = await extractSocialAttachment(targetAsset, att, idx, destination);
-          if (created) {
-            pushToast({
-              message: `已单独提取「${created.title}」并保留${postNoun}来源`,
-              tone: 'success',
-            });
+          const result = await extractSocialAttachment(targetAsset, att, idx, destination);
+          if (result) {
+            if (result.id === targetAsset.id) {
+              pushToast({
+                message: `已下载视频并与当前${postNoun}合并保存`,
+                tone: 'success',
+              });
+            } else {
+              pushToast({
+                message: `已单独提取「${result.title}」并保留${postNoun}来源`,
+                tone: 'success',
+              });
+            }
           }
         } catch (err) {
           pushToast({
-            message: `提取${postNoun}媒体失败：${err instanceof Error ? err.message : String(err)}`,
+            message: `下载${postNoun}媒体失败：${err instanceof Error ? err.message : String(err)}`,
             tone: 'error',
           });
         } finally {
@@ -2290,11 +2657,13 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             )}
 
             <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
-              {isVideoPlatform
-                ? '默认仅保存封面、元信息与视频摘要；可按需下载 MP4 保存为本地独立视频素材。'
-                : isStreamingVideoBookmark
-                  ? '默认仅保存封面与作品信息，不占用本地空间；可按需保存视频为本地独立素材。'
-                  : `可将${postNoun}里的图片或视频单独存为素材，并自动保留原${postNoun}作者、正文与链接。`}
+              {isStreamingVideoBookmark && hasBoundLocalVideo
+                ? '视频已下载到本地并与当前来源信息合并保存，离线可直接播放，原链接与摘要均已保留。'
+                : isVideoPlatform
+                  ? '默认仅保存封面、元信息与视频摘要；可按需下载 MP4 并直接与当前来源网站合并保存。'
+                  : isStreamingVideoBookmark
+                    ? '默认仅保存封面与作品信息，不占用本地空间；可按需下载视频并直接与当前作品合并保存。'
+                    : `可将${postNoun}里的图片提取为独立素材，视频下载后将直接与当前${postNoun}合并保存。`}
             </p>
 
             {!isStreamingVideoBookmark && effectiveExtractItems.length > 1 && (
@@ -2313,47 +2682,209 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               </button>
             )}
 
-            {effectiveExtractItems.map((att, idx) => {
-              const isVideoLike = att.kind === 'video' || att.kind === 'gif';
-              const kindText =
-                att.kind === 'video' ? '视频' : att.kind === 'gif' ? '动图' : '图片';
-              const key = `${att.id}-${idx}`;
-              const thumbPreview = resolveSocialMediaUrl(att.thumbnailURL || att.url, inTauri);
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  disabled={extractingKey !== null}
-                  onClick={() => void handleExtractOne(att, idx)}
-                  className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] hover:bg-[var(--accent)]/20 text-[var(--accent)] text-[11.5px] font-medium inline-flex items-center gap-2 disabled:opacity-60 cursor-pointer"
+            {isStreamingVideoBookmark && hasBoundLocalVideo ? (
+              <div className="flex flex-col gap-1.5">
+                <div
+                  data-testid="inspector-social-local-video-status"
+                  className="px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)]/70 text-[var(--accent)] text-[11px] font-medium inline-flex items-center gap-1.5"
                 >
-                  {thumbPreview && !isVideoLike && !failedSocialThumbKeys[key] ? (
-                    <img
-                      src={thumbPreview}
-                      alt=""
-                      referrerPolicy="no-referrer"
-                      onError={() =>
-                        setFailedSocialThumbKeys((prev) => ({ ...prev, [key]: true }))
-                      }
-                      className="h-5 w-5 rounded-[var(--win-radius-control)] object-cover bg-[var(--bg-subtle)] shrink-0"
-                    />
-                  ) : isVideoLike ? (
-                    <Filmstrip16Regular className="w-3.5 h-3.5 shrink-0" />
-                  ) : (
-                    <Image16Regular className="w-3.5 h-3.5 shrink-0" />
-                  )}
+                  <Checkmark16Regular className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">
-                    {isStreamingVideoBookmark
-                      ? extractingKey === key
-                        ? '正在保存视频…'
-                        : '保存视频为独立素材'
-                      : extractingKey === key
-                        ? `正在提取第 ${idx + 1} 个${kindText}…`
-                        : `提取第 ${idx + 1} 个${kindText}为独立素材`}
+                    已下载本地视频（{formatBytes(targetAsset.fileSizeBytes)} ·{' '}
+                    {targetAsset.pinnedOffline ? '常驻' : '临时缓存'}）
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="inspector-release-local-video-btn"
+                  disabled={releasingLocalVideoId === targetAsset.id}
+                  onClick={async () => {
+                    setReleasingLocalVideoId(targetAsset.id);
+                    try {
+                      await releaseBookmarkLocalVideos([targetAsset.id], destination, {
+                        allowPinned: true,
+                      });
+                    } finally {
+                      setReleasingLocalVideoId(null);
+                    }
+                  }}
+                  className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-55 cursor-pointer"
+                >
+                  <Cloud16Regular className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {releasingLocalVideoId === targetAsset.id
+                      ? '正在释放空间…'
+                      : '释放本地视频空间'}
                   </span>
                 </button>
-              );
-            })}
+                <button
+                  type="button"
+                  onClick={() =>
+                    void transport.revealInExplorer(targetAsset.id).catch(() => {
+                      pushToast({ message: '无法定位本地视频文件', tone: 'error' });
+                    })
+                  }
+                  className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <FolderOpen16Regular className="w-3.5 h-3.5 shrink-0" />
+                  <span>在资源管理器中显示视频</span>
+                </button>
+                {effectiveExtractItems[0] && (
+                  <button
+                    type="button"
+                    data-testid="inspector-redownload-video-quality-btn"
+                    onClick={() =>
+                      setVideoDownloadTarget({
+                        asset: targetAsset,
+                        attachment: effectiveExtractItems[0],
+                        index: 0,
+                        mode: 'social',
+                        postNoun,
+                      })
+                    }
+                    className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <ArrowDownload16Regular className="w-3.5 h-3.5 shrink-0" />
+                    <span>切换清晰度 / 重新下载</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              effectiveExtractItems.map((att, idx) => {
+                const isVideoLike = att.kind === 'video' || att.kind === 'gif';
+                const isPrimaryBoundVideo =
+                  hasBoundLocalVideo && att.kind === 'video' && idx === 0;
+                const kindText =
+                  att.kind === 'video' ? '视频' : att.kind === 'gif' ? '动图' : '图片';
+                const key = `${att.id}-${idx}`;
+                const thumbPreview = resolveSocialMediaUrl(att.thumbnailURL || att.url, inTauri);
+
+                if (isPrimaryBoundVideo) {
+                  return (
+                    <div key={key} className="flex flex-col gap-1.5">
+                      <div className="px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)]/70 text-[var(--accent)] text-[11px] font-medium inline-flex items-center gap-1.5">
+                        <Checkmark16Regular className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">
+                          已合并本地视频（{formatBytes(targetAsset.fileSizeBytes)} ·{' '}
+                          {targetAsset.pinnedOffline ? '常驻' : '临时缓存'}）
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        data-testid="inspector-release-local-video-btn"
+                        disabled={releasingLocalVideoId === targetAsset.id}
+                        onClick={async () => {
+                          setReleasingLocalVideoId(targetAsset.id);
+                          try {
+                            await releaseBookmarkLocalVideos([targetAsset.id], destination, {
+                              allowPinned: true,
+                            });
+                          } finally {
+                            setReleasingLocalVideoId(null);
+                          }
+                        }}
+                        className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-55 cursor-pointer"
+                      >
+                        <Cloud16Regular className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {releasingLocalVideoId === targetAsset.id
+                            ? '正在释放空间…'
+                            : '释放本地视频空间'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void transport.revealInExplorer(targetAsset.id).catch(() => {
+                            pushToast({ message: '无法定位本地视频文件', tone: 'error' });
+                          })
+                        }
+                        className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <FolderOpen16Regular className="w-3.5 h-3.5 shrink-0" />
+                        <span>在资源管理器中显示视频</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="inspector-redownload-video-quality-btn"
+                        onClick={() =>
+                          setVideoDownloadTarget({
+                            asset: targetAsset,
+                            attachment: att,
+                            index: idx,
+                            mode: 'social',
+                            postNoun,
+                          })
+                        }
+                        className="charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <ArrowDownload16Regular className="w-3.5 h-3.5 shrink-0" />
+                        <span>切换清晰度 / 重新下载</span>
+                      </button>
+                    </div>
+                  );
+                }
+
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    disabled={extractingKey !== null}
+                    onClick={() => {
+                      if (att.kind === 'video') {
+                        setVideoDownloadTarget({
+                          asset: targetAsset,
+                          attachment: att,
+                          index: idx,
+                          mode: 'social',
+                          postNoun,
+                        });
+                      } else {
+                        void handleExtractOne(att, idx);
+                      }
+                    }}
+                    className={
+                      isStreamingVideoBookmark
+                        ? 'charkle-pressable w-full px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-text)] text-[11.5px] font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60 cursor-pointer'
+                        : 'charkle-pressable w-full px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] hover:bg-[var(--accent)]/20 text-[var(--accent)] text-[11.5px] font-medium inline-flex items-center gap-2 disabled:opacity-60 cursor-pointer'
+                    }
+                  >
+                    {thumbPreview && !isVideoLike && !failedSocialThumbKeys[key] ? (
+                      <img
+                        src={thumbPreview}
+                        alt=""
+                        referrerPolicy="no-referrer"
+                        onError={() =>
+                          setFailedSocialThumbKeys((prev) => ({ ...prev, [key]: true }))
+                        }
+                        className="h-5 w-5 rounded-[var(--win-radius-control)] object-cover bg-[var(--bg-subtle)] shrink-0"
+                      />
+                    ) : att.kind === 'video' ? (
+                      <ArrowDownload16Regular className="w-3.5 h-3.5 shrink-0" />
+                    ) : isVideoLike ? (
+                      <Filmstrip16Regular className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <Image16Regular className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span className="truncate">
+                      {isStreamingVideoBookmark
+                        ? extractingKey === key
+                          ? '正在下载视频…'
+                          : '下载视频到本地'
+                        : att.kind === 'video'
+                          ? extractingKey === key
+                            ? '正在下载视频…'
+                            : '下载视频并合并到此动态'
+                          : extractingKey === key
+                            ? `正在提取第 ${idx + 1} 个${kindText}…`
+                            : `提取第 ${idx + 1} 个${kindText}为独立素材`}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+
+            {renderClipAnnotationsSummary(targetAsset)}
           </div>
         </InspectorSectionCard>
       );
@@ -3240,6 +3771,33 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           </div>,
           document.body,
         )}
+      <VideoDownloadModal
+        open={videoDownloadTarget !== null}
+        asset={videoDownloadTarget?.asset ?? null}
+        attachment={videoDownloadTarget?.attachment ?? null}
+        attachmentIndex={videoDownloadTarget?.index ?? 0}
+        mode={videoDownloadTarget?.mode ?? 'social'}
+        onClose={() => setVideoDownloadTarget(null)}
+        onDownloaded={(result, chosenOption) => {
+          const qualityNote = chosenOption ? `（${chosenOption.label}）` : '';
+          const target = videoDownloadTarget;
+          if (!target) return;
+          if (result.id === target.asset.id) {
+            pushToast({
+              message:
+                target.mode === 'web'
+                  ? `已下载视频并与当前来源网页合并保存${qualityNote}`
+                  : `已下载视频并与当前${target.postNoun}合并保存${qualityNote}`,
+              tone: 'success',
+            });
+          } else {
+            pushToast({
+              message: `已单独提取「${result.title}」并保留${target.postNoun}来源${qualityNote}`,
+              tone: 'success',
+            });
+          }
+        }}
+      />
     </aside>
   );
 };
