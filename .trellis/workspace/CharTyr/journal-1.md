@@ -91,3 +91,48 @@ Shipped macOS Charkle v1.0.1 (original long-strip Quick Look, full EXIF + AI pro
 
 - Begin Windows client M1 (11-23-windows-m1-core-db-media-sync) on Windows x64 machine following .trellis/spec/cross-platform/index.md.
 - Keep macOS and Web feature/wire parity aligned via .trellis/spec/cross-platform/index.md.
+
+
+## Session 3: Cross-Platform Audit Defect Fixes (M1–M5, R1–R2, W1–W6), PR #3–#11 Main Merge & Signed macOS Relaunch
+<!-- trellis-session: v=2 fp=fca78ddc0fe34d20 -->
+
+**Date**: 2026-11-29
+**Task**: Cross-Platform Audit Defect Fixes (M1–M5, R1–R2, W1–W6), PR #3–#11 Main Merge & Signed macOS Relaunch
+**Package**: macos
+**Branch**: `main`
+
+### Summary
+
+Consolidated dev milestones into main via PR #3–#10, verified and fixed all 13 cross-platform sync/concurrency/ingest defects (M1–M5, R1–R2, W1–W6) plus 88 duplicate workspace conflict files, merged PR #11 into main, codified invariants in cross-platform spec, and rebuilt/relaunched signed Release Charkle.app.
+
+### Main Changes
+
+- Apple Core / macOS / iOS (M1–M5): secondary target scope isolation, empty replica bootstrap, transactional download writeback, best-effort post-commit eviction, partial sync failure status reporting
+- Rust Core / Windows / Android (R1–R2): SecondaryAssetBinding hash/root verification before claim/delete, empty replica bootstrap, and AssetChanges videoClipAnnotations HLC merge parity
+- Web / Node & Cloudflare Workers (W1–W6): transactional post-await writebacks, monotonic upload/ack prefix boundary, download retry preservation, safe activeSyncScope root retargeting, SwiftWireCodec videoClipAnnotations & extraFields parity, and atomic 2-phase batch ingest/upload
+- Documentation & Spec: consolidated root/platform docs (PR #10) and codified sync/concurrency/ingest invariants in .trellis/spec/cross-platform/index.md
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `57332d4` | Merge pull request #10 from CharTyr/docs/post-merge-documentation-sync |
+| `b5755cf` | fix(apple,sync): isolate secondary targets, preserve concurrent edits, and report partial sync failures |
+| `e6a1251` | fix(rust-core,sync): verify secondary hashes/roots and add videoClipAnnotations HLC sync |
+| `e0194d4` | fix(web,sync,api): harden sync concurrency/retargeting, clip HLC parity, and atomic batch ingest |
+| `fe3db8f` | Merge pull request #11 from CharTyr/dev |
+
+### Testing
+
+- [OK] Swift/macOS strict build (-warnings-as-errors) & tests: 51 suites, 358 tests passed (including 5 new M1–M5 regression tests)
+- [OK] Rust charkle-core: cargo fmt --check, cargo clippy --all-targets -- -D warnings (0 issues), cargo test: 15 suites, 169 tests passed (including 3 new R1–R2 regression tests)
+- [OK] Web: npm run typecheck, npm test (23 files, 121 tests passed including 6 new W1–W6 regression tests), npm run build, npm run cf:dry-run
+- [OK] macOS Release Charkle.app & CharkleSafariExtension.appex passed /tmp strict codesign verify; relaunched PID 47441 settled at 0.0% idle CPU
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- When cutting the next versioned release, build DMG via ./scripts/build-dmg.sh --rebuild and coordinate with Windows installer upload
