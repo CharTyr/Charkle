@@ -1,6 +1,11 @@
-import CharkleCore
+import AppKit
+import CharkleCanvas
+@testable import CharkleCore
+import CoreGraphics
 import Foundation
+import ImageIO
 import Testing
+import UniformTypeIdentifiers
 
 @Suite("Inspector Customization, Click-to-Copy Tags & Collapsed Sidebar Folder Navigation Tests")
 struct SidebarAndInspectorCustomizationTests {
@@ -129,5 +134,138 @@ struct SidebarAndInspectorCustomizationTests {
         #expect(!macSidebar.contains("showDot:"))
         #expect(!iosTabBar.contains("store.inboxCount"))
         #expect(!iosSidebar.contains("background(MobileTheme.accent(for: colorScheme), in: Capsule())"))
+    }
+
+    @Test("SidebarSectionID normalization, drag reorder, step/top/bottom helpers, and CharkleDragIdentifiers isolation")
+    @MainActor
+    func sidebarSectionReorderingHelpersAndDragIsolation() throws {
+        // Pure SidebarSectionID helpers
+        let normalized = SidebarSectionID.normalizedOrder(from: ["folders", "unknown-id", "folders", "library"])
+        #expect(normalized == [.folders, .library, .exploration, .moodboards, .smartFolders, .tags])
+
+        let moved = SidebarSectionID.moving(.tags, toTarget: .library, in: SidebarSectionID.defaultOrder)
+        #expect(moved.first == .tags)
+        #expect(moved.count == SidebarSectionID.defaultOrder.count)
+
+        let stepped = SidebarSectionID.stepping(.folders, delta: -1, visible: [.library, .folders, .tags], in: [.library, .exploration, .moodboards, .smartFolders, .folders, .tags])
+        #expect(stepped.first == .folders)
+
+        #expect(SidebarSectionID.movingToBottom(.library, in: SidebarSectionID.defaultOrder).last == .library)
+        #expect(SidebarSectionID.movingToTop(.tags, in: SidebarSectionID.defaultOrder).first == .tags)
+
+        // CharkleDragIdentifiers sidebar section isolation
+        let encoded = CharkleDragIdentifiers.encodeSidebarSection(SidebarSectionID.folders.rawValue)
+        #expect(CharkleDragIdentifiers.decodeSidebarSection(from: encoded) == "folders")
+        #expect(CharkleDragIdentifiers.isInternalDrag(encoded))
+        #expect(CharkleDragIdentifiers.decodeAssetIDs(from: encoded) == nil)
+        #expect(CharkleDragIdentifiers.decodeFolderIDs(from: encoded) == nil)
+
+        // AppCoordinatorStore persistence & clamping contracts
+        let macCoordinator = try readSource("Sources/CharkleApp/Stores/AppCoordinatorStore.swift")
+        #expect(macCoordinator.contains("static let inspectorPreviewHeight = \"charkle.inspectorPreviewHeight\""))
+        #expect(macCoordinator.contains("static let sidebarSectionOrder = \"charkle.sidebarSectionOrder\""))
+        #expect(macCoordinator.contains("clampedInspectorPreviewHeight"))
+        #expect(macCoordinator.contains("func resetInspectorPreviewHeight()"))
+        #expect(macCoordinator.contains("func moveSidebarSection("))
+        #expect(macCoordinator.contains("func resetSidebarSectionOrder()"))
+    }
+
+    @Test("Dark-safe alpha-PNG sidecars preserve transparency on import, skip opaque PNGs, and lazily upgrade legacy assets")
+    func alphaPNGSidecarGenerationAndLazyUpgrade() async throws {
+        let dir = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = try BackendFixture.makeEngine(dir)
+
+        func makeTestPNG(transparentCorner: Bool) throws -> Data {
+            let w = 120, h = 120
+            let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: nil,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            if transparentCorner {
+                ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+                ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+                ctx.fill(CGRect(x: 30, y: 30, width: 60, height: 60))
+            } else {
+                ctx.setFillColor(CGColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1))
+                ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            }
+            guard let cg = ctx.makeImage(),
+                  let data = MediaArtwork.encode(cg, type: .png) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            return data
+        }
+
+        // 1. Transparent PNG writes both wire-compatible .jpg and alpha-preserving .png display sidecar
+        let transparentData = try makeTestPNG(transparentCorner: true)
+        let transparentAssets = try await engine.ingest(
+            [.imageData(transparentData, suggestedName: "logo-sticker.png", sourceURL: nil)],
+            targetFolderID: nil,
+            targetBoardID: nil
+        )
+        let transparentAsset = try #require(transparentAssets.first)
+
+        let displayURL = try #require(engine.cachedThumbnailURL(for: transparentAsset.id, tier: .grid520))
+        #expect(displayURL.pathExtension.lowercased() == "png")
+        let jpgURL = displayURL.deletingPathExtension().appendingPathExtension("jpg")
+        #expect(FileManager.default.fileExists(atPath: jpgURL.path), "Wire-compatible .jpg thumbnail must still exist")
+
+        // Decode .png sidecar and verify genuine transparency is preserved (not baked white!)
+        let src = try #require(CGImageSourceCreateWithURL(displayURL as CFURL, nil))
+        let thumbCG = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
+        #expect(MediaArtwork.hasTransparency(thumbCG))
+        #expect(AlphaTransparencyStage.shouldUseAlphaBackdrop(for: transparentAsset, cgImage: thumbCG))
+
+        // 2. Opaque PNG does NOT write a redundant .png sidecar
+        let opaqueData = try makeTestPNG(transparentCorner: false)
+        let opaqueAssets = try await engine.ingest(
+            [.imageData(opaqueData, suggestedName: "solid-card.png", sourceURL: nil)],
+            targetFolderID: nil,
+            targetBoardID: nil
+        )
+        let opaqueAsset = try #require(opaqueAssets.first)
+        let opaqueThumbURL = try #require(engine.cachedThumbnailURL(for: opaqueAsset.id, tier: .grid520))
+        #expect(opaqueThumbURL.pathExtension.lowercased() == "jpg")
+        #expect(!engine.needsLazyAlphaThumbnailUpgrade(for: opaqueAsset.id))
+
+        // 3. Simulating a legacy imported transparent PNG (only .jpg exists): lazy upgrade restores .png
+        try FileManager.default.removeItem(at: displayURL)
+        #expect(engine.needsLazyAlphaThumbnailUpgrade(for: transparentAsset.id))
+        let upgradedURL = try #require(await engine.thumbnailURL(for: transparentAsset.id, tier: .grid520))
+        #expect(upgradedURL.pathExtension.lowercased() == "png")
+        #expect(!engine.needsLazyAlphaThumbnailUpgrade(for: transparentAsset.id))
+    }
+
+    @Test("macOS Inspector preview resize, Sidebar section reorder, and dark-safe alpha stage UI wiring contracts")
+    func macOSThreeParityEnhancementsUIContracts() throws {
+        let macInspector = try readSource("Sources/CharkleApp/Views/InspectorView.swift")
+        let macSidebar = try readSource("Sources/CharkleApp/Views/SidebarView.swift")
+        let macMasonry = try readSource("Sources/CharkleCanvas/VirtualizedMasonryView.swift")
+        let macQuickLook = try readSource("Sources/CharkleApp/Views/QuickLookOverlayView.swift")
+
+        // Resizable Inspector preview
+        #expect(macInspector.contains("inspectorPreviewHeight"))
+        #expect(macInspector.contains("NSCursor.resizeUpDown"))
+        #expect(macInspector.contains("拖动调整预览图高度"))
+        #expect(macInspector.contains("resetInspectorPreviewHeight"))
+
+        // Drag-reorderable Sidebar sections (both expanded and collapsed)
+        #expect(macSidebar.contains("coordinator.sidebarSectionOrder"))
+        #expect(macSidebar.contains("SidebarSectionDropDelegate"))
+        #expect(macSidebar.contains("CharkleDragIdentifiers.encodeSidebarSection"))
+        #expect(macSidebar.contains("恢复默认侧栏顺序"))
+
+        // Dark-safe alpha checkerboard wiring
+        #expect(macMasonry.contains("AlphaTransparencyStage.cgPatternColor(isDark: isDark)"))
+        #expect(macQuickLook.contains("CharkleAlphaBackdropView()"))
     }
 }

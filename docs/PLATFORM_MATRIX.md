@@ -35,7 +35,8 @@
 | **抖音社媒/视频同步（900×1440 竖卡）+ 未知平台无损容错** | ✅ | ✅ | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **视频书签零下载内联流式播放 + 设当前帧为封面** | ✅ | ✅ | ✅ | 📋 | 📋 |
 | **视频工作台（原位绑定/可回收缓存、NLE 片段标注、高画质认证/工具链）** | ✅ | 📋（共享 `CharkleCore` 已就绪） | ✅ | 📋（复用 Rust Core） | 📋 |
-| **统一悬停提示、手打标签实时联想与 Drive 零变更快速短路** | ✅ | ✅（Sync Core） | 📋 | 🚧 | 📋 |
+| **统一悬停提示、手打标签实时联想与 Drive 零变更快速短路** | ✅（刘海空指针 `500ms`） | ✅（Sync Core） | 🚧（Drive 零变更短路已随 `fcf2e81` 合入；悬停标准/标签联想/右键精简 📋） | 🚧 | 📋 |
+| **侧栏/检查器定制（分组重排、板块显隐/默认折叠、预览调高、暗色透明图、低焦虑收件箱、标签复制、`⌃Tab`）** | ✅（全部齐备） | ✅（检查器定制 + 标签复制 + 弱焦虑收件箱 + Core 透明图旁路） | 🚧（`f20f238` 已落地暗色透明图、检查器分类折叠/预览调高与侧栏重排；余 4 项见 `11-30` 任务单 📋） | 📋 | 📋 |
 | **TypeSafe Jev 零幻觉闭集自动打标（VLM 跳过加速）** | ✅ | ✅（Core 能力） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **双模情绪板工作室（自动 ⇄ 自由、便签、分组、连线、手绘）** | ✅ | ✅ | ✅ | 🚧 | ✅ |
 | **情绪板互通导出（高清 PNG / `.charkleboard` Figma / PureRef `.pur`）** | ✅（全部 3 种） | ✅（全部 3 种） | ✅（全部 3 种） | 🚧（复用 Rust Core） | ✅（PNG + `.charkleboard`） |
@@ -68,25 +69,25 @@
 
 以下任务单位于仓库 `.trellis/tasks/`，新成员可直接按需认领或查看历史交接背景：
 
-### 当前待推进 / 进行中重点任务
+### 当前待推进 / 进行中重点任务（共 12 项）
 | 任务目录 | 目标平台 | 状态 | 核心内容 |
 | :--- | :--- | :--- | :--- |
-| [`11-30-windows-sidebar-inspector-calm-inbox-parity`](../.trellis/tasks/11-30-windows-sidebar-inspector-calm-inbox-parity/prd.md) | Windows | **待落地（`f20f238` 已落地检查器分类自定义与默认折叠「属性与参数」，余 4 项待收口）** | 收件箱弱焦虑中性计数（移除高饱和气泡与蓝点）、点击标签文字即复制、左侧边栏收起态悬停文件夹即时弹出目录名浮层（`160ms`/`110ms`）与 `Ctrl+Tab` 最近双文件夹来回跳转 |
-| [`11-29-windows-hover-tooltip-standard`](../.trellis/tasks/11-29-windows-hover-tooltip-standard/prd.md) | Windows | **待落地（macOS 已合入 `main`）** | 统一悬停与提示标准（Label `500/0/400/140/60`、Card `700/300`、边缘浮窗空指针 `500/400`、画廊视频/GIF 悬停预览 `500/60/250/140` + 速度门控）、检查器 4 图标快捷行、无嵌套槽分段器与 0 原生 `title=` |
+| [`11-30-windows-sidebar-inspector-calm-inbox-parity`](../.trellis/tasks/11-30-windows-sidebar-inspector-calm-inbox-parity/prd.md) | Windows | **待落地（`f20f238` 与 macOS 已双向对齐透明图/侧栏重排/检查器折叠与预览调高，Windows 余 4 项）** | 收件箱弱焦虑中性计数（移除高饱和气泡与蓝点）、点击标签文字即复制、左侧边栏收起态悬停文件夹即时弹出目录名浮层（`160ms`/`110ms`）与 `Ctrl+Tab` 最近双文件夹来回跳转 |
+| [`11-29-windows-hover-tooltip-standard`](../.trellis/tasks/11-29-windows-hover-tooltip-standard/prd.md) | Windows | **待落地（macOS 已合入 `main`，已按 `f20f238` 结构同步注记）** | 统一悬停与提示标准（Label `500/0/400/140/60`、Card `700/300`、边缘浮窗空指针 `500/400`、画廊视频/GIF 悬停预览 `500/60/250/140` + 速度门控）、检查器快捷行与 0 原生 `title=` |
 | [`11-29-windows-context-menu-tag-autocomplete-sync-fastpath`](../.trellis/tasks/11-29-windows-context-menu-tag-autocomplete-sync-fastpath/prd.md) | Windows | **部分落地（Drive 零变更短路已随 `fcf2e81` 合入 `main`，UI/标签联想/右键精简待落地）** | 全画廊/情绪板/侧栏右键菜单精简与去冗余文案、底部状态栏固定宽同步指示、手动打标中英/拼音/首字母/逗号多标签实时联想、后台静默巡检 + 统一冷却时钟与间隔设置 |
-| [`11-29-windows-workspace-crates-doc-preview-video-hardening-handoff`](../.trellis/tasks/11-29-windows-workspace-crates-doc-preview-video-hardening-handoff/prd.md) | Windows / Android / macOS & iOS | **已合入 `main`（PR #13，`3d52c09`；macOS/iOS 核心加固同步落地，Web 待跟进）** | Rust Workspace 3-Crate 拆包（`charkle-types` / `charkle-media` / `charkle-core`）+ 单集成测试二进制 + Cargo/lld-link 调优 + `windows` 0.62 升级；Office/ODF/GB18030/`IFilter` 文档文本预览与元信息隔离；Fluent 2 标题栏搜索 + 底部状态栏 + 深青暗色壳层重整；视频工作台 SSRF/管道死锁/Cookie/缓存并发加固与 Quick Look/检查器精简 |
-| [`11-28-macos-ios-web-video-studio-clips-auth-cache-parity`](../.trellis/tasks/11-28-macos-ios-web-video-studio-clips-auth-cache-parity/prd.md) | macOS / iOS / Web / Android | **macOS 与 Windows 已完整合入 `main`（iOS UI / Web / Android 与[同步可靠性补充交接](../.trellis/tasks/11-28-macos-ios-web-video-studio-clips-auth-cache-parity/sync-reliability-handoff.md)待对齐）** | 视频书签原位合并与可回收临时缓存（含网页视频原位绑定）、非破坏性 NLE 视频片段打点（`videoClipAnnotations` + 区间回放 + 增量 HLC 合并）、B站（`qn=127`）/YouTube（`yt-dlp` + InnerTube）/抖音高清选择与 Vault 加密登录、托管 `yt-dlp`/`FFmpeg` 工具链、Quick Look 统一影院隐藏栏与按格式预览规则 |
-| [`11-27-macos-ios-web-douyin-sync-parity`](../.trellis/tasks/11-27-macos-ios-web-douyin-sync-parity/prd.md) | macOS / iOS / Web | **macOS / iOS / Safari 扩展已合入 `main`（Web 待对齐）** | `SocialPlatform.douyin` + `unknown(String)` 无损同步容错、`prefersZeroDownloadVideoBookmark`、`DouyinPostResolver`、900×1440 竖卡与 Safari 扩展脚本打包对齐 |
-| [`11-28-windows-document-stack-diff-and-compact-view-parity`](../.trellis/tasks/11-28-windows-document-stack-diff-and-compact-view-parity/prd.md) | Windows | **待落地（macOS / iOS 已合入 `main`）** | 文档版本历史（`历史版本`）、原生 OOXML/PDF/GB18030 解析与多模态差异对比、Scheme B 双向合并、第 5 画廊模式「紧凑视图（`compactList`）」与纯中性灰工作室色板同步 |
-| [`11-27-windows-shelf-presentation-modes-and-core-hardening`](../.trellis/tasks/11-27-windows-shelf-presentation-modes-and-core-hardening/prd.md) | Windows | **Part 2 已合入 `main`，Part 1 待落地** | 边缘浮窗「托盘展开形态」三档设置（始终完整 / 拖放极简 / 默认仅收集）+ 流式视频本地自定义封面优先与空帧提示修复（Part 2 Rust Core 加固已随 PR #7 合入 `main`） |
+| [`11-28-windows-document-stack-diff-and-compact-view-parity`](../.trellis/tasks/11-28-windows-document-stack-diff-and-compact-view-parity/prd.md) | Windows | **部分落地（`f42f258`/`f20f238` 已落地文档解析与卡片预览，版本栈/Diff/紧凑视图待落地）** | 文档版本历史（`历史版本`）、SimHash 匹配、多模态差异对比、Scheme B 双向合并与第 5 画廊模式「紧凑视图（`compactList`）」 |
+| [`11-27-windows-shelf-presentation-modes-and-core-hardening`](../.trellis/tasks/11-27-windows-shelf-presentation-modes-and-core-hardening/prd.md) | Windows | **Part 2 与流式封面已合入 `main`，Part 1 待落地** | 边缘浮窗「托盘展开形态」三档设置（始终完整 / 拖放极简 / 默认仅收集） |
+| [`11-28-macos-ios-web-video-studio-clips-auth-cache-parity`](../.trellis/tasks/11-28-macos-ios-web-video-studio-clips-auth-cache-parity/prd.md) | iOS UI / Web / Android | **macOS 与 Windows 已完整合入 `main`（iOS UI / Web / Android 待对齐）** | 视频书签原位合并与可回收临时缓存、非破坏性 NLE 视频片段打点（`videoClipAnnotations` + 区间回放 + 增量 HLC 合并）、B站/YouTube/抖音高清认证与工具链、Quick Look 影院模式 |
+| [`11-27-macos-ios-web-douyin-sync-parity`](../.trellis/tasks/11-27-macos-ios-web-douyin-sync-parity/prd.md) | Web | **macOS / iOS / Windows / Safari 扩展已合入 `main`（Web 待对齐）** | `SocialPlatform.douyin` + `unknown(String)` 无损同步容错、`prefersZeroDownloadVideoBookmark`、`DouyinPostResolver` 与 900×1440 竖卡 |
 | [`11-27-android-m3-expressive-app`](../.trellis/tasks/11-27-android-m3-expressive-app/prd.md) | Android | **主干已落地，持续完善** | Phase 0–3：UniFFI 桥接 `charkle-core` + Material 3 Expressive 原生 UI + 对齐 iOS v1.5 能力 + Android 原生分享/磁贴/Glance 微件 |
-| [`11-27-windows-web-pure-mcp-v2-parity`](../.trellis/tasks/11-27-windows-web-pure-mcp-v2-parity/prd.md) | Web（macOS & Windows 已合入 `main`） | **Web 侧待对齐** | Pure MCP v2（10 工具、Streamable HTTP `/api/v1/mcp`、Scoped Tokens、`rollback_run`）；macOS 与 Windows 均已合入 `main` |
-| [`11-28-windows-web-jev-closed-set-tagging`](../.trellis/tasks/11-28-windows-web-jev-closed-set-tagging/prd.md) | Web（macOS & Windows 已合入 `main`） | **Web 侧待对齐** | TypeSafe Jev 零幻觉闭集自动打标、Phase 1 开关门控与 VLM 跳过加速；macOS 与 Windows 均已合入 `main` |
+| [`11-27-windows-web-pure-mcp-v2-parity`](../.trellis/tasks/11-27-windows-web-pure-mcp-v2-parity/prd.md) | Web | **macOS & Windows 已合入 `main`（Web 待对齐）** | Pure MCP v2（10 工具、Streamable HTTP `/api/v1/mcp`、Scoped Tokens、`rollback_run`） |
+| [`11-28-windows-web-jev-closed-set-tagging`](../.trellis/tasks/11-28-windows-web-jev-closed-set-tagging/prd.md) | Web | **macOS & Windows 已合入 `main`（Web 待对齐）** | TypeSafe Jev 零幻觉闭集自动打标、Phase 1 开关门控与 VLM 跳过加速 |
 | [`11-23-web-design-motion-polish`](../.trellis/tasks/11-23-web-design-motion-polish/prd.md) | Web | **部分完成/待收口** | Web 端 `DESIGN.md` 交互细节、动效与桌面端体验持续对齐 |
 | [`11-24-web-windows-xhs-and-bookmark-sync-extension`](../.trellis/tasks/11-24-web-windows-xhs-and-bookmark-sync-extension/prd.md) | Web | **Web 侧待对齐** | Web 端小红书解析与扩展同步对齐（Windows 侧已在 `v1.1.0–v1.3.0` 完成） |
 
-### 已完成合入 `main`、保留作参考归档的历史交接单
-以下任务单对应能力均已合入 `main`（可作为代码实现参考，后续可按需用 `task.py archive` 归档）：
+### 已归档历史任务单（`.trellis/tasks/archive/2026-11/`）
+以下已完成或已被后续规格取代的历史交接单均已归档至 `.trellis/tasks/archive/2026-11/`，保留作历史实现参考：
+- `11-23-web-windows-mcp-cli-v2-parity`（已由 Pure MCP v2 `11-27-windows-web-pure-mcp-v2-parity` 完整取代）
 - `11-24-windows-macos-round5-parity-and-pitfalls` & `11-24-windows-macos-round6-xhs-extension-ring-parity`（Windows，已合入 `v1.1.0–v1.2.0`）
 - `11-25-windows-macos-v122-cli-mcp-shelf-parity`（Windows，已合入 `v1.2.2`）
 - `11-25-windows-eaglepack-library-importer` & `11-25-windows-v130-social-collector-and-smart-dedup`（Windows，已合入 `v1.3.0`）
@@ -96,3 +97,4 @@
 - `11-27-windows-v151-video-streaming-playback-and-frame-cover`（Windows，已合入 `v1.5.1`，`c620085`）
 - `11-27-windows-douyin-favorites-sync`（Windows + BrowserExtension `v1.4.0`，已随 PR #4 合入 `main`）
 - `11-28-macos-document-stack-diff-and-compact-view`（macOS + iOS/iPadOS + `CharkleCore`，已随 PR #6 合入 `main`）
+- `11-29-windows-workspace-crates-doc-preview-video-hardening-handoff`（Windows 3-Crate/文档/视频加固与 Apple 核心同步均已随 PR #13 / PR #14 合入 `main`）

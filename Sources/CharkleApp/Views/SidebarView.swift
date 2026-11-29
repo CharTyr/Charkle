@@ -46,7 +46,8 @@ public struct SidebarView: View {
     @State private var tagsPopoverHoverController = CharkleContinuousHoverController(maxVerticalReach: 28)
 
     private var isSidebarDragTargetingActive: Bool {
-        dropTargetedFolderID != nil
+        draggingSidebarSection != nil
+            || dropTargetedFolderID != nil
             || dropTargetedFolderRoot
             || dropTargetedSlot != nil
             || dropTargetedInbox
@@ -127,6 +128,9 @@ public struct SidebarView: View {
     @State private var isAllTagsPopoverPresented: Bool = false
     @State private var allTagsSearchQuery: String = ""
     @State private var allTagsSortByCount: Bool = true
+    @State private var draggingSidebarSection: SidebarSectionID? = nil
+    @State private var dropTargetSidebarSection: SidebarSectionID? = nil
+    @State private var hoveredSidebarSectionHeader: SidebarSectionID? = nil
 
     public init(
         coordinator: AppCoordinatorStore,
@@ -342,165 +346,16 @@ public struct SidebarView: View {
             railDivider
 
             ScrollView(.vertical) {
+                let collapsedSections = visibleCollapsedSidebarSections
                 VStack(spacing: 6) {
-                    railButton(destination: .allItems, symbolName: "square.grid.2x2", tooltip: "全部素材")
-                    railButton(
-                        destination: .inbox,
-                        symbolName: "tray.and.arrow.down",
-                        tooltip: library.inboxCount > 0 ? "收件箱 (\(library.inboxCount))" : "收件箱",
-                        isDropHighlighted: dropTargetedInbox
-                    )
-                    .onDrop(of: [.plainText, .fileURL, .url, .image], isTargeted: $dropTargetedInbox) { providers in
-                        handleDrop(providers: providers, folderID: nil, boardID: nil)
-                    }
-                    .contextMenu {
-                        if !library.cutAssetIDs.isEmpty {
-                            Button {
-                                Task {
-                                    let count = await library.pasteCutAssets(toFolderID: nil)
-                                    coordinator.showToast("已将 \(count) 项移至收件箱", icon: "tray.and.arrow.down")
-                                }
-                            } label: {
-                                Label("粘贴至此 (\(library.cutAssetIDs.count))", systemImage: "doc.on.clipboard")
-                            }
+                    ForEach(Array(collapsedSections.enumerated()), id: \.element) { idx, section in
+                        if idx > 0 {
+                            railDivider
                         }
-                    }
-                    railButton(destination: .untagged, symbolName: "tag.slash", tooltip: "未打标签")
-                    railButton(destination: .recent, symbolName: "clock", tooltip: "最近添加")
-                    railButton(destination: .moodboardsHome, symbolName: "rectangle.3.group", tooltip: "所有情绪板")
-                    railButton(destination: .pinterest, symbolName: "sparkles", tooltip: "Pinterest 空间")
-
-                    if !library.smartFolders.isEmpty {
-                        railDivider
-                        ForEach(library.smartFolders.prefix(6)) { sf in
-                            railButton(
-                                destination: .smartFolder(sf.id),
-                                symbolName: "folder.badge.gearshape",
-                                tooltip: "\(sf.name) (\(library.matchingCount(for: sf)))"
-                            )
-                        }
-                    }
-
-                    let topFolders = library.childFolders(of: nil)
-                    if !topFolders.isEmpty {
-                        railDivider
-                        VStack(spacing: 6) {
-                            ForEach(topFolders.prefix(8)) { folder in
-                                let isSelected = coordinator.selectedDestination == .folder(folder.id)
-                                let shape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
-                                Button {
-                                    coordinator.dismissCollapsedFolderPeekImmediately()
-                                    withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
-                                        onSelectDestination(.folder(folder.id))
-                                    }
-                                } label: {
-                                    CharkleFolderIcon(
-                                        colorHex: folder.colorHex,
-                                        customSymbol: folder.customSymbol,
-                                        size: 19,
-                                        isActive: isSelected
-                                    )
-                                    .frame(width: 38, height: 34)
-                                    .background {
-                                        if isSelected {
-                                            shape
-                                                .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09))
-                                                .matchedGeometryEffect(id: "sidebar-collapsed-selection-pill", in: collapsedSelectionNamespace)
-                                        } else if dropTargetedFolderID == folder.id {
-                                            shape
-                                                .fill(activeAccent.opacity(0.18))
-                                                .overlay(shape.strokeBorder(activeAccent, lineWidth: 1.5))
-                                        }
-                                    }
-                                    .contentShape(shape)
-                                    .charkleContinuousHoverTarget(
-                                        id: "rail-folder:\(folder.id.uuidString)",
-                                        in: Self.collapsedHoverScope,
-                                        controller: collapsedHoverController
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(folder.name)
-                                .onHover { hovering in
-                                    guard !isSidebarDragTargetingActive else { return }
-                                    if hovering {
-                                        coordinator.beginHoveringCollapsedFolderRail(folderID: folder.id)
-                                    }
-                                }
-                                .onDrop(
-                                    of: [.plainText, .fileURL, .url, .image],
-                                    isTargeted: Binding(
-                                        get: { dropTargetedFolderID == folder.id },
-                                        set: { targeted in
-                                            dropTargetedFolderID = targeted ? folder.id : (dropTargetedFolderID == folder.id ? nil : dropTargetedFolderID)
-                                        }
-                                    )
-                                ) { providers in
-                                    handleDrop(providers: providers, folderID: folder.id, boardID: nil)
-                                }
-                            }
-                        }
-                        .frame(maxWidth: .infinity)
-                        .contentShape(Rectangle())
-                        .onHover { hovering in
-                            if hovering {
-                                guard !isSidebarDragTargetingActive else { return }
-                                coordinator.beginHoveringCollapsedFolderRail(folderID: nil)
-                            } else {
-                                coordinator.endHoveringCollapsedFolderRail()
-                            }
-                        }
-                        .onGeometryChange(for: CGRect.self) { proxy in
-                            proxy.frame(in: .named("mainWorkspace"))
-                        } action: { _, frame in
-                            guard frame.height > 0 else { return }
-                            if abs(frame.minY - coordinator.collapsedFolderRailMinY) >= 2 {
-                                coordinator.collapsedFolderRailMinY = frame.minY
-                            }
-                            if abs(frame.maxY - coordinator.collapsedFolderRailMaxY) >= 2 {
-                                coordinator.collapsedFolderRailMaxY = frame.maxY
-                            }
-                        }
-                        .onChange(of: isSidebarDragTargetingActive) { _, active in
-                            if active {
-                                coordinator.dismissCollapsedFolderPeekImmediately()
-                            }
-                        }
+                        collapsedSidebarSectionContent(section)
                     }
 
                     railDivider
-
-                    if !library.tagCounts.isEmpty {
-                        Button {
-                            isAllTagsPopoverPresented = true
-                        } label: {
-                            Image(systemName: "tag")
-                                .font(.system(size: 15, weight: .medium))
-                                .symbolVariant(isAllTagsPopoverPresented ? .fill : .none)
-                                .foregroundStyle(isAllTagsPopoverPresented ? activeAccent : CharkleTheme.secondaryInk(for: colorScheme))
-                                .frame(width: 38, height: 34)
-                                .background(
-                                    isAllTagsPopoverPresented
-                                        ? Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09)
-                                        : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
-                                )
-                                .contentShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
-                                .charkleContinuousHoverTarget(
-                                    id: "rail-tags",
-                                    in: Self.collapsedHoverScope,
-                                    controller: collapsedHoverController
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("全部标签")
-                        .charkleTooltip("全部标签 (\(library.tagCounts.count))", group: "sidebar-rail", edge: .trailing)
-                        .popover(isPresented: $isAllTagsPopoverPresented, arrowEdge: .trailing) {
-                            allTagsPopoverContent
-                                .environment(\.charkleAccentSource, accentSource)
-                                .tint(activeAccent)
-                        }
-                    }
 
                     railButton(destination: .trash, symbolName: "trash", tooltip: "废纸篓")
                         .contextMenu {
@@ -547,6 +402,188 @@ public struct SidebarView: View {
             .accessibilityLabel("设置")
             .charkleTooltip("设置", shortcut: "⌘,", group: "sidebar-rail", edge: .trailing)
             .padding(.vertical, 8)
+        }
+    }
+
+    private var visibleCollapsedSidebarSections: [SidebarSectionID] {
+        coordinator.sidebarSectionOrder.filter { section in
+            switch section {
+            case .library, .exploration, .moodboards:
+                return true
+            case .smartFolders:
+                return !library.smartFolders.isEmpty
+            case .folders:
+                return !library.childFolders(of: nil).isEmpty
+            case .tags:
+                return !library.tagCounts.isEmpty
+            }
+        }
+    }
+
+    private var visibleExpandedSidebarSections: [SidebarSectionID] {
+        coordinator.sidebarSectionOrder.filter { section in
+            section != .tags || !library.tagCounts.isEmpty
+        }
+    }
+
+    @ViewBuilder
+    private func collapsedSidebarSectionContent(_ section: SidebarSectionID) -> some View {
+        switch section {
+        case .library:
+            VStack(spacing: 6) {
+                railButton(destination: .allItems, symbolName: "square.grid.2x2", tooltip: "全部素材")
+                railButton(
+                    destination: .inbox,
+                    symbolName: "tray.and.arrow.down",
+                    tooltip: library.inboxCount > 0 ? "收件箱 (\(library.inboxCount))" : "收件箱",
+                    isDropHighlighted: dropTargetedInbox
+                )
+                .onDrop(of: [.plainText, .fileURL, .url, .image], isTargeted: $dropTargetedInbox) { providers in
+                    handleDrop(providers: providers, folderID: nil, boardID: nil)
+                }
+                .contextMenu {
+                    if !library.cutAssetIDs.isEmpty {
+                        Button {
+                            Task {
+                                let count = await library.pasteCutAssets(toFolderID: nil)
+                                coordinator.showToast("已将 \(count) 项移至收件箱", icon: "tray.and.arrow.down")
+                            }
+                        } label: {
+                            Label("粘贴至此 (\(library.cutAssetIDs.count))", systemImage: "doc.on.clipboard")
+                        }
+                    }
+                }
+                railButton(destination: .untagged, symbolName: "tag.slash", tooltip: "未打标签")
+                railButton(destination: .recent, symbolName: "clock", tooltip: "最近添加")
+            }
+        case .exploration:
+            railButton(destination: .pinterest, symbolName: "sparkles", tooltip: "Pinterest 空间")
+        case .moodboards:
+            railButton(destination: .moodboardsHome, symbolName: "rectangle.3.group", tooltip: "所有情绪板")
+        case .smartFolders:
+            VStack(spacing: 6) {
+                ForEach(library.smartFolders.prefix(6)) { sf in
+                    railButton(
+                        destination: .smartFolder(sf.id),
+                        symbolName: "folder.badge.gearshape",
+                        tooltip: "\(sf.name) (\(library.matchingCount(for: sf)))"
+                    )
+                }
+            }
+        case .folders:
+            let topFolders = library.childFolders(of: nil)
+            VStack(spacing: 6) {
+                ForEach(topFolders.prefix(8)) { folder in
+                    let isSelected = coordinator.selectedDestination == .folder(folder.id)
+                    let shape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+                    Button {
+                        coordinator.dismissCollapsedFolderPeekImmediately()
+                        withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
+                            onSelectDestination(.folder(folder.id))
+                        }
+                    } label: {
+                        CharkleFolderIcon(
+                            colorHex: folder.colorHex,
+                            customSymbol: folder.customSymbol,
+                            size: 19,
+                            isActive: isSelected
+                        )
+                        .frame(width: 38, height: 34)
+                        .background {
+                            if isSelected {
+                                shape
+                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09))
+                                    .matchedGeometryEffect(id: "sidebar-collapsed-selection-pill", in: collapsedSelectionNamespace)
+                            } else if dropTargetedFolderID == folder.id {
+                                shape
+                                    .fill(activeAccent.opacity(0.18))
+                                    .overlay(shape.strokeBorder(activeAccent, lineWidth: 1.5))
+                            }
+                        }
+                        .contentShape(shape)
+                        .charkleContinuousHoverTarget(
+                            id: "rail-folder:\(folder.id.uuidString)",
+                            in: Self.collapsedHoverScope,
+                            controller: collapsedHoverController
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(folder.name)
+                    .onHover { hovering in
+                        guard !isSidebarDragTargetingActive else { return }
+                        if hovering {
+                            coordinator.beginHoveringCollapsedFolderRail(folderID: folder.id)
+                        }
+                    }
+                    .onDrop(
+                        of: [.plainText, .fileURL, .url, .image],
+                        isTargeted: Binding(
+                            get: { dropTargetedFolderID == folder.id },
+                            set: { targeted in
+                                dropTargetedFolderID = targeted ? folder.id : (dropTargetedFolderID == folder.id ? nil : dropTargetedFolderID)
+                            }
+                        )
+                    ) { providers in
+                        handleDrop(providers: providers, folderID: folder.id, boardID: nil)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                if hovering {
+                    guard !isSidebarDragTargetingActive else { return }
+                    coordinator.beginHoveringCollapsedFolderRail(folderID: nil)
+                } else {
+                    coordinator.endHoveringCollapsedFolderRail()
+                }
+            }
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .named("mainWorkspace"))
+            } action: { _, frame in
+                guard frame.height > 0 else { return }
+                if abs(frame.minY - coordinator.collapsedFolderRailMinY) >= 2 {
+                    coordinator.collapsedFolderRailMinY = frame.minY
+                }
+                if abs(frame.maxY - coordinator.collapsedFolderRailMaxY) >= 2 {
+                    coordinator.collapsedFolderRailMaxY = frame.maxY
+                }
+            }
+            .onChange(of: isSidebarDragTargetingActive) { _, active in
+                if active {
+                    coordinator.dismissCollapsedFolderPeekImmediately()
+                }
+            }
+        case .tags:
+            Button {
+                isAllTagsPopoverPresented = true
+            } label: {
+                Image(systemName: "tag")
+                    .font(.system(size: 15, weight: .medium))
+                    .symbolVariant(isAllTagsPopoverPresented ? .fill : .none)
+                    .foregroundStyle(isAllTagsPopoverPresented ? activeAccent : CharkleTheme.secondaryInk(for: colorScheme))
+                    .frame(width: 38, height: 34)
+                    .background(
+                        isAllTagsPopoverPresented
+                            ? Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09)
+                            : Color.clear,
+                        in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
+                    .charkleContinuousHoverTarget(
+                        id: "rail-tags",
+                        in: Self.collapsedHoverScope,
+                        controller: collapsedHoverController
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("全部标签")
+            .charkleTooltip("全部标签 (\(library.tagCounts.count))", group: "sidebar-rail", edge: .trailing)
+            .popover(isPresented: $isAllTagsPopoverPresented, arrowEdge: .trailing) {
+                allTagsPopoverContent
+                    .environment(\.charkleAccentSource, accentSource)
+                    .tint(activeAccent)
+            }
         }
     }
 
@@ -659,408 +696,14 @@ public struct SidebarView: View {
             sidebarSectionDivider
 
             ScrollView(.vertical) {
+                let orderedSections = visibleExpandedSidebarSections
                 VStack(alignment: .leading, spacing: 14) {
-                // Section 1: Library
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        sectionHeader("素材库")
-                        Spacer()
-                        if let onOpenSmartDeduplication {
-                            Button {
-                                onOpenSmartDeduplication(nil)
-                            } label: {
-                                Image(systemName: "square.on.square.dashed")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 22, height: 22)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("智能去重")
-                            .charkleTooltip("智能去重", shortcut: "⇧⌘D", group: "sidebar-headers", edge: .trailing)
-                        }
-                    }
-                    .padding(.trailing, 10)
-                    sidebarRow(
-                        destination: .allItems,
-                        symbolName: "square.grid.2x2",
-                        title: "全部素材",
-                        badgeCount: library.activeAssetCount
-                    )
-                    sidebarRow(
-                        destination: .inbox,
-                        symbolName: "tray.and.arrow.down",
-                        title: "收件箱",
-                        badgeCount: library.inboxCount,
-                        isDropHighlighted: dropTargetedInbox
-                    )
-                    .onDrop(of: [.plainText, .fileURL, .url, .image], isTargeted: $dropTargetedInbox) { providers in
-                        handleDrop(providers: providers, folderID: nil, boardID: nil)
-                    }
-                    .contextMenu {
-                        if !library.cutAssetIDs.isEmpty {
-                            Button {
-                                Task {
-                                    let count = await library.pasteCutAssets(toFolderID: nil)
-                                    coordinator.showToast("已将 \(count) 项移至收件箱", icon: "tray.and.arrow.down")
-                                }
-                            } label: {
-                                Label("粘贴至此 (\(library.cutAssetIDs.count))", systemImage: "doc.on.clipboard")
-                            }
-                        }
-                    }
-                    sidebarRow(
-                        destination: .untagged,
-                        symbolName: "tag.slash",
-                        title: "未打标签",
-                        badgeCount: library.untaggedAssetCount
-                    )
-                    sidebarRow(
-                        destination: .recent,
-                        symbolName: "clock",
-                        title: "最近添加"
-                    )
-                    sidebarRow(
-                        destination: .trash,
-                        symbolName: "trash",
-                        title: "废纸篓"
-                    )
-                    .contextMenu {
-                        let hasTrashItems = coordinator.selectedDestination == .trash
-                            ? !library.assets.isEmpty
-                            : library.allAssetsByID.values.contains(where: \.isTrashed)
-                        if let onRequestEmptyTrash {
-                            Button(role: .destructive) {
-                                onRequestEmptyTrash()
-                            } label: {
-                                Label("清空废纸篓…", systemImage: "trash.slash")
-                            }
-                            .disabled(!hasTrashItems)
-                        }
-                    }
-                }
-
-                sidebarSectionDivider
-
-                // Section: Pinterest Infinite Exploration Space
-                VStack(alignment: .leading, spacing: 2) {
-                    sectionHeader("灵感发现")
-                    sidebarRow(
-                        destination: .pinterest,
-                        symbolName: "sparkles",
-                        title: "Pinterest 空间"
-                    )
-                }
-
-                sidebarSectionDivider
-
-                // Section 2: Moodboards
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        sectionHeader("情绪板")
-                        Spacer()
-                        Button {
-                            coordinator.presentMoodboardGenerator(entry: .prompt)
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                Text("新建")
-                                    .font(CharkleTheme.text(.caption, weight: .medium))
-                                    .lineLimit(1)
-                            }
-                        }
-                        .buttonStyle(CharkleButtonStyle(.subtle, size: .xs, cornerRadius: 999))
-                        .charkleTooltip("新建情绪板", shortcut: "⌘N", group: "sidebar-headers", edge: .trailing)
-                    }
-                    .padding(.trailing, 10)
-
-                    sidebarRow(
-                        destination: .moodboardsHome,
-                        symbolName: "rectangle.3.group",
-                        title: "所有情绪板",
-                        badgeCount: moodboards.boards.count
-                    )
-
-                    ForEach(moodboards.boards) { board in
-                        let isActiveTarget = coordinator.activeMoodboardID == board.id
-                        sidebarRow(
-                            destination: .moodboard(board.id),
-                            symbolName: "sparkles.rectangle.stack",
-                            title: board.title,
-                            badgeCount: board.itemCount,
-                            isActiveMoodboard: isActiveTarget,
-                            isPinnedOffline: board.pinnedOffline,
-                            isDropHighlighted: dropTargetedBoardID == board.id
+                    ForEach(Array(orderedSections.enumerated()), id: \.element) { idx, section in
+                        reorderableExpandedSection(
+                            section,
+                            visibleSections: orderedSections,
+                            showsTopDivider: idx > 0
                         )
-                        .onDrop(
-                            of: [.plainText, .fileURL, .url, .image],
-                            isTargeted: Binding(
-                                get: { dropTargetedBoardID == board.id },
-                                set: { targeted in
-                                    dropTargetedBoardID = targeted ? board.id : (dropTargetedBoardID == board.id ? nil : dropTargetedBoardID)
-                                }
-                            )
-                        ) { providers in
-                            handleDrop(providers: providers, folderID: nil, boardID: board.id)
-                        }
-                        .contextMenu {
-                            Button {
-                                coordinator.activeMoodboardID = board.id
-                                coordinator.showToast("已设为活跃情绪板「\(board.title)」", icon: "checkmark.circle.fill")
-                            } label: {
-                                Label("设为活跃情绪板", systemImage: isActiveTarget ? "checkmark" : "star")
-                            }
-                            Button {
-                                let nextPinned = !board.pinnedOffline
-                                Task {
-                                    await moodboards.togglePinnedOffline(id: board.id)
-                                    coordinator.showToast(
-                                        nextPinned ? "已保留整板在本地" : "已取消整板本地保留",
-                                        icon: nextPinned ? "arrow.down.circle.fill" : "icloud"
-                                    )
-                                }
-                            } label: {
-                                Label(
-                                    "保留整板离线",
-                                    systemImage: board.pinnedOffline ? "checkmark" : "arrow.down.circle"
-                                )
-                            }
-                            Divider()
-                            Button(role: .destructive) {
-                                pendingDeleteBoard = board
-                            } label: {
-                                Label("删除情绪板…", systemImage: "trash")
-                            }
-                        }
-                    }
-                }
-
-                sidebarSectionDivider
-
-                // Section 3: Smart Folders
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        sectionHeader("智能文件夹")
-                        Spacer()
-                        Button {
-                            coordinator.editingSmartFolder = nil
-                            coordinator.isSmartFolderEditorPresented = true
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 22, height: 22)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("新建智能文件夹")
-                        .charkleTooltip("新建智能文件夹", group: "sidebar-headers", edge: .trailing)
-                    }
-                    .padding(.trailing, 10)
-
-                    if library.smartFolders.isEmpty {
-                        Button {
-                            coordinator.editingSmartFolder = nil
-                            coordinator.isSmartFolderEditorPresented = true
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "folder.badge.gearshape")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(.tertiary)
-                                Text("新建规则…")
-                                    .font(CharkleTheme.text(.caption))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 5)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    } else {
-                        ForEach(library.smartFolders) { sf in
-                            sidebarRow(
-                                destination: .smartFolder(sf.id),
-                                symbolName: "folder.badge.gearshape",
-                                title: sf.name,
-                                badgeCount: library.matchingCount(for: sf),
-                                dotColorHex: sf.colorHex
-                            )
-                            .contextMenu {
-                                Button {
-                                    coordinator.editingSmartFolder = sf
-                                    coordinator.isSmartFolderEditorPresented = true
-                                } label: {
-                                    Label("编辑规则…", systemImage: "slider.horizontal.3")
-                                }
-                                Divider()
-                                Button(role: .destructive) {
-                                    Task {
-                                        await library.deleteSmartFolder(id: sf.id)
-                                        if coordinator.selectedDestination == .smartFolder(sf.id) {
-                                            onSelectDestination(.allItems)
-                                        }
-                                        coordinator.showToast("已删除「\(sf.name)」", icon: "trash")
-                                    }
-                                } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                sidebarSectionDivider
-
-                // Section 4: Hierarchical Folders (with drag-to-reorder, drag-to-nest & external Finder folder drop)
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 4) {
-                        sectionHeader("文件夹")
-                        Spacer()
-                        if library.folders.count > 1 {
-                            Menu {
-                                Button("按名称 A→Z 排序") {
-                                    Task { await sortRootFoldersAlphabetically() }
-                                }
-                                Button("按素材数量降序") {
-                                    Task { await sortRootFoldersByCount() }
-                                }
-                            } label: {
-                                Image(systemName: "arrow.up.arrow.down")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 20, height: 22)
-                                    .contentShape(Rectangle())
-                            }
-                            .menuStyle(.button)
-                            .buttonStyle(CharkleMenuTriggerButtonStyle())
-                            .menuIndicator(.hidden)
-                            .fixedSize()
-                            .frame(width: 20)
-                            .accessibilityLabel("排序文件夹")
-                            .charkleTooltip("排序文件夹", group: "sidebar-headers", edge: .trailing)
-                        }
-                        if let onImportMaterialPackage {
-                            Button {
-                                onImportMaterialPackage()
-                            } label: {
-                                Image(systemName: "square.and.arrow.down")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 20, height: 22)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("导入素材包")
-                            .charkleTooltip("导入素材包", shortcut: "⇧⌘I", group: "sidebar-headers", edge: .trailing)
-                        }
-                        Button {
-                            toggleFolderCreation(target: .root)
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 22, height: 22)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("新建文件夹")
-                        .charkleTooltip("新建文件夹", group: "sidebar-headers", edge: .trailing)
-                    }
-                    .padding(.trailing, 10)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous)
-                            .fill(dropTargetedFolderRoot ? activeAccent.opacity(0.14) : Color.clear)
-                            .padding(.horizontal, 8)
-                    )
-                    .onDrop(of: [.plainText, .fileURL, .url], isTargeted: $dropTargetedFolderRoot) { providers in
-                        handleFolderHeaderDrop(providers: providers)
-                    }
-
-                    if creationTarget == .root {
-                        inlineFolderCreatorRow(placeholder: "新文件夹名称", depth: 0)
-                    }
-
-                    if library.folders.isEmpty && creationTarget == nil {
-                        Text("暂无文件夹")
-                            .font(CharkleTheme.text(.caption))
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .onDrop(of: [.fileURL, .url], isTargeted: $dropTargetedFolderRoot) { providers in
-                                handleFolderHeaderDrop(providers: providers)
-                            }
-                    } else {
-                        let tree = visibleFolderTree
-                        let rootFolderCount = library.childFolders(of: nil).count
-                        let activeSlotRowIdx = activeFolderDropSlotRowIndex(in: tree)
-                        ForEach(Array(tree.enumerated()), id: \.element.id) { rowIndex, node in
-                            let folder = node.folder
-                            let ripple: (offset: CGFloat, delay: Double) = {
-                                guard let slotIdx = activeSlotRowIdx, !reduceMotion else { return (0, 0) }
-                                if rowIndex < slotIdx {
-                                    let dist = (slotIdx - 1) - rowIndex
-                                    return (
-                                        -CharkleMotion.rippleOffset(distance: dist, amplitude: 4.5),
-                                        CharkleMotion.rippleDelay(distance: dist)
-                                    )
-                                } else {
-                                    let dist = rowIndex - slotIdx
-                                    return (
-                                        CharkleMotion.rippleOffset(distance: dist, amplitude: 4.5),
-                                        CharkleMotion.rippleDelay(distance: dist)
-                                    )
-                                }
-                            }()
-                            // Top insertion slot for reordering / dropping an external folder right before this row
-                            folderDropInsertionSlot(
-                                parentID: folder.parentID,
-                                insertIndex: node.siblingIndex,
-                                depth: node.depth
-                            )
-
-                            if renamingFolderID == folder.id {
-                                inlineFolderRenameRow(folder: folder, depth: node.depth)
-                            } else {
-                                folderTreeRow(node, visibleTree: tree)
-                                    .offset(y: ripple.offset)
-                                    .animation(
-                                        CharkleMotion.accessible(CharkleMotion.uiSpring, reduced: reduceMotion)
-                                            .delay(ripple.delay),
-                                        value: dropTargetedSlot
-                                    )
-                            }
-
-                            if creationTarget == .subfolder(folder.id) {
-                                inlineFolderCreatorRow(placeholder: "子文件夹名称", depth: node.depth + 1)
-                            }
-
-                            // Trailing slot after the last child sibling inside a nested subfolder
-                            if folder.parentID != nil && node.siblingIndex == node.siblingCount - 1 && !node.isExpanded {
-                                folderDropInsertionSlot(
-                                    parentID: folder.parentID,
-                                    insertIndex: node.siblingCount,
-                                    depth: node.depth
-                                )
-                            }
-                        }
-
-                        // Dedicated bottom trailing slot for top-level folders (always present even when the last root folder is expanded)
-                        folderDropInsertionSlot(
-                            parentID: nil,
-                            insertIndex: rootFolderCount,
-                            depth: 0,
-                            isBottomRootZone: true
-                        )
-                    }
-                }
-
-                    // Section 5: Smart Capped Tags (Top 10 Most Used + up to 5 Recent Frequent + "View All" Popover)
-                    if !library.tagCounts.isEmpty {
-                        sidebarSectionDivider
-                        sidebarTagsSection
                     }
                 }
                 .padding(.top, 10)
@@ -1106,9 +749,538 @@ public struct SidebarView: View {
         }
     }
 
+    // MARK: - Reorderable Expanded Sidebar Sections
+
+    @ViewBuilder
+    private func reorderableExpandedSection(
+        _ section: SidebarSectionID,
+        visibleSections: [SidebarSectionID],
+        showsTopDivider: Bool
+    ) -> some View {
+        let isDraggingSelf = draggingSidebarSection == section
+        let isDropHighlighted = dropTargetSidebarSection == section && draggingSidebarSection != nil && !isDraggingSelf
+        VStack(alignment: .leading, spacing: 0) {
+            if showsTopDivider {
+                sidebarSectionDivider
+                    .padding(.bottom, 14)
+            }
+            expandedSidebarSectionBody(section, visibleSections: visibleSections)
+                .opacity(isDraggingSelf ? 0.48 : 1.0)
+                .overlay(alignment: .top) {
+                    if isDropHighlighted {
+                        Capsule(style: .continuous)
+                            .fill(activeAccent)
+                            .frame(height: 2)
+                            .padding(.horizontal, 12)
+                            .offset(y: -4)
+                            .allowsHitTesting(false)
+                    }
+                }
+        }
+        .onDrop(
+            of: [.plainText],
+            delegate: SidebarSectionDropDelegate(
+                targetSection: section,
+                draggingSection: $draggingSidebarSection,
+                dropTargetSection: $dropTargetSidebarSection,
+                reduceMotion: reduceMotion,
+                onMove: { dragged, target in
+                    coordinator.moveSidebarSection(dragged, toTarget: target)
+                }
+            )
+        )
+    }
+
+    private func draggableSectionHeader(
+        _ title: String,
+        section: SidebarSectionID,
+        visibleSections: [SidebarSectionID]
+    ) -> some View {
+        let visIdx = visibleSections.firstIndex(of: section)
+        let canMoveUp = (visIdx ?? 0) > 0
+        let canMoveDown = visIdx.map { $0 < visibleSections.count - 1 } ?? false
+        let isHighlighted = hoveredSidebarSectionHeader == section || draggingSidebarSection == section
+        return HStack(spacing: 4) {
+            Text(title)
+                .font(CharkleTheme.text(.caption, weight: .semibold))
+                .tracking(0.3)
+                .foregroundStyle(.secondary.opacity(isHighlighted ? 0.96 : 0.82))
+                .lineLimit(1)
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 8.5, weight: .semibold))
+                .foregroundStyle(.tertiary)
+                .opacity(isHighlighted ? 0.72 : 0)
+                .animation(CharkleMotion.accessible(CharkleMotion.hoverPress, reduced: reduceMotion), value: isHighlighted)
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 4)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering {
+                hoveredSidebarSectionHeader = section
+            } else if hoveredSidebarSectionHeader == section {
+                hoveredSidebarSectionHeader = nil
+            }
+        }
+        .onDrag {
+            draggingSidebarSection = section
+            return NSItemProvider(object: CharkleDragIdentifiers.encodeSidebarSection(section.rawValue) as NSString)
+        }
+        .contextMenu {
+            Button {
+                withAnimation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion)) {
+                    coordinator.stepSidebarSection(section, delta: -1, visibleSections: visibleSections)
+                }
+            } label: {
+                Label("上移分组", systemImage: "arrow.up")
+            }
+            .disabled(!canMoveUp)
+
+            Button {
+                withAnimation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion)) {
+                    coordinator.stepSidebarSection(section, delta: 1, visibleSections: visibleSections)
+                }
+            } label: {
+                Label("下移分组", systemImage: "arrow.down")
+            }
+            .disabled(!canMoveDown)
+
+            Divider()
+
+            Button {
+                withAnimation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion)) {
+                    coordinator.moveSidebarSectionToTop(section)
+                }
+            } label: {
+                Label("置顶分组", systemImage: "arrow.up.to.line")
+            }
+            .disabled(!canMoveUp)
+
+            Button {
+                withAnimation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion)) {
+                    coordinator.moveSidebarSectionToBottom(section)
+                }
+            } label: {
+                Label("置底分组", systemImage: "arrow.down.to.line")
+            }
+            .disabled(!canMoveDown)
+
+            if coordinator.isSidebarSectionOrderCustomized {
+                Divider()
+                Button {
+                    withAnimation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion)) {
+                        coordinator.resetSidebarSectionOrder()
+                    }
+                    coordinator.showToast("已恢复侧边栏默认分组顺序", icon: "arrow.counterclockwise")
+                } label: {
+                    Label("恢复默认侧栏顺序", systemImage: "arrow.counterclockwise")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func expandedSidebarSectionBody(
+        _ section: SidebarSectionID,
+        visibleSections: [SidebarSectionID]
+    ) -> some View {
+        switch section {
+        case .library:
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    draggableSectionHeader("素材库", section: .library, visibleSections: visibleSections)
+                    Spacer()
+                    if let onOpenSmartDeduplication {
+                        Button {
+                            onOpenSmartDeduplication(nil)
+                        } label: {
+                            Image(systemName: "square.on.square.dashed")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("智能去重")
+                        .charkleTooltip("智能去重", shortcut: "⇧⌘D", group: "sidebar-headers", edge: .trailing)
+                    }
+                }
+                .padding(.trailing, 10)
+                sidebarRow(
+                    destination: .allItems,
+                    symbolName: "square.grid.2x2",
+                    title: "全部素材",
+                    badgeCount: library.activeAssetCount
+                )
+                sidebarRow(
+                    destination: .inbox,
+                    symbolName: "tray.and.arrow.down",
+                    title: "收件箱",
+                    badgeCount: library.inboxCount,
+                    isDropHighlighted: dropTargetedInbox
+                )
+                .onDrop(of: [.plainText, .fileURL, .url, .image], isTargeted: $dropTargetedInbox) { providers in
+                    handleDrop(providers: providers, folderID: nil, boardID: nil)
+                }
+                .contextMenu {
+                    if !library.cutAssetIDs.isEmpty {
+                        Button {
+                            Task {
+                                let count = await library.pasteCutAssets(toFolderID: nil)
+                                coordinator.showToast("已将 \(count) 项移至收件箱", icon: "tray.and.arrow.down")
+                            }
+                        } label: {
+                            Label("粘贴至此 (\(library.cutAssetIDs.count))", systemImage: "doc.on.clipboard")
+                        }
+                    }
+                }
+                sidebarRow(
+                    destination: .untagged,
+                    symbolName: "tag.slash",
+                    title: "未打标签",
+                    badgeCount: library.untaggedAssetCount
+                )
+                sidebarRow(
+                    destination: .recent,
+                    symbolName: "clock",
+                    title: "最近添加"
+                )
+                sidebarRow(
+                    destination: .trash,
+                    symbolName: "trash",
+                    title: "废纸篓"
+                )
+                .contextMenu {
+                    let hasTrashItems = coordinator.selectedDestination == .trash
+                        ? !library.assets.isEmpty
+                        : library.allAssetsByID.values.contains(where: \.isTrashed)
+                    if let onRequestEmptyTrash {
+                        Button(role: .destructive) {
+                            onRequestEmptyTrash()
+                        } label: {
+                            Label("清空废纸篓…", systemImage: "trash.slash")
+                        }
+                        .disabled(!hasTrashItems)
+                    }
+                }
+            }
+
+        case .exploration:
+            VStack(alignment: .leading, spacing: 2) {
+                draggableSectionHeader("灵感发现", section: .exploration, visibleSections: visibleSections)
+                sidebarRow(
+                    destination: .pinterest,
+                    symbolName: "sparkles",
+                    title: "Pinterest 空间"
+                )
+            }
+
+        case .moodboards:
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    draggableSectionHeader("情绪板", section: .moodboards, visibleSections: visibleSections)
+                    Spacer()
+                    Button {
+                        coordinator.presentMoodboardGenerator(entry: .prompt)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text("新建")
+                                .font(CharkleTheme.text(.caption, weight: .medium))
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(CharkleButtonStyle(.subtle, size: .xs, cornerRadius: 999))
+                    .charkleTooltip("新建情绪板", shortcut: "⌘N", group: "sidebar-headers", edge: .trailing)
+                }
+                .padding(.trailing, 10)
+
+                sidebarRow(
+                    destination: .moodboardsHome,
+                    symbolName: "rectangle.3.group",
+                    title: "所有情绪板",
+                    badgeCount: moodboards.boards.count
+                )
+
+                ForEach(moodboards.boards) { board in
+                    let isActiveTarget = coordinator.activeMoodboardID == board.id
+                    sidebarRow(
+                        destination: .moodboard(board.id),
+                        symbolName: "sparkles.rectangle.stack",
+                        title: board.title,
+                        badgeCount: board.itemCount,
+                        isActiveMoodboard: isActiveTarget,
+                        isPinnedOffline: board.pinnedOffline,
+                        isDropHighlighted: dropTargetedBoardID == board.id
+                    )
+                    .onDrop(
+                        of: [.plainText, .fileURL, .url, .image],
+                        isTargeted: Binding(
+                            get: { dropTargetedBoardID == board.id },
+                            set: { targeted in
+                                dropTargetedBoardID = targeted ? board.id : (dropTargetedBoardID == board.id ? nil : dropTargetedBoardID)
+                            }
+                        )
+                    ) { providers in
+                        handleDrop(providers: providers, folderID: nil, boardID: board.id)
+                    }
+                    .contextMenu {
+                        Button {
+                            coordinator.activeMoodboardID = board.id
+                            coordinator.showToast("已设为活跃情绪板「\(board.title)」", icon: "checkmark.circle.fill")
+                        } label: {
+                            Label("设为活跃情绪板", systemImage: isActiveTarget ? "checkmark" : "star")
+                        }
+                        Button {
+                            let nextPinned = !board.pinnedOffline
+                            Task {
+                                await moodboards.togglePinnedOffline(id: board.id)
+                                coordinator.showToast(
+                                    nextPinned ? "已保留整板在本地" : "已取消整板本地保留",
+                                    icon: nextPinned ? "arrow.down.circle.fill" : "icloud"
+                                )
+                            }
+                        } label: {
+                            Label(
+                                "保留整板离线",
+                                systemImage: board.pinnedOffline ? "checkmark" : "arrow.down.circle"
+                            )
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            pendingDeleteBoard = board
+                        } label: {
+                            Label("删除情绪板…", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+
+        case .smartFolders:
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    draggableSectionHeader("智能文件夹", section: .smartFolders, visibleSections: visibleSections)
+                    Spacer()
+                    Button {
+                        coordinator.editingSmartFolder = nil
+                        coordinator.isSmartFolderEditorPresented = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("新建智能文件夹")
+                    .charkleTooltip("新建智能文件夹", group: "sidebar-headers", edge: .trailing)
+                }
+                .padding(.trailing, 10)
+
+                if library.smartFolders.isEmpty {
+                    Button {
+                        coordinator.editingSmartFolder = nil
+                        coordinator.isSmartFolderEditorPresented = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder.badge.gearshape")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(.tertiary)
+                            Text("新建规则…")
+                                .font(CharkleTheme.text(.caption))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 5)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    ForEach(library.smartFolders) { sf in
+                        sidebarRow(
+                            destination: .smartFolder(sf.id),
+                            symbolName: "folder.badge.gearshape",
+                            title: sf.name,
+                            badgeCount: library.matchingCount(for: sf),
+                            dotColorHex: sf.colorHex
+                        )
+                        .contextMenu {
+                            Button {
+                                coordinator.editingSmartFolder = sf
+                                coordinator.isSmartFolderEditorPresented = true
+                            } label: {
+                                Label("编辑规则…", systemImage: "slider.horizontal.3")
+                            }
+                            Divider()
+                            Button(role: .destructive) {
+                                Task {
+                                    await library.deleteSmartFolder(id: sf.id)
+                                    if coordinator.selectedDestination == .smartFolder(sf.id) {
+                                        onSelectDestination(.allItems)
+                                    }
+                                    coordinator.showToast("已删除「\(sf.name)」", icon: "trash")
+                                }
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+
+        case .folders:
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 4) {
+                    draggableSectionHeader("文件夹", section: .folders, visibleSections: visibleSections)
+                    Spacer()
+                    if library.folders.count > 1 {
+                        Menu {
+                            Button("按名称 A→Z 排序") {
+                                Task { await sortRootFoldersAlphabetically() }
+                            }
+                            Button("按素材数量降序") {
+                                Task { await sortRootFoldersByCount() }
+                            }
+                        } label: {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .menuStyle(.button)
+                        .buttonStyle(CharkleMenuTriggerButtonStyle())
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .frame(width: 20)
+                        .accessibilityLabel("排序文件夹")
+                        .charkleTooltip("排序文件夹", group: "sidebar-headers", edge: .trailing)
+                    }
+                    if let onImportMaterialPackage {
+                        Button {
+                            onImportMaterialPackage()
+                        } label: {
+                            Image(systemName: "square.and.arrow.down")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("导入素材包")
+                        .charkleTooltip("导入素材包", shortcut: "⇧⌘I", group: "sidebar-headers", edge: .trailing)
+                    }
+                    Button {
+                        toggleFolderCreation(target: .root)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("新建文件夹")
+                    .charkleTooltip("新建文件夹", group: "sidebar-headers", edge: .trailing)
+                }
+                .padding(.trailing, 10)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous)
+                        .fill(dropTargetedFolderRoot && draggingSidebarSection == nil ? activeAccent.opacity(0.14) : Color.clear)
+                        .padding(.horizontal, 8)
+                )
+                .onDrop(of: [.plainText, .fileURL, .url], isTargeted: $dropTargetedFolderRoot) { providers in
+                    guard draggingSidebarSection == nil else { return false }
+                    return handleFolderHeaderDrop(providers: providers)
+                }
+
+                if creationTarget == .root {
+                    inlineFolderCreatorRow(placeholder: "新文件夹名称", depth: 0)
+                }
+
+                if library.folders.isEmpty && creationTarget == nil {
+                    Text("暂无文件夹")
+                        .font(CharkleTheme.text(.caption))
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .onDrop(of: [.fileURL, .url], isTargeted: $dropTargetedFolderRoot) { providers in
+                            guard draggingSidebarSection == nil else { return false }
+                            return handleFolderHeaderDrop(providers: providers)
+                        }
+                } else {
+                    let tree = visibleFolderTree
+                    let rootFolderCount = library.childFolders(of: nil).count
+                    let activeSlotRowIdx = activeFolderDropSlotRowIndex(in: tree)
+                    ForEach(Array(tree.enumerated()), id: \.element.id) { rowIndex, node in
+                        let folder = node.folder
+                        let ripple: (offset: CGFloat, delay: Double) = {
+                            guard let slotIdx = activeSlotRowIdx, !reduceMotion else { return (0, 0) }
+                            if rowIndex < slotIdx {
+                                let dist = (slotIdx - 1) - rowIndex
+                                return (
+                                    -CharkleMotion.rippleOffset(distance: dist, amplitude: 4.5),
+                                    CharkleMotion.rippleDelay(distance: dist)
+                                )
+                            } else {
+                                let dist = rowIndex - slotIdx
+                                return (
+                                    CharkleMotion.rippleOffset(distance: dist, amplitude: 4.5),
+                                    CharkleMotion.rippleDelay(distance: dist)
+                                )
+                            }
+                        }()
+                        folderDropInsertionSlot(
+                            parentID: folder.parentID,
+                            insertIndex: node.siblingIndex,
+                            depth: node.depth
+                        )
+
+                        if renamingFolderID == folder.id {
+                            inlineFolderRenameRow(folder: folder, depth: node.depth)
+                        } else {
+                            folderTreeRow(node, visibleTree: tree)
+                                .offset(y: ripple.offset)
+                                .animation(
+                                    CharkleMotion.accessible(CharkleMotion.uiSpring, reduced: reduceMotion)
+                                        .delay(ripple.delay),
+                                    value: dropTargetedSlot
+                                )
+                        }
+
+                        if creationTarget == .subfolder(folder.id) {
+                            inlineFolderCreatorRow(placeholder: "子文件夹名称", depth: node.depth + 1)
+                        }
+
+                        if folder.parentID != nil && node.siblingIndex == node.siblingCount - 1 && !node.isExpanded {
+                            folderDropInsertionSlot(
+                                parentID: folder.parentID,
+                                insertIndex: node.siblingCount,
+                                depth: node.depth
+                            )
+                        }
+                    }
+
+                    folderDropInsertionSlot(
+                        parentID: nil,
+                        insertIndex: rootFolderCount,
+                        depth: 0,
+                        isBottomRootZone: true
+                    )
+                }
+            }
+
+        case .tags:
+            sidebarTagsSection(visibleSections: visibleSections)
+        }
+    }
+
     // MARK: - Smart Capped Tags Section & Searchable All-Tags Popover
 
-    private var sidebarTagsSection: some View {
+    private func sidebarTagsSection(visibleSections: [SidebarSectionID]) -> some View {
         let recentFive = library.recentFrequentSidebarTags
         let recentSet = Set(recentFive.map { $0.name.lowercased() })
         let topTen = library.topTenSidebarTags
@@ -1133,7 +1305,7 @@ public struct SidebarView: View {
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        sectionHeader("标签")
+                        draggableSectionHeader("标签", section: .tags, visibleSections: visibleSections)
                         Text("\(library.tagCounts.count)")
                             .font(CharkleTheme.text(.caption, weight: .medium, design: .rounded))
                             .monospacedDigit()
@@ -2103,16 +2275,6 @@ extension SidebarView {
         CharkleHairlineDivider(horizontalInset: 14)
     }
 
-    private func sectionHeader(_ title: String) -> some View {
-        Text(title)
-            .font(CharkleTheme.text(.caption, weight: .semibold))
-            .tracking(0.3)
-            .foregroundStyle(.secondary.opacity(0.82))
-            .lineLimit(1)
-            .padding(.horizontal, 14)
-            .padding(.bottom, 4)
-    }
-
     private func sidebarRow(
         destination: SidebarDestination,
         symbolName: String,
@@ -2219,6 +2381,7 @@ extension SidebarView {
     }
 
     private func handleFolderHeaderDrop(providers: [NSItemProvider]) -> Bool {
+        guard draggingSidebarSection == nil else { return false }
         guard !providers.isEmpty else { return false }
         let syncPayload = CharkleDragPasteboardResolver.resolveSynchronously(
             from: NSPasteboard(name: .drag),
@@ -2807,6 +2970,43 @@ public struct CollapsedSidebarFolderPeekOverlay: View {
             } else if localHoveredFolderID == folder.id {
                 localHoveredFolderID = nil
             }
+        }
+    }
+}
+
+private struct SidebarSectionDropDelegate: DropDelegate {
+    let targetSection: SidebarSectionID
+    @Binding var draggingSection: SidebarSectionID?
+    @Binding var dropTargetSection: SidebarSectionID?
+    let reduceMotion: Bool
+    let onMove: (SidebarSectionID, SidebarSectionID) -> Void
+
+    func validateDrop(info: DropInfo) -> Bool {
+        draggingSection != nil
+    }
+
+    func dropEntered(info: DropInfo) {
+        guard let dragged = draggingSection else { return }
+        dropTargetSection = targetSection
+        guard dragged != targetSection else { return }
+        withAnimation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion)) {
+            onMove(dragged, targetSection)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        draggingSection != nil ? DropProposal(operation: .move) : DropProposal(operation: .cancel)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingSection = nil
+        dropTargetSection = nil
+        return true
+    }
+
+    func dropExited(info: DropInfo) {
+        if dropTargetSection == targetSection {
+            dropTargetSection = nil
         }
     }
 }

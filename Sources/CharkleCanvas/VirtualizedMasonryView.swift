@@ -1818,6 +1818,7 @@ private final class MasonryTileLayer {
         boundAssetID = nil
         boundAsset = nil
         imageLayer.contents = nil
+        imageLayer.backgroundColor = nil
         imageLayer.opacity = 1.0
 
         selectedCheckLayer?.contents = nil
@@ -2152,7 +2153,9 @@ private final class MasonryTileLayer {
 
         if proceduralNeedsRefresh && sameAsset && !forceReloadImage {
             if let cached = loader?.cachedCGImage(for: asset.id, tier: .grid520) {
-                imageLayer.backgroundColor = cardSurfaceCG
+                imageLayer.backgroundColor = AlphaTransparencyStage.shouldUseAlphaBackdrop(for: asset, cgImage: cached)
+                    ? AlphaTransparencyStage.cgPatternColor(isDark: isDark)
+                    : cardSurfaceCG
                 imageLayer.contents = cached
                 isShowingProceduralImage = false
                 lastProceduralKey = nil
@@ -2168,7 +2171,9 @@ private final class MasonryTileLayer {
         loadTask = nil
 
         if let cached = loader?.cachedCGImage(for: asset.id, tier: .grid520) {
-            imageLayer.backgroundColor = cardSurfaceCG
+            imageLayer.backgroundColor = AlphaTransparencyStage.shouldUseAlphaBackdrop(for: asset, cgImage: cached)
+                ? AlphaTransparencyStage.cgPatternColor(isDark: isDark)
+                : cardSurfaceCG
             imageLayer.contents = cached
             isShowingProceduralImage = false
             lastProceduralKey = nil
@@ -2229,7 +2234,9 @@ private final class MasonryTileLayer {
             CATransaction.setDisableActions(true)
             if let cg {
                 self.imageLayer.contents = cg
-                self.imageLayer.backgroundColor = cardSurfaceCG
+                self.imageLayer.backgroundColor = AlphaTransparencyStage.shouldUseAlphaBackdrop(for: asset, cgImage: cg)
+                    ? AlphaTransparencyStage.cgPatternColor(isDark: isDark)
+                    : cardSurfaceCG
                 self.isShowingProceduralImage = false
                 self.needsDeferredProceduralRender = false
                 self.lastProceduralKey = nil

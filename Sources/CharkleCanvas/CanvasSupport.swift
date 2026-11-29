@@ -7,6 +7,89 @@ public struct CharkleCanvasModuleInfo: Sendable {
     public static let version = "1.5.1"
 }
 
+/// Calm neutral studio checkerboard stage for alpha-transparent PNG / SVG / WebP / GIF / Design assets:
+/// eliminates glaring white backgrounds in Dark Mode while keeping both light and dark strokes legible.
+public nonisolated enum AlphaTransparencyStage {
+    public static func supportsAlphaBackdrop(for asset: AssetRecord) -> Bool {
+        guard !asset.fileName.lowercased().hasSuffix(".swatch") else { return false }
+        guard asset.mediaKind == .image || asset.mediaKind == .animatedImage || asset.mediaKind == .designFile else {
+            return false
+        }
+        return MediaPipeline.mayHaveAlphaExtension(fileName: asset.fileName)
+    }
+
+    public static func cgImageHasAlphaChannel(_ image: CGImage) -> Bool {
+        switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast:
+            return false
+        default:
+            return true
+        }
+    }
+
+    public static func shouldUseAlphaBackdrop(for asset: AssetRecord, cgImage: CGImage) -> Bool {
+        supportsAlphaBackdrop(for: asset) && cgImageHasAlphaChannel(cgImage)
+    }
+
+    @MainActor
+    public static func shouldUseAlphaBackdrop(for asset: AssetRecord, nsImage: NSImage) -> Bool {
+        guard supportsAlphaBackdrop(for: asset) else { return false }
+        if let cg = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return cgImageHasAlphaChannel(cg)
+        }
+        return true
+    }
+
+    @MainActor
+    public static func cgPatternColor(isDark: Bool) -> CGColor {
+        isDark ? darkPatternCGColor : lightPatternCGColor
+    }
+
+    @MainActor
+    public static func nsPatternColor(isDark: Bool) -> NSColor {
+        isDark ? darkPatternNSColor : lightPatternNSColor
+    }
+
+    @MainActor private static let darkPatternNSColor: NSColor = makePatternColor(
+        cellA: NSColor(calibratedRed: 0.114, green: 0.122, blue: 0.141, alpha: 1.0), // #1D1F24
+        cellB: NSColor(calibratedRed: 0.145, green: 0.157, blue: 0.180, alpha: 1.0)  // #25282E
+    )
+
+    @MainActor private static let lightPatternNSColor: NSColor = makePatternColor(
+        cellA: NSColor(calibratedRed: 0.949, green: 0.953, blue: 0.961, alpha: 1.0), // #F2F3F5
+        cellB: NSColor(calibratedRed: 0.902, green: 0.910, blue: 0.925, alpha: 1.0)  // #E6E8EC
+    )
+
+    @MainActor private static let darkPatternCGColor: CGColor = darkPatternNSColor.cgColor
+    @MainActor private static let lightPatternCGColor: CGColor = lightPatternNSColor.cgColor
+
+    @MainActor
+    private static func makePatternColor(cellA: NSColor, cellB: NSColor) -> NSColor {
+        let cell: CGFloat = 7
+        let tile = NSSize(width: cell * 2, height: cell * 2)
+        let image = NSImage(size: tile, flipped: false) { rect in
+            cellA.setFill()
+            rect.fill()
+            cellB.setFill()
+            NSRect(x: 0, y: 0, width: cell, height: cell).fill()
+            NSRect(x: cell, y: cell, width: cell, height: cell).fill()
+            return true
+        }
+        return NSColor(patternImage: image)
+    }
+}
+
+/// SwiftUI view rendering the calm low-contrast neutral studio checkerboard behind alpha assets.
+public struct CharkleAlphaBackdropView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init() {}
+
+    public var body: some View {
+        Color(nsColor: AlphaTransparencyStage.nsPatternColor(isDark: colorScheme == .dark))
+    }
+}
+
 /// Canonical pasteboard/drag prefixes so NotchShelfController can distinguish
 /// Charkle's internal card drags from external Finder/Browser drags.
 public enum CharkleDragIdentifiers {
@@ -14,6 +97,7 @@ public enum CharkleDragIdentifiers {
     public static let multipleAssetsPrefix = "charkle-assets:"
     public static let folderPrefix = "charkle-folder:"
     public static let multipleFoldersPrefix = "charkle-folders:"
+    public static let sidebarSectionPrefix = "charkle-sidebar-section:"
     public static let internalPasteboardType = NSPasteboard.PasteboardType("com.charkle.internal-drag")
 
     public static func encode(assetIDs: [UUID]) -> String {
@@ -65,8 +149,21 @@ public enum CharkleDragIdentifiers {
         return nil
     }
 
+    public static func encodeSidebarSection(_ rawID: String) -> String {
+        sidebarSectionPrefix + rawID
+    }
+
+    public static func decodeSidebarSection(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(sidebarSectionPrefix) else { return nil }
+        let value = String(trimmed.dropFirst(sidebarSectionPrefix.count))
+        return value.isEmpty ? nil : value
+    }
+
     public static func isInternalDrag(_ raw: String) -> Bool {
-        decodeAssetIDs(from: raw) != nil || decodeFolderIDs(from: raw) != nil
+        decodeAssetIDs(from: raw) != nil
+            || decodeFolderIDs(from: raw) != nil
+            || decodeSidebarSection(from: raw) != nil
     }
 
     /// Extracts an asset UUID candidate when a file URL points inside Charkle's own cache directories

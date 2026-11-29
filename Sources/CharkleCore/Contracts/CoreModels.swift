@@ -1996,6 +1996,111 @@ public nonisolated enum InspectorInfoSection: String, CaseIterable, Codable, Has
     }
 }
 
+/// Ordered major sections of the left Sidebar, supporting persistent user drag-to-reorder
+/// across both expanded and collapsed rail layouts.
+public nonisolated enum SidebarSectionID: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
+    case library
+    case exploration
+    case moodboards
+    case smartFolders
+    case folders
+    case tags
+
+    public var id: String { rawValue }
+
+    public var defaultTitle: String {
+        switch self {
+        case .library: "素材库"
+        case .exploration: "灵感发现"
+        case .moodboards: "情绪板"
+        case .smartFolders: "智能文件夹"
+        case .folders: "文件夹"
+        case .tags: "标签"
+        }
+    }
+
+    public static let defaultOrder: [SidebarSectionID] = [
+        .library,
+        .exploration,
+        .moodboards,
+        .smartFolders,
+        .folders,
+        .tags
+    ]
+
+    public static func normalizedOrder(from rawValues: [String]) -> [SidebarSectionID] {
+        var result: [SidebarSectionID] = []
+        var seen = Set<SidebarSectionID>()
+        for raw in rawValues {
+            if let section = SidebarSectionID(rawValue: raw), seen.insert(section).inserted {
+                result.append(section)
+            }
+        }
+        for fallback in defaultOrder where seen.insert(fallback).inserted {
+            result.append(fallback)
+        }
+        return result
+    }
+
+    public static func moving(
+        _ dragged: SidebarSectionID,
+        toTarget target: SidebarSectionID,
+        in current: [SidebarSectionID]
+    ) -> [SidebarSectionID] {
+        let base = normalizedOrder(from: current.map(\.rawValue))
+        guard dragged != target,
+              let fromIdx = base.firstIndex(of: dragged),
+              let toIdx = base.firstIndex(of: target) else {
+            return base
+        }
+        var next = base
+        let item = next.remove(at: fromIdx)
+        next.insert(item, at: toIdx)
+        return next
+    }
+
+    public static func stepping(
+        _ section: SidebarSectionID,
+        delta: Int,
+        visible: [SidebarSectionID],
+        in current: [SidebarSectionID]
+    ) -> [SidebarSectionID] {
+        guard delta != 0,
+              let visibleIdx = visible.firstIndex(of: section) else {
+            return normalizedOrder(from: current.map(\.rawValue))
+        }
+        let targetVisibleIdx = visibleIdx + (delta < 0 ? -1 : 1)
+        guard visible.indices.contains(targetVisibleIdx) else {
+            return normalizedOrder(from: current.map(\.rawValue))
+        }
+        return moving(section, toTarget: visible[targetVisibleIdx], in: current)
+    }
+
+    public static func movingToTop(
+        _ section: SidebarSectionID,
+        in current: [SidebarSectionID]
+    ) -> [SidebarSectionID] {
+        let base = normalizedOrder(from: current.map(\.rawValue))
+        guard let idx = base.firstIndex(of: section), idx > 0 else { return base }
+        var next = base
+        let item = next.remove(at: idx)
+        next.insert(item, at: 0)
+        return next
+    }
+
+    public static func movingToBottom(
+        _ section: SidebarSectionID,
+        in current: [SidebarSectionID]
+    ) -> [SidebarSectionID] {
+        let base = normalizedOrder(from: current.map(\.rawValue))
+        guard let idx = base.firstIndex(of: section), idx < base.count - 1 else { return base }
+        var next = base
+        let item = next.remove(at: idx)
+        next.append(item)
+        return next
+    }
+}
+
 /// Platform-neutral MRU folder history powering `Ctrl+Tab` rapid bouncing between the two most recently opened folders.
 public nonisolated struct RecentFolderHistory: Codable, Equatable, Sendable {
     public private(set) var folderIDs: [UUID]

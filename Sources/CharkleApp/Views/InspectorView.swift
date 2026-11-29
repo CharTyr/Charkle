@@ -59,6 +59,10 @@ public struct InspectorView: View {
     @State private var isTitleHovered: Bool = false
     @State private var isOCRExpanded: Bool = false
     @State private var isInspectorCustomizePopoverPresented: Bool = false
+    @State private var previewResizeDragStartHeight: CGFloat? = nil
+    @State private var livePreviewResizeHeight: CGFloat? = nil
+    @State private var isPreviewResizeHovered: Bool = false
+    @State private var isPreviewResizeCursorPushed: Bool = false
 
     @FocusState private var isTitleFocused: Bool
     @FocusState private var isNotesFocused: Bool
@@ -784,6 +788,16 @@ public struct InspectorView: View {
         }
     }
 
+    private func setPreviewResizeCursor(_ active: Bool) {
+        guard active != isPreviewResizeCursorPushed else { return }
+        isPreviewResizeCursorPushed = active
+        if active {
+            NSCursor.resizeUpDown.push()
+        } else {
+            NSCursor.pop()
+        }
+    }
+
     private func singleAssetPreviewIdentitySection(
         _ asset: AssetRecord,
         visibleSections: [InspectorInfoSection],
@@ -803,40 +817,135 @@ public struct InspectorView: View {
                 if !hideRedundantThumbnail {
                     let naturalRatio = max(0.35, min(3.2, CGFloat(asset.aspectRatio)))
                     let previewContentWidth = max(160, panelWidth - 44)
-                    let fittedHeight = min(264, max(104, (previewContentWidth / naturalRatio).rounded()))
-                    let fittedWidth = min(previewContentWidth, (fittedHeight * naturalRatio).rounded())
+                    let defaultFittedHeight = min(264, max(AppCoordinatorStore.minInspectorPreviewHeight, (previewContentWidth / naturalRatio).rounded()))
+                    let activePreviewHeight = AppCoordinatorStore.clampedInspectorPreviewHeight(
+                        livePreviewResizeHeight ?? coordinator.inspectorPreviewHeight ?? defaultFittedHeight
+                    )
+                    let fittedWidth = min(previewContentWidth, (activePreviewHeight * naturalRatio).rounded())
+                    let isResizingPreview = livePreviewResizeHeight != nil
+                    let isCustomPreviewHeight = coordinator.inspectorPreviewHeight != nil
                     let previewShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
 
-                    AssetThumbnailSurface(
-                        asset: asset,
-                        loader: library.thumbnailLoader,
-                        tier: .preview1400,
-                        cornerRadius: CharkleTheme.Radius.chip,
-                        contentMode: .fit
-                    )
-                    .frame(width: fittedWidth, height: fittedHeight)
-                    .overlay(
-                        previewShape.strokeBorder(
-                            Color.primary.opacity(0.08),
-                            lineWidth: CharkleTheme.hairlineWidth
+                    VStack(spacing: 2) {
+                        AssetThumbnailSurface(
+                            asset: asset,
+                            loader: library.thumbnailLoader,
+                            tier: .preview1400,
+                            cornerRadius: CharkleTheme.Radius.chip,
+                            contentMode: .fit
                         )
-                    )
-                    .shadow(
-                        color: .black.opacity(colorScheme == .dark ? 0.30 : 0.09),
-                        radius: 7,
-                        y: 2.5
-                    )
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        onOpenQuickLook(asset)
+                        .frame(width: fittedWidth, height: activePreviewHeight)
+                        .overlay(
+                            previewShape.strokeBorder(
+                                isResizingPreview ? accentColor.opacity(0.85) : Color.primary.opacity(0.08),
+                                lineWidth: isResizingPreview ? 1.25 : CharkleTheme.hairlineWidth
+                            )
+                        )
+                        .overlay(alignment: .bottom) {
+                            if isResizingPreview {
+                                Text("\(Int(activePreviewHeight.rounded())) pt")
+                                    .font(CharkleTheme.text(.caption, weight: .semibold, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(Color.black.opacity(0.72), in: Capsule(style: .continuous))
+                                    .padding(.bottom, 6)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .shadow(
+                            color: .black.opacity(colorScheme == .dark ? 0.30 : 0.09),
+                            radius: 7,
+                            y: 2.5
+                        )
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 4)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            onOpenQuickLook(asset)
+                        }
+                        .contextMenu {
+                            Button {
+                                onOpenQuickLook(asset)
+                            } label: {
+                                Label(asset.isExternalWebLink ? "在浏览器中打开" : "快速预览", systemImage: "eye")
+                            }
+                            if isCustomPreviewHeight {
+                                Divider()
+                                Button {
+                                    withAnimation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion)) {
+                                        coordinator.resetInspectorPreviewHeight()
+                                    }
+                                    coordinator.showToast("已恢复预览图默认高度", icon: "arrow.counterclockwise")
+                                } label: {
+                                    Label("恢复默认预览高度", systemImage: "arrow.counterclockwise")
+                                }
+                            }
+                        }
+                        .charkleTooltip(
+                            asset.isExternalWebLink ? "在浏览器中打开" : "快速预览",
+                            group: "inspector-preview",
+                            edge: .bottom
+                        )
+
+                        // Bottom tactile resize handle (drag to adjust height, double-click to reset)
+                        ZStack {
+                            Capsule(style: .continuous)
+                                .fill(
+                                    isResizingPreview
+                                        ? accentColor
+                                        : Color.primary.opacity(isPreviewResizeHovered ? 0.34 : (isCustomPreviewHeight ? 0.16 : 0.09))
+                                )
+                                .frame(width: isResizingPreview || isPreviewResizeHovered ? 38 : 28, height: 3)
+                                .animation(CharkleMotion.accessible(CharkleMotion.hoverPress, reduced: reduceMotion), value: isPreviewResizeHovered || isResizingPreview)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 12)
+                        .contentShape(Rectangle())
+                        .onHover { hovering in
+                            isPreviewResizeHovered = hovering
+                            setPreviewResizeCursor(hovering || livePreviewResizeHeight != nil)
+                        }
+                        .gesture(
+                            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                                .onChanged { value in
+                                    let base = previewResizeDragStartHeight ?? activePreviewHeight
+                                    if previewResizeDragStartHeight == nil {
+                                        previewResizeDragStartHeight = base
+                                        setPreviewResizeCursor(true)
+                                    }
+                                    livePreviewResizeHeight = AppCoordinatorStore.clampedInspectorPreviewHeight(base + value.translation.height)
+                                }
+                                .onEnded { value in
+                                    let base = previewResizeDragStartHeight ?? activePreviewHeight
+                                    let finalHeight = AppCoordinatorStore.clampedInspectorPreviewHeight(base + value.translation.height)
+                                    previewResizeDragStartHeight = nil
+                                    livePreviewResizeHeight = nil
+                                    coordinator.setInspectorPreviewHeight(finalHeight)
+                                    setPreviewResizeCursor(isPreviewResizeHovered)
+                                }
+                        )
+                        .onTapGesture(count: 2) {
+                            guard coordinator.inspectorPreviewHeight != nil else { return }
+                            withAnimation(CharkleMotion.accessible(CharkleMotion.moveOnScreen, reduced: reduceMotion)) {
+                                coordinator.resetInspectorPreviewHeight()
+                            }
+                            coordinator.showToast("已恢复预览图默认高度", icon: "arrow.counterclockwise")
+                        }
+                        .onDisappear {
+                            previewResizeDragStartHeight = nil
+                            livePreviewResizeHeight = nil
+                            isPreviewResizeHovered = false
+                            setPreviewResizeCursor(false)
+                        }
+                        .accessibilityLabel("拖动调整预览图高度")
+                        .charkleTooltip(
+                            isCustomPreviewHeight ? "拖动调整预览高度（双击恢复默认）" : "拖动调整预览高度",
+                            group: "inspector-preview",
+                            edge: .bottom
+                        )
                     }
-                    .charkleTooltip(
-                        asset.isExternalWebLink ? "在浏览器中打开" : "快速预览",
-                        group: "inspector-preview",
-                        edge: .bottom
-                    )
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
