@@ -837,6 +837,7 @@ final class StreamingFrameCaptureBridge {
     private(set) var isPlaying: Bool = false
     private(set) var isSeekable: Bool = false
     var activeLoopRange: ClosedRange<Double>? = nil
+    var activeBoundedEndSeconds: Double? = nil
 
     @ObservationIgnored private var ownerID: UUID?
     @ObservationIgnored private var handler: CaptureHandler?
@@ -891,6 +892,12 @@ final class StreamingFrameCaptureBridge {
                    secs >= loop.upperBound - 0.05 {
                     let target = CMTime(seconds: loop.lowerBound, preferredTimescale: 600)
                     player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                } else if let endCap = self.activeBoundedEndSeconds,
+                          playingNow,
+                          secs >= endCap - 0.05 {
+                    player.pause()
+                    self.isPlaying = false
+                    self.activeBoundedEndSeconds = nil
                 }
             }
         }
@@ -911,6 +918,7 @@ final class StreamingFrameCaptureBridge {
         self.isPlaying = false
         self.isSeekable = false
         self.activeLoopRange = nil
+        self.activeBoundedEndSeconds = nil
     }
 
     private func detachPlayerObserver() {
@@ -955,8 +963,19 @@ final class StreamingFrameCaptureBridge {
     }
 
     func setLoopRange(_ range: ClosedRange<Double>?) {
+        activeBoundedEndSeconds = nil
         activeLoopRange = range
         if let range {
+            seek(to: range.lowerBound, autoPlay: true)
+        }
+    }
+
+    func playBoundedRange(_ range: ClosedRange<Double>, loop: Bool = false) {
+        if loop {
+            setLoopRange(range)
+        } else {
+            activeLoopRange = nil
+            activeBoundedEndSeconds = range.upperBound
             seek(to: range.lowerBound, autoPlay: true)
         }
     }

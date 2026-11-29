@@ -1438,28 +1438,61 @@ public struct InspectorView: View {
                 }
                 ForEach(Array(attachments.enumerated()), id: \.offset) { idx, attachment in
                     let isVideoLike = attachment.kind == .video || attachment.kind == .gif
-                    Button {
-                        Task {
-                            if let extracted = await library.extractMediaFromSocialPost(
-                                postAsset: asset,
-                                attachment: attachment,
-                                index: idx
-                            ) {
-                                coordinator.showToast("已保存「\(extracted.title)」", icon: isVideoLike ? "film" : "photo.badge.plus")
-                            } else if let err = library.lastError {
-                                coordinator.showToast(err, icon: "exclamationmark.triangle", tone: .warning)
+                    if post.isZeroDownloadVideoBookmark && asset.hasLocalVideoOriginal {
+                        HStack(spacing: 8) {
+                            Label(
+                                asset.pinnedOffline ? "本地视频（离线保留）" : "本地视频（临时缓存）",
+                                systemImage: "checkmark.circle.fill"
+                            )
+                            .font(CharkleTheme.text(.caption, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            Button("释放缓存") {
+                                let id = asset.id
+                                Task {
+                                    if let report = await library.releaseBookmarkLocalVideos(assetIDs: [id], forcePinned: true),
+                                       report.releasedCount > 0 {
+                                        coordinator.showToast("已释放本地视频缓存并还原为在线书签", icon: "icloud")
+                                    }
+                                }
                             }
+                            .buttonStyle(.charkle(.standard, size: .xs))
                         }
-                    } label: {
-                        Label(
-                            post.isZeroDownloadVideoBookmark
-                                ? "保存视频"
-                                : "提取\(attachment.kind.localizedLabel) \(idx + 1)",
-                            systemImage: isVideoLike ? "film" : "photo.badge.plus"
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            CharkleTheme.inspectorFieldSurface(for: colorScheme),
+                            in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
                         )
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Button {
+                            Task {
+                                if let extracted = await library.extractMediaFromSocialPost(
+                                    postAsset: asset,
+                                    attachment: attachment,
+                                    index: idx
+                                ) {
+                                    coordinator.showToast(
+                                        post.isZeroDownloadVideoBookmark
+                                            ? "已原位下载视频到本地缓存"
+                                            : "已保存「\(extracted.title)」",
+                                        icon: isVideoLike ? "film" : "photo.badge.plus"
+                                    )
+                                } else if let err = library.lastError {
+                                    coordinator.showToast(err, icon: "exclamationmark.triangle", tone: .warning)
+                                }
+                            }
+                        } label: {
+                            Label(
+                                post.isZeroDownloadVideoBookmark
+                                    ? "下载视频到本地"
+                                    : "提取\(attachment.kind.localizedLabel) \(idx + 1)",
+                                systemImage: isVideoLike ? "film" : "photo.badge.plus"
+                            )
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(.charkle(post.isZeroDownloadVideoBookmark ? .accent : .standard, size: .xs, fullWidth: true))
                     }
-                    .buttonStyle(.charkle(post.isZeroDownloadVideoBookmark ? .accent : .standard, size: .xs, fullWidth: true))
                 }
             }
         }
@@ -1509,26 +1542,59 @@ public struct InspectorView: View {
 
                 ForEach(Array(attachments.prefix(6).enumerated()), id: \.offset) { idx, attachment in
                     let isVideoLike = attachment.kind == .video || attachment.kind == .gif
-                    Button {
-                        Task {
-                            if let extracted = await library.extractMediaFromWebPageAsset(
-                                webAsset: asset,
-                                attachment: attachment,
-                                index: idx
-                            ) {
-                                coordinator.showToast("已保存「\(extracted.title)」", icon: isVideoLike ? "film" : "photo.badge.plus")
-                            } else if let err = library.lastError {
-                                coordinator.showToast(err, icon: "exclamationmark.triangle", tone: .warning)
+                    if attachment.kind == .video && asset.hasLocalVideoOriginal {
+                        HStack(spacing: 8) {
+                            Label(
+                                asset.pinnedOffline ? "本地视频（离线保留）" : "本地视频（临时缓存）",
+                                systemImage: "checkmark.circle.fill"
+                            )
+                            .font(CharkleTheme.text(.caption, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            Button("释放缓存") {
+                                let id = asset.id
+                                Task {
+                                    if let report = await library.releaseBookmarkLocalVideos(assetIDs: [id], forcePinned: true),
+                                       report.releasedCount > 0 {
+                                        coordinator.showToast("已释放本地视频缓存并还原为在线书签", icon: "icloud")
+                                    }
+                                }
                             }
+                            .buttonStyle(.charkle(.standard, size: .xs))
                         }
-                    } label: {
-                        Label(
-                            isVideoLike ? "保存视频" : "提取图片 \(idx + 1)",
-                            systemImage: isVideoLike ? "film" : "photo.badge.plus"
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            CharkleTheme.inspectorFieldSurface(for: colorScheme),
+                            in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
                         )
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Button {
+                            Task {
+                                if let extracted = await library.extractMediaFromWebPageAsset(
+                                    webAsset: asset,
+                                    attachment: attachment,
+                                    index: idx
+                                ) {
+                                    coordinator.showToast(
+                                        attachment.kind == .video
+                                            ? "已原位下载视频到本地缓存"
+                                            : "已保存「\(extracted.title)」",
+                                        icon: isVideoLike ? "film" : "photo.badge.plus"
+                                    )
+                                } else if let err = library.lastError {
+                                    coordinator.showToast(err, icon: "exclamationmark.triangle", tone: .warning)
+                                }
+                            }
+                        } label: {
+                            Label(
+                                isVideoLike ? "下载视频到本地" : "提取图片 \(idx + 1)",
+                                systemImage: isVideoLike ? "film" : "photo.badge.plus"
+                            )
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(.charkle(isVideoLike ? .accent : .standard, size: .xs, fullWidth: true))
                     }
-                    .buttonStyle(.charkle(isVideoLike ? .accent : .standard, size: .xs, fullWidth: true))
                 }
             }
         }

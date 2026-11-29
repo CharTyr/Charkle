@@ -887,6 +887,32 @@ public struct VideoClipAnnotation: Codable, Hashable, Identifiable, Sendable {
     }
 
     /// Validates a `VideoClipAnnotationInput` and builds a canonical `VideoClipAnnotation`.
+    /// Parses user-entered timestamps (`"01:23"`, `"1:02:03"`, `"00:12.5"`, or plain seconds `"75.5"`).
+    public static func parseTimestamp(_ raw: String) -> Double? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if !trimmed.contains(":") {
+            guard let secs = Double(trimmed), secs.isFinite, secs >= 0 else { return nil }
+            return secs
+        }
+        let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2 || parts.count == 3 else { return nil }
+        if parts.count == 2 {
+            guard let mins = Double(parts[0]), mins.isFinite, mins >= 0,
+                  let secs = Double(parts[1]), secs.isFinite, secs >= 0, secs < 60 else {
+                return nil
+            }
+            return mins * 60 + secs
+        } else {
+            guard let hours = Double(parts[0]), hours.isFinite, hours >= 0,
+                  let mins = Double(parts[1]), mins.isFinite, mins >= 0, mins < 60,
+                  let secs = Double(parts[2]), secs.isFinite, secs >= 0, secs < 60 else {
+                return nil
+            }
+            return hours * 3600 + mins * 60 + secs
+        }
+    }
+
     public static func validated(
         from input: VideoClipAnnotationInput,
         existing: VideoClipAnnotation? = nil,

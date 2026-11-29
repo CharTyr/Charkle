@@ -52,7 +52,7 @@ public struct QuickLookOverlayView: View {
     @State private var isDraggingInspectorDivider: Bool = false
     @State private var localVideoCaptureBridge = StreamingFrameCaptureBridge()
     @State private var isCapturingCoverFrame: Bool = false
-    @State private var previewMode: QuickLookPreviewMode = .fillLeft
+    @State private var quickLookInspectorOverride: Bool? = nil
     @State private var isCinemaControlsCollapsed: Bool = false
     @State private var showClipStudio: Bool = false
     @State private var isClipComposerExpanded: Bool = false
@@ -65,12 +65,39 @@ public struct QuickLookOverlayView: View {
         CharkleTheme.accent(for: colorScheme, source: accentSource)
     }
 
-    private var isCinemaMode: Bool {
-        previewMode == .cinema
+    private var hasExplicitQuickLookModePref: Bool {
+        let format = QuickLookFormatKey.classify(asset)
+        return coordinator.quickLookPreferences.rule(for: format) != .global
+            || coordinator.quickLookPreferences.globalMode == .cinema
     }
 
     private var showsInspectorPane: Bool {
-        !isCinemaMode && coordinator.isInspectorVisible
+        if let override = quickLookInspectorOverride {
+            return override
+        }
+        if hasExplicitQuickLookModePref {
+            return coordinator.resolvedQuickLookMode(for: asset) == .fillLeft
+        }
+        return coordinator.isInspectorVisible
+    }
+
+    private var isCinemaMode: Bool {
+        !showsInspectorPane
+    }
+
+    private func toggleQuickLookHideBar() {
+        withAnimation(CharkleMotion.accessible(CharkleMotion.drawerEase, reduced: reduceMotion)) {
+            let nextShowInspector = !showsInspectorPane
+            if hasExplicitQuickLookModePref {
+                quickLookInspectorOverride = nextShowInspector
+            } else {
+                quickLookInspectorOverride = nil
+                coordinator.isInspectorVisible = nextShowInspector
+            }
+            if nextShowInspector {
+                isCinemaControlsCollapsed = false
+            }
+        }
     }
 
     private var hasStreamableWebVideo: Bool {
@@ -192,7 +219,6 @@ public struct QuickLookOverlayView: View {
         _connectedSourceRect = State(
             initialValue: MasonryCardGeometryRegistry.shared.visibleCardRectInWindow(for: asset.id)
         )
-        _previewMode = State(initialValue: coordinator.resolvedQuickLookMode(for: asset))
         _showClipStudio = State(initialValue: !asset.videoClipAnnotations.isEmpty)
     }
 
@@ -345,7 +371,11 @@ public struct QuickLookOverlayView: View {
             ZStack {
                 // Soft blurred neutral ambient backdrop (zero visual color distortion)
                 ZStack {
-                    (colorScheme == .dark ? Color.black.opacity(0.76) : Color(charkleHex: "#151619").opacity(0.68))
+                    if isCinemaMode {
+                        Color.black.opacity(0.90)
+                    } else {
+                        (colorScheme == .dark ? Color.black.opacity(0.76) : Color(charkleHex: "#151619").opacity(0.68))
+                    }
                     CharkleTheme.ambientTint(from: asset.dominantColors.first?.hex, scheme: .dark)
                 }
                 .opacity(backdropVisible ? 1.0 : 0.0)
@@ -365,8 +395,10 @@ public struct QuickLookOverlayView: View {
                                 .truncationMode(.middle)
 
                             HStack(spacing: 8) {
-                                Text("\(asset.pixelWidth) × \(asset.pixelHeight)")
-                                    .monospacedDigit()
+                                if asset.pixelWidth > 0 && asset.pixelHeight > 0 {
+                                    Text("\(asset.pixelWidth) × \(asset.pixelHeight)")
+                                        .monospacedDigit()
+                                }
                                 Text(asset.mediaKind.localizedLabel)
                             }
                             .font(CharkleTheme.text(.caption, weight: .medium))
@@ -376,6 +408,18 @@ public struct QuickLookOverlayView: View {
                             Spacer(minLength: 12)
 
                             if isCinemaMode {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(CharkleTheme.accent(for: .dark, source: accentSource))
+                                        .frame(width: 6, height: 6)
+                                    Text("影院模式")
+                                        .font(CharkleTheme.text(.caption, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.90))
+                                }
+                                .padding(.horizontal, 9)
+                                .frame(height: 28)
+                                .charkleLiquidGlass(.darkNotch, in: Capsule(style: .continuous))
+
                                 Button {
                                     withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
                                         isCinemaControlsCollapsed = true
@@ -392,18 +436,11 @@ public struct QuickLookOverlayView: View {
                                 .charkleTooltip("收起控制栏", group: "quicklook-top", edge: .bottom)
                             }
 
-                            Button {
-                                withAnimation(CharkleMotion.accessible(CharkleMotion.drawerEase, reduced: reduceMotion)) {
-                                    previewMode = isCinemaMode ? .fillLeft : .cinema
-                                    if !isCinemaMode {
-                                        isCinemaControlsCollapsed = false
-                                    }
-                                }
-                            } label: {
-                                Image(systemName: isCinemaMode ? "rectangle.split.2x1" : "arrow.up.left.and.arrow.down.right")
-                                    .font(.system(size: 11.5, weight: .semibold))
+                            Button(action: toggleQuickLookHideBar) {
+                                Image(systemName: "sidebar.right")
+                                    .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(
-                                        isCinemaMode
+                                        showsInspectorPane
                                             ? CharkleTheme.accent(for: .dark, source: accentSource)
                                             : .white.opacity(0.86)
                                     )
@@ -411,34 +448,13 @@ public struct QuickLookOverlayView: View {
                                     .charkleLiquidGlass(.darkNotch, in: Circle(), interactive: true)
                             }
                             .buttonStyle(CharkleTactileButtonStyle())
-                            .accessibilityLabel(isCinemaMode ? "切换为左侧放大" : "进入影院模式")
+                            .accessibilityLabel(showsInspectorPane ? "隐藏详情栏并进入影院模式" : "展开详情栏，左侧放大预览")
                             .charkleTooltip(
-                                isCinemaMode ? "退出影院模式" : "影院模式",
-                                shortcut: "C",
+                                showsInspectorPane ? "隐藏详情栏并进入影院模式" : "展开详情栏，左侧放大预览",
+                                shortcut: "⌥⌘I / C",
                                 group: "quicklook-top",
                                 edge: .bottom
                             )
-
-                            if !isCinemaMode {
-                                Button {
-                                    withAnimation(CharkleMotion.accessible(CharkleMotion.drawerEase, reduced: reduceMotion)) {
-                                        coordinator.isInspectorVisible.toggle()
-                                    }
-                                } label: {
-                                    Image(systemName: "sidebar.right")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(
-                                            coordinator.isInspectorVisible
-                                                ? CharkleTheme.accent(for: .dark, source: accentSource)
-                                                : .white.opacity(0.86)
-                                        )
-                                        .frame(width: 28, height: 28)
-                                        .charkleLiquidGlass(.darkNotch, in: Circle(), interactive: true)
-                                }
-                                .buttonStyle(CharkleTactileButtonStyle())
-                                .accessibilityLabel("切换详情栏")
-                                .charkleTooltip("切换详情栏", shortcut: "⌥⌘I", group: "quicklook-top", edge: .bottom)
-                            }
 
                             Button(action: performDismiss) {
                                 Image(systemName: "xmark")
@@ -543,7 +559,7 @@ public struct QuickLookOverlayView: View {
 
                     Spacer(minLength: isCinemaMode ? 6 : 12)
 
-                    if supportsVideoClipStudio && (showClipStudio || !asset.videoClipAnnotations.isEmpty) && !(isCinemaMode && isCinemaControlsCollapsed) {
+                    if supportsVideoClipStudio && showClipStudio && !(isCinemaMode && isCinemaControlsCollapsed) {
                         VideoClipAnnotationPanel(
                             asset: asset,
                             library: library,
@@ -633,7 +649,6 @@ public struct QuickLookOverlayView: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .animation(CharkleMotion.accessible(CharkleMotion.drawerEase, reduced: reduceMotion), value: showsInspectorPane)
-        .animation(CharkleMotion.accessible(CharkleMotion.drawerEase, reduced: reduceMotion), value: previewMode)
         .sheet(isPresented: $showVideoDownloadModal) {
             if let syncAndAI {
                 VideoDownloadModal(
@@ -658,7 +673,7 @@ public struct QuickLookOverlayView: View {
             let isRichWebCard = asset.isGitHubRepo || asset.isSocialPost
             let wantsOriginalRaster = !isRichWebCard && (asset.mediaKind == .image || asset.mediaKind == .designFile)
 
-            previewMode = coordinator.resolvedQuickLookMode(for: asset)
+            quickLookInspectorOverride = nil
             isCinemaControlsCollapsed = false
             showClipStudio = !asset.videoClipAnnotations.isEmpty
             isClipComposerExpanded = false
@@ -1341,7 +1356,7 @@ public struct QuickLookOverlayView: View {
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4.5)
                         .background(
-                            (showClipStudio || clipCount > 0)
+                            showClipStudio
                                 ? CharkleTheme.accent(for: .dark, source: accentSource).opacity(0.76)
                                 : Color.white.opacity(0.14),
                             in: Capsule(style: .continuous)
@@ -1654,12 +1669,10 @@ public struct QuickLookOverlayView: View {
         let isUnmodified = primaryModifiers.isEmpty
         let isShiftOnly = primaryModifiers == .shift
 
-        // ⌘⌥I toggles the docked 300pt Inspector synchronously with main library view
+        // ⌘⌥I toggles the docked Inspector / Cinema Mode hide-bar seamlessly
         if primaryModifiers == [.command, .option],
            event.charactersIgnoringModifiers?.lowercased() == "i" {
-            withAnimation(CharkleMotion.accessible(CharkleMotion.drawerEase, reduced: reduceMotion)) {
-                coordinator.isInspectorVisible.toggle()
-            }
+            toggleQuickLookHideBar()
             return nil
         }
 
@@ -1705,10 +1718,7 @@ public struct QuickLookOverlayView: View {
 
         if isUnmodified, let chars = event.charactersIgnoringModifiers?.lowercased() {
             if chars == "c" {
-                withAnimation(CharkleMotion.accessible(CharkleMotion.drawerEase, reduced: reduceMotion)) {
-                    previewMode = isCinemaMode ? .fillLeft : .cinema
-                    if !isCinemaMode { isCinemaControlsCollapsed = false }
-                }
+                toggleQuickLookHideBar()
                 return nil
             }
             if supportsVideoClipStudio {

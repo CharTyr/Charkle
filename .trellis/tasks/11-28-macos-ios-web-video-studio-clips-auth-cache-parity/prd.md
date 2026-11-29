@@ -1,9 +1,9 @@
 # Cross-Platform Parity Handoff: Video Studio Enhancements, Non-Destructive Clip Annotations, High-Res Auth/Toolchain, Reclaimable Video Cache & Quick Look Cinema Mode
 
 > **Canonical Reference Implementation (Windows `dev`)**: `windows/crates/charkle-core/`, `windows/src-tauri/`, `windows/ui/`  
-> **macOS Implementation (`dev`)**: `Sources/CharkleCore/` (shared Apple Core), `Sources/CharkleApp/` (Quick Look Cinema/Clip Studio/Download Modal/Keychain WebView Login/Settings), `Tests/CharkleTests/VideoStudioClipsAuthCacheTests.swift` (**Completed**)  
-> **Remaining Target Platforms**: iOS/iPadOS (`ios/`, already inherits `Sources/CharkleCore` contracts), Android (`android/`, consuming `windows/crates/charkle-core` via UniFFI), Web (`web/`)  
-> **Priority**: `P1` | **Status**: `in-progress` (Windows & macOS landed on `dev`; iOS / Android / Web UI parity pending — do not edit `windows/` when implementing other platforms)  
+> **macOS Implementation (`dev`, Completed & Audited 2026-11-29)**: `Sources/CharkleCore/` (shared Apple Core), `Sources/CharkleApp/` (Quick Look Cinema/Clip Studio/Download Modal/Keychain WebView Login/Settings/Inspector), `Tests/CharkleTests/VideoStudioClipsAuthCacheTests.swift` (**Completed — 0 warnings, 345/345 tests passing across 50 suites**)  
+> **Remaining Target Platforms**: iOS/iPadOS UI (`ios/`, already inherits `Sources/CharkleCore` contracts), Android UI (`android/`, consuming `windows/crates/charkle-core` via UniFFI), Web (`web/`)  
+> **Priority**: `P1` | **Status**: `in_progress` (Windows & macOS fully landed and audited on `dev`; iOS UI / Android UI / Web parity pending — do not edit `windows/` when implementing other platforms)  
 > **Wire Contract Authority**: [`.trellis/spec/cross-platform/index.md`](../../spec/cross-platform/index.md)
 
 ---
@@ -118,16 +118,16 @@ Reference: `windows/ui/src/types/domain.ts:2337-2529`, `windows/ui/src/stores/co
 ## 3. Platform-Specific Implementation Checklist
 
 ### 3.1 macOS & iOS/iPadOS (`Sources/CharkleCore/`, `Sources/CharkleApp/`, `ios/`)
-1. **Shared `CharkleCore` Wire & DB Parity (Highest Priority — Prevents Sync Drop)**:
-   - Add `VideoClipAnnotation` & `videoClipAnnotations: [VideoClipAnnotation]` (default `[]`, omitted when empty) to `AssetRichMetadata` in `Sources/CharkleCore/Contracts/CoreModels.swift` with Cocoa Reference Epoch dates and uppercase UUIDs.
-   - Index clip `title`/`note` into `LibraryDatabase` FTS5 + Pinyin, `SmartFolderRule`, and `SmartDeduplicator` merge; add `ClipThumbnails/<ASSET_UUID>/<CLIP_UUID>.jpg` bounded `<= 480px` helper & cleanup on permanent delete.
-   - Add `attachVideoFileToBookmark`, `revertBookmarkVideoOriginalToStub`, `listDownloadedVideoCache`, `releaseBookmarkLocalVideos`, `releaseAllDownloadedVideoCache`, and the 4 optional `CacheStats` fields.
-2. **macOS Platform Auth, Toolchain & Video Studio UI**:
-   - Mirror `VideoAuthVaultStore` onto Keychain (`KeychainStore.swift`) and build native `WKWebView` + `WKHTTPCookieStore` login sheets for Bilibili / YouTube / Douyin (remember `WKWebView` `0%` idle teardown on close).
-   - Add `yt-dlp` / `ffmpeg` probing & optional Homebrew/GitHub Releases guided install (`~/Library/Application Support/Charkle/bin` or `PATH`) with SHA-256 verification and RAII ephemeral cookie files.
-   - Add `VideoClipAnnotationPanel`, Inspector clip summary with click-to-seek, `VideoDownloadModal` (resolution picker + temporary cache vs. pinned offline), Settings video cache breakdown & one-click release, and Quick Look `fillLeft` / `cinema` + per-format rules + `autoPlayVideo = false` default.
-3. **iOS / iPadOS (`ios/CharkleMobile/`)**:
-   - Render synced `videoClipAnnotations` (tap to seek/loop) in `AssetDetailView.swift`, support in-place bookmark video binding & one-tap cache release in Settings, and keep default-paused playback.
+1. **Shared `CharkleCore` Wire & DB Parity (Highest Priority — Prevents Sync Drop) — ✅ 已完成落地（`dev` 复核确认）**:
+   - [x] Add `VideoClipAnnotation` & `videoClipAnnotations: [VideoClipAnnotation]` (default `[]`, omitted when empty) to `AssetRichMetadata` in `Sources/CharkleCore/Contracts/CoreModels.swift` with Cocoa Reference Epoch dates, uppercase RFC-4122 UUIDs, and `VideoClipAnnotation.parseTimestamp(_:)`.
+   - [x] Index clip `title`/`note` into `LibraryDatabase` FTS5 + Pinyin, `SmartFolderRule`, and `SmartDeduplicator` merge (`LiveCharkleEngine.resolveDuplicateGroups`); add `ClipThumbnails/<ASSET_UUID>/<CLIP_UUID>.jpg` bounded `<= 480px` helper & cleanup on delete / permanent delete.
+   - [x] Add `attachVideoFileToBookmark`, `revertBookmarkVideoOriginalToStub`, `listDownloadedVideoCache`, `releaseBookmarkLocalVideos`, `releaseAllDownloadedVideoCache`, LRU automatic eviction back to online stubs, and the 4 backward-compatible `CacheStats` fields.
+2. **macOS Platform Auth, Toolchain & Video Studio UI — ✅ 已完成落地（`dev` 复核确认）**:
+   - [x] Mirror `VideoAuthVaultStore` onto Keychain (`KeychainStore.swift` / `VideoAuthVaultStore.swift`) and build native `WKWebView` + `WKHTTPCookieStore` login sheets (`VideoPlatformLoginSheet.swift`) for Bilibili / YouTube / Douyin with deterministic `WKWebView` teardown (`0%` idle CPU) and zero CAPTCHA bypass.
+   - [x] Add `yt-dlp` / `ffmpeg` multi-source probing (`VideoDownloadProber.swift` including Bilibili `qn=127` 8K & YouTube native InnerTube fallback + `yt-dlp -J`) and managed GitHub Releases install (`VideoToolchainManager.swift` under `~/Library/Application Support/Charkle/bin` + `PATH`/Homebrew detection) with SHA-256 + Mach-O/shebang + Zip-Slip verification and RAII `EphemeralCookieFile`.
+   - [x] Add NLE direct-manipulation `VideoClipAnnotationPanel` (draggable start/end trim handles with live frame scrubbing, editable `MM:SS` timestamps, bounded `[start, end]` clip playback + A-B loop, keyframe capture/removal), Inspector clip summary with click-to-seek and local-video status/release actions, `VideoDownloadModal` (resolution picker + temporary cache vs. pinned offline), Settings video cache breakdown / toolchain / platform accounts (`LibrarySettingsPane.swift`), and Quick Look unified `fillLeft` ⇄ `cinema` hide-bar + 8-format rules + `autoPlayVideo = false` default across Quick Look & Filmstrip (`QuickLookOverlayView.swift`, `GalleryFilmstripView.swift`, `GeneralSettingsPane.swift`).
+3. **iOS / iPadOS (`ios/CharkleMobile/`) — 📋 待落地（已自动继承 `CharkleCore` 线协议与存储模型）**:
+   - [ ] Render synced `videoClipAnnotations` (tap to seek/loop) in `AssetDetailView.swift`, support in-place bookmark video binding & one-tap cache release in Settings, and keep default-paused playback.
 
 ### 3.2 Web / Cloudflare Workers (`web/`)
 1. **Lossless `SwiftWireCodec` Parity (`web/packages/shared/`)**:
@@ -158,9 +158,77 @@ For the next Windows developer / session picking up from this commit on `dev`:
 
 ## 5. Verification & Acceptance Criteria
 
-- [ ] **AC-1 (Wire Round-Trip)**: macOS (`Tests/CharkleTests/`) and Web (`web/packages/shared/tests/swift-codec.test.ts`) verify lossless encode/decode of `AssetRichMetadata.videoClipAnnotations` (uppercase UUID, Cocoa epoch timestamps, omitted when empty) through `SyncFields.diff` / `SyncFields.merge`.
-- [ ] **AC-2 (Clip Annotations & Cleanup)**: Creating, editing, searching (Chinese + Pinyin + SmartFolder), dedup-merging, and deleting clips behave identically to `windows/crates/charkle-core/tests/video_clip_annotations_tests.rs`, with bounded `<= 480px` local thumbnails cleaned up on deletion.
-- [ ] **AC-3 (Temporary Video Cache & Release)**: Bookmark video downloads bind in-place, default to reclaimable temporary cache (`pinnedOffline = false`), and release back to lightweight online stubs without losing cover, tags, notes, or clip annotations.
-- [ ] **AC-4 (Auth & Toolchain Security)**: Zero plaintext cookies on disk, newline/CRLF cookie injection sanitized, RAII ephemeral cookie file wiped on drop, `0%` idle CPU after closing login window, and SHA-256 + Zip-Slip verification on managed downloads.
-- [ ] **AC-5 (Quick Look Preferences)**: `fillLeft`/`cinema` toggle, 8-format override rules, and default-paused video playback (`autoPlayVideo = false`) pass UI regression tests with Light/Dark and Reduced Motion compliance.
-- [ ] **AC-6 (Repo Purity)**: Zero personal paths, secrets, signing identities, or external competitor/author references.
+### macOS & Shared Apple Core (`Sources/`, `Tests/`) — ✅ 全部通过复核（2026-11-29 `dev`）
+- [x] **AC-1 (macOS Wire Round-Trip)**: `Tests/CharkleTests/VideoStudioClipsAuthCacheTests.swift` (`clipAnnotationWireContractAndValidation`, `syncFieldsDiffAndMergeRoundTrip`) 验证 `AssetRichMetadata.videoClipAnnotations`（大写 RFC-4122 UUID、Cocoa Reference Epoch 浮点时间戳、空数组省略）经由 `SyncFields.diff` / `SyncFields.merge` 100% 无损往返。
+- [x] **AC-2 (macOS Clip Annotations & Cleanup)**: `clipAnnotationCRUDFtsSmartFolderAndDedup` 与 `endToEndDedupMergesClipAnnotations` 端到端覆盖创建、编辑、中文 + 拼音 FTS5 搜索、`SmartFolderRule.descriptionQuery` 命中、真实 `LiveCharkleEngine.resolveDuplicateGroups` 无损合并（合并副本 `hasThumbnail = false`）、删除单条即清缩略图以及永久删除素材级联清理 `ClipThumbnails/<ASSET_UUID>/`（且缩略图严格约束 `<= 480px`）。
+- [x] **AC-3 (macOS Temporary Video Cache & Release)**: `inPlaceBookmarkVideoBindingReleaseAndLRUEviction` 验证原位绑定到 `webBookmark`（覆盖/标签/备注/片段/UUID 全保留、默认 `temporaryCache` 且 `pinnedOffline = false`、清理陈旧 `driveFileID`）、支持普通网页视频附件与社媒视频双路径原位绑定、单条/批量释放回轻量 `.md` 书签存根（保留 `videoClipAnnotations` 与 `ClipThumbnails/`），以及超预算 LRU 自动回收未钉选缓存视频。
+- [x] **AC-4 (macOS Auth & Toolchain Security)**: `authCookieSanitizationAndEphemeralCookieRAII`、`videoDownloadProberClassificationAndToolchainSafety` 与 `innerTubeQualityProbingAndTimestampParsing` 验证 Keychain 专属密钥存储（零磁盘明文 Cookie）、`\r/\n/\t/\0` 注入拦截、RAII `EphemeralCookieFile` 离开作用域覆零删除、登录 `WKWebView` 关闭即销毁零后台轮询（空载 `0.0%` CPU）、SHA-256 + Mach-O/Shebang + Zip-Slip 校验，以及 B 站 `qn=127` 8K / YouTube `yt-dlp -J` + 原生 InnerTube 多画质探测。
+- [x] **AC-5 (macOS Quick Look Preferences)**: `quickLookPreferencesPerFormatRulesAndDefaults` 与 `macOSUIInvariantsAndDefaultPausedPlayback` + `SwarmMacOSAuditTests` + `HoverTooltipStandardTests` 验证统一 `fillLeft` ⇄ `cinema` 隐藏栏切换、8 类格式覆盖规则、Quick Look 与 Filmstrip 双处 `autoPlayVideo = false` 默认暂停，以及 Light/Dark 与减弱动态效果合规。
+- [x] **AC-6 (macOS Repo Purity)**: 仓库纯净度审计 0 违规（零个人路径、零密钥/签名证书、零外部参考产品/作者名、零跨平台越界修改）。
+
+### Remaining Cross-Platform Verification (Web / iOS UI / Android UI)
+- [ ] **Web AC-1 / AC-2 / AC-5**: `web/packages/shared/tests/swift-codec.test.ts` 验证 Web `SwiftWireCodec` 对 `videoClipAnnotations` 无损往返，并补齐 Web 服务端 FTS5/CRUD 与前端 Quick Look/Inspector UI。
+- [ ] **iOS UI AC-2 / AC-3**: `ios/CharkleMobile/` 视图层接入 `videoClipAnnotations` 展示/跳转、原位下载与缓存释放 UI（共享 `CharkleCore` 已就绪）。
+- [ ] **Android UI AC-2 / AC-3**: `android/rust/charkle-android-ffi` 暴露片段标注与视频缓存释放 UniFFI 接口并接入 Compose UI。
+
+---
+
+## 6. macOS 落地确认与实现详情（Verified on `dev`, 2026-11-29）
+
+### 6.1 线协议、数据库索引、Smart Deduplication 与关键帧缩略图（`Sources/CharkleCore/`）
+- **核心模型与校验** (`Sources/CharkleCore/Contracts/CoreModels.swift`):
+  - 新增 `VideoClipAnnotation`（`id` 大写 RFC-4122 UUID、`startSeconds` / `endSeconds` 有限非负且 `start <= end`、`title` 剪枝非空省略、`note` 默认 `""`、`colorHex` 归一化大写 `#RRGGBB`、`hasThumbnail`、`createdAt` / `updatedAt` Cocoa Reference Epoch 浮点秒数）、`VideoClipAnnotationInput`、`VideoClipAnnotation.validated(...)`（统一按 `(startSeconds, endSeconds, createdAt)` 排序）、`VideoClipAnnotation.parseTimestamp(_:)`（支持 `MM:SS`、`HH:MM:SS`、`MM:SS.d` 与纯秒数），并在 `AssetRichMetadata` 中挂载 `videoClipAnnotations: [VideoClipAnnotation]`（空数组编码省略，保持旧端向后兼容与 `SyncFields.diff` / `SyncFields.merge` 无损往返）。
+  - 在 `AssetRecord` 新增计算属性 `hasAttachedVideoFile`、`hasLocalVideoOriginal`、`hasPlayableBoundVideo`，完整对齐 Windows 谓词定义。
+- **扩展媒体与预览 DTO** (`Sources/CharkleCore/Contracts/MediaModels.swift`):
+  - `CacheStats` 向后兼容新增 `downloadedVideoBytes`、`downloadedVideoCount`、`reclaimableVideoBytes`、`reclaimableVideoCount` 4 个可选默认字段。
+  - 新增 `BookmarkVideoStoragePolicy`（`.temporaryCache` / `.pinnedOffline`）、`DownloadedVideoCacheItem`、`ReleaseLocalVideoReport`、`VideoAuthPlatform`（`bilibili` / `youtube` / `douyin`）、`VideoAuthCookie`、`VideoAuthSession`、`VideoAuthStatus`、`VideoQualityOption`、`VideoDownloadProbeResult`、`VideoDownloadProgress`、`VideoToolchainStatus`。
+  - 新增 `QuickLookPreviewMode`（`.fillLeft` / `.cinema`）、`QuickLookFormatCategory`（8 类格式）、`QuickLookFormatModeOverride`（`.global` / `.fillLeft` / `.cinema`）与 `QuickLookPreviewPreferences`（默认 `globalMode = .fillLeft`、`autoPlayVideo = false`）。
+- **数据库 FTS5、Smart Folders 与去重合并** (`Sources/CharkleCore/Database/LibraryDatabase.swift`, `Sources/CharkleCore/SmartFolders/SmartFolderEngine.swift`, `Sources/CharkleCore/LiveCharkleEngine.swift`):
+  - `LibraryDatabase` 将每条片段的 `title` 与 `note` 同步馈入 `assets_fts`（全文、拼音、拼音首字母）并保持全链路实时重建。
+  - `SmartFolderEngine` 将 `videoClipAnnotations` 纳入 `SmartFolderRule.descriptionQuery` 匹配。
+  - `LiveCharkleEngine.resolveDuplicateGroups` 合并重复素材时，将淘汰素材的唯一片段（按 `id` 或 `|Δstart| < 0.05 && |Δend| < 0.05 && note` 去重）无损并入保留素材，强制置 `hasThumbnail = false` 避免跨资产缩略图悬空。
+- **局部关键帧缩略图管道** (`Sources/CharkleCore/Media/MediaPipeline.swift`, `Sources/CharkleCore/LiveCharkleEngine.swift`):
+  - 统一路径 `<MediaRoot>/ClipThumbnails/<ASSET_UUID>/<CLIP_UUID>.jpg`，UUID 严格白名单校验防路径穿越，JPEG 最长边压缩至 `<= 480px`（不内联同步 Base64）。
+  - `upsertVideoClipAnnotation` 单次生成稳定 UUID 保证缩略图文件与数据库记录 1:1 匹配；`deleteVideoClipAnnotation` 即时删图；`permanentlyDeleteAssets` 递归清理整组 `<ASSET_UUID>` 目录。
+
+### 6.2 视频书签原位绑定、可回收临时缓存与 LRU 自动回收
+- **原位绑定与释放回存根** (`Sources/CharkleCore/LiveCharkleEngine.swift`, `Sources/CharkleCore/Media/MediaPipeline.swift`):
+  - `attachVideoFileToBookmark(assetID:videoFileURL:suggestedFileName:storagePolicy:)` 原位替换 `webBookmark` 原件为 `originals/<UUID>.<ext>`，保留原 UUID、目录、标签、备注、`sourceURL`、`richMetadata`、封面（仅无封面时补生成）与 `videoClipAnnotations`，清理陈旧 `driveFileID` 以确保云同步上传真视频，默认 `storagePolicy = .temporaryCache`（`pinnedOffline = false`）。
+  - `revertBookmarkVideoOriginalToStub` 与 `releaseBookmarkLocalVideos` / `releaseAllDownloadedVideoCache` 安全删除本地视频原件、写回轻量 `.md` 存根、复位 `fileName` / `mimeType` / `fileSizeBytes`、清空 `driveFileID`，完整保留封面、标签、备注、评分、`videoClipAnnotations` 与 `ClipThumbnails/`；正确跳过已钉选素材并在报告中精准计入 `skippedPinnedCount`。
+  - `evictCacheIfNeeded` 将未钉选已下载书签视频纳入可回收缓存池，超容量预算时按 LRU 自动释放回轻量在线书签存根。
+- **双路径统一原位绑定** (`Sources/CharkleApp/Stores/LibraryStore.swift`, `Sources/CharkleApp/Views/InspectorView.swift`):
+  - `extractMediaFromSocialPostAsset` 与 `extractMediaFromWebPageAsset` 在源素材为 `webBookmark` 且目标附件为 `.video` 时均优先调用 `attachVideoFileToBookmark(..., storagePolicy: .temporaryCache)` 原位绑定，彻底杜绝重复书签。
+  - `InspectorView` 在社媒区与网页提取区统一判断 `asset.hasLocalVideoOriginal`，已缓存时展示「本地视频（临时缓存 / 离线保留）」状态胶囊与「释放缓存」按钮。
+
+### 6.3 高清多源探测、Keychain 加密认证与托管工具链
+- **Keychain 会话与 RAII 临时 Cookie** (`Sources/CharkleCore/Media/VideoAuthVaultStore.swift`, `Sources/CharkleApp/Views/Video/VideoPlatformLoginSheet.swift`):
+  - 复用 `KeychainStore` 专属槽位 `video.auth.session.{bilibili,youtube,douyin}.v1`，零明文 Cookie 落盘。
+  - 严格过滤 Cookie 名称/值中的 `\r`、`\n`、`\t`、`\0` 防注入；`EphemeralCookieFile` 在 `deinit` / 作用域结束时先覆零再删除，文件权限 `0600`。
+  - `VideoPlatformLoginSheet` 使用原生 `WKWebView` + `WKHTTPCookieStore` 承载官方登录页（支持扫码/通行密钥/2FA，零 CAPTCHA 绕过），关闭弹窗即卸载 `WKWebView` 与导航代理，空载 `0.0%` CPU。
+- **多源分辨率探测与下载** (`Sources/CharkleCore/Media/VideoDownloadProber.swift`, `Sources/CharkleCore/Media/VideoPlatformResolver.swift`):
+  - **Bilibili**: 探测 `playurl` 覆盖至 `qn=127`（8K HDR / 杜比视界 / 4K / 1080P60 / 1080P+ / 1080P / 720P / 480P / 360P），精准标注游客 `requiresLogin`（`qn >= 80`）、大会员 `requiresVip`（`qn >= 112`）、DASH `requiresFFmpeg = true` 及同画质 H.264 优先策略。
+  - **YouTube**: Tier 1 `yt-dlp -J` 多流解析 + Tier 2 原生 InnerTube 降级（`fetchYouTubeInnerTubePlayerPayload` 探测 `[.ios, .android, .tvEmbedded]` + `buildYouTubeInnerTubeQualityOptions` 按 `2160/1440/1080/720/480/360` 去重合并音视频体积、保留渐进式 `directVideoURL` 并标记自适应流 `requiresYtDlp` / `requiresFFmpeg`）。
+  - **Douyin & 通用视频页**: 直链流 + `yt-dlp` 清晰度探测与原位落盘。
+- **托管高画质工具链** (`Sources/CharkleCore/Media/VideoToolchainManager.swift`):
+  - 支持自动探测 `~/Library/Application Support/Charkle/bin`、Homebrew（`/opt/homebrew/bin`、`/usr/local/bin`）与 `PATH` 中的 `yt-dlp`、`ffmpeg`、`deno`/`node`。
+  - 托管下载严格限定官方 GitHub Releases HTTPS（`yt-dlp/yt-dlp` 与 `yt-dlp/FFmpeg-Builds` / macOS 架构匹配包），执行 SHA-256 校验、Mach-O / Shebang 可执行头校验、Zip-Slip 路径穿越防护与原子替换。
+
+### 6.4 Quick Look 统一 `fillLeft` ⇄ `cinema` 隐藏栏、8 类格式规则与默认暂停
+- **统一影院模式与隐藏栏** (`Sources/CharkleApp/Views/QuickLookOverlayView.swift`, `Sources/CharkleApp/Stores/AppCoordinatorStore.swift`, `Sources/CharkleApp/Views/Settings/GeneralSettingsPane.swift`):
+  - 将检查器切换（`⌥⌘I`）与影院模式（`C`）统一收口到单一 `fillLeft` ⇄ `cinema` 状态机（`quickLookInspectorOverride`、`hasExplicitQuickLookModePref`、`showsInspectorPane`、`isCinemaMode`、`toggleQuickLookHideBar()`），消除顶栏冲突按钮；影院模式加深暗幕（`0.90`）、显示「影院模式」胶囊状态并支持可选「收起控制栏」（`eye.slash`）。
+  - 支持全局默认模式 + 8 类格式覆盖规则（`videoBookmark`、`localVideo`、`image`、`socialPost`、`webBookmark`、`document`、`audio`、`model3D`）。
+  - `QuickLookPreviewPreferences.autoPlayVideo` 默认 `false`，全链路透传至 `QuickLookOverlayView`、`QuickLookRichViewers`、`GalleryFilmstripView`（且 Quick Look 展开时自动压制胶片条后台播放）与 `GeneralSettingsPane`。
+
+### 6.5 NLE 直接操控片段工作室、检查器双向联动与设置页
+- **NLE 片段打点面板** (`Sources/CharkleApp/Views/Video/VideoClipAnnotationPanel.swift`, `Sources/CharkleApp/Views/QuickLookRichViewers.swift`):
+  - 时间轴支持直接拖拽入点/出点手柄与平移整段选区（拖拽中实时 `seek(to:, autoPlay: false)` 预览视频帧），支持 `I` / `O` 快捷键设点、双向可编辑 `MM:SS` 起止时间输入框、点击片段执行区间限定播放 `[startSeconds, endSeconds]`（`StreamingFrameCaptureBridge.playBoundedRange` 到点自动暂停或 A-B 循环）、关键帧抓取与编辑态「移除关键帧」开关。
+  - 修复已有片段素材在底栏点击「片段 N」无法折叠收起面板的边界问题，并保持打开带片段素材时默认自动展开。
+- **下载弹窗与设置中心** (`Sources/CharkleApp/Views/Video/VideoDownloadModal.swift`, `Sources/CharkleApp/Views/Settings/LibrarySettingsPane.swift`, `Sources/CharkleApp/Views/InspectorView.swift`):
+  - `VideoDownloadModal` 提供画质卡片选择、缺失账号/工具链行内引导以及「临时缓存（可随时释放）」vs「离线永久保留」切换。
+  - `LibrarySettingsPane` 新增视频缓存明细（已下载数量/占用/可回收容量、按条释出与批量释放）、平台账号登录状态管理（B 站 / YouTube / 抖音）与托管工具链检测安装。
+  - `InspectorView` 展示「视频片段」摘要列表，支持直接点击定位播放（未开 Quick Look 时打开并自动队列跳转，已开 Quick Look 时实时跳转）。
+
+### 6.6 自动化测试与发布验证记录
+- **严格零警告构建**: `swift build --build-tests -Xswiftc -warnings-as-errors` 通过（0 warnings）。
+- **全量单元测试**: `swift test --skip-build` 全部 **345 / 345 tests（50 suites）** 通过，其中 `Tests/CharkleTests/VideoStudioClipsAuthCacheTests.swift` 包含 12 项专项端到端与安全单测，且 `SwarmMacOSAuditTests`、`HoverTooltipStandardTests`、`DouyinSyncParityTests` 均 100% 通过。
+- **签名发布包与空载能耗**: `./scripts/build-app.sh release` 打包并通过 `/tmp` 干净副本 `codesign --verify --deep --strict --verbose=2`（`Charkle.app` 与 `CharkleSafariExtension.appex`），独立拉起后静置空载 CPU `< 1%`。

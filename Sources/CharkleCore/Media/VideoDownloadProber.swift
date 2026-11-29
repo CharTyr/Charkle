@@ -326,7 +326,7 @@ public nonisolated enum VideoDownloadProber {
                 ? "best[height<=\(bucket)][ext=mp4]/best[height<=\(bucket)]"
                 : "bestvideo[height<=\(bucket)][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=\(bucket)]+bestaudio/best[height<=\(bucket)]"
             let label = bucket >= 2160 ? "4K (\(bucket)p)" : (bucket >= 1440 ? "2K (\(bucket)p)" : "\(bucket)p")
-            let detail = [codecLabel, fps.map { "\($0)fps" }, muxed ? "直连 MP4" : "自适应高清"].compactMap { $0 }.joined(separator: " · ")
+            let detail = [codecLabel, fps.map { "\($0)fps" }, muxed ? "直连 MP4" : "自适应高清"].compactMap { $0 }.joined(separator: " / ")
 
             let opt = VideoQualityOption(
                 id: "yt-\(bucket)p",
@@ -370,6 +370,105 @@ public nonisolated enum VideoDownloadProber {
                 )
             }
         }
+
+        return bestByBucket.values
+            .map(\.option)
+            .sorted { $0.height > $1.height }
+    }
+
+    /// Pure YouTube InnerTube `streamingData` parser (works without `yt-dlp` on both macOS & iOS).
+    /// Deduplicates `2160/1440/1080/720/480/360` buckets, sums video + best audio stream sizes,
+    /// preserves direct progressive MP4 URLs, and flags adaptive video-only streams as needing `yt-dlp` + `FFmpeg`.
+    public static func buildYouTubeInnerTubeQualityOptions(
+        playerResponse: [String: Any]
+    ) -> [VideoQualityOption] {
+        guard let streaming = playerResponse["streamingData"] as? [String: Any] else { return [] }
+        let progressive = streaming["formats"] as? [[String: Any]] ?? []
+        let adaptive = streaming["adaptiveFormats"] as? [[String: Any]] ?? []
+        let durationSeconds: Double? = {
+            if let details = playerResponse["videoDetails"] as? [String: Any] {
+                if let str = details["lengthSeconds"] as? String, let d = Double(str), d > 0 { return d }
+                if let n = details["lengthSeconds"] as? Double, n > 0 { return n }
+                if let n = details["lengthSeconds"] as? Int, n > 0 { return Double(n) }
+            }
+            return nil
+        }()
+
+        func parseContentLength(_ item: [String: Any]) -> Int64 {
+            if let s = item["contentLength"] as? String, let v = Int64(s), v > 0 { return v }
+            if let v = item["contentLength"] as? Int64, v > 0 { return v }
+            if let v = item["contentLength"] as? Int, v > 0 { return Int64(v) }
+            if let dur = durationSeconds, dur > 0 {
+                let bps = (item["averageBitrate"] as? Int64)
+                    ?? Int64(item["averageBitrate"] as? Int ?? 0)
+                let fallbackBps = bps > 0 ? bps : ((item["bitrate"] as? Int64) ?? Int64(item["bitrate"] as? Int ?? 0))
+                if fallbackBps > 0 {
+                    return Int64((Double(fallbackBps) * dur) / 8.0)
+                }
+            }
+            return 0
+        }
+
+        let bestAudioBytes: Int64 = adaptive
+            .filter { (($0["mimeType"] as? String)?.lowercased().hasPrefix("audio/") ?? false) }
+            .map(parseContentLength)
+            .max() ?? 0
+
+        let standardBuckets = [2160, 1440, 1080, 720, 480, 360]
+        var bestByBucket: [Int: (option: VideoQualityOption, score: Int)] = [:]
+
+        func ingest(_ item: [String: Any], muxed: Bool) {
+            let mime = (item["mimeType"] as? String)?.lowercased() ?? ""
+            guard mime.hasPrefix("video/") else { return }
+            let rawHeight = (item["height"] as? Int) ?? 0
+            guard rawHeight >= 240 else { return }
+            let bucket = standardBuckets.min(by: { abs($0 - rawHeight) < abs($1 - rawHeight) }) ?? rawHeight
+            let fps = item["fps"] as? Int
+            let isH264 = mime.contains("avc1")
+            let isMP4 = mime.contains("video/mp4")
+            let codecLabel: String = isH264
+                ? "H.264"
+                : (mime.contains("vp9") ? "VP9" : (mime.contains("av01") ? "AV1" : "MP4"))
+            let vBytes = parseContentLength(item)
+            let totalBytes: Int64? = {
+                let sum = muxed ? vBytes : (vBytes > 0 ? vBytes + bestAudioBytes : 0)
+                return sum > 0 ? sum : nil
+            }()
+            let directURL = muxed ? (item["url"] as? String) : nil
+            let score = (muxed && directURL != nil ? 120 : 0)
+                + (isH264 ? 300 : 150)
+                + (isMP4 ? 50 : 0)
+                + (fps ?? 30)
+            let selector = muxed
+                ? "best[height<=\(bucket)][ext=mp4]/best[height<=\(bucket)]"
+                : "bestvideo[height<=\(bucket)][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=\(bucket)]+bestaudio/best[height<=\(bucket)]"
+            let label = bucket >= 2160 ? "4K (\(bucket)p)" : (bucket >= 1440 ? "2K (\(bucket)p)" : "\(bucket)p")
+            let detail = [codecLabel, fps.map { "\($0)fps" }, muxed ? "直连 MP4" : "自适应高清"].compactMap { $0 }.joined(separator: " / ")
+
+            let opt = VideoQualityOption(
+                id: muxed ? "yt-it-prog-\(bucket)p" : "yt-it-\(bucket)p",
+                label: label,
+                detail: detail,
+                height: bucket,
+                fps: fps,
+                codec: codecLabel,
+                container: "mp4",
+                estimatedBytes: totalBytes,
+                formatSelector: selector,
+                requiresLogin: false,
+                requiresVIP: false,
+                requiresYtDlp: !muxed,
+                requiresFFmpeg: !muxed,
+                isAudioVideoMuxed: muxed,
+                directVideoURL: directURL
+            )
+            if bestByBucket[bucket] == nil || score > bestByBucket[bucket]!.score {
+                bestByBucket[bucket] = (opt, score)
+            }
+        }
+
+        for item in progressive { ingest(item, muxed: true) }
+        for item in adaptive { ingest(item, muxed: false) }
 
         return bestByBucket.values
             .map(\.option)
@@ -510,7 +609,7 @@ public nonisolated enum VideoDownloadProber {
 
         var options: [VideoQualityOption] = []
         if let bv = bvid, let resolvedCID = cid, resolvedCID > 0,
-           let playURL = URL(string: "https://api.bilibili.com/x/player/playurl?bvid=\(bv)&cid=\(resolvedCID)&qn=120&fnval=4048&fourk=1") {
+           let playURL = URL(string: "https://api.bilibili.com/x/player/playurl?bvid=\(bv)&cid=\(resolvedCID)&qn=127&fnval=4048&fourk=1") {
             var req = URLRequest(url: playURL, timeoutInterval: 10)
             req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
             req.setValue("https://www.bilibili.com/video/\(bv)", forHTTPHeaderField: "Referer")
@@ -596,6 +695,13 @@ public nonisolated enum VideoDownloadProber {
             }
         }
         #endif
+
+        if options.isEmpty,
+           let parsedURL = URL(string: watchURLStr),
+           case .youtube(let videoID, _) = VideoPlatformURLParser.parse(parsedURL),
+           let innerTube = await VideoPlatformResolver.fetchYouTubeInnerTubePlayerPayload(videoID: videoID) {
+            options = buildYouTubeInnerTubeQualityOptions(playerResponse: innerTube)
+        }
 
         if options.isEmpty {
             options = [

@@ -1026,6 +1026,20 @@ public final class LibraryStore {
                     to: tempDir,
                     baseName: baseName
                 )
+                if webAsset.mediaKind == .webBookmark && attachment.kind == .video {
+                    let bound = try await engine.attachVideoFileToBookmark(
+                        assetID: webAsset.id,
+                        fileURL: videoFile,
+                        storagePolicy: .temporaryCache
+                    )
+                    allAssetsByID[bound.id] = bound
+                    if let idx = assets.firstIndex(where: { $0.id == bound.id }) {
+                        assets[idx] = bound
+                    }
+                    thumbnailLoader.invalidate(assetIDs: [bound.id])
+                    await refreshAll()
+                    return bound
+                }
                 created = try await engine.ingest(
                     [.fileURL(videoFile)],
                     targetFolderID: webAsset.folderID,

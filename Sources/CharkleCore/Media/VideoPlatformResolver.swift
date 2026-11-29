@@ -752,6 +752,18 @@ public nonisolated enum VideoPlatformResolver {
         }
     }
 
+    internal static func fetchYouTubeInnerTubePlayerPayload(videoID: String) async -> [String: Any]? {
+        for profile in [YouTubeClientProfile.ios, .android, .tvEmbedded] {
+            if let payload = await fetchYouTubePlayerResponse(videoID: videoID, client: profile),
+               let streaming = payload["streamingData"] as? [String: Any],
+               !((streaming["adaptiveFormats"] as? [[String: Any]] ?? []).isEmpty
+                 && (streaming["formats"] as? [[String: Any]] ?? []).isEmpty) {
+                return payload
+            }
+        }
+        return nil
+    }
+
     private static func fetchYouTubePlayerResponse(
         videoID: String,
         client: YouTubeClientProfile

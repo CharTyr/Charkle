@@ -531,4 +531,125 @@ struct VideoStudioClipsAuthCacheTests {
         )
         #expect(filmstripSource.contains("autoPlayVideo: Bool = false"))
     }
+
+    @Test("SyncFields.diff and SyncFields.merge round-trip videoClipAnnotations losslessly with Cocoa epoch and uppercase UUID")
+    func syncFieldsDiffAndMergeRoundTrip() throws {
+        let base = makeSampleVideoBookmark()
+        var annotated = base
+        let clipID = UUID()
+        let created = Date(timeIntervalSinceReferenceDate: 786_000_000.0)
+        var rich = annotated.richMetadata ?? AssetRichMetadata()
+        rich.videoClipAnnotations = [
+            VideoClipAnnotation(
+                id: clipID.uuidString.lowercased(),
+                startSeconds: 12.0,
+                endSeconds: 26.0,
+                title: "运镜转场",
+                note: "霓虹打光参考",
+                colorHex: "#2A60E0",
+                hasThumbnail: true,
+                createdAt: created,
+                updatedAt: created
+            )
+        ]
+        annotated.richMetadata = rich
+
+        let delta = try SyncFields.diff(annotated, base, excluding: AssetChanges.excluded)
+        let richBytes = try #require(delta["richMetadata"])
+        let richJSON = try #require(String(data: richBytes, encoding: .utf8))
+        #expect(richJSON.contains("\"videoClipAnnotations\""))
+        #expect(richJSON.contains(clipID.uuidString.uppercased()))
+        #expect(richJSON.contains("786000000"))
+
+        var clocks = SyncClocks()
+        let merged = try SyncFields.merge(
+            delta,
+            into: base,
+            excluding: AssetChanges.excluded,
+            stamp: SyncStamp(time: 1000, device: "win-device"),
+            clocks: &clocks
+        )
+        #expect(merged.videoClipAnnotations.count == 1)
+        let restored = try #require(merged.videoClipAnnotations.first)
+        #expect(restored.id == clipID.uuidString.uppercased())
+        #expect(restored.startSeconds == 12.0)
+        #expect(restored.endSeconds == 26.0)
+        #expect(restored.title == "运镜转场")
+        #expect(restored.note == "霓虹打光参考")
+        #expect(restored.colorHex == "#2A60E0")
+        #expect(abs(restored.createdAt.timeIntervalSinceReferenceDate - 786_000_000.0) < 0.001)
+    }
+
+    @Test("LiveCharkleEngine.resolveDuplicateGroups merges videoClipAnnotations losslessly onto keeper with hasThumbnail cleared")
+    func endToEndDedupMergesClipAnnotations() async throws {
+        let root = try makeTempDir(prefix: "charkle-dedup-clips")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let engine = try BackendFixture.makeEngine(root)
+        let v1 = try makeFakeMP4File(in: root, name: "keeper.mp4", bytes: 20_000)
+        let v2 = try makeFakeMP4File(in: root, name: "dup.mp4", bytes: 18_000)
+        let imported = try await engine.ingest([.fileURL(v1), .fileURL(v2)], targetFolderID: nil, targetBoardID: nil)
+        #expect(imported.count == 2)
+        let keeper = imported[0]
+        let dup = imported[1]
+        let thumb = try makeTestJPEGData(width: 640, height: 360)
+
+        _ = try await engine.upsertVideoClipAnnotation(
+            assetID: keeper.id,
+            input: VideoClipAnnotationInput(startSeconds: 2, endSeconds: 6, title: "原片片段"),
+            thumbnailData: thumb
+        )
+        _ = try await engine.upsertVideoClipAnnotation(
+            assetID: dup.id,
+            input: VideoClipAnnotationInput(startSeconds: 10, endSeconds: 18, title: "副本独有片段", note: "保留此镜头"),
+            thumbnailData: thumb
+        )
+
+        let plan = DeduplicationResolutionPlan(
+            keepAssetID: keeper.id,
+            removeAssetIDs: [dup.id]
+        )
+        let result = try await engine.resolveDuplicateGroups([plan], disposal: .moveToTrash, mergeMetadata: true)
+        #expect(result.resolvedGroupCount == 1)
+        #expect(result.removedAssetCount == 1)
+
+        let updatedKeeper = try #require(try await engine.fetchAsset(id: keeper.id))
+        #expect(updatedKeeper.videoClipAnnotations.count == 2)
+        let ownClip = updatedKeeper.videoClipAnnotations.first(where: { $0.title == "原片片段" })
+        let copiedClip = updatedKeeper.videoClipAnnotations.first(where: { $0.title == "副本独有片段" })
+        #expect(ownClip?.hasThumbnail == true)
+        #expect(copiedClip?.hasThumbnail == false)
+        #expect(copiedClip?.note == "保留此镜头")
+    }
+
+    @Test("YouTube InnerTube quality parser deduplicates buckets with video+audio size summing and parseTimestamp handles formats")
+    func innerTubeQualityProbingAndTimestampParsing() {
+        let payload: [String: Any] = [
+            "videoDetails": ["lengthSeconds": "100"],
+            "streamingData": [
+                "formats": [
+                    ["height": 720, "fps": 30, "mimeType": "video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"", "contentLength": "9000000", "url": "https://cdn.example/720.mp4"]
+                ],
+                "adaptiveFormats": [
+                    ["height": 2160, "fps": 60, "mimeType": "video/webm; codecs=\"vp9\"", "contentLength": "40000000"],
+                    ["height": 1080, "fps": 30, "mimeType": "video/mp4; codecs=\"avc1.640028\"", "contentLength": "18000000"],
+                    ["mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "contentLength": "2000000"]
+                ]
+            ]
+        ]
+
+        let opts = VideoDownloadProber.buildYouTubeInnerTubeQualityOptions(playerResponse: payload)
+        #expect(opts.map(\.height) == [2160, 1080, 720])
+        #expect(opts[0].estimatedBytes == 42_000_000)
+        #expect(opts[0].requiresYtDlp == true && opts[0].requiresFFmpeg == true)
+        #expect(opts[1].codec == "H.264" && opts[1].estimatedBytes == 20_000_000)
+        #expect(opts[2].isAudioVideoMuxed == true && opts[2].directVideoURL == "https://cdn.example/720.mp4")
+
+        #expect(VideoClipAnnotation.parseTimestamp("01:25") == 85.0)
+        #expect(VideoClipAnnotation.parseTimestamp("1:02:03") == 3723.0)
+        #expect(VideoClipAnnotation.parseTimestamp("00:12.5") == 12.5)
+        #expect(VideoClipAnnotation.parseTimestamp("42") == 42.0)
+        #expect(VideoClipAnnotation.parseTimestamp("bad") == nil)
+        #expect(VideoClipAnnotation.parseTimestamp("01:75") == nil)
+    }
 }

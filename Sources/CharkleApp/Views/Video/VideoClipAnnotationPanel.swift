@@ -3,8 +3,12 @@ import CharkleCore
 import SwiftUI
 
 /// Non-destructive Video Clip Annotation Studio docked inside Quick Look's video stage.
-/// Supports timeline range markers, `I` / `O` in/out capture, keyframe thumbnail extraction (`<= 480px`),
-/// title/note/color tagging, click-to-seek, and A-B loop playback.
+/// Features a 2-mode workflow (calm Browse Mode -> focused NLE Trimmer Mode):
+/// - Direct-manipulation timeline with draggable left/right trim handles and slideable selection window
+///   that live-scrubs video frames while dragging
+/// - `I` / `O` keyboard shortcuts & editable `MM:SS` start/end inputs
+/// - Bounded `<= 480px` keyframe capture (with option to clear keyframe on edit)
+/// - Click-to-play bounded clip segment (auto-pauses at `endSeconds`) and A-B loop toggle
 struct VideoClipAnnotationPanel: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.charkleAccentSource) private var accentSource
@@ -18,23 +22,28 @@ struct VideoClipAnnotationPanel: View {
     var outPointTriggerToken: Int = 0
 
     @State private var editingClipID: String? = nil
+    @State private var editingHadThumbnail: Bool = false
+    @State private var removeExistingThumbnail: Bool = false
     @State private var draftStartSeconds: Double = 0
     @State private var draftEndSeconds: Double = 5
+    @State private var draftStartText: String = "00:00"
+    @State private var draftEndText: String = "00:05"
     @State private var draftTitle: String = ""
     @State private var draftNote: String = ""
-    @State private var draftColorHex: String = "#3B82F6"
+    @State private var draftColorHex: String = "#2A60E0"
     @State private var isSaving: Bool = false
     @State private var activeLoopClipID: String? = nil
     @State private var clipThumbnailCache: [String: NSImage] = [:]
+    @State private var dragBaseRange: (start: Double, end: Double)? = nil
 
     /// Curated studio palette (strictly outside 270°–330° violet/purple hues).
     private static let paletteHexes: [String] = [
-        "#3B82F6", // Cobalt
+        "#2A60E0", // Studio Cobalt
         "#0EA5E9", // Sky
-        "#10B981", // Emerald
-        "#F59E0B", // Amber
-        "#EF4444", // Coral
-        "#78716C", // Stone
+        "#16A34A", // Pine Green
+        "#D97706", // Amber
+        "#DC2626", // Terracotta Red
+        "#64748B", // Slate
     ]
 
     private var activeAccent: Color {
@@ -57,9 +66,13 @@ struct VideoClipAnnotationPanel: View {
         return max(1.0, candidates.max() ?? 1.0)
     }
 
+    private var minClipSpan: Double {
+        totalDuration >= 3 ? 0.5 : max(0.1, (totalDuration * 0.1).rounded() / 10)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Top bar: interactive clip timeline + quick in/out controls
+            // Top bar: interactive NLE timeline + quick in/out controls
             HStack(spacing: 8) {
                 Button {
                     bridge.togglePlayPause()
@@ -143,7 +156,7 @@ struct VideoClipAnnotationPanel: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(
-            Color.black.opacity(0.62),
+            Color.black.opacity(0.66),
             in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.popoverOuter, style: .continuous)
         )
         .overlay(
@@ -155,6 +168,8 @@ struct VideoClipAnnotationPanel: View {
         }
         .onChange(of: asset.id) { _, _ in
             editingClipID = nil
+            editingHadThumbnail = false
+            removeExistingThumbnail = false
             activeLoopClipID = nil
             bridge.setLoopRange(nil)
             clipThumbnailCache.removeAll()
@@ -171,70 +186,165 @@ struct VideoClipAnnotationPanel: View {
 
     private var timelineScrubberBar: some View {
         GeometryReader { geo in
-            let w = max(40, geo.size.width)
+            let w = max(60, geo.size.width)
             let progress = min(1.0, max(0.0, bridge.currentTimeSeconds / totalDuration))
+            let sRatio = min(1.0, max(0.0, draftStartSeconds / totalDuration))
+            let eRatio = min(1.0, max(sRatio, draftEndSeconds / totalDuration))
+            let startX = CGFloat(sRatio) * w
+            let endX = CGFloat(eRatio) * w
+            let rangeW = max(12, endX - startX)
+            let handleW: CGFloat = 10
+
             ZStack(alignment: .leading) {
+                // Base scrubber track
                 Capsule(style: .continuous)
                     .fill(Color.white.opacity(0.14))
                     .frame(height: 8)
+                    .contentShape(Rectangle().inset(by: -6))
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                guard bridge.isSeekable else { return }
+                                let ratio = min(1.0, max(0.0, Double(value.location.x / w)))
+                                bridge.seek(to: ratio * totalDuration)
+                            }
+                    )
 
                 // Saved clip range markers
                 ForEach(clips) { clip in
-                    let startRatio = min(1.0, max(0.0, clip.startSeconds / totalDuration))
-                    let endRatio = min(1.0, max(startRatio, clip.endSeconds / totalDuration))
-                    let barW = max(5, CGFloat(endRatio - startRatio) * w)
+                    let csRatio = min(1.0, max(0.0, clip.startSeconds / totalDuration))
+                    let ceRatio = min(1.0, max(csRatio, clip.endSeconds / totalDuration))
+                    let barW = max(5, CGFloat(ceRatio - csRatio) * w)
                     let isLooping = activeLoopClipID == clip.id
                     Capsule(style: .continuous)
-                        .fill(Color(charkleHex: clip.colorHex ?? "#3B82F6").opacity(isLooping ? 1.0 : 0.78))
+                        .fill(Color(charkleHex: clip.colorHex ?? "#2A60E0").opacity(isLooping ? 1.0 : 0.78))
                         .frame(width: barW, height: isLooping ? 10 : 8)
-                        .offset(x: CGFloat(startRatio) * w)
+                        .offset(x: CGFloat(csRatio) * w)
                         .onTapGesture {
-                            seekToClip(clip)
+                            playClip(clip)
                         }
                 }
 
-                // Active composer range highlight
+                // Interactive NLE trim window + draggable left/right handles in Marking Mode
                 if isComposerExpanded {
-                    let sRatio = min(1.0, max(0.0, draftStartSeconds / totalDuration))
-                    let eRatio = min(1.0, max(sRatio, draftEndSeconds / totalDuration))
-                    Capsule(style: .continuous)
-                        .strokeBorder(Color.white, lineWidth: 1.5)
-                        .background(Capsule().fill(Color(charkleHex: draftColorHex).opacity(0.45)))
-                        .frame(width: max(6, CGFloat(eRatio - sRatio) * w), height: 12)
-                        .offset(x: CGFloat(sRatio) * w)
+                    // Slideable middle selection window
+                    RoundedRectangle(cornerRadius: CharkleTheme.Radius.xs, style: .continuous)
+                        .fill(Color(charkleHex: draftColorHex).opacity(0.42))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: CharkleTheme.Radius.xs, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.92), lineWidth: 1.2)
+                        )
+                        .frame(width: rangeW, height: 14)
+                        .offset(x: startX)
+                        .gesture(
+                            DragGesture(minimumDistance: 1)
+                                .onChanged { value in
+                                    let base = dragBaseRange ?? (draftStartSeconds, draftEndSeconds)
+                                    if dragBaseRange == nil { dragBaseRange = base }
+                                    let deltaSec = Double(value.translation.width / w) * totalDuration
+                                    let span = max(0, base.end - base.start)
+                                    let nextStart = min(max(0, base.start + deltaSec), max(0, totalDuration - span))
+                                    let nextEnd = min(totalDuration, nextStart + span)
+                                    applyDraftRange(start: nextStart, end: nextEnd, liveScrubTo: nextStart)
+                                }
+                                .onEnded { _ in
+                                    dragBaseRange = nil
+                                }
+                        )
+
+                    // Left trim handle (start)
+                    RoundedRectangle(cornerRadius: CharkleTheme.Radius.xs, style: .continuous)
+                        .fill(Color.white)
+                        .frame(width: handleW, height: 18)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: CharkleTheme.Radius.xs, style: .continuous)
+                                .fill(Color(charkleHex: draftColorHex))
+                                .frame(width: 2.5, height: 10)
+                        )
+                        .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                        .offset(x: max(0, min(w - handleW, startX - handleW * 0.5)))
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    let base = dragBaseRange ?? (draftStartSeconds, draftEndSeconds)
+                                    if dragBaseRange == nil { dragBaseRange = base }
+                                    let deltaSec = Double(value.translation.width / w) * totalDuration
+                                    let upperLimit = max(0, base.end - minClipSpan)
+                                    let nextStart = min(max(0, base.start + deltaSec), upperLimit)
+                                    applyDraftRange(start: nextStart, end: base.end, liveScrubTo: nextStart)
+                                }
+                                .onEnded { _ in
+                                    dragBaseRange = nil
+                                }
+                        )
+
+                    // Right trim handle (end)
+                    RoundedRectangle(cornerRadius: CharkleTheme.Radius.xs, style: .continuous)
+                        .fill(Color.white)
+                        .frame(width: handleW, height: 18)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: CharkleTheme.Radius.xs, style: .continuous)
+                                .fill(Color(charkleHex: draftColorHex))
+                                .frame(width: 2.5, height: 10)
+                        )
+                        .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                        .offset(x: max(0, min(w - handleW, endX - handleW * 0.5)))
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    let base = dragBaseRange ?? (draftStartSeconds, draftEndSeconds)
+                                    if dragBaseRange == nil { dragBaseRange = base }
+                                    let deltaSec = Double(value.translation.width / w) * totalDuration
+                                    let lowerLimit = min(totalDuration, base.start + minClipSpan)
+                                    let nextEnd = min(totalDuration, max(lowerLimit, base.end + deltaSec))
+                                    applyDraftRange(start: base.start, end: nextEnd, liveScrubTo: nextEnd)
+                                }
+                                .onEnded { _ in
+                                    dragBaseRange = nil
+                                }
+                        )
                 }
 
-                // Playhead handle
+                // Playhead indicator
                 Circle()
                     .fill(Color.white)
                     .frame(width: 10, height: 10)
                     .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
                     .offset(x: max(0, min(w - 10, CGFloat(progress) * w - 5)))
+                    .allowsHitTesting(false)
             }
-            .frame(height: 18)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        guard bridge.isSeekable else { return }
-                        let ratio = min(1.0, max(0.0, Double(value.location.x / w)))
-                        bridge.seek(to: ratio * totalDuration)
-                    }
-            )
+            .frame(height: 22)
         }
-        .frame(height: 18)
+        .frame(height: 22)
     }
 
     private var clipComposerStrip: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Text("\(Self.formatTimestamp(draftStartSeconds)) – \(Self.formatTimestamp(draftEndSeconds))")
-                    .font(CharkleTheme.text(.caption, weight: .semibold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color(charkleHex: draftColorHex).opacity(0.38), in: Capsule(style: .continuous))
+                HStack(spacing: 4) {
+                    TextField("00:00", text: $draftStartText)
+                        .textFieldStyle(.plain)
+                        .font(CharkleTheme.text(.caption, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .frame(width: 48)
+                        .multilineTextAlignment(.center)
+                        .onSubmit { commitTimestampTextFields() }
+                    Text("–")
+                        .font(CharkleTheme.text(.caption, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.6))
+                    TextField("00:05", text: $draftEndText)
+                        .textFieldStyle(.plain)
+                        .font(CharkleTheme.text(.caption, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .frame(width: 48)
+                        .multilineTextAlignment(.center)
+                        .onSubmit { commitTimestampTextFields() }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color(charkleHex: draftColorHex).opacity(0.38), in: Capsule(style: .continuous))
 
                 TextField("片段标题（如：运镜转场 / 角色登场）", text: $draftTitle)
                     .textFieldStyle(.plain)
@@ -278,8 +388,28 @@ struct VideoClipAnnotationPanel: View {
                         in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
                     )
 
+                if editingClipID != nil && editingHadThumbnail {
+                    Button {
+                        removeExistingThumbnail.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: removeExistingThumbnail ? "arrow.uturn.backward" : "xmark.circle")
+                                .font(.system(size: 10.5, weight: .medium))
+                            Text(removeExistingThumbnail ? "保留关键帧" : "移除关键帧")
+                                .font(CharkleTheme.text(.caption, weight: .medium))
+                        }
+                        .foregroundStyle(removeExistingThumbnail ? Color.orange : .white.opacity(0.78))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.08), in: Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 Button("取消") {
                     editingClipID = nil
+                    editingHadThumbnail = false
+                    removeExistingThumbnail = false
                     isComposerExpanded = false
                 }
                 .buttonStyle(.plain)
@@ -317,11 +447,10 @@ struct VideoClipAnnotationPanel: View {
 
     private func clipCard(_ clip: VideoClipAnnotation) -> some View {
         let isLooping = activeLoopClipID == clip.id
-        let clipColorHex = clip.colorHex ?? "#3B82F6"
+        let clipColorHex = clip.colorHex ?? "#2A60E0"
         let cardShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
 
         return HStack(spacing: 8) {
-            // Color bar + optional keyframe thumbnail
             RoundedRectangle(cornerRadius: CharkleTheme.Radius.xs, style: .continuous)
                 .fill(Color(charkleHex: clipColorHex))
                 .frame(width: 3, height: 34)
@@ -411,18 +540,36 @@ struct VideoClipAnnotationPanel: View {
         )
         .contentShape(cardShape)
         .onTapGesture {
-            seekToClip(clip)
+            playClip(clip)
         }
     }
 
-    // MARK: - Actions (also callable via Quick Look keyboard I / O shortcuts)
+    // MARK: - Actions
+
+    private func applyDraftRange(start: Double, end: Double, liveScrubTo scrubSec: Double? = nil) {
+        let clampedStart = max(0, min(totalDuration, start))
+        let clampedEnd = max(clampedStart, min(totalDuration, end))
+        draftStartSeconds = clampedStart
+        draftEndSeconds = clampedEnd
+        draftStartText = Self.formatTimestamp(clampedStart)
+        draftEndText = Self.formatTimestamp(clampedEnd)
+        if let scrubSec, bridge.isSeekable {
+            bridge.seek(to: scrubSec, autoPlay: false)
+        }
+    }
+
+    private func commitTimestampTextFields() {
+        let parsedStart = VideoClipAnnotation.parseTimestamp(draftStartText) ?? draftStartSeconds
+        let parsedEnd = VideoClipAnnotation.parseTimestamp(draftEndText) ?? draftEndSeconds
+        let start = max(0, min(totalDuration, parsedStart))
+        let end = max(start, min(totalDuration, parsedEnd))
+        applyDraftRange(start: start, end: end)
+    }
 
     func markInPoint() {
         let now = max(0, bridge.currentTimeSeconds)
-        draftStartSeconds = now
-        if draftEndSeconds < now {
-            draftEndSeconds = min(totalDuration, now + 5)
-        }
+        let nextEnd = draftEndSeconds < now ? min(totalDuration, now + 5) : draftEndSeconds
+        applyDraftRange(start: now, end: nextEnd)
         if !isComposerExpanded {
             isComposerExpanded = true
         }
@@ -430,18 +577,22 @@ struct VideoClipAnnotationPanel: View {
 
     func markOutPoint() {
         let now = max(0, bridge.currentTimeSeconds)
+        let nextStart: Double
         if !isComposerExpanded {
-            draftStartSeconds = max(0, now - 5)
+            nextStart = max(0, now - 5)
             isComposerExpanded = true
+        } else {
+            nextStart = draftStartSeconds
         }
-        draftEndSeconds = max(draftStartSeconds, now)
+        applyDraftRange(start: nextStart, end: max(nextStart, now))
     }
 
     private func beginNewClipAtCurrentTime() {
         editingClipID = nil
+        editingHadThumbnail = false
+        removeExistingThumbnail = false
         let now = max(0, bridge.currentTimeSeconds)
-        draftStartSeconds = now
-        draftEndSeconds = min(totalDuration, max(now, now + 5))
+        applyDraftRange(start: now, end: min(totalDuration, max(now, now + 5)))
         draftTitle = ""
         draftNote = ""
         isComposerExpanded = true
@@ -449,16 +600,19 @@ struct VideoClipAnnotationPanel: View {
 
     private func beginEditing(_ clip: VideoClipAnnotation) {
         editingClipID = clip.id
-        draftStartSeconds = clip.startSeconds
-        draftEndSeconds = clip.endSeconds
+        editingHadThumbnail = clip.hasThumbnail
+        removeExistingThumbnail = false
+        applyDraftRange(start: clip.startSeconds, end: clip.endSeconds)
         draftTitle = clip.title ?? ""
         draftNote = clip.note
-        draftColorHex = clip.colorHex ?? "#3B82F6"
+        draftColorHex = clip.colorHex ?? "#2A60E0"
         isComposerExpanded = true
     }
 
-    private func seekToClip(_ clip: VideoClipAnnotation) {
-        bridge.seek(to: clip.startSeconds, autoPlay: true)
+    private func playClip(_ clip: VideoClipAnnotation) {
+        let upper = max(clip.startSeconds + 0.25, clip.endSeconds)
+        let isLooping = activeLoopClipID == clip.id
+        bridge.playBoundedRange(clip.startSeconds...upper, loop: isLooping)
     }
 
     private func toggleLoop(for clip: VideoClipAnnotation) {
@@ -474,24 +628,31 @@ struct VideoClipAnnotationPanel: View {
 
     private func saveDraftClip() async {
         guard !isSaving else { return }
+        commitTimestampTextFields()
         isSaving = true
         defer { isSaving = false }
 
-        let captured = await bridge.captureCurrentFrame()
+        let captured = removeExistingThumbnail ? nil : await bridge.captureCurrentFrame()
         let input = VideoClipAnnotationInput(
             id: editingClipID,
             startSeconds: draftStartSeconds,
             endSeconds: max(draftStartSeconds, draftEndSeconds),
             title: draftTitle,
             note: draftNote,
-            colorHex: draftColorHex
+            colorHex: draftColorHex,
+            removeThumbnail: removeExistingThumbnail
         )
         if let updated = await library.upsertVideoClipAnnotation(
             assetID: asset.id,
             input: input,
             thumbnailData: captured?.jpegData
         ) {
+            if removeExistingThumbnail, let oldID = editingClipID {
+                clipThumbnailCache.removeValue(forKey: oldID)
+            }
             editingClipID = nil
+            editingHadThumbnail = false
+            removeExistingThumbnail = false
             draftTitle = ""
             draftNote = ""
             isComposerExpanded = false
@@ -509,6 +670,8 @@ struct VideoClipAnnotationPanel: View {
         }
         if editingClipID == clip.id {
             editingClipID = nil
+            editingHadThumbnail = false
+            removeExistingThumbnail = false
             isComposerExpanded = false
         }
         guard let clipUUID = UUID(uuidString: clip.id) else { return }
