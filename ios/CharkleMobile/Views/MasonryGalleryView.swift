@@ -1401,6 +1401,7 @@ struct MasonryGalleryView: View {
                                 )
                             }
                             .charkleDismissKeyboardOnScroll()
+                            .charkleMinimizeDockOnScroll(enabled: isCompact && !pinchController.isMorphActive)
                             .scrollPosition($scrollPosition)
                             .onScrollGeometryChange(for: GalleryViewportBucket.self) { geo in
                                 GalleryViewportBucket(

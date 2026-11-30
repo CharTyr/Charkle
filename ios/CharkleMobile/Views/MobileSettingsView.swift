@@ -256,6 +256,7 @@ struct MobileSettingsView: View {
             }
         }
         .charkleScrollEdgeSoft(for: .bottom)
+        .charkleMinimizeDockOnScroll(enabled: !showDoneButton)
         .navigationTitle("设置")
         .navigationBarTitleDisplayMode(showDoneButton ? .inline : .large)
         .navigationDestination(for: MobileSettingsRoute.self) { route in

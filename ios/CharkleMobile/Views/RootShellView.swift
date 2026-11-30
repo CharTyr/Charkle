@@ -68,6 +68,7 @@ struct RootShellView: View {
     @State private var showDrawerNewFolderAlert = false
     @State private var newFolderName = ""
     @State private var iPadSearchFocusTrigger: UInt64 = 0
+    @State private var dockMinimizeController = MobileDockMinimizeController()
 
     private var showsCompactBottomBar: Bool {
         guard horizontalSizeClass != .regular else { return false }
@@ -396,8 +397,9 @@ struct RootShellView: View {
     // MARK: - iPhone Compact Layout (Liquid Glass Morphing Bottom Bar — Scheme A)
 
     private var compactIPhoneShell: some View {
-        ZStack {
-            compactTabSlot(.library) {
+        ZStack(alignment: .bottom) {
+            ZStack {
+                compactTabSlot(.library) {
                 NavigationStack {
                     MasonryGalleryView(
                         store: store,
@@ -521,37 +523,53 @@ struct RootShellView: View {
                     }
                 }
             }
-        }
-        // Full-bleed scroll behind floating glass with automatic bottom clearance for ScrollView / Form / List
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            Color.clear
-                .frame(height: showsCompactBottomBar ? 74 : 0)
-                .allowsHitTesting(false)
-        }
-        .overlay(alignment: .bottom) {
+            }
+            // Full-bleed scroll behind floating glass with automatic bottom clearance for ScrollView / Form / List
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                Color.clear
+                    .frame(height: showsCompactBottomBar ? 74 : 0)
+                    .allowsHitTesting(false)
+            }
+            // Isolate Library / Inbox / Moodboards / Search tab slots from `.keyboard` safe-area
+            // resizing so dismissing or presenting the keyboard never triggers a synchronous
+            // multi-thousand-card relayout hitch, while Settings forms retain native avoidance.
+            .ignoresSafeArea(compactTab == .settings ? [] : .keyboard, edges: .bottom)
+
             if showsCompactBottomBar {
-                LiquidGlassMorphingTabBar(
-                    store: store,
-                    activeTab: $compactTab,
-                    lastPrimaryTab: $lastPrimaryTab,
-                    isSearchExpanded: $isBottomSearchExpanded,
-                    searchScopeMode: $searchScopeMode,
-                    onOpenDirectoryAndFilters: {
-                        isFolderDrawerPresented = true
-                    },
-                    onSelectSettings: {
-                        openCompactSettings(jumpToSync: false)
-                    },
-                    onSelectSearchMode: { mode in
-                        applySearchScopeMode(mode)
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    CompactKeyboardFloatingDock(dockMinimizeController: dockMinimizeController) {
+                        LiquidGlassMorphingTabBar(
+                            store: store,
+                            dockMinimizeController: dockMinimizeController,
+                            activeTab: $compactTab,
+                            lastPrimaryTab: $lastPrimaryTab,
+                            isSearchExpanded: $isBottomSearchExpanded,
+                            searchScopeMode: $searchScopeMode,
+                            onOpenDirectoryAndFilters: {
+                                isFolderDrawerPresented = true
+                            },
+                            onSelectSettings: {
+                                openCompactSettings(jumpToSync: false)
+                            }
+                        )
                     }
-                )
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                .ignoresSafeArea(.keyboard, edges: .bottom)
+                .zIndex(20)
             }
         }
+        .environment(\.mobileDockMinimizeController, dockMinimizeController)
         .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: showsCompactBottomBar)
+        .onChange(of: showsCompactBottomBar) { _, visible in
+            if !visible {
+                dockMinimizeController.expand()
+            }
+        }
         .onChange(of: compactTab) { _, next in
             visitedCompactTabs.insert(next)
+            dockMinimizeController.expand()
             switch next {
             case .library:
                 lastPrimaryTab = .library
@@ -874,5 +892,21 @@ private struct DetailCoverTransitionHost: View {
                 in: zoomNamespace
             )
         )
+    }
+}
+
+/// Leaf wrapper that owns `MobileKeyboardObserver` so UIKit keyboard frame animations only
+/// re-evaluate the floating bottom dock — never `RootShellView` or its mounted tab stacks.
+private struct CompactKeyboardFloatingDock<Content: View>: View {
+    let dockMinimizeController: MobileDockMinimizeController
+    @State private var keyboardObserver = MobileKeyboardObserver()
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .padding(.bottom, keyboardObserver.bottomOverlap)
+            .onChange(of: keyboardObserver.isVisible) { _, visible in
+                dockMinimizeController.setKeyboardVisible(visible)
+            }
     }
 }

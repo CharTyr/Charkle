@@ -459,6 +459,7 @@ struct InboxTriageView: View {
             .frame(maxWidth: 640)
             .frame(maxWidth: .infinity)
         }
+        .charkleMinimizeDockOnScroll()
     }
 
     private func fileAsset(_ asset: AssetRecord, to folderID: UUID, folderName: String) {

@@ -761,6 +761,42 @@ struct VisualSearchTabView: View {
     @State private var didDismissKeyboardForPinch: Bool = false
     @State private var activePinchLabel: String?
     @State private var pinchBadgeDismissTask: Task<Void, Never>?
+    @State private var viewportWidth: CGFloat = 390
+    @State private var columnsCache = VisualSearchColumnsCache()
+
+    private final class VisualSearchColumnsCache {
+        private struct Key: Equatable {
+            let mutationVersion: UInt64
+            let count: Int
+            let colCount: Int
+            let isTabActive: Bool
+        }
+        private var lastKey: Key?
+        private var cachedColumns: [[AssetRecord]] = []
+
+        func columns(
+            assets: [AssetRecord],
+            mutationVersion: UInt64,
+            colCount: Int,
+            isTabActive: Bool
+        ) -> [[AssetRecord]] {
+            let key = Key(
+                mutationVersion: mutationVersion,
+                count: assets.count,
+                colCount: colCount,
+                isTabActive: isTabActive
+            )
+            if lastKey == key {
+                return cachedColumns
+            }
+            let next = isTabActive
+                ? MobileMasonryLayout.distributeIntoColumns(assets, count: colCount)
+                : Array(repeating: [AssetRecord](), count: colCount)
+            lastKey = key
+            cachedColumns = next
+            return next
+        }
+    }
 
     private var activeVisualFilterCount: Int {
         store.criteria.kinds.count
@@ -770,21 +806,23 @@ struct VisualSearchTabView: View {
     }
 
     var body: some View {
-        GeometryReader { proxy in
-            let colCount = MobileMasonryLayout.resolvedColumnCount(
-                for: proxy.size.width,
-                isCompact: true,
-                override: store.columnCountOverride
-            )
-            let spacing = MobileMasonryLayout.adaptiveSpacing(for: colCount, isCompact: true)
-            let cardCornerRadius = MobileMasonryLayout.adaptiveCornerRadius(for: colCount)
-            let horizontalPadding: CGFloat = colCount >= 4 ? (colCount >= 5 ? 2 : 5) : 12
-            let columns = isTabActive
-                ? MobileMasonryLayout.distributeIntoColumns(store.assets, count: colCount)
-                : Array(repeating: [AssetRecord](), count: colCount)
+        let colCount = MobileMasonryLayout.resolvedColumnCount(
+            for: viewportWidth,
+            isCompact: true,
+            override: store.columnCountOverride
+        )
+        let spacing = MobileMasonryLayout.adaptiveSpacing(for: colCount, isCompact: true)
+        let cardCornerRadius = MobileMasonryLayout.adaptiveCornerRadius(for: colCount)
+        let horizontalPadding: CGFloat = colCount >= 4 ? (colCount >= 5 ? 2 : 5) : 12
+        let columns = columnsCache.columns(
+            assets: store.assets,
+            mutationVersion: store.assetsMutationVersion,
+            colCount: colCount,
+            isTabActive: isTabActive
+        )
 
-            ZStack(alignment: .top) {
-                ScrollView {
+        ZStack(alignment: .top) {
+            ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         if let onOpenPinterestSpace {
                             HStack(spacing: 4) {
@@ -973,21 +1011,28 @@ struct VisualSearchTabView: View {
                     .padding(.bottom, 40)
                 }
                 .charkleDismissKeyboardOnScroll()
+                .charkleMinimizeDockOnScroll()
                 .background(MobileTheme.galleryGround(for: colorScheme))
                 .charkleScrollEdgeSoft(for: .bottom)
-                .simultaneousGesture(pinchColumnZoomGesture(currentWidth: proxy.size.width))
+                .simultaneousGesture(pinchColumnZoomGesture(currentWidth: viewportWidth))
 
-                if let activePinchLabel {
-                    Text(activePinchLabel)
-                        .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .charkleFloatingCapsule()
-                        .padding(.top, 12)
-                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
-                        .allowsHitTesting(false)
-                }
+            if let activePinchLabel {
+                Text(activePinchLabel)
+                    .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .charkleFloatingCapsule()
+                    .padding(.top, 12)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    .allowsHitTesting(false)
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            floor(max(240, proxy.size.width))
+        } action: { _, newWidth in
+            if abs(newWidth - viewportWidth) >= 2 {
+                viewportWidth = newWidth
             }
         }
         .onChange(of: searchScopeMode) { _, mode in
