@@ -335,4 +335,209 @@ struct SyncFastPathAndCooldownTests {
         #expect(appEntry.contains("DriveSyncConfig.foregroundSyncCooldownSeconds"))
         #expect(appEntry.contains("self.syncAndAI.syncStatus.lastSyncedAt"))
     }
+
+    @Test("Reconcile non-projecting ops do not truncate publishable tail or strand upload bindings")
+    func reconcileNonProjectingOpsDoNotTruncatePublishableTailOrStrandBindings() async throws {
+        let cloud = InMemoryDriveTransport()
+        let dirA = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: dirA) }
+        let engineA = try BackendFixture.makeEngine(dirA, transport: cloud)
+        let cfg = BackendFixture.syncConfig()
+        try await engineA.saveSyncConfig(cfg)
+
+        // 1. Seed one already-synced asset so we can rename it remotely in Google Drive.
+        let existingArt = try BackendFixture.artwork("#0A141E")
+        let existing = try await engineA.ingest(
+            [.imageData(existingArt, suggestedName: "existing.png", sourceURL: nil)],
+            targetFolderID: nil,
+            targetBoardID: nil
+        )[0]
+        _ = try await engineA.syncNow()
+        #expect(try await engineA.database.pendingOpCount() == 0)
+        let existingBound = try await engineA.database.asset(id: existing.id)
+        let existingDriveID = try #require(existingBound?.driveFileID)
+
+        // 2. Simultaneously create 6 pending local assets AND mutate remote Drive directly:
+        //    - Rename `existing.png` -> `renamed_remote.png` (reconcile `projectLocation: false`)
+        //    - Drop 3 brand-new remote images into `Charkle/Inbox/` (reconcile `projectLocation: false`)
+        //    Both append `projectLocation == false` ops AFTER `cutoff` and BEFORE `uploadPhysical`
+        //    writes the 6 new assets' `driveFileID` bindings.
+        var localIDs: [UUID] = []
+        let palette = ["#32508C", "#46508C", "#5A508C", "#6E508C", "#82508C", "#96508C"]
+        for (idx, hex) in palette.enumerated() {
+            let art = try BackendFixture.artwork(hex)
+            let created = try await engineA.ingest(
+                [.imageData(art, suggestedName: "local_\(idx).png", sourceURL: nil)],
+                targetFolderID: nil,
+                targetBoardID: nil
+            )[0]
+            localIDs.append(created.id)
+        }
+        #expect(try await engineA.database.pendingOpCount() >= 6)
+
+        let root = try await cloud.findOrCreateFolder(named: "Charkle", parentID: DriveFiles.rootID)
+        let inbox = try await cloud.findOrCreateFolder(named: "Inbox", parentID: root.id)
+        _ = try await cloud.moveFile(
+            fileID: existingDriveID,
+            fromParentID: inbox.id,
+            toParentID: inbox.id,
+            newName: "renamed_remote.png"
+        )
+        for (idx, hex) in ["#C8283C", "#C8463C", "#C8643C"].enumerated() {
+            let art = try BackendFixture.artwork(hex)
+            _ = try await cloud.uploadData(
+                art,
+                name: "remote_new_\(idx).png",
+                mimeType: "image/png",
+                parentID: inbox.id,
+                existingFileID: nil
+            )
+        }
+
+        // 3. A single `syncNow()` must drain EVERY original op, EVERY reconcile op, AND EVERY upload binding.
+        let report = try await engineA.syncNow()
+        #expect(report.discoveredRemoteAssets == 3)
+        #expect(try await engineA.database.pendingOpCount() == 0)
+        #expect(await engineA.syncStatus().pendingOpCount == 0)
+
+        for id in localIDs {
+            let fetched = try await engineA.database.asset(id: id)
+            #expect(fetched?.driveFileID != nil)
+        }
+
+        // 4. A fresh second device syncing from the same cloud sees all 10 assets cleanly.
+        let dirB = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: dirB) }
+        let engineB = try BackendFixture.makeEngine(dirB, transport: cloud)
+        try await engineB.saveSyncConfig(cfg)
+        _ = try await engineB.syncNow()
+
+        let allB = try await engineB.fetchAssets(matching: FilterCriteria())
+        #expect(allB.count == 10)
+        #expect(try await engineB.database.pendingOpCount() == 0)
+    }
+
+    private final class MidUploadInjectingTransport: DriveTransport, @unchecked Sendable {
+        let displayName = "Google Drive API v3 (MidUpload Spy)"
+        var supportsGlobalChangeFeedFastPath: Bool { true }
+
+        private let inner: InMemoryDriveTransport
+        private let state = Mutex<(didInject: Bool, engine: LiveCharkleEngine?)>((false, nil))
+
+        init(inner: InMemoryDriveTransport) {
+            self.inner = inner
+        }
+
+        func attach(engine: LiveCharkleEngine?) {
+            state.withLock { $0.engine = engine }
+        }
+
+        func accountInfo() async throws -> DriveAccountInfo { await inner.accountInfo() }
+        func fetchStartPageToken() async throws -> String { await inner.fetchStartPageToken() }
+        func listChanges(pageToken: String) async throws -> DriveChangePage { try await inner.listChanges(pageToken: pageToken) }
+        func findOrCreateFolder(named name: String, parentID: String) async throws -> RemoteDriveFile {
+            try await inner.findOrCreateFolder(named: name, parentID: parentID)
+        }
+        func listFiles(inFolderID folderID: String) async throws -> [RemoteDriveFile] {
+            try await inner.listFiles(inFolderID: folderID)
+        }
+        func downloadData(fileID: String) async throws -> Data { try await inner.downloadData(fileID: fileID) }
+        func downloadFile(fileID: String, to destinationURL: URL) async throws {
+            try await inner.downloadFile(fileID: fileID, to: destinationURL)
+        }
+        func uploadData(_ data: Data, name: String, mimeType: String, parentID: String, existingFileID: String?) async throws -> RemoteDriveFile {
+            try await inner.uploadData(data, name: name, mimeType: mimeType, parentID: parentID, existingFileID: existingFileID)
+        }
+        func uploadFile(from localURL: URL, name: String, mimeType: String, parentID: String, existingFileID: String?) async throws -> RemoteDriveFile {
+            let uploaded = try await inner.uploadFile(from: localURL, name: name, mimeType: mimeType, parentID: parentID, existingFileID: existingFileID)
+            let targetEngine: LiveCharkleEngine? = state.withLock { s in
+                guard !s.didInject else { return nil }
+                s.didInject = true
+                return s.engine
+            }
+            if let engine = targetEngine {
+                let art = try BackendFixture.artwork("#0CDC5A")
+                _ = try await engine.ingest(
+                    [.imageData(art, suggestedName: "concurrent_mid_upload.png", sourceURL: nil)],
+                    targetFolderID: nil,
+                    targetBoardID: nil
+                )
+            }
+            return uploaded
+        }
+        func moveFile(fileID: String, fromParentID: String?, toParentID: String, newName: String?) async throws -> RemoteDriveFile {
+            try await inner.moveFile(fileID: fileID, fromParentID: fromParentID, toParentID: toParentID, newName: newName)
+        }
+        func trashFile(fileID: String) async throws { try await inner.trashFile(fileID: fileID) }
+    }
+
+    @Test("Follow-up drain pass uploads concurrent projecting asset recorded mid-upload")
+    func followUpDrainUploadsConcurrentProjectingAssetRecordedMidUpload() async throws {
+        let cloud = InMemoryDriveTransport()
+        let spy = MidUploadInjectingTransport(inner: cloud)
+        let dir = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = try BackendFixture.makeEngine(dir, transport: spy)
+        spy.attach(engine: engine)
+        defer { spy.attach(engine: nil) }
+
+        try await engine.saveSyncConfig(BackendFixture.syncConfig())
+
+        let art = try BackendFixture.artwork("#5A28C8")
+        _ = try await engine.ingest(
+            [.imageData(art, suggestedName: "initial_before_sync.png", sourceURL: nil)],
+            targetFolderID: nil,
+            targetBoardID: nil
+        )
+
+        // A single `syncNow()` must run a bounded follow-up pass so the mid-upload import
+        // is also uploaded and `pendingOpCount` converges cleanly to 0.
+        _ = try await engine.syncNow()
+        #expect(try await engine.database.pendingOpCount() == 0)
+        let assets = try await engine.fetchAssets(matching: FilterCriteria())
+        #expect(assets.count == 2)
+        #expect(assets.allSatisfy { $0.driveFileID != nil })
+    }
+
+    private struct OfflineFailingTransport: DriveTransport {
+        let displayName = "Offline Transport"
+        func accountInfo() async throws -> DriveAccountInfo { throw DriveTransportError.httpError(statusCode: 503, message: "simulated offline") }
+        func fetchStartPageToken() async throws -> String { throw DriveTransportError.httpError(statusCode: 503, message: "simulated offline") }
+        func listChanges(pageToken: String) async throws -> DriveChangePage { throw DriveTransportError.httpError(statusCode: 503, message: "simulated offline") }
+        func findOrCreateFolder(named name: String, parentID: String) async throws -> RemoteDriveFile { throw DriveTransportError.httpError(statusCode: 503, message: "simulated offline") }
+        func listFiles(inFolderID folderID: String) async throws -> [RemoteDriveFile] { throw DriveTransportError.httpError(statusCode: 503, message: "simulated offline") }
+        func downloadData(fileID: String) async throws -> Data { throw DriveTransportError.httpError(statusCode: 503, message: "simulated offline") }
+        func downloadFile(fileID: String, to destinationURL: URL) async throws { throw DriveTransportError.httpError(statusCode: 503, message: "simulated offline") }
+        func uploadData(_ data: Data, name: String, mimeType: String, parentID: String, existingFileID: String?) async throws -> RemoteDriveFile { throw DriveTransportError.httpError(statusCode: 503, message: "simulated offline") }
+        func uploadFile(from localURL: URL, name: String, mimeType: String, parentID: String, existingFileID: String?) async throws -> RemoteDriveFile { throw DriveTransportError.httpError(statusCode: 503, message: "simulated offline") }
+        func moveFile(fileID: String, fromParentID: String?, toParentID: String, newName: String?) async throws -> RemoteDriveFile { throw DriveTransportError.httpError(statusCode: 503, message: "simulated offline") }
+        func trashFile(fileID: String) async throws { throw DriveTransportError.httpError(statusCode: 503, message: "simulated offline") }
+    }
+
+    @Test("Quiet background sync errors preserve idle phase without overwriting lastError")
+    func quietBackgroundSyncErrorsPreserveIdlePhaseWithoutOverwritingLastError() async throws {
+        let dir = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = try BackendFixture.makeEngine(dir, transport: OfflineFailingTransport())
+        try await engine.saveSyncConfig(BackendFixture.syncConfig())
+
+        let art = try BackendFixture.artwork("#336699")
+        _ = try await engine.ingest(
+            [.imageData(art, suggestedName: "offline_pending.png", sourceURL: nil)],
+            targetFolderID: nil,
+            targetBoardID: nil
+        )
+
+        var didThrow = false
+        do {
+            _ = try await engine.syncNow(background: true)
+        } catch {
+            didThrow = true
+        }
+        #expect(didThrow)
+        let status = await engine.syncStatus()
+        #expect(status.phase == .idle)
+        #expect(status.lastError == nil)
+        #expect(status.pendingOpCount == 1)
+    }
 }
