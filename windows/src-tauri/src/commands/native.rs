@@ -45,20 +45,28 @@ pub async fn start_outbound_drag(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     asset_ids: Vec<String>,
+    exact_version: Option<bool>,
 ) -> IpcResult<DragOutOutcome> {
     let mut paths: Vec<PathBuf> = Vec::with_capacity(asset_ids.len());
     let mut preview_path: Option<PathBuf> = None;
+    let use_exact_version = exact_version.unwrap_or(false);
 
     for raw in asset_ids {
         let id = parse_uuid(&raw)?;
-        if let Some(asset) = state.engine.fetch_asset(id)? {
+        let resolved = if use_exact_version {
+            state.engine.fetch_asset(id)?
+        } else {
+            state.engine.resolve_primary_stack_asset(id)?
+        };
+        if let Some(asset) = resolved {
+            let resolved_id = asset.id;
             let thumb = state
                 .engine
-                .cached_thumbnail_path(id, ThumbnailTier::Grid520)
+                .cached_thumbnail_path(resolved_id, ThumbnailTier::Grid520)
                 .or_else(|| {
                     state
                         .engine
-                        .cached_thumbnail_path(id, ThumbnailTier::Preview1400)
+                        .cached_thumbnail_path(resolved_id, ThumbnailTier::Preview1400)
                 });
             if preview_path.is_none() {
                 preview_path = thumb.clone();
@@ -67,7 +75,7 @@ pub async fn start_outbound_drag(
                 paths.push(local_path);
             } else if let Some(fallback_thumb) = state
                 .engine
-                .cached_thumbnail_path(id, ThumbnailTier::Preview1400)
+                .cached_thumbnail_path(resolved_id, ThumbnailTier::Preview1400)
                 .or(thumb)
             {
                 // Fallback to cached preview image when original is remote-only or bookmark card
@@ -370,16 +378,23 @@ pub async fn open_asset_in_main_window(
 pub async fn copy_assets_to_clipboard(
     state: State<'_, AppState>,
     asset_ids: Vec<String>,
+    exact_version: Option<bool>,
 ) -> IpcResult<usize> {
     let mut paths: Vec<PathBuf> = Vec::with_capacity(asset_ids.len());
     let mut seen_ids = std::collections::HashSet::with_capacity(asset_ids.len());
     let mut seen_paths = std::collections::HashSet::with_capacity(asset_ids.len());
+    let use_exact_version = exact_version.unwrap_or(false);
     for raw in asset_ids {
         let id = parse_uuid(&raw)?;
         if !seen_ids.insert(id) {
             continue;
         }
-        if let Some(asset) = state.engine.fetch_asset(id)? {
+        let resolved = if use_exact_version {
+            state.engine.fetch_asset(id)?
+        } else {
+            state.engine.resolve_primary_stack_asset(id)?
+        };
+        if let Some(asset) = resolved {
             if let Some(local_path) = state.engine.cached_original_path(&asset) {
                 if seen_paths.insert(local_path.clone()) {
                     paths.push(local_path);

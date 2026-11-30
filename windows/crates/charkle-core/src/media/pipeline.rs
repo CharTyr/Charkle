@@ -39,7 +39,10 @@ use crate::models::media::{CacheStats, CaptureInput, ThumbnailTier};
 use crate::models::moodboard::{
     BoardLayoutMode, BoardNode, BoardNodeKind, BoardPoint, BoardRect, MoodboardDocument, NoteStyle,
 };
-use crate::traits::{NoopShellThumbnailProvider, ShellThumbnailProvider, WebPageSnapshotProvider};
+use crate::traits::{
+    LegacyDocumentTextProvider, NoopLegacyDocumentTextProvider, NoopShellThumbnailProvider,
+    ShellThumbnailProvider, WebPageSnapshotProvider,
+};
 use crate::wire::swift_codec::format_swift_uuid;
 
 pub const MIN_CACHE_BUDGET_BYTES: i64 = 2 * 1024 * 1024 * 1024;
@@ -78,6 +81,7 @@ pub struct MediaPipeline {
     clip_thumbnails: PathBuf,
     shell_thumb: Arc<dyn ShellThumbnailProvider>,
     web_snapshotter: Option<Arc<dyn WebPageSnapshotProvider>>,
+    legacy_doc_provider: Arc<dyn LegacyDocumentTextProvider>,
 }
 
 impl MediaPipeline {
@@ -121,6 +125,7 @@ impl MediaPipeline {
             clip_thumbnails,
             shell_thumb,
             web_snapshotter: None,
+            legacy_doc_provider: Arc::new(NoopLegacyDocumentTextProvider),
         })
     }
 
@@ -132,6 +137,19 @@ impl MediaPipeline {
 
     pub fn web_snapshotter(&self) -> Option<&dyn WebPageSnapshotProvider> {
         self.web_snapshotter.as_deref()
+    }
+
+    /// Attaches an optional OS-specific legacy Office document text provider (Win32 `IFilter`).
+    pub fn with_legacy_document_provider(
+        mut self,
+        provider: Arc<dyn LegacyDocumentTextProvider>,
+    ) -> Self {
+        self.legacy_doc_provider = provider;
+        self
+    }
+
+    pub fn legacy_document_provider(&self) -> &dyn LegacyDocumentTextProvider {
+        self.legacy_doc_provider.as_ref()
     }
 
     pub fn thumbnail_path(&self, id: Uuid, tier: ThumbnailTier) -> PathBuf {

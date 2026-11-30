@@ -53,12 +53,17 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
   }
 }
 import {
+  areMediaKindsStackCompatible,
   backendLocationSummary,
+  enabledCloudBackends,
   extractableLinkAttachments,
   hasLocalVideoOriginal,
   matchesSmartFolderRule,
   msToCocoaSeconds,
+  previewMergedDocumentText,
   resolveBackends,
+  resolvePrimaryVersionAsset,
+  sortedVersionStack,
   synchronizePrimaryFields,
   wireDateToMs,
   type AIConnectionTestResult,
@@ -67,6 +72,7 @@ import {
   type AppReleaseUpdate,
   type AssetBatchPatch,
   type AssetRecord,
+  type AssetVersionStackMetadata,
   type BackendTestResultDto,
   type BatchLinkMediaExtractionReport,
   type CacheStats,
@@ -83,6 +89,14 @@ import {
   type DeduplicationScanScope,
   type DeduplicationSensitivity,
   type DesktopIntegrationStatus,
+  type DocumentComparisonReport,
+  type DocumentDiffChangeKind,
+  type DocumentDiffHunk,
+  type DocumentDiffRiskFlag,
+  type DocumentDiffSummary,
+  type DocumentFormatFamily,
+  type DocumentInlineDiffToken,
+  type DocumentMergeDecision,
   type DownloadedVideoCacheItem,
   type DragOutOutcome,
   type DriveSyncConfig,
@@ -136,11 +150,13 @@ import {
   type SmartFolderRecord,
   type SocialMediaAttachmentKind,
   type StorageMigrationReport,
+  type StructuredDocumentPayload,
   type SyncAuthStateDto,
   type SyncBackendProfile,
   type SyncBackendStatus,
   type SyncReport,
   type SyncStatus,
+  type SynthesizeDocumentResult,
   type SystemDiagnosticsDto,
   type TagCount,
   type ThumbnailTier,
@@ -151,6 +167,8 @@ import {
   type UpdateDownloadProgress,
   type UpdatePreferencesDto,
   type VerifiedUpdateInstaller,
+  type VersionStackCandidate,
+  type VersionStackMutation,
   type VideoAuthChangedEvent,
   type VideoAuthPlatform,
   type VideoClipAnnotation,
@@ -340,6 +358,29 @@ export interface CharkleTransport {
   ): Promise<ReleaseLocalVideoReport>;
   releaseAllDownloadedVideoCache(includePinned?: boolean): Promise<ReleaseLocalVideoReport>;
   readAssetTextContent(id: string): Promise<string | null>;
+  detectVersionStackCandidate(input: {
+    filePath?: string | null;
+    fileName?: string | null;
+    targetFolderId?: string | null;
+    assetId?: string | null;
+  }): Promise<VersionStackCandidate | null>;
+  manageVersionStack(mutation: VersionStackMutation): Promise<AssetRecord[]>;
+  readStructuredDocument(assetId: string): Promise<StructuredDocumentPayload>;
+  compareDocumentVersions(input: {
+    baseAssetId: string;
+    targetAssetId: string;
+    sheetName?: string | null;
+    primaryKeyCol?: number | null;
+    useOcrIfScanned?: boolean;
+  }): Promise<DocumentComparisonReport>;
+  synthesizeDocumentVersion(input: {
+    baseAssetId: string;
+    targetAssetId: string;
+    preferTargetAsTemplate?: boolean;
+    decisions: DocumentMergeDecision[];
+    editorName?: string | null;
+    changeNote?: string | null;
+  }): Promise<SynthesizeDocumentResult>;
   revealInExplorer(id: string): Promise<void>;
   openDirectoryInExplorer(path: string): Promise<void>;
   openExternalUrl(url: string): Promise<void>;
@@ -352,6 +393,7 @@ export interface CharkleTransport {
   saveSyncConfig(config: DriveSyncConfig): Promise<void>;
   syncStatus(): Promise<SyncStatus>;
   syncNow(): Promise<SyncReport>;
+  syncQuietlyIfReady(respectAutoSyncEnabled?: boolean): Promise<SyncReport | null>;
   getSyncAuthState(): Promise<SyncAuthStateDto>;
   saveGoogleOAuthClient(clientId: string, clientSecret: string): Promise<boolean>;
   importGoogleOAuthSecretFile(filePath: string): Promise<boolean>;
@@ -380,7 +422,7 @@ export interface CharkleTransport {
   windowStartResize(direction: WindowResizeDirection): Promise<void>;
 
   // M3 Native Windows Shelf, OLE Drag-Out, Region Capture, Clipboard, Hotkeys & OCR
-  startOutboundDrag(assetIds: string[]): Promise<DragOutOutcome>;
+  startOutboundDrag(assetIds: string[], opts?: { exactVersion?: boolean }): Promise<DragOutOutcome>;
   setShelfHitRect(rect: ClientRect | null): Promise<void>;
   toggleShelf(): Promise<boolean>;
   showShelf(pinned?: boolean): Promise<void>;
@@ -408,7 +450,7 @@ export interface CharkleTransport {
   focusMainWindow(): Promise<void>;
   openMainWindow(): Promise<void>;
   openAssetInMainWindow(assetId: string, openQuickLook?: boolean): Promise<void>;
-  copyAssetsToClipboard(assetIds: string[]): Promise<number>;
+  copyAssetsToClipboard(assetIds: string[], opts?: { exactVersion?: boolean }): Promise<number>;
   getShelfSettings(): Promise<ShelfSettings>;
   saveShelfSettings(settings: ShelfSettings): Promise<ShelfSettings>;
   setMinimalMode(enabled: boolean): Promise<ShelfSettings>;
@@ -565,7 +607,9 @@ export class TauriTransport implements CharkleTransport {
   }
 
   fetchAssets(criteria: FilterCriteria): Promise<AssetRecord[]> {
-    return invoke('fetch_assets', { criteria });
+    const wireCriteria: FilterCriteria =
+      criteria.sortBy === 'custom' ? { ...criteria, sortBy: 'newest' } : criteria;
+    return invoke('fetch_assets', { criteria: wireCriteria });
   }
 
   fetchAsset(id: string): Promise<AssetRecord | null> {
@@ -905,6 +949,74 @@ export class TauriTransport implements CharkleTransport {
     return invoke('read_asset_text_content', { id });
   }
 
+  detectVersionStackCandidate(input: {
+    filePath?: string | null;
+    fileName?: string | null;
+    targetFolderId?: string | null;
+    assetId?: string | null;
+  }): Promise<VersionStackCandidate | null> {
+    return invoke('detect_version_stack_candidate', {
+      filePath: input.filePath ?? null,
+      fileName: input.fileName ?? null,
+      targetFolderId: input.targetFolderId ?? null,
+      assetId: input.assetId ?? null,
+    });
+  }
+
+  manageVersionStack(mutation: VersionStackMutation): Promise<AssetRecord[]> {
+    return invoke('manage_version_stack', {
+      mutation: {
+        action: mutation.action,
+        assetIDs: mutation.assetIDs,
+        targetAssetOrGroupID: mutation.targetAssetOrGroupID ?? null,
+        primaryAssetID: mutation.primaryAssetID ?? null,
+        editorName: mutation.editorName ?? null,
+        changeNote: mutation.changeNote ?? null,
+        versionLabel: mutation.versionLabel ?? null,
+        pinAsPrimary: mutation.pinAsPrimary ?? false,
+        adoptTargetFolder: mutation.adoptTargetFolder ?? true,
+      },
+    });
+  }
+
+  readStructuredDocument(assetId: string): Promise<StructuredDocumentPayload> {
+    return invoke('read_structured_document', { assetId });
+  }
+
+  compareDocumentVersions(input: {
+    baseAssetId: string;
+    targetAssetId: string;
+    sheetName?: string | null;
+    primaryKeyCol?: number | null;
+    useOcrIfScanned?: boolean;
+  }): Promise<DocumentComparisonReport> {
+    return invoke('compare_document_versions', {
+      baseAssetId: input.baseAssetId,
+      targetAssetId: input.targetAssetId,
+      sheetName: input.sheetName ?? null,
+      primaryKeyCol: input.primaryKeyCol ?? null,
+      useOcrIfScanned: input.useOcrIfScanned ?? false,
+    });
+  }
+
+  synthesizeDocumentVersion(input: {
+    baseAssetId: string;
+    targetAssetId: string;
+    preferTargetAsTemplate?: boolean;
+    decisions: DocumentMergeDecision[];
+    editorName?: string | null;
+    changeNote?: string | null;
+  }): Promise<SynthesizeDocumentResult> {
+    return invoke('synthesize_document_version', {
+      baseAssetId: input.baseAssetId,
+      targetAssetId: input.targetAssetId,
+      preferTargetAsTemplate: input.preferTargetAsTemplate ?? true,
+      decisions: input.decisions,
+      editorName: input.editorName ?? null,
+      changeNote: input.changeNote ?? null,
+    });
+  }
+
   revealInExplorer(id: string): Promise<void> {
     return invoke('reveal_in_explorer', { id });
   }
@@ -958,6 +1070,10 @@ export class TauriTransport implements CharkleTransport {
 
   syncNow(): Promise<SyncReport> {
     return invoke('sync_now');
+  }
+
+  syncQuietlyIfReady(respectAutoSyncEnabled = true): Promise<SyncReport | null> {
+    return invoke('sync_quietly_if_ready', { respectAutoSyncEnabled });
   }
 
   getSyncAuthState(): Promise<SyncAuthStateDto> {
@@ -1041,8 +1157,14 @@ export class TauriTransport implements CharkleTransport {
     return invoke('window_start_resize', { direction });
   }
 
-  startOutboundDrag(assetIds: string[]): Promise<DragOutOutcome> {
-    return invoke('start_outbound_drag', { assetIds });
+  startOutboundDrag(
+    assetIds: string[],
+    opts?: { exactVersion?: boolean },
+  ): Promise<DragOutOutcome> {
+    return invoke('start_outbound_drag', {
+      assetIds,
+      exactVersion: opts?.exactVersion ?? false,
+    });
   }
 
   setShelfHitRect(rect: ClientRect | null): Promise<void> {
@@ -1143,8 +1265,14 @@ export class TauriTransport implements CharkleTransport {
     return invoke('open_asset_in_main_window', { assetId, openQuickLook });
   }
 
-  copyAssetsToClipboard(assetIds: string[]): Promise<number> {
-    return invoke('copy_assets_to_clipboard', { assetIds });
+  copyAssetsToClipboard(
+    assetIds: string[],
+    opts?: { exactVersion?: boolean },
+  ): Promise<number> {
+    return invoke('copy_assets_to_clipboard', {
+      assetIds,
+      exactVersion: opts?.exactVersion ?? false,
+    });
   }
 
   getShelfSettings(): Promise<ShelfSettings> {
@@ -2355,26 +2483,46 @@ export class InMemoryMockTransport implements CharkleTransport {
 
   async updateAssets(patch: AssetBatchPatch): Promise<AssetRecord[]> {
     const changed: AssetRecord[] = [];
+    const directIds = new Set(patch.assetIDs);
+    const touchedGroups = new Set<string>();
+    for (const a of this.assets) {
+      if (directIds.has(a.id) && a.richMetadata?.versionStack?.groupID) {
+        touchedGroups.add(a.richMetadata.versionStack.groupID);
+      }
+    }
+    const propagate =
+      (patch.propagateToVersionStack ?? true) &&
+      (patch.folderAssignment !== undefined && patch.folderAssignment !== 'unchanged' ||
+        patch.isTrashed != null);
+
     this.assets = this.assets.map((a) => {
-      if (!patch.assetIDs.includes(a.id)) return a;
+      const isDirect = directIds.has(a.id);
+      const isSiblingPropagate =
+        !isDirect &&
+        propagate &&
+        Boolean(a.richMetadata?.versionStack?.groupID) &&
+        touchedGroups.has(a.richMetadata!.versionStack!.groupID);
+      if (!isDirect && !isSiblingPropagate) return a;
       const next: AssetRecord = { ...a };
-      if (patch.title) next.title = patch.title;
-      if (patch.notes != null) next.notes = patch.notes;
-      if (patch.rating != null) next.rating = patch.rating;
-      if (patch.pinnedOffline != null) next.pinnedOffline = patch.pinnedOffline;
+      if (isDirect) {
+        if (patch.title) next.title = patch.title;
+        if (patch.notes != null) next.notes = patch.notes;
+        if (patch.rating != null) next.rating = patch.rating;
+        if (patch.pinnedOffline != null) next.pinnedOffline = patch.pinnedOffline;
+        const tags = new Set(next.tags);
+        if (patch.acceptSuggestedTags) {
+          for (const s of next.suggestedTags) tags.add(s);
+          next.suggestedTags = [];
+        }
+        for (const t of patch.addTags ?? []) tags.add(t.trim());
+        for (const t of patch.removeTags ?? []) tags.delete(t.trim());
+        next.tags = [...tags].filter(Boolean).sort();
+      }
       if (patch.isTrashed != null) next.isTrashed = patch.isTrashed;
       if (patch.folderAssignment === 'inbox') next.folderID = null;
       else if (patch.folderAssignment && typeof patch.folderAssignment === 'object') {
         next.folderID = patch.folderAssignment.folder;
       }
-      const tags = new Set(next.tags);
-      if (patch.acceptSuggestedTags) {
-        for (const s of next.suggestedTags) tags.add(s);
-        next.suggestedTags = [];
-      }
-      for (const t of patch.addTags ?? []) tags.add(t.trim());
-      for (const t of patch.removeTags ?? []) tags.delete(t.trim());
-      next.tags = [...tags].filter(Boolean).sort();
       changed.push(next);
       return next;
     });
@@ -2572,7 +2720,12 @@ export class InMemoryMockTransport implements CharkleTransport {
   }
 
   async inboxCount(): Promise<number> {
-    return this.assets.filter((a) => !a.isTrashed && !a.folderID).length;
+    const distinctKeys = new Set<string>();
+    for (const a of this.assets) {
+      if (a.isTrashed || a.folderID) continue;
+      distinctKeys.add(a.richMetadata?.versionStack?.groupID ?? a.id);
+    }
+    return distinctKeys.size;
   }
 
   async quickJump(query: string, limit = 24): Promise<QuickJumpMatch[]> {
@@ -2786,6 +2939,728 @@ export class InMemoryMockTransport implements CharkleTransport {
     return this.textContent.get(id) ?? null;
   }
 
+  private mockStructuredDocs = new Map<string, StructuredDocumentPayload>();
+
+  seedDocumentText(assetId: string, text: string): void {
+    this.textContent.set(assetId, text);
+    this.mockStructuredDocs.delete(assetId);
+  }
+
+  seedStructuredDocument(assetId: string, payload: StructuredDocumentPayload): void {
+    this.mockStructuredDocs.set(assetId, payload);
+    this.textContent.set(assetId, payload.plainText);
+  }
+
+  private normalizeMockStem(raw: string): { canonical: string; display: string; editor: string | null } {
+    const noExt = raw.replace(/\.[A-Za-z0-9]{1,12}$/, '').trim();
+    let work = noExt;
+    let editor: string | null = null;
+    for (let i = 0; i < 6; i += 1) {
+      const prev = work;
+      work = work.replace(/[\s_-]*(?:\(\d{1,3}\)|（\d{1,3}）)\s*$/, '').trim();
+      const edMatch = work.match(
+        /(?:[\s_\-—·]+[（(\[【]?|[（(\[【])([\u4e00-\u9fffA-Za-z]{2,8}?)(?:修改稿|修改版|修订版|核定版|改稿|修改|修订|核定|审定|改)[）)\]】]?\s*$/,
+      );
+      if (edMatch && edMatch[1] && !editor) {
+        editor = edMatch[1];
+        work = work.slice(0, edMatch.index).trim();
+      }
+      work = work
+        .replace(/(?:[\s_.\-—·（(\[【]*(?:v|ver|version)\s*\d+(?:\.\d+)?[）)\]】]?|[\s_.\-—·（(\[【]*第\s*\d+\s*[版稿次][）)\]】]?)\s*$/i, '')
+        .replace(/[\s_.\-—·]*(?:[（(\[【]?(?:初稿|草稿|修改稿|修订稿|核定稿|定稿|终稿|最终版|final|draft|revised)[）)\]】]?)\s*$/i, '')
+        .replace(/[\s_.\-—·]+$/g, '')
+        .trim();
+      if (work === prev || !work) break;
+    }
+    const display = work || noExt;
+    const canonical = display.toLowerCase().replace(/[^\u4e00-\u9fffa-z0-9]/gi, '');
+    return { canonical, display, editor };
+  }
+
+  private detectMockFormatFamily(fileName: string): DocumentFormatFamily {
+    const ext = fileName.split('.').pop()?.toLowerCase() ?? '';
+    if (ext === 'docx' || ext === 'docm' || ext === 'odt') return 'docx';
+    if (ext === 'xlsx' || ext === 'xlsm' || ext === 'csv' || ext === 'tsv') return 'xlsx';
+    if (ext === 'pptx' || ext === 'ppt') return 'pptx';
+    if (ext === 'pdf') return 'pdf';
+    if (ext === 'md' || ext === 'markdown') return 'markdown';
+    if (ext === 'txt' || ext === 'json' || ext === 'yaml' || ext === 'yml' || ext === 'log') {
+      return 'plainText';
+    }
+    if (ext === 'doc' || ext === 'wps' || ext === 'xls' || ext === 'et') return 'legacyOffice';
+    return 'other';
+  }
+
+  async detectVersionStackCandidate(input: {
+    filePath?: string | null;
+    fileName?: string | null;
+    targetFolderId?: string | null;
+    assetId?: string | null;
+  }): Promise<VersionStackCandidate | null> {
+    let sourceName = input.fileName ?? input.filePath?.split(/[\\/]/).pop() ?? '';
+    let sourceKind: MediaKind = 'document';
+    let excludingId: string | null = null;
+    let excludedGroup: string | null = null;
+
+    if (input.assetId) {
+      const asset = this.assets.find((a) => a.id === input.assetId && !a.isTrashed);
+      if (!asset) return null;
+      sourceName = asset.fileName || asset.title;
+      sourceKind = asset.mediaKind;
+      excludingId = asset.id;
+      excludedGroup = asset.richMetadata?.versionStack?.groupID ?? null;
+    } else if (!sourceName) {
+      return null;
+    } else {
+      const ext = sourceName.split('.').pop()?.toLowerCase() ?? '';
+      if (['png', 'jpg', 'jpeg', 'webp', 'avif'].includes(ext)) sourceKind = 'image';
+      else if (['psd', 'fig', 'ai', 'sketch'].includes(ext)) sourceKind = 'designFile';
+      else sourceKind = 'document';
+    }
+
+    const incoming = this.normalizeMockStem(sourceName);
+    if (incoming.canonical.length < 2) return null;
+
+    const groups = new Map<string, AssetRecord[]>();
+    for (const a of this.assets) {
+      if (a.isTrashed || a.id === excludingId) continue;
+      if (excludedGroup && a.richMetadata?.versionStack?.groupID === excludedGroup) continue;
+      if (!areMediaKindsStackCompatible(sourceKind, a.mediaKind)) continue;
+      const key = a.richMetadata?.versionStack?.groupID ?? a.id;
+      const list = groups.get(key) ?? [];
+      list.push(a);
+      groups.set(key, list);
+    }
+
+    for (const [, members] of groups) {
+      const primary = resolvePrimaryVersionAsset(members);
+      if (!primary) continue;
+      const matched = members.some((m) => {
+        const s1 = this.normalizeMockStem(m.fileName).canonical;
+        const s2 = this.normalizeMockStem(m.title).canonical;
+        return s1 === incoming.canonical || s2 === incoming.canonical;
+      });
+      if (!matched) continue;
+      const existingGroupID = members.find((m) => m.richMetadata?.versionStack?.groupID)?.richMetadata
+        ?.versionStack?.groupID;
+      const maxVer = Math.max(
+        1,
+        ...members.map((m) => m.richMetadata?.versionStack?.versionNumber ?? 1),
+      );
+      const nextVer = maxVer + 1;
+      return {
+        targetGroupID: existingGroupID ?? primary.id,
+        targetAssetID: primary.id,
+        targetTitle: this.normalizeMockStem(primary.title).display || primary.title,
+        targetFolderID: members.find((m) => m.folderID)?.folderID ?? input.targetFolderId ?? null,
+        nextVersionNumber: nextVer,
+        suggestedEditorName: incoming.editor,
+        suggestedVersionLabel: incoming.editor ? `v${nextVer} · ${incoming.editor}` : `v${nextVer}`,
+        normalizedStem: incoming.canonical,
+        similarityScore: 0.9,
+        matchReason: 'exactStem',
+        existingStackExists: Boolean(existingGroupID),
+      };
+    }
+    return null;
+  }
+
+  async manageVersionStack(mutation: VersionStackMutation): Promise<AssetRecord[]> {
+    const byId = new Map(this.assets.map((a) => [a.id, a]));
+    const saveRecord = (next: AssetRecord) => {
+      next.updatedAt = msToCocoaSeconds(Date.now());
+      next.updatedHLC += 1;
+      byId.set(next.id, next);
+      this.assets = this.assets.map((item) => (item.id === next.id ? next : item));
+    };
+
+    if (mutation.action === 'join') {
+      const targetKey = mutation.targetAssetOrGroupID;
+      if (!targetKey) throw new Error('缺少目标历史版本或素材 ID');
+      const joiningIds = Array.from(new Set(mutation.assetIDs)).filter((id) => id !== targetKey);
+      let existing = this.assets.filter(
+        (a) =>
+          !joiningIds.includes(a.id) &&
+          (a.richMetadata?.versionStack?.groupID === targetKey || a.id === targetKey),
+      );
+      const discoveredGid = existing.find((a) => a.richMetadata?.versionStack?.groupID)
+        ?.richMetadata?.versionStack?.groupID;
+      if (discoveredGid) {
+        existing = this.assets.filter(
+          (a) =>
+            !joiningIds.includes(a.id) &&
+            a.richMetadata?.versionStack?.groupID === discoveredGid,
+        );
+      }
+      if (existing.length === 0) throw new Error(`未找到目标素材：${targetKey}`);
+      const groupID = discoveredGid ?? crypto.randomUUID().toUpperCase();
+      const orderedExisting = sortedVersionStack(existing);
+      let maxVer = Math.max(
+        1,
+        ...orderedExisting.map((a) => a.richMetadata?.versionStack?.versionNumber ?? 1),
+      );
+      const joiningAssets = joiningIds
+        .map((id) => byId.get(id))
+        .filter((a): a is AssetRecord => Boolean(a));
+      const unifiedFolder =
+        mutation.adoptTargetFolder !== false
+          ? (orderedExisting.find((a) => a.folderID)?.folderID ??
+            joiningAssets.find((a) => a.folderID)?.folderID ??
+            null)
+          : undefined;
+
+      const savedMembers: AssetRecord[] = [];
+      for (const ex of orderedExisting) {
+        const next: AssetRecord = {
+          ...ex,
+          folderID: unifiedFolder !== undefined && unifiedFolder !== null ? unifiedFolder : ex.folderID,
+          richMetadata: { ...(ex.richMetadata ?? {}) },
+        };
+        if (next.richMetadata!.versionStack) {
+          next.richMetadata!.versionStack = {
+            ...next.richMetadata!.versionStack,
+            isPinnedPrimary: mutation.pinAsPrimary
+              ? false
+              : next.richMetadata!.versionStack.isPinnedPrimary,
+          };
+        } else {
+          next.richMetadata!.versionStack = {
+            groupID,
+            versionNumber: 1,
+            parentAssetID: null,
+            versionLabel: 'v1',
+            editorName: this.normalizeMockStem(ex.fileName).editor,
+            changeNote: null,
+            isPinnedPrimary: false,
+          };
+        }
+        saveRecord(next);
+        savedMembers.push(next);
+      }
+
+      let parentID = savedMembers[savedMembers.length - 1]?.id ?? null;
+      for (let i = 0; i < joiningAssets.length; i += 1) {
+        const src = joiningAssets[i]!;
+        maxVer += 1;
+        let diffSummary: DocumentDiffSummary | null = null;
+        if (src.mediaKind === 'document' && parentID) {
+          const prevAsset = byId.get(parentID);
+          if (prevAsset?.mediaKind === 'document') {
+            const report = await this.compareDocumentVersions({
+              baseAssetId: prevAsset.id,
+              targetAssetId: src.id,
+            });
+            diffSummary = report.summary;
+          }
+        }
+        const next: AssetRecord = {
+          ...src,
+          folderID:
+            unifiedFolder !== undefined && unifiedFolder !== null ? unifiedFolder : src.folderID,
+          richMetadata: {
+            ...(src.richMetadata ?? {}),
+            versionStack: {
+              groupID,
+              versionNumber: maxVer,
+              parentAssetID: parentID,
+              versionLabel: mutation.versionLabel?.trim() || null,
+              editorName:
+                mutation.editorName?.trim() || this.normalizeMockStem(src.fileName).editor || null,
+              changeNote: mutation.changeNote?.trim() || null,
+              isPinnedPrimary: Boolean(mutation.pinAsPrimary && i === joiningAssets.length - 1),
+            },
+            ...(diffSummary
+              ? {
+                  document: {
+                    formatFamily:
+                      src.richMetadata?.document?.formatFamily ??
+                      this.detectMockFormatFamily(src.fileName),
+                    wordCount: src.richMetadata?.document?.wordCount ?? 0,
+                    pageCount: src.richMetadata?.document?.pageCount ?? 1,
+                    sheetNames: src.richMetadata?.document?.sheetNames ?? [],
+                    hasNativeRevisions: src.richMetadata?.document?.hasNativeRevisions ?? false,
+                    hasTextLayer: src.richMetadata?.document?.hasTextLayer ?? true,
+                    diffSummary,
+                  },
+                }
+              : {}),
+          },
+        };
+        saveRecord(next);
+        savedMembers.push(next);
+        parentID = next.id;
+      }
+      return sortedVersionStack(savedMembers);
+    }
+
+    if (mutation.action === 'create') {
+      const uniqueIds = Array.from(new Set(mutation.assetIDs));
+      const fetched = uniqueIds
+        .map((id) => byId.get(id))
+        .filter((a): a is AssetRecord => Boolean(a));
+      if (fetched.length === 0) return [];
+      const groupID = crypto.randomUUID().toUpperCase();
+      const targetFolder =
+        fetched.find((a) => a.id === mutation.primaryAssetID)?.folderID ??
+        fetched.find((a) => a.folderID)?.folderID ??
+        null;
+      const saved: AssetRecord[] = [];
+      for (let i = 0; i < fetched.length; i += 1) {
+        const cur = fetched[i]!;
+        const prev = i > 0 ? fetched[i - 1]! : null;
+        let diffSummary: DocumentDiffSummary | null = null;
+        if (prev && prev.mediaKind === 'document' && cur.mediaKind === 'document') {
+          const rep = await this.compareDocumentVersions({
+            baseAssetId: prev.id,
+            targetAssetId: cur.id,
+          });
+          diffSummary = rep.summary;
+        }
+        const next: AssetRecord = {
+          ...cur,
+          folderID:
+            mutation.adoptTargetFolder !== false && targetFolder !== null
+              ? targetFolder
+              : cur.folderID,
+          richMetadata: {
+            ...(cur.richMetadata ?? {}),
+            versionStack: {
+              groupID,
+              versionNumber: i + 1,
+              parentAssetID: prev?.id ?? null,
+              versionLabel: null,
+              editorName:
+                (i === fetched.length - 1 ? mutation.editorName?.trim() : null) ||
+                this.normalizeMockStem(cur.fileName).editor ||
+                null,
+              changeNote: i === fetched.length - 1 ? mutation.changeNote?.trim() || null : null,
+              isPinnedPrimary: mutation.primaryAssetID === cur.id,
+            },
+            ...(diffSummary
+              ? {
+                  document: {
+                    formatFamily:
+                      cur.richMetadata?.document?.formatFamily ??
+                      this.detectMockFormatFamily(cur.fileName),
+                    wordCount: cur.richMetadata?.document?.wordCount ?? 0,
+                    pageCount: cur.richMetadata?.document?.pageCount ?? 1,
+                    sheetNames: cur.richMetadata?.document?.sheetNames ?? [],
+                    hasNativeRevisions: cur.richMetadata?.document?.hasNativeRevisions ?? false,
+                    hasTextLayer: cur.richMetadata?.document?.hasTextLayer ?? true,
+                    diffSummary,
+                  },
+                }
+              : {}),
+          },
+        };
+        saveRecord(next);
+        saved.push(next);
+      }
+      return sortedVersionStack(saved);
+    }
+
+    if (mutation.action === 'setPrimary') {
+      const primaryId = mutation.primaryAssetID ?? mutation.assetIDs[0];
+      if (!primaryId) return [];
+      const target = byId.get(primaryId);
+      if (!target) return [];
+      const gid = target.richMetadata?.versionStack?.groupID ?? crypto.randomUUID().toUpperCase();
+      const siblings = this.assets.filter(
+        (a) => a.richMetadata?.versionStack?.groupID === gid || a.id === primaryId,
+      );
+      const updated: AssetRecord[] = [];
+      for (const s of siblings) {
+        const prevStack: AssetVersionStackMetadata = s.richMetadata?.versionStack ?? {
+          groupID: gid,
+          versionNumber: 1,
+          isPinnedPrimary: false,
+        };
+        const next: AssetRecord = {
+          ...s,
+          richMetadata: {
+            ...(s.richMetadata ?? {}),
+            versionStack: {
+              ...prevStack,
+              isPinnedPrimary: s.id === primaryId,
+            },
+          },
+        };
+        saveRecord(next);
+        updated.push(next);
+      }
+      return sortedVersionStack(updated);
+    }
+
+    if (mutation.action === 'unstack') {
+      const removeSet = new Set(mutation.assetIDs);
+      const affectedGroups = new Set<string>();
+      const out: AssetRecord[] = [];
+      for (const id of removeSet) {
+        const cur = byId.get(id);
+        if (!cur) continue;
+        if (cur.richMetadata?.versionStack?.groupID) {
+          affectedGroups.add(cur.richMetadata.versionStack.groupID);
+        }
+        const nextDoc = cur.richMetadata?.document
+          ? { ...cur.richMetadata.document, diffSummary: null }
+          : cur.richMetadata?.document;
+        const next: AssetRecord = {
+          ...cur,
+          richMetadata: {
+            ...(cur.richMetadata ?? {}),
+            versionStack: null,
+            ...(nextDoc !== undefined ? { document: nextDoc } : {}),
+          },
+        };
+        saveRecord(next);
+        out.push(next);
+      }
+      for (const gid of affectedGroups) {
+        const remaining = this.assets.filter(
+          (a) => !removeSet.has(a.id) && a.richMetadata?.versionStack?.groupID === gid,
+        );
+        if (remaining.length === 1) {
+          const sole = remaining[0]!;
+          const stack = sole.richMetadata?.versionStack;
+          if (!stack?.isPinnedPrimary && !stack?.changeNote?.trim()) {
+            const nextDoc = sole.richMetadata?.document
+              ? { ...sole.richMetadata.document, diffSummary: null }
+              : sole.richMetadata?.document;
+            const next: AssetRecord = {
+              ...sole,
+              richMetadata: {
+                ...(sole.richMetadata ?? {}),
+                versionStack: null,
+                ...(nextDoc !== undefined ? { document: nextDoc } : {}),
+              },
+            };
+            saveRecord(next);
+            out.push(next);
+          }
+        }
+      }
+      return out;
+    }
+
+    if (mutation.action === 'updateMeta') {
+      const updatedIds = Array.from(new Set(mutation.assetIDs));
+      const groups = new Set<string>();
+      const direct: AssetRecord[] = [];
+      for (const id of updatedIds) {
+        const cur = byId.get(id);
+        if (!cur) continue;
+        const prevStack: AssetVersionStackMetadata = cur.richMetadata?.versionStack ?? {
+          groupID: crypto.randomUUID().toUpperCase(),
+          versionNumber: 1,
+          isPinnedPrimary: false,
+        };
+        const nextStack: AssetVersionStackMetadata = {
+          ...prevStack,
+          ...(mutation.versionLabel !== undefined
+            ? { versionLabel: mutation.versionLabel?.trim() || null }
+            : {}),
+          ...(mutation.editorName !== undefined
+            ? { editorName: mutation.editorName?.trim() || null }
+            : {}),
+          ...(mutation.changeNote !== undefined
+            ? { changeNote: mutation.changeNote?.trim() || null }
+            : {}),
+        };
+        groups.add(nextStack.groupID);
+        const next: AssetRecord = {
+          ...cur,
+          richMetadata: {
+            ...(cur.richMetadata ?? {}),
+            versionStack: nextStack,
+          },
+        };
+        saveRecord(next);
+        direct.push(next);
+      }
+      if (groups.size === 1) {
+        const [gid] = [...groups];
+        return sortedVersionStack(
+          this.assets.filter((a) => a.richMetadata?.versionStack?.groupID === gid),
+        );
+      }
+      return direct;
+    }
+
+    return [];
+  }
+
+  async readStructuredDocument(assetId: string): Promise<StructuredDocumentPayload> {
+    const seeded = this.mockStructuredDocs.get(assetId);
+    if (seeded) return seeded;
+    const asset = this.assets.find((a) => a.id === assetId);
+    const spiedText = await this.readAssetTextContent(assetId).catch(() => null);
+    if (!asset && spiedText == null) throw new Error(`未找到素材：${assetId}`);
+    const rawText =
+      spiedText ??
+      this.textContent.get(assetId) ??
+      asset?.richMetadata?.textExcerpt ??
+      asset?.ocrText ??
+      '';
+    const paras = rawText
+      .replace(/\r\n/g, '\n')
+      .split(/\n{2,}|\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const family =
+      asset?.richMetadata?.document?.formatFamily ??
+      this.detectMockFormatFamily(asset?.fileName ?? 'document.txt');
+    const isEditableDocx = family === 'docx';
+    return {
+      assetID: asset?.id ?? assetId,
+      formatFamily: family,
+      title: asset?.title ?? '',
+      authorOrEditor: asset?.richMetadata?.versionStack?.editorName ?? null,
+      wordCount: rawText.replace(/\s+/g, '').length,
+      pageCount: asset?.richMetadata?.document?.pageCount ?? Math.max(1, Math.ceil(paras.length / 8)),
+      hasTextLayer: rawText.trim().length > 0,
+      hasNativeRevisions: asset?.richMetadata?.document?.hasNativeRevisions ?? false,
+      isRedHeaderStyle: false,
+      blocks: paras.map((text, idx) => ({
+        id: `b-${idx}`,
+        index: idx,
+        kind: text.startsWith('#') ? 'heading' : 'paragraph',
+        headingLevel: text.startsWith('#') ? Math.min(6, text.match(/^#+/)?.[0].length ?? 1) : null,
+        sectionTitle: null,
+        text: text.replace(/^#+\s*/, ''),
+        tableRows: [],
+        pageNumber: 1,
+        nativeRevisions: [],
+        commentIDs: [],
+        isProtectedComplex: !['markdown', 'plainText', 'docx'].includes(family),
+        protectionReason: !['markdown', 'plainText', 'docx'].includes(family)
+          ? '当前格式仅支持只读对比'
+          : null,
+        xmlParagraphIndex: isEditableDocx ? idx : null,
+      })),
+      sheets: [],
+      comments: [],
+      plainText: rawText,
+    };
+  }
+
+  async compareDocumentVersions(input: {
+    baseAssetId: string;
+    targetAssetId: string;
+    sheetName?: string | null;
+    primaryKeyCol?: number | null;
+    useOcrIfScanned?: boolean;
+  }): Promise<DocumentComparisonReport> {
+    const base = await this.readStructuredDocument(input.baseAssetId);
+    const target = await this.readStructuredDocument(input.targetAssetId);
+    const maxLen = Math.max(base.blocks.length, target.blocks.length);
+    const hunks: DocumentDiffHunk[] = [];
+    let added = 0;
+    let removed = 0;
+    let modified = 0;
+    let highRiskNum = 0;
+    let highRiskDate = 0;
+    const buckets = new Array<number>(12).fill(0);
+
+    const dateRe = /(?:20\d{2}[年\-/.]\d{1,2}[月\-/.]\d{1,2}日?|\d{1,2}月\d{1,2}日|\d{1,2}:\d{2}|Q[1-4])/g;
+    const numRe = /(?:[¥￥$]\s*\d[\d,]*(?:\.\d+)?(?:万元|元)?|\d[\d,]*(?:\.\d+)?(?:%|‰|万元|元|人|项))/g;
+
+    for (let i = 0; i < maxLen; i += 1) {
+      const bb = base.blocks[i] ?? null;
+      const tb = target.blocks[i] ?? null;
+      const bText = bb?.text ?? null;
+      const tText = tb?.text ?? null;
+      let changeKind: DocumentDiffChangeKind = 'unchanged';
+      if (bText == null && tText != null) {
+        changeKind = 'added';
+        added += 1;
+      } else if (bText != null && tText == null) {
+        changeKind = 'removed';
+        removed += 1;
+      } else if (bText !== tText) {
+        changeKind = 'modified';
+        modified += 1;
+      }
+      const riskFlags: DocumentDiffRiskFlag[] = [];
+      const highRiskPairs: DocumentDiffHunk['highRiskPairs'] = [];
+      const inlineTokens: DocumentInlineDiffToken[] = [];
+      if (changeKind !== 'unchanged') {
+        const bDates = (bText ?? '').match(dateRe) ?? [];
+        const tDates = (tText ?? '').match(dateRe) ?? [];
+        if (bDates.join('|') !== tDates.join('|')) {
+          riskFlags.push('dateOrDeadline');
+          highRiskDate += 1;
+          highRiskPairs.push({
+            id: `hunk-${i}-date`,
+            flag: 'dateOrDeadline',
+            oldValue: bDates[0] ?? null,
+            newValue: tDates[0] ?? null,
+          });
+        }
+        const bNums = (bText ?? '').replace(dateRe, '').match(numRe) ?? [];
+        const tNums = (tText ?? '').replace(dateRe, '').match(numRe) ?? [];
+        if (bNums.join('|') !== tNums.join('|')) {
+          riskFlags.push('numberOrCurrency');
+          highRiskNum += 1;
+          highRiskPairs.push({
+            id: `hunk-${i}-num`,
+            flag: 'numberOrCurrency',
+            oldValue: bNums[0] ?? null,
+            newValue: tNums[0] ?? null,
+          });
+        }
+        if (bText) {
+          inlineTokens.push({
+            id: `hunk-${i}-del`,
+            kind: 'deleted',
+            text: bText,
+            isHighRiskNumber: riskFlags.includes('numberOrCurrency'),
+            isHighRiskDate: riskFlags.includes('dateOrDeadline'),
+          });
+        }
+        if (tText) {
+          inlineTokens.push({
+            id: `hunk-${i}-ins`,
+            kind: 'inserted',
+            text: tText,
+            isHighRiskNumber: riskFlags.includes('numberOrCurrency'),
+            isHighRiskDate: riskFlags.includes('dateOrDeadline'),
+          });
+        }
+        const slot = Math.min(11, Math.floor((i * 12) / Math.max(1, maxLen)));
+        buckets[slot] = Math.max(buckets[slot]!, riskFlags.length > 0 ? 2 : 1);
+      }
+
+      hunks.push({
+        id: `hunk-${i}`,
+        hunkIndex: i,
+        changeKind,
+        blockKind: tb?.kind ?? bb?.kind ?? 'paragraph',
+        sectionTitle: tb?.sectionTitle ?? bb?.sectionTitle ?? null,
+        baseBlockIndex: bb?.index ?? null,
+        targetBlockIndex: tb?.index ?? null,
+        baseText: bText,
+        targetText: tText,
+        baseTableRows: bb?.tableRows ?? [],
+        targetTableRows: tb?.tableRows ?? [],
+        inlineTokens,
+        tableCellDiffs: [],
+        highRiskPairs,
+        riskFlags,
+        isProtectedComplex: Boolean(bb?.isProtectedComplex || tb?.isProtectedComplex),
+        protectionReason: tb?.protectionReason ?? bb?.protectionReason ?? null,
+        baseXMLParagraphIndex: bb?.xmlParagraphIndex ?? null,
+        targetXMLParagraphIndex: tb?.xmlParagraphIndex ?? null,
+      });
+    }
+
+    const family = target.formatFamily;
+    const canSynthesizeTwoWay =
+      family === 'markdown' ||
+      family === 'plainText' ||
+      (family === 'docx' && hunks.some((h) => h.changeKind !== 'unchanged' && !h.isProtectedComplex));
+
+    return {
+      baseAssetID: base.assetID,
+      targetAssetID: target.assetID,
+      baseTitle: base.title,
+      targetTitle: target.title,
+      formatFamily: family,
+      summary: {
+        comparedToAssetID: base.assetID,
+        addedBlocks: added,
+        removedBlocks: removed,
+        modifiedBlocks: modified,
+        movedBlocks: 0,
+        highRiskNumberChanges: highRiskNum,
+        highRiskDateChanges: highRiskDate,
+        minimapBuckets: buckets,
+      },
+      hunks,
+      sheetDiffs: [],
+      commentDiffs: [],
+      usedOCR: Boolean(input.useOcrIfScanned),
+      supportsVisualPageOverlay: family === 'pdf',
+      canSynthesizeTwoWay,
+      synthesisUnavailableReason: canSynthesizeTwoWay
+        ? null
+        : '当前格式仅支持只读精细对比，请使用系统默认应用修改原稿。',
+    };
+  }
+
+  async synthesizeDocumentVersion(input: {
+    baseAssetId: string;
+    targetAssetId: string;
+    preferTargetAsTemplate?: boolean;
+    decisions: DocumentMergeDecision[];
+    editorName?: string | null;
+    changeNote?: string | null;
+  }): Promise<SynthesizeDocumentResult> {
+    const target = this.assets.find((a) => a.id === input.targetAssetId);
+    const base = this.assets.find((a) => a.id === input.baseAssetId);
+    if (!target || !base) throw new Error('未找到对比源文档');
+    const report = await this.compareDocumentVersions({
+      baseAssetId: base.id,
+      targetAssetId: target.id,
+    });
+    const mergedText = previewMergedDocumentText(
+      report,
+      input.preferTargetAsTemplate ?? true,
+      input.decisions,
+    );
+    const existingGroup =
+      target.richMetadata?.versionStack?.groupID ?? base.richMetadata?.versionStack?.groupID;
+    const siblings = existingGroup
+      ? this.assets.filter((a) => a.richMetadata?.versionStack?.groupID === existingGroup)
+      : [base, target];
+    const nextV =
+      Math.max(
+        siblings.length,
+        ...siblings.map((s) => s.richMetadata?.versionStack?.versionNumber ?? 1),
+      ) + 1;
+    const ext = target.fileName.split('.').pop() ?? 'md';
+    const newId = crypto.randomUUID().toUpperCase();
+    const now = msToCocoaSeconds(Date.now());
+    const cleanTitle = this.normalizeMockStem(target.title).display || target.title;
+    const created: AssetRecord = {
+      ...target,
+      id: newId,
+      contentHash: `merged-${newId.slice(0, 8)}`,
+      title: cleanTitle,
+      fileName: `${cleanTitle}_v${nextV}.${ext}`,
+      fileSizeBytes: mergedText.length,
+      createdAt: now,
+      updatedAt: now,
+      updatedHLC: target.updatedHLC + 1,
+      richMetadata: {
+        ...(target.richMetadata ?? {}),
+        textExcerpt: mergedText.slice(0, 1200),
+        versionStack: null,
+      },
+    };
+    this.textContent.set(newId, mergedText);
+    this.assets = [created, ...this.assets];
+
+    let joinTarget = existingGroup;
+    if (!joinTarget) {
+      const createdStack = await this.manageVersionStack({
+        action: 'create',
+        assetIDs: [base.id, target.id],
+      });
+      joinTarget = createdStack[0]?.richMetadata?.versionStack?.groupID ?? target.id;
+    }
+    const updatedStack = await this.manageVersionStack({
+      action: 'join',
+      assetIDs: [newId],
+      targetAssetOrGroupID: joinTarget,
+      editorName: input.editorName?.trim() || null,
+      changeNote: input.changeNote?.trim() || null,
+      pinAsPrimary: true,
+      adoptTargetFolder: true,
+    });
+    const finalCreated = updatedStack.find((a) => a.id === newId) ?? created;
+    return { createdAsset: finalCreated, updatedStackAssets: updatedStack };
+  }
+
   private mockHasGoogleOAuthClient = false;
   private mockHasWebdavPassword = false;
   private mockGoogleAccountEmail: string | null = null;
@@ -2893,6 +3768,16 @@ export class InMemoryMockTransport implements CharkleTransport {
       reconciledRenames: 0,
       durationSeconds: 0.01,
     };
+  }
+
+  async syncQuietlyIfReady(respectAutoSyncEnabled = true): Promise<SyncReport | null> {
+    if (respectAutoSyncEnabled && this.syncCfg.autoSyncIntervalSeconds <= 0) {
+      return null;
+    }
+    if (enabledCloudBackends(this.syncCfg).length === 0) {
+      return null;
+    }
+    return this.syncNow();
   }
 
   async getSyncAuthState(): Promise<SyncAuthStateDto> {
@@ -3057,9 +3942,26 @@ export class InMemoryMockTransport implements CharkleTransport {
     this.lastWindowResizeDirection = direction;
   }
 
-  async startOutboundDrag(assetIds: string[]): Promise<DragOutOutcome> {
-    this.lastOutboundDragIds = [...assetIds];
-    return assetIds.length > 0 ? 'copied' : 'cancelled';
+  public lastCopiedAssetIds: string[] = [];
+
+  private resolvePrimaryForMock(assetId: string, exactVersion?: boolean): string {
+    if (exactVersion) return assetId;
+    const asset = this.assets.find((a) => a.id === assetId);
+    const gid = asset?.richMetadata?.versionStack?.groupID;
+    if (!gid) return assetId;
+    const siblings = this.assets.filter(
+      (a) => a.richMetadata?.versionStack?.groupID === gid && a.isTrashed === asset.isTrashed,
+    );
+    return resolvePrimaryVersionAsset(siblings)?.id ?? assetId;
+  }
+
+  async startOutboundDrag(
+    assetIds: string[],
+    opts?: { exactVersion?: boolean },
+  ): Promise<DragOutOutcome> {
+    const resolved = assetIds.map((id) => this.resolvePrimaryForMock(id, opts?.exactVersion));
+    this.lastOutboundDragIds = [...resolved];
+    return resolved.length > 0 ? 'copied' : 'cancelled';
   }
 
   async setShelfHitRect(rect: ClientRect | null): Promise<void> {
@@ -3883,8 +4785,15 @@ export class InMemoryMockTransport implements CharkleTransport {
 
   async openAssetInMainWindow(): Promise<void> {}
 
-  async copyAssetsToClipboard(assetIds: string[]): Promise<number> {
-    return assetIds.length;
+  async copyAssetsToClipboard(
+    assetIds: string[],
+    opts?: { exactVersion?: boolean },
+  ): Promise<number> {
+    const resolved = Array.from(
+      new Set(assetIds.map((id) => this.resolvePrimaryForMock(id, opts?.exactVersion))),
+    );
+    this.lastCopiedAssetIds = resolved;
+    return resolved.length;
   }
 
   async getShelfSettings(): Promise<ShelfSettings> {

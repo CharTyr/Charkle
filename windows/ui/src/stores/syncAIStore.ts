@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { getTransport } from '../api/transport';
 import {
+  enabledCloudBackends,
   resolveBackends,
   synchronizePrimaryFields,
   type AIConnectionTestResult,
@@ -48,6 +49,7 @@ export interface SyncAIState {
   downloadedVideoCache: DownloadedVideoCacheItem[];
   loadingVideoCache: boolean;
   syncing: boolean;
+  quietSyncing: boolean;
   syncingBackendId: string | null;
   migrating: boolean;
   testingWebdav: boolean;
@@ -112,6 +114,7 @@ export interface SyncAIState {
   ) => Promise<StorageMigrationReport | null>;
   setSyncStatus: (status: SyncStatus) => void;
   syncNow: () => Promise<SyncReport | null>;
+  syncQuietlyIfReady: (respectAutoSyncEnabled?: boolean) => Promise<SyncReport | null>;
   setCacheBudgetBytes: (bytes: number) => Promise<void>;
   evictCacheNow: () => Promise<void>;
   refreshDownloadedVideoCache: () => Promise<void>;
@@ -159,6 +162,7 @@ export const useSyncAIStore = create<SyncAIState>((set, get) => ({
   downloadedVideoCache: [],
   loadingVideoCache: false,
   syncing: false,
+  quietSyncing: false,
   syncingBackendId: null,
   migrating: false,
   testingWebdav: false,
@@ -678,6 +682,44 @@ export const useSyncAIStore = create<SyncAIState>((set, get) => ({
         message: `同步失败：${msg}`,
         tone: 'error',
       });
+      return null;
+    }
+  },
+
+  async syncQuietlyIfReady(respectAutoSyncEnabled = true) {
+    const state = get();
+    if (state.syncing || state.quietSyncing || state.migrating) {
+      return null;
+    }
+    const cfg = state.syncConfig;
+    if (cfg) {
+      if (respectAutoSyncEnabled && cfg.autoSyncIntervalSeconds <= 0) {
+        return null;
+      }
+      if (enabledCloudBackends(cfg).length === 0) {
+        return null;
+      }
+    }
+    set({ quietSyncing: true });
+    try {
+      const report = await getTransport().syncQuietlyIfReady(respectAutoSyncEnabled);
+      if (!report) {
+        set({ quietSyncing: false });
+        return null;
+      }
+      const [syncStatus, cacheStats] = await Promise.all([
+        getTransport().syncStatus().catch(() => get().syncStatus),
+        getTransport().cacheStats().catch(() => get().cacheStats),
+      ]);
+      set({
+        syncStatus,
+        cacheStats,
+        lastSyncReport: report,
+        quietSyncing: false,
+      });
+      return report;
+    } catch {
+      set({ quietSyncing: false });
       return null;
     }
   },

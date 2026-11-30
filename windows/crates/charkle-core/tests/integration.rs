@@ -5,6 +5,8 @@
 
 #[path = "integration/database_tests.rs"]
 mod database_tests;
+#[path = "integration/document_and_version_stack_tests.rs"]
+mod document_and_version_stack_tests;
 #[path = "integration/douyin_sync_tests.rs"]
 mod douyin_sync_tests;
 #[path = "integration/engine_deletion_board_tests.rs"]

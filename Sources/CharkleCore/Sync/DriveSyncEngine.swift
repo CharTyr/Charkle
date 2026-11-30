@@ -377,6 +377,13 @@ public final actor DriveSyncEngine {
                     try await database.setState(scope + ".inventory", state)
                 }
             }
+            // `uploadPhysical` skips every `projectLocation == false` operation (such as reconcile
+            // metadata/location updates, Drive identity bindings, and AI/OCR/EXIF enrichment), and
+            // `.board` / `.deleteBoard` / `.vector` ops never require `uploadPhysical` projection
+            // (`writeBoards` runs after `pushOps` using `changedBoards`). Only projecting `.asset` /
+            // `.folder` mutations (`projectLocation != false`) and physical deletes must stop past
+            // `cutoff` so their files/folders are projected first on a follow-up sync pass before
+            // `acknowledgeOps` prunes `sync_ops <= endSeq`.
             let ready = options.deferOpPruning
                 ? try await database.pendingOps(afterSeq: cursorSeq, as: SyncOperation.self, limit: 10_000)
                 : try await database.pendingOps(as: SyncOperation.self, limit: 10_000)
@@ -384,21 +391,16 @@ public final actor DriveSyncEngine {
             let cutoff = pending.last?.0 ?? 0
             for row in ready {
                 if row.0 > cutoff {
-                    let isUploadBinding: Bool
+                    let isSafeWithoutPhysicalProjection: Bool
                     switch row.1.change {
-                    case .asset(let delta):
-                        isUploadBinding = row.1.projectLocation == false
-                            && !delta.fields.isEmpty
-                            && delta.fields["driveFileID"] != nil
-                            && delta.fields.keys.allSatisfy { $0 == "driveFileID" || $0 == "fileName" }
-                            && delta.tagsAdded.isEmpty
-                            && delta.tagsRemoved.isEmpty
-                    case .folder:
-                        isUploadBinding = row.1.projectLocation == false
-                    default:
-                        isUploadBinding = false
+                    case .asset, .folder:
+                        isSafeWithoutPhysicalProjection = row.1.projectLocation == false
+                    case .board, .deleteBoard, .vector:
+                        isSafeWithoutPhysicalProjection = true
+                    case .deleteAsset, .deleteFolder:
+                        isSafeWithoutPhysicalProjection = false
                     }
-                    guard isUploadBinding else { break }
+                    guard isSafeWithoutPhysicalProjection else { break }
                 }
                 publishable.append(row)
                 switch row.1.change {
@@ -476,6 +478,7 @@ public final actor DriveSyncEngine {
             return report
         } catch {
             if error is CancellationError || quietErrors {
+                currentStatus.pendingOpCount = (try? await database.pendingOpCount()) ?? currentStatus.pendingOpCount
                 currentStatus.phase = .idle
                 currentStatus.currentDetail = nil
                 currentStatus.progressFraction = nil
@@ -859,6 +862,7 @@ public final actor DriveSyncEngine {
                 }
             }
             if !secondaryOps.isEmpty {
+                revealProgressIfSilent()
                 updateProgress(phase: .uploading(completed: 0, total: secondaryOps.count), detail: "上传同步日志…", progress: 0.78, forceBroadcast: true)
                 report.uploadedOps += try await pushOps(
                     secondaryOps,

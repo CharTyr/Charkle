@@ -3165,6 +3165,7 @@ impl CharkleExternalAgentService {
                     rating: item.rating,
                     is_trashed: item.is_trashed,
                     pinned_offline: item.pinned_offline,
+                    propagate_to_version_stack: true,
                 };
                 for updated in self.engine.update_assets(&patch)? {
                     touched_ids.insert(updated.id);

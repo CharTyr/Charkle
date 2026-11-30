@@ -5,7 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -73,6 +74,17 @@ use crate::traits::{
 use crate::wire::swift_codec::{format_swift_uuid, upper_uuid, upper_uuid_vec};
 
 const WEBDAV_PASSWORD_VAULT_KEY: &str = "sync.webdav.password";
+/// Maximum bounded follow-up passes after an initial sync pass finishes with leftover
+/// `sync_ops` (e.g. concurrent projecting mutations recorded mid-upload or >10,000 op batches).
+const MAX_FOLLOW_UP_DRAIN_PASSES: usize = 2;
+
+struct AtomicBoolResetGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicBoolResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 /// Summary returned by [`LiveCharkleEngine::batch_extract_link_media`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -116,8 +128,8 @@ pub enum EngineEvent {
 
 /// Primary engine facade owning database, media storage, sync engine, and platform trait hooks.
 pub struct LiveCharkleEngine {
-    db: Arc<LibraryDatabase>,
-    media: MediaPipeline,
+    pub(crate) db: Arc<LibraryDatabase>,
+    pub(crate) media: MediaPipeline,
     sync: Arc<DriveSyncEngine>,
     oauth: Arc<GoogleOAuthClient>,
     vault: Arc<dyn SecretVault>,
@@ -129,6 +141,18 @@ pub struct LiveCharkleEngine {
     closed_set_funnel_cache:
         std::sync::Mutex<Option<(Arc<ClosedSetTagFunnel>, std::time::Instant)>>,
     alpha_thumb_checked: std::sync::Mutex<HashSet<Uuid>>,
+    pub(crate) version_stacks_healed: AtomicBool,
+    sync_run_lock: Arc<tokio::sync::Mutex<()>>,
+    is_migrating: Arc<AtomicBool>,
+    last_sync_completed_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    auto_sync_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    auto_sync_generation: Arc<AtomicU64>,
+}
+
+impl Drop for LiveCharkleEngine {
+    fn drop(&mut self) {
+        self.stop_auto_sync();
+    }
 }
 
 impl LiveCharkleEngine {
@@ -192,6 +216,12 @@ impl LiveCharkleEngine {
             dedup_cache: std::sync::Mutex::new(None),
             closed_set_funnel_cache: std::sync::Mutex::new(None),
             alpha_thumb_checked: std::sync::Mutex::new(HashSet::new()),
+            version_stacks_healed: AtomicBool::new(false),
+            sync_run_lock: Arc::new(tokio::sync::Mutex::new(())),
+            is_migrating: Arc::new(AtomicBool::new(false)),
+            last_sync_completed_at: Arc::new(std::sync::Mutex::new(None)),
+            auto_sync_handle: std::sync::Mutex::new(None),
+            auto_sync_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -223,7 +253,7 @@ impl LiveCharkleEngine {
         self.events.subscribe()
     }
 
-    fn emit(&self, event: EngineEvent) {
+    pub(crate) fn emit(&self, event: EngineEvent) {
         let _ = self.events.send(event);
     }
 
@@ -232,6 +262,7 @@ impl LiveCharkleEngine {
     // =========================================================================
 
     pub fn fetch_assets(&self, criteria: &FilterCriteria) -> CoreResult<Vec<AssetRecord>> {
+        self.heal_split_version_stacks_if_needed();
         let mut primary = self.db.fetch_assets(criteria, None)?;
         let trimmed = criteria.search_query.trim();
         if !trimmed.is_empty() && !criteria.only_trashed {
@@ -2467,6 +2498,7 @@ impl LiveCharkleEngine {
     }
 
     pub fn inbox_count(&self) -> CoreResult<usize> {
+        self.heal_split_version_stacks_if_needed();
         self.db.inbox_count()
     }
 
@@ -2896,7 +2928,7 @@ impl LiveCharkleEngine {
             rich.ai_generation = Some(ai);
         }
         asset.rich_metadata = Some(rich);
-        let saved = self.db.save_asset_locally(&asset, true)?;
+        let saved = self.db.save_asset_locally(&asset, false)?;
         self.emit(EngineEvent::AssetEnriched(saved.id));
         Ok(Some(saved))
     }
@@ -4069,6 +4101,9 @@ impl LiveCharkleEngine {
                 let _ = self.db.set_state("lastSyncStatus", Some(&persisted));
             }
         }
+        if config.auto_sync_interval_seconds <= 0 || config.enabled_cloud_backends().is_empty() {
+            self.stop_auto_sync();
+        }
         Ok(())
     }
 
@@ -4369,9 +4404,7 @@ impl LiveCharkleEngine {
         &self,
         profile: &SyncBackendProfile,
         base_config: &DriveSyncConfig,
-        defer_op_pruning: bool,
-        defer_projection_clearing: bool,
-        progress_prefix: Option<String>,
+        options: SyncExecutionOptions,
     ) -> CoreResult<SyncReport> {
         let single_config = profile.to_single_backend_config(base_config);
         let backend_transport = self
@@ -4382,20 +4415,25 @@ impl LiveCharkleEngine {
                 backend_transport.as_ref(),
                 &single_config,
                 profile.mode == DriveTransportMode::LocalOnly,
-                SyncExecutionOptions {
-                    backend_id: Some(profile.id),
-                    is_primary_backend: profile.is_primary,
-                    defer_op_pruning,
-                    defer_projection_clearing,
-                    progress_prefix,
-                    ..SyncExecutionOptions::default()
-                },
+                options,
             )
             .await
     }
 
     /// Runs a single named backend profile's sync cycle.
     pub async fn sync_backend(&self, id: Uuid) -> CoreResult<SyncReport> {
+        if self.is_migrating.load(Ordering::SeqCst) {
+            return Err(CoreError::InvalidOperation(
+                "当前正在执行存储迁移，请等待迁移完成后再同步。".to_string(),
+            ));
+        }
+        let _sync_guard = self.sync_run_lock.lock().await;
+        if self.is_migrating.load(Ordering::SeqCst) {
+            return Err(CoreError::InvalidOperation(
+                "当前正在执行存储迁移，请等待迁移完成后再同步。".to_string(),
+            ));
+        }
+
         let config = self.sync_config();
         let profile = config
             .resolved_backends()
@@ -4413,9 +4451,15 @@ impl LiveCharkleEngine {
             .run_single_backend_sync(
                 &profile,
                 &config,
-                multi_count > 1,
-                multi_count > 1,
-                Some(format!("[{}]", profile.display_name())),
+                SyncExecutionOptions {
+                    backend_id: Some(profile.id),
+                    is_primary_backend: profile.is_primary,
+                    defer_op_pruning: multi_count > 1,
+                    defer_projection_clearing: multi_count > 1,
+                    progress_prefix: Some(format!("[{}]", profile.display_name())),
+                    wait_for_active_sync: true,
+                    ..SyncExecutionOptions::default()
+                },
             )
             .await;
         match outcome {
@@ -4443,6 +4487,7 @@ impl LiveCharkleEngine {
                         true,
                     )
                     .await;
+                self.record_sync_completed();
                 if report.has_visible_library_changes() {
                     self.emit(EngineEvent::LibraryChanged);
                 }
@@ -4473,10 +4518,246 @@ impl LiveCharkleEngine {
         }
     }
 
+    fn record_sync_completed(&self) {
+        if let Ok(mut guard) = self.last_sync_completed_at.lock() {
+            *guard = Some(std::time::Instant::now());
+        }
+    }
+
+    fn remaining_since_last_sync(&self, interval_seconds: i32) -> Option<u64> {
+        let interval = interval_seconds.max(1) as u64;
+        let last = self.last_sync_completed_at.lock().ok().and_then(|g| *g)?;
+        let elapsed = last.elapsed().as_secs();
+        Some(interval.saturating_sub(elapsed))
+    }
+
+    /// Seconds remaining before the next background auto-sync tick should fire,
+    /// unified with manual and foreground-focus sync completions.
+    pub fn remaining_auto_sync_seconds(&self, interval_seconds: i32) -> u64 {
+        let interval = interval_seconds.max(1) as u64;
+        self.remaining_since_last_sync(interval_seconds)
+            .unwrap_or(interval)
+            .max(1)
+    }
+
+    /// Returns true if at least one enabled cloud backend has the local credentials or
+    /// folder prerequisites required for quiet background sync.
+    pub async fn is_any_cloud_backend_ready(&self, config: &DriveSyncConfig) -> bool {
+        let cloud_backends = config.enabled_cloud_backends();
+        if cloud_backends.is_empty() {
+            return false;
+        }
+        for profile in cloud_backends {
+            match profile.mode {
+                DriveTransportMode::DirectApiWithGDirect => {
+                    if self.injected_transport.is_some() && profile.is_primary {
+                        return true;
+                    }
+                    if self.oauth.stored_token().await.ok().flatten().is_some() {
+                        return true;
+                    }
+                }
+                DriveTransportMode::ICloudDrive => {
+                    let avail =
+                        probe_icloud_drive_availability(Some(&profile.icloud_container_identifier));
+                    if !profile.icloud_custom_folder_path.trim().is_empty()
+                        || avail.has_automatic_path()
+                    {
+                        return true;
+                    }
+                }
+                DriveTransportMode::WebDav => {
+                    if !profile.webdav_server_url.trim().is_empty()
+                        && !profile.webdav_username.trim().is_empty()
+                        && self.has_backend_webdav_password(profile.id).await
+                    {
+                        return true;
+                    }
+                }
+                DriveTransportMode::GDirectMount => {
+                    let path = profile.mount_path.trim();
+                    if !path.is_empty() && Path::new(path).exists() {
+                        return true;
+                    }
+                }
+                DriveTransportMode::LocalOnly => {}
+            }
+        }
+        false
+    }
+
+    /// Stops any active background periodic auto-sync task immediately.
+    pub fn stop_auto_sync(&self) {
+        self.auto_sync_generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.auto_sync_handle.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    /// Reconciles the background periodic auto-sync task with the persisted `DriveSyncConfig`
+    /// (`auto_sync_interval_seconds` & enabled cloud backends). Safe to call from any thread;
+    /// cancels any prior loop before spawning a new weak-referenced Tokio task.
+    pub fn refresh_auto_sync(self: &Arc<Self>) {
+        let generation = self.auto_sync_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut guard) = self.auto_sync_handle.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+
+        let config = self.sync_config();
+        if config.auto_sync_interval_seconds <= 0 || config.enabled_cloud_backends().is_empty() {
+            return;
+        }
+        let Ok(rt_handle) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!("refresh_auto_sync called outside an active Tokio runtime; skipped");
+            return;
+        };
+
+        let weak: Weak<Self> = Arc::downgrade(self);
+        let handle = rt_handle.spawn(async move {
+            let mut last_tick_at: Option<std::time::Instant> = None;
+            loop {
+                let sleep_secs = {
+                    let Some(engine) = weak.upgrade() else {
+                        break;
+                    };
+                    if engine.auto_sync_generation.load(Ordering::SeqCst) != generation {
+                        break;
+                    }
+                    let cfg = engine.sync_config();
+                    let interval = cfg.auto_sync_interval_seconds;
+                    if interval <= 0 || cfg.enabled_cloud_backends().is_empty() {
+                        break;
+                    }
+                    let interval_u64 = interval as u64;
+                    let completed_at = engine.last_sync_completed_at.lock().ok().and_then(|g| *g);
+                    let anchor = match (completed_at, last_tick_at) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    match anchor {
+                        Some(ts) => interval_u64.saturating_sub(ts.elapsed().as_secs()).max(1),
+                        None => interval_u64.max(1),
+                    }
+                };
+
+                tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
+
+                let Some(engine) = weak.upgrade() else {
+                    break;
+                };
+                if engine.auto_sync_generation.load(Ordering::SeqCst) != generation {
+                    break;
+                }
+                let cfg = engine.sync_config();
+                if cfg.auto_sync_interval_seconds <= 0 || cfg.enabled_cloud_backends().is_empty() {
+                    break;
+                }
+                // Defer if a manual or foreground-focus sync completed while we were sleeping.
+                if let Some(remaining) =
+                    engine.remaining_since_last_sync(cfg.auto_sync_interval_seconds)
+                {
+                    if remaining > 0 {
+                        continue;
+                    }
+                }
+
+                let _ = engine.sync_quietly_if_ready(true).await;
+                last_tick_at = Some(std::time::Instant::now());
+            }
+        });
+
+        if let Ok(mut guard) = self.auto_sync_handle.lock() {
+            if self.auto_sync_generation.load(Ordering::SeqCst) == generation {
+                *guard = Some(handle);
+            } else {
+                handle.abort();
+            }
+        }
+    }
+
+    /// Triggers a silent, non-intrusive background sync when at least one cloud backend is
+    /// configured and ready (startup, window focus cooldown, or periodic auto-sync timer).
+    /// Returns `Ok(None)` when skipped, busy, disabled, or when a transient error occurs quietly.
+    pub async fn sync_quietly_if_ready(
+        &self,
+        respect_auto_sync_enabled: bool,
+    ) -> CoreResult<Option<SyncReport>> {
+        if self.is_migrating.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let config = self.sync_config();
+        if config.enabled_cloud_backends().is_empty() {
+            return Ok(None);
+        }
+        if respect_auto_sync_enabled && config.auto_sync_interval_seconds <= 0 {
+            return Ok(None);
+        }
+        if !self.is_any_cloud_backend_ready(&config).await {
+            return Ok(None);
+        }
+        let Ok(_sync_guard) = self.sync_run_lock.try_lock() else {
+            return Ok(None);
+        };
+        if self.is_migrating.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        match self.run_sync_now_locked(true).await {
+            Ok(report) => Ok(Some(report)),
+            Err(err) => {
+                tracing::debug!(error = %err, "Quiet background sync failed");
+                Ok(None)
+            }
+        }
+    }
+
     /// Runs a full bidirectional sync cycle across all enabled backend profiles (primary first,
     /// then secondary mirrors), pruning `sync_ops` only through the minimum op cursor safely
     /// uploaded by every enabled backend.
     pub async fn sync_now(&self) -> CoreResult<SyncReport> {
+        self.sync_now_with_mode(false).await
+    }
+
+    /// Runs a full bidirectional sync cycle with explicit foreground (`background = false`) or
+    /// silent background (`background = true`) semantics, including bounded follow-up pending-op
+    /// draining when concurrent projecting mutations or >10,000-op batches remain after a pass.
+    pub async fn sync_now_with_mode(&self, background: bool) -> CoreResult<SyncReport> {
+        if self.is_migrating.load(Ordering::SeqCst) {
+            if background {
+                return Ok(SyncReport::default());
+            }
+            return Err(CoreError::InvalidOperation(
+                "当前正在执行存储迁移，请等待迁移完成后再同步。".to_string(),
+            ));
+        }
+
+        let _sync_guard = if background {
+            match self.sync_run_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => return Ok(SyncReport::default()),
+            }
+        } else {
+            self.sync_run_lock.lock().await
+        };
+
+        if self.is_migrating.load(Ordering::SeqCst) {
+            if background {
+                return Ok(SyncReport::default());
+            }
+            return Err(CoreError::InvalidOperation(
+                "当前正在执行存储迁移，请等待迁移完成后再同步。".to_string(),
+            ));
+        }
+
+        self.run_sync_now_locked(background).await
+    }
+
+    async fn run_sync_now_locked(&self, background: bool) -> CoreResult<SyncReport> {
         let config = self.sync_config();
         let mut enabled = config.enabled_backends();
         enabled.sort_by_key(|p| i32::from(!p.is_primary));
@@ -4492,191 +4773,288 @@ impl LiveCharkleEngine {
 
         let is_multi = enabled.len() > 1;
         let previous_last_synced_at = self.sync.status().await.last_synced_at;
-        // In multi-backend mode, snapshot dirty projection versions before syncing so primary
-        // backend does not clear shared markers before secondary backends upload the same updates.
-        let initial_boards_dirty: std::collections::BTreeMap<String, String> = if is_multi {
-            self.db
-                .state("projection.boards")
-                .ok()
-                .flatten()
-                .unwrap_or_default()
-        } else {
-            std::collections::BTreeMap::new()
-        };
-        let initial_thumbs_dirty: std::collections::BTreeMap<String, String> =
-            if is_multi && config.sync_thumbnails {
-                self.db
-                    .state("projection.thumbnails")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default()
-            } else {
-                std::collections::BTreeMap::new()
-            };
-        let initial_embeddings_dirty: std::collections::BTreeMap<String, String> =
-            if is_multi && config.sync_embeddings {
-                self.db
-                    .state("projection.embeddings")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default()
-            } else {
-                std::collections::BTreeMap::new()
-            };
         let mut statuses = self.merged_backend_statuses(&config, &[]);
         let mut aggregated = SyncReport::default();
         let mut discovered_id_set = HashSet::new();
         let mut first_error: Option<CoreError> = None;
-        let mut succeeded_count = 0usize;
+        let mut last_pass_succeeded_count = 0usize;
+        let mut any_pass_succeeded = false;
         let started = std::time::Instant::now();
+        let mut prev_remaining_pending: Option<usize> = None;
 
-        for (index, profile) in enabled.iter().enumerate() {
-            let prefix = is_multi.then(|| {
-                format!(
-                    "[{}/{} {}]",
-                    index + 1,
-                    enabled.len(),
-                    profile.display_name()
-                )
-            });
-            if let Some(st) = statuses.iter_mut().find(|s| s.backend_id == profile.id) {
-                st.phase = SyncPhase::Scanning;
-                st.last_error = None;
-                st.current_detail = Some("正在同步…".to_string());
-            }
-            if is_multi {
-                self.sync
-                    .update_backend_statuses(
-                        statuses.clone(),
-                        Some(profile.mode),
-                        Some(SyncPhase::Scanning),
-                        Some(Some(format!(
-                            "{} 正在连接…",
-                            prefix.as_deref().unwrap_or("")
-                        ))),
-                        None,
-                        None,
-                        false,
+        for pass in 0..=MAX_FOLLOW_UP_DRAIN_PASSES {
+            // In multi-backend mode, snapshot dirty projection versions before each pass so primary
+            // backend does not clear shared markers before secondary backends upload the same updates.
+            let initial_boards_dirty: std::collections::BTreeMap<String, String> = if is_multi {
+                self.db
+                    .state("projection.boards")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            let initial_thumbs_dirty: std::collections::BTreeMap<String, String> =
+                if is_multi && config.sync_thumbnails {
+                    self.db
+                        .state("projection.thumbnails")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                } else {
+                    std::collections::BTreeMap::new()
+                };
+            let initial_embeddings_dirty: std::collections::BTreeMap<String, String> =
+                if is_multi && config.sync_embeddings {
+                    self.db
+                        .state("projection.embeddings")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                } else {
+                    std::collections::BTreeMap::new()
+                };
+
+            let mut pass_succeeded_count = 0usize;
+            let mut pass_uploaded_ops = 0usize;
+            let mut pass_first_error: Option<CoreError> = None;
+
+            for (index, profile) in enabled.iter().enumerate() {
+                let prefix = is_multi.then(|| {
+                    format!(
+                        "[{}/{} {}]",
+                        index + 1,
+                        enabled.len(),
+                        profile.display_name()
                     )
-                    .await;
-            }
-
-            match self
-                .run_single_backend_sync(profile, &config, is_multi, is_multi, prefix)
-                .await
-            {
-                Ok(report) => {
-                    succeeded_count += 1;
-                    aggregated.uploaded_ops += report.uploaded_ops;
-                    aggregated.downloaded_ops += report.downloaded_ops;
-                    aggregated.discovered_remote_assets += report.discovered_remote_assets;
-                    for id in report.discovered_asset_ids {
-                        if discovered_id_set.insert(id) {
-                            aggregated.discovered_asset_ids.push(id);
-                        }
-                    }
-                    aggregated.updated_boards += report.updated_boards;
-                    aggregated.reconciled_renames += report.reconciled_renames;
-                    aggregated.downloaded_thumbnails += report.downloaded_thumbnails;
-
-                    let latest_status = self.sync.status().await;
+                });
+                if !background {
                     if let Some(st) = statuses.iter_mut().find(|s| s.backend_id == profile.id) {
-                        st.phase = SyncPhase::Idle;
-                        st.last_synced_at = Some(Utc::now());
+                        st.phase = SyncPhase::Scanning;
                         st.last_error = None;
-                        st.current_detail = None;
-                        st.progress_fraction = None;
-                        if profile.is_primary && latest_status.account.is_some() {
-                            st.account = latest_status.account;
-                        }
+                        st.current_detail = Some("正在同步…".to_string());
                     }
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    if first_error.is_none() {
-                        first_error = Some(err);
-                    }
-                    if let Some(st) = statuses.iter_mut().find(|s| s.backend_id == profile.id) {
-                        st.phase = SyncPhase::Error(msg.clone());
-                        st.last_error = Some(msg.clone());
-                        st.current_detail = Some(msg.clone());
-                        st.progress_fraction = None;
-                    }
-                    if !is_multi {
-                        let _ = self.db.set_state("backendSyncStatuses", Some(&statuses));
+                    if is_multi {
                         self.sync
                             .update_backend_statuses(
-                                statuses,
+                                statuses.clone(),
+                                Some(profile.mode),
+                                Some(SyncPhase::Scanning),
+                                Some(Some(format!(
+                                    "{} 正在连接…",
+                                    prefix.as_deref().unwrap_or("")
+                                ))),
                                 None,
-                                Some(SyncPhase::Error(msg.clone())),
-                                Some(Some(msg.clone())),
-                                Some(None),
-                                Some(Some(msg)),
+                                None,
                                 false,
                             )
                             .await;
-                        return Err(first_error.unwrap());
+                    }
+                }
+
+                let exec_options = SyncExecutionOptions {
+                    backend_id: Some(profile.id),
+                    is_primary_backend: profile.is_primary,
+                    defer_op_pruning: is_multi,
+                    defer_projection_clearing: is_multi,
+                    progress_prefix: prefix,
+                    silent_until_activity: background,
+                    allow_fast_path_no_op: background && pass == 0,
+                    wait_for_active_sync: true,
+                    quiet_errors: background,
+                };
+
+                match self
+                    .run_single_backend_sync(profile, &config, exec_options)
+                    .await
+                {
+                    Ok(report) => {
+                        pass_succeeded_count += 1;
+                        pass_uploaded_ops += report.uploaded_ops;
+                        aggregated.uploaded_ops += report.uploaded_ops;
+                        aggregated.downloaded_ops += report.downloaded_ops;
+                        aggregated.discovered_remote_assets += report.discovered_remote_assets;
+                        for id in report.discovered_asset_ids {
+                            if discovered_id_set.insert(id) {
+                                aggregated.discovered_asset_ids.push(id);
+                            }
+                        }
+                        aggregated.updated_boards += report.updated_boards;
+                        aggregated.reconciled_renames += report.reconciled_renames;
+                        aggregated.downloaded_thumbnails += report.downloaded_thumbnails;
+
+                        let latest_status = self.sync.status().await;
+                        if let Some(st) = statuses.iter_mut().find(|s| s.backend_id == profile.id) {
+                            st.phase = SyncPhase::Idle;
+                            st.last_synced_at = Some(Utc::now());
+                            st.last_error = None;
+                            st.current_detail = None;
+                            st.progress_fraction = None;
+                            if profile.is_primary && latest_status.account.is_some() {
+                                st.account = latest_status.account;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if pass_first_error.is_none() {
+                            pass_first_error = Some(err);
+                        }
+                        if background {
+                            if let Some(st) =
+                                statuses.iter_mut().find(|s| s.backend_id == profile.id)
+                            {
+                                st.phase = SyncPhase::Idle;
+                                st.current_detail = None;
+                                st.progress_fraction = None;
+                            }
+                            if !is_multi {
+                                return Err(pass_first_error.unwrap());
+                            }
+                        } else {
+                            if let Some(st) =
+                                statuses.iter_mut().find(|s| s.backend_id == profile.id)
+                            {
+                                st.phase = SyncPhase::Error(msg.clone());
+                                st.last_error = Some(msg.clone());
+                                st.current_detail = Some(msg.clone());
+                                st.progress_fraction = None;
+                            }
+                            if !is_multi {
+                                let _ = self.db.set_state("backendSyncStatuses", Some(&statuses));
+                                self.sync
+                                    .update_backend_statuses(
+                                        statuses,
+                                        None,
+                                        Some(SyncPhase::Error(msg.clone())),
+                                        Some(Some(msg.clone())),
+                                        Some(None),
+                                        Some(Some(msg)),
+                                        false,
+                                    )
+                                    .await;
+                                return Err(pass_first_error.unwrap());
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        // In multi-backend mode, prune `sync_ops` and clear shared dirty projections ONLY once ALL enabled backends succeed.
-        if is_multi && succeeded_count == enabled.len() {
-            let mut cursors = Vec::with_capacity(enabled.len());
-            for profile in &enabled {
-                let key =
-                    crate::sync::DriveSyncEngine::active_backend_op_cursor_key(&self.db, profile);
-                let cursor: i64 = self.db.state(&key).ok().flatten().unwrap_or(0);
-                cursors.push(cursor);
-            }
-            if let Some(&safe_min) = cursors.iter().min() {
-                if safe_min > 0 {
-                    let _ = self.db.acknowledge_ops(safe_min);
+            // In multi-backend mode, prune `sync_ops` and clear shared dirty projections ONLY once ALL enabled backends succeed.
+            if is_multi && pass_succeeded_count == enabled.len() {
+                let mut cursors = Vec::with_capacity(enabled.len());
+                for profile in &enabled {
+                    let key = crate::sync::DriveSyncEngine::active_backend_op_cursor_key(
+                        &self.db, profile,
+                    );
+                    let cursor: i64 = self.db.state(&key).ok().flatten().unwrap_or(0);
+                    cursors.push(cursor);
+                }
+                if let Some(&safe_min) = cursors.iter().min() {
+                    if safe_min > 0 {
+                        let _ = self.db.acknowledge_ops(safe_min);
+                    }
+                }
+                if !initial_boards_dirty.is_empty() {
+                    let pairs: Vec<(String, String)> = initial_boards_dirty.into_iter().collect();
+                    let _ = self.db.clear_projections("boards", &pairs);
+                }
+                if !initial_thumbs_dirty.is_empty() {
+                    let pairs: Vec<(String, String)> = initial_thumbs_dirty.into_iter().collect();
+                    let _ = self.db.clear_projections("thumbnails", &pairs);
+                }
+                if !initial_embeddings_dirty.is_empty() {
+                    let pairs: Vec<(String, String)> =
+                        initial_embeddings_dirty.into_iter().collect();
+                    let _ = self.db.clear_projections("embeddings", &pairs);
                 }
             }
-            if !initial_boards_dirty.is_empty() {
-                let pairs: Vec<(String, String)> = initial_boards_dirty.into_iter().collect();
-                let _ = self.db.clear_projections("boards", &pairs);
+
+            if pass_succeeded_count > 0 {
+                any_pass_succeeded = true;
             }
-            if !initial_thumbs_dirty.is_empty() {
-                let pairs: Vec<(String, String)> = initial_thumbs_dirty.into_iter().collect();
-                let _ = self.db.clear_projections("thumbnails", &pairs);
+            last_pass_succeeded_count = pass_succeeded_count;
+            if first_error.is_none() {
+                first_error = pass_first_error;
             }
-            if !initial_embeddings_dirty.is_empty() {
-                let pairs: Vec<(String, String)> = initial_embeddings_dirty.into_iter().collect();
-                let _ = self.db.clear_projections("embeddings", &pairs);
+
+            if pass_succeeded_count != enabled.len() || first_error.is_some() {
+                break;
             }
+
+            let remaining = self.db.pending_op_count().unwrap_or(0);
+            if remaining == 0 || pass >= MAX_FOLLOW_UP_DRAIN_PASSES {
+                break;
+            }
+            let made_progress = match prev_remaining_pending {
+                None => true,
+                Some(prev) => remaining < prev || pass_uploaded_ops > 0,
+            };
+            if !made_progress {
+                tracing::warn!(
+                    remaining_pending_ops = remaining,
+                    pass,
+                    "Stopping follow-up sync drain because pending op count did not decrease"
+                );
+                break;
+            }
+            prev_remaining_pending = Some(remaining);
+            tracing::info!(
+                remaining_pending_ops = remaining,
+                next_pass = pass + 1,
+                "Remaining pending sync ops detected after pass; starting follow-up drain pass"
+            );
         }
 
-        let _ = self.db.set_state("backendSyncStatuses", Some(&statuses));
+        if !background {
+            let _ = self.db.set_state("backendSyncStatuses", Some(&statuses));
+        }
 
-        if succeeded_count == 0 {
+        if !any_pass_succeeded && last_pass_succeeded_count == 0 {
             if let Some(err) = first_error {
-                let msg = err.to_string();
-                self.sync
-                    .update_backend_statuses(
-                        statuses,
-                        None,
-                        Some(SyncPhase::Error(msg.clone())),
-                        Some(Some(msg.clone())),
-                        Some(None),
-                        Some(Some(msg)),
-                        false,
-                    )
-                    .await;
+                if !background {
+                    let msg = err.to_string();
+                    self.sync
+                        .update_backend_statuses(
+                            statuses,
+                            None,
+                            Some(SyncPhase::Error(msg.clone())),
+                            Some(Some(msg.clone())),
+                            Some(None),
+                            Some(Some(msg)),
+                            false,
+                        )
+                        .await;
+                }
                 return Err(err);
             }
         }
 
-        let failed_names: Vec<String> = statuses
-            .iter()
-            .filter(|s| s.last_error.is_some())
-            .map(|s| s.name.clone())
-            .collect();
-        let is_partial = !failed_names.is_empty();
+        let failed_names: Vec<String> = if background && first_error.is_some() {
+            enabled
+                .iter()
+                .filter(|p| {
+                    statuses
+                        .iter()
+                        .find(|s| s.backend_id == p.id)
+                        .is_some_and(|s| s.last_error.is_some())
+                })
+                .map(SyncBackendProfile::display_name)
+                .collect()
+        } else {
+            statuses
+                .iter()
+                .filter(|s| s.last_error.is_some())
+                .map(|s| s.name.clone())
+                .collect()
+        };
+        let is_partial = !failed_names.is_empty() || (is_multi && first_error.is_some());
         let partial_summary = if is_partial {
-            let summary = format!("部分同步后端失败：{}", failed_names.join("、"));
+            let summary = if failed_names.is_empty() {
+                "部分同步后端失败".to_string()
+            } else {
+                format!("部分同步后端失败：{}", failed_names.join("、"))
+            };
             match first_error.as_ref() {
                 Some(err) => Some(format!("{summary}（{err}）")),
                 None => Some(summary),
@@ -4693,24 +5071,48 @@ impl LiveCharkleEngine {
             self.sync
                 .restore_last_synced_at(previous_last_synced_at)
                 .await;
+        } else {
+            self.record_sync_completed();
+            if background {
+                let _ = self.db.set_state("backendSyncStatuses", Some(&statuses));
+            }
         }
-        self.sync
-            .update_backend_statuses(
-                statuses,
-                Some(config.primary_backend().mode),
-                Some(if is_partial {
-                    SyncPhase::Error(partial_summary.clone().unwrap_or_default())
-                } else {
-                    SyncPhase::Idle
-                }),
-                Some(partial_summary.clone()),
-                Some(None),
-                Some(partial_summary),
-                !is_partial,
-            )
-            .await;
 
-        if !config.enabled_cloud_backends().is_empty() {
+        if background && is_partial {
+            self.sync
+                .update_backend_statuses(
+                    statuses,
+                    Some(config.primary_backend().mode),
+                    Some(SyncPhase::Idle),
+                    Some(None),
+                    Some(None),
+                    Some(None),
+                    false,
+                )
+                .await;
+        } else {
+            self.sync
+                .update_backend_statuses(
+                    statuses,
+                    Some(config.primary_backend().mode),
+                    Some(if is_partial {
+                        SyncPhase::Error(partial_summary.clone().unwrap_or_default())
+                    } else {
+                        SyncPhase::Idle
+                    }),
+                    Some(partial_summary.clone()),
+                    Some(None),
+                    Some(partial_summary),
+                    !is_partial,
+                )
+                .await;
+        }
+
+        if !config.enabled_cloud_backends().is_empty()
+            && (!background
+                || aggregated.has_visible_library_changes()
+                || aggregated.uploaded_ops > 0)
+        {
             if let Err(err) =
                 self.media
                     .cache_stats_and_evict(&self.db, true, &HashSet::new(), None)
@@ -4751,6 +5153,19 @@ impl LiveCharkleEngine {
         source_transport_override: Option<&dyn DriveTransport>,
         target_transport_override: Option<&dyn DriveTransport>,
     ) -> CoreResult<StorageMigrationReport> {
+        if self
+            .is_migrating
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(CoreError::InvalidOperation(
+                "当前正在执行存储迁移，请稍候。".to_string(),
+            ));
+        }
+        let _migration_guard = AtomicBoolResetGuard(Arc::clone(&self.is_migrating));
+        self.stop_auto_sync();
+        let _sync_guard = self.sync_run_lock.lock().await;
+
         if !target_config.backends.is_empty() {
             let mut primary = SyncBackendProfile::from_legacy_config(&target_config);
             if let Some(existing_primary) = target_config.backends.iter().find(|b| b.is_primary) {

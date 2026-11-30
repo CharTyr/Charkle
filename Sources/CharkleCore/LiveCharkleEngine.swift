@@ -1341,7 +1341,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                         let saved = try? await database.transaction { store -> AssetRecord? in
                             guard var current = try store.asset(id: id), current.contentHash == before.contentHash else { return nil }
                             current.ocrText = String(ocrPayload.plainText.prefix(2_000))
-                            let updated = try store.saveAssetLocally(current)
+                            let updated = try store.saveAssetLocally(current, projectLocation: false)
                             try store.upsertDocumentContentCache(
                                 assetID: id,
                                 contentHash: updated.contentHash,
@@ -1370,7 +1370,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 guard var current = try store.asset(id: id), current.contentHash == before.contentHash else { return nil }
                 if current.ocrText == nil || current.mediaKind == .image || current.mediaKind == .animatedImage {
                     current.ocrText = text
-                    return try store.saveAssetLocally(current)
+                    return try store.saveAssetLocally(current, projectLocation: false)
                 }
                 return nil
             }
@@ -3758,7 +3758,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                     if config.syncEmbeddings { try store.record(.vector(id, vector)) }
                     else { try store.saveVector(vector, for: id) }
                 }
-                return try store.saveAssetLocally(current)
+                return try store.saveAssetLocally(current, projectLocation: false)
             }
             if let saved { result.append(saved) }
         }
@@ -3782,7 +3782,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             if let exif = extracted.photoExif { rich.photoExif = exif }
             if let aiGen = extracted.aiGeneration { rich.aiGeneration = aiGen }
             current.richMetadata = rich
-            return try store.saveAssetLocally(current)
+            return try store.saveAssetLocally(current, projectLocation: false)
         }
     }
 
@@ -4036,7 +4036,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                     )
                 }
 
-                return try store.saveAssetLocally(asset)
+                return try store.saveAssetLocally(asset, projectLocation: false)
             }
             if let persisted { result.append(persisted) }
         }
@@ -4362,7 +4362,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             if !colors.isEmpty {
                 current.dominantColors = colors
             }
-            return try store.saveAssetLocally(current)
+            return try store.saveAssetLocally(current, projectLocation: false)
         }
         return SubjectPaletteResult(colors: colors, subjectRegion: region, updatedAsset: updated)
     }
@@ -5507,6 +5507,10 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         return try await task.value
     }
 
+    /// Maximum bounded follow-up passes after an initial sync pass finishes with leftover
+    /// `sync_ops` (e.g. concurrent projecting mutations recorded mid-upload or >10,000 op batches).
+    private static let maxFollowUpDrainPasses = 2
+
     public func syncNow() async throws -> SyncReport {
         try await syncNow(background: false)
     }
@@ -5543,130 +5547,185 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 self.syncTaskIsBackground = false
             }
             let isMulti = enabled.count > 1
-            // In multi-backend mode, snapshot dirty projection versions before syncing so primary backend
-            // does not clear shared projection markers before secondary backends upload the same changes.
-            let initialBoardsDirty: [String: String] = isMulti
-                ? ((try? await database.projection("boards")) ?? [:])
-                : [:]
-            let initialThumbsDirty: [String: String] = (isMulti && config.syncThumbnails)
-                ? ((try? await database.projection("thumbnails")) ?? [:])
-                : [:]
-            let initialEmbeddingsDirty: [String: String] = (isMulti && config.syncEmbeddings)
-                ? ((try? await database.projection("embeddings")) ?? [:])
-                : [:]
-
             let previousGlobalLastSyncedAt = await driveSync.status().lastSyncedAt
             var statuses = await self.mergedBackendStatuses(for: config)
             var aggregated = SyncReport()
             var discoveredIDSet = Set<UUID>()
             var firstError: Error?
             var failedBackendNames: [String] = []
-            var succeededCount = 0
+            var anyPassSucceeded = false
+            var lastPassSucceededCount = 0
+            var prevRemainingPending: Int?
             let start = ContinuousClock.now
 
-            for (index, profile) in enabled.enumerated() {
-                let prefix = isMulti ? "[\(index + 1)/\(enabled.count) \(profile.name)]" : nil
-                if let sIdx = statuses.firstIndex(where: { $0.backendID == profile.id }) {
-                    statuses[sIdx].phase = .scanning
-                    statuses[sIdx].lastError = nil
-                    statuses[sIdx].currentDetail = "正在同步…"
-                }
-                if isMulti && !background {
-                    await driveSync.updateBackendStatuses(
-                        statuses,
-                        activeMode: profile.mode,
-                        phase: .scanning,
-                        detail: "\(prefix ?? "") 正在连接…"
-                    )
-                }
+            for pass in 0...Self.maxFollowUpDrainPasses {
+                // In multi-backend mode, snapshot dirty projection versions before each pass so primary backend
+                // does not clear shared projection markers before secondary backends upload the same changes.
+                let initialBoardsDirty: [String: String] = isMulti
+                    ? ((try? await database.projection("boards")) ?? [:])
+                    : [:]
+                let initialThumbsDirty: [String: String] = (isMulti && config.syncThumbnails)
+                    ? ((try? await database.projection("thumbnails")) ?? [:])
+                    : [:]
+                let initialEmbeddingsDirty: [String: String] = (isMulti && config.syncEmbeddings)
+                    ? ((try? await database.projection("embeddings")) ?? [:])
+                    : [:]
 
-                do {
-                    let report = try await self.runSingleBackendSync(
-                        profile: profile,
-                        baseConfig: config,
-                        deferOpPruning: isMulti,
-                        deferProjectionClearing: isMulti,
-                        progressPrefix: prefix,
-                        background: background
-                    )
-                    succeededCount += 1
-                    aggregated.uploadedOps += report.uploadedOps
-                    aggregated.downloadedOps += report.downloadedOps
-                    aggregated.discoveredRemoteAssets += report.discoveredRemoteAssets
-                    for id in report.discoveredAssetIDs where discoveredIDSet.insert(id).inserted {
-                        aggregated.discoveredAssetIDs.append(id)
-                    }
-                    aggregated.updatedBoards += report.updatedBoards
-                    aggregated.reconciledRenames += report.reconciledRenames
+                var passSucceededCount = 0
+                var passUploadedOps = 0
+                var passFirstError: Error?
 
-                    let latestStatus = await driveSync.status()
-                    if let sIdx = statuses.firstIndex(where: { $0.backendID == profile.id }) {
-                        statuses[sIdx].phase = .idle
-                        statuses[sIdx].lastSyncedAt = Date()
-                        statuses[sIdx].lastError = nil
-                        statuses[sIdx].currentDetail = nil
-                        statuses[sIdx].progressFraction = nil
-                        if profile.isPrimary, let acc = latestStatus.account {
-                            statuses[sIdx].account = acc
+                for (index, profile) in enabled.enumerated() {
+                    let prefix = isMulti ? "[\(index + 1)/\(enabled.count) \(profile.name)]" : nil
+                    if !background {
+                        if let sIdx = statuses.firstIndex(where: { $0.backendID == profile.id }) {
+                            statuses[sIdx].phase = .scanning
+                            statuses[sIdx].lastError = nil
+                            statuses[sIdx].currentDetail = "正在同步…"
                         }
-                    }
-                } catch {
-                    if firstError == nil { firstError = error }
-                    failedBackendNames.append(profile.name)
-                    if let sIdx = statuses.firstIndex(where: { $0.backendID == profile.id }) {
-                        statuses[sIdx].phase = background ? .idle : .error(error.localizedDescription)
-                        statuses[sIdx].lastError = error.localizedDescription
-                        statuses[sIdx].currentDetail = background ? nil : error.localizedDescription
-                        statuses[sIdx].progressFraction = nil
-                    }
-                    if !isMulti {
-                        if !background {
-                            try? await database.setState("backendSyncStatuses", statuses)
+                        if isMulti {
                             await driveSync.updateBackendStatuses(
                                 statuses,
-                                phase: .error(error.localizedDescription),
-                                detail: error.localizedDescription,
-                                lastError: .some(error.localizedDescription)
+                                activeMode: profile.mode,
+                                phase: .scanning,
+                                detail: "\(prefix ?? "") 正在连接…"
                             )
                         }
-                        throw error
+                    }
+
+                    do {
+                        let report = try await self.runSingleBackendSync(
+                            profile: profile,
+                            baseConfig: config,
+                            deferOpPruning: isMulti,
+                            deferProjectionClearing: isMulti,
+                            progressPrefix: prefix,
+                            background: background,
+                            allowFastPathNoOp: background && pass == 0
+                        )
+                        passSucceededCount += 1
+                        passUploadedOps += report.uploadedOps
+                        aggregated.uploadedOps += report.uploadedOps
+                        aggregated.downloadedOps += report.downloadedOps
+                        aggregated.discoveredRemoteAssets += report.discoveredRemoteAssets
+                        for id in report.discoveredAssetIDs where discoveredIDSet.insert(id).inserted {
+                            aggregated.discoveredAssetIDs.append(id)
+                        }
+                        aggregated.updatedBoards += report.updatedBoards
+                        aggregated.reconciledRenames += report.reconciledRenames
+
+                        let latestStatus = await driveSync.status()
+                        if let sIdx = statuses.firstIndex(where: { $0.backendID == profile.id }) {
+                            statuses[sIdx].phase = .idle
+                            statuses[sIdx].lastSyncedAt = Date()
+                            statuses[sIdx].lastError = nil
+                            statuses[sIdx].currentDetail = nil
+                            statuses[sIdx].progressFraction = nil
+                            if profile.isPrimary, let acc = latestStatus.account {
+                                statuses[sIdx].account = acc
+                            }
+                        }
+                    } catch {
+                        if passFirstError == nil { passFirstError = error }
+                        if !failedBackendNames.contains(profile.name) {
+                            failedBackendNames.append(profile.name)
+                        }
+                        if background {
+                            if let sIdx = statuses.firstIndex(where: { $0.backendID == profile.id }) {
+                                statuses[sIdx].phase = .idle
+                                statuses[sIdx].currentDetail = nil
+                                statuses[sIdx].progressFraction = nil
+                            }
+                            if !isMulti {
+                                throw error
+                            }
+                        } else {
+                            if let sIdx = statuses.firstIndex(where: { $0.backendID == profile.id }) {
+                                statuses[sIdx].phase = .error(error.localizedDescription)
+                                statuses[sIdx].lastError = error.localizedDescription
+                                statuses[sIdx].currentDetail = error.localizedDescription
+                                statuses[sIdx].progressFraction = nil
+                            }
+                            if !isMulti {
+                                try? await database.setState("backendSyncStatuses", statuses)
+                                await driveSync.updateBackendStatuses(
+                                    statuses,
+                                    phase: .error(error.localizedDescription),
+                                    detail: error.localizedDescription,
+                                    lastError: .some(error.localizedDescription)
+                                )
+                                throw error
+                            }
+                        }
                     }
                 }
-            }
 
-            // In multi-backend mode, prune `sync_ops` and clear shared dirty projections ONLY once ALL enabled backends succeed.
-            if isMulti && succeededCount == enabled.count {
-                var cursors: [Int64] = []
-                for profile in enabled {
-                    let activeScope: String? = profile.isPrimary
-                        ? nil
-                        : (try? await database.state(DriveSyncEngine.activeScopeStateKey(for: profile.id)))
-                    let cursorKey = activeScope.map(DriveSyncEngine.scopedOpCursorKey(for:))
-                        ?? "backend.opCursor.\(profile.id.uuidString)"
-                    let c: Int64 = (try? await database.state(cursorKey)) ?? 0
-                    cursors.append(c)
-                }
-                if let safeMin = cursors.min(), safeMin > 0 {
-                    try? await database.acknowledgeOps(through: safeMin)
-                }
-                if !initialBoardsDirty.isEmpty || !initialThumbsDirty.isEmpty || !initialEmbeddingsDirty.isEmpty {
-                    try? await database.transaction { store in
-                        for (id, version) in initialBoardsDirty {
-                            try store.clearProjection("boards", id: id, ifVersion: version)
-                        }
-                        for (id, version) in initialThumbsDirty {
-                            try store.clearProjection("thumbnails", id: id, ifVersion: version)
-                        }
-                        for (id, version) in initialEmbeddingsDirty {
-                            try store.clearProjection("embeddings", id: id, ifVersion: version)
+                // In multi-backend mode, prune `sync_ops` and clear shared dirty projections ONLY once ALL enabled backends succeed.
+                if isMulti && passSucceededCount == enabled.count {
+                    var cursors: [Int64] = []
+                    for profile in enabled {
+                        let activeScope: String? = profile.isPrimary
+                            ? nil
+                            : (try? await database.state(DriveSyncEngine.activeScopeStateKey(for: profile.id)))
+                        let cursorKey = activeScope.map(DriveSyncEngine.scopedOpCursorKey(for:))
+                            ?? "backend.opCursor.\(profile.id.uuidString)"
+                        let c: Int64 = (try? await database.state(cursorKey)) ?? 0
+                        cursors.append(c)
+                    }
+                    if let safeMin = cursors.min(), safeMin > 0 {
+                        try? await database.acknowledgeOps(through: safeMin)
+                    }
+                    if !initialBoardsDirty.isEmpty || !initialThumbsDirty.isEmpty || !initialEmbeddingsDirty.isEmpty {
+                        try? await database.transaction { store in
+                            for (id, version) in initialBoardsDirty {
+                                try store.clearProjection("boards", id: id, ifVersion: version)
+                            }
+                            for (id, version) in initialThumbsDirty {
+                                try store.clearProjection("thumbnails", id: id, ifVersion: version)
+                            }
+                            for (id, version) in initialEmbeddingsDirty {
+                                try store.clearProjection("embeddings", id: id, ifVersion: version)
+                            }
                         }
                     }
                 }
+
+                if passSucceededCount > 0 {
+                    anyPassSucceeded = true
+                }
+                lastPassSucceededCount = passSucceededCount
+                if firstError == nil {
+                    firstError = passFirstError
+                }
+
+                if passSucceededCount != enabled.count || firstError != nil {
+                    break
+                }
+
+                let remaining = (try? await database.pendingOpCount()) ?? 0
+                if remaining == 0 || pass >= Self.maxFollowUpDrainPasses {
+                    break
+                }
+                // Never turn a silent background fast-path no-op probe into a follow-up upload pass
+                // (let any queued foreground manual sync or the next scheduled tick reconcile it).
+                if background && pass == 0 && passUploadedOps == 0 {
+                    break
+                }
+                let madeProgress: Bool = {
+                    guard let prev = prevRemainingPending else { return true }
+                    return remaining < prev || passUploadedOps > 0
+                }()
+                if !madeProgress {
+                    break
+                }
+                prevRemainingPending = remaining
             }
 
-            try? await database.setState("backendSyncStatuses", statuses)
+            if !background {
+                try? await database.setState("backendSyncStatuses", statuses)
+            }
 
-            if succeededCount == 0, let firstError {
+            if !anyPassSucceeded && lastPassSucceededCount == 0, let firstError {
                 if !background {
                     await driveSync.updateBackendStatuses(
                         statuses,
@@ -5680,8 +5739,13 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
 
             aggregated.backendStatuses = statuses
             aggregated.failedBackendNames = failedBackendNames
-            let allSucceeded = failedBackendNames.isEmpty
-            self.recordSyncCompletion()
+            let allSucceeded = failedBackendNames.isEmpty && firstError == nil
+            if allSucceeded {
+                self.recordSyncCompletion()
+                if background {
+                    try? await database.setState("backendSyncStatuses", statuses)
+                }
+            }
             let partialErr: String? = {
                 guard !allSucceeded else { return nil }
                 let failedDetails = statuses
@@ -5692,16 +5756,29 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                     ? (firstError?.localizedDescription ?? "部分同步目标失败")
                     : failedDetails
             }()
-            await driveSync.updateBackendStatuses(
-                statuses,
-                activeMode: config.primaryBackend.mode,
-                phase: .idle,
-                detail: partialErr,
-                progress: nil,
-                lastError: .some(partialErr),
-                markSyncedNow: allSucceeded,
-                lastSyncedAtOverride: allSucceeded ? nil : .some(previousGlobalLastSyncedAt)
-            )
+            if background && !allSucceeded {
+                await driveSync.updateBackendStatuses(
+                    statuses,
+                    activeMode: config.primaryBackend.mode,
+                    phase: .idle,
+                    detail: nil,
+                    progress: nil,
+                    lastError: nil,
+                    markSyncedNow: false,
+                    lastSyncedAtOverride: .some(previousGlobalLastSyncedAt)
+                )
+            } else {
+                await driveSync.updateBackendStatuses(
+                    statuses,
+                    activeMode: config.primaryBackend.mode,
+                    phase: .idle,
+                    detail: partialErr,
+                    progress: nil,
+                    lastError: .some(partialErr),
+                    markSyncedNow: allSucceeded,
+                    lastSyncedAtOverride: allSucceeded ? nil : .some(previousGlobalLastSyncedAt)
+                )
+            }
 
             if !config.enabledCloudBackends.isEmpty,
                !background || aggregated.hasVisibleLibraryChanges || aggregated.uploadedOps > 0 {
@@ -5777,7 +5854,8 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         deferOpPruning: Bool,
         deferProjectionClearing: Bool = false,
         progressPrefix: String?,
-        background: Bool = false
+        background: Bool = false,
+        allowFastPathNoOp: Bool? = nil
     ) async throws -> SyncReport {
         let singleConfig = profile.toSingleBackendConfig(inheriting: baseConfig)
         let backendTransport = try await self.transport(
@@ -5797,7 +5875,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 deferProjectionClearing: deferProjectionClearing,
                 progressPrefix: progressPrefix,
                 silentUntilActivity: background,
-                allowFastPathNoOp: background
+                allowFastPathNoOp: allowFastPathNoOp ?? background
             )
         )
         if backendTransport is DirectAPITransport, let account = await driveSync.status().account {

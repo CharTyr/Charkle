@@ -54,9 +54,9 @@ Complementing [`11-29-windows-hover-tooltip-standard`](../11-29-windows-hover-to
   - Respect IME composition (`isComposing` / `keyCode === 229`) before handling `ArrowUp`, `ArrowDown`, `Tab`, `Enter`, or `Escape`.
   - Clicking outside the input + tray immediately collapses the tray and blurs the field (without swallowing clicks onto gallery cards or other inputs); `Esc` collapses the tray (and blurs on empty / second press); `Tab` completes the active token in-place.
 
-### 2.4 Google Drive Zero-Change Fast-Path, Silent Background Polling & Unified Cooldown (`8cc3674`)
+### 2.4 Google Drive Zero-Change Fast-Path, Silent Background Polling & Unified Cooldown (`8cc3674`) — **✅ 已全部落地（`fcf2e81` + `77ca01bc`）**
 
-> **增量进度注记（`fcf2e81` / PR #13）**：Rust Core 层的 **Google Drive 单请求零变更快速短路（`try_fast_path_no_op`）**已随 `fcf2e81` 合入 `main`；本节仍待补齐的是**后台静默巡检状态降噪**、**前后台统一冷却时钟**与**设置页自动同步间隔选择器（含「仅手动」）**。
+> **完成注记（`fcf2e81` + `77ca01bc`）**：本节 4 项均已在 Windows 落地并附回归测试——单请求 Google Drive 零变更快速短路（`try_fast_path_no_op`）、后台静默巡检与瞬态错误静默（`silent_until_activity` / `quiet_errors` / `reveal_progress_if_silent`）、前后台共享冷却时钟（`foreground_sync_cooldown_seconds` + `last_sync_completed_at` + `refresh_auto_sync` / `App.tsx` 焦点冷却），以及设置页 `自动同步间隔` 选择器（含「仅手动」）。本任务单剩余待落地范围收口为 **§2.1（右键精简与文案规范）、§2.2（固定宽顶部/状态栏同步指示）与 §2.3（手打标签实时联想）**。
 
 - **macOS Reference**:
   - `Sources/CharkleCore/Contracts/SyncModels.swift` (`defaultAutoSyncIntervalSeconds = 300`, `autoSyncIntervalOptions`, `foregroundSyncCooldownSeconds(for:)`, `DriveTransport.supportsGlobalChangeFeedFastPath`)
@@ -80,4 +80,4 @@ Complementing [`11-29-windows-hover-tooltip-standard`](../11-29-windows-hover-to
 - [ ] **AC-1**: Gallery, Moodboard, and Sidebar context menus match the consolidated macOS structure with concise copy.
 - [ ] **AC-2**: Top bar sync status indicator maintains constant width across all sync phases (zero horizontal layout jitter).
 - [ ] **AC-3**: Manual tag autocomplete works in Inspector (single + Quick Look + batch), multi-select tag popover, and Smart Folder rules with Pinyin/initials, comma multi-tag parsing, IME guard, click-outside dismissal, and `Esc`/`↑`/`↓`/`Tab`.
-- [ ] **AC-4**: Background Google Drive no-op polls make strictly `1` `changes.list` call (`0` `listFiles` calls), emit `0` busy status phases, break out immediately on remote/local changes, share one foreground/background cooldown clock, and honor the Settings auto-sync interval picker (including `仅手动`).
+- [x] **AC-4**: Background Google Drive no-op polls make strictly `1` `changes.list` call (`0` `listFiles` calls), emit `0` busy status phases, break out immediately on remote/local changes, share one foreground/background cooldown clock, and honor the Settings auto-sync interval picker (including `仅手动`). *(Landed in `fcf2e81` + `77ca01bc`)*

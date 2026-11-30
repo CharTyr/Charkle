@@ -583,6 +583,30 @@ impl Default for DriveSyncConfig {
 }
 
 impl DriveSyncConfig {
+    /// Preset auto-sync intervals (seconds) matching macOS `DriveSyncConfig.autoSyncIntervalOptions`.
+    /// `0` disables automatic background/foreground sync (manual only).
+    pub const AUTO_SYNC_INTERVAL_OPTIONS: &'static [(i32, &'static str)] = &[
+        (120, "每 2 分钟"),
+        (300, "每 5 分钟"),
+        (600, "每 10 分钟"),
+        (1800, "每 30 分钟"),
+        (0, "仅手动"),
+    ];
+
+    /// Foreground activation cooldown (seconds) derived from `auto_sync_interval_seconds`,
+    /// mirroring macOS `DriveSyncConfig.foregroundSyncCooldownSeconds`.
+    pub fn foreground_sync_cooldown_seconds(auto_sync_interval_seconds: i32) -> Option<u64> {
+        if auto_sync_interval_seconds <= 0 {
+            return None;
+        }
+        let secs = auto_sync_interval_seconds as u64;
+        if secs <= 180 {
+            Some(secs)
+        } else {
+            Some((secs / 2).clamp(180, 600))
+        }
+    }
+
     /// Parses a Google Drive folder URL (`.../folders/<id>`, `...open?id=<id>`) or raw folder ID.
     pub fn extract_google_drive_folder_id(raw: &str) -> Option<String> {
         let trimmed = raw.trim();
@@ -1553,5 +1577,31 @@ mod tests {
         assert!(google_account.matches_mode(DriveTransportMode::DirectApiWithGDirect));
         assert!(!google_account.matches_mode(DriveTransportMode::LocalOnly));
         assert!(!google_account.matches_mode(DriveTransportMode::WebDav));
+    }
+
+    #[test]
+    fn foreground_sync_cooldown_matches_macos_contract() {
+        assert_eq!(DriveSyncConfig::foreground_sync_cooldown_seconds(0), None);
+        assert_eq!(DriveSyncConfig::foreground_sync_cooldown_seconds(-10), None);
+        assert_eq!(
+            DriveSyncConfig::foreground_sync_cooldown_seconds(120),
+            Some(120)
+        );
+        assert_eq!(
+            DriveSyncConfig::foreground_sync_cooldown_seconds(180),
+            Some(180)
+        );
+        assert_eq!(
+            DriveSyncConfig::foreground_sync_cooldown_seconds(300),
+            Some(180)
+        );
+        assert_eq!(
+            DriveSyncConfig::foreground_sync_cooldown_seconds(600),
+            Some(300)
+        );
+        assert_eq!(
+            DriveSyncConfig::foreground_sync_cooldown_seconds(1800),
+            Some(600)
+        );
     }
 }

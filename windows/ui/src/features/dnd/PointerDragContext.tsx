@@ -7,9 +7,25 @@ import {
 } from '@fluentui/react-icons';
 import { getTransport, isTauriRuntime } from '../../api/transport';
 import { useCoordinatorStore } from '../../stores';
+import {
+  resolveAssetReorderZone,
+  type AssetReorderAxis,
+  type AssetReorderZone,
+} from '../gallery/customAssetOrder';
 import { useDndStore, type ActivePointerDrag, type DragDropTarget } from './dndStore';
 
 const DRAG_THRESHOLD_PX = 6;
+
+const CHROME_DROP_BLOCKER_TESTIDS = new Set([
+  'gallery-sticky-header',
+  'visual-filter-bar',
+  'batch-action-pill',
+  'inbox-triage-bar',
+  'trash-action-bar',
+  'folder-subfolders-bar',
+  'titlebar',
+  'workspace-status-bar',
+]);
 
 let lastDragEndedAt = 0;
 let activeDragCleanup: (() => void) | null = null;
@@ -24,6 +40,11 @@ export interface PointerDragCommitHandlers {
   onDropAssetsToInbox?: (assetIds: string[]) => void;
   onDropAssetsToTrash?: (assetIds: string[]) => void;
   onDropAssetsToBoard?: (boardId: string, assetIds: string[]) => void;
+  onReorderAssets?: (
+    assetIds: string[],
+    targetAssetId: string,
+    zone: AssetReorderZone,
+  ) => void;
   onMoveFolder?: (
     folderId: string,
     targetFolderId: string | null,
@@ -50,6 +71,50 @@ export function registerPointerDragHandlers(handlers: Partial<PointerDragCommitH
   };
 }
 
+function resolveAssetReorderFromElements(
+  drag: Extract<ActivePointerDrag, { kind: 'assets' }>,
+  els: readonly Element[],
+  clientX: number,
+  clientY: number,
+): DragDropTarget {
+  for (const rawEl of els) {
+    const el = rawEl as HTMLElement;
+    const testId = el.dataset?.testid ?? '';
+    if (
+      CHROME_DROP_BLOCKER_TESTIDS.has(testId) ||
+      el.getAttribute?.('role') === 'dialog' ||
+      el.dataset?.charklePopoverOpen === 'true'
+    ) {
+      return null;
+    }
+    const targetAssetId = el.dataset?.reorderAssetId;
+    if (targetAssetId) {
+      if (drag.assetIds.includes(targetAssetId)) return null;
+      const rect = el.getBoundingClientRect();
+      const axis: AssetReorderAxis =
+        el.dataset?.reorderAxis === 'horizontal' ? 'horizontal' : 'masonry';
+      const parsedTargetIdx = Number(el.dataset?.reorderIndex ?? '-1');
+      const targetIndex = Number.isFinite(parsedTargetIdx) ? parsedTargetIdx : -1;
+      const zone = resolveAssetReorderZone({
+        clientX,
+        clientY,
+        rect,
+        axis,
+        sourceIndex: drag.sourceIndex ?? -1,
+        targetIndex,
+        isSingleDrag: drag.assetIds.length === 1,
+      });
+      return {
+        kind: 'assetReorder',
+        assetId: targetAssetId,
+        zone,
+        label: el.dataset?.reorderLabel,
+      };
+    }
+  }
+  return null;
+}
+
 function hitTestPointerTarget(
   drag: ActivePointerDrag,
   clientX: number,
@@ -58,10 +123,12 @@ function hitTestPointerTarget(
   if (typeof document === 'undefined' || !document.elementsFromPoint) return null;
   const els = document.elementsFromPoint(clientX, clientY);
 
-  for (const rawEl of els) {
-    const el = rawEl as HTMLElement;
+  if (drag.kind === 'assets') {
+    let blockedByChrome = false;
+    let onReorderSurface = false;
 
-    if (drag.kind === 'assets') {
+    for (const rawEl of els) {
+      const el = rawEl as HTMLElement;
       const folderId = el.dataset?.dropFolderId;
       if (folderId) {
         return { kind: 'folder', id: folderId, zone: 'inside', label: el.dataset?.dropLabel };
@@ -72,7 +139,49 @@ function hitTestPointerTarget(
       if (boardId) {
         return { kind: 'board', id: boardId, label: el.dataset?.dropLabel };
       }
+      const testId = el.dataset?.testid ?? '';
+      if (
+        CHROME_DROP_BLOCKER_TESTIDS.has(testId) ||
+        el.getAttribute?.('role') === 'dialog' ||
+        el.dataset?.charklePopoverOpen === 'true'
+      ) {
+        blockedByChrome = true;
+      }
+      if (el.dataset?.galleryReorderSurface === 'true') {
+        onReorderSurface = true;
+      }
     }
+
+    if (blockedByChrome) return null;
+
+    const directReorder = resolveAssetReorderFromElements(drag, els, clientX, clientY);
+    if (directReorder) return directReorder;
+
+    // Smoothly bridge the 12px gutter between adjacent cards inside the gallery reorder surface
+    if (onReorderSurface) {
+      const gutterOffsets: ReadonlyArray<readonly [number, number]> = [
+        [-10, 0],
+        [10, 0],
+        [0, -10],
+        [0, 10],
+      ];
+      for (const [ox, oy] of gutterOffsets) {
+        const probeEls = document.elementsFromPoint(clientX + ox, clientY + oy);
+        const probeTarget = resolveAssetReorderFromElements(
+          drag,
+          probeEls,
+          clientX,
+          clientY,
+        );
+        if (probeTarget) return probeTarget;
+      }
+    }
+
+    return null;
+  }
+
+  for (const rawEl of els) {
+    const el = rawEl as HTMLElement;
 
     if (drag.kind === 'folder') {
       const folderId = el.dataset?.dropFolderId;
@@ -263,7 +372,7 @@ export function beginPointerDrag(
         ev.clientY,
         window.innerWidth,
         window.innerHeight,
-        target !== null,
+        target !== null && target.kind !== 'assetReorder',
       )
     ) {
       launchOleDragOut();
@@ -292,6 +401,12 @@ export function beginPointerDrag(
         registeredHandlers.onDropAssetsToTrash?.(payload.assetIds);
       } else if (finalTarget.kind === 'board') {
         registeredHandlers.onDropAssetsToBoard?.(finalTarget.id, payload.assetIds);
+      } else if (finalTarget.kind === 'assetReorder') {
+        registeredHandlers.onReorderAssets?.(
+          payload.assetIds,
+          finalTarget.assetId,
+          finalTarget.zone,
+        );
       }
     } else if (payload.kind === 'folder') {
       if (finalTarget.kind === 'folder') {
@@ -371,6 +486,7 @@ export const PointerDragGhostLayer: React.FC = () => {
   const drag = useDndStore((s) => s.pointerDrag);
   const pos = useDndStore((s) => s.pointerPos);
   const target = useDndStore((s) => s.pointerTarget);
+  const destinationType = useCoordinatorStore((s) => s.destination.type);
 
   useEffect(() => {
     if (!drag) return;
@@ -402,9 +518,13 @@ export const PointerDragGhostLayer: React.FC = () => {
             ? '移入回收站'
             : target?.kind === 'board'
               ? `加入情绪板「${target.label ?? '情绪板'}」`
-              : target?.kind === 'moodboardCanvas'
-                ? '放入画布'
-                : null;
+              : target?.kind === 'assetReorder'
+                ? target.zone === 'before'
+                  ? `移至「${target.label ?? '此素材'}」之前`
+                  : `移至「${target.label ?? '此素材'}」之后`
+                : target?.kind === 'moodboardCanvas'
+                  ? '放入画布'
+                  : null;
 
   return createPortal(
     <div
@@ -433,7 +553,10 @@ export const PointerDragGhostLayer: React.FC = () => {
               {drag.assetIds.length > 1 ? `${drag.assetIds.length} 项素材` : drag.title}
             </div>
             <div className="text-[10.5px] text-[var(--text-secondary)] truncate">
-              {targetHint ?? '拖至文件夹、情绪板或窗口外'}
+              {targetHint ??
+                (destinationType === 'allItems'
+                  ? '拖至其他素材排序，或拖至文件夹、窗口外'
+                  : '拖至文件夹、情绪板或窗口外')}
             </div>
           </div>
         </div>

@@ -1646,3 +1646,555 @@ async fn drive_zero_change_fast_path_and_m2_m4_m6_m7_interop_regressions() {
     assert_eq!(counted.account_calls.load(Ordering::SeqCst), 0);
     assert_eq!(counted.list_files_calls.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn reconcile_non_projecting_ops_do_not_truncate_publishable_tail_or_strand_bindings() {
+    use charkle_core::db::LibraryDatabase;
+    use charkle_core::media::MediaPipeline;
+    use charkle_core::models::core::FilterCriteria;
+    use charkle_core::sync::InMemoryDriveTransport;
+    use charkle_core::traits::{BasicVolumeMountInspector, InMemorySecretVault, NoopOcrProvider};
+    use std::sync::Arc;
+
+    let cloud = Arc::new(InMemoryDriveTransport::new("drive@example.invalid", 100));
+
+    let dir_a = tempdir().unwrap();
+    let db_a = Arc::new(LibraryDatabase::open(&dir_a.path().join("Library.sqlite3")).unwrap());
+    let media_a = MediaPipeline::new(dir_a.path()).unwrap();
+    let engine_a = LiveCharkleEngine::new(
+        db_a,
+        media_a,
+        Arc::new(InMemorySecretVault::default()),
+        Arc::new(NoopOcrProvider),
+        Arc::new(BasicVolumeMountInspector),
+        Some(cloud.clone()),
+    );
+    let cfg = DriveSyncConfig {
+        mode: DriveTransportMode::DirectApiWithGDirect,
+        root_folder_name: "Charkle".to_string(),
+        auto_sync_interval_seconds: 120,
+        ..DriveSyncConfig::default()
+    };
+    engine_a.save_sync_config(cfg.clone()).unwrap();
+
+    // 1. Seed one already-synced asset so we can rename it remotely in Google Drive.
+    let existing = engine_a
+        .ingest(
+            vec![CaptureInput::ImageData {
+                data: test_png_bytes([10, 20, 30, 255]),
+                suggested_name: "existing.png".to_string(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    engine_a.sync_now().await.unwrap();
+    assert_eq!(engine_a.database().pending_op_count().unwrap(), 0);
+    let existing_bound = engine_a.fetch_asset(existing.id).unwrap().unwrap();
+    let existing_drive_id = existing_bound
+        .drive_file_id
+        .clone()
+        .expect("synced asset must have drive_file_id");
+
+    // 2. Simultaneously create 6 pending local assets AND mutate remote Google Drive directly:
+    //    - Rename `existing.png` -> `renamed_remote.png` (triggers `apply_remote_location_updates_batch`)
+    //    - Drop 3 brand-new images into `Charkle/Inbox/` (triggers `persist_remote_media_tx`)
+    //    Both append `project_location: Some(false)` Asset ops AFTER `cutoff` and BEFORE
+    //    `upload_physical` writes the 6 new assets' `driveFileID` bindings.
+    let mut local_ids = Vec::new();
+    for idx in 0..6u8 {
+        let asset = engine_a
+            .ingest(
+                vec![CaptureInput::ImageData {
+                    data: test_png_bytes([50 + idx * 20, 80, 140, 255]),
+                    suggested_name: format!("local_{idx}.png"),
+                    source_url: None,
+                }],
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .remove(0);
+        local_ids.push(asset.id);
+    }
+    assert_eq!(engine_a.database().pending_op_count().unwrap(), 6);
+
+    let root = cloud
+        .find_or_create_folder("Charkle", DRIVE_ROOT_ID)
+        .await
+        .unwrap();
+    let inbox = cloud
+        .find_or_create_folder("Inbox", &root.id)
+        .await
+        .unwrap();
+    cloud
+        .move_file(
+            &existing_drive_id,
+            Some(&inbox.id),
+            &inbox.id,
+            Some("renamed_remote.png"),
+        )
+        .await
+        .unwrap();
+    for idx in 0..3u8 {
+        cloud
+            .upload_data(
+                &test_png_bytes([200, 40 + idx * 30, 60, 255]),
+                &format!("remote_new_{idx}.png"),
+                "image/png",
+                &inbox.id,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    // 3. A SINGLE `sync_now()` must drain EVERY original op, EVERY reconcile op, AND EVERY
+    //    upload binding — leaving 0 unsynced items instead of stranding a tail in `sync_ops`.
+    let report = engine_a.sync_now().await.unwrap();
+    assert_eq!(report.discovered_remote_assets, 3);
+    assert_eq!(
+        engine_a.database().pending_op_count().unwrap(),
+        0,
+        "reconcile non-projecting ops must not truncate publishable tail or strand upload bindings"
+    );
+    assert_eq!(engine_a.sync_status().await.pending_op_count, 0);
+
+    for id in &local_ids {
+        let fetched = engine_a.fetch_asset(*id).unwrap().unwrap();
+        assert!(
+            fetched.drive_file_id.is_some(),
+            "every local asset must receive a bound drive_file_id"
+        );
+    }
+
+    // 4. A fresh second device syncing from the same cloud sees all 10 assets cleanly.
+    let dir_b = tempdir().unwrap();
+    let db_b = Arc::new(LibraryDatabase::open(&dir_b.path().join("Library.sqlite3")).unwrap());
+    let media_b = MediaPipeline::new(dir_b.path()).unwrap();
+    let engine_b = LiveCharkleEngine::new(
+        db_b,
+        media_b,
+        Arc::new(InMemorySecretVault::default()),
+        Arc::new(NoopOcrProvider),
+        Arc::new(BasicVolumeMountInspector),
+        Some(cloud.clone()),
+    );
+    engine_b.save_sync_config(cfg).unwrap();
+    engine_b.sync_now().await.unwrap();
+
+    let all_b = engine_b.fetch_assets(&FilterCriteria::default()).unwrap();
+    assert_eq!(all_b.len(), 10);
+    assert_eq!(engine_b.database().pending_op_count().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn follow_up_drain_uploads_concurrent_projecting_asset_recorded_mid_upload() {
+    use async_trait::async_trait;
+    use charkle_core::db::LibraryDatabase;
+    use charkle_core::error::CoreResult;
+    use charkle_core::media::MediaPipeline;
+    use charkle_core::models::core::FilterCriteria;
+    use charkle_core::models::sync::{DriveAccountInfo, DriveChangePage, RemoteDriveFile};
+    use charkle_core::sync::InMemoryDriveTransport;
+    use charkle_core::traits::{BasicVolumeMountInspector, InMemorySecretVault, NoopOcrProvider};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct MidUploadInjectingTransport {
+        inner: Arc<InMemoryDriveTransport>,
+        did_inject: AtomicBool,
+        engine_slot: Arc<Mutex<Option<Arc<LiveCharkleEngine>>>>,
+    }
+
+    #[async_trait]
+    impl DriveTransport for MidUploadInjectingTransport {
+        fn display_name(&self) -> &str {
+            self.inner.display_name()
+        }
+        fn supports_global_change_feed_fast_path(&self) -> bool {
+            self.inner.supports_global_change_feed_fast_path()
+        }
+        fn accepts_remote_id(&self, id: &str) -> bool {
+            self.inner.accepts_remote_id(id)
+        }
+        async fn account_info(&self) -> CoreResult<DriveAccountInfo> {
+            self.inner.account_info().await
+        }
+        async fn fetch_start_page_token(&self) -> CoreResult<String> {
+            self.inner.fetch_start_page_token().await
+        }
+        async fn list_changes(&self, page_token: &str) -> CoreResult<DriveChangePage> {
+            self.inner.list_changes(page_token).await
+        }
+        async fn find_or_create_folder(
+            &self,
+            name: &str,
+            parent_id: &str,
+        ) -> CoreResult<RemoteDriveFile> {
+            self.inner.find_or_create_folder(name, parent_id).await
+        }
+        async fn list_files(&self, folder_id: &str) -> CoreResult<Vec<RemoteDriveFile>> {
+            self.inner.list_files(folder_id).await
+        }
+        async fn download_data(&self, file_id: &str) -> CoreResult<Vec<u8>> {
+            self.inner.download_data(file_id).await
+        }
+        async fn download_file(&self, file_id: &str, destination: &Path) -> CoreResult<()> {
+            self.inner.download_file(file_id, destination).await
+        }
+        async fn upload_data(
+            &self,
+            data: &[u8],
+            name: &str,
+            mime_type: &str,
+            parent_id: &str,
+            existing_file_id: Option<&str>,
+        ) -> CoreResult<RemoteDriveFile> {
+            self.inner
+                .upload_data(data, name, mime_type, parent_id, existing_file_id)
+                .await
+        }
+        async fn upload_file(
+            &self,
+            local_path: &Path,
+            name: &str,
+            mime_type: &str,
+            parent_id: &str,
+            existing_file_id: Option<&str>,
+        ) -> CoreResult<RemoteDriveFile> {
+            let uploaded = self
+                .inner
+                .upload_file(local_path, name, mime_type, parent_id, existing_file_id)
+                .await?;
+            // Simulate a user importing a new projecting image while pass 0 is mid-upload.
+            if !self.did_inject.swap(true, Ordering::SeqCst) {
+                let eng = self.engine_slot.lock().unwrap().clone();
+                if let Some(engine) = eng {
+                    engine
+                        .ingest(
+                            vec![CaptureInput::ImageData {
+                                data: test_png_bytes([12, 220, 90, 255]),
+                                suggested_name: "concurrent_mid_upload.png".to_string(),
+                                source_url: None,
+                            }],
+                            None,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            Ok(uploaded)
+        }
+        async fn move_file(
+            &self,
+            file_id: &str,
+            from_parent_id: Option<&str>,
+            to_parent_id: &str,
+            new_name: Option<&str>,
+        ) -> CoreResult<RemoteDriveFile> {
+            self.inner
+                .move_file(file_id, from_parent_id, to_parent_id, new_name)
+                .await
+        }
+        async fn trash_file(&self, file_id: &str) -> CoreResult<()> {
+            self.inner.trash_file(file_id).await
+        }
+    }
+
+    let cloud = Arc::new(InMemoryDriveTransport::new("drain@example.invalid", 100));
+    let engine_slot: Arc<Mutex<Option<Arc<LiveCharkleEngine>>>> = Arc::new(Mutex::new(None));
+    let transport = Arc::new(MidUploadInjectingTransport {
+        inner: Arc::clone(&cloud),
+        did_inject: AtomicBool::new(false),
+        engine_slot: Arc::clone(&engine_slot),
+    });
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(LibraryDatabase::open(&dir.path().join("Library.sqlite3")).unwrap());
+    let media = MediaPipeline::new(dir.path()).unwrap();
+    let engine = Arc::new(LiveCharkleEngine::new(
+        db,
+        media,
+        Arc::new(InMemorySecretVault::default()),
+        Arc::new(NoopOcrProvider),
+        Arc::new(BasicVolumeMountInspector),
+        Some(transport),
+    ));
+    *engine_slot.lock().unwrap() = Some(Arc::clone(&engine));
+
+    engine
+        .save_sync_config(DriveSyncConfig {
+            mode: DriveTransportMode::DirectApiWithGDirect,
+            root_folder_name: "Charkle".to_string(),
+            auto_sync_interval_seconds: 120,
+            ..DriveSyncConfig::default()
+        })
+        .unwrap();
+
+    engine
+        .ingest(
+            vec![CaptureInput::ImageData {
+                data: test_png_bytes([90, 40, 200, 255]),
+                suggested_name: "initial_before_sync.png".to_string(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // A single `sync_now()` must run the follow-up drain pass so the concurrently ingested
+    // asset is also uploaded and `pending_op_count` converges cleanly to 0.
+    engine.sync_now().await.unwrap();
+    assert_eq!(engine.database().pending_op_count().unwrap(), 0);
+    let assets = engine.fetch_assets(&FilterCriteria::default()).unwrap();
+    assert_eq!(assets.len(), 2);
+    assert!(
+        assets.iter().all(|a| a.drive_file_id.is_some()),
+        "both initial and concurrently ingested assets must be physically uploaded and bound"
+    );
+
+    // Break reference cycle in test wrapper before drop
+    *engine_slot.lock().unwrap() = None;
+}
+
+#[tokio::test]
+async fn auto_sync_scheduler_drains_pending_ops_and_quiet_errors_preserve_idle_phase() {
+    use async_trait::async_trait;
+    use charkle_core::db::LibraryDatabase;
+    use charkle_core::error::{CoreError, CoreResult};
+    use charkle_core::media::MediaPipeline;
+    use charkle_core::models::sync::{
+        DriveAccountInfo, DriveChangePage, RemoteDriveFile, SyncPhase,
+    };
+    use charkle_core::sync::InMemoryDriveTransport;
+    use charkle_core::traits::{BasicVolumeMountInspector, InMemorySecretVault, NoopOcrProvider};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    // 1. Periodic scheduler drains newly ingested ops automatically and stops when set to 0.
+    let cloud = Arc::new(InMemoryDriveTransport::new("auto@example.invalid", 100));
+    let dir = tempdir().unwrap();
+    let db = Arc::new(LibraryDatabase::open(&dir.path().join("Library.sqlite3")).unwrap());
+    let media = MediaPipeline::new(dir.path()).unwrap();
+    let engine = Arc::new(LiveCharkleEngine::new(
+        db,
+        media,
+        Arc::new(InMemorySecretVault::default()),
+        Arc::new(NoopOcrProvider),
+        Arc::new(BasicVolumeMountInspector),
+        Some(cloud),
+    ));
+
+    engine
+        .save_sync_config(DriveSyncConfig {
+            mode: DriveTransportMode::DirectApiWithGDirect,
+            root_folder_name: "Charkle".to_string(),
+            auto_sync_interval_seconds: 1,
+            ..DriveSyncConfig::default()
+        })
+        .unwrap();
+    engine.refresh_auto_sync();
+
+    let first = engine
+        .ingest(
+            vec![CaptureInput::ImageData {
+                data: test_png_bytes([30, 140, 220, 255]),
+                suggested_name: "auto_synced.png".to_string(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(engine.database().pending_op_count().unwrap(), 1);
+
+    let mut drained = false;
+    for _ in 0..40 {
+        if engine.database().pending_op_count().unwrap() == 0 {
+            drained = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        drained,
+        "background auto-sync scheduler must automatically drain pending ops"
+    );
+    assert!(engine
+        .fetch_asset(first.id)
+        .unwrap()
+        .unwrap()
+        .drive_file_id
+        .is_some());
+
+    // Disable auto-sync (interval = 0) -> scheduler must stop cleanly and not sync new ops.
+    engine
+        .save_sync_config(DriveSyncConfig {
+            mode: DriveTransportMode::DirectApiWithGDirect,
+            root_folder_name: "Charkle".to_string(),
+            auto_sync_interval_seconds: 0,
+            ..DriveSyncConfig::default()
+        })
+        .unwrap();
+    engine.refresh_auto_sync();
+
+    engine
+        .ingest(
+            vec![CaptureInput::ImageData {
+                data: test_png_bytes([180, 30, 90, 255]),
+                suggested_name: "manual_only.png".to_string(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    assert_eq!(
+        engine.database().pending_op_count().unwrap(),
+        1,
+        "manual-only interval (0) must not trigger background auto-sync"
+    );
+    assert!(
+        engine.sync_quietly_if_ready(true).await.unwrap().is_none(),
+        "sync_quietly_if_ready(true) must skip when auto_sync_interval_seconds == 0"
+    );
+
+    // 2. Transient background failure in `sync_quietly_if_ready` must stay quiet (Idle, no red Error).
+    struct OfflineTransport;
+
+    #[async_trait]
+    impl DriveTransport for OfflineTransport {
+        fn display_name(&self) -> &str {
+            "Offline"
+        }
+        async fn account_info(&self) -> CoreResult<DriveAccountInfo> {
+            Err(CoreError::Http {
+                status_code: 503,
+                message: "simulated offline".to_string(),
+            })
+        }
+        async fn find_or_create_folder(
+            &self,
+            _name: &str,
+            _parent_id: &str,
+        ) -> CoreResult<RemoteDriveFile> {
+            Err(CoreError::Http {
+                status_code: 503,
+                message: "simulated offline".to_string(),
+            })
+        }
+        async fn list_files(&self, _folder_id: &str) -> CoreResult<Vec<RemoteDriveFile>> {
+            Err(CoreError::Http {
+                status_code: 503,
+                message: "simulated offline".to_string(),
+            })
+        }
+        async fn download_data(&self, _file_id: &str) -> CoreResult<Vec<u8>> {
+            Err(CoreError::Http {
+                status_code: 503,
+                message: "simulated offline".to_string(),
+            })
+        }
+        async fn download_file(&self, _file_id: &str, _destination: &Path) -> CoreResult<()> {
+            Err(CoreError::Http {
+                status_code: 503,
+                message: "simulated offline".to_string(),
+            })
+        }
+        async fn upload_data(
+            &self,
+            _data: &[u8],
+            _name: &str,
+            _mime_type: &str,
+            _parent_id: &str,
+            _existing_file_id: Option<&str>,
+        ) -> CoreResult<RemoteDriveFile> {
+            Err(CoreError::Http {
+                status_code: 503,
+                message: "simulated offline".to_string(),
+            })
+        }
+        async fn upload_file(
+            &self,
+            _local_path: &Path,
+            _name: &str,
+            _mime_type: &str,
+            _parent_id: &str,
+            _existing_file_id: Option<&str>,
+        ) -> CoreResult<RemoteDriveFile> {
+            Err(CoreError::Http {
+                status_code: 503,
+                message: "simulated offline".to_string(),
+            })
+        }
+        async fn move_file(
+            &self,
+            _file_id: &str,
+            _from_parent_id: Option<&str>,
+            _to_parent_id: &str,
+            _new_name: Option<&str>,
+        ) -> CoreResult<RemoteDriveFile> {
+            Err(CoreError::Http {
+                status_code: 503,
+                message: "simulated offline".to_string(),
+            })
+        }
+        async fn trash_file(&self, _file_id: &str) -> CoreResult<()> {
+            Err(CoreError::Http {
+                status_code: 503,
+                message: "simulated offline".to_string(),
+            })
+        }
+        async fn fetch_start_page_token(&self) -> CoreResult<String> {
+            Err(CoreError::Http {
+                status_code: 503,
+                message: "simulated offline".to_string(),
+            })
+        }
+        async fn list_changes(&self, _page_token: &str) -> CoreResult<DriveChangePage> {
+            Err(CoreError::Http {
+                status_code: 503,
+                message: "simulated offline".to_string(),
+            })
+        }
+    }
+
+    let off_dir = tempdir().unwrap();
+    let off_db = Arc::new(LibraryDatabase::open(&off_dir.path().join("Library.sqlite3")).unwrap());
+    let off_media = MediaPipeline::new(off_dir.path()).unwrap();
+    let off_engine = LiveCharkleEngine::new(
+        off_db,
+        off_media,
+        Arc::new(InMemorySecretVault::default()),
+        Arc::new(NoopOcrProvider),
+        Arc::new(BasicVolumeMountInspector),
+        Some(Arc::new(OfflineTransport)),
+    );
+    off_engine
+        .save_sync_config(DriveSyncConfig {
+            mode: DriveTransportMode::DirectApiWithGDirect,
+            root_folder_name: "Charkle".to_string(),
+            auto_sync_interval_seconds: 120,
+            ..DriveSyncConfig::default()
+        })
+        .unwrap();
+
+    let quiet_res = off_engine.sync_quietly_if_ready(true).await.unwrap();
+    assert!(quiet_res.is_none());
+    let st = off_engine.sync_status().await;
+    assert_eq!(st.phase, SyncPhase::Idle);
+    assert!(st.last_error.is_none());
+}

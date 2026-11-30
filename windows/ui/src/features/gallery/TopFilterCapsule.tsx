@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Add16Regular,
   ArrowDownload16Regular,
+  ArrowReset20Regular,
   ArrowSort16Regular,
   ChevronDown12Regular,
   Dismiss16Regular,
@@ -56,6 +57,7 @@ const ASPECT_SHAPES: ReadonlyArray<{ value: AspectShape; label: string }> = [
 
 const SORT_OPTIONS: ReadonlyArray<SelectOption<SortOrder>> = [
   { value: 'newest', label: '最新导入' },
+  { value: 'custom', label: '自定义' },
   { value: 'oldest', label: '最早导入' },
   { value: 'nameAsc', label: '名称排序' },
   { value: 'ratingDesc', label: '评分优先' },
@@ -137,6 +139,13 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
   const setLayoutMode = useCoordinatorStore((s) => s.setLayoutMode);
   const cardScale = useCoordinatorStore((s) => s.cardScale);
   const setCardScale = useCoordinatorStore((s) => s.setCardScale);
+  const customCardFrameCount = useCoordinatorStore(
+    (s) => Object.keys(s.assetCardFrameOverrides).length,
+  );
+  const resetAllAssetCardFrameOverrides = useCoordinatorStore(
+    (s) => s.resetAllAssetCardFrameOverrides,
+  );
+  const pushToast = useCoordinatorStore((s) => s.pushToast);
   const filterOpen = useCoordinatorStore((s) => s.visualFilterBarOpen);
   const toggleFilterOpen = useCoordinatorStore((s) => s.toggleVisualFilterBar);
 
@@ -229,6 +238,23 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
       ? criteria.tags.filter((t) => t !== tag)
       : [...criteria.tags, tag];
     void setCriteria({ tags: next }, destination);
+  };
+
+  const handleResetAllCustomCardSizes = () => {
+    const snapshot = { ...useCoordinatorStore.getState().assetCardFrameOverrides };
+    const count = Object.keys(snapshot).length;
+    if (count === 0) return;
+    resetAllAssetCardFrameOverrides();
+    setViewMenuOpen(false);
+    pushToast({
+      message: `已恢复 ${count} 项卡片的默认大小`,
+      tone: 'info',
+      actionLabel: '撤销',
+      durationMs: 5500,
+      onAction: () => {
+        useCoordinatorStore.getState().restoreAssetCardFrameOverrides(snapshot);
+      },
+    });
   };
 
   const layoutModes: ReadonlyArray<{
@@ -517,6 +543,33 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
               </div>
             </>
           )}
+
+          <div className="h-px bg-[var(--win-stroke-divider)]" />
+          <button
+            type="button"
+            data-testid="view-reset-all-card-sizes"
+            disabled={customCardFrameCount === 0}
+            onClick={handleResetAllCustomCardSizes}
+            title={
+              customCardFrameCount > 0
+                ? `将已自定义大小的 ${customCardFrameCount} 张卡片全部恢复为默认大小`
+                : '当前没有自定义大小的卡片'
+            }
+            className="charkle-pressable w-full min-h-[32px] px-2 py-1.5 rounded-[var(--win-radius-control)] flex items-center justify-between gap-2 text-left text-[12.5px] leading-[18px] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+          >
+            <span className="inline-flex items-center gap-2 min-w-0">
+              <ArrowReset20Regular className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+              <span className="truncate">恢复所有卡片自定义大小</span>
+            </span>
+            {customCardFrameCount > 0 && (
+              <span
+                data-testid="view-custom-card-size-count"
+                className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[10.5px] font-semibold charkle-tabular shrink-0"
+              >
+                {customCardFrameCount}
+              </span>
+            )}
+          </button>
         </div>
       </Popover>
 

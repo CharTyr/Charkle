@@ -82,6 +82,13 @@ export interface QuickLookOriginRect {
   height: number;
 }
 
+export interface QuickLookVersionDiffRequest {
+  nonce: string;
+  mode: 'diff' | 'merge';
+  baseAssetId?: string | null;
+  targetAssetId?: string | null;
+}
+
 /** @deprecated Top Info/Similar tabs are unified into Inspector major categories. */
 export type InspectorTab = 'info' | 'similar';
 
@@ -302,6 +309,7 @@ export interface CoordinatorState {
   lastSelectedAssetId: string | null;
   quickLookAssetId: string | null;
   quickLookOriginRect: QuickLookOriginRect | null;
+  quickLookVersionDiffRequest: QuickLookVersionDiffRequest | null;
   quickLookPreviewPrefs: QuickLookPreviewPreferences;
   videoDownloadStoragePolicy: VideoDownloadStoragePolicy;
   pendingVideoClipSeek: VideoClipSeekRequest | null;
@@ -377,6 +385,8 @@ export interface CoordinatorState {
   commitAssetCardFrameOverride: (assetId: string, override?: AssetCardFrameOverride) => void;
   resetAssetCardFrameOverride: (assetId: string) => void;
   resetAllAssetCardFrameOverrides: () => void;
+  restoreAssetCardFrameOverrides: (overrides: AssetCardFrameOverridesMap) => void;
+  pruneAssetCardFrameOverrides: (removedIds: readonly string[]) => void;
   setGalleryLayoutMetrics: (metrics: GalleryLayoutMetrics) => void;
   setResizingAssetCardId: (assetId: string | null) => void;
   setDestination: (
@@ -391,6 +401,14 @@ export interface CoordinatorState {
   setSelection: (ids: string[], lastId?: string | null) => void;
   clearSelection: () => void;
   openQuickLook: (id: string, originRect?: QuickLookOriginRect | null) => void;
+  openQuickLookInDiff: (input: {
+    assetId: string;
+    baseAssetId?: string | null;
+    targetAssetId?: string | null;
+    mode?: 'diff' | 'merge';
+    originRect?: QuickLookOriginRect | null;
+  }) => void;
+  clearQuickLookVersionDiffRequest: () => void;
   closeQuickLook: () => void;
   setQuickLookGlobalMode: (mode: QuickLookPreviewMode) => void;
   setQuickLookFormatMode: (
@@ -457,6 +475,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
   lastSelectedAssetId: null,
   quickLookAssetId: null,
   quickLookOriginRect: null,
+  quickLookVersionDiffRequest: null,
   quickLookPreviewPrefs: loadQuickLookPreviewPreferences(),
   videoDownloadStoragePolicy: loadVideoDownloadStoragePolicy(),
   pendingVideoClipSeek: null,
@@ -972,6 +991,35 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
     persistCardFrameOverrides({});
   },
 
+  restoreAssetCardFrameOverrides(overrides) {
+    const next: AssetCardFrameOverridesMap = {};
+    for (const [assetId, value] of Object.entries(overrides)) {
+      if (!assetId.trim()) continue;
+      next[assetId] = {
+        colSpan: clampCardColSpan(value.colSpan),
+        heightUnits: clampCardHeightUnits(value.heightUnits),
+      };
+    }
+    set({ assetCardFrameOverrides: next });
+    persistCardFrameOverrides(next);
+  },
+
+  pruneAssetCardFrameOverrides(removedIds) {
+    if (removedIds.length === 0) return;
+    const current = get().assetCardFrameOverrides;
+    let changed = false;
+    const next: AssetCardFrameOverridesMap = { ...current };
+    for (const id of removedIds) {
+      if (id in next) {
+        delete next[id];
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    set({ assetCardFrameOverrides: next });
+    persistCardFrameOverrides(next);
+  },
+
   setGalleryLayoutMetrics(metrics) {
     const safeColumnCount = Math.max(1, Math.floor(metrics.columnCount));
     const safeColumnWidth = Math.max(80, Math.round(metrics.columnWidth));
@@ -1064,11 +1112,38 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
     set({
       quickLookAssetId: id,
       quickLookOriginRect: originRect,
+      quickLookVersionDiffRequest: null,
     });
   },
 
+  openQuickLookInDiff({ assetId, baseAssetId = null, targetAssetId = null, mode = 'diff', originRect = null }) {
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    const nonce = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    set({
+      quickLookAssetId: assetId,
+      quickLookOriginRect: originRect,
+      quickLookVersionDiffRequest: {
+        nonce,
+        mode,
+        baseAssetId,
+        targetAssetId,
+      },
+    });
+  },
+
+  clearQuickLookVersionDiffRequest() {
+    set({ quickLookVersionDiffRequest: null });
+  },
+
   closeQuickLook() {
-    set({ quickLookAssetId: null, quickLookOriginRect: null, pendingVideoClipSeek: null });
+    set({
+      quickLookAssetId: null,
+      quickLookOriginRect: null,
+      quickLookVersionDiffRequest: null,
+      pendingVideoClipSeek: null,
+    });
   },
 
   setQuickLookGlobalMode(mode) {

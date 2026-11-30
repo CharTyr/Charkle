@@ -58,6 +58,7 @@ import {
   MAX_INSPECTOR_WIDTH,
   MIN_INSPECTOR_WIDTH,
   clampInspectorWidth,
+  getVersionStackSiblingsFromPool,
   useCoordinatorStore,
   useLibraryStore,
   useMoodboardStore,
@@ -70,7 +71,6 @@ import {
   hasAssetPixelDimensions,
   hasExplicitQuickLookModePreference,
   hasPlayableBoundVideo,
-  isPdfDocument,
   isStreamableVideoUrl,
   mediaKindLabel,
   resolveQuickLookPreviewMode,
@@ -85,11 +85,10 @@ import {
 } from '../chrome/WindowCaptionControls';
 import { InspectorView } from '../inspector/InspectorView';
 import { AudioStudioViewer } from './AudioStudioViewer';
-import { DocumentMarkdownViewer } from './DocumentMarkdownViewer';
+import { DocumentVersionStudio } from './DocumentVersionStudio';
 import { GitHubRepoViewer } from './GitHubRepoViewer';
 import { ImageStageViewer } from './ImageStageViewer';
 import { Model3DViewer } from './Model3DViewer';
-import { PdfDocumentViewer } from './PdfDocumentViewer';
 import {
   QuickLookBoundLocalVideoView,
   QuickLookStreamingVideoView,
@@ -99,6 +98,7 @@ import {
 import { SocialPostViewer } from './SocialPostViewer';
 import { VideoClipAnnotationPanel } from './VideoClipAnnotationPanel';
 import { VideoDownloadModal } from '../video/VideoDownloadModal';
+import { VisualVersionCompare } from './VisualVersionCompare';
 
 function isTypingInsideQuickLook(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null;
@@ -388,6 +388,10 @@ export const QuickLookOverlay: React.FC = () => {
   const setResizingPane = useCoordinatorStore((s) => s.setResizingPane);
   const toggleInspector = useCoordinatorStore((s) => s.toggleInspector);
   const quickLookPreviewPrefs = useCoordinatorStore((s) => s.quickLookPreviewPrefs);
+  const quickLookVersionDiffRequest = useCoordinatorStore((s) => s.quickLookVersionDiffRequest);
+  const clearQuickLookVersionDiffRequest = useCoordinatorStore(
+    (s) => s.clearQuickLookVersionDiffRequest,
+  );
   const openMoodboardGenerator = useCoordinatorStore((s) => s.openMoodboardGenerator);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
 
@@ -407,6 +411,7 @@ export const QuickLookOverlay: React.FC = () => {
 
   const assets = useLibraryStore((s) => s.assets);
   const allAssets = useLibraryStore((s) => s.allAssets);
+  const versionStacksByGroupId = useLibraryStore((s) => s.versionStacksByGroupId);
   const mediaRevision = useLibraryStore((s) => s.mediaRevision);
   const thumbnailRevisions = useLibraryStore((s) => s.thumbnailRevisions);
   const bootstrapped = useLibraryStore((s) => s.bootstrapped);
@@ -444,6 +449,11 @@ export const QuickLookOverlay: React.FC = () => {
     attachment: SocialMediaAttachment;
     index: number;
   } | null>(null);
+  const [visualComparePair, setVisualComparePair] = useState<{
+    groupKey: string;
+    baseId: string;
+    targetId: string;
+  } | null>(null);
 
   const titlebarRef = useRef<HTMLElement | null>(null);
   const boardBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -463,6 +473,19 @@ export const QuickLookOverlay: React.FC = () => {
     if (activeIndex >= 0) return assets[activeIndex];
     return allAssets.find((a) => a.id === quickLookAssetId) ?? null;
   }, [quickLookAssetId, activeIndex, assets, allAssets]);
+
+  const activeVersionSiblings = useMemo(() => {
+    if (!asset) return [];
+    const gid = asset.richMetadata?.versionStack?.groupID;
+    if (gid && versionStacksByGroupId[gid]?.length) {
+      return versionStacksByGroupId[gid];
+    }
+    const pool = allAssets.length > 0 ? allAssets : assets;
+    const resolved = getVersionStackSiblingsFromPool(pool, asset.id);
+    return resolved.length > 0 ? resolved : [asset];
+  }, [asset, versionStacksByGroupId, allAssets, assets]);
+
+  const activeVersionGroupKey = asset?.richMetadata?.versionStack?.groupID ?? asset?.id ?? '';
 
   if (asset) {
     lastActiveAssetRef.current = asset;
@@ -505,8 +528,16 @@ export const QuickLookOverlay: React.FC = () => {
 
   const isSwatchAsset = Boolean(asset && asset.fileName.toLowerCase().endsWith('.swatch'));
   const isTallStrip = asset ? isLongStripImage(asset) : false;
+  const isVisualComparing = Boolean(
+    visualComparePair &&
+      asset &&
+      asset.mediaKind !== 'document' &&
+      activeVersionSiblings.length >= 2 &&
+      visualComparePair.groupKey === activeVersionGroupKey,
+  );
   const supportsVisualTransform = Boolean(
     asset &&
+      !isVisualComparing &&
       !isSwatchAsset &&
       !asset.richMetadata?.githubRepo &&
       !asset.richMetadata?.socialPost &&
@@ -547,6 +578,7 @@ export const QuickLookOverlay: React.FC = () => {
       setWebBoundVideoEl(null);
       setIsCapturingCoverFrame(false);
       setWebPlayerRemountNonce(0);
+      setVisualComparePair(null);
       const prev = previousFocusRef.current;
       previousFocusRef.current = null;
       if (prev && prev.isConnected) {
@@ -576,8 +608,39 @@ export const QuickLookOverlay: React.FC = () => {
     setWebVideoDownloadTarget(null);
     setDownloadingWebVideo(false);
     setReleasingWebLocalVideo(false);
+    setVisualComparePair((prev) =>
+      prev && prev.groupKey === activeVersionGroupKey ? prev : null,
+    );
     void markAssetOpened(asset.id);
-  }, [asset?.id, markAssetOpened]);
+  }, [asset?.id, activeVersionGroupKey, markAssetOpened]);
+
+  // Consume "对比差异" requests for non-document visual stacks (Side-by-Side & Split Curtain Wipe)
+  useEffect(() => {
+    if (!quickLookVersionDiffRequest || !asset) return;
+    if (asset.mediaKind === 'document') return;
+    if (activeVersionSiblings.length < 2) {
+      clearQuickLookVersionDiffRequest();
+      return;
+    }
+    const baseId =
+      quickLookVersionDiffRequest.baseAssetId ??
+      activeVersionSiblings[activeVersionSiblings.length - 2]!.id;
+    const targetId =
+      quickLookVersionDiffRequest.targetAssetId ??
+      activeVersionSiblings[activeVersionSiblings.length - 1]!.id;
+    setVisualComparePair({
+      groupKey: activeVersionGroupKey,
+      baseId,
+      targetId,
+    });
+    clearQuickLookVersionDiffRequest();
+  }, [
+    quickLookVersionDiffRequest,
+    asset,
+    activeVersionSiblings,
+    activeVersionGroupKey,
+    clearQuickLookVersionDiffRequest,
+  ]);
 
   const rotateBy = (screenDelta: number) => {
     if (!supportsVisualTransform) return;
@@ -689,6 +752,10 @@ export const QuickLookOverlay: React.FC = () => {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
+        if (e.key === 'Escape' && isVisualComparing) {
+          setVisualComparePair(null);
+          return;
+        }
         closeQuickLook();
         return;
       }
@@ -773,6 +840,7 @@ export const QuickLookOverlay: React.FC = () => {
   }, [
     quickLookAssetId,
     confirmDeleteOpen,
+    isVisualComparing,
     activeIndex,
     assets,
     supportsVisualTransform,
@@ -1373,11 +1441,26 @@ export const QuickLookOverlay: React.FC = () => {
           onClick={(e) => e.stopPropagation()}
           className="w-full h-full flex items-center justify-center"
         >
-          {isPdfDocument(active) ? (
-            <PdfDocumentViewer asset={active} />
-          ) : (
-            <DocumentMarkdownViewer key={active.id} asset={active} previewMode={previewMode} />
-          )}
+          <DocumentVersionStudio
+            key={active.richMetadata?.versionStack?.groupID ?? active.id}
+            asset={active}
+            previewMode={previewMode}
+          />
+        </div>
+      );
+    }
+    if (isVisualComparing && visualComparePair) {
+      return (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="w-full h-full flex items-center justify-center"
+        >
+          <VisualVersionCompare
+            siblings={activeVersionSiblings}
+            initialBaseId={visualComparePair.baseId}
+            initialTargetId={visualComparePair.targetId}
+            onExitCompare={() => setVisualComparePair(null)}
+          />
         </div>
       );
     }
@@ -1521,6 +1604,18 @@ export const QuickLookOverlay: React.FC = () => {
                 >
                   {asset.title}
                 </h2>
+                {activeVersionSiblings.length >= 2 && (
+                  <span
+                    data-testid="quicklook-titlebar-version-badge"
+                    data-tauri-drag-region
+                    className="px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] text-[10.5px] font-semibold charkle-tabular shrink-0 leading-none"
+                  >
+                    v
+                    {asset.richMetadata?.versionStack?.versionNumber ??
+                      (activeVersionSiblings.findIndex((s) => s.id === asset.id) + 1 || 1)}
+                    /{activeVersionSiblings.length}
+                  </span>
+                )}
                 <span
                   data-tauri-drag-region
                   className="text-[11.5px] charkle-mono text-[var(--text-tertiary)] charkle-tabular shrink-0 max-w-[280px] truncate"

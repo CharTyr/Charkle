@@ -8,6 +8,7 @@ pub mod agent;
 pub mod bridge;
 pub mod db;
 pub mod engine;
+pub mod engine_documents;
 pub mod export;
 pub mod intelligence;
 pub mod media;

@@ -32,7 +32,8 @@ use charkle_platform_win::shelf_win::{
 };
 use charkle_platform_win::wake::start_library_wake_listener;
 use charkle_platform_win::{
-    WinCredentialVault, WinRtOcrProvider, WinShellThumbnailProvider, WinVolumeMountInspector,
+    Win32IFilterDocumentProvider, WinCredentialVault, WinRtOcrProvider, WinShellThumbnailProvider,
+    WinVolumeMountInspector,
 };
 use tauri::{Emitter, Manager};
 use tauri_plugin_autostart::MacosLauncher;
@@ -200,7 +201,8 @@ pub fn run() {
             let web_snapshotter = Arc::new(TauriWebViewSnapshotter::new(app.handle().clone()));
             let media = MediaPipeline::with_shell_thumbnail_provider(&data_dir, shell_thumbs)
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?
-                .with_web_snapshotter(web_snapshotter);
+                .with_web_snapshotter(web_snapshotter)
+                .with_legacy_document_provider(Arc::new(Win32IFilterDocumentProvider::new()));
             let vault = Arc::new(WinCredentialVault::new());
             let ocr = Arc::new(WinRtOcrProvider::new());
             let mount_inspector = Arc::new(WinVolumeMountInspector::new());
@@ -364,6 +366,9 @@ pub fn run() {
             ));
             let pinterest_board_import_cancel = Arc::new(AtomicBool::new(false));
 
+            let engine_for_auto_sync = Arc::clone(&engine);
+            let minimal_mode_for_sync = Arc::clone(&shelf_minimal_mode);
+
             app.manage(AppState {
                 engine: Arc::clone(&engine),
                 extension_bridge,
@@ -397,6 +402,17 @@ pub fn run() {
             });
 
             events::spawn_event_bridge(app.handle().clone(), Arc::clone(&engine));
+
+            // Start periodic background auto-sync loop (inside Tauri's Tokio runtime) and
+            // run a non-intrusive 2.5s post-launch quiet sync matching macOS startup behavior.
+            tauri::async_runtime::spawn(async move {
+                engine_for_auto_sync.refresh_auto_sync();
+                tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                if minimal_mode_for_sync.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let _ = engine_for_auto_sync.sync_quietly_if_ready(true).await;
+            });
 
             if let Some(main_win) = app.get_webview_window("main") {
                 configure_main_window(app.handle(), &main_win);
@@ -492,6 +508,7 @@ pub fn run() {
             commands::sync::save_sync_config,
             commands::sync::sync_status,
             commands::sync::sync_now,
+            commands::sync::sync_quietly_if_ready,
             commands::sync::get_sync_auth_state,
             commands::sync::save_google_oauth_client,
             commands::sync::import_google_oauth_secret_file,
@@ -555,6 +572,12 @@ pub fn run() {
             commands::assets::capture_webview_region_jpeg,
             commands::assets::upsert_video_clip_annotation,
             commands::assets::delete_video_clip_annotation,
+            // Document Studio, Version Stack Management, Multi-Modal Diff & Scheme B 2-Way Merge
+            commands::documents::detect_version_stack_candidate,
+            commands::documents::manage_version_stack,
+            commands::documents::read_structured_document,
+            commands::documents::compare_document_versions,
+            commands::documents::synthesize_document_version,
             // M5 Hybrid Cloud AI, TypeSafe Jev, External Agent, Migration & Diagnostics
             commands::settings::get_ai_provider_state,
             commands::settings::save_ai_provider_config,
@@ -636,6 +659,7 @@ pub fn run() {
             }
             tauri::RunEvent::Exit => {
                 if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.engine.stop_auto_sync();
                     state.pinterest.destroy_all_windows();
                     state.video_auth.destroy_all_windows();
                     let bridge = Arc::clone(&state.extension_bridge);

@@ -9,6 +9,7 @@ export type DragDropTarget =
   | { kind: 'moodboardCanvas'; clientX: number; clientY: number }
   | { kind: 'inspectorCard'; cardId: string }
   | { kind: 'editorialNode'; nodeId: string; orderIndex: number }
+  | { kind: 'assetReorder'; assetId: string; zone: 'before' | 'after'; label?: string }
   | { kind: 'gallery' }
   | { kind: 'shelf' }
   | null;
@@ -19,6 +20,7 @@ export type ActivePointerDrag =
       assetIds: string[];
       previewAssetId: string;
       title: string;
+      sourceIndex?: number;
     }
   | {
       kind: 'folder';

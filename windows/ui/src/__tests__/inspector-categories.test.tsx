@@ -390,6 +390,7 @@ describe('Windows Inspector Unified Collapsible Major Categories & Persistence',
 
       const mockHeights: Record<InspectorGroupId, number> = {
         overview: 240,
+        versionHistory: 100,
         colorsAndTags: 180,
         sourceMedia: 120,
         notesAndText: 36,
@@ -593,6 +594,7 @@ describe('Windows Inspector Unified Collapsible Major Categories & Persistence',
 
       const mockHeights: Record<InspectorGroupId, number> = {
         overview: 220,
+        versionHistory: 100,
         colorsAndTags: 160,
         sourceMedia: 100,
         notesAndText: 36,

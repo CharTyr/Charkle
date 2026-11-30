@@ -43,6 +43,7 @@ export type AspectShape = 'landscape' | 'portrait' | 'square' | 'ultrawide';
 
 export type SortOrder =
   | 'newest'
+  | 'custom'
   | 'oldest'
   | 'nameAsc'
   | 'ratingDesc'
@@ -558,6 +559,422 @@ export interface VideoClipAnnotationDraftInput {
   removeThumbnail?: boolean;
 }
 
+export type DocumentFormatFamily =
+  | 'docx'
+  | 'xlsx'
+  | 'pptx'
+  | 'pdf'
+  | 'markdown'
+  | 'plainText'
+  | 'legacyOffice'
+  | 'epub'
+  | 'ofd'
+  | 'other'
+  | (string & {});
+
+export interface AssetVersionStackMetadata {
+  groupID: string;
+  versionNumber: number;
+  parentAssetID?: string | null;
+  versionLabel?: string | null;
+  editorName?: string | null;
+  changeNote?: string | null;
+  isPinnedPrimary: boolean;
+}
+
+export interface DocumentDiffSummary {
+  comparedToAssetID: string;
+  addedBlocks: number;
+  removedBlocks: number;
+  modifiedBlocks: number;
+  movedBlocks: number;
+  highRiskNumberChanges: number;
+  highRiskDateChanges: number;
+  minimapBuckets: number[];
+}
+
+export interface DocumentRichMetadata {
+  formatFamily: DocumentFormatFamily;
+  wordCount: number;
+  pageCount: number;
+  sheetNames: string[];
+  hasNativeRevisions: boolean;
+  hasTextLayer: boolean;
+  diffSummary?: DocumentDiffSummary | null;
+}
+
+export type DocumentBlockKind =
+  | 'heading'
+  | 'paragraph'
+  | 'listItem'
+  | 'table'
+  | 'codeBlock'
+  | 'quote'
+  | 'slide'
+  | 'pageBreak';
+
+export interface DocumentTrackRevisionSpan {
+  id: string;
+  kind: 'inserted' | 'deleted';
+  text: string;
+  author?: string | null;
+  dateText?: string | null;
+}
+
+export interface DocumentBlock {
+  id: string;
+  index: number;
+  kind: DocumentBlockKind;
+  headingLevel?: number | null;
+  sectionTitle?: string | null;
+  text: string;
+  tableRows: string[][];
+  pageNumber?: number | null;
+  nativeRevisions: DocumentTrackRevisionSpan[];
+  commentIDs: string[];
+  isProtectedComplex: boolean;
+  protectionReason?: string | null;
+  xmlParagraphIndex?: number | null;
+}
+
+export interface SpreadsheetRow {
+  id: string;
+  rowNumber: number;
+  values: string[];
+  formulasByCol: Record<number, string>;
+}
+
+export interface SpreadsheetSheet {
+  name: string;
+  sheetIndex: number;
+  headers: string[];
+  rows: SpreadsheetRow[];
+  columnCount: number;
+  suggestedPrimaryKeyCol?: number | null;
+}
+
+export interface DocumentComment {
+  id: string;
+  author: string;
+  dateText?: string | null;
+  text: string;
+  anchorBlockIndex?: number | null;
+  anchorExcerpt?: string | null;
+}
+
+export interface StructuredDocumentPayload {
+  assetID: string;
+  formatFamily: DocumentFormatFamily;
+  title: string;
+  authorOrEditor?: string | null;
+  wordCount: number;
+  pageCount: number;
+  hasTextLayer: boolean;
+  hasNativeRevisions: boolean;
+  isRedHeaderStyle: boolean;
+  blocks: DocumentBlock[];
+  sheets: SpreadsheetSheet[];
+  comments: DocumentComment[];
+  plainText: string;
+}
+
+export type VersionStackMatchReason = 'exactStem' | 'contentSimHash' | 'stemAndSimHash';
+
+export interface VersionStackCandidate {
+  targetGroupID: string;
+  targetAssetID: string;
+  targetTitle: string;
+  targetFolderID?: string | null;
+  nextVersionNumber: number;
+  suggestedEditorName?: string | null;
+  suggestedVersionLabel?: string | null;
+  normalizedStem: string;
+  similarityScore: number;
+  matchReason: VersionStackMatchReason;
+  existingStackExists: boolean;
+}
+
+export type VersionStackAction = 'join' | 'create' | 'setPrimary' | 'unstack' | 'updateMeta';
+
+export interface VersionStackMutation {
+  action: VersionStackAction;
+  assetIDs: string[];
+  targetAssetOrGroupID?: string | null;
+  primaryAssetID?: string | null;
+  editorName?: string | null;
+  changeNote?: string | null;
+  versionLabel?: string | null;
+  pinAsPrimary?: boolean;
+  adoptTargetFolder?: boolean;
+}
+
+export type DocumentDiffRiskFlag =
+  | 'numberOrCurrency'
+  | 'dateOrDeadline'
+  | 'tableMutation'
+  | 'nativeRevisionOrComment';
+
+export type DocumentDiffChangeKind = 'unchanged' | 'added' | 'removed' | 'modified' | 'moved';
+
+export interface DocumentInlineDiffToken {
+  id: string;
+  kind: 'equal' | 'inserted' | 'deleted';
+  text: string;
+  isHighRiskNumber: boolean;
+  isHighRiskDate: boolean;
+}
+
+export interface DocumentHighRiskValuePair {
+  id: string;
+  flag: DocumentDiffRiskFlag;
+  oldValue?: string | null;
+  newValue?: string | null;
+}
+
+export interface DocumentTableCellDiff {
+  id: string;
+  rowIndex: number;
+  colIndex: number;
+  rowKey?: string | null;
+  columnHeader?: string | null;
+  changeKind: DocumentDiffChangeKind;
+  oldValue?: string | null;
+  newValue?: string | null;
+  oldFormula?: string | null;
+  newFormula?: string | null;
+  riskFlags: DocumentDiffRiskFlag[];
+}
+
+export interface DocumentDiffHunk {
+  id: string;
+  hunkIndex: number;
+  changeKind: DocumentDiffChangeKind;
+  blockKind: DocumentBlockKind;
+  sectionTitle?: string | null;
+  baseBlockIndex?: number | null;
+  targetBlockIndex?: number | null;
+  movedFromIndex?: number | null;
+  movedToIndex?: number | null;
+  pageNumber?: number | null;
+  baseText?: string | null;
+  targetText?: string | null;
+  baseTableRows: string[][];
+  targetTableRows: string[][];
+  inlineTokens: DocumentInlineDiffToken[];
+  tableCellDiffs: DocumentTableCellDiff[];
+  highRiskPairs: DocumentHighRiskValuePair[];
+  riskFlags: DocumentDiffRiskFlag[];
+  isProtectedComplex: boolean;
+  protectionReason?: string | null;
+  baseXMLParagraphIndex?: number | null;
+  targetXMLParagraphIndex?: number | null;
+}
+
+export interface SpreadsheetRowDiff {
+  id: string;
+  changeKind: DocumentDiffChangeKind;
+  primaryKeyValue: string;
+  baseRowNumber?: number | null;
+  targetRowNumber?: number | null;
+  baseValues: string[];
+  targetValues: string[];
+  cellDiffs: DocumentTableCellDiff[];
+  riskFlags: DocumentDiffRiskFlag[];
+}
+
+export interface SpreadsheetSheetDiff {
+  sheetName: string;
+  changeKind: DocumentDiffChangeKind;
+  headers: string[];
+  primaryKeyCol?: number | null;
+  primaryKeyHeader?: string | null;
+  candidatePrimaryKeyCols: number[];
+  addedRowCount: number;
+  removedRowCount: number;
+  modifiedRowCount: number;
+  highRiskCellCount: number;
+  rowDiffs: SpreadsheetRowDiff[];
+}
+
+export interface DocumentCommentDiff {
+  id: string;
+  changeKind: DocumentDiffChangeKind;
+  comment: DocumentComment;
+}
+
+export type DocumentMergeChoice = 'keepBase' | 'acceptTarget' | 'customText';
+
+export interface DocumentMergeDecision {
+  hunkID: string;
+  choice: DocumentMergeChoice;
+  customText?: string | null;
+}
+
+export interface DocumentComparisonReport {
+  baseAssetID: string;
+  targetAssetID: string;
+  baseTitle: string;
+  targetTitle: string;
+  formatFamily: DocumentFormatFamily;
+  summary: DocumentDiffSummary;
+  hunks: DocumentDiffHunk[];
+  sheetDiffs: SpreadsheetSheetDiff[];
+  commentDiffs: DocumentCommentDiff[];
+  usedOCR: boolean;
+  supportsVisualPageOverlay: boolean;
+  canSynthesizeTwoWay: boolean;
+  synthesisUnavailableReason?: string | null;
+}
+
+export interface SynthesizeDocumentResult {
+  createdAsset: AssetRecord;
+  updatedStackAssets: AssetRecord[];
+}
+
+const BOILERPLATE_VERSION_STRINGS = new Set([
+  '基于差异审阅合成',
+  '本机',
+  '初稿',
+  '修订版',
+]);
+
+const LEADING_VERSION_PREFIX_RE =
+  /^(?:v|ver|version)\s*\d+(?:\.\d+)?(?![A-Za-z0-9])[\s·•:：\-—_]*/i;
+
+export function strippingRedundantVersionPrefix(raw: string): string {
+  let current = raw.trim();
+  for (let i = 0; i < 4; i += 1) {
+    if (!current) break;
+    const next = current.replace(LEADING_VERSION_PREFIX_RE, '').trim();
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+export function cleanVersionTimelineNote(
+  changeNote?: string | null,
+  versionLabel?: string | null,
+): string | null {
+  for (const rawCandidate of [changeNote, versionLabel]) {
+    if (!rawCandidate) continue;
+    let cleaned = strippingRedundantVersionPrefix(rawCandidate).trim();
+    if (
+      (cleaned.startsWith('(') && cleaned.endsWith(')')) ||
+      (cleaned.startsWith('（') && cleaned.endsWith('）'))
+    ) {
+      cleaned = cleaned.slice(1, -1).trim();
+    }
+    if (!cleaned || cleaned.includes('净版') || BOILERPLATE_VERSION_STRINGS.has(cleaned)) {
+      continue;
+    }
+    return cleaned;
+  }
+  return null;
+}
+
+export function cleanVersionEditorName(
+  rawEditor?: string | null,
+  alreadyShownNote?: string | null,
+): string | null {
+  if (!rawEditor) return null;
+  const trimmed = rawEditor.trim();
+  if (!trimmed || trimmed.includes('净版') || BOILERPLATE_VERSION_STRINGS.has(trimmed)) {
+    return null;
+  }
+  if (alreadyShownNote && trimmed.toLowerCase() === alreadyShownNote.toLowerCase()) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function sortedVersionStack(siblings: readonly AssetRecord[]): AssetRecord[] {
+  return [...siblings].sort((lhs, rhs) => {
+    const lv = lhs.richMetadata?.versionStack?.versionNumber ?? 1;
+    const rv = rhs.richMetadata?.versionStack?.versionNumber ?? 1;
+    if (lv !== rv) return lv - rv;
+    const lc = wireDateToMs(lhs.createdAt);
+    const rc = wireDateToMs(rhs.createdAt);
+    if (lc !== rc) return lc - rc;
+    return lhs.id.localeCompare(rhs.id);
+  });
+}
+
+export function resolvePrimaryVersionAsset(siblings: readonly AssetRecord[]): AssetRecord | null {
+  if (siblings.length === 0) return null;
+  const ordered = sortedVersionStack(siblings);
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    if (ordered[i]?.richMetadata?.versionStack?.isPinnedPrimary) {
+      return ordered[i]!;
+    }
+  }
+  return ordered[ordered.length - 1] ?? null;
+}
+
+export function newerThanPrimaryCount(siblings: readonly AssetRecord[]): number {
+  const primary = resolvePrimaryVersionAsset(siblings);
+  const primaryVer = primary?.richMetadata?.versionStack?.versionNumber;
+  if (primaryVer == null) return 0;
+  return siblings.filter((a) => (a.richMetadata?.versionStack?.versionNumber ?? 0) > primaryVer)
+    .length;
+}
+
+export function totalDiffChangedBlocks(summary?: DocumentDiffSummary | null): number {
+  if (!summary) return 0;
+  return (
+    (summary.addedBlocks ?? 0) +
+    (summary.removedBlocks ?? 0) +
+    (summary.modifiedBlocks ?? 0) +
+    (summary.movedBlocks ?? 0)
+  );
+}
+
+export function areMediaKindsStackCompatible(a: MediaKind, b: MediaKind): boolean {
+  if (a === b) return true;
+  const visual = new Set<MediaKind>(['image', 'animatedImage', 'designFile']);
+  return visual.has(a) && visual.has(b);
+}
+
+export function formatVersionShortTimestamp(value: WireDate | null | undefined): string {
+  const ms = wireDateToMs(value);
+  if (!ms) return '—';
+  const d = new Date(ms);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${min}`;
+}
+
+export function previewMergedDocumentText(
+  report: DocumentComparisonReport,
+  preferTargetAsTemplate: boolean,
+  decisions: readonly DocumentMergeDecision[],
+): string {
+  const byHunk = new Map<string, DocumentMergeDecision>(decisions.map((d) => [d.hunkID, d]));
+  const defaultChoice: DocumentMergeChoice = preferTargetAsTemplate ? 'acceptTarget' : 'keepBase';
+  const lines: string[] = [];
+  for (const hunk of report.hunks) {
+    if (hunk.isProtectedComplex) {
+      const fallback = preferTargetAsTemplate
+        ? (hunk.targetText ?? hunk.baseText)
+        : (hunk.baseText ?? hunk.targetText);
+      if (fallback != null) lines.push(fallback);
+      continue;
+    }
+    const decision = byHunk.get(hunk.id);
+    const choice = decision?.choice ?? defaultChoice;
+    if (choice === 'keepBase') {
+      if (hunk.baseText != null) lines.push(hunk.baseText);
+    } else if (choice === 'acceptTarget') {
+      if (hunk.targetText != null) lines.push(hunk.targetText);
+    } else if (choice === 'customText') {
+      if (decision?.customText != null) lines.push(decision.customText);
+    }
+  }
+  return lines.join('\n\n');
+}
+
 export interface AssetRichMetadata {
   githubRepo?: GitHubRepoMetadata | null;
   socialPost?: SocialPostMetadata | null;
@@ -568,6 +985,8 @@ export interface AssetRichMetadata {
   isMarkdown?: boolean;
   model3DFormat?: string | null;
   videoClipAnnotations?: VideoClipAnnotation[];
+  versionStack?: AssetVersionStackMetadata | null;
+  document?: DocumentRichMetadata | null;
 }
 
 export interface AssetRecord {
@@ -698,6 +1117,7 @@ export interface AssetBatchPatch {
   folderAssignment?: FolderAssignment;
   pinnedOffline?: boolean | null;
   isTrashed?: boolean | null;
+  propagateToVersionStack?: boolean;
 }
 
 export type QuickJumpKind = 'folder' | 'moodboard' | 'tag' | 'asset';
@@ -1152,6 +1572,23 @@ export function enabledBackends(cfg: DriveSyncConfig | null | undefined): SyncBa
 
 export function enabledCloudBackends(cfg: DriveSyncConfig | null | undefined): SyncBackendProfile[] {
   return enabledBackends(cfg).filter((b) => b.mode !== 'localOnly');
+}
+
+export const AUTO_SYNC_INTERVAL_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
+  { value: 120, label: '每 2 分钟' },
+  { value: 300, label: '每 5 分钟' },
+  { value: 600, label: '每 10 分钟' },
+  { value: 1800, label: '每 30 分钟' },
+  { value: 0, label: '仅手动' },
+];
+
+export function foregroundSyncCooldownMs(autoSyncIntervalSeconds: number): number | null {
+  if (autoSyncIntervalSeconds <= 0) return null;
+  const secs =
+    autoSyncIntervalSeconds <= 180
+      ? autoSyncIntervalSeconds
+      : Math.min(Math.max(Math.floor(autoSyncIntervalSeconds / 2), 180), 600);
+  return secs * 1000;
 }
 
 export function synchronizePrimaryFields(cfg: DriveSyncConfig): DriveSyncConfig {

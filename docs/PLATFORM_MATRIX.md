@@ -27,15 +27,15 @@
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **纯图虚拟化瀑布流 & 锚定双指/滚轮缩放** | ✅ | ✅ | ✅ | 🚧 | ✅ |
 | **多画廊视图（瀑布流 / 等高 / 胶片 / 3D 环 / 紧凑索引）** | ✅（5 视图含 Metal 3D 环与紧凑索引） | ✅（瀑布流 + 预览胶片 + 紧凑索引） | ✅（4 视图含 3D 环；紧凑索引 📋） | 🚧（瀑布流 + 胶片条） | ✅（3 视图） |
-| **文档版本历史（`历史版本`）、原生 Office/PDF 解析与多模态差异/双向合并** | ✅ | ✅ | 🚧（已落地多格式 Office/ODF/`IFilter` 文本预览与文档元信息隔离；版本栈/差异合并 📋） | 📋 | 📋 |
+| **文档版本历史（`历史版本`）、原生 Office/PDF 解析与多模态差异/双向合并** | ✅ | ✅ | 🚧（`77ca01bc` 已落地原生解析/FTS5/SimHash/多模态 Diff/方案 B 合并/检查器与 QuickLook 文档工作室及视觉并排/卷帘对比；仅余第 5 视图 `compactList` UI 📋） | 📋 | 📋 |
 | **收件箱清理台（快捷键 / 逐张归档 / 推荐目录 / 版本栈原子性）** | ✅（`1–9` 闪电归档） | ✅（逐张归档 / 瀑布流双模） | ✅（`1–9` 闪电归档） | 🚧（手势归档 + 作品主色融合） | ✅ |
 | **统一搜图（FTS5 + 拼音 + 离线 OCR + CIELAB 筛色 + 相似图）** | ✅（Apple Vision） | ✅（Apple Vision） | ✅（WinRT OCR + 本地指纹） | 🚧（ML Kit + Rust 指纹） | ✅（FTS5 + 颜色） |
-| **Quick Look 全格式预览、左侧放大/影院模式与 8 类格式规则** | ✅（同步 300pt 检查器 + 影院隐藏栏） | ✅（原图缩放 + Office/差异预览） | ✅（同步 300px 检查器 + 影院隐藏栏） | 🚧（Zone B 作品主色 + 原色校对） | ✅（同步 300px 检查器） |
+| **Quick Look 全格式预览、左侧放大/影院模式与 8 类格式规则** | ✅（同步 300pt 检查器 + 影院隐藏栏） | ✅（原图缩放 + Office/差异预览） | ✅（同步 300px 检查器 + 影院隐藏栏 + 视觉版本并排/卷帘对比） | 🚧（Zone B 作品主色 + 原色校对） | ✅（同步 300px 检查器） |
 | **视频书签（YouTube / B站 / 抖音）与通用网页批量提取** | ✅ | ✅ | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **抖音社媒/视频同步（900×1440 竖卡）+ 未知平台无损容错** | ✅ | ✅ | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **视频书签零下载内联流式播放 + 设当前帧为封面** | ✅ | ✅ | ✅ | 📋 | 📋 |
 | **视频工作台（原位绑定/可回收缓存、NLE 片段标注、高画质认证/工具链）** | ✅ | 📋（共享 `CharkleCore` 已就绪） | ✅ | 📋（复用 Rust Core） | 📋 |
-| **统一悬停提示、手打标签实时联想与 Drive 零变更快速短路** | ✅（刘海空指针 `500ms`） | ✅（Sync Core） | 🚧（Drive 零变更短路已随 `fcf2e81` 合入；悬停标准/标签联想/右键精简 📋） | 🚧 | 📋 |
+| **统一悬停提示、手打标签实时联想与 Drive 零变更快速短路 / 静默自动同步** | ✅（刘海空指针 `500ms` + 同步多轮排空） | ✅（Sync Core） | 🚧（Drive 零变更短路 + 后台静默同步/冷却/间隔选择器已随 `fcf2e81`/`77ca01bc` 落地；悬停标准/标签联想/右键精简 📋） | 🚧 | 📋 |
 | **侧栏/检查器定制（分组重排、板块显隐/默认折叠、预览调高、暗色透明图、低焦虑收件箱、标签复制、`⌃Tab`）** | ✅（全部齐备） | ✅（检查器定制 + 标签复制 + 弱焦虑收件箱 + Core 透明图旁路） | 🚧（`f20f238` 已落地暗色透明图、检查器分类折叠/预览调高与侧栏重排；余 4 项见 `11-30` 任务单 📋） | 📋 | 📋 |
 | **TypeSafe Jev 零幻觉闭集自动打标（VLM 跳过加速）** | ✅ | ✅（Core 能力） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **双模情绪板工作室（自动 ⇄ 自由、便签、分组、连线、手绘）** | ✅ | ✅ | ✅ | 🚧 | ✅ |
@@ -74,8 +74,8 @@
 | :--- | :--- | :--- | :--- |
 | [`11-30-windows-sidebar-inspector-calm-inbox-parity`](../.trellis/tasks/11-30-windows-sidebar-inspector-calm-inbox-parity/prd.md) | Windows | **待落地（`f20f238` 与 macOS 已双向对齐透明图/侧栏重排/检查器折叠与预览调高，Windows 余 4 项）** | 收件箱弱焦虑中性计数（移除高饱和气泡与蓝点）、点击标签文字即复制、左侧边栏收起态悬停文件夹即时弹出目录名浮层（`160ms`/`110ms`）与 `Ctrl+Tab` 最近双文件夹来回跳转 |
 | [`11-29-windows-hover-tooltip-standard`](../.trellis/tasks/11-29-windows-hover-tooltip-standard/prd.md) | Windows | **待落地（macOS 已合入 `main`，已按 `f20f238` 结构同步注记）** | 统一悬停与提示标准（Label `500/0/400/140/60`、Card `700/300`、边缘浮窗空指针 `500/400`、画廊视频/GIF 悬停预览 `500/60/250/140` + 速度门控）、检查器快捷行与 0 原生 `title=` |
-| [`11-29-windows-context-menu-tag-autocomplete-sync-fastpath`](../.trellis/tasks/11-29-windows-context-menu-tag-autocomplete-sync-fastpath/prd.md) | Windows | **部分落地（Drive 零变更短路已随 `fcf2e81` 合入 `main`，UI/标签联想/右键精简待落地）** | 全画廊/情绪板/侧栏右键菜单精简与去冗余文案、底部状态栏固定宽同步指示、手动打标中英/拼音/首字母/逗号多标签实时联想、后台静默巡检 + 统一冷却时钟与间隔设置 |
-| [`11-28-windows-document-stack-diff-and-compact-view-parity`](../.trellis/tasks/11-28-windows-document-stack-diff-and-compact-view-parity/prd.md) | Windows | **部分落地（`f42f258`/`f20f238` 已落地文档解析与卡片预览，版本栈/Diff/紧凑视图待落地）** | 文档版本历史（`历史版本`）、SimHash 匹配、多模态差异对比、Scheme B 双向合并与第 5 画廊模式「紧凑视图（`compactList`）」 |
+| [`11-29-windows-context-menu-tag-autocomplete-sync-fastpath`](../.trellis/tasks/11-29-windows-context-menu-tag-autocomplete-sync-fastpath/prd.md) | Windows | **部分落地（§2.4 Drive 零变更短路、后台静默巡检、统一冷却与间隔设置已随 `fcf2e81`/`77ca01bc` 全部完成；余 §2.1–2.3）** | 全画廊/情绪板/侧栏右键菜单精简与去冗余文案、底部状态栏固定宽同步指示、手动打标中英/拼音/首字母/逗号多标签实时联想 |
+| [`11-28-windows-document-stack-diff-and-compact-view-parity`](../.trellis/tasks/11-28-windows-document-stack-diff-and-compact-view-parity/prd.md) | Windows | **主体已落地（`77ca01bc` 已落地完整文档解析、FTS5/SimHash、多模态 Diff、Scheme B 合并与工作室 UI；仅余 `compactList` 画廊视图 UI）** | 第 5 画廊模式「紧凑视图（`GalleryCompactView.tsx`，单列/双列 + 垂直版本时间轴弹层 + `Ctrl+J -> Ctrl+C` 主版拷贝）」 |
 | [`11-27-windows-shelf-presentation-modes-and-core-hardening`](../.trellis/tasks/11-27-windows-shelf-presentation-modes-and-core-hardening/prd.md) | Windows | **Part 2 与流式封面已合入 `main`，Part 1 待落地** | 边缘浮窗「托盘展开形态」三档设置（始终完整 / 拖放极简 / 默认仅收集） |
 | [`11-28-macos-ios-web-video-studio-clips-auth-cache-parity`](../.trellis/tasks/11-28-macos-ios-web-video-studio-clips-auth-cache-parity/prd.md) | iOS UI / Web / Android | **macOS 与 Windows 已完整合入 `main`（iOS UI / Web / Android 待对齐）** | 视频书签原位合并与可回收临时缓存、非破坏性 NLE 视频片段打点（`videoClipAnnotations` + 区间回放 + 增量 HLC 合并）、B站/YouTube/抖音高清认证与工具链、Quick Look 影院模式 |
 | [`11-27-macos-ios-web-douyin-sync-parity`](../.trellis/tasks/11-27-macos-ios-web-douyin-sync-parity/prd.md) | Web | **macOS / iOS / Windows / Safari 扩展已合入 `main`（Web 待对齐）** | `SocialPlatform.douyin` + `unknown(String)` 无损同步容错、`prefersZeroDownloadVideoBookmark`、`DouyinPostResolver` 与 900×1440 竖卡 |
