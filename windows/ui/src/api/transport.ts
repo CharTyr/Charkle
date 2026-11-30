@@ -414,6 +414,7 @@ export interface CharkleTransport {
 
   // Window Chrome & Snap Layouts
   setWindowTheme(isDark: boolean): Promise<WindowSurfaceState>;
+  setWindowFullscreenChrome(isFullscreen: boolean): Promise<void>;
   setMaximizeButtonRect(rect: ClientRect | null): Promise<void>;
   windowMinimize(): Promise<void>;
   windowToggleMaximize(): Promise<boolean>;
@@ -1131,6 +1132,10 @@ export class TauriTransport implements CharkleTransport {
 
   setWindowTheme(isDark: boolean): Promise<WindowSurfaceState> {
     return invoke('set_window_theme', { isDark });
+  }
+
+  setWindowFullscreenChrome(isFullscreen: boolean): Promise<void> {
+    return invoke('set_window_fullscreen_chrome', { isFullscreen });
   }
 
   setMaximizeButtonRect(rect: ClientRect | null): Promise<void> {
@@ -2182,7 +2187,21 @@ export class InMemoryMockTransport implements CharkleTransport {
     }
     if (criteria.onlyUntagged) list = list.filter((a) => a.tags.length === 0);
     if (criteria.onlyPinnedOffline) list = list.filter((a) => a.pinnedOffline);
-    if (criteria.kinds.length > 0) list = list.filter((a) => criteria.kinds.includes(a.mediaKind));
+    if (criteria.kinds.length > 0) {
+      const includesVideo = criteria.kinds.includes('video');
+      list = list.filter((a) => {
+        if (criteria.kinds.includes(a.mediaKind)) return true;
+        if (!includesVideo || a.mediaKind !== 'webBookmark') return false;
+        const post = a.richMetadata?.socialPost;
+        if (
+          post &&
+          (post.hasVideo || post.platform === 'youtube' || post.platform === 'bilibili')
+        ) {
+          return true;
+        }
+        return Boolean(a.richMetadata?.webPage?.hasVideo);
+      });
+    }
     if (criteria.minRating > 0) list = list.filter((a) => a.rating >= criteria.minRating);
     if (criteria.tags.length > 0) {
       list = list.filter((a) =>
@@ -2685,9 +2704,31 @@ export class InMemoryMockTransport implements CharkleTransport {
   }
 
   async deleteFolder(id: string, trashContents = false): Promise<void> {
-    this.folders = this.folders.filter((f) => f.id !== id);
+    const target = this.folders.find((f) => f.id === id);
+    if (!target) return;
+    if (!trashContents) {
+      this.folders = this.folders
+        .filter((f) => f.id !== id)
+        .map((f) => (f.parentID === id ? { ...f, parentID: target.parentID ?? null } : f));
+      this.assets = this.assets.map((a) =>
+        a.folderID === id ? { ...a, folderID: null } : a,
+      );
+      return;
+    }
+    const subtree = new Set<string>([id]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const f of this.folders) {
+        if (f.parentID && subtree.has(f.parentID) && !subtree.has(f.id)) {
+          subtree.add(f.id);
+          grew = true;
+        }
+      }
+    }
+    this.folders = this.folders.filter((f) => !subtree.has(f.id));
     this.assets = this.assets.map((a) =>
-      a.folderID === id ? { ...a, folderID: null, isTrashed: trashContents ? true : a.isTrashed } : a,
+      a.folderID && subtree.has(a.folderID) ? { ...a, folderID: null, isTrashed: true } : a,
     );
   }
 
@@ -3925,6 +3966,11 @@ export class InMemoryMockTransport implements CharkleTransport {
       systemAccentHex: this.mockSystemAccentHex,
       desktopBackdropHex: this.mockDesktopBackdropHex,
     };
+  }
+
+  public lastWindowFullscreenChrome: boolean | null = null;
+  async setWindowFullscreenChrome(isFullscreen: boolean): Promise<void> {
+    this.lastWindowFullscreenChrome = isFullscreen;
   }
 
   async setMaximizeButtonRect(): Promise<void> {}

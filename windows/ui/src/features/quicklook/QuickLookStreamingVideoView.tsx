@@ -9,6 +9,7 @@ import {
 import { getTransport, isTauriRuntime } from '../../api/transport';
 import { isAllowedVideoEmbedUrl } from '../../design-system';
 import { useCoordinatorStore } from '../../stores';
+import { useResilientVideoError } from './videoPlaybackRecovery';
 import type {
   QuickLookPreviewMode,
   VideoDirectStream,
@@ -150,6 +151,12 @@ export const QuickLookBoundLocalVideoView: React.FC<QuickLookBoundLocalVideoView
   const onVideoElementChangeRef = useRef(onVideoElementChange);
   onVideoElementChangeRef.current = onVideoElementChange;
   const [capturing, setCapturing] = useState(false);
+  const { handleError: handleVideoError, handlePlaying: handleVideoPlaying } =
+    useResilientVideoError({
+      src,
+      videoRef,
+      onFatalError: onError,
+    });
 
   const teardownVideoElement = useCallback((el: HTMLVideoElement | null) => {
     if (!el) return;
@@ -225,7 +232,9 @@ export const QuickLookBoundLocalVideoView: React.FC<QuickLookBoundLocalVideoView
         preload="metadata"
         autoPlay={effectiveAutoPlay}
         playsInline
-        onError={onError}
+        onPlaying={handleVideoPlaying}
+        onCanPlay={handleVideoPlaying}
+        onError={handleVideoError}
         className="w-full h-full bg-black object-contain"
       />
       {onSetCoverFrame && (

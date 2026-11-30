@@ -22,6 +22,10 @@
   /* Platform semantic colors (strictly outside violet 270-330deg) */
   --xhs-red: #FF2442;
   --xhs-red-soft: rgba(255, 36, 66, 0.12);
+  --bili-pink: #FB7299;
+  --bili-pink-soft: rgba(251, 114, 153, 0.14);
+  --yt-red: #E60023;
+  --yt-red-soft: rgba(230, 0, 35, 0.12);
   --pixiv-blue: #008CE6;
   --pixiv-blue-soft: rgba(0, 140, 230, 0.12);
   --bsky-azure: #0284C7;
@@ -71,6 +75,10 @@
 
     --xhs-red: #FF5C72;
     --xhs-red-soft: rgba(255, 92, 114, 0.18);
+    --bili-pink: #FF85A8;
+    --bili-pink-soft: rgba(251, 114, 153, 0.2);
+    --yt-red: #FF4D63;
+    --yt-red-soft: rgba(255, 77, 99, 0.18);
     --pixiv-blue: #38AEFF;
     --pixiv-blue-soft: rgba(56, 174, 255, 0.18);
     --bsky-azure: #38BDF8;
@@ -818,6 +826,17 @@ details:not([open])::details-content {
   color: var(--xhs-red);
 }
 
+.source-badge[data-kind="bilibili"] {
+  background: var(--bili-pink-soft);
+  color: var(--bili-pink);
+}
+
+.source-badge[data-kind="youtube"] {
+  background: var(--yt-red-soft);
+  color: var(--yt-red);
+}
+
+.source-badge[data-kind="video"],
 .source-badge[data-kind="github"] {
   background: var(--accent-soft);
   color: var(--accent);

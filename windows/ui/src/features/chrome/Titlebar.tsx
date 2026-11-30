@@ -125,7 +125,7 @@ export const Titlebar: React.FC = () => {
       setShelfExpanded(Boolean(next));
     } catch (err) {
       pushToast({
-        message: err instanceof Error && err.message ? err.message : '无法切换顶部悬浮窗',
+        message: err instanceof Error && err.message ? err.message : '无法切换悬浮窗',
         tone: 'error',
       });
     } finally {
@@ -263,14 +263,14 @@ export const Titlebar: React.FC = () => {
             </button>
           </Tooltip>
 
-          <Tooltip content="显示 / 隐藏顶部悬浮窗" shortcut="Alt+Shift+S" side="bottom">
+          <Tooltip content="显示 / 隐藏悬浮窗" shortcut="Alt+Shift+S" side="bottom">
             <button
               type="button"
               data-tauri-drag-region="false"
               disabled={togglingShelf}
               aria-pressed={shelfExpanded}
               onClick={() => void handleToggleShelf()}
-              aria-label="切换顶部悬浮窗"
+              aria-label="切换悬浮窗"
               className={utilBtnClass(shelfExpanded)}
             >
               {shelfExpanded ? (

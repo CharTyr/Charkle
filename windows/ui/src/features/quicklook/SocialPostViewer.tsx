@@ -39,6 +39,7 @@ import {
   captureVideoElementFrameJpeg,
   type CapturedVideoFrame,
 } from './QuickLookStreamingVideoView';
+import { useResilientVideoError } from './videoPlaybackRecovery';
 import { VideoClipAnnotationPanel } from './VideoClipAnnotationPanel';
 import { VideoDownloadModal } from '../video/VideoDownloadModal';
 
@@ -69,6 +70,12 @@ const SocialAttachmentVideo: React.FC<{
   videoElRefHolder.current = videoElRef;
   const onVideoElementChangeRef = useRef(onVideoElementChange);
   onVideoElementChangeRef.current = onVideoElementChange;
+  const { handleError: handleVideoError, handlePlaying: handleVideoPlaying } =
+    useResilientVideoError({
+      src,
+      videoRef: localRef,
+      onFatalError: onError,
+    });
 
   const teardownVideoElement = useCallback((el: HTMLVideoElement | null) => {
     if (!el) return;
@@ -123,7 +130,9 @@ const SocialAttachmentVideo: React.FC<{
       preload="metadata"
       autoPlay={autoPlayVideo}
       playsInline
-      onError={onError}
+      onPlaying={handleVideoPlaying}
+      onCanPlay={handleVideoPlaying}
+      onError={handleVideoError}
       className={[
         'w-full rounded-[var(--win-radius-card)] bg-black border border-[var(--border-hairline)]',
         previewMode === 'cinema' ? 'max-h-[68vh]' : 'max-h-[54vh]',
@@ -161,7 +170,7 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({
   const updateAssets = useLibraryStore((s) => s.updateAssets);
   const updateAssetCoverImage = useLibraryStore((s) => s.updateAssetCoverImage);
   const thumbnailRevisions = useLibraryStore((s) => s.thumbnailRevisions);
-  const mediaRevision = useLibraryStore((s) => s.mediaRevision);
+  const videoRevisions = useLibraryStore((s) => s.videoRevisions);
 
   const [extractingKey, setExtractingKey] = useState<string | null>(null);
   const [releasingLocalVideo, setReleasingLocalVideo] = useState(false);
@@ -230,9 +239,10 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({
     inTauri,
   );
   const videoCoverSrc = inTauri || thumbRev > 0 ? localCoverUrl : remoteCoverSrc || localCoverUrl;
+  const videoRev = videoRevisions[asset.id] ?? 0;
   const boundLocalVideoSrc = withMediaCacheBust(
     getTransport().originalUrl(asset.id),
-    `${asset.contentHash || String(asset.updatedAt ?? 0)}-${mediaRevision}-${playerRemountNonce}`,
+    `${asset.contentHash || asset.fileName || asset.id}-${videoRev}-${playerRemountNonce}`,
   );
   const firstVideoIdx = attachments.findIndex((a) => a.kind === 'video');
   const avatarSrc = resolveSocialMediaUrl(post.authorAvatarURL, inTauri);

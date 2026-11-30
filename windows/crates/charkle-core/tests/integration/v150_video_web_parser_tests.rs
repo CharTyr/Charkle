@@ -267,3 +267,293 @@ fn asset_extractable_link_attachments_covers_social_video_and_rich_webpages() {
     assert_eq!(atts[0].kind, SocialMediaAttachmentKind::Video);
     assert_eq!(atts[1].kind, SocialMediaAttachmentKind::Photo);
 }
+
+#[test]
+fn parses_bilibili_tracking_query_bvid_and_known_video_sites() {
+    let tracked = Url::parse(
+        "https://www.bilibili.com/video/BV14i1Ez8Ejb/?spm_id_from=333.1007.top_right_bar_window_default_collection.content.click&vd_source=2f4a6384300e501a531ad8a044d02080",
+    )
+    .unwrap();
+    let vref = VideoPlatformURLParser::parse(&tracked).expect("parse tracked Bilibili URL");
+    assert_eq!(vref.platform(), SocialPlatform::Bilibili);
+    assert_eq!(vref.dedup_key(), "bili:BV14i1Ez8Ejb");
+    assert_eq!(
+        vref.canonical_url().as_str(),
+        "https://www.bilibili.com/video/BV14i1Ez8Ejb"
+    );
+
+    // Lowercase `bv` prefix and `?bvid=` list/watchlater URLs
+    let lower_bv = Url::parse("https://www.bilibili.com/video/bv14i1Ez8Ejb").unwrap();
+    assert_eq!(
+        VideoPlatformURLParser::parse(&lower_bv)
+            .expect("lowercase bv")
+            .dedup_key(),
+        "bili:BV14i1Ez8Ejb"
+    );
+    let list_url =
+        Url::parse("https://www.bilibili.com/list/watchlater?bvid=BV14i1Ez8Ejb&p=2").unwrap();
+    let list_ref = VideoPlatformURLParser::parse(&list_url).expect("parse ?bvid=");
+    assert_eq!(list_ref.dedup_key(), "bili:BV14i1Ez8Ejb:p2");
+
+    // Dedicated generic video watch pages are auto-recognized as video sites
+    for video_site in [
+        "https://vimeo.com/123456789",
+        "https://www.dailymotion.com/video/x8abcde",
+        "https://www.bilibili.com/bangumi/play/ep123456",
+        "https://www.twitch.tv/videos/987654321",
+        "https://www.nicovideo.jp/watch/sm9",
+        "https://www.acfun.cn/v/ac12345678",
+        "https://v.qq.com/x/cover/mzc00200abc123/z0041xyz.html",
+        "https://www.iqiyi.com/v_19rr7abcde.html",
+        "https://v.youku.com/v_show/id_XNjA0MjAw.html",
+        "https://www.tiktok.com/@creator/video/7321098765432109876",
+    ] {
+        let u = Url::parse(video_site).unwrap();
+        assert!(
+            VideoPlatformURLParser::is_known_video_site_url(&u),
+            "expected video site match for {video_site}"
+        );
+    }
+    assert!(!VideoPlatformURLParser::is_known_video_site_url(
+        &Url::parse("https://example.com/blog/typography-guide").unwrap()
+    ));
+
+    // Title suffix cleanup
+    assert_eq!(
+        VideoPlatformResolver::strip_video_site_title_suffix(
+            SocialPlatform::Bilibili,
+            "After Effect PV文字教学#19 type shit文字插件_哔哩哔哩_bilibili",
+        ),
+        "After Effect PV文字教学#19 type shit文字插件"
+    );
+    assert_eq!(
+        VideoPlatformResolver::strip_video_site_title_suffix(
+            SocialPlatform::Youtube,
+            "Kinetic Type Breakdown - YouTube",
+        ),
+        "Kinetic Type Breakdown"
+    );
+}
+
+#[test]
+fn bilibili_html_and_gzip_fallback_and_structural_fallback_never_drop_video_identity() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let state_html = r#"<!doctype html><html><head>
+        <title>After Effect PV文字教学#19 type shit文字插件_哔哩哔哩_bilibili</title>
+        <meta itemprop="image" content="//i0.hdslb.com/bfs/archive/sample_cover.jpg">
+        <script>window.__INITIAL_STATE__={"videoData":{"bvid":"BV14i1Ez8Ejb","aid":117684133961351,"cid":555666,"duration":365,"title":"After Effect PV文字教学#19 type shit文字插件","desc":"00:00 前言\n00:55 文字动画","pic":"http://i0.hdslb.com/bfs/archive/sample_cover.jpg","pubdate":1795773600,"owner":{"name":"MotionLab","mid":42001,"face":"http://i0.hdslb.com/bfs/face/avatar.jpg"},"stat":{"view":12000,"like":980,"reply":45,"share":120}}};(function(){})();</script>
+        </head><body></body></html>"#;
+
+    // 1. Gzip-encoded Bilibili HTML decodes transparently even without HTTP auto-decompression
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(state_html.as_bytes()).unwrap();
+    let gz_bytes = enc.finish().unwrap();
+    let decoded = WebBookmarkResolver::decode_html(&gz_bytes, Some("text/html; charset=utf-8"));
+    assert!(decoded.contains("BV14i1Ez8Ejb"));
+
+    let parsed_web = WebBookmarkResolver::parse_html_rich(
+        &decoded,
+        Some(&Url::parse("https://www.bilibili.com/video/BV14i1Ez8Ejb/").unwrap()),
+    );
+    assert!(parsed_web.is_video_page);
+    assert!(parsed_web
+        .image_candidates
+        .iter()
+        .any(|u| u.contains("i0.hdslb.com/bfs/archive/sample_cover.jpg")));
+
+    // 2. Tier 2 `__INITIAL_STATE__` parser extracts full metadata + HTTPS cover + duration
+    let info = VideoPlatformResolver::parse_bilibili_html_fallback(
+        &decoded,
+        Some("BV14i1Ez8Ejb"),
+        None,
+        None,
+    )
+    .expect("parse __INITIAL_STATE__");
+    assert_eq!(info.bvid, "BV14i1Ez8Ejb");
+    assert_eq!(info.cid, 555_666);
+    assert_eq!(info.title, "After Effect PV文字教学#19 type shit文字插件");
+    assert_eq!(info.owner_name, "MotionLab");
+    assert_eq!(info.duration_seconds, 365.0);
+    assert_eq!(
+        info.cover_url.as_ref().map(Url::as_str),
+        Some("https://i0.hdslb.com/bfs/archive/sample_cover.jpg")
+    );
+
+    // 3. Tier 2 meta-only HTML fallback (when `__INITIAL_STATE__` is absent)
+    let meta_only_html = r#"<!doctype html><html><head>
+        <title>After Effect PV文字教学#19 type shit文字插件_哔哩哔哩_bilibili</title>
+        <meta itemprop="image" content="//i0.hdslb.com/bfs/archive/meta_cover.jpg">
+        <meta itemprop="description" content="AE 动效文字教程">
+        </head><body></body></html>"#;
+    let meta_info = VideoPlatformResolver::parse_bilibili_html_fallback(
+        meta_only_html,
+        Some("BV14i1Ez8Ejb"),
+        None,
+        None,
+    )
+    .expect("parse meta-only HTML");
+    assert_eq!(
+        meta_info.title,
+        "After Effect PV文字教学#19 type shit文字插件"
+    );
+    assert_eq!(
+        meta_info.cover_url.as_ref().map(Url::as_str),
+        Some("https://i0.hdslb.com/bfs/archive/meta_cover.jpg")
+    );
+
+    // 4. Tier 3 structural fallback preserves Bilibili platform, video ID & cleaned title
+    let vref = VideoPlatformURLParser::parse(
+        &Url::parse("https://www.bilibili.com/video/BV14i1Ez8Ejb/?spm_id_from=abc").unwrap(),
+    )
+    .unwrap();
+    let fallback = VideoPlatformResolver::build_fallback_post(
+        &vref,
+        Some("After Effect PV文字教学#19 type shit文字插件_哔哩哔哩_bilibili"),
+    );
+    assert_eq!(fallback.metadata.platform, SocialPlatform::Bilibili);
+    assert!(fallback.metadata.has_video);
+    assert_eq!(fallback.metadata.video_id.as_deref(), Some("BV14i1Ez8Ejb"));
+    assert_eq!(
+        fallback.metadata.article_title.as_deref(),
+        Some("After Effect PV文字教学#19 type shit文字插件")
+    );
+    assert!(fallback.primary_media_download_url.is_none());
+}
+
+#[test]
+fn video_kind_filter_includes_local_videos_and_online_video_bookmarks() {
+    use charkle_core::db::LibraryDatabase;
+    use charkle_core::models::core::FilterCriteria;
+    use tempfile::tempdir;
+
+    let tmp = tempdir().unwrap();
+    let db = LibraryDatabase::open(&tmp.path().join("Library.sqlite3")).unwrap();
+
+    let mut local_video = AssetRecord::new("Local Clip", "clip.mp4");
+    local_video.media_kind = MediaKind::Video;
+
+    let mut bili_video = AssetRecord::new("AE 文字插件教程", "ae.md");
+    bili_video.media_kind = MediaKind::WebBookmark;
+    bili_video.rich_metadata = Some(AssetRichMetadata {
+        social_post: Some(SocialPostMetadata {
+            platform: SocialPlatform::Bilibili,
+            author_name: "MotionLab".to_string(),
+            author_handle: "UP 1".to_string(),
+            author_avatar_url: None,
+            published_at_text: None,
+            body_text: String::new(),
+            quoted_author: None,
+            quoted_text: None,
+            article_title: Some("AE 文字插件教程".to_string()),
+            media_urls: Vec::new(),
+            media_thumbnail_urls: Vec::new(),
+            attachments: Vec::new(),
+            has_video: true,
+            video_url: Some("https://www.bilibili.com/video/BV14i1Ez8Ejb".to_string()),
+            reply_count: None,
+            repost_count: None,
+            like_count: None,
+            view_count: None,
+            original_url: "https://www.bilibili.com/video/BV14i1Ez8Ejb".to_string(),
+            media_fetch_failed: false,
+            video_duration_seconds: Some(365.0),
+            video_summary: None,
+            video_outline: Vec::new(),
+            video_id: Some("BV14i1Ez8Ejb".to_string()),
+            video_cid: None,
+        }),
+        ..AssetRichMetadata::default()
+    });
+
+    let mut vimeo_web = AssetRecord::new("Vimeo Reel", "vimeo.url");
+    vimeo_web.media_kind = MediaKind::WebBookmark;
+    vimeo_web.rich_metadata = Some(AssetRichMetadata {
+        web_page: Some(WebPageRichMetadata {
+            site_name: Some("Vimeo".to_string()),
+            author_name: None,
+            published_at_text: None,
+            summary: None,
+            attachments: Vec::new(),
+            has_video: true,
+            duration_seconds: Some(120.0),
+            canonical_url: Some("https://vimeo.com/123456789".to_string()),
+        }),
+        ..AssetRichMetadata::default()
+    });
+
+    let mut plain_web = AssetRecord::new("Typography Article", "article.url");
+    plain_web.media_kind = MediaKind::WebBookmark;
+
+    let mut douyin_photo = AssetRecord::new("Douyin Gallery", "dy_note.md");
+    douyin_photo.media_kind = MediaKind::WebBookmark;
+    douyin_photo.rich_metadata = Some(AssetRichMetadata {
+        social_post: Some(SocialPostMetadata {
+            platform: SocialPlatform::Douyin,
+            author_name: "Designer".to_string(),
+            author_handle: "designer".to_string(),
+            author_avatar_url: None,
+            published_at_text: None,
+            body_text: "Photo set".to_string(),
+            quoted_author: None,
+            quoted_text: None,
+            article_title: None,
+            media_urls: Vec::new(),
+            media_thumbnail_urls: Vec::new(),
+            attachments: Vec::new(),
+            has_video: false,
+            video_url: None,
+            reply_count: None,
+            repost_count: None,
+            like_count: None,
+            view_count: None,
+            original_url: "https://www.douyin.com/note/7321098765432109876".to_string(),
+            media_fetch_failed: false,
+            video_duration_seconds: None,
+            video_summary: None,
+            video_outline: Vec::new(),
+            video_id: None,
+            video_cid: None,
+        }),
+        ..AssetRichMetadata::default()
+    });
+
+    for item in [
+        &local_video,
+        &bili_video,
+        &vimeo_web,
+        &plain_web,
+        &douyin_photo,
+    ] {
+        db.save_asset_locally(item, false).unwrap();
+    }
+
+    let video_filter = FilterCriteria {
+        kinds: [MediaKind::Video].into_iter().collect(),
+        ..FilterCriteria::default()
+    };
+    let filtered = db.fetch_assets(&video_filter, None).unwrap();
+    let ids: Vec<_> = filtered.iter().map(|a| a.id).collect();
+    assert!(
+        ids.contains(&local_video.id),
+        "must include local MP4 video"
+    );
+    assert!(
+        ids.contains(&bili_video.id),
+        "must include Bilibili video bookmark"
+    );
+    assert!(
+        ids.contains(&vimeo_web.id),
+        "must include generic video webpage"
+    );
+    assert!(
+        !ids.contains(&plain_web.id),
+        "must exclude non-video webpage"
+    );
+    assert!(
+        !ids.contains(&douyin_photo.id),
+        "must exclude non-video Douyin photo note"
+    );
+}

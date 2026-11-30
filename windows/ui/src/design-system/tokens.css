@@ -1908,3 +1908,50 @@ textarea {
   border: 2px solid transparent;
   background-clip: padding-box;
 }
+
+/* =========================================================================
+   Fullscreen Edge-to-Edge Reset (Zero Corner/Border Gaps on Windows)
+   ========================================================================= */
+:root[data-fullscreen="true"],
+:root[data-fullscreen="true"] body,
+:root[data-fullscreen="true"] #root {
+  background-color: #000000 !important;
+  overflow: hidden !important;
+}
+
+:root[data-fullscreen="true"] [data-testid="quicklook-flip-stage"] {
+  will-change: auto !important;
+  transform: none !important;
+}
+
+:fullscreen,
+:-webkit-full-screen {
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  outline: none !important;
+  box-shadow: none !important;
+  background-color: #000000 !important;
+}
+
+video:fullscreen,
+video:-webkit-full-screen,
+iframe:fullscreen,
+iframe:-webkit-full-screen {
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  outline: none !important;
+  box-shadow: none !important;
+  background-color: #000000 !important;
+}
+
+:fullscreen::backdrop,
+:-webkit-full-screen::backdrop {
+  background-color: #000000 !important;
+}

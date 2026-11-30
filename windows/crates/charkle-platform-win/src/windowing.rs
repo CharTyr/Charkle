@@ -18,6 +18,65 @@ pub const WIN11_22H2_BUILD: u32 = 22621;
 pub const WIN10_DARK_MODE_BUILD: u32 = 19041;
 /// Win32 `WS_SYSMENU` style bit (`0x0008_0000`).
 const WS_SYSMENU_BIT: u32 = 0x0008_0000;
+/// Win32 `WS_CAPTION` style bit (`0x00C0_0000`).
+pub const WS_CAPTION_BIT: u32 = 0x00C0_0000;
+/// Win32 `WS_THICKFRAME` style bit (`0x0004_0000`).
+pub const WS_THICKFRAME_BIT: u32 = 0x0004_0000;
+/// Win32 extended border/edge styles stripped during borderless fullscreen
+/// (`WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE`).
+pub const FULLSCREEN_STRIP_EX_STYLE_MASK: u32 = 0x0000_0001 | 0x0000_0100 | 0x0000_0200;
+
+/// Active window framing mode used to reconcile DWM corner preference, 1px theme border,
+/// Mica Alt extended glass margins, and non-client edge behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameMode {
+    Restored,
+    Maximized,
+    BorderlessFullscreen,
+}
+
+/// Returns `true` when `GWL_STYLE` lacks both `WS_CAPTION` and `WS_THICKFRAME`, which is the
+/// exact style signature applied by borderless fullscreen transitions.
+pub const fn is_borderless_fullscreen_style(style: u32) -> bool {
+    (style & (WS_CAPTION_BIT | WS_THICKFRAME_BIT)) == 0
+}
+
+/// Classifies the active window framing mode from Win32 `GWL_STYLE`, `IsZoomed`, and explicit
+/// WebView2 HTML5 fullscreen tracking. Fullscreen always takes precedence over `IsZoomed`
+/// because entering fullscreen from a maximized window keeps `WS_MAXIMIZE` set.
+pub const fn classify_window_frame_mode(
+    style: u32,
+    is_zoomed: bool,
+    explicit_fullscreen: bool,
+) -> WindowFrameMode {
+    if explicit_fullscreen || is_borderless_fullscreen_style(style) {
+        WindowFrameMode::BorderlessFullscreen
+    } else if is_zoomed {
+        WindowFrameMode::Maximized
+    } else {
+        WindowFrameMode::Restored
+    }
+}
+
+/// Clears `WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME` so Windows DWM never
+/// reserves an outer frame edge in borderless fullscreen.
+pub const fn strip_fullscreen_ex_style(ex_style: u32) -> u32 {
+    ex_style & !FULLSCREEN_STRIP_EX_STYLE_MASK
+}
+
+/// Returns `true` only when the window is in normal restored mode and should display Windows 11
+/// rounded corners and the subtle 1px theme border. Both maximized and borderless fullscreen
+/// windows must render sharp flush edges (`DWMWCP_DONOTROUND` + `DWMWA_COLOR_NONE`).
+pub const fn should_round_window_corners(mode: WindowFrameMode) -> bool {
+    matches!(mode, WindowFrameMode::Restored)
+}
+
+/// Returns `true` when extended DWM Mica Alt glass (`MARGINS(-1)` + `DWMSBT_TABBEDWINDOW`)
+/// should remain active. Borderless fullscreen disables extended glass so zero wallpaper or
+/// translucent border seam can bleed through around the 4 screen edges.
+pub const fn should_enable_mica_glass(mode: WindowFrameMode) -> bool {
+    !matches!(mode, WindowFrameMode::BorderlessFullscreen)
+}
 /// Win32 `WM_SETTINGCHANGE` message constant (`0x001A`).
 pub const WM_SETTINGCHANGE_MSG: u32 = 0x001A;
 /// Win32 `WM_NCPAINT` message constant (`0x0085`).
@@ -353,6 +412,24 @@ fn window_last_surfaces() -> &'static Mutex<HashMap<isize, WindowSurfaceState>> 
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(target_os = "windows")]
+fn window_fullscreen_flags() -> &'static Mutex<HashMap<isize, bool>> {
+    static MAP: OnceLock<Mutex<HashMap<isize, bool>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(target_os = "windows")]
+fn window_last_frame_modes() -> &'static Mutex<HashMap<isize, WindowFrameMode>> {
+    static MAP: OnceLock<Mutex<HashMap<isize, WindowFrameMode>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(target_os = "windows")]
+fn window_saved_fullscreen_ex_styles() -> &'static Mutex<HashMap<isize, u32>> {
+    static MAP: OnceLock<Mutex<HashMap<isize, u32>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Updates the tracked physical client rect of the custom titlebar's Maximize button
 /// so Win32 `WM_NCHITTEST` returns `HTMAXBUTTON` for native Windows 11 Snap Layouts.
 pub fn update_maximize_button_rect(hwnd: isize, rect: Option<ClientRect>) {
@@ -426,13 +503,15 @@ mod win32_impl {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
         DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMNCRENDERINGPOLICY, DWMNCRP_ENABLED,
-        DWMSBT_MAINWINDOW, DWMSBT_TABBEDWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT,
-        DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMWA_BORDER_COLOR,
+        DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DWMWCP_ROUND,
     };
     use windows::Win32::Graphics::Gdi::{
-        FillRect, GetDCEx, GetStockObject, GetSysColor, PatBlt, ReleaseDC, ScreenToClient,
-        BLACKNESS, BLACK_BRUSH, COLOR_DESKTOP, DCX_CACHE, DCX_WINDOW, HBRUSH, HDC,
+        FillRect, GetDCEx, GetMonitorInfoW, GetStockObject, GetSysColor, MonitorFromWindow, PatBlt,
+        ReleaseDC, ScreenToClient, BLACKNESS, BLACK_BRUSH, COLOR_DESKTOP, DCX_CACHE, DCX_WINDOW,
+        HBRUSH, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::Registry::{
@@ -445,14 +524,14 @@ mod win32_impl {
     use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, VK_F4};
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetCursorPos, GetWindowLongW, GetWindowRect, IsWindow, IsZoomed,
-        PostMessageW, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_STYLE,
-        HTMAXBUTTON, SC_CLOSE, SPI_GETCLIENTAREAANIMATION, SPI_GETDESKWALLPAPER,
-        SPI_SETDESKWALLPAPER, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-        WM_CLOSE, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
-        WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_SETICON, WM_SETTEXT, WM_SIZE, WM_STYLECHANGING,
-        WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_WINDOWPOSCHANGED, WS_VISIBLE,
+        FindWindowExW, GetClientRect, GetCursorPos, GetWindowLongW, GetWindowRect, IsWindow,
+        IsZoomed, PostMessageW, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+        GWL_EXSTYLE, GWL_STYLE, HTMAXBUTTON, SC_CLOSE, SPI_GETCLIENTAREAANIMATION,
+        SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNA,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCCALCSIZE,
+        WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_SETICON, WM_SETTEXT,
+        WM_SIZE, WM_STYLECHANGING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_WINDOWPOSCHANGED, WS_VISIBLE,
     };
 
     const SNAP_SUBCLASS_ID: usize = 0x4348_4B31; // "CHK1"
@@ -870,6 +949,259 @@ mod win32_impl {
             });
     }
 
+    fn is_explicit_fullscreen(hwnd_key: isize) -> bool {
+        window_fullscreen_flags()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&hwnd_key).copied())
+            .unwrap_or(false)
+    }
+
+    unsafe fn current_window_frame_mode(hwnd: HWND) -> WindowFrameMode {
+        let hwnd_key = hwnd.0 as isize;
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let zoomed = IsZoomed(hwnd).as_bool();
+        classify_window_frame_mode(style, zoomed, is_explicit_fullscreen(hwnd_key))
+    }
+
+    pub fn is_window_fullscreen_chrome_active(hwnd_raw: isize) -> bool {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        // SAFETY: Validates `hwnd` before inspecting window styles.
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return false;
+            }
+            current_window_frame_mode(hwnd) == WindowFrameMode::BorderlessFullscreen
+        }
+    }
+
+    unsafe fn set_tauri_drag_resize_child_visible(hwnd: HWND, visible: bool) {
+        if let Ok(child) = FindWindowExW(
+            Some(hwnd),
+            None,
+            w!("TAURI_DRAG_RESIZE_BORDERS"),
+            w!("TAURI_DRAG_RESIZE_WINDOW"),
+        ) {
+            let _ = ShowWindow(child, if visible { SW_SHOWNA } else { SW_HIDE });
+        }
+    }
+
+    unsafe fn apply_dwm_corner_and_border(hwnd: HWND, build: u32, mode: WindowFrameMode) {
+        if build < WIN11_22H2_BUILD {
+            return;
+        }
+        let corner = if should_round_window_corners(mode) {
+            DWMWCP_ROUND
+        } else {
+            DWMWCP_DONOTROUND
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&corner).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+
+        let border_color: u32 = if should_round_window_corners(mode) {
+            DWMWA_COLOR_DEFAULT
+        } else {
+            DWMWA_COLOR_NONE
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            std::ptr::from_ref(&border_color).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+    }
+
+    unsafe fn apply_fullscreen_frame_chrome(hwnd: HWND, build: u32, snap_to_monitor: bool) {
+        let hwnd_key = hwnd.0 as isize;
+        if let Ok(mut modes) = window_last_frame_modes().lock() {
+            modes.insert(hwnd_key, WindowFrameMode::BorderlessFullscreen);
+        }
+        if let Ok(mut glass_map) = window_glass_surfaces().lock() {
+            glass_map.insert(hwnd_key, false);
+        }
+
+        // Hide Tauri's top-most `TAURI_DRAG_RESIZE_BORDERS` child HWND so its cutout frame ring
+        // never creates a visible border gap or dead-zone over fullscreen video edges.
+        set_tauri_drag_resize_child_visible(hwnd, false);
+
+        // Strip extended frame/edge bits (`WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME`)
+        // while remembering what we cleared so fullscreen exit restores the exact prior ex-style.
+        let cur_ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let next_ex = strip_fullscreen_ex_style(cur_ex);
+        let ex_changed = next_ex != cur_ex;
+        if ex_changed {
+            let stripped_bits = cur_ex & FULLSCREEN_STRIP_EX_STYLE_MASK;
+            if let Ok(mut saved) = window_saved_fullscreen_ex_styles().lock() {
+                saved.entry(hwnd_key).or_insert(stripped_bits);
+            }
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex as i32);
+        }
+
+        if build >= WIN11_22H2_BUILD {
+            apply_dwm_corner_and_border(hwnd, build, WindowFrameMode::BorderlessFullscreen);
+            let none_backdrop = DWMSBT_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                std::ptr::from_ref(&none_backdrop).cast::<c_void>(),
+                size_of::<i32>() as u32,
+            );
+        }
+        let zero_margins = MARGINS {
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: 0,
+            cyBottomHeight: 0,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
+
+        if snap_to_monitor || ex_changed {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let rc = mi.rcMonitor;
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rc.left,
+                    rc.top,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            } else if ex_changed {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    unsafe fn restore_non_fullscreen_ex_style_and_drag_child(hwnd: HWND) {
+        let hwnd_key = hwnd.0 as isize;
+        let saved_bits = window_saved_fullscreen_ex_styles()
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&hwnd_key))
+            .unwrap_or(0);
+        if saved_bits != 0 {
+            let cur_ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let next_ex = cur_ex | saved_bits;
+            if next_ex != cur_ex {
+                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex as i32);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+        set_tauri_drag_resize_child_visible(hwnd, true);
+    }
+
+    unsafe fn reconcile_frame_mode_chrome(hwnd: HWND) {
+        let hwnd_key = hwnd.0 as isize;
+        let mode = current_window_frame_mode(hwnd);
+        let prev = {
+            let Ok(mut map) = window_last_frame_modes().lock() else {
+                return;
+            };
+            map.insert(hwnd_key, mode)
+        };
+        if prev == Some(mode) {
+            return;
+        }
+        let ver = query_windows_version();
+        match mode {
+            WindowFrameMode::BorderlessFullscreen => {
+                apply_fullscreen_frame_chrome(hwnd, ver.build, false);
+            }
+            WindowFrameMode::Maximized | WindowFrameMode::Restored => {
+                if prev == Some(WindowFrameMode::BorderlessFullscreen) {
+                    restore_non_fullscreen_ex_style_and_drag_child(hwnd);
+                    let is_dark = window_dark_modes()
+                        .lock()
+                        .ok()
+                        .and_then(|map| map.get(&hwnd_key).copied())
+                        .unwrap_or(false);
+                    let _ = apply_window_chrome(hwnd_key, is_dark);
+                } else {
+                    apply_dwm_corner_and_border(hwnd, ver.build, mode);
+                }
+            }
+        }
+    }
+
+    pub fn set_window_fullscreen_chrome(
+        hwnd_raw: isize,
+        is_fullscreen: bool,
+    ) -> WindowSurfaceState {
+        if hwnd_raw != 0 {
+            if let Ok(mut flags) = window_fullscreen_flags().lock() {
+                flags.insert(hwnd_raw, is_fullscreen);
+            }
+            let hwnd = HWND(hwnd_raw as *mut c_void);
+            // SAFETY: Validates `hwnd` via `IsWindow` before mutating DWM/window state.
+            unsafe {
+                if IsWindow(Some(hwnd)).as_bool() {
+                    if is_fullscreen {
+                        let ver = query_windows_version();
+                        apply_fullscreen_frame_chrome(hwnd, ver.build, true);
+                        let is_dark = window_dark_modes()
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(&hwnd_raw).copied())
+                            .unwrap_or(false);
+                        if let Some(existing) = window_last_surfaces()
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(&hwnd_raw).cloned())
+                        {
+                            return existing;
+                        }
+                        return WindowSurfaceState {
+                            build_number: ver.build,
+                            backdrop: resolve_backdrop_kind(ver.build, is_transparency_enabled()),
+                            is_dark,
+                            transparency_enabled: is_transparency_enabled(),
+                            animations_enabled: are_animations_enabled(),
+                            snap_layouts_supported: ver.build >= 22000,
+                            system_accent_hex: read_system_accent_hex(),
+                            desktop_backdrop_hex: read_cached_desktop_backdrop_hex().0,
+                        };
+                    }
+                    restore_non_fullscreen_ex_style_and_drag_child(hwnd);
+                }
+            }
+        }
+        let is_dark = window_dark_modes()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&hwnd_raw).copied())
+            .unwrap_or(false);
+        apply_window_chrome(hwnd_raw, is_dark)
+    }
+
     pub fn apply_window_chrome(hwnd_raw: isize, is_dark: bool) -> WindowSurfaceState {
         let ver = query_windows_version();
         let transparency_enabled = is_transparency_enabled();
@@ -886,29 +1218,7 @@ mod win32_impl {
             let hwnd = HWND(hwnd_raw as *mut c_void);
             // SAFETY: `hwnd` belongs to our process window; all DWM attribute pointers reference live stack values.
             unsafe {
-                // Force DWM non-client rendering enabled + suppress uxtheme caption/icon/sysmenu
-                // chrome BEFORE any SWP_FRAMECHANGED so uxtheme never paints the legacy Aero Basic
-                // blue titlebar or 7px frame behind our transparent Mica Alt surface.
-                suppress_nonclient_theme_chrome(hwnd);
-
-                // Strip WS_SYSMENU once (idempotent) so Windows 11 uDWM.dll never synthesizes
-                // native Minimize/Maximize/Close glyphs behind our custom titlebar buttons on
-                // the transparent Mica Alt surface (especially when maximized).
-                let cur_style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-                let next_style = strip_native_caption_menu_style(cur_style);
-                if next_style != cur_style {
-                    let _ = SetWindowLongW(hwnd, GWL_STYLE, next_style as i32);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-
+                let frame_mode = current_window_frame_mode(hwnd);
                 if ver.build >= WIN10_DARK_MODE_BUILD {
                     let dark_flag = BOOL::from(is_dark);
                     let _ = DwmSetWindowAttribute(
@@ -919,69 +1229,89 @@ mod win32_impl {
                     );
                 }
 
-                let mut glass_enabled = false;
-                if ver.build >= WIN11_22H2_BUILD {
-                    let corner = DWMWCP_ROUND;
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_WINDOW_CORNER_PREFERENCE,
-                        std::ptr::from_ref(&corner).cast::<c_void>(),
-                        size_of::<u32>() as u32,
-                    );
-
-                    // Explicitly keep the native subtle 1px Win11 border synced to the active
-                    // Light/Dark immersive theme instead of a stale custom/inactive color.
-                    let border_default: u32 = DWMWA_COLOR_DEFAULT;
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_BORDER_COLOR,
-                        std::ptr::from_ref(&border_default).cast::<c_void>(),
-                        size_of::<u32>() as u32,
-                    );
-
-                    // Extend the DWM glass frame across the entire client area so transparent
-                    // WebView2 regions (`Color(0,0,0,0)`) composite directly over live Mica Alt.
-                    let margins = MARGINS {
-                        cxLeftWidth: -1,
-                        cxRightWidth: -1,
-                        cyTopHeight: -1,
-                        cyBottomHeight: -1,
-                    };
-                    let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-                    glass_enabled = true;
-
-                    // Register Mica Alt (`DWMSBT_TABBEDWINDOW`) on Win11 22H2+ regardless of the
-                    // current `EnableTransparency` toggle so Windows DWM manages live wallpaper
-                    // tint dynamically without restarting; fall back to `DWMSBT_MAINWINDOW` if
-                    // an older build rejects `DWMSBT_TABBEDWINDOW`.
-                    let tabbed = DWMSBT_TABBEDWINDOW;
-                    let applied = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_SYSTEMBACKDROP_TYPE,
-                        std::ptr::from_ref(&tabbed).cast::<c_void>(),
-                        size_of::<i32>() as u32,
-                    )
-                    .is_ok()
-                        || {
-                            let main_mica = DWMSBT_MAINWINDOW;
-                            DwmSetWindowAttribute(
-                                hwnd,
-                                DWMWA_SYSTEMBACKDROP_TYPE,
-                                std::ptr::from_ref(&main_mica).cast::<c_void>(),
-                                size_of::<i32>() as u32,
-                            )
-                            .is_ok()
-                        };
-                    if !applied {
-                        backdrop = BackdropKind::SolidFallback;
+                if !should_enable_mica_glass(frame_mode) {
+                    // Never re-enable rounded corners, 1px DWM border, or extended Mica Alt glass
+                    // while borderless fullscreen is active (e.g. triggered by `window.focus`).
+                    apply_fullscreen_frame_chrome(hwnd, ver.build, false);
+                } else {
+                    if let Ok(mut modes) = window_last_frame_modes().lock() {
+                        modes.insert(hwnd_raw, frame_mode);
                     }
-                }
+                    // Force DWM non-client rendering enabled + suppress uxtheme caption/icon/sysmenu
+                    // chrome BEFORE any SWP_FRAMECHANGED so uxtheme never paints the legacy Aero Basic
+                    // blue titlebar or 7px frame behind our transparent Mica Alt surface.
+                    suppress_nonclient_theme_chrome(hwnd);
 
-                if let Ok(mut glass_map) = window_glass_surfaces().lock() {
-                    glass_map.insert(hwnd_raw, glass_enabled);
-                }
-                if glass_enabled {
-                    clear_window_glass_surface(hwnd);
+                    // Strip WS_SYSMENU once (idempotent) so Windows 11 uDWM.dll never synthesizes
+                    // native Minimize/Maximize/Close glyphs behind our custom titlebar buttons on
+                    // the transparent Mica Alt surface (especially when maximized).
+                    let cur_style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+                    let next_style = strip_native_caption_menu_style(cur_style);
+                    if next_style != cur_style {
+                        let _ = SetWindowLongW(hwnd, GWL_STYLE, next_style as i32);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_FRAMECHANGED
+                                | SWP_NOMOVE
+                                | SWP_NOSIZE
+                                | SWP_NOZORDER
+                                | SWP_NOACTIVATE,
+                        );
+                    }
+
+                    let mut glass_enabled = false;
+                    if ver.build >= WIN11_22H2_BUILD {
+                        apply_dwm_corner_and_border(hwnd, ver.build, frame_mode);
+
+                        // Extend the DWM glass frame across the entire client area so transparent
+                        // WebView2 regions (`Color(0,0,0,0)`) composite directly over live Mica Alt.
+                        let margins = MARGINS {
+                            cxLeftWidth: -1,
+                            cxRightWidth: -1,
+                            cyTopHeight: -1,
+                            cyBottomHeight: -1,
+                        };
+                        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+                        glass_enabled = true;
+
+                        // Register Mica Alt (`DWMSBT_TABBEDWINDOW`) on Win11 22H2+ regardless of the
+                        // current `EnableTransparency` toggle so Windows DWM manages live wallpaper
+                        // tint dynamically without restarting; fall back to `DWMSBT_MAINWINDOW` if
+                        // an older build rejects `DWMSBT_TABBEDWINDOW`.
+                        let tabbed = DWMSBT_TABBEDWINDOW;
+                        let applied = DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_SYSTEMBACKDROP_TYPE,
+                            std::ptr::from_ref(&tabbed).cast::<c_void>(),
+                            size_of::<i32>() as u32,
+                        )
+                        .is_ok()
+                            || {
+                                let main_mica = DWMSBT_MAINWINDOW;
+                                DwmSetWindowAttribute(
+                                    hwnd,
+                                    DWMWA_SYSTEMBACKDROP_TYPE,
+                                    std::ptr::from_ref(&main_mica).cast::<c_void>(),
+                                    size_of::<i32>() as u32,
+                                )
+                                .is_ok()
+                            };
+                        if !applied {
+                            backdrop = BackdropKind::SolidFallback;
+                        }
+                    }
+
+                    if let Ok(mut glass_map) = window_glass_surfaces().lock() {
+                        glass_map.insert(hwnd_raw, glass_enabled);
+                    }
+                    if glass_enabled {
+                        clear_window_glass_surface(hwnd);
+                    }
                 }
             }
         }
@@ -1025,7 +1355,9 @@ mod win32_impl {
         let hwnd = HWND(hwnd_raw as *mut c_void);
         // SAFETY: Validates `hwnd` via `IsWindow` before posting standard `WM_NCLBUTTONDOWN`.
         unsafe {
-            if !IsWindow(Some(hwnd)).as_bool() || IsZoomed(hwnd).as_bool() {
+            if !IsWindow(Some(hwnd)).as_bool()
+                || current_window_frame_mode(hwnd) != WindowFrameMode::Restored
+            {
                 return false;
             }
             let mut pt = POINT::default();
@@ -1062,20 +1394,23 @@ mod win32_impl {
                         }
                     }
                     WM_NCCALCSIZE => {
-                        // When maximized, forward to `tao`'s WM_NCCALCSIZE so monitor_info.rcWork and
-                        // auto-hide taskbar clamping run unchanged (zero edge overhang).
-                        // When restored/normal, return 0 directly so client_rect == window_rect on ALL 4
-                        // sides — eliminating `tao`'s ~7px left/right/bottom non-client margin that DWM
-                        // paints solid light-gray when the window loses focus, while preserving Win11
-                        // rounded corners, subtle 1px theme border, DWM drop shadow, and live Mica Alt!
-                        if !IsZoomed(hwnd).as_bool() {
+                        // In borderless fullscreen (even when entered from a maximized window where
+                        // `WS_MAXIMIZE` stays set) or restored/normal mode, return 0 directly so
+                        // `client_rect == window_rect` on ALL 4 sides (zero frame/edge gap).
+                        // When non-fullscreen maximized, forward to `tao`'s WM_NCCALCSIZE so
+                        // `monitor_info.rcWork` and auto-hide taskbar clamping run unchanged.
+                        let mode = current_window_frame_mode(hwnd);
+                        if mode != WindowFrameMode::Maximized {
                             return Some(LRESULT(0));
                         }
                     }
                     WM_ERASEBKGND => {
-                        // Keep the parent HWND's GDI backing surface pure transparent black (`0x00000000`)
-                        // whenever DWM extended glass (`Mica Alt`) is active so legacy GDI pixels never bleed.
-                        if is_glass_surface_active(hwnd_key) {
+                        // Keep the parent HWND's GDI backing surface pure black whenever DWM
+                        // extended glass (`Mica Alt`, alpha-0) or borderless fullscreen (opaque
+                        // black backdrop) is active so legacy GDI pixels never bleed at edges.
+                        let in_fullscreen = current_window_frame_mode(hwnd)
+                            == WindowFrameMode::BorderlessFullscreen;
+                        if is_glass_surface_active(hwnd_key) || in_fullscreen {
                             let hdc = HDC(wparam.0 as *mut c_void);
                             if !hdc.is_invalid() {
                                 let mut rc = RECT::default();
@@ -1107,9 +1442,11 @@ mod win32_impl {
                         return Some(LRESULT(0));
                     }
                     WM_SIZE | WM_WINDOWPOSCHANGED => {
-                        // Wipe any synchronous uxtheme non-client redraws produced during maximize <->
-                        // restored transitions or resize frame adjustments before DWM composites.
+                        // Reconcile Restored <-> Maximized <-> BorderlessFullscreen DWM corner,
+                        // border, and glass chrome automatically, and wipe any synchronous uxtheme
+                        // non-client redraws before DWM composites.
                         let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+                        reconcile_frame_mode_chrome(hwnd);
                         clear_window_glass_surface(hwnd);
                         return Some(res);
                     }
@@ -1148,12 +1485,16 @@ mod win32_impl {
                         return Some(res);
                     }
                     WM_NCHITTEST => {
+                        let frame_mode = current_window_frame_mode(hwnd);
+                        if frame_mode == WindowFrameMode::BorderlessFullscreen {
+                            return None;
+                        }
                         // Extract signed 16-bit screen coordinates (supports multi-monitor negative X/Y)
                         let x = (lparam.0 as i32 & 0xFFFF) as i16 as i32;
                         let y = ((lparam.0 as i32 >> 16) & 0xFFFF) as i16 as i32;
                         let mut pt = POINT { x, y };
                         if ScreenToClient(hwnd, &mut pt).as_bool() {
-                            let zoomed = IsZoomed(hwnd).as_bool();
+                            let zoomed = frame_mode == WindowFrameMode::Maximized;
                             let dpi = {
                                 let d = GetDpiForWindow(hwnd);
                                 if d == 0 {
@@ -1280,6 +1621,15 @@ mod win32_impl {
                         if let Ok(mut last_map) = window_last_surfaces().lock() {
                             last_map.remove(&hwnd_key);
                         }
+                        if let Ok(mut fs_map) = window_fullscreen_flags().lock() {
+                            fs_map.remove(&hwnd_key);
+                        }
+                        if let Ok(mut frame_map) = window_last_frame_modes().lock() {
+                            frame_map.remove(&hwnd_key);
+                        }
+                        if let Ok(mut saved_ex) = window_saved_fullscreen_ex_styles().lock() {
+                            saved_ex.remove(&hwnd_key);
+                        }
                         let _ = RemoveWindowSubclass(hwnd, Some(snap_subclass_proc), uid_subclass);
                     }
                     _ => {}
@@ -1343,6 +1693,17 @@ mod win32_impl {
         }
     }
 
+    pub fn set_window_fullscreen_chrome(
+        hwnd_raw: isize,
+        _is_fullscreen: bool,
+    ) -> WindowSurfaceState {
+        apply_window_chrome(hwnd_raw, false)
+    }
+
+    pub fn is_window_fullscreen_chrome_active(_hwnd_raw: isize) -> bool {
+        false
+    }
+
     pub fn install_snap_layout_subclass(_hwnd_raw: isize) -> bool {
         false
     }
@@ -1354,8 +1715,9 @@ mod win32_impl {
 
 pub use win32_impl::{
     apply_window_chrome, are_animations_enabled, install_snap_layout_subclass,
-    is_transparency_enabled, query_windows_version, read_desktop_backdrop_hex,
-    read_system_accent_hex, spawn_desktop_backdrop_refresh, start_native_window_resize,
+    is_transparency_enabled, is_window_fullscreen_chrome_active, query_windows_version,
+    read_desktop_backdrop_hex, read_system_accent_hex, set_window_fullscreen_chrome,
+    spawn_desktop_backdrop_refresh, start_native_window_resize,
     update_cached_window_desktop_backdrop,
 };
 
@@ -1794,5 +2156,52 @@ mod tests {
             extract_wallpaper_tint_hex_from_path(&dir.path().join("missing")),
             None
         );
+    }
+
+    #[test]
+    fn window_frame_mode_and_fullscreen_chrome_policies_prevent_edge_gaps() {
+        const WS_POPUP_BIT: u32 = 0x8000_0000;
+        const WS_VISIBLE_BIT: u32 = 0x1000_0000;
+        const WS_MAXIMIZE_BIT: u32 = 0x0100_0000;
+        const WS_EX_APPWINDOW_BIT: u32 = 0x0004_0000;
+
+        let restored_style = WS_VISIBLE_BIT | WS_CAPTION_BIT | WS_THICKFRAME_BIT;
+        let maximized_style = restored_style | WS_MAXIMIZE_BIT;
+        let fullscreen_style = WS_VISIBLE_BIT | WS_POPUP_BIT;
+        let fullscreen_from_max_style = fullscreen_style | WS_MAXIMIZE_BIT;
+
+        assert!(!is_borderless_fullscreen_style(restored_style));
+        assert!(!is_borderless_fullscreen_style(maximized_style));
+        assert!(is_borderless_fullscreen_style(fullscreen_style));
+        assert!(is_borderless_fullscreen_style(fullscreen_from_max_style));
+
+        // Restored -> rounded corners + 1px border + Mica Alt
+        let restored = classify_window_frame_mode(restored_style, false, false);
+        assert_eq!(restored, WindowFrameMode::Restored);
+        assert!(should_round_window_corners(restored));
+        assert!(should_enable_mica_glass(restored));
+
+        // Maximized -> sharp flush corners (no corner gap) while preserving Mica Alt
+        let maximized = classify_window_frame_mode(maximized_style, true, false);
+        assert_eq!(maximized, WindowFrameMode::Maximized);
+        assert!(!should_round_window_corners(maximized));
+        assert!(should_enable_mica_glass(maximized));
+
+        // Borderless fullscreen (even when entered from Maximized with `is_zoomed == true`)
+        // must classify as BorderlessFullscreen with zero corner rounding and zero Mica glass.
+        for mode in [
+            classify_window_frame_mode(fullscreen_style, false, false),
+            classify_window_frame_mode(fullscreen_from_max_style, true, false),
+            classify_window_frame_mode(restored_style, false, true),
+            classify_window_frame_mode(maximized_style, true, true),
+        ] {
+            assert_eq!(mode, WindowFrameMode::BorderlessFullscreen);
+            assert!(!should_round_window_corners(mode));
+            assert!(!should_enable_mica_glass(mode));
+        }
+
+        // Stripping extended frame edges clears window/client/dialog borders while preserving appwindow
+        let ex_in = WS_EX_APPWINDOW_BIT | FULLSCREEN_STRIP_EX_STYLE_MASK;
+        assert_eq!(strip_fullscreen_ex_style(ex_in), WS_EX_APPWINDOW_BIT);
     }
 }

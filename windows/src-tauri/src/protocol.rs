@@ -429,7 +429,11 @@ pub async fn handle_on_demand_original_request(
             MediaPipeline::mime_type(&asset.file_name).to_string()
         };
         let cached = engine_lookup.cached_original_path(&asset);
-        Some((mime, cached, asset.drive_file_id.is_some()))
+        if cached.is_some() {
+            engine_lookup.touch_active_original(asset_id);
+        }
+        let has_remote = engine_lookup.has_remote_original_binding(&asset);
+        Some((mime, cached, has_remote))
     })
     .await
     .ok()
@@ -447,9 +451,15 @@ pub async fn handle_on_demand_original_request(
         }
         match engine.original_path_or_download(asset_id).await {
             Ok(path) => path,
+            Err(charkle_core::error::CoreError::NotFound(_)) => {
+                return error_response(StatusCode::NOT_FOUND, "Media file not cached locally");
+            }
             Err(err) => {
                 tracing::warn!(%asset_id, %err, "On-demand cloud original download failed");
-                return error_response(StatusCode::NOT_FOUND, "Media file not cached locally");
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "Failed to download cloud media original",
+                );
             }
         }
     };
@@ -560,6 +570,7 @@ pub fn handle_media_request(
                 return error_response(StatusCode::NOT_FOUND, "Asset not found");
             };
             engine.cached_original_path(&asset).map(|p| {
+                engine.touch_active_original(id);
                 let mime = if !asset.mime_type.is_empty()
                     && asset.mime_type != "application/octet-stream"
                 {
@@ -606,6 +617,32 @@ fn serve_file_with_range(
     )
 }
 
+const EXPOSED_MEDIA_HEADERS: &str =
+    "Content-Range, Content-Length, Accept-Ranges, Content-Type, ETag";
+
+fn is_transient_file_lock_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn retry_transient_io<T, F>(mut op: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    let mut last_err = None;
+    for attempt in 0..4usize {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if is_transient_file_lock_error(&err) && attempt + 1 < 4 => {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(30 * (attempt as u64 + 1)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("Transient file lock retry exhausted")))
+}
+
 fn serve_file_with_range_parts(
     is_head: bool,
     if_none_match: Option<&str>,
@@ -615,7 +652,7 @@ fn serve_file_with_range_parts(
     mime_type: &str,
     cache_control: &str,
 ) -> Response<Vec<u8>> {
-    let Ok(meta) = std::fs::metadata(file_path) else {
+    let Ok(meta) = retry_transient_io(|| std::fs::metadata(file_path)) else {
         return error_response(StatusCode::NOT_FOUND, "File missing on disk");
     };
     let total_len = meta.len();
@@ -627,16 +664,21 @@ fn serve_file_with_range_parts(
         .unwrap_or(0);
     let etag = format!("\"{total_len:x}-{mtime_secs:x}\"");
 
-    if let Some(if_none_match) = if_none_match {
-        if if_none_match.trim() == etag {
-            return Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .header(header::ETAG, &etag)
-                .header(header::CACHE_CONTROL, cache_control)
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, cors_origin)
-                .header(header::VARY, "Origin")
-                .body(Vec::new())
-                .unwrap_or_else(|_| Response::new(Vec::new()));
+    // Never reply 304 Not Modified to a Range request: Chromium's `<video>` byte-range fetcher
+    // expects 206 Partial Content (or 200 OK) when requesting explicit byte slices.
+    if range_header.is_none() {
+        if let Some(if_none_match) = if_none_match {
+            if if_none_match.trim() == etag {
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, &etag)
+                    .header(header::CACHE_CONTROL, cache_control)
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, cors_origin)
+                    .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_MEDIA_HEADERS)
+                    .header(header::VARY, "Origin")
+                    .body(Vec::new())
+                    .unwrap_or_else(|_| Response::new(Vec::new()));
+            }
         }
     }
 
@@ -650,15 +692,19 @@ fn serve_file_with_range_parts(
             .status(StatusCode::RANGE_NOT_SATISFIABLE)
             .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
             .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CACHE_CONTROL, "no-store")
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, cors_origin)
+            .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_MEDIA_HEADERS)
             .header(header::VARY, "Origin")
             .body(Vec::new())
             .unwrap_or_else(|_| Response::new(Vec::new())),
         ByteRangeResult::Partial { start, end } => {
             let chunk_len = end - start + 1;
             let mut body = Vec::new();
-            if !is_head {
-                let Ok(mut file) = File::open(file_path) else {
+            let (actual_len, actual_end) = if is_head {
+                (chunk_len, end)
+            } else {
+                let Ok(mut file) = retry_transient_io(|| File::open(file_path)) else {
                     return error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "Failed to open file",
@@ -671,29 +717,41 @@ fn serve_file_with_range_parts(
                 if file.take(chunk_len).read_to_end(&mut body).is_err() {
                     return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Read failed");
                 }
-            }
+                if body.is_empty() && chunk_len > 0 {
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Unexpected EOF during range read",
+                    );
+                }
+                let read_len = body.len() as u64;
+                (read_len, start + read_len.saturating_sub(1))
+            };
             Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(header::CONTENT_TYPE, mime_type)
-                .header(header::CONTENT_LENGTH, chunk_len.to_string())
+                .header(header::CONTENT_LENGTH, actual_len.to_string())
                 .header(
                     header::CONTENT_RANGE,
-                    format!("bytes {start}-{end}/{total_len}"),
+                    format!("bytes {start}-{actual_end}/{total_len}"),
                 )
                 .header(header::ACCEPT_RANGES, "bytes")
                 .header(header::ETAG, &etag)
                 .header(header::CACHE_CONTROL, cache_control)
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, cors_origin)
+                .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_MEDIA_HEADERS)
                 .header(header::VARY, "Origin")
                 .body(body)
                 .unwrap_or_else(|_| Response::new(Vec::new()))
         }
         ByteRangeResult::Full => {
-            let body = if is_head {
-                Vec::new()
+            let (body, actual_len) = if is_head {
+                (Vec::new(), total_len)
             } else {
-                match std::fs::read(file_path) {
-                    Ok(bytes) => bytes,
+                match retry_transient_io(|| std::fs::read(file_path)) {
+                    Ok(bytes) => {
+                        let len = bytes.len() as u64;
+                        (bytes, len)
+                    }
                     Err(_) => {
                         return error_response(
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -705,11 +763,12 @@ fn serve_file_with_range_parts(
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, mime_type)
-                .header(header::CONTENT_LENGTH, total_len.to_string())
+                .header(header::CONTENT_LENGTH, actual_len.to_string())
                 .header(header::ACCEPT_RANGES, "bytes")
                 .header(header::ETAG, &etag)
                 .header(header::CACHE_CONTROL, cache_control)
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, cors_origin)
+                .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_MEDIA_HEADERS)
                 .header(header::VARY, "Origin")
                 .body(body)
                 .unwrap_or_else(|_| Response::new(Vec::new()))
@@ -721,6 +780,7 @@ fn error_response(status: StatusCode, msg: &str) -> Response<Vec<u8>> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
         .header(
             header::ACCESS_CONTROL_ALLOW_ORIGIN,
             DEFAULT_TAURI_CORS_ORIGIN,
@@ -1127,6 +1187,91 @@ mod tests {
             charkle_core::media::compute_bounded_upstream_range(Some("bytes=100-999999999"))
                 .as_deref(),
             Some("bytes=100-4194403")
+        );
+    }
+
+    #[tokio::test]
+    async fn range_requests_never_return_304_expose_headers_and_mark_errors_no_store() {
+        let tmp = tempdir().unwrap();
+        let engine = Arc::new(LiveCharkleEngine::open(tmp.path()).unwrap());
+        let assets = engine
+            .ingest(
+                vec![CaptureInput::TextSnippet {
+                    title: "VideoRangeGuard".to_string(),
+                    text: "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_string(),
+                    source_url: None,
+                }],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let id = assets[0].id;
+
+        // First full request obtains the exact ETag
+        let full_req = Request::builder()
+            .uri(format!(
+                "http://charkle-media.localhost/original/{id}?cachedOnly=1"
+            ))
+            .body(Vec::new())
+            .unwrap();
+        let full_res = handle_media_request(&engine, None, &full_req);
+        assert_eq!(full_res.status(), StatusCode::OK);
+        let etag = full_res
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(full_res
+            .headers()
+            .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Content-Range"));
+
+        // Non-range conditional request with matching ETag still returns 304
+        let cond_req = Request::builder()
+            .uri(format!(
+                "http://charkle-media.localhost/original/{id}?cachedOnly=1"
+            ))
+            .header(header::IF_NONE_MATCH, &etag)
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_media_request(&engine, None, &cond_req).status(),
+            StatusCode::NOT_MODIFIED
+        );
+
+        // Range request with matching ETag MUST return 206 Partial Content (never 304)
+        let range_cond_req = Request::builder()
+            .uri(format!(
+                "http://charkle-media.localhost/original/{id}?cachedOnly=1"
+            ))
+            .header(header::IF_NONE_MATCH, &etag)
+            .header(header::RANGE, "bytes=0-9")
+            .body(Vec::new())
+            .unwrap();
+        let range_res = handle_media_request(&engine, None, &range_cond_req);
+        assert_eq!(range_res.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range_res.body(), b"0123456789");
+        assert!(range_res
+            .headers()
+            .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Content-Range"));
+        // Serving an original refreshes its active playback lease in LiveCharkleEngine
+        assert!(engine.recently_active_original_ids().contains(&id));
+
+        // Error responses MUST send Cache-Control: no-store so WebView2 never caches transient errors
+        let err_res = error_response(StatusCode::BAD_GATEWAY, "temporary");
+        assert_eq!(
+            err_res.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
         );
     }
 }

@@ -120,7 +120,7 @@ describe('Charkle Windows M5 9-Pane Settings Overlay, Hybrid AI, TypeSafe Jev, E
     });
 
     // Pane 4 & 5: Drop Shelf + Capture Shortcuts
-    fireEvent.click(screen.getByRole('tab', { name: '顶部悬浮窗' }));
+    fireEvent.click(screen.getByRole('tab', { name: '悬浮窗' }));
     expect(screen.getByTestId('settings-pane-dropShelf')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('tab', { name: '采集与快捷键' }));

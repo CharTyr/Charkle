@@ -113,6 +113,10 @@ function resolveMediaBadgeText(asset: AssetRecord): string | null {
           ? platform.trim().toUpperCase()
           : 'SOCIAL';
       }
+      if (asset.richMetadata?.webPage?.hasVideo) {
+        const dur = asset.durationSeconds ?? asset.richMetadata.webPage.durationSeconds;
+        return dur && dur > 0 ? formatDuration(dur) : 'VIDEO';
+      }
       return 'WEB';
     case 'document':
       return asset.fileName.toLowerCase().endsWith('.swatch')

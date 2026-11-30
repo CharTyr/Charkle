@@ -27,9 +27,10 @@ use crate::media::document::DocumentTextFormat;
 use crate::media::douyin::{douyin_classification_tag, DouyinURLParser};
 use crate::media::metadata::ImageMetadataExtractor;
 use crate::media::resolvers::{
-    GitHubRepoResolver, GitHubRepoURLParser, ResolvedSocialPost, SocialPostResolver,
-    SocialPostURLParser, WebBookmarkResolver, WebURLParser,
+    GitHubRepoResolver, GitHubRepoURLParser, ResolvedSocialPost, SocialPostReference,
+    SocialPostResolver, SocialPostURLParser, WebBookmarkResolver, WebURLParser,
 };
+use crate::media::video_platform::{VideoPlatformResolver, VideoPlatformURLParser};
 use crate::media::xiaohongshu::XiaohongshuURLParser;
 use crate::models::core::{
     AssetRecord, AssetRichMetadata, FolderRecord, LabColor, MediaKind, SocialMediaAttachmentKind,
@@ -692,15 +693,52 @@ impl MediaPipeline {
                 if let Some(social_ref) = SocialPostURLParser::parse(&parsed) {
                     let is_xhs_short_link = matches!(
                         &social_ref,
-                        crate::media::resolvers::SocialPostReference::Xiaohongshu(r)
-                            if r.is_short_link
+                        SocialPostReference::Xiaohongshu(r) if r.is_short_link
                     );
                     let is_douyin_short_link = matches!(
                         &social_ref,
-                        crate::media::resolvers::SocialPostReference::Douyin(r) if r.is_short_link
+                        SocialPostReference::Douyin(r) if r.is_short_link
                     );
-                    let resolved = SocialPostResolver::resolve(&social_ref).await;
+                    let resolved = match SocialPostResolver::resolve(&social_ref).await {
+                        Some(post) => Some(post),
+                        None => match &social_ref {
+                            SocialPostReference::Video(video_ref) => {
+                                Some(VideoPlatformResolver::build_fallback_post(
+                                    video_ref,
+                                    preferred_title.as_deref(),
+                                ))
+                            }
+                            _ => None,
+                        },
+                    };
                     if let Some(mut post) = resolved {
+                        // Clean noisy browser-tab suffixes (e.g. `_哔哩哔哩_bilibili`, ` - YouTube`)
+                        // on video platforms and populate fallback card titles when live API was unavailable.
+                        if post.metadata.platform.is_video_platform() {
+                            if let Some(raw_pref) = preferred_title.clone() {
+                                let cleaned = VideoPlatformResolver::strip_video_site_title_suffix(
+                                    post.metadata.platform.clone(),
+                                    &raw_pref,
+                                );
+                                if !cleaned.is_empty() {
+                                    let needs_title = post
+                                        .metadata
+                                        .article_title
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .is_none_or(|t| {
+                                            t.is_empty()
+                                                || post.metadata.video_id.as_deref() == Some(t)
+                                        });
+                                    if needs_title {
+                                        post.metadata.article_title = Some(cleaned.clone());
+                                    }
+                                    if cleaned != raw_pref {
+                                        preferred_title = Some(cleaned);
+                                    }
+                                }
+                            }
+                        }
                         let platform_tag = post.metadata.platform.display_name().to_string();
                         extra_tags.push(platform_tag);
                         if post.metadata.platform == SocialPlatform::Douyin {
@@ -995,11 +1033,14 @@ impl MediaPipeline {
                         web_ocr_parts.push(desc.clone());
                     }
                     pre_ocr = Some(web_ocr_parts.join("\n"));
+                    let is_video_page = bm.is_video_page
+                        || VideoPlatformURLParser::is_known_video_site_url(&parsed)
+                        || VideoPlatformResolver::embed_player(&parsed, None, None).is_some();
                     let has_rich_web = bm.author_name.is_some()
                         || bm.published_at_text.is_some()
                         || bm.description.is_some()
                         || !bm.attachments.is_empty()
-                        || bm.is_video_page
+                        || is_video_page
                         || bm.duration_seconds.is_some()
                         || bm.site_name.is_some();
                     if has_rich_web {
@@ -1011,7 +1052,7 @@ impl MediaPipeline {
                                 published_at_text: bm.published_at_text.clone(),
                                 summary: bm.description.clone(),
                                 attachments: bm.attachments.clone(),
-                                has_video: bm.is_video_page,
+                                has_video: is_video_page,
                                 duration_seconds: bm.duration_seconds,
                                 canonical_url: bm.final_url.clone(),
                             }),
@@ -1421,54 +1462,66 @@ impl MediaPipeline {
                     poster = self.try_shell_thumbnail(file, 1400).await;
                 }
                 MediaKind::WebBookmark => {
-                    let url = asset
-                        .source_url
-                        .as_deref()
-                        .and_then(|s| Url::parse(s).ok())
-                        .or_else(|| WebBookmarkResolver::url_in_file(file));
-                    if let Some(ref u) = url {
-                        // Preserve original source URL; only populate when previously absent.
-                        if asset.source_url.is_none() {
-                            asset.source_url = Some(u.to_string());
-                        }
-                        asset.source_domain = u.host_str().map(String::from);
-                        let clean_domain = WebURLParser::clean_domain(u).unwrap_or_else(|| {
-                            u.host_str()
-                                .unwrap_or("web")
-                                .trim_start_matches("www.")
-                                .to_string()
-                        });
-                        let bm =
-                            WebBookmarkResolver::fetch_with_snapshot(u, self.web_snapshotter())
-                                .await;
-                        if preferred_title.is_none() {
-                            if let Some(ref t) = bm.title {
-                                if !t.trim().is_empty() {
-                                    asset.title = t.clone();
+                    if let Some(social_post) = asset
+                        .rich_metadata
+                        .as_ref()
+                        .and_then(|r| r.social_post.as_ref())
+                    {
+                        poster = Some(MediaArtwork::social_post_card_with_avatar(
+                            social_post,
+                            None,
+                            None,
+                        ));
+                    } else {
+                        let url = asset
+                            .source_url
+                            .as_deref()
+                            .and_then(|s| Url::parse(s).ok())
+                            .or_else(|| WebBookmarkResolver::url_in_file(file));
+                        if let Some(ref u) = url {
+                            // Preserve original source URL; only populate when previously absent.
+                            if asset.source_url.is_none() {
+                                asset.source_url = Some(u.to_string());
+                            }
+                            asset.source_domain = u.host_str().map(String::from);
+                            let clean_domain = WebURLParser::clean_domain(u).unwrap_or_else(|| {
+                                u.host_str()
+                                    .unwrap_or("web")
+                                    .trim_start_matches("www.")
+                                    .to_string()
+                            });
+                            let bm =
+                                WebBookmarkResolver::fetch_with_snapshot(u, self.web_snapshotter())
+                                    .await;
+                            if preferred_title.is_none() {
+                                if let Some(ref t) = bm.title {
+                                    if !t.trim().is_empty() {
+                                        asset.title = t.clone();
+                                    }
                                 }
                             }
-                        }
-                        if let Some(ref desc) = bm.description {
-                            if !desc.trim().is_empty() {
-                                if asset.notes.trim().is_empty() {
-                                    asset.notes = desc.clone();
+                            if let Some(ref desc) = bm.description {
+                                if !desc.trim().is_empty() {
+                                    if asset.notes.trim().is_empty() {
+                                        asset.notes = desc.clone();
+                                    }
+                                    let mut rich = asset.rich_metadata.clone().unwrap_or_default();
+                                    rich.text_excerpt = Some(desc.clone());
+                                    asset.rich_metadata = Some(rich);
                                 }
-                                let mut rich = asset.rich_metadata.clone().unwrap_or_default();
-                                rich.text_excerpt = Some(desc.clone());
-                                asset.rich_metadata = Some(rich);
                             }
+                            poster = Some(bm.poster_image.unwrap_or_else(|| {
+                                MediaArtwork::web_page_card(
+                                    &asset.title,
+                                    &clean_domain,
+                                    bm.site_name.as_deref(),
+                                    bm.description.as_deref(),
+                                    asset.source_url.as_deref(),
+                                    bm.theme_color.as_deref(),
+                                    bm.favicon_image.as_ref(),
+                                )
+                            }));
                         }
-                        poster = Some(bm.poster_image.unwrap_or_else(|| {
-                            MediaArtwork::web_page_card(
-                                &asset.title,
-                                &clean_domain,
-                                bm.site_name.as_deref(),
-                                bm.description.as_deref(),
-                                asset.source_url.as_deref(),
-                                bm.theme_color.as_deref(),
-                                bm.favicon_image.as_ref(),
-                            )
-                        }));
                     }
                 }
                 MediaKind::Document => {
@@ -2155,19 +2208,95 @@ impl MediaPipeline {
     }
 }
 
+fn is_transient_replace_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+    ) || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
 fn replace_file_atomic(src: &Path, dst: &Path) -> CoreResult<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    if dst.exists() {
-        let _ = fs::remove_file(dst);
+    // Fast path: direct rename is atomic on POSIX and succeeds on Windows when `dst` is absent.
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
     }
-    match fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            fs::copy(src, dst)?;
+
+    // Safe backup-swap path (critical on Windows where `fs::rename` fails when `dst` exists and
+    // deleting `dst` first would create a 404 window for concurrent Range readers).
+    let file_name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("media");
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..4 {
+        let backup =
+            dst.with_file_name(format!("{file_name}.{}.swap.bak", Uuid::new_v4().simple()));
+        let moved_existing = if dst.exists() {
+            match fs::rename(dst, &backup) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    let retryable = is_transient_replace_io_error(&err);
+                    last_err = Some(err);
+                    if retryable && attempt < 3 {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            40 * (attempt as u64 + 1),
+                        ));
+                        continue;
+                    }
+                    break;
+                }
+            }
+        } else {
+            false
+        };
+
+        match fs::rename(src, dst) {
+            Ok(()) => {
+                if moved_existing {
+                    let _ = fs::remove_file(&backup);
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                if moved_existing {
+                    let _ = fs::rename(&backup, dst);
+                }
+                let retryable = is_transient_replace_io_error(&err);
+                last_err = Some(err);
+                if retryable && attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(40 * (attempt as u64 + 1)));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
+    // Cross-volume fallback: stage into a sibling temp file on `dst`'s filesystem so the final
+    // swap remains atomic instead of truncating `dst` in-place via `fs::copy(src, dst)`.
+    let sibling_tmp =
+        dst.with_file_name(format!("{file_name}.{}.copy.tmp", Uuid::new_v4().simple()));
+    if let Err(copy_err) = fs::copy(src, &sibling_tmp) {
+        let _ = fs::remove_file(&sibling_tmp);
+        return Err(last_err.unwrap_or(copy_err).into());
+    }
+    let backup = dst.with_file_name(format!("{file_name}.{}.swap.bak", Uuid::new_v4().simple()));
+    let moved_existing = dst.exists() && fs::rename(dst, &backup).is_ok();
+    match fs::rename(&sibling_tmp, dst) {
+        Ok(()) => {
+            if moved_existing {
+                let _ = fs::remove_file(&backup);
+            }
             let _ = fs::remove_file(src);
             Ok(())
+        }
+        Err(rename_err) => {
+            if moved_existing {
+                let _ = fs::rename(&backup, dst);
+            }
+            let _ = fs::remove_file(&sibling_tmp);
+            Err(last_err.unwrap_or(rename_err).into())
         }
     }
 }
@@ -2481,5 +2610,36 @@ impl SampleLibrarySeeder {
             Rgba([accent[0], accent[1], accent[2], 180]),
         );
         MediaArtwork::encode_png(&DynamicImage::ImageRgba8(img))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn replace_file_atomic_swaps_existing_file_cleanly_without_leftover_backups() {
+        let tmp = tempdir().unwrap();
+        let dst = tmp.path().join("video.mp4");
+        let src = tmp.path().join("staged-video.mp4");
+
+        fs::write(&dst, b"old-bytes-0123456789").unwrap();
+        fs::write(&src, b"new-cloud-video-payload-abcdef").unwrap();
+
+        replace_file_atomic(&src, &dst).unwrap();
+
+        assert_eq!(fs::read(&dst).unwrap(), b"new-cloud-video-payload-abcdef");
+        assert!(!src.exists(), "source staged file should be moved");
+        let entries: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["video.mp4".to_string()],
+            "no temporary .bak files should remain after atomic swap"
+        );
     }
 }

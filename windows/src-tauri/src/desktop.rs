@@ -1645,7 +1645,7 @@ pub fn validate_hotkey_config(config: &HotkeyConfig) -> Result<(), String> {
     }
     let slots = [
         ("区域截图", config.capture_area.trim()),
-        ("显示/隐藏顶部抽屉", config.toggle_shelf.trim()),
+        ("显示/隐藏悬浮窗", config.toggle_shelf.trim()),
         ("收集剪贴板", config.collect_clipboard.trim()),
     ];
     let mut seen: HashMap<String, &'static str> = HashMap::new();
@@ -1674,7 +1674,7 @@ pub fn register_configured_hotkeys(app: &AppHandle, config: &HotkeyConfig) -> Re
 
     let bindings: [(&str, &'static str, &'static str); 3] = [
         (&config.capture_area, "capture", "区域截图"),
-        (&config.toggle_shelf, "shelf", "顶部抽屉"),
+        (&config.toggle_shelf, "shelf", "悬浮窗"),
         (&config.collect_clipboard, "clipboard", "收集剪贴板"),
     ];
 
@@ -1733,7 +1733,7 @@ pub fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
     let shelf_item = MenuItem::with_id(
         app,
         "tray:shelf",
-        "显示 / 隐藏顶部抽屉 (Alt+Shift+S)",
+        "显示 / 隐藏悬浮窗 (Alt+Shift+S)",
         true,
         None::<&str>,
     )
@@ -1741,7 +1741,7 @@ pub fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
     let minimal_item = MenuItem::with_id(
         app,
         "tray:minimal",
-        "极简低占用后台模式（仅保留顶部抽屉）",
+        "极简低占用后台模式（仅保留悬浮窗）",
         true,
         None::<&str>,
     )

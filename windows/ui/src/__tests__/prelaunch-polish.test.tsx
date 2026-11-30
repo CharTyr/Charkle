@@ -656,7 +656,7 @@ describe('Pre-Launch Comprehensive Bug Hunt & Polish Regressions (#148-#154)', (
         expect(saveSpy).toHaveBeenCalledWith(expect.objectContaining({ dockEdge: 'left' }));
       });
       expect(screen.getByText('悬停左侧中央自动展开')).toBeInTheDocument();
-      expect(screen.getByText(/鼠标移至屏幕左侧中央时轻滑唤出浮窗/)).toBeInTheDocument();
+      expect(screen.getByText(/鼠标移至屏幕左侧中央时轻滑唤出悬浮窗/)).toBeInTheDocument();
 
       // Switch to Right edge
       fireEvent.click(rightOpt);
@@ -664,7 +664,7 @@ describe('Pre-Launch Comprehensive Bug Hunt & Polish Regressions (#148-#154)', (
         expect(saveSpy).toHaveBeenCalledWith(expect.objectContaining({ dockEdge: 'right' }));
       });
       expect(screen.getByText('悬停右侧中央自动展开')).toBeInTheDocument();
-      expect(screen.getByText(/鼠标移至屏幕右侧中央时轻滑唤出浮窗/)).toBeInTheDocument();
+      expect(screen.getByText(/鼠标移至屏幕右侧中央时轻滑唤出悬浮窗/)).toBeInTheDocument();
     });
 
     it('TopEdgeDropShelf renders left/right docked edges with edge-flush hit-rects and expands sideways to waterfall on clicking 全部', async () => {

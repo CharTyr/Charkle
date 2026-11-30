@@ -53,8 +53,34 @@ const RESIZE_EDGES: readonly EdgeSpec[] = [
  */
 export const WindowResizeEdges: React.FC = () => {
   const windowMaximized = useCoordinatorStore((s) => s.windowMaximized);
+  const [isFullscreen, setIsFullscreen] = React.useState<boolean>(() => {
+    if (typeof document === 'undefined') return false;
+    return Boolean(
+      document.fullscreenElement ||
+        (document as Document & { webkitFullscreenElement?: Element | null })
+          .webkitFullscreenElement,
+    );
+  });
 
-  if (windowMaximized) {
+  React.useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const sync = () => {
+      const active = Boolean(
+        document.fullscreenElement ||
+          (document as Document & { webkitFullscreenElement?: Element | null })
+            .webkitFullscreenElement,
+      );
+      setIsFullscreen(active);
+    };
+    document.addEventListener('fullscreenchange', sync);
+    document.addEventListener('webkitfullscreenchange', sync);
+    return () => {
+      document.removeEventListener('fullscreenchange', sync);
+      document.removeEventListener('webkitfullscreenchange', sync);
+    };
+  }, []);
+
+  if (windowMaximized || isFullscreen) {
     return null;
   }
 

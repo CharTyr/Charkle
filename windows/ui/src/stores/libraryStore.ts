@@ -566,12 +566,14 @@ export interface LibraryState {
   error: string | null;
   mediaRevision: number;
   thumbnailRevisions: Record<string, number>;
+  videoRevisions: Record<string, number>;
   enrichingAssetIds: string[];
   enrichProgress: { completed: number; total: number } | null;
   enrichEngineLabel: string | null;
 
   bumpMediaRevision: () => void;
   bumpThumbnailRevisions: (assetIds: string[]) => void;
+  bumpVideoRevisions: (assetIds: readonly string[]) => void;
   bootstrap: (destination: SidebarDestination) => Promise<void>;
   refreshAll: (destination: SidebarDestination) => Promise<void>;
   refreshAssets: (destination: SidebarDestination) => Promise<void>;
@@ -938,6 +940,10 @@ function pruneGhostSelectionForDestination(
 let fetchSeq = 0;
 let sidebarMetaSeq = 0;
 let bootstrapInFlight: Promise<void> | null = null;
+// Tracks folder IDs currently being deleted so an early `library:changed` event from Rust
+// cannot query the just-deleted active folder and flash an empty-folder screen before
+// `deleteFolder` transitions destination back to `allItems`.
+const pendingDeletedFolderIds = new Set<string>();
 
 function resolvePostAwaitDestination(
   initialCoordDest: SidebarDestination,
@@ -970,6 +976,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   error: null,
   mediaRevision: 0,
   thumbnailRevisions: {},
+  videoRevisions: {},
   enrichingAssetIds: [],
   enrichProgress: null,
   enrichEngineLabel: null,
@@ -986,6 +993,17 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
         next[id] = (next[id] ?? 0) + 1;
       }
       return { thumbnailRevisions: next };
+    });
+  },
+
+  bumpVideoRevisions(assetIds) {
+    if (!assetIds || assetIds.length === 0) return;
+    set((s) => {
+      const next = { ...s.videoRevisions };
+      for (const id of assetIds) {
+        next[id] = (next[id] ?? 0) + 1;
+      }
+      return { videoRevisions: next };
     });
   },
 
@@ -1027,9 +1045,13 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   },
 
   async refreshAssets(destination) {
+    if (destination.type === 'folder' && pendingDeletedFolderIds.has(destination.id)) {
+      return;
+    }
     const seq = ++fetchSeq;
     const transport = getTransport();
-    set({ loading: true, error: null });
+    const showLoading = !get().bootstrapped;
+    set(showLoading ? { loading: true, error: null } : { error: null });
     try {
       const effectiveCriteria = buildCriteriaForDestination(destination, get().criteria);
       let fetched = await transport.fetchAssets(effectiveCriteria);
@@ -1058,10 +1080,14 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   },
 
   async refreshAll(destination) {
+    if (destination.type === 'folder' && pendingDeletedFolderIds.has(destination.id)) {
+      return;
+    }
     const seq = ++fetchSeq;
     const metaSeq = ++sidebarMetaSeq;
     const transport = getTransport();
-    set({ loading: true, error: null });
+    const showLoading = !get().bootstrapped;
+    set(showLoading ? { loading: true, error: null } : { error: null });
     try {
       const effectiveCriteria = buildCriteriaForDestination(destination, get().criteria);
       const [folders, smartFolders, tagCounts, inboxCount, fetchedAssets, fetchedAll] =
@@ -1424,15 +1450,24 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   async deleteFolder(id, trashContents, destination) {
     const folderName = get().folders.find((f) => f.id === id)?.name;
     const subtreeIds = new Set(getSubtreeFolderIds(get().folders, id));
+    const removedIds = trashContents ? subtreeIds : new Set([id]);
+    for (const rid of removedIds) {
+      pendingDeletedFolderIds.add(rid);
+    }
     try {
       await getTransport().deleteFolder(id, trashContents);
       const liveDest = useCoordinatorStore.getState().destination ?? destination;
-      if (liveDest.type === 'folder' && subtreeIds.has(liveDest.id)) {
-        useCoordinatorStore.getState().setDestination({ type: 'allItems' });
-        await get().refreshAll({ type: 'allItems' });
-      } else {
-        await get().refreshAll(liveDest);
+      const resolvedDest: SidebarDestination =
+        liveDest.type === 'folder' && removedIds.has(liveDest.id)
+          ? { type: 'allItems' }
+          : liveDest;
+      if (resolvedDest !== liveDest) {
+        useCoordinatorStore.getState().setDestination(resolvedDest);
       }
+      for (const rid of removedIds) {
+        pendingDeletedFolderIds.delete(rid);
+      }
+      await get().refreshAll(resolvedDest);
       useCoordinatorStore.getState().pushToast({
         message: trashContents
           ? folderName
@@ -1444,6 +1479,9 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
         tone: 'info',
       });
     } catch (err) {
+      for (const rid of removedIds) {
+        pendingDeletedFolderIds.delete(rid);
+      }
       useCoordinatorStore.getState().pushToast({
         message: `删除文件夹失败：${err instanceof Error ? err.message : String(err)}`,
         tone: 'error',
@@ -1635,19 +1673,26 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
             attachments.length > 1 ? index : null,
           );
       if (!result) {
-        if (detachedExistingLocalVideo) get().bumpMediaRevision();
+        if (detachedExistingLocalVideo) {
+          get().bumpVideoRevisions([postAsset.id]);
+          get().bumpMediaRevision();
+        }
         return null;
       }
       if (result.id === postAsset.id) {
         // Video was downloaded and combined directly onto this source website/post asset.
         // Preserve the user's existing title/notes/tags without overwriting them.
         get().patchSingleAssetInMemory(result);
+        get().bumpVideoRevisions([postAsset.id]);
         get().bumpMediaRevision();
         await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
         void useSyncAIStore.getState().refreshDownloadedVideoCache();
         return result;
       }
-      if (detachedExistingLocalVideo) get().bumpMediaRevision();
+      if (detachedExistingLocalVideo) {
+        get().bumpVideoRevisions([postAsset.id]);
+        get().bumpMediaRevision();
+      }
       await getTransport().updateAssets({
         assetIDs: [result.id],
         title: extractedTitle,
@@ -1657,7 +1702,10 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
       return { ...result, title: extractedTitle, notes: attributionNotes };
     } catch (err) {
-      if (detachedExistingLocalVideo) get().bumpMediaRevision();
+      if (detachedExistingLocalVideo) {
+        get().bumpVideoRevisions([postAsset.id]);
+        get().bumpMediaRevision();
+      }
       if (!opts?.silentToast) {
         useCoordinatorStore.getState().pushToast({
           message: `提取${postNoun}媒体失败：${err instanceof Error ? err.message : String(err)}`,
@@ -1707,15 +1755,20 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
           );
       if (result && result.id === webAsset.id) {
         get().patchSingleAssetInMemory(result);
+        get().bumpVideoRevisions([webAsset.id]);
         get().bumpMediaRevision();
       } else if (detachedExistingLocalVideo) {
+        get().bumpVideoRevisions([webAsset.id]);
         get().bumpMediaRevision();
       }
       await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
       void useSyncAIStore.getState().refreshDownloadedVideoCache();
       return result;
     } catch (err) {
-      if (detachedExistingLocalVideo) get().bumpMediaRevision();
+      if (detachedExistingLocalVideo) {
+        get().bumpVideoRevisions([webAsset.id]);
+        get().bumpMediaRevision();
+      }
       if (!opts?.silentToast) {
         useCoordinatorStore.getState().pushToast({
           message: `提取网页媒体失败：${err instanceof Error ? err.message : String(err)}`,
@@ -1765,7 +1818,10 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       const nextList = await transport.listDownloadedVideoCache().catch(() => undefined);
       useSyncAIStore.getState().applyCacheStatsSnapshot(report.cacheStats, nextList);
       await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, targetDest));
-      if (report.releasedAssetIds.length === 0 && detachIds.length > 0) {
+      if (report.releasedAssetIds.length > 0) {
+        get().bumpVideoRevisions(report.releasedAssetIds);
+      } else if (detachIds.length > 0) {
+        get().bumpVideoRevisions(detachIds);
         get().bumpMediaRevision();
       }
       if (!opts?.silentToast) {
@@ -1839,7 +1895,10 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       const nextList = await transport.listDownloadedVideoCache().catch(() => undefined);
       useSyncAIStore.getState().applyCacheStatsSnapshot(report.cacheStats, nextList);
       await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, targetDest));
-      if (report.releasedAssetIds.length === 0 && targetIds.size > 0) {
+      if (report.releasedAssetIds.length > 0) {
+        get().bumpVideoRevisions(report.releasedAssetIds);
+      } else if (targetIds.size > 0) {
+        get().bumpVideoRevisions([...targetIds]);
         get().bumpMediaRevision();
       }
       const count = report.releasedAssetIds.length;

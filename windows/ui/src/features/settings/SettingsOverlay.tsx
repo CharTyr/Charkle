@@ -74,7 +74,7 @@ const SETTINGS_SECTIONS: SettingsSectionDef[] = [
     id: 'capture',
     title: '采集与操作',
     tabs: [
-      { id: 'dropShelf', label: '顶部悬浮窗', icon: DropShelfNavIcon },
+      { id: 'dropShelf', label: '悬浮窗', icon: DropShelfNavIcon },
       { id: 'captureShortcuts', label: '采集与快捷键', icon: CaptureShortcutsNavIcon },
     ],
   },
@@ -98,7 +98,7 @@ const TAB_LABEL_MAP: Record<SettingsTabId, string> = {
   general: '通用',
   library: '素材库',
   sync: '云同步',
-  dropShelf: '顶部悬浮窗',
+  dropShelf: '悬浮窗',
   captureShortcuts: '采集与快捷键',
   ai: 'AI 智能',
   externalAgents: '外部 Agent',

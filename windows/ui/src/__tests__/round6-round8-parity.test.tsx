@@ -154,7 +154,7 @@ describe('Round 6 & Round 8 — Titlebar Actions, Manual Moodboard Picker, 3D Ri
       );
 
       const cameraBtn = screen.getByRole('button', { name: '区域截图采集' });
-      const shelfBtn = screen.getByRole('button', { name: '切换顶部悬浮窗' });
+      const shelfBtn = screen.getByRole('button', { name: '切换悬浮窗' });
 
       expect(cameraBtn.getAttribute('data-tauri-drag-region')).toBe('false');
       expect(shelfBtn.getAttribute('data-tauri-drag-region')).toBe('false');

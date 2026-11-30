@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { Dialog as BaseDialog } from '@base-ui/react/dialog';
 import { Dismiss16Regular } from '@fluentui/react-icons';
 
@@ -65,13 +65,33 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   ariaLabel,
   className = '',
   children,
-}) => (
+}) => {
+  // Record when the dialog transitioned to open so any trailing DOM click whose gesture began
+  // before the modal mounted (e.g. opening from a context/dropdown menu) can never dismiss it.
+  const wasOpenRef = useRef(false);
+  const openedAtRef = useRef(0);
+  if (open && !wasOpenRef.current) {
+    openedAtRef.current = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  }
+  wasOpenRef.current = open;
+
+  return (
   <BaseDialog.Root
     open={open}
     modal={true}
     disablePointerDismissal={!closeOnBackdrop}
     onOpenChange={(nextOpen, details) => {
       if (nextOpen) return;
+      if (
+        details.reason === 'outside-press' &&
+        details.event &&
+        typeof details.event.timeStamp === 'number' &&
+        details.event.timeStamp > 0 &&
+        details.event.timeStamp < openedAtRef.current
+      ) {
+        details.cancel();
+        return;
+      }
       if (
         details.reason === 'escape-key' &&
         (!closeOnEscape ||
@@ -157,4 +177,5 @@ export const ModalShell: React.FC<ModalShellProps> = ({
       </BaseDialog.Viewport>
     </BaseDialog.Portal>
   </BaseDialog.Root>
-);
+  );
+};
