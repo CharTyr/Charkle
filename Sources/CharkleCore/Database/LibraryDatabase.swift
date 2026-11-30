@@ -704,7 +704,7 @@ public final actor LibraryDatabase {
         }
         let source = query.isEmpty ? "assets a" : "assets_fts JOIN assets a ON a.rowid=assets_fts.rowid"
         let order = switch filters.sortBy {
-        case .newest: "a.created DESC"
+        case .newest, .custom: "a.created DESC"
         case .oldest: "a.created"
         case .nameAsc: "a.title COLLATE NOCASE"
         case .ratingDesc: "a.rating DESC, a.created DESC"

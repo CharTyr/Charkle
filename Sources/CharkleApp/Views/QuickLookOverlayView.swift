@@ -60,6 +60,83 @@ public struct QuickLookOverlayView: View {
     @State private var clipOutPointToken: Int = 0
     @State private var showVideoDownloadModal: Bool = false
     @State private var isReleasingLocalVideo: Bool = false
+    @State private var visualComparePair: VisualComparePair? = nil
+
+    private struct VisualComparePair: Equatable {
+        let groupKey: UUID
+        let baseID: UUID
+        let targetID: UUID
+    }
+
+    private var activeVersionSiblings: [AssetRecord] {
+        guard !asset.isTrashed else { return [] }
+        return library.versionStackSiblings(for: asset.id)
+    }
+
+    private var activeVersionGroupKey: UUID {
+        asset.richMetadata?.versionStack?.groupID ?? asset.id
+    }
+
+    private var supportsVisualVersionCompare: Bool {
+        asset.mediaKind != .document && activeVersionSiblings.count >= 2
+    }
+
+    private var isVisualComparing: Bool {
+        supportsVisualVersionCompare && visualComparePair?.groupKey == activeVersionGroupKey
+    }
+
+    private var activeVersionNumber: Int {
+        if let n = asset.richMetadata?.versionStack?.versionNumber, n >= 1 {
+            return n
+        }
+        if let idx = activeVersionSiblings.firstIndex(where: { $0.id == asset.id }) {
+            return idx + 1
+        }
+        return 1
+    }
+
+    private func toggleVisualVersionCompare() {
+        guard supportsVisualVersionCompare else { return }
+        if isVisualComparing {
+            visualComparePair = nil
+            return
+        }
+        let siblings = activeVersionSiblings
+        let primary = library.primaryVersionAsset(for: asset.id) ?? siblings.last ?? asset
+        let baseID: UUID
+        let targetID: UUID
+        if asset.id != primary.id {
+            baseID = primary.id
+            targetID = asset.id
+        } else {
+            baseID = siblings[siblings.count - 2].id
+            targetID = siblings[siblings.count - 1].id
+        }
+        visualComparePair = VisualComparePair(
+            groupKey: activeVersionGroupKey,
+            baseID: baseID,
+            targetID: targetID
+        )
+    }
+
+    private func consumeVisualDiffRequestIfNeeded() {
+        guard let req = coordinator.quickLookDiffRequest, asset.mediaKind != .document else { return }
+        let siblings = activeVersionSiblings
+        guard siblings.count >= 2 else {
+            coordinator.quickLookDiffRequest = nil
+            return
+        }
+        let baseID = req.baseAssetID.flatMap { id in siblings.contains(where: { $0.id == id }) ? id : nil }
+            ?? siblings[siblings.count - 2].id
+        let targetID = req.targetAssetID.flatMap { id in siblings.contains(where: { $0.id == id }) ? id : nil }
+            ?? siblings[siblings.count - 1].id
+        visualComparePair = VisualComparePair(
+            groupKey: activeVersionGroupKey,
+            baseID: baseID,
+            targetID: targetID
+        )
+        coordinator.quickLookDiffRequest = nil
+    }
 
     private var activeAccent: Color {
         CharkleTheme.accent(for: colorScheme, source: accentSource)
@@ -140,7 +217,8 @@ public struct QuickLookOverlayView: View {
     }
 
     private var supportsVisualTransform: Bool {
-        !asset.isGitHubRepo && !asset.isSocialPost
+        !isVisualComparing
+            && !asset.isGitHubRepo && !asset.isSocialPost
             && (asset.mediaKind == .image || asset.mediaKind == .designFile || asset.mediaKind == .animatedImage)
     }
 
@@ -292,6 +370,9 @@ public struct QuickLookOverlayView: View {
     private func estimatedFittedStageSize() -> CGSize {
         let availW = max(160, stageViewportSize.width - (coordinator.isInspectorVisible ? 56 : 96))
         let availH = max(160, stageViewportSize.height)
+        if isVisualComparing {
+            return CGSize(width: min(1160, availW), height: min(740, availH))
+        }
         if asset.mediaKind == .document && !asset.fileName.lowercased().hasSuffix(".swatch") {
             return CGSize(width: min(1020, availW), height: min(740, availH))
         }
@@ -394,6 +475,20 @@ public struct QuickLookOverlayView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
 
+                            if activeVersionSiblings.count >= 2 {
+                                Text("v\(activeVersionNumber)/\(activeVersionSiblings.count)")
+                                    .font(CharkleTheme.text(.caption, weight: .semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(CharkleTheme.accent(for: .dark, source: accentSource))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        CharkleTheme.accent(for: .dark, source: accentSource).opacity(0.18),
+                                        in: Capsule(style: .continuous)
+                                    )
+                                    .fixedSize()
+                            }
+
                             HStack(spacing: 8) {
                                 if asset.pixelWidth > 0 && asset.pixelHeight > 0 {
                                     Text("\(asset.pixelWidth) × \(asset.pixelHeight)")
@@ -406,6 +501,33 @@ public struct QuickLookOverlayView: View {
                             .fixedSize(horizontal: true, vertical: false)
 
                             Spacer(minLength: 12)
+
+                            if supportsVisualVersionCompare {
+                                Button(action: toggleVisualVersionCompare) {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: isVisualComparing ? "arrow.left" : "arrow.left.arrow.right")
+                                            .font(.system(size: 11, weight: .semibold))
+                                        Text(isVisualComparing ? "返回单图" : "对比差异")
+                                            .font(CharkleTheme.text(.caption, weight: .semibold))
+                                    }
+                                    .foregroundStyle(
+                                        isVisualComparing
+                                            ? CharkleTheme.accent(for: .dark, source: accentSource)
+                                            : .white.opacity(0.90)
+                                    )
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 28)
+                                    .charkleLiquidGlass(.darkNotch, in: Capsule(style: .continuous), interactive: true)
+                                }
+                                .buttonStyle(CharkleTactileButtonStyle())
+                                .fixedSize()
+                                .accessibilityLabel(isVisualComparing ? "退出视觉版本对比" : "并排或卷帘对比历史版本")
+                                .charkleTooltip(
+                                    isVisualComparing ? "返回单图预览" : "并排 / 卷帘对比历史版本",
+                                    group: "quicklook-top",
+                                    edge: .bottom
+                                )
+                            }
 
                             if isCinemaMode {
                                 HStack(spacing: 5) {
@@ -668,8 +790,15 @@ public struct QuickLookOverlayView: View {
             localVideoCaptureBridge.seek(to: req.seconds, autoPlay: req.autoPlay)
             coordinator.quickLookSeekRequest = nil
         }
+        .onChange(of: coordinator.quickLookDiffRequest) { _, _ in
+            consumeVisualDiffRequestIfNeeded()
+        }
         .task(id: asset.id) {
             let assetID = asset.id
+            if visualComparePair?.groupKey != activeVersionGroupKey {
+                visualComparePair = nil
+            }
+            consumeVisualDiffRequestIfNeeded()
             let isRichWebCard = asset.isGitHubRepo || asset.isSocialPost
             let wantsOriginalRaster = !isRichWebCard && (asset.mediaKind == .image || asset.mediaKind == .designFile)
 
@@ -767,6 +896,7 @@ public struct QuickLookOverlayView: View {
             highResImage = nil
             originalURL = nil
             isLoadingOriginalImage = false
+            visualComparePair = nil
         }
     }
 
@@ -774,7 +904,18 @@ public struct QuickLookOverlayView: View {
 
     @ViewBuilder
     private var mediaStage: some View {
-        if isBoundBookmarkLocalVideo, let url = originalURL {
+        if isVisualComparing, let pair = visualComparePair {
+            QuickLookVisualVersionCompareView(
+                siblings: activeVersionSiblings,
+                initialBaseID: pair.baseID,
+                initialTargetID: pair.targetID,
+                library: library,
+                onExitCompare: {
+                    visualComparePair = nil
+                }
+            )
+            .id(activeVersionGroupKey)
+        } else if isBoundBookmarkLocalVideo, let url = originalURL {
             QuickLookVideoPlayerView(
                 url: url,
                 autoPlay: coordinator.autoPlayVideo,
@@ -1711,7 +1852,15 @@ public struct QuickLookOverlayView: View {
 
         if isUnmodified {
             switch event.keyCode {
-            case 49, 53: // Space or Escape -> close Quick Look immediately
+            case 53: // Escape -> exit visual compare first, otherwise close Quick Look
+                if event.isARepeat { return nil }
+                if isVisualComparing {
+                    visualComparePair = nil
+                    return nil
+                }
+                performDismiss()
+                return nil
+            case 49: // Space -> close Quick Look immediately
                 if event.isARepeat { return nil }
                 performDismiss()
                 return nil

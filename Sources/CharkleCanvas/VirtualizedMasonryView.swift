@@ -733,6 +733,7 @@ public struct MasonryCallbacks {
     public var onOpenSourceURL: ((URL) -> Void)?
     public var onAddToSpecificMoodboard: (([UUID], UUID) -> Void)?
     public var onCreateMoodboardWithAssets: (([UUID]) -> Void)?
+    public var onReorderAssets: (([UUID], UUID, AssetReorderZone) -> Void)?
 
     public init(
         onOpenQuickLook: @escaping (AssetRecord) -> Void = { _ in },
@@ -759,7 +760,8 @@ public struct MasonryCallbacks {
         onOpenVersionDiff: @escaping (AssetRecord) -> Void = { _ in },
         onOpenSourceURL: ((URL) -> Void)? = nil,
         onAddToSpecificMoodboard: (([UUID], UUID) -> Void)? = nil,
-        onCreateMoodboardWithAssets: (([UUID]) -> Void)? = nil
+        onCreateMoodboardWithAssets: (([UUID]) -> Void)? = nil,
+        onReorderAssets: (([UUID], UUID, AssetReorderZone) -> Void)? = nil
     ) {
         self.onOpenQuickLook = onOpenQuickLook
         self.onDropExternalInputs = onDropExternalInputs
@@ -786,6 +788,7 @@ public struct MasonryCallbacks {
         self.onOpenSourceURL = onOpenSourceURL
         self.onAddToSpecificMoodboard = onAddToSpecificMoodboard
         self.onCreateMoodboardWithAssets = onCreateMoodboardWithAssets
+        self.onReorderAssets = onReorderAssets
     }
 }
 
@@ -2580,6 +2583,18 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
     // O(1) pasteboard changeCount cache for zero-XPC `draggingUpdated`
     private var cachedDragChangeCount: Int = -1
     private var cachedDragIsInternal: Bool = false
+    private var cachedDragAssetIDs: [UUID] = []
+
+    // Internal gallery card drag-to-reorder insertion indicator & demand-driven edge auto-scroll
+    private struct ActiveReorderTarget: Equatable {
+        let targetID: UUID
+        let zone: AssetReorderZone
+        let frame: CGRect
+    }
+    private let reorderIndicatorLayer = CALayer()
+    private var activeReorderTarget: ActiveReorderTarget?
+    private var dragReorderAutoscrollTimer: Timer?
+    private var lastDragWindowPoint: NSPoint?
 
     private let spacing: CGFloat = 12
     private let horizontalPadding: CGFloat = 20
@@ -2675,7 +2690,16 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
         marqueeLayer.isHidden = true
         root.addSublayer(marqueeLayer)
 
-        registerForDraggedTypes([.fileURL, .URL, .png, .tiff, .string])
+        reorderIndicatorLayer.actions = MasonryStaticLayerAssets.noImplicitActions
+        reorderIndicatorLayer.cornerRadius = 1.5
+        reorderIndicatorLayer.zPosition = 920
+        reorderIndicatorLayer.shadowOpacity = 0.28
+        reorderIndicatorLayer.shadowRadius = 4
+        reorderIndicatorLayer.shadowOffset = .zero
+        reorderIndicatorLayer.isHidden = true
+        root.addSublayer(reorderIndicatorLayer)
+
+        registerForDraggedTypes([CharkleDragIdentifiers.internalPasteboardType, .fileURL, .URL, .png, .tiff, .string])
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -2724,6 +2748,7 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
 
     isolated deinit {
         stopMarqueeAutoscrollTimer()
+        clearDragReorderState()
         removeLifecycleObservers()
         MasonryCardGeometryRegistry.shared.unregister(self)
     }
@@ -2784,6 +2809,19 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
         lastMarqueeEvent = nil
     }
 
+    private func clearDragReorderState() {
+        dragReorderAutoscrollTimer?.invalidate()
+        dragReorderAutoscrollTimer = nil
+        lastDragWindowPoint = nil
+        activeReorderTarget = nil
+        if !reorderIndicatorLayer.isHidden {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            reorderIndicatorLayer.isHidden = true
+            CATransaction.commit()
+        }
+    }
+
     private func suspendHoverAndTransientInteractions() {
         hoveredAssetID = nil
         hoverOverlayLayer.hide()
@@ -2806,6 +2844,7 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
         hoveredAssetID = nil
         hoverMediaPreview.stop()
         hoverOverlayLayer.releaseContents()
+        clearDragReorderState()
         legacyPinchSettleWorkItem?.cancel()
         legacyPinchSettleWorkItem = nil
         paneTransitionSettleWorkItem?.cancel()
@@ -4622,36 +4661,215 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
         context == .withinApplication ? [.move, .copy] : .copy
     }
 
-    // MARK: - External Drop Destination
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        clearDragReorderState()
+    }
+
+    // MARK: - Internal Card Reorder & External Drop Destination
+
+    private func refreshDragPasteboardCache(_ pasteboard: NSPasteboard) {
+        let changeCount = pasteboard.changeCount
+        guard changeCount != cachedDragChangeCount else { return }
+        cachedDragChangeCount = changeCount
+        cachedDragIsInternal = CharkleDragPasteboardResolver.isInternalDrag(pasteboard: pasteboard)
+        if cachedDragIsInternal {
+            let raw = pasteboard.string(forType: CharkleDragIdentifiers.internalPasteboardType)
+                ?? pasteboard.pasteboardItems?.first?.string(forType: CharkleDragIdentifiers.internalPasteboardType)
+                ?? pasteboard.string(forType: .string)
+            if let raw, let ids = CharkleDragIdentifiers.decodeAssetIDs(from: raw) {
+                cachedDragAssetIDs = ids
+            } else {
+                cachedDragAssetIDs = []
+            }
+        } else {
+            cachedDragAssetIDs = []
+        }
+    }
 
     private func isInternalCharkleDrag(_ pasteboard: NSPasteboard) -> Bool {
-        let changeCount = pasteboard.changeCount
-        if changeCount != cachedDragChangeCount {
-            cachedDragChangeCount = changeCount
-            cachedDragIsInternal = CharkleDragPasteboardResolver.isInternalDrag(pasteboard: pasteboard)
-        }
+        refreshDragPasteboardCache(pasteboard)
         return cachedDragIsInternal
     }
 
+    private func canReorderInternalDrag(_ pasteboard: NSPasteboard) -> Bool {
+        guard isInternalCharkleDrag(pasteboard),
+              callbacks.onReorderAssets != nil,
+              !cachedDragAssetIDs.isEmpty,
+              assets.count >= 2 else {
+            return false
+        }
+        return cachedDragAssetIDs.contains { assetIndexByID[$0] != nil }
+    }
+
+    private func updateReorderPreview(atWindowPoint windowPoint: NSPoint) {
+        let localPoint = convert(windowPoint, from: nil)
+        guard let hit = hitTestCard(at: localPoint) else {
+            activeReorderTarget = nil
+            if !reorderIndicatorLayer.isHidden {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                reorderIndicatorLayer.isHidden = true
+                CATransaction.commit()
+            }
+            return
+        }
+        let draggedSet = Set(cachedDragAssetIDs)
+        guard !draggedSet.contains(hit.asset.id) else {
+            activeReorderTarget = nil
+            if !reorderIndicatorLayer.isHidden {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                reorderIndicatorLayer.isHidden = true
+                CATransaction.commit()
+            }
+            return
+        }
+        let sourceIndex = cachedDragAssetIDs.compactMap { assetIndexByID[$0] }.min() ?? -1
+        let targetIndex = assetIndexByID[hit.asset.id] ?? -1
+        let axis: AssetReorderAxis = layoutMode == .horizontalJustified ? .horizontal : .masonry
+        let zone = CustomAssetOrderEngine.resolveReorderZone(
+            point: localPoint,
+            rect: hit.frame,
+            axis: axis,
+            sourceIndex: sourceIndex,
+            targetIndex: targetIndex,
+            isSingleDrag: cachedDragAssetIDs.count == 1
+        )
+        let target = ActiveReorderTarget(targetID: hit.asset.id, zone: zone, frame: hit.frame)
+        activeReorderTarget = target
+
+        let barWidth: CGFloat = 3
+        let rawX: CGFloat = zone == .before ? (hit.frame.minX - 7.5) : (hit.frame.maxX + 4.5)
+        let clampedX = max(4, min(max(4, bounds.width - barWidth - 4), rawX))
+        let accentCG = NSColor.controlAccentColor.cgColor
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        reorderIndicatorLayer.backgroundColor = accentCG
+        reorderIndicatorLayer.shadowColor = accentCG
+        reorderIndicatorLayer.frame = CGRect(
+            x: clampedX,
+            y: hit.frame.minY,
+            width: barWidth,
+            height: max(20, hit.frame.height)
+        )
+        reorderIndicatorLayer.isHidden = false
+        CATransaction.commit()
+    }
+
+    private func computeCurrentDragAutoScrollDelta() -> CGFloat {
+        guard let windowPoint = lastDragWindowPoint,
+              let scrollView = enclosingScrollView else { return 0 }
+        let ptInScroll = scrollView.convert(windowPoint, from: nil)
+        let sb = scrollView.bounds
+        guard ptInScroll.x >= sb.minX, ptInScroll.x <= sb.maxX else { return 0 }
+        // Convert AppKit bottom-up or flipped scrollView Y into top-down viewport Y
+        let pointerTopDownY = scrollView.isFlipped ? ptInScroll.y : (sb.height - ptInScroll.y)
+        let effectiveTop = min(max(0, topInset), 64)
+        return CustomAssetOrderEngine.computeEdgeAutoScrollDelta(
+            pointerY: pointerTopDownY,
+            topBoundary: effectiveTop,
+            bottomBoundary: sb.height
+        )
+    }
+
+    private func updateDragAutoScroll(atWindowPoint windowPoint: NSPoint) {
+        lastDragWindowPoint = windowPoint
+        let delta = computeCurrentDragAutoScrollDelta()
+        if delta == 0 {
+            dragReorderAutoscrollTimer?.invalidate()
+            dragReorderAutoscrollTimer = nil
+            return
+        }
+        guard dragReorderAutoscrollTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let step = self.computeCurrentDragAutoScrollDelta()
+                guard step != 0,
+                      let scrollView = self.enclosingScrollView,
+                      let windowPt = self.lastDragWindowPoint else {
+                    self.dragReorderAutoscrollTimer?.invalidate()
+                    self.dragReorderAutoscrollTimer = nil
+                    return
+                }
+                let clip = scrollView.contentView
+                let maxScrollY = max(0, self.bounds.height - clip.bounds.height)
+                let prevY = clip.bounds.origin.y
+                let nextY = max(0, min(maxScrollY, prevY + step))
+                guard abs(nextY - prevY) >= 0.25 else {
+                    self.dragReorderAutoscrollTimer?.invalidate()
+                    self.dragReorderAutoscrollTimer = nil
+                    return
+                }
+                clip.scroll(to: NSPoint(x: 0, y: nextY))
+                scrollView.reflectScrolledClipView(clip)
+                self.lastScrollY = nextY
+                self.syncVisibleTiles()
+                self.updateReorderPreview(atWindowPoint: windowPt)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        dragReorderAutoscrollTimer = timer
+    }
+
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        guard !isInternalCharkleDrag(sender.draggingPasteboard) else { return [] }
+        let pb = sender.draggingPasteboard
+        if isInternalCharkleDrag(pb) {
+            guard canReorderInternalDrag(pb) else {
+                clearDragReorderState()
+                return []
+            }
+            clearHoverState()
+            updateReorderPreview(atWindowPoint: sender.draggingLocation)
+            updateDragAutoScroll(atWindowPoint: sender.draggingLocation)
+            return .move
+        }
+        clearDragReorderState()
         onExternalDropTargetedChanged?(true)
         return .copy
     }
 
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        guard !isInternalCharkleDrag(sender.draggingPasteboard) else { return [] }
+        let pb = sender.draggingPasteboard
+        if isInternalCharkleDrag(pb) {
+            guard canReorderInternalDrag(pb) else {
+                clearDragReorderState()
+                return []
+            }
+            updateReorderPreview(atWindowPoint: sender.draggingLocation)
+            updateDragAutoScroll(atWindowPoint: sender.draggingLocation)
+            return .move
+        }
         return .copy
     }
 
     override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        clearDragReorderState()
         onExternalDropTargetedChanged?(false)
+    }
+
+    override func concludeDragOperation(_ sender: (any NSDraggingInfo)?) {
+        clearDragReorderState()
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         onExternalDropTargetedChanged?(false)
         let pb = sender.draggingPasteboard
-        guard !isInternalCharkleDrag(pb) else { return false }
+        if isInternalCharkleDrag(pb) {
+            guard canReorderInternalDrag(pb) else {
+                clearDragReorderState()
+                return false
+            }
+            updateReorderPreview(atWindowPoint: sender.draggingLocation)
+            let target = activeReorderTarget
+            let dragged = cachedDragAssetIDs
+            clearDragReorderState()
+            guard let target, let onReorder = callbacks.onReorderAssets else { return false }
+            onReorder(dragged, target.targetID, target.zone)
+            return true
+        }
+        clearDragReorderState()
 
         var inputs: [CaptureInput] = []
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
