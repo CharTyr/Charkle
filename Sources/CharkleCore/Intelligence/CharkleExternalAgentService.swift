@@ -3490,6 +3490,7 @@ public nonisolated struct CharkleExternalAgentService: Sendable {
         }
         switch str {
         case "newest": return .newest
+        case "custom": return .custom
         case "oldest": return .oldest
         case "name_asc", "nameasc", "name": return .nameAsc
         case "rating_desc", "ratingdesc", "rating": return .ratingDesc

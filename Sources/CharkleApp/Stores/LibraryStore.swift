@@ -136,8 +136,11 @@ public final class LibraryStore {
     @ObservationIgnored private var suppressDerivedAssetRebuild: Bool = false
     private static let recentTagsDefaultsKey = "com.charkle.recentlyTouchedTags"
     private static let tagUsageFreqDefaultsKey = "com.charkle.tagUsageFrequency"
+    private static let customAssetOrderDefaultsKey = "com.charkle.customAssetOrder.v1"
+    private static let gallerySortOrderDefaultsKey = "com.charkle.gallerySortOrder.v1"
     @ObservationIgnored private var recentlyTouchedTags: [String] = []
     @ObservationIgnored private var tagUsageFrequency: [String: Int] = [:]
+    public private(set) var customAssetOrder: [UUID] = []
 
     /// Most-recently-used manual/accepted tag names (most recent first) for autocomplete ranking.
     public var recentTagNames: [String] { recentlyTouchedTags }
@@ -150,6 +153,13 @@ public final class LibraryStore {
         self.thumbnailLoader = ThumbnailImageLoader(engine: engine)
         self.recentlyTouchedTags = UserDefaults.standard.stringArray(forKey: Self.recentTagsDefaultsKey) ?? []
         self.tagUsageFrequency = UserDefaults.standard.dictionary(forKey: Self.tagUsageFreqDefaultsKey) as? [String: Int] ?? [:]
+        if let rawOrder = UserDefaults.standard.stringArray(forKey: Self.customAssetOrderDefaultsKey) {
+            self.customAssetOrder = CustomAssetOrderEngine.normalize(rawOrder.compactMap(UUID.init(uuidString:)))
+        }
+        if let rawSort = UserDefaults.standard.string(forKey: Self.gallerySortOrderDefaultsKey),
+           let restoredSort = CharkleCore.SortOrder(rawValue: rawSort) {
+            self.filter.sortBy = restoredSort
+        }
         self.enrichmentObserver = NotificationCenter.default.addObserver(
             forName: CharkleCoreNotifications.libraryDidEnrichInBackground,
             object: nil,
@@ -545,7 +555,8 @@ public final class LibraryStore {
                         criteria: requestedFilter
                     )
                     let canonical = self.canonicalizeAssetsAgainstCache(folded)
-                    self.assets = canonical
+                    let ordered = self.applyCustomOrderIfNeeded(canonical, sortBy: requestedFilter.sortBy)
+                    self.assets = ordered
                     let trimmedQuery = requestedFilter.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmedQuery.isEmpty {
                         self.scheduleUnifiedSemanticEnhancement(
@@ -553,7 +564,7 @@ public final class LibraryStore {
                             requestedFilter: requestedFilter,
                             requestedSmartID: requestedSmartID,
                             assetsGen: assetsGen,
-                            literalAssets: canonical,
+                            literalAssets: ordered,
                             delayMilliseconds: 250
                         )
                     }
@@ -616,7 +627,8 @@ public final class LibraryStore {
                     criteria: requestedFilter
                 )
                 let canonical = self.canonicalizeAssetsAgainstCache(folded)
-                self.assets = canonical
+                let ordered = self.applyCustomOrderIfNeeded(canonical, sortBy: requestedFilter.sortBy)
+                self.assets = ordered
 
                 let trimmedQuery = requestedFilter.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmedQuery.isEmpty, let delayMs = semanticEnhancementDelayMs {
@@ -625,7 +637,7 @@ public final class LibraryStore {
                         requestedFilter: requestedFilter,
                         requestedSmartID: requestedSmartID,
                         assetsGen: gen,
-                        literalAssets: canonical,
+                        literalAssets: ordered,
                         delayMilliseconds: delayMs
                     )
                 }
@@ -646,6 +658,108 @@ public final class LibraryStore {
             }
             return item
         }
+    }
+
+    // MARK: - Gallery Sort & Custom Drag-to-Reorder
+
+    public struct CustomReorderOutcome: Sendable, Equatable {
+        public let changed: Bool
+        public let previousSortBy: CharkleCore.SortOrder
+        public let previousCustomOrder: [UUID]
+    }
+
+    private func applyCustomOrderIfNeeded(_ list: [AssetRecord], sortBy: CharkleCore.SortOrder) -> [AssetRecord] {
+        guard sortBy == .custom, !customAssetOrder.isEmpty else { return list }
+        return CustomAssetOrderEngine.applyCustomOrder(list, customOrder: customAssetOrder)
+    }
+
+    private func persistCustomAssetOrder(_ order: [UUID]) {
+        let normalized = CustomAssetOrderEngine.normalize(order)
+        if normalized.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.customAssetOrderDefaultsKey)
+        } else {
+            UserDefaults.standard.set(normalized.map(\.uuidString), forKey: Self.customAssetOrderDefaultsKey)
+        }
+    }
+
+    private func persistSortOrder(_ sortBy: CharkleCore.SortOrder) {
+        if sortBy == .newest {
+            UserDefaults.standard.removeObject(forKey: Self.gallerySortOrderDefaultsKey)
+        } else {
+            UserDefaults.standard.set(sortBy.rawValue, forKey: Self.gallerySortOrderDefaultsKey)
+        }
+    }
+
+    public func setSortOrder(_ order: CharkleCore.SortOrder) async {
+        filter.sortBy = order
+        persistSortOrder(order)
+        await refreshAssets()
+    }
+
+    /// Reorders one or more dragged gallery cards before or after `targetAssetID`,
+    /// preserving non-visible library ordering, persisting to UserDefaults, and switching to `.custom`.
+    @discardableResult
+    public func reorderCustomAssets(
+        draggedIDs: [UUID],
+        targetAssetID: UUID,
+        zone: AssetReorderZone
+    ) -> CustomReorderOutcome {
+        let previousSortBy = filter.sortBy
+        let previousCustomOrder = customAssetOrder
+        let visibleAssets = assets
+        guard visibleAssets.count >= 2, !draggedIDs.isEmpty else {
+            return CustomReorderOutcome(
+                changed: false,
+                previousSortBy: previousSortBy,
+                previousCustomOrder: previousCustomOrder
+            )
+        }
+
+        let nonTrashedAll = Array(allAssetsByID.values.filter { !$0.isTrashed })
+        let fullBaselineIDs = CustomAssetOrderEngine.buildFullBaselineOrder(
+            visibleAssets: visibleAssets,
+            allNonTrashedAssets: nonTrashedAll,
+            previousSortBy: previousSortBy,
+            previousCustomOrder: previousCustomOrder
+        )
+
+        let result = CustomAssetOrderEngine.computeReorderedIDs(
+            currentOrderedIDs: fullBaselineIDs,
+            draggedIDs: draggedIDs,
+            targetAssetID: targetAssetID,
+            zone: zone
+        )
+        guard result.changed else {
+            return CustomReorderOutcome(
+                changed: false,
+                previousSortBy: previousSortBy,
+                previousCustomOrder: previousCustomOrder
+            )
+        }
+
+        let nextVisible = CustomAssetOrderEngine.applyCustomOrder(visibleAssets, customOrder: result.order)
+        customAssetOrder = result.order
+        persistCustomAssetOrder(result.order)
+        if filter.sortBy != .custom {
+            filter.sortBy = .custom
+        }
+        persistSortOrder(.custom)
+        assets = nextVisible
+
+        return CustomReorderOutcome(
+            changed: true,
+            previousSortBy: previousSortBy,
+            previousCustomOrder: previousCustomOrder
+        )
+    }
+
+    public func restoreCustomSortState(order: [UUID], sortBy: CharkleCore.SortOrder) async {
+        let normalized = CustomAssetOrderEngine.normalize(order)
+        customAssetOrder = normalized
+        persistCustomAssetOrder(normalized)
+        filter.sortBy = sortBy
+        persistSortOrder(sortBy)
+        await refreshAssets()
     }
 
     private func applyActiveSmartFolderIfNeeded(_ list: [AssetRecord]) -> [AssetRecord] {

@@ -50,6 +50,7 @@ public struct GalleryFilmstripView: View {
     public let onOpenVersionDiff: ((AssetRecord) -> Void)?
     public let onSetPrimaryVersion: ((UUID) -> Void)?
     public let onUnstackVersion: ((UUID) -> Void)?
+    public let onReorderAssets: (([UUID], UUID, AssetReorderZone) -> Void)?
 
     @State private var focusedAssetID: UUID?
     @State private var previewImage: NSImage?
@@ -103,7 +104,8 @@ public struct GalleryFilmstripView: View {
         onMergeIntoVersionStack: (([UUID], UUID?) -> Void)? = nil,
         onOpenVersionDiff: ((AssetRecord) -> Void)? = nil,
         onSetPrimaryVersion: ((UUID) -> Void)? = nil,
-        onUnstackVersion: ((UUID) -> Void)? = nil
+        onUnstackVersion: ((UUID) -> Void)? = nil,
+        onReorderAssets: (([UUID], UUID, AssetReorderZone) -> Void)? = nil
     ) {
         self.assets = assets
         self.folders = folders
@@ -141,6 +143,7 @@ public struct GalleryFilmstripView: View {
         self.onOpenVersionDiff = onOpenVersionDiff
         self.onSetPrimaryVersion = onSetPrimaryVersion
         self.onUnstackVersion = onUnstackVersion
+        self.onReorderAssets = onReorderAssets
     }
 
     private func resolveActiveSelection() -> (asset: AssetRecord, index: Int)? {
@@ -317,6 +320,7 @@ public struct GalleryFilmstripView: View {
                 effectiveTargetIDs: { item in
                     effectiveTargetIDs(for: item)
                 },
+                onReorderAssets: onReorderAssets,
                 contextMenuBuilder: { item in
                     assetContextMenu(for: item)
                 }
@@ -1368,14 +1372,27 @@ private struct FilmstripScrubberBar<ContextMenuContent: View>: View {
     let isQuickLookPresented: Bool
     let onSelectItem: (AssetRecord) -> Void
     let effectiveTargetIDs: (AssetRecord) -> [UUID]
+    let onReorderAssets: (([UUID], UUID, AssetReorderZone) -> Void)?
     @ViewBuilder let contextMenuBuilder: (AssetRecord) -> ContextMenuContent
+
+    @State private var activeDraggedIDs: [UUID] = []
+    @State private var dropIndicator: (targetID: UUID, zone: AssetReorderZone)? = nil
+
+    private var dropUTTypes: [UTType] {
+        var types: [UTType] = []
+        if let custom = UTType(CharkleDragIdentifiers.internalPasteboardType.rawValue) {
+            types.append(custom)
+        }
+        types.append(.plainText)
+        return types
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 8) {
-                    ForEach(assets) { item in
-                        cell(for: item)
+                    ForEach(Array(assets.enumerated()), id: \.element.id) { idx, item in
+                        cell(for: item, index: idx)
                     }
                 }
                 .padding(.horizontal, 18)
@@ -1393,11 +1410,12 @@ private struct FilmstripScrubberBar<ContextMenuContent: View>: View {
         }
     }
 
-    private func cell(for item: AssetRecord) -> some View {
+    private func cell(for item: AssetRecord, index: Int) -> some View {
         let isFocused = activeAssetID == item.id
         let isSelected = selectedAssetIDs.contains(item.id)
         let thumbW: CGFloat = max(46, min(116, 68 * CGFloat(max(0.6, min(1.75, item.aspectRatio)))))
         let thumbRadius = CharkleTheme.Radius.concentricInner(outer: CharkleTheme.Radius.popoverOuter, padding: 8)
+        let activeZone: AssetReorderZone? = (dropIndicator?.targetID == item.id) ? dropIndicator?.zone : nil
 
         return AssetThumbnailSurface(
             asset: item,
@@ -1415,6 +1433,24 @@ private struct FilmstripScrubberBar<ContextMenuContent: View>: View {
                     lineWidth: isFocused ? 2.5 : (isSelected ? 1.5 : CharkleTheme.hairlineWidth)
                 )
         )
+        .overlay(alignment: .leading) {
+            if activeZone == .before {
+                Capsule(style: .continuous)
+                    .fill(Color.accentColor)
+                    .frame(width: 2.5, height: 64)
+                    .offset(x: -5.5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .trailing) {
+            if activeZone == .after {
+                Capsule(style: .continuous)
+                    .fill(Color.accentColor)
+                    .frame(width: 2.5, height: 64)
+                    .offset(x: 5.5)
+                    .allowsHitTesting(false)
+            }
+        }
         .scaleEffect(isFocused && !reduceMotion ? 1.04 : 1.0)
         .animation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion), value: isFocused)
         .contentShape(RoundedRectangle(cornerRadius: thumbRadius, style: .continuous))
@@ -1427,6 +1463,7 @@ private struct FilmstripScrubberBar<ContextMenuContent: View>: View {
         .id(item.id)
         .onDrag {
             let ids = effectiveTargetIDs(item)
+            activeDraggedIDs = ids
             let provider = NSItemProvider()
             let encoded = CharkleDragIdentifiers.encode(assetIDs: ids)
             provider.registerDataRepresentation(forTypeIdentifier: CharkleDragIdentifiers.internalPasteboardType.rawValue, visibility: .ownProcess) { completion in
@@ -1449,5 +1486,109 @@ private struct FilmstripScrubberBar<ContextMenuContent: View>: View {
             }
             return provider
         }
+        .onDrop(
+            of: dropUTTypes,
+            delegate: FilmstripCardDropDelegate(
+                targetItemID: item.id,
+                targetIndex: index,
+                cardWidth: thumbW,
+                assets: assets,
+                activeDraggedIDs: $activeDraggedIDs,
+                dropIndicator: $dropIndicator,
+                onReorderAssets: onReorderAssets
+            )
+        )
+    }
+}
+
+@MainActor
+private final class FilmstripReorderCallbackBox {
+    let handler: ([UUID], UUID, AssetReorderZone) -> Void
+    init(_ handler: @escaping ([UUID], UUID, AssetReorderZone) -> Void) {
+        self.handler = handler
+    }
+}
+
+private struct FilmstripCardDropDelegate: DropDelegate {
+    let targetItemID: UUID
+    let targetIndex: Int
+    let cardWidth: CGFloat
+    let assets: [AssetRecord]
+    @Binding var activeDraggedIDs: [UUID]
+    @Binding var dropIndicator: (targetID: UUID, zone: AssetReorderZone)?
+    let onReorderAssets: (([UUID], UUID, AssetReorderZone) -> Void)?
+
+    private func resolvedZone(for location: CGPoint) -> AssetReorderZone {
+        let sourceIdx = activeDraggedIDs.compactMap { id in
+            assets.firstIndex(where: { $0.id == id })
+        }.min() ?? -1
+        return CustomAssetOrderEngine.resolveReorderZone(
+            point: location,
+            rect: CGRect(x: 0, y: 0, width: max(1, cardWidth), height: 68),
+            axis: .horizontal,
+            sourceIndex: sourceIdx,
+            targetIndex: targetIndex,
+            isSingleDrag: activeDraggedIDs.count <= 1
+        )
+    }
+
+    func validateDrop(info: DropInfo) -> Bool {
+        guard onReorderAssets != nil, assets.count >= 2 else { return false }
+        if !activeDraggedIDs.isEmpty {
+            return !activeDraggedIDs.contains(targetItemID)
+        }
+        let customID = CharkleDragIdentifiers.internalPasteboardType.rawValue
+        return info.hasItemsConforming(to: [UTType(customID) ?? .plainText, .plainText])
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard validateDrop(info: info) else {
+            if dropIndicator?.targetID == targetItemID {
+                dropIndicator = nil
+            }
+            return DropProposal(operation: .forbidden)
+        }
+        dropIndicator = (targetID: targetItemID, zone: resolvedZone(for: info.location))
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        if dropIndicator?.targetID == targetItemID {
+            dropIndicator = nil
+        }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let zone = dropIndicator?.targetID == targetItemID
+            ? (dropIndicator?.zone ?? resolvedZone(for: info.location))
+            : resolvedZone(for: info.location)
+        dropIndicator = nil
+        guard let onReorderAssets else { return false }
+
+        if !activeDraggedIDs.isEmpty {
+            let ids = activeDraggedIDs
+            activeDraggedIDs = []
+            guard !ids.contains(targetItemID) else { return false }
+            onReorderAssets(ids, targetItemID, zone)
+            return true
+        }
+
+        let customID = CharkleDragIdentifiers.internalPasteboardType.rawValue
+        let targetID = targetItemID
+        let callbackBox = FilmstripReorderCallbackBox(onReorderAssets)
+        for provider in info.itemProviders(for: [UTType(customID) ?? .plainText, .plainText]) {
+            let typeID = provider.hasItemConformingToTypeIdentifier(customID) ? customID : UTType.plainText.identifier
+            provider.loadDataRepresentation(forTypeIdentifier: typeID) { data, _ in
+                guard let data, let raw = String(data: data, encoding: .utf8) else { return }
+                Task { @MainActor in
+                    guard let ids = CharkleDragIdentifiers.decodeAssetIDs(from: raw),
+                          !ids.isEmpty,
+                          !ids.contains(targetID) else { return }
+                    callbackBox.handler(ids, targetID, zone)
+                }
+            }
+            return true
+        }
+        return false
     }
 }

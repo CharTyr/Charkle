@@ -969,6 +969,9 @@ public struct MainWindowView: View {
                             _ = await library.unstackVersion(assetID)
                             coordinator.showToast("已拆分为独立素材", icon: "rectangle.portrait.and.arrow.right")
                         }
+                    },
+                    onReorderAssets: coordinator.selectedDestination == .trash ? nil : { draggedIDs, targetAssetID, zone in
+                        handleGalleryDragReorder(draggedIDs: draggedIDs, targetAssetID: targetAssetID, zone: zone)
                     }
                 )
             } else if coordinator.galleryLayoutMode == .compactList {
@@ -1209,6 +1212,9 @@ public struct MainWindowView: View {
                         onCreateMoodboardWithAssets: { ids in
                             library.selectedAssetIDs = Set(ids)
                             coordinator.presentMoodboardGenerator(entry: ids.count >= 2 ? .selection : .seedAssets)
+                        },
+                        onReorderAssets: coordinator.selectedDestination == .trash ? nil : { draggedIDs, targetAssetID, zone in
+                            handleGalleryDragReorder(draggedIDs: draggedIDs, targetAssetID: targetAssetID, zone: zone)
                         }
                     )
                 )
@@ -1771,8 +1777,7 @@ public struct MainWindowView: View {
             Menu {
                 ForEach(SortOrder.allCases, id: \.self) { order in
                     Button {
-                        library.filter.sortBy = order
-                        Task { await library.refreshAssets() }
+                        Task { await library.setSortOrder(order) }
                     } label: {
                         HStack {
                             Text(order.localizedLabel)
@@ -4463,6 +4468,33 @@ public struct MainWindowView: View {
                 baseAssetID: baseID,
                 targetAssetID: targetID,
                 playlist: playlist
+            )
+        }
+    }
+
+    private func handleGalleryDragReorder(
+        draggedIDs: [UUID],
+        targetAssetID: UUID,
+        zone: AssetReorderZone
+    ) {
+        let outcome = library.reorderCustomAssets(
+            draggedIDs: draggedIDs,
+            targetAssetID: targetAssetID,
+            zone: zone
+        )
+        guard outcome.changed else { return }
+        if outcome.previousSortBy != .custom {
+            let prevOrder = outcome.previousCustomOrder
+            let prevSort = outcome.previousSortBy
+            coordinator.showToast(
+                "已切换为自定义排序",
+                icon: "arrow.up.arrow.down",
+                actionTitle: "撤销",
+                onAction: {
+                    Task {
+                        await library.restoreCustomSortState(order: prevOrder, sortBy: prevSort)
+                    }
+                }
             )
         }
     }

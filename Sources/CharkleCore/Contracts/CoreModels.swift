@@ -2486,6 +2486,7 @@ public struct SmartFolderRecord: Codable, Hashable, Identifiable, Sendable {
 
 public enum SortOrder: String, Codable, CaseIterable, Hashable, Sendable {
     case newest
+    case custom
     case oldest
     case nameAsc
     case ratingDesc
@@ -2495,6 +2496,7 @@ public enum SortOrder: String, Codable, CaseIterable, Hashable, Sendable {
     public var localizedLabel: String {
         switch self {
         case .newest: "最新添加"
+        case .custom: "自定义"
         case .oldest: "最早添加"
         case .nameAsc: "名称 A→Z"
         case .ratingDesc: "评分最高"

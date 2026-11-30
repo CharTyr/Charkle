@@ -57,7 +57,7 @@ public actor PlaceholderCharkleEngine: CharkleEngineProtocol {
             return true
         }
         switch criteria.sortBy {
-        case .newest, .relevance:
+        case .newest, .custom, .relevance:
             result.sort { $0.createdAt > $1.createdAt }
         case .oldest:
             result.sort { $0.createdAt < $1.createdAt }
