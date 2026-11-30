@@ -134,6 +134,7 @@ public final class LibraryStore {
     @ObservationIgnored private var isUpdatingAssetsInPlace: Bool = false
     @ObservationIgnored private var suppressAssetsRevisionIncrement: Bool = false
     @ObservationIgnored private var suppressDerivedAssetRebuild: Bool = false
+    @ObservationIgnored private var savedSortByBeforeRecent: CharkleCore.SortOrder? = nil
     private static let recentTagsDefaultsKey = "com.charkle.recentlyTouchedTags"
     private static let tagUsageFreqDefaultsKey = "com.charkle.tagUsageFrequency"
     private static let customAssetOrderDefaultsKey = "com.charkle.customAssetOrder.v1"
@@ -347,7 +348,12 @@ public final class LibraryStore {
         semanticSearchReport = nil
         isRunningSemanticSearch = false
 
+        let wasRecent = (filter.onlyRecentDays != nil)
         var nextFilter = filter
+        if destination != .recent, wasRecent, let restoredSort = savedSortByBeforeRecent {
+            nextFilter.sortBy = restoredSort
+            savedSortByBeforeRecent = nil
+        }
         nextFilter.folderID = nil
         nextFilter.includeSubfolders = false
         nextFilter.onlyInbox = false
@@ -371,6 +377,9 @@ public final class LibraryStore {
         case .untagged:
             nextFilter.onlyUntagged = true
         case .recent:
+            if !wasRecent {
+                savedSortByBeforeRecent = filter.sortBy
+            }
             nextFilter.onlyRecentDays = 14
             nextFilter.sortBy = .newest
         case .trash:
@@ -691,6 +700,7 @@ public final class LibraryStore {
     }
 
     public func setSortOrder(_ order: CharkleCore.SortOrder) async {
+        savedSortByBeforeRecent = nil
         filter.sortBy = order
         persistSortOrder(order)
         await refreshAssets()
@@ -740,6 +750,7 @@ public final class LibraryStore {
         let nextVisible = CustomAssetOrderEngine.applyCustomOrder(visibleAssets, customOrder: result.order)
         customAssetOrder = result.order
         persistCustomAssetOrder(result.order)
+        savedSortByBeforeRecent = nil
         if filter.sortBy != .custom {
             filter.sortBy = .custom
         }
@@ -757,6 +768,7 @@ public final class LibraryStore {
         let normalized = CustomAssetOrderEngine.normalize(order)
         customAssetOrder = normalized
         persistCustomAssetOrder(normalized)
+        savedSortByBeforeRecent = nil
         filter.sortBy = sortBy
         persistSortOrder(sortBy)
         await refreshAssets()

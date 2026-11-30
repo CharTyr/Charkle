@@ -4724,7 +4724,8 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
             }
             return
         }
-        let sourceIndex = cachedDragAssetIDs.compactMap { assetIndexByID[$0] }.min() ?? -1
+        let sourceIndices = cachedDragAssetIDs.compactMap { assetIndexByID[$0] }
+        let sourceIndex = sourceIndices.min() ?? -1
         let targetIndex = assetIndexByID[hit.asset.id] ?? -1
         let axis: AssetReorderAxis = layoutMode == .horizontalJustified ? .horizontal : .masonry
         let zone = CustomAssetOrderEngine.resolveReorderZone(
@@ -4733,7 +4734,8 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
             axis: axis,
             sourceIndex: sourceIndex,
             targetIndex: targetIndex,
-            isSingleDrag: cachedDragAssetIDs.count == 1
+            isSingleDrag: cachedDragAssetIDs.count == 1,
+            sourceIndices: sourceIndices
         )
         let target = ActiveReorderTarget(targetID: hit.asset.id, zone: zone, frame: hit.frame)
         activeReorderTarget = target

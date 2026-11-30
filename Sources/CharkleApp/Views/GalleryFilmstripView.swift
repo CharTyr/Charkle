@@ -1375,7 +1375,7 @@ private struct FilmstripScrubberBar<ContextMenuContent: View>: View {
     let onReorderAssets: (([UUID], UUID, AssetReorderZone) -> Void)?
     @ViewBuilder let contextMenuBuilder: (AssetRecord) -> ContextMenuContent
 
-    @State private var activeDraggedIDs: [UUID] = []
+    @State private var activeDragSession: FilmstripDragSession? = nil
     @State private var dropIndicator: (targetID: UUID, zone: AssetReorderZone)? = nil
 
     private var dropUTTypes: [UTType] {
@@ -1463,7 +1463,7 @@ private struct FilmstripScrubberBar<ContextMenuContent: View>: View {
         .id(item.id)
         .onDrag {
             let ids = effectiveTargetIDs(item)
-            activeDraggedIDs = ids
+            activeDragSession = FilmstripDragSession(ids: ids, boundChangeCount: nil)
             let provider = NSItemProvider()
             let encoded = CharkleDragIdentifiers.encode(assetIDs: ids)
             provider.registerDataRepresentation(forTypeIdentifier: CharkleDragIdentifiers.internalPasteboardType.rawValue, visibility: .ownProcess) { completion in
@@ -1493,11 +1493,56 @@ private struct FilmstripScrubberBar<ContextMenuContent: View>: View {
                 targetIndex: index,
                 cardWidth: thumbW,
                 assets: assets,
-                activeDraggedIDs: $activeDraggedIDs,
+                activeDragSession: $activeDragSession,
                 dropIndicator: $dropIndicator,
                 onReorderAssets: onReorderAssets
             )
         )
+    }
+}
+
+struct FilmstripDragSession: Equatable, Sendable {
+    var ids: [UUID]
+    var boundChangeCount: Int?
+
+    /// Resolves dragged asset IDs strictly for the current drag pasteboard session, clearing stale
+    /// cancelled/ended sessions whenever `changeCount` advances or non-Charkle text is dragged.
+    static func resolveLiveIDs(
+        session: inout FilmstripDragSession?,
+        pasteboardChangeCount: Int,
+        pasteboardRawString: String?,
+        hasInternalPasteboardType: Bool
+    ) -> [UUID] {
+        if let pasteboardRawString {
+            if let decoded = CharkleDragIdentifiers.decodeAssetIDs(from: pasteboardRawString), !decoded.isEmpty {
+                session = FilmstripDragSession(ids: decoded, boundChangeCount: pasteboardChangeCount)
+                return decoded
+            } else {
+                // Current drag pasteboard carries plain text or foreign content -> invalidate any prior session.
+                session = nil
+                return []
+            }
+        }
+
+        guard var current = session else {
+            return []
+        }
+
+        if let bound = current.boundChangeCount {
+            guard bound == pasteboardChangeCount, hasInternalPasteboardType else {
+                session = nil
+                return []
+            }
+            return current.ids
+        } else {
+            guard hasInternalPasteboardType else {
+                session = nil
+                return []
+            }
+            current.boundChangeCount = pasteboardChangeCount
+            session = current
+            return current.ids
+        }
     }
 }
 
@@ -1514,41 +1559,74 @@ private struct FilmstripCardDropDelegate: DropDelegate {
     let targetIndex: Int
     let cardWidth: CGFloat
     let assets: [AssetRecord]
-    @Binding var activeDraggedIDs: [UUID]
+    @Binding var activeDragSession: FilmstripDragSession?
     @Binding var dropIndicator: (targetID: UUID, zone: AssetReorderZone)?
     let onReorderAssets: (([UUID], UUID, AssetReorderZone) -> Void)?
 
-    private func resolvedZone(for location: CGPoint) -> AssetReorderZone {
-        let sourceIdx = activeDraggedIDs.compactMap { id in
+    private func currentSessionIDs(info: DropInfo) -> [UUID] {
+        let dragPB = NSPasteboard(name: .drag)
+        let raw = dragPB.string(forType: CharkleDragIdentifiers.internalPasteboardType)
+            ?? dragPB.pasteboardItems?.first?.string(forType: CharkleDragIdentifiers.internalPasteboardType)
+            ?? dragPB.string(forType: .string)
+        let customID = CharkleDragIdentifiers.internalPasteboardType.rawValue
+        let hasInternalType = (dragPB.types?.contains(CharkleDragIdentifiers.internalPasteboardType) == true)
+            || (UTType(customID).map { info.hasItemsConforming(to: [$0]) } ?? false)
+        return FilmstripDragSession.resolveLiveIDs(
+            session: &activeDragSession,
+            pasteboardChangeCount: dragPB.changeCount,
+            pasteboardRawString: raw,
+            hasInternalPasteboardType: hasInternalType
+        )
+    }
+
+    private func resolvedZone(for location: CGPoint, draggedIDs: [UUID]) -> AssetReorderZone {
+        let sourceIndices = draggedIDs.compactMap { id in
             assets.firstIndex(where: { $0.id == id })
-        }.min() ?? -1
+        }
+        let sourceIdx = sourceIndices.min() ?? -1
         return CustomAssetOrderEngine.resolveReorderZone(
             point: location,
             rect: CGRect(x: 0, y: 0, width: max(1, cardWidth), height: 68),
             axis: .horizontal,
             sourceIndex: sourceIdx,
             targetIndex: targetIndex,
-            isSingleDrag: activeDraggedIDs.count <= 1
+            isSingleDrag: draggedIDs.count <= 1,
+            sourceIndices: sourceIndices
         )
     }
 
     func validateDrop(info: DropInfo) -> Bool {
         guard onReorderAssets != nil, assets.count >= 2 else { return false }
-        if !activeDraggedIDs.isEmpty {
-            return !activeDraggedIDs.contains(targetItemID)
+        let liveIDs = currentSessionIDs(info: info)
+        if !liveIDs.isEmpty {
+            return !liveIDs.contains(targetItemID)
         }
-        let customID = CharkleDragIdentifiers.internalPasteboardType.rawValue
-        return info.hasItemsConforming(to: [UTType(customID) ?? .plainText, .plainText])
+        if let customUT = UTType(CharkleDragIdentifiers.internalPasteboardType.rawValue),
+           info.hasItemsConforming(to: [customUT]) {
+            return true
+        }
+        return false
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        guard validateDrop(info: info) else {
+        let liveIDs = currentSessionIDs(info: info)
+        let canAccept: Bool
+        if onReorderAssets == nil || assets.count < 2 {
+            canAccept = false
+        } else if !liveIDs.isEmpty {
+            canAccept = !liveIDs.contains(targetItemID)
+        } else if let customUT = UTType(CharkleDragIdentifiers.internalPasteboardType.rawValue) {
+            canAccept = info.hasItemsConforming(to: [customUT])
+        } else {
+            canAccept = false
+        }
+        guard canAccept else {
             if dropIndicator?.targetID == targetItemID {
                 dropIndicator = nil
             }
             return DropProposal(operation: .forbidden)
         }
-        dropIndicator = (targetID: targetItemID, zone: resolvedZone(for: info.location))
+        dropIndicator = (targetID: targetItemID, zone: resolvedZone(for: info.location, draggedIDs: liveIDs))
         return DropProposal(operation: .move)
     }
 
@@ -1559,32 +1637,47 @@ private struct FilmstripCardDropDelegate: DropDelegate {
     }
 
     func performDrop(info: DropInfo) -> Bool {
+        let liveIDs = currentSessionIDs(info: info)
+        let fallbackZone = resolvedZone(for: info.location, draggedIDs: liveIDs)
         let zone = dropIndicator?.targetID == targetItemID
-            ? (dropIndicator?.zone ?? resolvedZone(for: info.location))
-            : resolvedZone(for: info.location)
+            ? (dropIndicator?.zone ?? fallbackZone)
+            : fallbackZone
         dropIndicator = nil
+        activeDragSession = nil
         guard let onReorderAssets else { return false }
 
-        if !activeDraggedIDs.isEmpty {
-            let ids = activeDraggedIDs
-            activeDraggedIDs = []
-            guard !ids.contains(targetItemID) else { return false }
-            onReorderAssets(ids, targetItemID, zone)
+        if !liveIDs.isEmpty {
+            guard !liveIDs.contains(targetItemID) else { return false }
+            onReorderAssets(liveIDs, targetItemID, zone)
             return true
         }
 
         let customID = CharkleDragIdentifiers.internalPasteboardType.rawValue
+        guard let customUT = UTType(customID) else { return false }
         let targetID = targetItemID
+        let currentAssets = assets
+        let dropLocation = info.location
+        let width = cardWidth
+        let tgtIndex = targetIndex
         let callbackBox = FilmstripReorderCallbackBox(onReorderAssets)
-        for provider in info.itemProviders(for: [UTType(customID) ?? .plainText, .plainText]) {
-            let typeID = provider.hasItemConformingToTypeIdentifier(customID) ? customID : UTType.plainText.identifier
-            provider.loadDataRepresentation(forTypeIdentifier: typeID) { data, _ in
+        for provider in info.itemProviders(for: [customUT]) {
+            provider.loadDataRepresentation(forTypeIdentifier: customID) { data, _ in
                 guard let data, let raw = String(data: data, encoding: .utf8) else { return }
                 Task { @MainActor in
                     guard let ids = CharkleDragIdentifiers.decodeAssetIDs(from: raw),
                           !ids.isEmpty,
                           !ids.contains(targetID) else { return }
-                    callbackBox.handler(ids, targetID, zone)
+                    let srcIndices = ids.compactMap { id in currentAssets.firstIndex(where: { $0.id == id }) }
+                    let effectiveZone = CustomAssetOrderEngine.resolveReorderZone(
+                        point: dropLocation,
+                        rect: CGRect(x: 0, y: 0, width: max(1, width), height: 68),
+                        axis: .horizontal,
+                        sourceIndex: srcIndices.min() ?? -1,
+                        targetIndex: tgtIndex,
+                        isSingleDrag: ids.count <= 1,
+                        sourceIndices: srcIndices
+                    )
+                    callbackBox.handler(ids, targetID, effectiveZone)
                 }
             }
             return true

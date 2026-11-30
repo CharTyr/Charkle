@@ -589,7 +589,8 @@ private struct CharkleDismissKeyboardOnScrollModifier: ViewModifier {
     }
 }
 
-/// Coordinates one-way scroll-down minimization of the iPhone floating Liquid Glass dock.
+/// Coordinates Apple Music-style scroll-down minimization and scroll-up / tap expansion
+/// of the iPhone floating Liquid Glass dock.
 /// Observed ONLY inside the floating dock overlay so minimizing or expanding never invalidates
 /// `RootShellView` or its mounted multi-thousand-card tab views.
 @Observable
@@ -598,34 +599,93 @@ final class MobileDockMinimizeController {
     var isMinimized: Bool = false
 
     @ObservationIgnored
+    private var pendingMinimizedTarget: Bool = false
+    @ObservationIgnored
+    private var stateGeneration: UInt64 = 0
+    @ObservationIgnored
     private var isKeyboardVisible: Bool = false
     @ObservationIgnored
-    private var lastExpandedUptime: TimeInterval = 0
+    private var lastManualExpandUptime: TimeInterval = 0
     @ObservationIgnored
     private var lastKeyboardDismissedUptime: TimeInterval = 0
 
-    func minimize() {
-        guard !isMinimized, !isKeyboardVisible else { return }
+    static func morphAnimation(reduceMotion: Bool = UIAccessibility.isReduceMotionEnabled) -> Animation? {
+        if reduceMotion {
+            return nil
+        }
+        return .spring(response: 0.38, dampingFraction: 0.82)
+    }
+
+    /// Invoked from scroll observers; escapes `.onScrollGeometryChange`'s `disablesAnimations = true`
+    /// transaction via `DispatchQueue.main.async` + generation token so stale queued minimize calls
+    /// can never override a subsequent manual or scroll-up expand.
+    func minimizeFromScroll() {
+        guard !pendingMinimizedTarget, !isKeyboardVisible else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastExpandedUptime >= 0.45 else { return }
+        guard now - lastManualExpandUptime >= 0.45 else { return }
         guard now - lastKeyboardDismissedUptime >= 0.45 else { return }
-        isMinimized = true
+        stateGeneration &+= 1
+        let expectedGen = stateGeneration
+        pendingMinimizedTarget = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.stateGeneration == expectedGen else { return }
+            if self.isKeyboardVisible {
+                self.pendingMinimizedTarget = false
+                return
+            }
+            self.applyAnimatedState(true)
+        }
+    }
+
+    /// Expands the dock from upward scroll or returning near top without cooldown drops,
+    /// immediately invalidating any in-flight minimize request via `stateGeneration`.
+    func expandFromScroll() {
+        guard pendingMinimizedTarget || isMinimized else { return }
+        stateGeneration &+= 1
+        let expectedGen = stateGeneration
+        pendingMinimizedTarget = false
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.stateGeneration == expectedGen else { return }
+            self.applyAnimatedState(false)
+        }
     }
 
     func expand() {
-        lastExpandedUptime = ProcessInfo.processInfo.systemUptime
+        lastManualExpandUptime = ProcessInfo.processInfo.systemUptime
+        stateGeneration &+= 1
+        pendingMinimizedTarget = false
         guard isMinimized else { return }
-        isMinimized = false
+        applyAnimatedState(false)
     }
 
     func setKeyboardVisible(_ visible: Bool) {
         isKeyboardVisible = visible
         if visible {
+            stateGeneration &+= 1
+            pendingMinimizedTarget = false
             if isMinimized {
-                isMinimized = false
+                applyAnimatedState(false)
             }
         } else {
             lastKeyboardDismissedUptime = ProcessInfo.processInfo.systemUptime
+        }
+    }
+
+    private func applyAnimatedState(_ minimized: Bool) {
+        pendingMinimizedTarget = minimized
+        guard isMinimized != minimized else { return }
+        if UIAccessibility.isReduceMotionEnabled {
+            var tx = Transaction(animation: nil)
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                isMinimized = minimized
+            }
+        } else {
+            var tx = Transaction(animation: .spring(response: 0.38, dampingFraction: 0.82))
+            tx.disablesAnimations = false
+            withTransaction(tx) {
+                isMinimized = minimized
+            }
         }
     }
 }
@@ -641,15 +701,23 @@ extension EnvironmentValues {
     }
 }
 
-/// Triggers bottom dock minimization when the user scrolls downward past a short deadzone.
-/// Scrolling back upward never auto-expands the dock; tapping either corner button expands it.
+private struct DockScrollSample: Equatable {
+    let step: Int
+    let nearTop: Bool
+    let canScroll: Bool
+}
+
+/// Triggers Apple Music-style bottom dock minimization on downward scroll and smooth expansion
+/// on upward scroll (or returning near top), while clamping top/bottom rubber-band overscroll
+/// so edge bounces never cause false toggles.
 private struct CharkleMinimizeDockOnScrollModifier: ViewModifier {
     let isEnabled: Bool
     @Environment(\.mobileDockMinimizeController) private var controller
 
     @State private var isUserScrolling: Bool = false
-    @State private var lastStepY: CGFloat = 0
-    @State private var downwardAnchorY: CGFloat = 0
+    @State private var lastY: CGFloat = 0
+    @State private var lastDirection: Int = 0
+    @State private var directionAnchorY: CGFloat = 0
 
     func body(content: Content) -> some View {
         content
@@ -657,34 +725,64 @@ private struct CharkleMinimizeDockOnScrollModifier: ViewModifier {
                 switch newPhase {
                 case .interacting:
                     isUserScrolling = true
-                    downwardAnchorY = lastStepY
+                    lastDirection = 0
+                    directionAnchorY = lastY
                 case .decelerating:
                     break
                 case .idle, .tracking, .animating:
                     isUserScrolling = false
-                    downwardAnchorY = lastStepY
+                    lastDirection = 0
+                    directionAnchorY = lastY
                 @unknown default:
                     isUserScrolling = false
                 }
             }
-            .onScrollGeometryChange(for: Int.self) { geo in
-                let offsetY = geo.contentOffset.y + geo.contentInsets.top
-                return Int(floor(max(0, offsetY) / 16.0))
-            } action: { _, step in
-                let y = CGFloat(step) * 16.0
-                let prevY = lastStepY
-                lastStepY = y
-                guard isEnabled, let controller, !controller.isMinimized else { return }
+            .onScrollGeometryChange(for: DockScrollSample.self) { geo in
+                let rawY = geo.contentOffset.y + geo.contentInsets.top
+                let maxScrollableY = max(
+                    0,
+                    geo.contentSize.height + geo.contentInsets.top + geo.contentInsets.bottom - geo.containerSize.height
+                )
+                let clampedY = min(max(0, rawY), maxScrollableY)
+                return DockScrollSample(
+                    step: Int(floor(clampedY / 8.0)),
+                    nearTop: clampedY <= 16,
+                    canScroll: maxScrollableY > 64
+                )
+            } action: { _, sample in
+                let y = CGFloat(sample.step) * 8.0
+                let prevY = lastY
+                lastY = y
+                guard isEnabled, let controller else { return }
+
+                if sample.nearTop {
+                    lastDirection = 0
+                    directionAnchorY = y
+                    controller.expandFromScroll()
+                    return
+                }
+
                 guard isUserScrolling else {
-                    downwardAnchorY = y
+                    lastDirection = 0
+                    directionAnchorY = y
                     return
                 }
-                if y < prevY {
-                    downwardAnchorY = y
-                    return
+
+                guard abs(y - prevY) >= 1 else { return }
+                let dir = y > prevY ? 1 : -1
+                if dir != lastDirection {
+                    lastDirection = dir
+                    directionAnchorY = prevY
                 }
-                if y >= 48 && (y - downwardAnchorY) >= 32 {
-                    controller.minimize()
+
+                if dir > 0 {
+                    if sample.canScroll, y >= 48, (y - directionAnchorY) >= 32 {
+                        controller.minimizeFromScroll()
+                    }
+                } else {
+                    if (directionAnchorY - y) >= 24 {
+                        controller.expandFromScroll()
+                    }
                 }
             }
     }

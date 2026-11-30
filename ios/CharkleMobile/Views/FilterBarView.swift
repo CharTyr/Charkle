@@ -746,6 +746,7 @@ struct VisualSearchTabView: View {
     var searchScopeMode: MobileSearchScopeMode = .all
     var activeFolderScopeTitle: String? = nil
     var onClearFolderScope: (() -> Void)? = nil
+    var onSelectFolderScope: ((Bool) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -868,28 +869,62 @@ struct VisualSearchTabView: View {
                         if !externalSearchBarActive {
                             searchFieldRow
                                 .padding(.horizontal, 14)
-                        } else if searchScopeMode == .currentFolder, let folderTitle = activeFolderScopeTitle {
-                            HStack(spacing: 8) {
-                                Label("仅在「\(folderTitle)」中搜图", systemImage: "folder.fill")
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(MobileTheme.positive(for: colorScheme))
-                                Spacer()
-                                if let onClearFolderScope {
-                                    Button("切回全库") {
-                                        MobileHaptics.light()
-                                        onClearFolderScope()
+                        } else if let folderTitle = activeFolderScopeTitle {
+                            let isFolderOnly = (searchScopeMode == .currentFolder)
+                            HStack(spacing: 6) {
+                                Button {
+                                    guard isFolderOnly else { return }
+                                    MobileHaptics.light()
+                                    if let onSelectFolderScope {
+                                        onSelectFolderScope(false)
+                                    } else {
+                                        onClearFolderScope?()
                                     }
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(MobileTheme.accent(for: colorScheme))
-                                    .buttonStyle(.plain)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "square.grid.2x2")
+                                            .font(.system(size: 12, weight: .semibold))
+                                        Text("全库素材")
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                    }
+                                    .foregroundStyle(!isFolderOnly ? MobileTheme.accent(for: colorScheme) : MobileTheme.secondaryInk(for: colorScheme))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        !isFolderOnly
+                                            ? MobileTheme.accentSoft(for: colorScheme)
+                                            : MobileTheme.surfaceSubtle(for: colorScheme),
+                                        in: Capsule()
+                                    )
                                 }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    guard !isFolderOnly else { return }
+                                    MobileHaptics.light()
+                                    onSelectFolderScope?(true)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "folder.fill")
+                                            .font(.system(size: 12, weight: .semibold))
+                                        Text("仅「\(folderTitle)」")
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundStyle(isFolderOnly ? MobileTheme.positive(for: colorScheme) : MobileTheme.secondaryInk(for: colorScheme))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        isFolderOnly
+                                            ? MobileTheme.positive(for: colorScheme).opacity(colorScheme == .dark ? 0.18 : 0.12)
+                                            : MobileTheme.surfaceSubtle(for: colorScheme),
+                                        in: Capsule()
+                                    )
+                                }
+                                .buttonStyle(.plain)
+
+                                Spacer(minLength: 0)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(
-                                MobileTheme.positive(for: colorScheme).opacity(colorScheme == .dark ? 0.16 : 0.10),
-                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            )
                             .padding(.horizontal, 14)
                         }
 

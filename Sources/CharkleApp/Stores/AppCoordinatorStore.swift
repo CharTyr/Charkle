@@ -223,17 +223,18 @@ public final class AppCoordinatorStore {
 
     /// Gallery layout mode: vertical masonry, justified rows, filmstrip, ring, or compact index view.
     public var galleryLayoutMode: GalleryLayoutMode {
-        didSet { UserDefaults.standard.set(galleryLayoutMode.rawValue, forKey: Keys.galleryLayoutMode) }
+        didSet { defaults.set(galleryLayoutMode.rawValue, forKey: Keys.galleryLayoutMode) }
     }
 
-    /// Global default gallery layout mode used for destinations without a saved per-destination override.
+    /// Global sticky gallery layout mode shared across all folders and sidebar destinations.
     public var defaultGalleryLayoutMode: GalleryLayoutMode {
-        didSet { UserDefaults.standard.set(defaultGalleryLayoutMode.rawValue, forKey: Keys.defaultGalleryLayoutMode) }
+        didSet { defaults.set(defaultGalleryLayoutMode.rawValue, forKey: Keys.defaultGalleryLayoutMode) }
     }
 
-    /// Per-destination layout mode preferences (`folder:<UUID>`, `inbox`, `untagged`, etc. -> `GalleryLayoutMode.rawValue`).
+    /// Legacy per-destination layout override dictionary (cleared whenever the user selects a layout mode
+    /// so switching folders never unexpectedly reverts to an outdated view).
     public var destinationLayoutOverrides: [String: String] {
-        didSet { UserDefaults.standard.set(destinationLayoutOverrides, forKey: Keys.destinationLayoutOverrides) }
+        didSet { defaults.set(destinationLayoutOverrides, forKey: Keys.destinationLayoutOverrides) }
     }
 
     /// Sub-mode for `GalleryLayoutMode.compactList`: `2` = 2-Column Tactile Index Grid (default), `1` = 1-Column Folio Strip.
@@ -474,6 +475,7 @@ public final class AppCoordinatorStore {
         static let galleryLayoutMode = "charkle.galleryLayoutMode"
         static let defaultGalleryLayoutMode = "charkle.defaultGalleryLayoutMode"
         static let destinationLayoutOverrides = "charkle.destinationLayoutOverrides"
+        static let didMigrateUnifiedGalleryLayout = "charkle.didMigrateUnifiedGalleryLayout"
         static let compactViewColumnMode = "charkle.compactViewColumnMode"
         static let accentSource = "charkle.accentSource"
         static let hasCompletedOnboarding = "charkle.hasCompletedOnboarding"
@@ -504,12 +506,45 @@ public final class AppCoordinatorStore {
         self.sidebarWidth = storedSidebarWidth.map { Self.clampedSidebarWidth(CGFloat($0)) } ?? Self.defaultSidebarWidth
         let storedInspectorWidth = defaults.object(forKey: Keys.inspectorWidth) as? Double
         self.inspectorWidth = storedInspectorWidth.map { Self.clampedInspectorWidth(CGFloat($0)) } ?? Self.defaultInspectorWidth
-        let initialLayout = defaults.string(forKey: Keys.galleryLayoutMode)
-            .flatMap(GalleryLayoutMode.init(rawValue:)) ?? .verticalMasonry
-        self.galleryLayoutMode = initialLayout
-        self.defaultGalleryLayoutMode = defaults.string(forKey: Keys.defaultGalleryLayoutMode)
-            .flatMap(GalleryLayoutMode.init(rawValue:)) ?? initialLayout
-        self.destinationLayoutOverrides = (defaults.dictionary(forKey: Keys.destinationLayoutOverrides) as? [String: String]) ?? [:]
+        let storedOverrides = (defaults.dictionary(forKey: Keys.destinationLayoutOverrides) as? [String: String]) ?? [:]
+        let storedDefaultLayout = defaults.string(forKey: Keys.defaultGalleryLayoutMode)
+            .flatMap(GalleryLayoutMode.init(rawValue:))
+        let storedCurrentLayout = defaults.string(forKey: Keys.galleryLayoutMode)
+            .flatMap(GalleryLayoutMode.init(rawValue:))
+        let migratedAllItemsLayout = storedOverrides["allItems"]
+            .flatMap(GalleryLayoutMode.init(rawValue:))
+        let didMigrateUnifiedLayout = defaults.bool(forKey: Keys.didMigrateUnifiedGalleryLayout)
+        let resolvedLayout: GalleryLayoutMode
+        if didMigrateUnifiedLayout {
+            resolvedLayout = storedDefaultLayout ?? storedCurrentLayout ?? .verticalMasonry
+        } else {
+            // One-time migration from legacy per-destination preferences to sticky global layout:
+            // 1. Honor the user's explicit choice on `allItems` (primary workspace) if recorded,
+            //    even when Settings's `defaultGalleryLayoutMode` still sat at `.verticalMasonry`.
+            // 2. When no per-destination overrides exist, honor the user's active `galleryLayoutMode`
+            //    ahead of untouched defaults.
+            // 3. Otherwise fall back to `storedDefaultLayout` -> `storedCurrentLayout` -> `.verticalMasonry`.
+            if let migratedAllItemsLayout {
+                resolvedLayout = migratedAllItemsLayout
+            } else if storedOverrides.isEmpty {
+                resolvedLayout = storedCurrentLayout ?? storedDefaultLayout ?? .verticalMasonry
+            } else {
+                resolvedLayout = storedDefaultLayout ?? storedCurrentLayout ?? .verticalMasonry
+            }
+            defaults.set(true, forKey: Keys.didMigrateUnifiedGalleryLayout)
+        }
+        self.galleryLayoutMode = resolvedLayout
+        self.defaultGalleryLayoutMode = resolvedLayout
+        self.destinationLayoutOverrides = [:]
+        if !storedOverrides.isEmpty {
+            defaults.set([String: String](), forKey: Keys.destinationLayoutOverrides)
+        }
+        if storedDefaultLayout != resolvedLayout {
+            defaults.set(resolvedLayout.rawValue, forKey: Keys.defaultGalleryLayoutMode)
+        }
+        if storedCurrentLayout != resolvedLayout {
+            defaults.set(resolvedLayout.rawValue, forKey: Keys.galleryLayoutMode)
+        }
         let storedCompactCols = defaults.object(forKey: Keys.compactViewColumnMode) as? Int
         self.compactViewColumnMode = (storedCompactCols == 1) ? 1 : 2
         self.accentSource = defaults.string(forKey: Keys.accentSource)
@@ -565,48 +600,37 @@ public final class AppCoordinatorStore {
         }
     }
 
-    /// Updates the layout mode for the active destination and remembers that destination's preference locally.
+    /// Updates the gallery layout mode globally so every folder and sidebar destination stays fixed
+    /// on the user's chosen view instead of snapping back to stale per-folder overrides.
     public func selectGalleryLayoutModeForCurrentDestination(_ mode: GalleryLayoutMode) {
         if galleryLayoutMode != mode {
             galleryLayoutMode = mode
         }
-        if let key = Self.layoutDestinationKey(for: selectedDestination) {
-            if destinationLayoutOverrides[key] != mode.rawValue {
-                var next = destinationLayoutOverrides
-                next[key] = mode.rawValue
-                destinationLayoutOverrides = next
-            }
+        if defaultGalleryLayoutMode != mode {
+            defaultGalleryLayoutMode = mode
+        }
+        if !destinationLayoutOverrides.isEmpty {
+            destinationLayoutOverrides = [:]
         }
     }
 
-    /// Restores the saved layout mode for `destination`, falling back to `defaultGalleryLayoutMode`.
+    /// Keeps gallery layout mode aligned with the user's sticky global choice when switching destinations.
     public func applySavedLayoutMode(for destination: SidebarDestination) {
-        guard let key = Self.layoutDestinationKey(for: destination) else { return }
-        let resolved: GalleryLayoutMode
-        if let raw = destinationLayoutOverrides[key], let saved = GalleryLayoutMode(rawValue: raw) {
-            resolved = saved
-        } else {
-            resolved = defaultGalleryLayoutMode
-        }
-        if galleryLayoutMode != resolved {
-            galleryLayoutMode = resolved
+        guard Self.layoutDestinationKey(for: destination) != nil else { return }
+        if galleryLayoutMode != defaultGalleryLayoutMode {
+            galleryLayoutMode = defaultGalleryLayoutMode
         }
     }
 
-    /// Updates the global default gallery layout mode (from Settings / Onboarding) and applies it immediately
-    /// when the current destination has no custom override or is `.allItems`.
+    /// Updates the global gallery layout mode (from Settings / Onboarding) and applies it across all destinations.
     public func setDefaultGalleryLayoutMode(_ mode: GalleryLayoutMode) {
-        defaultGalleryLayoutMode = mode
-        var nextOverrides = destinationLayoutOverrides
-        nextOverrides.removeValue(forKey: "allItems")
-        destinationLayoutOverrides = nextOverrides
-        if let key = Self.layoutDestinationKey(for: selectedDestination),
-           let raw = destinationLayoutOverrides[key],
-           let saved = GalleryLayoutMode(rawValue: raw) {
-            if galleryLayoutMode != saved {
-                galleryLayoutMode = saved
-            }
-        } else if galleryLayoutMode != mode {
+        if defaultGalleryLayoutMode != mode {
+            defaultGalleryLayoutMode = mode
+        }
+        if !destinationLayoutOverrides.isEmpty {
+            destinationLayoutOverrides = [:]
+        }
+        if galleryLayoutMode != mode {
             galleryLayoutMode = mode
         }
     }

@@ -54,11 +54,21 @@ public struct QuickLookVisualVersionCompareView: View {
     }
 
     private var baseAsset: AssetRecord? {
-        siblings.first(where: { $0.id == baseID }) ?? siblings.first
+        if let exact = siblings.first(where: { $0.id == baseID }) {
+            return exact
+        }
+        return siblings.first(where: { $0.id != targetID }) ?? siblings.first
     }
 
     private var targetAsset: AssetRecord? {
-        siblings.first(where: { $0.id == targetID }) ?? siblings.last
+        if let exact = siblings.first(where: { $0.id == targetID }), exact.id != baseAsset?.id {
+            return exact
+        }
+        return siblings.last(where: { $0.id != baseAsset?.id }) ?? siblings.last
+    }
+
+    private var resolvedPairTaskID: String {
+        "\(baseAsset?.id.uuidString ?? "none"):\(targetAsset?.id.uuidString ?? "none")"
     }
 
     private func versionNumber(for asset: AssetRecord) -> Int {
@@ -156,8 +166,14 @@ public struct QuickLookVisualVersionCompareView: View {
             shape.strokeBorder(CharkleTheme.hairline(for: colorScheme), lineWidth: CharkleTheme.hairlineWidth)
         )
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.42 : 0.24), radius: 28, y: 12)
-        .task(id: "\(baseID.uuidString):\(targetID.uuidString)") {
-            guard let base = baseAsset, let target = targetAsset else { return }
+        .task(id: resolvedPairTaskID) {
+            guard let base = baseAsset, let target = targetAsset else {
+                baseImage = nil
+                targetImage = nil
+                return
+            }
+            let expectedBaseID = base.id
+            let expectedTargetID = target.id
             baseImage = cachedBestImage(for: base)
             targetImage = cachedBestImage(for: target)
 
@@ -165,8 +181,24 @@ public struct QuickLookVisualVersionCompareView: View {
             async let loadedTarget = loadBestImage(for: target)
             let (resolvedBase, resolvedTarget) = await (loadedBase, loadedTarget)
             guard !Task.isCancelled else { return }
-            if let resolvedBase { baseImage = resolvedBase }
-            if let resolvedTarget { targetImage = resolvedTarget }
+            if baseAsset?.id == expectedBaseID {
+                baseImage = resolvedBase
+            }
+            if targetAsset?.id == expectedTargetID {
+                targetImage = resolvedTarget
+            }
+        }
+        .onChange(of: siblings.map(\.id)) { _, nextIDs in
+            guard nextIDs.count >= 2 else {
+                onExitCompare()
+                return
+            }
+            if let resolvedBase = baseAsset?.id, resolvedBase != baseID {
+                baseID = resolvedBase
+            }
+            if let resolvedTarget = targetAsset?.id, resolvedTarget != targetID {
+                targetID = resolvedTarget
+            }
         }
         .onChange(of: initialBaseID) { _, newValue in
             baseID = newValue
@@ -386,32 +418,27 @@ public struct QuickLookVisualVersionCompareView: View {
             let needsAlphaBackdrop = baseHasAlpha || targetHasAlpha
 
             ZStack(alignment: .leading) {
-                if needsAlphaBackdrop {
-                    CharkleAlphaBackdropView()
-                        .frame(width: fittedSize.width, height: fittedSize.height)
-                } else {
-                    CharkleTheme.surfaceElevated(for: colorScheme)
-                        .frame(width: fittedSize.width, height: fittedSize.height)
+                // Left half [0 ..< splitX]: composite Base version + its own backdrop BEFORE masking
+                // so transparent areas of Base never leak Target pixels from behind.
+                curtainVersionPlane(
+                    image: baseImage,
+                    needsAlphaBackdrop: needsAlphaBackdrop,
+                    size: fittedSize
+                )
+                .mask(alignment: .leading) {
+                    Rectangle()
+                        .frame(width: splitX, height: fittedSize.height)
                 }
 
-                if let targetImg = targetImage {
-                    Image(nsImage: targetImg)
-                        .resizable()
-                        .interpolation(.high)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: fittedSize.width, height: fittedSize.height)
-                }
-
-                if let baseImg = baseImage {
-                    Image(nsImage: baseImg)
-                        .resizable()
-                        .interpolation(.high)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: fittedSize.width, height: fittedSize.height)
-                        .mask(alignment: .leading) {
-                            Rectangle()
-                                .frame(width: splitX, height: fittedSize.height)
-                        }
+                // Right half [splitX ..< width]: composite Target version + its own backdrop independently.
+                curtainVersionPlane(
+                    image: targetImage,
+                    needsAlphaBackdrop: needsAlphaBackdrop,
+                    size: fittedSize
+                )
+                .mask(alignment: .trailing) {
+                    Rectangle()
+                        .frame(width: max(0, fittedSize.width - splitX), height: fittedSize.height)
                 }
 
                 // Version pills anchored at top-left / top-right
@@ -491,5 +518,32 @@ public struct QuickLookVisualVersionCompareView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    @ViewBuilder
+    private func curtainVersionPlane(
+        image: NSImage?,
+        needsAlphaBackdrop: Bool,
+        size: CGSize
+    ) -> some View {
+        ZStack {
+            if needsAlphaBackdrop {
+                CharkleAlphaBackdropView()
+                    .frame(width: size.width, height: size.height)
+            } else {
+                CharkleTheme.surfaceElevated(for: colorScheme)
+                    .frame(width: size.width, height: size.height)
+            }
+
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: size.width, height: size.height)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .compositingGroup()
     }
 }
