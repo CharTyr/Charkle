@@ -23,9 +23,15 @@ import com.charkle.android.core.SmartFolderDto
 import com.charkle.android.core.SyncBackendProfileDto
 import com.charkle.android.core.SyncStatusDto
 import com.charkle.android.core.TagCountDto
+import com.charkle.android.core.foregroundSyncCooldownMs
+import com.charkle.android.core.isGoogleDriveBackendMode
+import com.charkle.android.core.resolvedBackends
+import com.charkle.android.core.synchronizePrimaryFields
 import com.charkle.android.designsystem.CharkleAppearanceMode
 import com.charkle.android.system.CharkleSyncWorker
+import com.charkle.android.system.GoogleOAuthKeepAliveService
 import com.charkle.android.system.InspirationGlanceWidget
+import com.charkle.android.system.hasActiveSyncTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -69,12 +75,25 @@ enum class PrimaryTab(val id: String, val label: String) {
     Moodboards("moodboards", "情绪板")
 }
 
+enum class AppToastTone {
+    Info,
+    Success,
+    Warning,
+    Error
+}
+
 data class AppToast(
     val id: Long = System.nanoTime(),
     val message: String,
+    val tone: AppToastTone = AppToastTone.Info,
     val actionLabel: String? = null,
     val onAction: (() -> Unit)? = null
 )
+
+enum class GalleryLayoutMode(val wireId: String, val label: String) {
+    VerticalMasonry("verticalMasonry", "纵向瀑布流"),
+    CompactList("compactList", "紧凑列表")
+}
 
 data class CharkleUiState(
     val isBootstrapped: Boolean = false,
@@ -90,10 +109,15 @@ data class CharkleUiState(
     val inboxCount: Int = 0,
     val criteria: FilterCriteriaDto = FilterCriteriaDto(),
     val columnCount: Int = 2,
+    val galleryLayoutMode: GalleryLayoutMode = GalleryLayoutMode.VerticalMasonry,
+    val isVisualFilterBarOpen: Boolean = false,
     val isMultiSelectMode: Boolean = false,
     val selectedAssetIds: Set<String> = emptySet(),
     val inspectedAssetId: String? = null,
+    val isSidebarCollapsed: Boolean = false,
     val isTabletInspectorVisible: Boolean = true,
+    val inspectorDetailsExpanded: Boolean = false,
+    val recentFolderIds: List<String> = emptyList(),
     val activeMoodboardId: String? = null,
     val highlightedAssetId: String? = null,
     val showPinterestExplore: Boolean = false,
@@ -101,10 +125,17 @@ data class CharkleUiState(
     val pendingOpenAssetId: String? = null,
     val appearanceMode: CharkleAppearanceMode = CharkleAppearanceMode.System,
     val followSystemAccentOnControls: Boolean = false,
+    val useWallpaperWorkspaceTint: Boolean = false,
     val defaultColorProofing: Boolean = false,
     val syncConfig: DriveSyncConfigDto = DriveSyncConfigDto(),
     val syncStatus: SyncStatusDto = SyncStatusDto(),
     val hasGoogleOAuthClient: Boolean = false,
+    val hasGoogleOAuthClientSecret: Boolean = false,
+    val googleOAuthClientIdHint: String? = null,
+    val isSigningInGoogle: Boolean = false,
+    val googleOAuthStatusMessage: String? = null,
+    val activeGoogleAuthUrl: String? = null,
+    val googleOAuthAwaitingFallback: Boolean = false,
     val cacheStats: CacheStatsDto = CacheStatsDto(),
     val isSyncing: Boolean = false,
     val isIngesting: Boolean = false,
@@ -211,6 +242,23 @@ internal sealed interface OAuthRedirectResult {
     data class Failed(val message: String, val clearSession: Boolean) : OAuthRedirectResult
 }
 
+internal fun isLoopbackReturnRedirect(
+    path: String?,
+    code: String?,
+    oauthError: String?
+): Boolean {
+    val cleanPath = path?.trim()?.trimEnd('/').orEmpty()
+    return cleanPath.equals("/loopback-complete", ignoreCase = true) &&
+        code.isNullOrBlank() &&
+        oauthError.isNullOrBlank()
+}
+
+internal fun maskGoogleClientId(clientId: String): String {
+    val trimmed = clientId.trim()
+    if (trimmed.length <= 24) return trimmed
+    return "${trimmed.take(12)}…${trimmed.takeLast(14)}"
+}
+
 internal fun evaluateOAuthRedirect(
     code: String?,
     returnedState: String?,
@@ -310,6 +358,88 @@ internal fun collectFolderSubtreeIds(rootFolderId: String, folders: List<FolderD
     return visited
 }
 
+internal fun recordRecentFolderVisit(history: List<String>, folderId: String): List<String> {
+    val clean = folderId.trim()
+    if (clean.isEmpty()) return history
+    val filtered = history.filterNot { it.equals(clean, ignoreCase = true) }
+    return (listOf(clean) + filtered).take(2)
+}
+
+internal fun resolveRecentFolderBounceTarget(
+    history: List<String>,
+    currentFolderId: String?,
+    validFolderIds: Set<String>
+): String? {
+    val validNorm = validFolderIds.map(::normalizeUuidKey).toSet()
+    val validHistory = history.filter { normalizeUuidKey(it) in validNorm }
+    if (validHistory.isEmpty()) return null
+    val first = validHistory.first()
+    if (currentFolderId != null && first.equals(currentFolderId, ignoreCase = true)) {
+        return validHistory.getOrNull(1)
+    }
+    return first
+}
+
+internal fun mergeSyncBackendUpsert(
+    current: DriveSyncConfigDto,
+    profile: SyncBackendProfileDto
+): DriveSyncConfigDto {
+    val list = current.resolvedBackends().toMutableList()
+    val idx = list.indexOfFirst { it.id.equals(profile.id, ignoreCase = true) }
+    if (idx >= 0) {
+        list[idx] = profile
+    } else {
+        list.add(profile)
+    }
+    val adjusted = if (profile.isPrimary) {
+        list.map { item -> item.copy(isPrimary = item.id.equals(profile.id, ignoreCase = true)) }
+    } else {
+        list
+    }
+    return current.copy(backends = adjusted).synchronizePrimaryFields()
+}
+
+internal fun removeSyncBackendFromConfig(
+    current: DriveSyncConfigDto,
+    backendId: String
+): DriveSyncConfigDto {
+    val remaining = current.resolvedBackends().filterNot { it.id.equals(backendId, ignoreCase = true) }
+    if (remaining.isEmpty()) {
+        return current.copy(
+            mode = "localOnly",
+            localLibraryPath = "",
+            backends = emptyList()
+        )
+    }
+    return current.copy(backends = remaining).synchronizePrimaryFields()
+}
+
+internal fun applyPrimaryGoogleDriveSettings(
+    current: DriveSyncConfigDto,
+    rootFolderName: String? = null,
+    sharedFolderUrlOrId: String? = null
+): DriveSyncConfigDto {
+    val nextRoot = rootFolderName?.trim()?.ifBlank { "Charkle" }
+    val nextShared = sharedFolderUrlOrId?.trim()
+    val resolved = current.resolvedBackends()
+    val googleIdx = resolved.indexOfFirst { isGoogleDriveBackendMode(it.mode) && it.isPrimary }
+        .takeIf { it >= 0 }
+        ?: resolved.indexOfFirst { isGoogleDriveBackendMode(it.mode) }
+    if (googleIdx < 0) {
+        return current.copy(
+            rootFolderName = nextRoot ?: current.rootFolderName,
+            sharedFolderUrlOrId = nextShared ?: current.sharedFolderUrlOrId
+        )
+    }
+    val target = resolved[googleIdx]
+    val updatedProfile = target.copy(
+        rootFolderName = nextRoot ?: target.rootFolderName,
+        sharedFolderUrlOrId = nextShared ?: target.sharedFolderUrlOrId
+    )
+    val updatedBackends = resolved.toMutableList().apply { set(googleIdx, updatedProfile) }
+    return current.copy(backends = updatedBackends).synchronizePrimaryFields()
+}
+
 class CharkleAppStore(
     private val context: Context,
     val repository: CharkleRepository,
@@ -323,10 +453,15 @@ class CharkleAppStore(
     private val _state = MutableStateFlow(
         CharkleUiState(
             columnCount = prefs.getInt("column_count", 2).coerceIn(1, 7),
+            galleryLayoutMode = GalleryLayoutMode.entries.firstOrNull {
+                it.wireId == prefs.getString("gallery_layout_mode", GalleryLayoutMode.VerticalMasonry.wireId)
+            } ?: GalleryLayoutMode.VerticalMasonry,
+            isSidebarCollapsed = prefs.getBoolean("sidebar_collapsed", false),
             appearanceMode = CharkleAppearanceMode.entries.getOrElse(
                 prefs.getInt("appearance_mode", 0)
             ) { CharkleAppearanceMode.System },
             followSystemAccentOnControls = prefs.getBoolean("follow_system_accent", false),
+            useWallpaperWorkspaceTint = prefs.getBoolean("use_wallpaper_workspace_tint", false),
             defaultColorProofing = prefs.getBoolean("default_color_proofing", false),
             engineVersion = repository.engineVersion()
         )
@@ -335,6 +470,7 @@ class CharkleAppStore(
 
     private val bootstrapped = AtomicBoolean(false)
     private val syncInFlight = AtomicBoolean(false)
+    private val lastSyncCompletedAtMs = AtomicLong(0L)
     private val activeIngestCount = AtomicInteger(0)
     private val libraryGeneration = AtomicLong(0L)
     private val assetsGeneration = AtomicLong(0L)
@@ -349,10 +485,19 @@ class CharkleAppStore(
     private var widgetRefreshJob: Job? = null
     private var highlightJob: Job? = null
     private var mediaPrefetchJob: Job? = null
+    private var googleLoopbackJob: Job? = null
     private val pendingPrefetchIds = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     private var pendingGooglePkce: PendingPkceSession? = null
+
+    @Volatile
+    private var activeGoogleLoopbackSessionId: String? = null
+
+    @Volatile
+    private var googleLoopbackCallbackReceived: Boolean = false
+
+    private var googleOAuthResumeCheckJob: Job? = null
 
     init {
         scope.launch {
@@ -422,6 +567,8 @@ class CharkleAppStore(
             }
             reloadLibrary(quiet = false)
             loadSyncAndStorage()
+            ensureBackgroundSyncSchedule(_state.value.syncConfig, replaceExisting = false)
+            syncQuietlyIfReady(respectAutoSyncEnabled = true)
         }
     }
 
@@ -434,15 +581,78 @@ class CharkleAppStore(
 
     fun selectScope(newScope: LibraryScope) {
         searchDebounceJob?.cancel()
-        _state.update {
-            it.copy(
+        _state.update { current ->
+            val nextRecent = if (newScope is LibraryScope.Folder) {
+                recordRecentFolderVisit(current.recentFolderIds, newScope.folderId)
+            } else {
+                current.recentFolderIds
+            }
+            current.copy(
                 activeTab = PrimaryTab.Library,
                 scope = newScope,
+                recentFolderIds = nextRecent,
                 isMultiSelectMode = false,
                 selectedAssetIds = emptySet()
             )
         }
         scheduleAssetsReload()
+    }
+
+    fun toggleRecentTwoFolders(): Boolean {
+        val current = _state.value
+        val validIds = current.folders.map { it.id }.toSet()
+        val currentFolderId = (current.scope as? LibraryScope.Folder)?.folderId
+        val targetId = resolveRecentFolderBounceTarget(current.recentFolderIds, currentFolderId, validIds)
+            ?: return false
+        selectScope(LibraryScope.Folder(targetId))
+        return true
+    }
+
+    fun setAspectShapeFilter(shape: String?) {
+        searchDebounceJob?.cancel()
+        _state.update { it.copy(criteria = it.criteria.copy(shape = shape)) }
+        scheduleAssetsReload()
+    }
+
+    fun toggleOnlyPinnedOfflineFilter() {
+        searchDebounceJob?.cancel()
+        _state.update {
+            it.copy(criteria = it.criteria.copy(onlyPinnedOffline = !it.criteria.onlyPinnedOffline))
+        }
+        scheduleAssetsReload()
+    }
+
+    fun toggleTagFilter(tag: String) {
+        searchDebounceJob?.cancel()
+        val current = _state.value.criteria.tags
+        val next = if (tag in current) current - tag else current + tag
+        _state.update { it.copy(criteria = it.criteria.copy(tags = next)) }
+        scheduleAssetsReload()
+    }
+
+    fun setGalleryLayoutMode(mode: GalleryLayoutMode) {
+        prefs.edit().putString("gallery_layout_mode", mode.wireId).apply()
+        _state.update { it.copy(galleryLayoutMode = mode) }
+    }
+
+    fun toggleVisualFilterBar() {
+        _state.update { it.copy(isVisualFilterBarOpen = !it.isVisualFilterBarOpen) }
+    }
+
+    fun setVisualFilterBarOpen(open: Boolean) {
+        _state.update { it.copy(isVisualFilterBarOpen = open) }
+    }
+
+    fun toggleSidebarCollapsed() {
+        _state.update { current ->
+            val next = !current.isSidebarCollapsed
+            prefs.edit().putBoolean("sidebar_collapsed", next).apply()
+            current.copy(isSidebarCollapsed = next)
+        }
+    }
+
+    fun setInspectorDetailsExpanded(expanded: Boolean) {
+        _state.update { it.copy(inspectorDetailsExpanded = expanded) }
     }
 
     fun setSearchQuery(query: String) {
@@ -789,12 +999,7 @@ class CharkleAppStore(
 
     fun upsertSyncBackend(profile: SyncBackendProfileDto, webdavPassword: String? = null) {
         scope.launch {
-            val current = _state.value.syncConfig
-            val list = current.backends.toMutableList()
-            val idx = list.indexOfFirst { it.id == profile.id }
-            if (idx >= 0) list[idx] = profile else list.add(profile)
-            val nextMode = list.firstOrNull { it.isEnabled }?.mode ?: "localOnly"
-            val updated = current.copy(mode = nextMode, backends = list)
+            val updated = mergeSyncBackendUpsert(_state.value.syncConfig, profile)
             runCatching {
                 repository.saveSyncConfig(updated)
                 if (!webdavPassword.isNullOrBlank() && profile.mode == "webDAV") {
@@ -802,22 +1007,25 @@ class CharkleAppStore(
                 }
             }.onSuccess {
                 loadSyncAndStorage()
-                showToast("已保存同步后端「${profile.name}」")
+                ensureBackgroundSyncSchedule(_state.value.syncConfig, replaceExisting = false)
+                showToast("已保存同步后端「${profile.name}」", tone = AppToastTone.Success)
             }.onFailure {
-                showToast("保存后端失败：${it.message}")
+                showToast("保存后端失败：${it.message}", tone = AppToastTone.Error)
             }
         }
     }
 
     fun removeSyncBackend(backendId: String) {
         scope.launch {
-            val current = _state.value.syncConfig
-            val nextList = current.backends.filterNot { it.id == backendId }
-            val nextMode = nextList.firstOrNull { it.isEnabled }?.mode ?: "localOnly"
-            runCatching { repository.saveSyncConfig(current.copy(mode = nextMode, backends = nextList)) }
+            val updated = removeSyncBackendFromConfig(_state.value.syncConfig, backendId)
+            runCatching { repository.saveSyncConfig(updated) }
                 .onSuccess {
                     loadSyncAndStorage()
+                    ensureBackgroundSyncSchedule(_state.value.syncConfig, replaceExisting = false)
                     showToast("已移除同步后端")
+                }
+                .onFailure {
+                    showToast("移除同步后端失败：${it.message}", tone = AppToastTone.Error)
                 }
         }
     }
@@ -840,7 +1048,10 @@ class CharkleAppStore(
         }
     }
 
-    fun importGoogleOAuthClientJson(uri: Uri) {
+    fun importGoogleOAuthClientJson(
+        uri: Uri,
+        onImported: (() -> Unit)? = null
+    ) {
         scope.launch {
             val bytes = withContext(Dispatchers.IO) {
                 runCatching {
@@ -848,49 +1059,270 @@ class CharkleAppStore(
                 }.getOrNull()
             }
             if (bytes == null || bytes.isEmpty()) {
-                showToast("无法读取凭据 JSON 文件")
+                showToast("无法读取凭据 JSON 文件", tone = AppToastTone.Error)
                 return@launch
             }
             runCatching { repository.importGoogleOAuthClientJson(bytes) }
                 .onSuccess {
                     loadSyncAndStorage()
-                    showToast("已导入 Google OAuth 凭据")
+                    showToast("已导入 Google 桌面端登录凭据", tone = AppToastTone.Success)
+                    onImported?.invoke()
                 }
-                .onFailure { showToast("导入失败：${it.message}") }
+                .onFailure {
+                    showToast("导入失败：${it.message}", tone = AppToastTone.Error)
+                }
         }
     }
 
-    fun beginGoogleOAuthFlow(onLaunchUrl: (String) -> Unit) {
-        scope.launch {
-            runCatching {
-                repository.prepareGooglePkceAuth(
-                    redirectUri = "charkle-android://oauth/callback",
-                    fullDriveScope = true
-                )
-            }.onSuccess { started ->
-                val session = PendingPkceSession(
-                    codeVerifier = started.codeVerifier,
-                    state = started.state,
-                    redirectUri = started.redirectUri,
-                    expiresAtMs = System.currentTimeMillis() + PKCE_TTL_MS
-                )
-                pendingGooglePkce = session
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        vault?.setSecret(PKCE_VAULT_KEY, pkceJson.encodeToString(session))
-                    }
-                }
-                onLaunchUrl(started.authUrl)
-            }.onFailure {
-                showToast("启动 Google 登录失败：${it.message}")
+    /**
+     * Runs the RFC 8252 loopback (`127.0.0.1:<port>/oauth2callback`) PKCE flow matching Windows/macOS,
+     * allowing users to sign in on Android using the exact same Google Cloud Desktop OAuth credentials
+     * (`client_secret.json` or Client ID + Client Secret).
+     *
+     * Uses `GoogleOAuthKeepAliveService` (`shortService`) while the browser is active so Android's
+     * Cached Apps Freezer / OEM tombstones cannot freeze Charkle's loopback listener mid-login.
+     */
+    fun beginGoogleOAuthFlow(
+        forceAccountPicker: Boolean = false,
+        onLaunchUrl: (String) -> String?
+    ) {
+        googleLoopbackJob?.cancel()
+        googleOAuthResumeCheckJob?.cancel()
+        val prevSessionId = activeGoogleLoopbackSessionId
+        activeGoogleLoopbackSessionId = null
+        googleLoopbackCallbackReceived = false
+        if (prevSessionId != null) {
+            scope.launch(Dispatchers.IO) {
+                runCatching { repository.cancelGoogleLoopbackAuth(prevSessionId) }
             }
         }
+
+        googleLoopbackJob = scope.launch {
+            _state.update {
+                it.copy(
+                    isSigningInGoogle = true,
+                    googleOAuthStatusMessage = "正在启动本地安全回调并打开浏览器…",
+                    activeGoogleAuthUrl = null,
+                    googleOAuthAwaitingFallback = false
+                )
+            }
+            GoogleOAuthKeepAliveService.start(context)
+            var currentSessionId: String? = null
+            try {
+                val started = repository.startGoogleLoopbackAuth(
+                    fullDriveScope = true,
+                    forceAccountPicker = forceAccountPicker
+                )
+                currentSessionId = started.sessionId
+                activeGoogleLoopbackSessionId = started.sessionId
+                _state.update {
+                    it.copy(
+                        googleOAuthStatusMessage = "正在等待浏览器完成 Google 授权，授权后将自动返回 Charkle…",
+                        activeGoogleAuthUrl = started.authUrl,
+                        googleOAuthAwaitingFallback = false
+                    )
+                }
+
+                val launchError = onLaunchUrl(started.authUrl)
+                if (launchError != null) {
+                    withContext(NonCancellable) {
+                        runCatching { repository.cancelGoogleLoopbackAuth(started.sessionId) }
+                    }
+                    if (activeGoogleLoopbackSessionId == started.sessionId) {
+                        activeGoogleLoopbackSessionId = null
+                        googleLoopbackCallbackReceived = false
+                        _state.update {
+                            it.copy(
+                                isSigningInGoogle = false,
+                                googleOAuthStatusMessage = null,
+                                activeGoogleAuthUrl = null,
+                                googleOAuthAwaitingFallback = false
+                            )
+                        }
+                    }
+                    showToast(launchError, tone = AppToastTone.Error)
+                    return@launch
+                }
+
+                val updatedStatus = repository.awaitGoogleLoopbackAuth(started.sessionId)
+                if (activeGoogleLoopbackSessionId == started.sessionId) {
+                    activeGoogleLoopbackSessionId = null
+                    googleLoopbackCallbackReceived = false
+                    _state.update {
+                        it.copy(
+                            isSigningInGoogle = false,
+                            googleOAuthStatusMessage = null,
+                            activeGoogleAuthUrl = null,
+                            googleOAuthAwaitingFallback = false,
+                            syncStatus = updatedStatus
+                        )
+                    }
+                }
+                loadSyncAndStorage()
+                ensureBackgroundSyncSchedule(_state.value.syncConfig, replaceExisting = false)
+                val signedInEmail = updatedStatus.signedInGoogleAccount()?.email
+                    ?.takeIf { it.isNotBlank() }
+                showToast(
+                    message = if (signedInEmail != null) {
+                        "已连接 Google Drive（$signedInEmail）"
+                    } else {
+                        "Google Drive 登录成功"
+                    },
+                    tone = AppToastTone.Success
+                )
+                syncNow()
+            } catch (ce: CancellationException) {
+                val sid = currentSessionId
+                if (sid != null) {
+                    withContext(NonCancellable) {
+                        runCatching { repository.cancelGoogleLoopbackAuth(sid) }
+                    }
+                }
+                throw ce
+            } catch (t: Throwable) {
+                val sid = currentSessionId
+                if (sid == null || activeGoogleLoopbackSessionId == sid) {
+                    activeGoogleLoopbackSessionId = null
+                    googleLoopbackCallbackReceived = false
+                    _state.update {
+                        it.copy(
+                            isSigningInGoogle = false,
+                            googleOAuthStatusMessage = null,
+                            activeGoogleAuthUrl = null,
+                            googleOAuthAwaitingFallback = false
+                        )
+                    }
+                }
+                showToast(t.message?.takeIf { it.isNotBlank() } ?: "Google 登录失败，请重试", tone = AppToastTone.Error)
+            } finally {
+                val sid = currentSessionId
+                if (sid != null && activeGoogleLoopbackSessionId == sid) {
+                    activeGoogleLoopbackSessionId = null
+                }
+                if (activeGoogleLoopbackSessionId == null) {
+                    googleOAuthResumeCheckJob?.cancel()
+                    GoogleOAuthKeepAliveService.stop()
+                }
+            }
+        }
+    }
+
+    fun onAppResumed() {
+        onAppResumedDuringGoogleOAuth()
+        if (!bootstrapped.get() || _state.value.isSigningInGoogle || syncInFlight.get()) {
+            return
+        }
+        val cooldownMs = foregroundSyncCooldownMs(_state.value.syncConfig.autoSyncIntervalSeconds)
+            ?: return
+        val lastMs = lastSyncCompletedAtMs.get()
+        if (lastMs == 0L || (System.currentTimeMillis() - lastMs) >= cooldownMs) {
+            syncQuietlyIfReady(respectAutoSyncEnabled = true)
+        }
+    }
+
+    fun onAppResumedDuringGoogleOAuth() {
+        val current = _state.value
+        if (!current.isSigningInGoogle || current.activeGoogleAuthUrl.isNullOrBlank() || googleLoopbackCallbackReceived) {
+            return
+        }
+        val sessionIdAtResume = activeGoogleLoopbackSessionId ?: return
+        googleOAuthResumeCheckJob?.cancel()
+        googleOAuthResumeCheckJob = scope.launch {
+            // Allow a brief grace window so a concurrent OAuthRedirectActivity callback can arrive first.
+            delay(450)
+            if (activeGoogleLoopbackSessionId == sessionIdAtResume &&
+                _state.value.isSigningInGoogle &&
+                !googleLoopbackCallbackReceived
+            ) {
+                _state.update { it.copy(googleOAuthAwaitingFallback = true) }
+            }
+        }
+    }
+
+    fun submitManualGoogleOAuthCallback(
+        rawInput: String,
+        onSubmitted: (() -> Unit)? = null
+    ) {
+        val sid = activeGoogleLoopbackSessionId
+        if (sid.isNullOrBlank()) {
+            showToast("当前没有进行中的 Google 登录会话，请重新点击登录", tone = AppToastTone.Warning)
+            return
+        }
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) {
+            showToast("请先粘贴浏览器回调链接或授权码", tone = AppToastTone.Warning)
+            return
+        }
+        scope.launch {
+            runCatching { repository.submitGoogleLoopbackCallback(sid, trimmed) }
+                .onSuccess {
+                    googleLoopbackCallbackReceived = true
+                    _state.update {
+                        it.copy(
+                            googleOAuthStatusMessage = "正在校验回调并安全换取访问令牌…",
+                            googleOAuthAwaitingFallback = false
+                        )
+                    }
+                    onSubmitted?.invoke()
+                }
+                .onFailure { err ->
+                    showToast(
+                        err.message?.takeIf { it.isNotBlank() } ?: "无法解析回调链接，请确认完整复制后再试",
+                        tone = AppToastTone.Error
+                    )
+                }
+        }
+    }
+
+    fun cancelGoogleOAuthFlow() {
+        val sid = activeGoogleLoopbackSessionId
+        activeGoogleLoopbackSessionId = null
+        googleLoopbackCallbackReceived = false
+        googleOAuthResumeCheckJob?.cancel()
+        googleOAuthResumeCheckJob = null
+        googleLoopbackJob?.cancel()
+        googleLoopbackJob = null
+        GoogleOAuthKeepAliveService.stop()
+        _state.update {
+            it.copy(
+                isSigningInGoogle = false,
+                googleOAuthStatusMessage = null,
+                activeGoogleAuthUrl = null,
+                googleOAuthAwaitingFallback = false
+            )
+        }
+        scope.launch(Dispatchers.IO) {
+            runCatching { repository.cancelGoogleLoopbackAuth(sid) }
+        }
+        showToast("已取消 Google 登录")
     }
 
     fun handleOAuthRedirectUri(uri: Uri) {
         val code = uri.getQueryParameter("code")
         val returnedState = uri.getQueryParameter("state")
         val oauthError = uri.getQueryParameter("error")
+
+        if (isLoopbackReturnRedirect(uri.path, code, oauthError)) {
+            // The local 127.0.0.1 loopback server has already captured the callback and is completing token exchange.
+            googleLoopbackCallbackReceived = true
+            googleOAuthResumeCheckJob?.cancel()
+            val status = uri.getQueryParameter("status")
+            _state.update {
+                if (!it.isSigningInGoogle) {
+                    it
+                } else {
+                    it.copy(
+                        googleOAuthStatusMessage = if (status.equals("error", ignoreCase = true)) {
+                            "正在处理 Google 授权结果…"
+                        } else {
+                            "已收到 Google 授权回调，正在安全换取访问令牌…"
+                        },
+                        googleOAuthAwaitingFallback = false
+                    )
+                }
+            }
+            return
+        }
 
         scope.launch {
             val session = pendingGooglePkce ?: withContext(Dispatchers.IO) {
@@ -926,10 +1358,11 @@ class CharkleAppStore(
                         )
                     }.onSuccess {
                         loadSyncAndStorage()
-                        showToast("Google Drive 登录成功")
+                        ensureBackgroundSyncSchedule(_state.value.syncConfig, replaceExisting = false)
+                        showToast("Google Drive 登录成功", tone = AppToastTone.Success)
                         syncNow()
                     }.onFailure {
-                        showToast("换取授权令牌失败：${it.message}")
+                        showToast("换取授权令牌失败：${it.message}", tone = AppToastTone.Error)
                     }
                 }
             }
@@ -944,12 +1377,55 @@ class CharkleAppStore(
     }
 
     fun signOutGoogle() {
+        val sid = activeGoogleLoopbackSessionId
+        activeGoogleLoopbackSessionId = null
+        googleLoopbackCallbackReceived = false
+        googleOAuthResumeCheckJob?.cancel()
+        googleOAuthResumeCheckJob = null
+        googleLoopbackJob?.cancel()
+        googleLoopbackJob = null
+        GoogleOAuthKeepAliveService.stop()
+        _state.update {
+            it.copy(
+                isSigningInGoogle = false,
+                googleOAuthStatusMessage = null,
+                activeGoogleAuthUrl = null,
+                googleOAuthAwaitingFallback = false
+            )
+        }
         scope.launch {
+            if (sid != null) {
+                runCatching { repository.cancelGoogleLoopbackAuth(sid) }
+            }
             runCatching { repository.googleOAuthSignOut() }
                 .onSuccess {
                     clearPendingPkceSession()
                     loadSyncAndStorage()
                     showToast("已退出 Google 账号")
+                }
+                .onFailure {
+                    showToast("退出失败：${it.message}", tone = AppToastTone.Error)
+                }
+        }
+    }
+
+    fun updatePrimaryGoogleDriveSettings(
+        rootFolderName: String? = null,
+        sharedFolderUrlOrId: String? = null
+    ) {
+        scope.launch {
+            val updated = applyPrimaryGoogleDriveSettings(
+                current = _state.value.syncConfig,
+                rootFolderName = rootFolderName,
+                sharedFolderUrlOrId = sharedFolderUrlOrId
+            )
+            runCatching { repository.saveSyncConfig(updated) }
+                .onSuccess {
+                    loadSyncAndStorage()
+                    showToast("已更新 Google Drive 路径设置", tone = AppToastTone.Success)
+                }
+                .onFailure {
+                    showToast("保存失败：${it.message}", tone = AppToastTone.Error)
                 }
         }
     }
@@ -958,7 +1434,7 @@ class CharkleAppStore(
         scope.launch {
             val updated = _state.value.syncConfig.copy(autoSyncIntervalSeconds = (minutes * 60L).toInt())
             runCatching { repository.saveSyncConfig(updated) }
-            CharkleSyncWorker.schedule(context, minutes)
+            ensureBackgroundSyncSchedule(updated, replaceExisting = true)
             loadSyncAndStorage()
             showToast(if (minutes <= 0L) "已切为手动同步" else "已设为每 $minutes 分钟后台增量同步")
         }
@@ -994,6 +1470,11 @@ class CharkleAppStore(
     fun setFollowSystemAccent(enabled: Boolean) {
         prefs.edit().putBoolean("follow_system_accent", enabled).apply()
         _state.update { it.copy(followSystemAccentOnControls = enabled) }
+    }
+
+    fun setUseWallpaperWorkspaceTint(enabled: Boolean) {
+        prefs.edit().putBoolean("use_wallpaper_workspace_tint", enabled).apply()
+        _state.update { it.copy(useWallpaperWorkspaceTint = enabled) }
     }
 
     fun setDefaultColorProofing(enabled: Boolean) {
@@ -1168,8 +1649,24 @@ class CharkleAppStore(
         scope.launch {
             runCatching { repository.updateAssets(assetIds = assetIds, isTrashed = false) }
                 .onSuccess {
+                    _state.update { it.copy(isMultiSelectMode = false, selectedAssetIds = emptySet()) }
                     reloadLibrary(quiet = true)
-                    showToast("已恢复 ${assetIds.size} 项素材")
+                    showToast("已放回原处（${assetIds.size} 项）", tone = AppToastTone.Success)
+                }
+        }
+    }
+
+    fun permanentlyDeleteAssets(assetIds: List<String>) {
+        if (assetIds.isEmpty()) return
+        scope.launch {
+            runCatching { repository.permanentlyDeleteAssets(assetIds) }
+                .onSuccess {
+                    _state.update { it.copy(isMultiSelectMode = false, selectedAssetIds = emptySet()) }
+                    reloadLibrary(quiet = true)
+                    showToast("已彻底删除 ${assetIds.size} 项素材", tone = AppToastTone.Info)
+                }
+                .onFailure {
+                    showToast("彻底删除失败：${it.message}", tone = AppToastTone.Error)
                 }
         }
     }
@@ -1329,6 +1826,44 @@ class CharkleAppStore(
         }
     }
 
+    private fun ensureBackgroundSyncSchedule(
+        config: DriveSyncConfigDto,
+        replaceExisting: Boolean
+    ) {
+        val minutes = if (config.autoSyncIntervalSeconds > 0 && hasActiveSyncTarget(config)) {
+            (config.autoSyncIntervalSeconds / 60L).coerceAtLeast(15L)
+        } else {
+            0L
+        }
+        runCatching {
+            CharkleSyncWorker.schedule(context, minutes, replaceExisting = replaceExisting)
+        }
+    }
+
+    fun syncQuietlyIfReady(respectAutoSyncEnabled: Boolean = true) {
+        if (!syncInFlight.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                val report = runCatching {
+                    repository.syncQuietlyIfReady(respectAutoSyncEnabled)
+                }.getOrNull()
+                if (report != null) {
+                    lastSyncCompletedAtMs.set(System.currentTimeMillis())
+                    loadSyncAndStorage()
+                    if (report.pulledOps > 0 ||
+                        report.discoveredRemoteAssets > 0 ||
+                        report.updatedBoards > 0 ||
+                        report.downloadedThumbnails > 0
+                    ) {
+                        reloadLibrary(quiet = true)
+                    }
+                }
+            } finally {
+                syncInFlight.set(false)
+            }
+        }
+    }
+
     fun syncNow() {
         if (!syncInFlight.compareAndSet(false, true)) return
         scope.launch {
@@ -1336,17 +1871,25 @@ class CharkleAppStore(
             try {
                 runCatching { repository.syncNow() }
                     .onSuccess { report ->
+                        lastSyncCompletedAtMs.set(System.currentTimeMillis())
                         reloadLibrary(quiet = true)
                         loadSyncAndStorage()
                         val discovered = if (report.discoveredRemoteAssets > 0) {
-                            " · 新发现 ${report.discoveredRemoteAssets} 项"
+                            "，新发现 ${report.discoveredRemoteAssets} 项"
                         } else {
                             ""
                         }
-                        showToast("同步完成：拉取 ${report.pulledOps} / 上传 ${report.pushedOps}$discovered")
+                        showToast(
+                            message = "同步完成：拉取 ${report.pulledOps} / 上传 ${report.pushedOps}$discovered",
+                            tone = AppToastTone.Success
+                        )
                     }
                     .onFailure {
-                        showToast("同步提示：${it.message ?: "请先配置云盘后端"}")
+                        loadSyncAndStorage()
+                        showToast(
+                            message = "同步提示：${it.message ?: "请先配置云盘后端"}",
+                            tone = AppToastTone.Error
+                        )
                     }
             } finally {
                 syncInFlight.set(false)
@@ -1355,15 +1898,26 @@ class CharkleAppStore(
         }
     }
 
-    fun saveGoogleClientId(clientId: String) {
+    fun saveGoogleOAuthClient(
+        clientId: String,
+        clientSecret: String?,
+        onSaved: (() -> Unit)? = null
+    ) {
         scope.launch {
-            runCatching { repository.saveGoogleOAuthClientId(clientId) }
+            val cleanId = clientId.trim()
+            val cleanSecret = clientSecret?.trim()?.takeIf { it.isNotEmpty() }
+            runCatching { repository.saveGoogleOAuthClientId(cleanId, cleanSecret) }
                 .onSuccess {
                     loadSyncAndStorage()
-                    showToast("已保存 Google OAuth 凭据")
+                    showToast("已保存 Google 桌面端登录凭据", tone = AppToastTone.Success)
+                    onSaved?.invoke()
                 }
-                .onFailure { showToast("保存失败：${it.message}") }
+                .onFailure { showToast("保存失败：${it.message}", tone = AppToastTone.Error) }
         }
+    }
+
+    fun saveGoogleClientId(clientId: String, clientSecret: String? = null) {
+        saveGoogleOAuthClient(clientId = clientId, clientSecret = clientSecret)
     }
 
     fun setCacheBudgetGb(gb: Double) {
@@ -1401,9 +1955,19 @@ class CharkleAppStore(
         }
     }
 
-    fun showToast(message: String, actionLabel: String? = null, onAction: (() -> Unit)? = null) {
+    fun showToast(
+        message: String,
+        actionLabel: String? = null,
+        onAction: (() -> Unit)? = null,
+        tone: AppToastTone = AppToastTone.Info
+    ) {
         toastJob?.cancel()
-        val toast = AppToast(message = message, actionLabel = actionLabel, onAction = onAction)
+        val toast = AppToast(
+            message = message,
+            tone = tone,
+            actionLabel = actionLabel,
+            onAction = onAction
+        )
         _state.update { it.copy(toast = toast) }
         toastJob = scope.launch {
             delay(if (actionLabel != null) 4800 else 3000)
@@ -1545,19 +2109,29 @@ class CharkleAppStore(
     }
 
     private suspend fun loadSyncAndStorage() {
-        val (cfg, st, stats, hasOAuth) = coroutineScope {
+        val snapshot = coroutineScope {
             val cfgDef = async { runCatching { repository.syncConfig() }.getOrDefault(DriveSyncConfigDto()) }
             val stDef = async { runCatching { repository.syncStatus() }.getOrDefault(SyncStatusDto()) }
             val statsDef = async { runCatching { repository.cacheStats() }.getOrDefault(CacheStatsDto()) }
-            val oauthDef = async { runCatching { repository.hasGoogleOAuthClient() }.getOrDefault(false) }
-            SyncAndStorageSnapshot(cfgDef.await(), stDef.await(), statsDef.await(), oauthDef.await())
+            val oauthSummaryDef = async { runCatching { repository.googleOAuthClientSummary() }.getOrNull() }
+            val oauthSummary = oauthSummaryDef.await()
+            SyncAndStorageSnapshot(
+                config = cfgDef.await(),
+                status = stDef.await(),
+                cacheStats = statsDef.await(),
+                hasGoogleOAuthClient = oauthSummary != null,
+                hasGoogleOAuthClientSecret = oauthSummary?.hasClientSecret == true,
+                googleOAuthClientIdHint = oauthSummary?.clientId?.let(::maskGoogleClientId)
+            )
         }
         _state.update {
             it.copy(
-                syncConfig = cfg,
-                syncStatus = st,
-                cacheStats = stats,
-                hasGoogleOAuthClient = hasOAuth
+                syncConfig = snapshot.config,
+                syncStatus = snapshot.status,
+                cacheStats = snapshot.cacheStats,
+                hasGoogleOAuthClient = snapshot.hasGoogleOAuthClient,
+                hasGoogleOAuthClientSecret = snapshot.hasGoogleOAuthClientSecret,
+                googleOAuthClientIdHint = snapshot.googleOAuthClientIdHint
             )
         }
     }
@@ -1583,7 +2157,9 @@ class CharkleAppStore(
         val config: DriveSyncConfigDto,
         val status: SyncStatusDto,
         val cacheStats: CacheStatsDto,
-        val hasGoogleOAuthClient: Boolean
+        val hasGoogleOAuthClient: Boolean,
+        val hasGoogleOAuthClientSecret: Boolean,
+        val googleOAuthClientIdHint: String?
     )
 
     companion object {

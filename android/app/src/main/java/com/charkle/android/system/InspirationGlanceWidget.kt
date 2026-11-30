@@ -88,9 +88,9 @@ internal fun pickWidgetAsset(
 }
 
 /**
- * Material 3 Expressive Jetpack Glance Home-Screen Widget:
+ * Fluent 2 Jetpack Glance Home-Screen Widget:
  * Surfaces a random visual reference from the local Charkle library along with
- * its extracted palette dots and 1-tap jump into Zone B Quick Look.
+ * its crisp extracted palette swatches and 1-tap jump into Quick Look.
  */
 class InspirationGlanceWidget : GlanceAppWidget() {
 
@@ -149,7 +149,7 @@ class InspirationGlanceWidget : GlanceAppWidget() {
         Box(
             modifier = GlanceModifier
                 .fillMaxSize()
-                .cornerRadius(24.dp)
+                .cornerRadius(12.dp)
                 .background(GlanceTheme.colors.surface)
                 .clickable(actionStartActivity(openIntent))
         ) {
@@ -159,7 +159,7 @@ class InspirationGlanceWidget : GlanceAppWidget() {
                     provider = ImageProvider(bitmap),
                     contentDescription = featured.first.title,
                     contentScale = ContentScale.Crop,
-                    modifier = GlanceModifier.fillMaxSize().cornerRadius(24.dp)
+                    modifier = GlanceModifier.fillMaxSize().cornerRadius(12.dp)
                 )
             } else if (featured == null) {
                 Column(
@@ -180,7 +180,7 @@ class InspirationGlanceWidget : GlanceAppWidget() {
                     )
                     Spacer(GlanceModifier.height(4.dp))
                     Text(
-                        text = "暂无素材 · 点按进入收藏",
+                        text = "暂无素材，点按进入收藏",
                         style = TextStyle(
                             color = GlanceTheme.colors.onSurfaceVariant,
                             fontSize = 11.sp
@@ -191,19 +191,19 @@ class InspirationGlanceWidget : GlanceAppWidget() {
             }
 
             if (featured != null) {
-                // Bottom subtle legibility caption pill + shuffle button
+                // Bottom Fluent Acrylic caption card + crisp shuffle button
                 Column(
                     modifier = GlanceModifier
                         .fillMaxSize()
-                        .padding(12.dp),
+                        .padding(10.dp),
                     verticalAlignment = Alignment.Bottom
                 ) {
                     Row(
                         modifier = GlanceModifier
                             .fillMaxWidth()
-                            .cornerRadius(16.dp)
-                            .background(ColorProvider(Color(0xB8141517)))
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                            .cornerRadius(8.dp)
+                            .background(ColorProvider(Color(0xC2141517)))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = GlanceModifier.defaultWeight()) {
@@ -228,7 +228,7 @@ class InspirationGlanceWidget : GlanceAppWidget() {
                                             Box(
                                                 modifier = GlanceModifier
                                                     .size(9.dp)
-                                                    .cornerRadius(5.dp)
+                                                    .cornerRadius(3.dp)
                                                     .background(ColorProvider(parsed))
                                             ) {}
                                             Spacer(GlanceModifier.width(4.dp))
@@ -240,7 +240,7 @@ class InspirationGlanceWidget : GlanceAppWidget() {
 
                         Box(
                             modifier = GlanceModifier
-                                .cornerRadius(14.dp)
+                                .cornerRadius(4.dp)
                                 .background(ColorProvider(Color(0x38FFFFFF)))
                                 .clickable(actionRunCallback<RefreshInspirationAction>())
                                 .padding(horizontal = 10.dp, vertical = 5.dp),

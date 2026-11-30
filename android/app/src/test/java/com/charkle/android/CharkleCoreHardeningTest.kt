@@ -2,25 +2,45 @@ package com.charkle.android
 
 import com.charkle.android.core.AndroidSecretVaultImpl
 import com.charkle.android.core.AssetDto
+import com.charkle.android.core.COCOA_EPOCH_OFFSET_SECONDS
 import com.charkle.android.core.CachedMediaPathsDto
+import com.charkle.android.core.DriveAccountInfoDto
 import com.charkle.android.core.DriveSyncConfigDto
 import com.charkle.android.core.FilterCriteriaDto
 import com.charkle.android.core.FolderDto
+import com.charkle.android.core.LEGACY_PRIMARY_BACKEND_ID
 import com.charkle.android.core.SyncBackendProfileDto
+import com.charkle.android.core.SyncBackendStatusDto
+import com.charkle.android.core.SyncStatusDto
 import com.charkle.android.core.VaultBackingStore
 import com.charkle.android.core.VaultKeyProvider
+import com.charkle.android.core.enabledBackends
+import com.charkle.android.core.foregroundSyncCooldownMs
+import com.charkle.android.core.formatRelativeCocoaTime
+import com.charkle.android.core.hasOnlyUnauthenticatedGoogleBackends
+import com.charkle.android.core.resolvedBackends
+import com.charkle.android.store.CharkleUiState
 import com.charkle.android.store.LibraryScope
 import com.charkle.android.store.MediaPathCache
 import com.charkle.android.store.OAuthRedirectResult
 import com.charkle.android.store.PendingPkceSession
+import com.charkle.android.store.applyPrimaryGoogleDriveSettings
 import com.charkle.android.store.buildEffectiveCriteria
 import com.charkle.android.store.collectFolderSubtreeIds
 import com.charkle.android.store.evaluateOAuthRedirect
+import com.charkle.android.store.isLoopbackReturnRedirect
+import com.charkle.android.store.maskGoogleClientId
+import com.charkle.android.store.mergeSyncBackendUpsert
+import com.charkle.android.store.removeSyncBackendFromConfig
 import com.charkle.android.store.sanitizeStagedFileName
 import com.charkle.android.system.calculateWidgetInSampleSize
 import com.charkle.android.system.hasActiveSyncTarget
 import com.charkle.android.system.pickWidgetAsset
 import com.charkle.android.system.shouldRetrySyncError
+import com.charkle.android.ui.settings.formatDriveQuotaBytes
+import com.charkle.android.ui.settings.resolveGoogleSharedFolderId
+import com.charkle.android.ui.settings.validateGoogleClientId
+import com.charkle.android.ui.shell.resolveSyncSummary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -210,6 +230,47 @@ class CharkleCoreHardeningTest {
         val ok = evaluateOAuthRedirect(" code_1 ", "state_abc", null, session, 9_000L)
         assertTrue(ok is OAuthRedirectResult.Authorized)
         assertEquals("code_1", (ok as OAuthRedirectResult.Authorized).code)
+
+        // Loopback completion return URI must NOT be misclassified as an OAuth cancellation
+        assertTrue(isLoopbackReturnRedirect("/loopback-complete", null, null))
+        assertTrue(isLoopbackReturnRedirect("/loopback-complete/", "", ""))
+        assertFalse(isLoopbackReturnRedirect("/loopback-complete", "code_1", null))
+        assertFalse(isLoopbackReturnRedirect("/loopback-complete", null, "access_denied"))
+        assertFalse(isLoopbackReturnRedirect("/callback", null, null))
+    }
+
+    @Test
+    fun googleDesktopCredentialValidationQuotaAndSharedFolderHelpersWork() {
+        assertNull(validateGoogleClientId("1234567890-abcdef123456.apps.googleusercontent.com"))
+        assertTrue(validateGoogleClientId("") != null)
+        assertTrue(validateGoogleClientId("1234567890-bad space.apps.googleusercontent.com") != null)
+        assertTrue(validateGoogleClientId("1234567890.example.com") != null)
+
+        assertEquals(
+            "1234567890-a…sercontent.com",
+            maskGoogleClientId("1234567890-abcdef123456.apps.googleusercontent.com")
+        )
+        assertEquals("short-id", maskGoogleClientId("short-id"))
+
+        assertEquals(
+            "1AbCdEfGhIjKlMnOpQrStUvWx",
+            resolveGoogleSharedFolderId("https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWx?usp=sharing")
+        )
+        assertEquals(
+            "1AbCdEfGhIjKlMnOpQrStUvWx",
+            resolveGoogleSharedFolderId("https://drive.google.com/open?id=1AbCdEfGhIjKlMnOpQrStUvWx")
+        )
+        assertEquals(
+            "1AbCdEfGhIjKlMnOpQrStUvWx",
+            resolveGoogleSharedFolderId("1AbCdEfGhIjKlMnOpQrStUvWx")
+        )
+        assertNull(resolveGoogleSharedFolderId("https://example.com/not-a-drive-folder"))
+        assertNull(resolveGoogleSharedFolderId("invalid link with spaces"))
+        assertNull(resolveGoogleSharedFolderId("short"))
+
+        assertEquals("0 B", formatDriveQuotaBytes(0L))
+        assertEquals("7.0 GB", formatDriveQuotaBytes(7L * 1024L * 1024L * 1024L))
+        assertEquals("5.0 TB", formatDriveQuotaBytes(5L * 1024L * 1024L * 1024L * 1024L))
     }
 
     @Test
@@ -249,6 +310,146 @@ class CharkleCoreHardeningTest {
         assertFalse(shouldRetrySyncError(RuntimeException("Connection reset by peer"), runAttemptCount = 3))
         assertFalse(shouldRetrySyncError(RuntimeException("Google 授权失败"), runAttemptCount = 0))
         assertFalse(shouldRetrySyncError(RuntimeException("Not configured"), runAttemptCount = 0))
+        assertFalse(hasActiveSyncTarget(DriveSyncConfigDto(mode = "localOnly", localLibraryPath = "./Charkle")))
+        assertTrue(hasActiveSyncTarget(DriveSyncConfigDto(mode = "directAPIWithGDirect", backends = emptyList())))
+    }
+
+    @Test
+    fun resolvedBackendsAndMutationsPreserveImplicitGoogleDriveBackend() {
+        val defaultGoogle = DriveSyncConfigDto(
+            mode = "directAPIWithGDirect",
+            rootFolderName = "Charkle",
+            localLibraryPath = "./Charkle",
+            backends = emptyList()
+        )
+        val resolved = defaultGoogle.resolvedBackends()
+        assertEquals(1, resolved.size)
+        assertEquals(LEGACY_PRIMARY_BACKEND_ID, resolved[0].id)
+        assertEquals("directAPIWithGDirect", resolved[0].mode)
+        assertTrue(resolved[0].isEnabled)
+        assertTrue(resolved[0].isPrimary)
+        assertEquals(1, defaultGoogle.enabledBackends().size)
+
+        // Adding WebDAV preserves the legacy primary Google Drive backend instead of dropping it
+        val webdav = SyncBackendProfileDto(
+            id = "22222222-3333-4444-5555-666666666666",
+            name = "Studio NAS",
+            mode = "webDAV",
+            isEnabled = true,
+            isPrimary = false,
+            webdavServerUrl = "https://dav.example.com/charkle"
+        )
+        val dual = mergeSyncBackendUpsert(defaultGoogle, webdav)
+        assertEquals(2, dual.backends.size)
+        assertEquals(LEGACY_PRIMARY_BACKEND_ID, dual.backends[0].id)
+        assertTrue(dual.backends[0].isPrimary)
+        assertEquals("directAPIWithGDirect", dual.mode)
+        assertEquals(webdav.id, dual.backends[1].id)
+        assertFalse(dual.backends[1].isPrimary)
+
+        // Toggling the default Google backend OFF keeps it listed but yields 0 enabled backends
+        val paused = mergeSyncBackendUpsert(defaultGoogle, resolved[0].copy(isEnabled = false))
+        assertEquals(1, paused.backends.size)
+        assertFalse(paused.backends[0].isEnabled)
+        assertTrue(paused.enabledBackends().isEmpty())
+
+        // Removing the sole backend cleanly resets to localOnly with empty path (no "./Charkle" leak)
+        val cleared = removeSyncBackendFromConfig(defaultGoogle, LEGACY_PRIMARY_BACKEND_ID)
+        assertEquals("localOnly", cleared.mode)
+        assertEquals("", cleared.localLibraryPath)
+        assertTrue(cleared.backends.isEmpty())
+        assertTrue(cleared.resolvedBackends().isEmpty())
+        assertFalse(hasActiveSyncTarget(cleared))
+
+        // Updating rootFolderName / sharedFolder on legacy default materializes backend cleanly
+        val updatedPath = applyPrimaryGoogleDriveSettings(
+            current = defaultGoogle,
+            rootFolderName = "Design/Charkle",
+            sharedFolderUrlOrId = "1AbCdEfGhIjKlMnOpQrStUvWx"
+        )
+        assertEquals(1, updatedPath.backends.size)
+        assertEquals(LEGACY_PRIMARY_BACKEND_ID, updatedPath.backends[0].id)
+        assertEquals("Design/Charkle", updatedPath.rootFolderName)
+        assertEquals("Design/Charkle", updatedPath.backends[0].rootFolderName)
+        assertEquals("1AbCdEfGhIjKlMnOpQrStUvWx", updatedPath.sharedFolderUrlOrId)
+        assertEquals("1AbCdEfGhIjKlMnOpQrStUvWx", updatedPath.backends[0].sharedFolderUrlOrId)
+    }
+
+    @Test
+    fun syncSummaryAndGoogleAuthStateReflectSignedInDefaultBackend() {
+        val defaultGoogle = DriveSyncConfigDto(
+            mode = "directAPIWithGDirect",
+            rootFolderName = "Charkle",
+            backends = emptyList()
+        )
+        val signedOutStatus = SyncStatusDto(
+            activeMode = "directAPIWithGDirect",
+            account = null,
+            backendStatuses = listOf(
+                SyncBackendStatusDto(
+                    backendId = LEGACY_PRIMARY_BACKEND_ID,
+                    name = "Google Drive",
+                    mode = "directAPIWithGDirect",
+                    isEnabled = true,
+                    isPrimary = true,
+                    account = null
+                )
+            )
+        )
+        assertTrue(defaultGoogle.hasOnlyUnauthenticatedGoogleBackends(signedOutStatus))
+        val (signedOutLabel, signedOutBusy, signedOutErr) = resolveSyncSummary(
+            CharkleUiState(syncConfig = defaultGoogle, syncStatus = signedOutStatus)
+        )
+        assertEquals("Google Drive 未登录", signedOutLabel)
+        assertFalse(signedOutBusy)
+        assertFalse(signedOutErr)
+
+        // Exact user scenario: signed in to Google Drive while syncConfig.backends is still empty
+        val signedInAccount = DriveAccountInfoDto(
+            displayName = "Designer",
+            email = "designer@example.com",
+            storageUsedBytes = 7_000_000_000L,
+            storageLimitBytes = 5_000_000_000_000L,
+            source = "Google Drive API v3"
+        )
+        val connectedStatus = signedOutStatus.copy(
+            account = signedInAccount,
+            backendStatuses = listOf(
+                signedOutStatus.backendStatuses[0].copy(account = signedInAccount)
+            )
+        )
+        assertFalse(defaultGoogle.hasOnlyUnauthenticatedGoogleBackends(connectedStatus))
+        assertEquals(
+            "Google Drive 已连接",
+            resolveSyncSummary(CharkleUiState(syncConfig = defaultGoogle, syncStatus = connectedStatus)).first
+        )
+
+        val syncedStatus = connectedStatus.copy(lastSyncedAt = 780_000_000.0)
+        assertEquals(
+            "Google Drive 已同步",
+            resolveSyncSummary(CharkleUiState(syncConfig = defaultGoogle, syncStatus = syncedStatus)).first
+        )
+
+        val pendingStatus = syncedStatus.copy(pendingOpCount = 4)
+        assertEquals(
+            "Google Drive 待传 4",
+            resolveSyncSummary(CharkleUiState(syncConfig = defaultGoogle, syncStatus = pendingStatus)).first
+        )
+
+        // Relative Cocoa time & foreground cooldown helpers
+        val nowUnixMs = 1_796_018_165_000L
+        val nowCocoa = (nowUnixMs / 1000.0) - COCOA_EPOCH_OFFSET_SECONDS
+        assertEquals("刚刚", formatRelativeCocoaTime(nowCocoa - 20.0, nowUnixMs))
+        assertEquals("5 分钟前", formatRelativeCocoaTime(nowCocoa - 300.0, nowUnixMs))
+        assertEquals("2 小时前", formatRelativeCocoaTime(nowCocoa - 7200.0, nowUnixMs))
+        assertEquals("3 天前", formatRelativeCocoaTime(nowCocoa - 3 * 86400.0, nowUnixMs))
+        assertNull(formatRelativeCocoaTime(null, nowUnixMs))
+        assertNull(formatRelativeCocoaTime(Double.NaN, nowUnixMs))
+
+        assertNull(foregroundSyncCooldownMs(0))
+        assertEquals(120_000L, foregroundSyncCooldownMs(120))
+        assertEquals(300_000L, foregroundSyncCooldownMs(600))
+        assertEquals(600_000L, foregroundSyncCooldownMs(3600))
     }
 
     @Test

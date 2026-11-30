@@ -1,8 +1,8 @@
-# Charkle for Android (`v1.5.0-alpha01` · Active Development)
+# Charkle for Android (`v1.5.0-alpha01` / Windows 11 Fluent 2 Style)
 
-Native **Android** client built with **Kotlin + Jetpack Compose (Material 3 Expressive)**, directly sharing the platform-agnostic Rust core ([`windows/crates/charkle-core`](../windows/crates/charkle-core)) via **UniFFI** for 100% lossless `/.charkle/` bidirectional sync parity with macOS, iOS/iPadOS, Windows, and Web.
+Native **Android** client built with **Kotlin + Jetpack Compose**, styled 1:1 after the **Charkle Windows 11 Fluent 2** design language (pure neutral workspace canvas, crisp `4dp / 8dp / 10dp` geometry, WinUI 3 bevel borders and controls, tablet 3-pane desktop workspace, and docked phone chrome). Directly shares the platform-agnostic Rust core ([`windows/crates/charkle-core`](../windows/crates/charkle-core)) via **UniFFI** for 100% lossless `/.charkle/` bidirectional sync parity with macOS, iOS/iPadOS, Windows, and Web.
 
-> **开发必读**：[文档总索引](../docs/README.md) · [协作指南](../CONTRIBUTING.md) · [Android 架构与工程契约](../.trellis/spec/android/index.md) · [M3 Expressive 设计规范](../.trellis/spec/android/m3-expressive-design-system.md) · [分期实施蓝图](../.trellis/tasks/11-27-android-m3-expressive-app/prd.md)
+> **开发必读**：[文档总索引](../docs/README.md) / [协作指南](../CONTRIBUTING.md) / [Android 架构与工程契约](../.trellis/spec/android/index.md) / [Android Fluent 2 设计规范](../.trellis/spec/android/fluent2-design-system.md)
 
 ---
 
@@ -23,10 +23,12 @@ android/
 │           ├── uniffi/               # Generated UniFFI Kotlin bindings
 │           └── com/charkle/android/
 │               ├── core/             # CharkleRepository, AndroidSecretVaultImpl (Keystore), Models
-│               ├── store/            # CharkleAppStore (StateFlow)
-│               ├── designsystem/     # M3 Expressive Theme (Zone A neutral / Zone B artwork dynamic), icons
-│               ├── ui/               # shell, gallery, inbox, detail, search, sidebar, capture, moodboard,
-│               │                     # pinterest, settings
+│               ├── store/            # CharkleAppStore (StateFlow, recent-folder bounce, lock-free media cache)
+│               ├── designsystem/     # CharkleFluentTheme (Fluent 2 neutral + WCAG accent + soft glow),
+│               │                     # FluentComponents, CharkleDuotoneIcon, MiniatureEmptyState
+│               ├── ui/               # shell (3-pane tablet / docked phone), gallery (masonry + compact list),
+│               │                     # inbox, detail (Quick Look + 300dp Inspector), search (0ms Quick Jump),
+│               │                     # sidebar, capture, moodboard, pinterest, settings
 │               └── system/           # CharkleSyncWorker (WorkManager), QuickCaptureTileService, Glance Widget
 └── scripts/
     ├── build-rust-android.sh         # cargo-ndk cross-compile + uniffi-bindgen Kotlin generation

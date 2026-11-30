@@ -10,7 +10,10 @@ use chrono::{Duration as ChronoDuration, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
+use tokio::sync::{oneshot, watch, Mutex as TokioMutex, Notify, Semaphore};
 use url::Url;
 use uuid::Uuid;
 
@@ -22,13 +25,19 @@ use charkle_core::media::MediaPipeline;
 use charkle_core::models::core::{AssetBatchPatch, AssetRecord, FilterCriteria};
 use charkle_core::models::media::{CaptureInput, ThumbnailTier};
 use charkle_core::models::moodboard::MoodboardDocument;
-use charkle_core::models::sync::{DriveSyncConfig, SyncBackendProfile};
+use charkle_core::models::sync::{
+    DriveAccountInfo, DriveSyncConfig, DriveTransportMode, SyncBackendProfile, SyncBackendStatus,
+    SyncPhase,
+};
 use charkle_core::pinterest::{
     PinterestAccount, PinterestBoard, PinterestBoardImportDestination, PinterestFeedPage,
     PinterestFeedSource, PinterestImportService, PinterestJSONParser, PinterestPin,
     PinterestPinDetailResult, PinterestSpatialLayout,
 };
-use charkle_core::sync::{GoogleOAuthClient, GoogleOAuthClientConfig, GoogleOAuthToken};
+use charkle_core::sync::{
+    DirectAPITransport, DriveTransport, GoogleOAuthClient, GoogleOAuthClientConfig,
+    GoogleOAuthToken,
+};
 use charkle_core::traits::{
     BasicVolumeMountInspector, NativeOcrProvider, NoopOcrProvider, SecretVault,
 };
@@ -93,11 +102,21 @@ pub struct GooglePkceStartDto {
     pub redirect_uri: String,
 }
 
-/// Result of importing a Google OAuth `client_secret.json` payload.
+/// Loopback PKCE authorization session bound on `http://127.0.0.1:<port>/oauth2callback`,
+/// matching Windows / macOS Desktop OAuth credentials (`client_secret.json` or Client ID + Secret).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct GoogleLoopbackAuthStartDto {
+    pub session_id: String,
+    pub auth_url: String,
+    pub redirect_uri: String,
+}
+
+/// Summary of the stored Google OAuth client configuration (without exposing the secret).
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct GoogleOAuthClientSummaryDto {
     pub client_id: String,
     pub reversed_client_id_scheme: String,
+    pub has_client_secret: bool,
 }
 
 struct VaultAdapter {
@@ -281,6 +300,28 @@ fn shared_runtime() -> Result<&'static Runtime, CharkleFfiError> {
     }
 }
 
+type LoopbackCallbackResult = Result<(String, Option<String>), CoreError>;
+type SharedLoopbackCallbackTx = Arc<TokioMutex<Option<oneshot::Sender<LoopbackCallbackResult>>>>;
+
+struct PendingLoopbackAuth {
+    session_id: String,
+    code_verifier: String,
+    state: String,
+    redirect_uri: String,
+    config: GoogleOAuthClientConfig,
+    callback_rx: oneshot::Receiver<LoopbackCallbackResult>,
+    cancel_rx: watch::Receiver<bool>,
+}
+
+#[derive(Default)]
+struct LoopbackSessionSlot {
+    active_session_id: Option<String>,
+    expected_state: Option<String>,
+    callback_tx: Option<SharedLoopbackCallbackTx>,
+    cancel_tx: Option<watch::Sender<bool>>,
+    pending: Option<PendingLoopbackAuth>,
+}
+
 /// Long-lived engine handle owned by `CharkleApplication` on Android.
 #[derive(uniffi::Object)]
 pub struct AndroidEngineHandle {
@@ -288,6 +329,7 @@ pub struct AndroidEngineHandle {
     data_dir: PathBuf,
     runtime: &'static Runtime,
     http: Client,
+    loopback_auth: Arc<TokioMutex<LoopbackSessionSlot>>,
 }
 
 #[uniffi::export]
@@ -344,6 +386,7 @@ impl AndroidEngineHandle {
             data_dir: root,
             runtime,
             http,
+            loopback_auth: Arc::new(TokioMutex::new(LoopbackSessionSlot::default())),
         }))
     }
 
@@ -928,7 +971,11 @@ impl AndroidEngineHandle {
         let engine = Arc::clone(&self.engine);
         let status = self
             .runtime
-            .spawn(async move { engine.sync_status().await })
+            .spawn(async move {
+                let mut status = engine.sync_status().await;
+                hydrate_persisted_google_account(&engine, &mut status).await;
+                status
+            })
             .await
             .map_err(|e| CharkleFfiError::Internal {
                 detail: format!("Sync status task failed: {e}"),
@@ -946,6 +993,28 @@ impl AndroidEngineHandle {
                 detail: format!("Sync task failed: {e}"),
             })??;
         Ok(serde_json::to_string(&report)?)
+    }
+
+    pub async fn sync_quietly_if_ready_json(
+        &self,
+        respect_auto_sync_enabled: bool,
+    ) -> Result<Option<String>, CharkleFfiError> {
+        let engine = Arc::clone(&self.engine);
+        let maybe_report = self
+            .runtime
+            .spawn(async move {
+                engine
+                    .sync_quietly_if_ready(respect_auto_sync_enabled)
+                    .await
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Quiet sync task failed: {e}"),
+            })??;
+        Ok(match maybe_report {
+            Some(report) => Some(serde_json::to_string(&report)?),
+            None => None,
+        })
     }
 
     pub async fn sync_backend_json(&self, backend_id: String) -> Result<String, CharkleFfiError> {
@@ -1024,10 +1093,7 @@ impl AndroidEngineHandle {
             trimmed_id,
             client_secret.unwrap_or_default().trim(),
         );
-        let summary = GoogleOAuthClientSummaryDto {
-            client_id: cfg.client_id.clone(),
-            reversed_client_id_scheme: derive_reversed_client_scheme(&cfg.client_id),
-        };
+        let summary = summary_from_oauth_config(&cfg);
         let engine = Arc::clone(&self.engine);
         self.runtime
             .spawn(async move { engine.oauth().save_client_config(&cfg).await })
@@ -1043,10 +1109,7 @@ impl AndroidEngineHandle {
         raw_json: Vec<u8>,
     ) -> Result<GoogleOAuthClientSummaryDto, CharkleFfiError> {
         let cfg = GoogleOAuthClientConfig::parse_client_secret_json(&raw_json)?;
-        let summary = GoogleOAuthClientSummaryDto {
-            client_id: cfg.client_id.clone(),
-            reversed_client_id_scheme: derive_reversed_client_scheme(&cfg.client_id),
-        };
+        let summary = summary_from_oauth_config(&cfg);
         let engine = Arc::clone(&self.engine);
         self.runtime
             .spawn(async move { engine.oauth().save_client_config(&cfg).await })
@@ -1069,14 +1132,332 @@ impl AndroidEngineHandle {
         Ok(cfg.is_some())
     }
 
+    pub async fn google_oauth_client_summary(
+        &self,
+    ) -> Result<Option<GoogleOAuthClientSummaryDto>, CharkleFfiError> {
+        let engine = Arc::clone(&self.engine);
+        let cfg = self
+            .runtime
+            .spawn(async move { engine.oauth().stored_config().await })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("OAuth config lookup failed: {e}"),
+            })??;
+        Ok(cfg.as_ref().map(summary_from_oauth_config))
+    }
+
     pub async fn google_oauth_sign_out(&self) -> Result<(), CharkleFfiError> {
+        let _ = self.cancel_google_loopback_auth(None).await;
         let engine = Arc::clone(&self.engine);
         self.runtime
-            .spawn(async move { engine.oauth().sign_out().await })
+            .spawn(async move {
+                engine.oauth().sign_out().await?;
+                clear_signed_in_google_account(&engine).await;
+                Ok::<(), CoreError>(())
+            })
             .await
             .map_err(|e| CharkleFfiError::Internal {
                 detail: format!("OAuth sign out failed: {e}"),
             })??;
+        Ok(())
+    }
+
+    /// Starts an RFC 8252 loopback OAuth 2.0 PKCE (`S256`) session on `http://127.0.0.1:<port>/oauth2callback`.
+    /// This mirrors Windows/macOS Desktop OAuth so users can reuse the exact same Google Cloud Desktop
+    /// credentials (`client_secret.json` or Client ID + Client Secret) directly on Android.
+    pub async fn start_google_loopback_auth(
+        &self,
+        full_drive_scope: bool,
+        force_account_picker: bool,
+    ) -> Result<GoogleLoopbackAuthStartDto, CharkleFfiError> {
+        let engine = Arc::clone(&self.engine);
+        let slot = Arc::clone(&self.loopback_auth);
+        self.runtime
+            .spawn(async move {
+                let cfg = engine
+                    .oauth()
+                    .stored_config()
+                    .await?
+                    .ok_or_else(|| {
+                        CoreError::NotConfigured(
+                            "请先配置 Google 桌面端登录凭据（导入 client_secret.json 或填写 Client ID 与 Client Secret）。"
+                                .to_string(),
+                        )
+                    })?;
+
+                let mut auth_url = Url::parse(&cfg.auth_uri).map_err(|_| {
+                    CoreError::InvalidPayload("Invalid Google OAuth auth URI".to_string())
+                })?;
+                if auth_url.scheme() != "https"
+                    || auth_url.host_str() != Some("accounts.google.com")
+                {
+                    return Err(CoreError::InvalidPayload(
+                        "Invalid Google authorization endpoint.".to_string(),
+                    ));
+                }
+
+                let listener = TcpListener::bind("127.0.0.1:0").await?;
+                let port = listener.local_addr()?.port();
+                let redirect_uri = format!("http://127.0.0.1:{port}/oauth2callback");
+
+                let code_verifier = GoogleOAuthClient::generate_code_verifier();
+                let code_challenge = GoogleOAuthClient::code_challenge_s256(&code_verifier);
+                let state = Uuid::new_v4().simple().to_string();
+                let session_id = Uuid::new_v4().simple().to_string();
+                let scope = if full_drive_scope {
+                    "https://www.googleapis.com/auth/drive"
+                } else {
+                    "https://www.googleapis.com/auth/drive.file"
+                };
+                let prompt = if force_account_picker {
+                    "select_account consent"
+                } else {
+                    "consent"
+                };
+
+                auth_url
+                    .query_pairs_mut()
+                    .append_pair("client_id", &cfg.client_id)
+                    .append_pair("redirect_uri", &redirect_uri)
+                    .append_pair("response_type", "code")
+                    .append_pair("scope", scope)
+                    .append_pair("code_challenge", &code_challenge)
+                    .append_pair("code_challenge_method", "S256")
+                    .append_pair("access_type", "offline")
+                    .append_pair("prompt", prompt)
+                    .append_pair("state", &state);
+
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                let (cb_tx, cb_rx) = oneshot::channel::<LoopbackCallbackResult>();
+                let shared_cb_tx: SharedLoopbackCallbackTx = Arc::new(TokioMutex::new(Some(cb_tx)));
+
+                // Start accepting connections immediately on the Tokio runtime before launching the browser,
+                // eliminating any race window and handling browser preconnects concurrently.
+                tokio::spawn(run_android_loopback_server(
+                    listener,
+                    state.clone(),
+                    Arc::clone(&shared_cb_tx),
+                    cancel_rx.clone(),
+                ));
+
+                {
+                    let mut guard = slot.lock().await;
+                    if let Some(prev_tx) = guard.cancel_tx.take() {
+                        let _ = prev_tx.send(true);
+                    }
+                    guard.pending = Some(PendingLoopbackAuth {
+                        session_id: session_id.clone(),
+                        code_verifier,
+                        state: state.clone(),
+                        redirect_uri: redirect_uri.clone(),
+                        config: cfg,
+                        callback_rx: cb_rx,
+                        cancel_rx,
+                    });
+                    guard.active_session_id = Some(session_id.clone());
+                    guard.expected_state = Some(state);
+                    guard.callback_tx = Some(shared_cb_tx);
+                    guard.cancel_tx = Some(cancel_tx);
+                }
+
+                Ok::<GoogleLoopbackAuthStartDto, CoreError>(GoogleLoopbackAuthStartDto {
+                    session_id,
+                    auth_url: auth_url.to_string(),
+                    redirect_uri,
+                })
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Loopback OAuth start join error: {e}"),
+            })?
+            .map_err(Into::into)
+    }
+
+    /// Waits for Google's redirect to the ephemeral `127.0.0.1` loopback server started by
+    /// `start_google_loopback_auth` (or manual callback submission via `submit_google_loopback_callback`),
+    /// exchanges the authorization code for tokens, refreshes `DriveAccountInfo`, and returns
+    /// the updated `SyncStatus` JSON.
+    pub async fn await_google_loopback_auth(
+        &self,
+        session_id: String,
+    ) -> Result<String, CharkleFfiError> {
+        let clean_id = session_id.trim().to_string();
+        if clean_id.is_empty() {
+            return Err(CharkleFfiError::InvalidArgument {
+                detail: "OAuth session_id must not be empty".to_string(),
+            });
+        }
+        let engine = Arc::clone(&self.engine);
+        let http = self.http.clone();
+        let slot = Arc::clone(&self.loopback_auth);
+        let status_json = self
+            .runtime
+            .spawn(async move {
+                let mut session = {
+                    let mut guard = slot.lock().await;
+                    let matches = guard
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.session_id == clean_id);
+                    if !matches {
+                        return Err(CoreError::AuthenticationRequired(
+                            "Google 登录会话已取消或已过期，请重新点击登录。".to_string(),
+                        ));
+                    }
+                    guard.pending.take().unwrap()
+                };
+
+                let callback_result: LoopbackCallbackResult = tokio::select! {
+                    biased;
+                    cb = &mut session.callback_rx => {
+                        match cb {
+                            Ok(inner) => inner,
+                            Err(_) => Err(CoreError::AuthenticationRequired(
+                                "Google 登录已取消".to_string(),
+                            )),
+                        }
+                    }
+                    _ = wait_for_cancel_signal(&mut session.cancel_rx) => {
+                        Err(CoreError::AuthenticationRequired("Google 登录已取消".to_string()))
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(300)) => {
+                        Err(CoreError::AuthenticationRequired(
+                            "Google 登录超时，请重试。".to_string(),
+                        ))
+                    }
+                };
+
+                {
+                    let mut guard = slot.lock().await;
+                    if guard.active_session_id.as_deref() == Some(clean_id.as_str()) {
+                        if let Some(tx) = guard.cancel_tx.take() {
+                            let _ = tx.send(true);
+                        }
+                        guard.active_session_id = None;
+                        guard.expected_state = None;
+                        guard.callback_tx = None;
+                    }
+                }
+
+                let (code, returned_state) = callback_result?;
+                if returned_state.as_deref() != Some(session.state.as_str()) {
+                    return Err(CoreError::AuthenticationRequired(
+                        "OAuth State 校验不匹配，请重试。".to_string(),
+                    ));
+                }
+
+                let token = exchange_google_oauth_code(
+                    &http,
+                    &session.config,
+                    &code,
+                    &session.code_verifier,
+                    &session.redirect_uri,
+                )
+                .await?;
+                engine.oauth().save_token(&token).await?;
+                ensure_google_drive_backend_enabled(&engine);
+                sync_signed_in_google_account(&engine).await;
+                let mut status = engine.sync_status().await;
+                hydrate_persisted_google_account(&engine, &mut status).await;
+                serde_json::to_string(&status).map_err(CoreError::from)
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Loopback OAuth await join error: {e}"),
+            })??;
+        Ok(status_json)
+    }
+
+    /// Manually completes an active loopback OAuth session using a pasted browser callback URL
+    /// (`http://127.0.0.1:<port>/oauth2callback?code=...&state=...`) or raw authorization code,
+    /// providing a clean recovery path when VPN/proxy rules intercept local loopback callbacks.
+    pub async fn submit_google_loopback_callback(
+        &self,
+        session_id: String,
+        callback_input: String,
+    ) -> Result<(), CharkleFfiError> {
+        let clean_id = session_id.trim().to_string();
+        if clean_id.is_empty() {
+            return Err(CharkleFfiError::InvalidArgument {
+                detail: "OAuth session_id must not be empty".to_string(),
+            });
+        }
+        let slot = Arc::clone(&self.loopback_auth);
+        self.runtime
+            .spawn(async move {
+                let (expected_state, shared_cb_tx, cancel_tx) = {
+                    let guard = slot.lock().await;
+                    if guard.active_session_id.as_deref() != Some(clean_id.as_str()) {
+                        return Err(CoreError::AuthenticationRequired(
+                            "Google 登录会话已失效，请重新点击登录。".to_string(),
+                        ));
+                    }
+                    let expected = guard.expected_state.clone().ok_or_else(|| {
+                        CoreError::AuthenticationRequired(
+                            "Google 登录会话已失效，请重新点击登录。".to_string(),
+                        )
+                    })?;
+                    let cb_tx = guard.callback_tx.clone().ok_or_else(|| {
+                        CoreError::AuthenticationRequired(
+                            "Google 登录会话已完成或已取消。".to_string(),
+                        )
+                    })?;
+                    (expected, cb_tx, guard.cancel_tx.clone())
+                };
+
+                let code = parse_manual_loopback_callback(&callback_input, &expected_state)?;
+
+                let sender = {
+                    let mut tx_guard = shared_cb_tx.lock().await;
+                    tx_guard.take()
+                };
+                let Some(tx) = sender else {
+                    return Err(CoreError::AuthenticationRequired(
+                        "本次登录回调已收到，正在换取令牌，请稍候。".to_string(),
+                    ));
+                };
+                if let Some(cancel) = cancel_tx {
+                    let _ = cancel.send(true);
+                }
+                let _ = tx.send(Ok((code, Some(expected_state))));
+                Ok::<(), CoreError>(())
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Loopback OAuth manual submit join error: {e}"),
+            })??;
+        Ok(())
+    }
+
+    /// Cancels an active or pending loopback OAuth listener (releasing its `127.0.0.1` port immediately).
+    pub async fn cancel_google_loopback_auth(
+        &self,
+        session_id: Option<String>,
+    ) -> Result<(), CharkleFfiError> {
+        let slot = Arc::clone(&self.loopback_auth);
+        self.runtime
+            .spawn(async move {
+                let mut guard = slot.lock().await;
+                let should_cancel = match session_id.as_deref().map(str::trim) {
+                    Some(target) if !target.is_empty() => {
+                        guard.active_session_id.as_deref() == Some(target)
+                    }
+                    _ => true,
+                };
+                if should_cancel {
+                    if let Some(tx) = guard.cancel_tx.take() {
+                        let _ = tx.send(true);
+                    }
+                    guard.pending = None;
+                    guard.active_session_id = None;
+                    guard.expected_state = None;
+                    guard.callback_tx = None;
+                }
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Loopback OAuth cancel join error: {e}"),
+            })?;
         Ok(())
     }
 
@@ -1162,44 +1543,17 @@ impl AndroidEngineHandle {
                     .await?
                     .ok_or_else(|| CoreError::NotConfigured("缺少 Google OAuth 配置".to_string()))?;
 
-                let mut form: Vec<(&str, &str)> = vec![
-                    ("client_id", cfg.client_id.as_str()),
-                    ("code", code.trim()),
-                    ("code_verifier", code_verifier.trim()),
-                    ("grant_type", "authorization_code"),
-                    ("redirect_uri", redirect_uri.trim()),
-                ];
-                if !cfg.client_secret.is_empty() {
-                    form.push(("client_secret", cfg.client_secret.as_str()));
-                }
-
-                let response = http.post(&cfg.token_uri).form(&form).send().await?;
-
-                let status = response.status();
-                let body = response.text().await?;
-
-                if !status.is_success() {
-                    let snippet: String = body.chars().take(240).collect();
-                    return Err(CoreError::AuthenticationRequired(format!(
-                        "Google 授权失败（HTTP {}）：{}",
-                        status.as_u16(),
-                        snippet
-                    )));
-                }
-
-                let parsed: OAuthTokenEndpointResponse = serde_json::from_str(&body)?;
-                if parsed.access_token.trim().is_empty() {
-                    return Err(CoreError::AuthenticationRequired(
-                        "Google 未返回有效访问令牌".to_string(),
-                    ));
-                }
-                let expires_in = parsed.expires_in.unwrap_or(3600).max(60);
-                let token = GoogleOAuthToken {
-                    access_token: parsed.access_token,
-                    refresh_token: parsed.refresh_token,
-                    expires_at: Utc::now() + ChronoDuration::seconds(expires_in),
-                };
+                let token = exchange_google_oauth_code(
+                    &http,
+                    &cfg,
+                    code.trim(),
+                    code_verifier.trim(),
+                    redirect_uri.trim(),
+                )
+                .await?;
                 engine.oauth().save_token(&token).await?;
+                ensure_google_drive_backend_enabled(&engine);
+                sync_signed_in_google_account(&engine).await;
                 Ok::<(), CoreError>(())
             })
             .await
@@ -1372,6 +1726,559 @@ impl AndroidEngineHandle {
             })?;
         Ok(serde_json::to_string(&report)?)
     }
+}
+
+const ANDROID_LOOPBACK_RETURN_URI: &str = "charkle-android://oauth/loopback-complete";
+
+fn summary_from_oauth_config(cfg: &GoogleOAuthClientConfig) -> GoogleOAuthClientSummaryDto {
+    GoogleOAuthClientSummaryDto {
+        client_id: cfg.client_id.clone(),
+        reversed_client_id_scheme: derive_reversed_client_scheme(&cfg.client_id),
+        has_client_secret: !cfg.client_secret.trim().is_empty(),
+    }
+}
+
+async fn exchange_google_oauth_code(
+    http: &Client,
+    cfg: &GoogleOAuthClientConfig,
+    code: &str,
+    code_verifier: &str,
+    redirect_uri: &str,
+) -> Result<GoogleOAuthToken, CoreError> {
+    let parsed_token_uri = Url::parse(&cfg.token_uri)
+        .map_err(|_| CoreError::InvalidPayload(format!("无效的 Token URL: {}", cfg.token_uri)))?;
+    if parsed_token_uri.scheme() != "https"
+        || parsed_token_uri.host_str() != Some("oauth2.googleapis.com")
+    {
+        return Err(CoreError::InvalidPayload(format!(
+            "无效的 Token URL: {}",
+            cfg.token_uri
+        )));
+    }
+
+    let mut form: Vec<(&str, &str)> = vec![
+        ("client_id", cfg.client_id.as_str()),
+        ("code", code.trim()),
+        ("code_verifier", code_verifier.trim()),
+        ("grant_type", "authorization_code"),
+        ("redirect_uri", redirect_uri.trim()),
+    ];
+    if !cfg.client_secret.trim().is_empty() {
+        form.push(("client_secret", cfg.client_secret.trim()));
+    }
+
+    let response = http.post(parsed_token_uri).form(&form).send().await?;
+    let status = response.status();
+    let body = response.text().await?;
+
+    if !status.is_success() {
+        let snippet: String = body.chars().take(240).collect();
+        return Err(CoreError::AuthenticationRequired(format!(
+            "Google 授权失败（HTTP {}）：{}",
+            status.as_u16(),
+            snippet
+        )));
+    }
+
+    let parsed: OAuthTokenEndpointResponse = serde_json::from_str(&body)?;
+    if parsed.access_token.trim().is_empty() {
+        return Err(CoreError::AuthenticationRequired(
+            "Google 未返回有效访问令牌".to_string(),
+        ));
+    }
+    let expires_in = parsed.expires_in.unwrap_or(3600).max(60);
+    Ok(GoogleOAuthToken {
+        access_token: parsed.access_token,
+        refresh_token: parsed.refresh_token,
+        expires_at: Utc::now() + ChronoDuration::seconds(expires_in),
+    })
+}
+
+async fn wait_for_cancel_signal(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    while cancel_rx.changed().await.is_ok() {
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+}
+
+fn parse_manual_loopback_callback(raw_input: &str, expected_state: &str) -> Result<String, CoreError> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidPayload(
+            "请粘贴浏览器地址栏的回调链接或授权码。".to_string(),
+        ));
+    }
+
+    let parsed_url = if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("charkle-android://")
+    {
+        Some(Url::parse(trimmed).map_err(|_| {
+            CoreError::InvalidPayload("回调链接格式无效，请完整复制浏览器地址栏链接。".to_string())
+        })?)
+    } else if trimmed.starts_with("/oauth2callback?") || trimmed.starts_with("oauth2callback?") {
+        let normalized = trimmed.trim_start_matches('/');
+        Some(Url::parse(&format!("http://127.0.0.1/{normalized}")).map_err(|_| {
+            CoreError::InvalidPayload("回调链接格式无效，请完整复制浏览器地址栏链接。".to_string())
+        })?)
+    } else if trimmed.contains("code=") || trimmed.contains("error=") {
+        let query = trimmed.trim_start_matches('?');
+        Some(Url::parse(&format!("http://127.0.0.1/oauth2callback?{query}")).map_err(|_| {
+            CoreError::InvalidPayload("回调参数格式无效，请完整复制浏览器地址栏链接。".to_string())
+        })?)
+    } else {
+        None
+    };
+
+    if let Some(url) = parsed_url {
+        let mut code: Option<String> = None;
+        let mut state: Option<String> = None;
+        let mut error: Option<String> = None;
+        for (k, v) in url.query_pairs() {
+            match k.as_ref() {
+                "code" if !v.trim().is_empty() => code = Some(v.trim().to_string()),
+                "state" if !v.trim().is_empty() => state = Some(v.trim().to_string()),
+                "error" if !v.trim().is_empty() => error = Some(v.trim().to_string()),
+                _ => {}
+            }
+        }
+        if let Some(err) = error {
+            let msg = if err.eq_ignore_ascii_case("access_denied") {
+                "Google 授权已取消".to_string()
+            } else {
+                format!("Google OAuth 授权被拒绝：{err}")
+            };
+            return Err(CoreError::AuthenticationRequired(msg));
+        }
+        if let Some(returned_state) = state.as_deref() {
+            if returned_state != expected_state {
+                return Err(CoreError::AuthenticationRequired(
+                    "回调链接中的 OAuth State 与本次登录会话不匹配，请确认复制的是最新一次跳转链接。"
+                        .to_string(),
+                ));
+            }
+        }
+        return code.ok_or_else(|| {
+            CoreError::InvalidPayload(
+                "未在粘贴的链接中找到 code 参数，请确认已完成 Google 同意页并复制跳转后的地址。"
+                    .to_string(),
+            )
+        });
+    }
+
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.len() < 8
+    {
+        return Err(CoreError::InvalidPayload(
+            "请输入有效的 Google 回调链接（含 code= 参数）或授权码。".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn read_http_request_head(stream: &mut TcpStream) -> Option<String> {
+    const MAX_HEADER_BYTES: usize = 16 * 1024;
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                let to_copy = n.min(MAX_HEADER_BYTES.saturating_sub(buf.len()));
+                buf.extend_from_slice(&chunk[..to_copy]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n")
+                    || buf.windows(2).any(|w| w == b"\n\n")
+                    || buf.len() >= MAX_HEADER_BYTES
+                {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    if buf.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+}
+
+async fn run_android_loopback_server(
+    listener: TcpListener,
+    expected_state: String,
+    shared_cb_tx: SharedLoopbackCallbackTx,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let permits = Arc::new(Semaphore::new(32));
+    let done_notify = Arc::new(Notify::new());
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel_signal(&mut cancel_rx) => break,
+            _ = done_notify.notified() => break,
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else {
+                    break;
+                };
+                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let expected = expected_state.clone();
+                let cb_tx = Arc::clone(&shared_cb_tx);
+                let done = Arc::clone(&done_notify);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    handle_android_loopback_connection(stream, &expected, &cb_tx, &done).await;
+                });
+            }
+        }
+    }
+}
+
+async fn handle_android_loopback_connection(
+    mut stream: TcpStream,
+    expected_state: &str,
+    shared_cb_tx: &SharedLoopbackCallbackTx,
+    done_notify: &Arc<Notify>,
+) {
+    let Some(req_text) = read_http_request_head(&mut stream).await else {
+        let _ = stream.shutdown().await;
+        return;
+    };
+
+    let first_line = req_text.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path_and_query = parts.next().unwrap_or("/");
+
+    if method.eq_ignore_ascii_case("HEAD") || method.eq_ignore_ascii_case("OPTIONS") {
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+
+    if !method.eq_ignore_ascii_case("GET") {
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+
+    let req_path = path_and_query.split('?').next().unwrap_or("");
+    if req_path != "/oauth2callback" {
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+
+    let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{path_and_query}")) else {
+        let _ = stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+        return;
+    };
+
+    let mut code: Option<String> = None;
+    let mut state: Option<String> = None;
+    let mut error: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "code" if !v.is_empty() => code = Some(v.into_owned()),
+            "state" => state = Some(v.into_owned()),
+            "error" if !v.is_empty() => error = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+
+    if state.as_deref() != Some(expected_state) {
+        let _ = stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+
+    let is_success = error.is_none() && code.is_some();
+    let return_uri = if is_success {
+        format!("{ANDROID_LOOPBACK_RETURN_URI}?status=ok")
+    } else {
+        format!("{ANDROID_LOOPBACK_RETURN_URI}?status=error")
+    };
+    let html = build_android_loopback_html(is_success, &return_uri);
+    // Use HTTP 302 Found so Chrome Custom Tabs preserves the user-gesture redirect chain from
+    // tapping "Continue" on Google's consent screen and immediately hands off to OAuthRedirectActivity.
+    // The HTML body provides a manual fallback button for browsers that decline 302 to custom schemes.
+    let response = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {return_uri}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        html.len(),
+        html
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+
+    let sender = {
+        let mut guard = shared_cb_tx.lock().await;
+        guard.take()
+    };
+    if let Some(tx) = sender {
+        let outcome = if let Some(err) = error {
+            let msg = if err.eq_ignore_ascii_case("access_denied") {
+                "Google 授权已取消".to_string()
+            } else {
+                format!("Google OAuth 授权被拒绝：{err}")
+            };
+            Err(CoreError::AuthenticationRequired(msg))
+        } else if let Some(auth_code) = code {
+            Ok((auth_code, state))
+        } else {
+            Err(CoreError::AuthenticationRequired(
+                "OAuth 回调中缺少授权码。".to_string(),
+            ))
+        };
+        let _ = tx.send(outcome);
+        done_notify.notify_waiters();
+    }
+}
+
+fn build_android_loopback_html(success: bool, return_uri: &str) -> String {
+    let (title, body) = if success {
+        (
+            "已收到 Google 授权",
+            "正在自动返回 Charkle 完成连接。如未自动跳转，请点击下方按钮。",
+        )
+    } else {
+        (
+            "Google Drive 登录未完成",
+            "请返回 Charkle 检查凭据后重试。",
+        )
+    };
+    format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"refresh\" content=\"0;url={return_uri}\"><title>{title} - Charkle</title><style>:root{{color-scheme:light dark}}body{{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#f6f6f5;color:#1b1c20;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px;box-sizing:border-box}}@media(prefers-color-scheme:dark){{body{{background:#141517;color:#f3f3f3}}.card{{background:#232428;border-color:rgba(255,255,255,.1)}}p{{color:#b4b8c2}}}}.card{{max-width:360px;width:100%;background:#fff;border:1px solid rgba(0,0,0,.08);border-radius:10px;padding:28px 24px;text-align:center;box-shadow:0 8px 28px rgba(0,0,0,.08)}}h2{{margin:0 0 10px;font-size:18px;font-weight:600}}p{{margin:0 0 20px;font-size:14px;line-height:1.5;color:#5a606c}}.btn{{display:inline-block;background:#2a60e0;color:#fff;text-decoration:none;font-size:14px;font-weight:600;padding:10px 22px;border-radius:6px}}</style></head><body><div class=\"card\"><h2>{title}</h2><p>{body}</p><a class=\"btn\" href=\"{return_uri}\">返回 Charkle</a></div></body></html>"
+    )
+}
+
+fn is_google_drive_mode(mode: DriveTransportMode) -> bool {
+    matches!(
+        mode,
+        DriveTransportMode::DirectApiWithGDirect | DriveTransportMode::GDirectMount
+    )
+}
+
+fn is_placeholder_local_library_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty() || trimmed == "./Charkle"
+}
+
+/// Ensures that once a user successfully signs in to Google Drive on Android, `driveConfig`
+/// has an explicit, enabled Google Drive backend profile persisted in `backends` (preserving
+/// `LEGACY_PRIMARY_ID` for legacy single-backend configs so existing remote sync cursors remain
+/// intact, while also recovering cleanly from pure-local or previously-disabled states).
+fn ensure_google_drive_backend_enabled(engine: &LiveCharkleEngine) -> DriveSyncConfig {
+    let mut cfg = engine.sync_config();
+    let mut changed = false;
+
+    if cfg.backends.is_empty() {
+        if is_google_drive_mode(cfg.mode) {
+            cfg.backends = vec![SyncBackendProfile::from_legacy_config(&cfg)];
+            changed = true;
+        } else if cfg.mode == DriveTransportMode::LocalOnly
+            && is_placeholder_local_library_path(&cfg.local_library_path)
+        {
+            cfg.mode = DriveTransportMode::DirectApiWithGDirect;
+            cfg.local_library_path.clear();
+            cfg.backends = vec![SyncBackendProfile::from_legacy_config(&cfg)];
+            changed = true;
+        } else {
+            let existing_legacy = SyncBackendProfile::from_legacy_config(&cfg);
+            let mut google = SyncBackendProfile::new(DriveTransportMode::DirectApiWithGDirect);
+            google.root_folder_name = if cfg.root_folder_name.trim().is_empty() {
+                "Charkle".to_string()
+            } else {
+                cfg.root_folder_name.clone()
+            };
+            google.shared_folder_url_or_id = cfg.shared_folder_url_or_id.clone();
+            google.is_enabled = true;
+            google.is_primary = !existing_legacy.is_enabled;
+            cfg.backends = vec![existing_legacy, google];
+            changed = true;
+        }
+    } else {
+        let has_enabled_google = cfg
+            .backends
+            .iter()
+            .any(|b| is_google_drive_mode(b.mode) && b.is_enabled);
+        if !has_enabled_google {
+            if let Some(target_idx) = cfg
+                .backends
+                .iter()
+                .position(|b| is_google_drive_mode(b.mode) && b.is_primary)
+                .or_else(|| cfg.backends.iter().position(|b| is_google_drive_mode(b.mode)))
+            {
+                cfg.backends[target_idx].is_enabled = true;
+                changed = true;
+            } else {
+                let has_other_enabled = cfg.backends.iter().any(|b| b.is_enabled);
+                let mut google = SyncBackendProfile::new(DriveTransportMode::DirectApiWithGDirect);
+                google.root_folder_name = if cfg.root_folder_name.trim().is_empty() {
+                    "Charkle".to_string()
+                } else {
+                    cfg.root_folder_name.clone()
+                };
+                google.shared_folder_url_or_id = cfg.shared_folder_url_or_id.clone();
+                google.is_enabled = true;
+                google.is_primary = !has_other_enabled;
+                cfg.backends.push(google);
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
+        let _ = engine.save_sync_config(cfg);
+        engine.sync_config()
+    } else {
+        cfg
+    }
+}
+
+async fn hydrate_persisted_google_account(
+    engine: &LiveCharkleEngine,
+    status: &mut charkle_core::models::sync::SyncStatus,
+) {
+    let Ok(Some(saved_account)) = engine
+        .database()
+        .state::<DriveAccountInfo>("googleDirectAccount")
+    else {
+        return;
+    };
+    if engine.oauth().stored_token().await.ok().flatten().is_none() {
+        return;
+    }
+    if is_google_drive_mode(status.active_mode) && status.account.is_none() {
+        status.account = Some(saved_account.clone());
+    }
+    for st in &mut status.backend_statuses {
+        if is_google_drive_mode(st.mode) && st.account.is_none() {
+            st.account = Some(saved_account.clone());
+        }
+    }
+}
+
+async fn apply_google_account_to_backend_statuses(
+    engine: &LiveCharkleEngine,
+    config: &DriveSyncConfig,
+    account: Option<DriveAccountInfo>,
+) {
+    let current = engine.sync_status().await;
+    let mut statuses: Vec<SyncBackendStatus> = if current.backend_statuses.is_empty() {
+        config
+            .resolved_backends()
+            .iter()
+            .map(SyncBackendStatus::from_profile)
+            .collect()
+    } else {
+        current.backend_statuses
+    };
+    for st in &mut statuses {
+        if is_google_drive_mode(st.mode) {
+            st.account = account.clone();
+            if account.is_some() {
+                st.last_error = None;
+                if matches!(st.phase, SyncPhase::Error(_)) {
+                    st.phase = SyncPhase::Idle;
+                }
+            } else {
+                st.last_synced_at = None;
+                st.last_error = None;
+                st.phase = SyncPhase::Idle;
+            }
+        }
+    }
+    let clear_top_error =
+        account.is_some() && !statuses.iter().any(|st| st.last_error.is_some());
+    let _ = engine
+        .database()
+        .set_state("backendSyncStatuses", Some(&statuses));
+    engine
+        .sync_engine()
+        .update_backend_statuses(
+            statuses,
+            Some(config.primary_backend().mode),
+            if clear_top_error && matches!(current.phase, SyncPhase::Error(_)) {
+                Some(SyncPhase::Idle)
+            } else {
+                None
+            },
+            if clear_top_error && current.last_error.is_some() {
+                Some(None)
+            } else {
+                None
+            },
+            None,
+            if clear_top_error { Some(None) } else { None },
+            false,
+        )
+        .await;
+}
+
+async fn sync_signed_in_google_account(engine: &LiveCharkleEngine) {
+    let transport = DirectAPITransport::new(Arc::clone(engine.oauth()), &[]);
+    if let Ok(info) = transport.account_info().await {
+        let _ = engine
+            .database()
+            .set_state("googleDirectAccount", Some(&info));
+        let sync_cfg = engine.sync_config();
+        if is_google_drive_mode(sync_cfg.mode) || sync_cfg.backends.is_empty() {
+            engine
+                .sync_engine()
+                .update_signed_in_account(Some(info.clone()), sync_cfg.mode)
+                .await;
+        }
+        apply_google_account_to_backend_statuses(engine, &sync_cfg, Some(info)).await;
+    }
+}
+
+async fn clear_signed_in_google_account(engine: &LiveCharkleEngine) {
+    let _ = engine
+        .database()
+        .set_state::<DriveAccountInfo>("googleDirectAccount", None);
+    let sync_cfg = engine.sync_config();
+    if is_google_drive_mode(sync_cfg.mode) {
+        engine
+            .sync_engine()
+            .update_signed_in_account(None, sync_cfg.mode)
+            .await;
+    }
+    apply_google_account_to_backend_statuses(engine, &sync_cfg, None).await;
 }
 
 fn sanitize_header_value(raw: &str) -> String {
@@ -2270,5 +3177,403 @@ mod tests {
             .complete_google_pkce_auth("".to_string(), "v".to_string(), "charkle-android://oauth/callback".to_string())
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn desktop_credentials_and_loopback_oauth_session_lifecycle() {
+        use tokio::net::TcpStream;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let handle = AndroidEngineHandle::open(
+            dir.path().to_string_lossy().into_owned(),
+            Box::new(TestVault::default()),
+            None,
+        )
+        .expect("open handle");
+
+        // Starting loopback without credentials must fail with a clear configuration message
+        assert!(handle.start_google_loopback_auth(true, false).await.is_err());
+        assert!(handle
+            .google_oauth_client_summary()
+            .await
+            .expect("summary none")
+            .is_none());
+
+        // Import standard Google Cloud Desktop `client_secret.json` (identical to Windows)
+        let desktop_json = serde_json::json!({
+            "installed": {
+                "client_id": "1234567890-desktop.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-test-secret-xyz",
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "redirect_uris": ["http://localhost"]
+            }
+        })
+        .to_string();
+        let imported = handle
+            .import_google_oauth_client_json(desktop_json.into_bytes())
+            .await
+            .expect("import desktop client_secret.json");
+        assert_eq!(
+            imported.client_id,
+            "1234567890-desktop.apps.googleusercontent.com"
+        );
+        assert!(imported.has_client_secret);
+
+        let stored_summary = handle
+            .google_oauth_client_summary()
+            .await
+            .expect("summary lookup")
+            .expect("summary present");
+        assert!(stored_summary.has_client_secret);
+
+        // Start loopback session -> binds ephemeral 127.0.0.1 port and includes S256 PKCE + select_account consent
+        let started = handle
+            .start_google_loopback_auth(true, true)
+            .await
+            .expect("start loopback auth");
+        assert!(started.redirect_uri.starts_with("http://127.0.0.1:"));
+        assert!(started.redirect_uri.ends_with("/oauth2callback"));
+        let parsed = Url::parse(&started.auth_url).expect("parse auth_url");
+        let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(
+            params.get("client_id").map(String::as_str),
+            Some("1234567890-desktop.apps.googleusercontent.com")
+        );
+        assert_eq!(
+            params.get("redirect_uri").map(String::as_str),
+            Some(started.redirect_uri.as_str())
+        );
+        assert_eq!(
+            params.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        assert_eq!(
+            params.get("prompt").map(String::as_str),
+            Some("select_account consent")
+        );
+        assert_eq!(
+            params.get("scope").map(String::as_str),
+            Some("https://www.googleapis.com/auth/drive")
+        );
+
+        // Cancelling an active session terminates await cleanly
+        let session_id = started.session_id.clone();
+        let handle_for_await = Arc::clone(&handle);
+        let await_task = tokio::spawn(async move {
+            handle_for_await.await_google_loopback_auth(session_id).await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        handle
+            .cancel_google_loopback_auth(Some(started.session_id.clone()))
+            .await
+            .expect("cancel loopback");
+        let cancelled = await_task.await.expect("join await");
+        assert!(cancelled.is_err());
+
+        // Loopback callback server handles concurrent open preconnects, HEAD probes, split reads,
+        // /favicon.ico, and wrong state without stalling the real /oauth2callback request.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (cb_tx, cb_rx) = oneshot::channel::<LoopbackCallbackResult>();
+        let shared_cb_tx: SharedLoopbackCallbackTx = Arc::new(TokioMutex::new(Some(cb_tx)));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let server_task = tokio::spawn(run_android_loopback_server(
+            listener,
+            "expected-state-42".to_string(),
+            shared_cb_tx,
+            cancel_rx,
+        ));
+
+        // 1) Speculative preconnect kept OPEN (must NOT stall subsequent requests!)
+        let _held_preconnect = TcpStream::connect(("127.0.0.1", port)).await.expect("pre");
+
+        // 2) HEAD probe must return 200 without consuming the authorization code
+        let mut head = TcpStream::connect(("127.0.0.1", port)).await.expect("head");
+        head.write_all(
+            b"HEAD /oauth2callback?code=probe&state=expected-state-42 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut head_resp = Vec::new();
+        head.read_to_end(&mut head_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&head_resp).starts_with("HTTP/1.1 200"));
+
+        // 3) Favicon request -> 404, keeps listening
+        let mut fav = TcpStream::connect(("127.0.0.1", port)).await.expect("fav");
+        fav.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut fav_resp = Vec::new();
+        fav.read_to_end(&mut fav_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&fav_resp).starts_with("HTTP/1.1 404"));
+
+        // 4) State mismatch -> 400, keeps listening
+        let mut bad = TcpStream::connect(("127.0.0.1", port)).await.expect("bad");
+        bad.write_all(
+            b"GET /oauth2callback?code=fake&state=wrong HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut bad_resp = Vec::new();
+        bad.read_to_end(&mut bad_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&bad_resp).starts_with("HTTP/1.1 400"));
+
+        // 5) Valid callback split across multiple TCP writes -> 302 Found Location back to Charkle
+        let start_ts = tokio::time::Instant::now();
+        let mut ok = TcpStream::connect(("127.0.0.1", port)).await.expect("ok");
+        ok.write_all(b"GET /oauth2callback?code=real-code-77")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        ok.write_all(b"&state=expected-state-42 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut ok_resp = Vec::new();
+        ok.read_to_end(&mut ok_resp).await.unwrap();
+        let ok_text = String::from_utf8_lossy(&ok_resp);
+        assert!(
+            start_ts.elapsed() < Duration::from_secs(2),
+            "held preconnect socket must not stall real OAuth callback"
+        );
+        assert!(ok_text.starts_with("HTTP/1.1 302 Found"));
+        assert!(ok_text.contains(&format!("Location: {ANDROID_LOOPBACK_RETURN_URI}?status=ok")));
+        assert!(ok_text.contains(ANDROID_LOOPBACK_RETURN_URI));
+
+        let (code, state) = cb_rx.await.expect("recv callback").expect("callback ok");
+        assert_eq!(code, "real-code-77");
+        assert_eq!(state.as_deref(), Some("expected-state-42"));
+        let _ = cancel_tx.send(true);
+        let _ = server_task.await;
+        drop(_held_preconnect);
+
+        // Manual fallback parser handles full callback URLs, query fragments, raw codes, and state checks
+        assert_eq!(
+            parse_manual_loopback_callback(
+                "http://127.0.0.1:45678/oauth2callback?state=st-9&code=4/0Axyz12345&scope=drive",
+                "st-9"
+            )
+            .expect("full url"),
+            "4/0Axyz12345"
+        );
+        assert_eq!(
+            parse_manual_loopback_callback("?code=4/0Aquery999&state=st-9", "st-9")
+                .expect("query only"),
+            "4/0Aquery999"
+        );
+        assert_eq!(
+            parse_manual_loopback_callback("4/0Arawcode987654", "st-9").expect("raw code"),
+            "4/0Arawcode987654"
+        );
+        assert!(parse_manual_loopback_callback(
+            "http://127.0.0.1:45678/oauth2callback?state=wrong&code=4/0Axyz12345",
+            "st-9"
+        )
+        .is_err());
+        assert!(parse_manual_loopback_callback(
+            "http://127.0.0.1:45678/oauth2callback?error=access_denied&state=st-9",
+            "st-9"
+        )
+        .is_err());
+
+        // Listener accepts immediately after start_google_loopback_auth (before await_google_loopback_auth)
+        let early = handle
+            .start_google_loopback_auth(true, false)
+            .await
+            .expect("start early loopback");
+        let early_url = Url::parse(&early.redirect_uri).expect("parse redirect_uri");
+        let early_port = early_url.port().expect("port");
+        let early_auth = Url::parse(&early.auth_url).expect("parse auth_url");
+        let early_state = early_auth
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned())
+            .expect("state param");
+        let mut early_conn = TcpStream::connect(("127.0.0.1", early_port))
+            .await
+            .expect("early connect");
+        early_conn
+            .write_all(
+                format!(
+                    "GET /oauth2callback?error=access_denied&state={early_state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut early_resp = Vec::new();
+        early_conn.read_to_end(&mut early_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&early_resp).starts_with("HTTP/1.1 302 Found"));
+        let early_err = handle
+            .await_google_loopback_auth(early.session_id)
+            .await
+            .expect_err("access_denied propagates");
+        assert!(early_err.to_string().contains("取消"));
+
+        // Sign out clears persisted Google account from both sync_status and backend_statuses
+        let cfg = DriveSyncConfig {
+            mode: DriveTransportMode::DirectApiWithGDirect,
+            backends: vec![SyncBackendProfile {
+                id: Uuid::new_v4(),
+                name: "Google Drive".to_string(),
+                mode: DriveTransportMode::DirectApiWithGDirect,
+                is_enabled: true,
+                is_primary: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        handle
+            .save_sync_config_json(serde_json::to_string(&cfg).unwrap())
+            .expect("save google sync config");
+        let fake_account = DriveAccountInfo {
+            email: "designer@example.com".to_string(),
+            display_name: Some("Designer".to_string()),
+            storage_used_bytes: Some(7_000_000_000),
+            storage_limit_bytes: Some(5_000_000_000_000),
+            source: "Google Drive API v3".to_string(),
+        };
+        handle
+            .engine
+            .sync_engine()
+            .update_signed_in_account(Some(fake_account.clone()), DriveTransportMode::DirectApiWithGDirect)
+            .await;
+        apply_google_account_to_backend_statuses(&handle.engine, &cfg, Some(fake_account)).await;
+        let before_out = handle.engine.sync_status().await;
+        assert!(before_out.account.is_some());
+        assert!(before_out.backend_statuses[0].account.is_some());
+
+        handle.google_oauth_sign_out().await.expect("sign out");
+        let after_out = handle.engine.sync_status().await;
+        assert!(after_out.account.is_none());
+        assert!(after_out.backend_statuses[0].account.is_none());
+    }
+
+    #[tokio::test]
+    async fn google_sign_in_materializes_and_enables_backend_across_config_states() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let handle = AndroidEngineHandle::open(
+            dir.path().to_string_lossy().into_owned(),
+            Box::new(TestVault::default()),
+            None,
+        )
+        .expect("open handle");
+
+        // 1) Fresh default config (mode = DirectApiWithGDirect, backends = [])
+        let default_cfg = handle.engine.sync_config();
+        assert_eq!(default_cfg.mode, DriveTransportMode::DirectApiWithGDirect);
+        assert!(default_cfg.backends.is_empty());
+
+        // Quiet sync returns None cleanly when no OAuth token is saved
+        assert!(handle
+            .sync_quietly_if_ready_json(true)
+            .await
+            .expect("quiet sync without token")
+            .is_none());
+
+        let materialized = ensure_google_drive_backend_enabled(&handle.engine);
+        assert_eq!(materialized.backends.len(), 1);
+        assert_eq!(materialized.backends[0].id, SyncBackendProfile::LEGACY_PRIMARY_ID);
+        assert_eq!(materialized.backends[0].mode, DriveTransportMode::DirectApiWithGDirect);
+        assert!(materialized.backends[0].is_enabled);
+        assert!(materialized.backends[0].is_primary);
+
+        // 2) Pure local-only config recovers cleanly to enabled Google Drive backend
+        let local_only = DriveSyncConfig {
+            mode: DriveTransportMode::LocalOnly,
+            local_library_path: "./Charkle".to_string(),
+            backends: Vec::new(),
+            ..Default::default()
+        };
+        handle
+            .save_sync_config_json(serde_json::to_string(&local_only).unwrap())
+            .expect("save local only");
+        let from_local = ensure_google_drive_backend_enabled(&handle.engine);
+        assert_eq!(from_local.mode, DriveTransportMode::DirectApiWithGDirect);
+        assert_eq!(from_local.backends.len(), 1);
+        assert_eq!(from_local.backends[0].id, SyncBackendProfile::LEGACY_PRIMARY_ID);
+        assert!(from_local.backends[0].is_enabled);
+
+        // 3) Disabled Google Drive backend is re-enabled upon sign-in
+        let mut disabled_google = from_local.clone();
+        disabled_google.backends[0].is_enabled = false;
+        handle
+            .save_sync_config_json(serde_json::to_string(&disabled_google).unwrap())
+            .expect("save disabled google");
+        let reenabled = ensure_google_drive_backend_enabled(&handle.engine);
+        assert_eq!(reenabled.backends.len(), 1);
+        assert!(reenabled.backends[0].is_enabled);
+
+        // 4) Existing WebDAV-only backend is preserved while adding enabled Google Drive
+        let webdav_id = Uuid::new_v4();
+        let webdav_only = DriveSyncConfig {
+            mode: DriveTransportMode::WebDav,
+            backends: vec![SyncBackendProfile {
+                id: webdav_id,
+                name: "Studio NAS".to_string(),
+                mode: DriveTransportMode::WebDav,
+                is_enabled: true,
+                is_primary: true,
+                webdav_server_url: "https://dav.example.com/charkle".to_string(),
+                webdav_username: "studio".to_string(),
+                webdav_remote_path: "/Charkle".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        handle
+            .save_sync_config_json(serde_json::to_string(&webdav_only).unwrap())
+            .expect("save webdav only");
+        let dual = ensure_google_drive_backend_enabled(&handle.engine);
+        assert_eq!(dual.backends.len(), 2);
+        assert!(dual.backends.iter().any(|b| b.id == webdav_id && b.is_primary && b.is_enabled));
+        assert!(dual.backends.iter().any(|b| {
+            b.mode == DriveTransportMode::DirectApiWithGDirect && b.is_enabled && !b.is_primary
+        }));
+
+        // 5) Persisted googleDirectAccount hydrates into sync_status_json when token exists
+        let token = GoogleOAuthToken {
+            access_token: "ya29.test-token".to_string(),
+            refresh_token: Some("1//test-refresh".to_string()),
+            expires_at: Utc::now() + ChronoDuration::hours(1),
+        };
+        handle.engine.oauth().save_token(&token).await.expect("save token");
+        let fake_acc = DriveAccountInfo {
+            email: "sync-user@example.com".to_string(),
+            display_name: Some("Sync User".to_string()),
+            storage_used_bytes: Some(7_000_000_000),
+            storage_limit_bytes: Some(5_000_000_000_000),
+            source: "Google Drive API v3".to_string(),
+        };
+        handle
+            .engine
+            .database()
+            .set_state("googleDirectAccount", Some(&fake_acc))
+            .expect("save googleDirectAccount");
+
+        let hydrated_raw = handle.sync_status_json().await.expect("sync status json");
+        let hydrated: charkle_core::models::sync::SyncStatus =
+            serde_json::from_str(&hydrated_raw).expect("decode hydrated status");
+        let gdrive_status = hydrated
+            .backend_statuses
+            .iter()
+            .find(|s| s.mode == DriveTransportMode::DirectApiWithGDirect)
+            .expect("google backend status present");
+        assert_eq!(
+            gdrive_status.account.as_ref().map(|a| a.email.as_str()),
+            Some("sync-user@example.com")
+        );
+
+        // 6) Manual-only auto_sync_interval_seconds == 0 skips quiet sync when respected
+        let mut manual_cfg = dual.clone();
+        manual_cfg.auto_sync_interval_seconds = 0;
+        handle
+            .save_sync_config_json(serde_json::to_string(&manual_cfg).unwrap())
+            .expect("save manual cfg");
+        assert!(handle
+            .sync_quietly_if_ready_json(true)
+            .await
+            .expect("manual quiet sync")
+            .is_none());
     }
 }

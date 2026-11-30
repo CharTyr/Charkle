@@ -1,16 +1,12 @@
-@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
+@file:OptIn(ExperimentalLayoutApi::class)
 
 package com.charkle.android.ui.search
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -18,11 +14,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -33,6 +31,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.FilterList
@@ -44,18 +43,12 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Tag
 import androidx.compose.material.icons.rounded.Videocam
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -70,26 +63,37 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import com.charkle.android.core.AssetDto
 import com.charkle.android.core.QuickJumpMatchDto
 import com.charkle.android.core.SemanticSearchReportDto
-import com.charkle.android.designsystem.CharkleExpressiveLoader
 import com.charkle.android.designsystem.CharklePaletteTokens
-import com.charkle.android.designsystem.SegmentedRowCard
-import com.charkle.android.designsystem.SegmentedSection
-import com.charkle.android.designsystem.connectedHorizontalButtonShape
+import com.charkle.android.designsystem.FluentButton
+import com.charkle.android.designsystem.FluentButtonSize
+import com.charkle.android.designsystem.FluentButtonVariant
+import com.charkle.android.designsystem.FluentCardDivider
+import com.charkle.android.designsystem.FluentFilterChip
+import com.charkle.android.designsystem.FluentHairlineDivider
+import com.charkle.android.designsystem.FluentIconButton
+import com.charkle.android.designsystem.FluentRadii
+import com.charkle.android.designsystem.FluentSectionCard
+import com.charkle.android.designsystem.FluentSegmentOption
+import com.charkle.android.designsystem.FluentSegmentedControl
+import com.charkle.android.designsystem.FluentSpinner
+import com.charkle.android.designsystem.FluentTextField
+import com.charkle.android.designsystem.LocalCharkleFluentColors
+import com.charkle.android.designsystem.fluentCardBorder
+import com.charkle.android.designsystem.fluentFlyoutBorder
 import com.charkle.android.designsystem.parseHexColor
-import com.charkle.android.designsystem.rememberExpressiveMorphShape
 import com.charkle.android.store.CharkleAppStore
 import com.charkle.android.store.CharkleUiState
 import kotlinx.coroutines.delay
@@ -129,16 +133,258 @@ private fun validateHexDraft(raw: String): HexDraftValidation {
     }
 }
 
-private data class CompactSegmentItem(
-    val icon: ImageVector?,
-    val contentDescription: String,
-    val label: String,
-    val checked: Boolean,
-    val onClick: () -> Unit
-)
+/**
+ * Windows `JumpAnywhereModal.tsx` 0ms Instant Command Palette for Android.
+ */
+@Composable
+fun QuickJumpDialog(
+    state: CharkleUiState,
+    store: CharkleAppStore,
+    onJumpToFolder: (String) -> Unit,
+    onJumpToTag: (String) -> Unit,
+    onOpenAsset: (AssetDto) -> Unit,
+    onOpenBoard: (String) -> Unit,
+    onOpenPinterest: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val c = LocalCharkleFluentColors.current
+    val coroutineScope = rememberCoroutineScope()
+    var query by remember { mutableStateOf("") }
+    var isSearching by remember { mutableStateOf(false) }
+    var matches by remember { mutableStateOf<List<QuickJumpMatchDto>>(emptyList()) }
+    var attempted by remember { mutableStateOf(false) }
+
+    LaunchedEffect(query) {
+        val trimmed = query.trim()
+        if (trimmed.isNotEmpty()) {
+            isSearching = true
+            delay(90)
+            matches = store.runQuickJump(trimmed)
+            attempted = true
+            isSearching = false
+        } else {
+            isSearching = false
+            matches = emptyList()
+            attempted = false
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = FluentRadii.DialogShape,
+            color = c.elevatedSurface,
+            contentColor = c.textPrimary,
+            shadowElevation = 16.dp,
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 520.dp)
+                .fluentFlyoutBorder(FluentRadii.DialogShape)
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    Icon(Icons.Rounded.Bolt, contentDescription = null, tint = c.accent, modifier = Modifier.size(18.dp))
+                    FluentTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        placeholder = "跳转到文件夹、标签、情绪板或素材…",
+                        trailingContent = if (query.isNotEmpty()) {
+                            {
+                                FluentIconButton(
+                                    icon = Icons.Rounded.Clear,
+                                    contentDescription = "清空",
+                                    onClick = { query = "" },
+                                    iconSize = 14.dp,
+                                    buttonSize = 22.dp
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    FluentIconButton(
+                        icon = Icons.Rounded.Close,
+                        contentDescription = "关闭",
+                        onClick = onDismiss,
+                        buttonSize = 32.dp
+                    )
+                }
+
+                FluentHairlineDivider()
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    when {
+                        query.isBlank() -> {
+                            Text("快捷入口", style = MaterialTheme.typography.labelMedium, color = c.textSecondary)
+                            state.folders.take(5).forEach { folder ->
+                                JumpResultRow(
+                                    icon = Icons.Rounded.Folder,
+                                    title = folder.name,
+                                    subtitle = "文件夹  ${folder.assetCount} 项",
+                                    onClick = {
+                                        onDismiss()
+                                        onJumpToFolder(folder.id)
+                                    }
+                                )
+                            }
+                            state.boards.take(3).forEach { board ->
+                                JumpResultRow(
+                                    icon = Icons.Rounded.Dashboard,
+                                    title = board.title,
+                                    subtitle = "情绪板  ${board.itemCount} 个元素",
+                                    onClick = {
+                                        onDismiss()
+                                        onOpenBoard(board.id)
+                                    }
+                                )
+                            }
+                            JumpResultRow(
+                                icon = Icons.Rounded.Explore,
+                                title = "Pinterest 无限空间",
+                                subtitle = "探索并批量导入灵感画板",
+                                onClick = {
+                                    onDismiss()
+                                    onOpenPinterest()
+                                }
+                            )
+                        }
+                        isSearching -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 24.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                FluentSpinner(size = 20.dp)
+                                Spacer(Modifier.width(10.dp))
+                                Text("正在匹配…", style = MaterialTheme.typography.bodySmall, color = c.textSecondary)
+                            }
+                        }
+                        matches.isEmpty() && attempted -> {
+                            Text(
+                                text = "未找到匹配的目录、标签或素材",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = c.textSecondary,
+                                modifier = Modifier.padding(vertical = 20.dp, horizontal = 8.dp)
+                            )
+                        }
+                        else -> {
+                            matches.forEach { m ->
+                                val icon = when (m.kind) {
+                                    "folder" -> Icons.Rounded.Folder
+                                    "tag" -> Icons.Rounded.Tag
+                                    "moodboard" -> Icons.Rounded.Dashboard
+                                    else -> Icons.Rounded.Image
+                                }
+                                JumpResultRow(
+                                    icon = icon,
+                                    title = m.title,
+                                    subtitle = m.subtitle,
+                                    onClick = {
+                                        when (m.kind) {
+                                            "folder" -> m.targetUuid?.let {
+                                                onDismiss()
+                                                onJumpToFolder(it)
+                                            }
+                                            "tag" -> {
+                                                val tagName = m.tagName ?: m.title.removePrefix("#")
+                                                onDismiss()
+                                                onJumpToTag(tagName)
+                                            }
+                                            "moodboard" -> m.targetUuid?.let {
+                                                onDismiss()
+                                                onOpenBoard(it)
+                                            }
+                                            "asset" -> {
+                                                val targetId = m.targetUuid
+                                                if (targetId != null) {
+                                                    coroutineScope.launch {
+                                                        val asset = state.assets.firstOrNull { it.id == targetId }
+                                                            ?: store.repository.fetchAsset(targetId)
+                                                        if (asset != null) {
+                                                            onDismiss()
+                                                            onOpenAsset(asset)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun JumpResultRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit
+) {
+    val c = LocalCharkleFluentColors.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(FluentRadii.ControlShape)
+            .background(c.subtleHover.copy(alpha = 0.55f), FluentRadii.ControlShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 9.dp)
+    ) {
+        Icon(icon, contentDescription = null, tint = c.accent, modifier = Modifier.size(17.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                color = c.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (subtitle.isNotBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        Icon(
+            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            contentDescription = null,
+            tint = c.textTertiary,
+            modifier = Modifier.size(16.dp)
+        )
+    }
+}
 
 /**
- * Unified 4-Mode Visual Search, Studio Color Filter, Local Semantic Search & Quick Jump Sheet.
+ * Windows Fluent 2 Advanced Visual Filter, Studio Color Picker, Local Semantic Search & Quick Jump Sheet.
  */
 @Composable
 fun SearchAndFilterSheetContent(
@@ -150,6 +396,7 @@ fun SearchAndFilterSheetContent(
     onOpenPinterest: () -> Unit,
     onDone: () -> Unit
 ) {
+    val c = LocalCharkleFluentColors.current
     val coroutineScope = rememberCoroutineScope()
     val keyboardController = LocalSoftwareKeyboardController.current
 
@@ -173,7 +420,6 @@ fun SearchAndFilterSheetContent(
     val criteria = state.criteria
     val hexValidation = remember(hexDraft) { validateHexDraft(hexDraft) }
 
-    // Keep hexDraft synced when user taps a swatch or hits Reset, without hijacking 3-digit typing
     LaunchedEffect(criteria.selectedColorHex) {
         val external = criteria.selectedColorHex
         val currentNormalized = (validateHexDraft(hexDraft) as? HexDraftValidation.Valid)?.normalizedSixHex
@@ -188,7 +434,6 @@ fun SearchAndFilterSheetContent(
         }
     }
 
-    // Debounce 3-digit shorthand auto-apply so typing a 6-digit hex doesn't trigger a premature query on char 3
     LaunchedEffect(hexDraft) {
         val v = validateHexDraft(hexDraft)
         if (v is HexDraftValidation.Valid && v.isShortForm) {
@@ -199,14 +444,10 @@ fun SearchAndFilterSheetContent(
         }
     }
 
-    // Sync tolerance slider from store when user is not actively dragging
     LaunchedEffect(criteria.colorTolerance) {
-        if (!isDraggingTolerance) {
-            sliderTolerance = criteria.colorTolerance.toFloat()
-        }
+        if (!isDraggingTolerance) sliderTolerance = criteria.colorTolerance.toFloat()
     }
 
-    // Debounced live store update while dragging tolerance slider
     LaunchedEffect(sliderTolerance, isDraggingTolerance) {
         if (isDraggingTolerance) {
             delay(130)
@@ -217,9 +458,9 @@ fun SearchAndFilterSheetContent(
     }
 
     val toleranceLabel = when {
-        sliderTolerance <= 20f -> "极近"
-        sliderTolerance <= 34f -> "相近"
-        else -> "宽泛"
+        sliderTolerance <= 20f -> "精确"
+        sliderTolerance <= 34f -> "适中"
+        else -> "宽松"
     }
 
     LaunchedEffect(semanticQuery, mode) {
@@ -256,9 +497,10 @@ fun SearchAndFilterSheetContent(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp)
-            .padding(bottom = 32.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+            .navigationBarsPadding()
+            .padding(horizontal = 18.dp)
+            .padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -266,128 +508,115 @@ fun SearchAndFilterSheetContent(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = "搜图 · 筛色 · 随处跳转",
+                text = "高级筛选与语义检索",
                 style = MaterialTheme.typography.titleMedium,
+                color = c.textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (criteria.hasVisualFilters || criteria.searchQuery.isNotBlank()) {
-                    TextButton(
+                    FluentButton(
                         onClick = {
                             hexDraft = ""
                             hexSubmitError = null
                             store.clearAllFilters()
-                        }
-                    ) { Text("重置") }
+                        },
+                        variant = FluentButtonVariant.Subtle,
+                        size = FluentButtonSize.Xs
+                    ) { Text("重置", style = MaterialTheme.typography.labelMedium) }
                 }
-                TextButton(onClick = onDone) { Text("完成") }
+                FluentButton(
+                    onClick = onDone,
+                    variant = FluentButtonVariant.Standard,
+                    size = FluentButtonSize.Xs
+                ) { Text("完成", style = MaterialTheme.typography.labelMedium) }
             }
         }
 
-        // Adaptive 4-Mode Expressive Connected Switcher (zero truncation on 360dp & 1.3x font scale)
-        AdaptiveConnectedBar(
-            modifier = Modifier.fillMaxWidth(),
-            items = listOf(
-                CompactSegmentItem(
-                    icon = Icons.Rounded.FilterList,
-                    contentDescription = "筛色与筛选",
-                    label = "筛色",
-                    checked = mode == 0,
-                    onClick = { mode = 0 }
-                ),
-                CompactSegmentItem(
-                    icon = Icons.Rounded.AutoAwesome,
-                    contentDescription = "语义搜图",
-                    label = "语义",
-                    checked = mode == 1,
-                    onClick = { mode = 1 }
-                ),
-                CompactSegmentItem(
-                    icon = Icons.Rounded.Bolt,
-                    contentDescription = "随处跳转",
-                    label = "跳转",
-                    checked = mode == 2,
-                    onClick = { mode = 2 }
-                ),
-                CompactSegmentItem(
-                    icon = Icons.Rounded.Explore,
-                    contentDescription = "Pinterest 无限空间",
-                    label = "空间",
-                    checked = false,
-                    onClick = {
-                        onDone()
-                        onOpenPinterest()
-                    }
-                )
-            )
+        FluentSegmentedControl(
+            options = listOf(
+                FluentSegmentOption("筛色", Icons.Rounded.FilterList),
+                FluentSegmentOption("语义", Icons.Rounded.AutoAwesome),
+                FluentSegmentOption("跳转", Icons.Rounded.Bolt),
+                FluentSegmentOption("空间", Icons.Rounded.Explore)
+            ),
+            selectedIndex = mode,
+            onSelect = { idx ->
+                if (idx == 3) {
+                    onDone()
+                    onOpenPinterest()
+                } else {
+                    mode = idx
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
         )
 
         when (mode) {
             0 -> {
-                OutlinedTextField(
+                FluentTextField(
                     value = criteria.searchQuery,
                     onValueChange = { store.setSearchQuery(it) },
-                    placeholder = { Text("关键词、中文拼音、标签或备注…") },
-                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                    trailingIcon = {
-                        if (criteria.searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { store.setSearchQuery("") }) {
-                                Icon(Icons.Rounded.Clear, contentDescription = "清空关键词")
-                            }
-                        }
+                    placeholder = "关键词、中文拼音、标签或备注…",
+                    leadingContent = {
+                        Icon(Icons.Rounded.Search, contentDescription = null, tint = c.textSecondary, modifier = Modifier.size(16.dp))
                     },
-                    singleLine = true,
-                    shape = CircleShape,
-                    modifier = Modifier.fillMaxWidth()
+                    trailingContent = if (criteria.searchQuery.isNotEmpty()) {
+                        {
+                            FluentIconButton(
+                                icon = Icons.Rounded.Clear,
+                                contentDescription = "清空关键词",
+                                onClick = { store.setSearchQuery("") },
+                                iconSize = 14.dp,
+                                buttonSize = 22.dp
+                            )
+                        }
+                    } else {
+                        null
+                    }
                 )
 
-                // 10 Calibrated Studio Color Swatches (5x2) + Custom #RGB/#RRGGBB + Tolerance Slider
-                SegmentedSection(title = "主色调筛选（10 枚工作室色板 + 自定义色值）") {
-                    val rowCount = if (criteria.selectedColorHex != null) 3 else 2
-                    SegmentedRowCard(index = 0, count = rowCount) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            CharklePaletteTokens.filterSwatches.chunked(5).forEach { rowHexes ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceEvenly
-                                ) {
-                                    rowHexes.forEach { hex ->
-                                        val selected = criteria.selectedColorHex.equals(hex, ignoreCase = true)
-                                        val swatchColor = parseHexColor(hex) ?: MaterialTheme.colorScheme.primary
-                                        val morphShape = rememberExpressiveMorphShape(
-                                            active = selected,
-                                            inactivePolygon = MaterialShapes.Circle,
-                                            activePolygon = MaterialShapes.Cookie7Sided
-                                        )
-                                        Box(
-                                            contentAlignment = Alignment.Center,
-                                            modifier = Modifier
-                                                .size(if (selected) 44.dp else 38.dp)
-                                                .clip(morphShape)
-                                                .background(swatchColor)
-                                                .border(
-                                                    width = if (selected) 2.dp else 0.75.dp,
-                                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                                                    shape = morphShape
-                                                )
-                                                .clickable {
-                                                    hexSubmitError = null
-                                                    store.toggleColorFilter(hex)
-                                                }
-                                        ) {
-                                            if (selected) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Check,
-                                                    contentDescription = "已选中",
-                                                    tint = if (swatchColor.luminance() > 0.55f) Color(0xFF18191C) else Color.White,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
+                FluentSectionCard(title = "主色调筛选", caption = "10 枚工作室色板与自定义 HEX") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CharklePaletteTokens.filterSwatches.chunked(5).forEach { rowHexes ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                rowHexes.forEach { hex ->
+                                    val selected = criteria.selectedColorHex.equals(hex, ignoreCase = true)
+                                    val swatchColor = parseHexColor(hex) ?: c.accent
+                                    val shape = RoundedCornerShape(6.dp)
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(shape)
+                                            .background(swatchColor, shape)
+                                            .border(
+                                                width = if (selected) 2.dp else 1.dp,
+                                                color = if (selected) c.accent else c.strokeCard,
+                                                shape = shape
+                                            )
+                                            .clickable {
+                                                hexSubmitError = null
+                                                store.toggleColorFilter(hex)
                                             }
+                                    ) {
+                                        if (selected) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = "已选中",
+                                                tint = if (swatchColor.luminance() > 0.55f) Color(0xFF18191C) else Color.White,
+                                                modifier = Modifier.size(16.dp)
+                                            )
                                         }
                                     }
                                 }
@@ -395,353 +624,283 @@ fun SearchAndFilterSheetContent(
                         }
                     }
 
-                    SegmentedRowCard(index = 1, count = rowCount) {
-                        val previewHex = (hexValidation as? HexDraftValidation.Valid)?.normalizedSixHex
-                            ?: criteria.selectedColorHex
-                        val previewColor = parseHexColor(previewHex)
-                        val errorText = (hexValidation as? HexDraftValidation.Invalid)?.message ?: hexSubmitError
-                        val supportingLabel = when {
-                            errorText != null -> errorText
-                            hexValidation is HexDraftValidation.Incomplete -> "请输入 3 位或 6 位十六进制色值，如 #F6A 或 #BA6B55"
-                            hexValidation is HexDraftValidation.Valid && hexValidation.isShortForm ->
-                                "已自动展开为 ${hexValidation.normalizedSixHex}"
-                            else -> null
-                        }
+                    FluentCardDivider()
 
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            OutlinedTextField(
-                                value = hexDraft,
-                                onValueChange = { raw ->
-                                    val filtered = raw.replace("\n", "").uppercase()
-                                    hexDraft = filtered
-                                    hexSubmitError = null
-                                    when (val parsed = validateHexDraft(filtered)) {
-                                        HexDraftValidation.Empty -> {
-                                            if (criteria.selectedColorHex != null) {
-                                                store.setColorFilter(null)
-                                            }
-                                        }
+                    val previewHex = (hexValidation as? HexDraftValidation.Valid)?.normalizedSixHex
+                        ?: criteria.selectedColorHex
+                    val previewColor = parseHexColor(previewHex)
+                    val errorText = (hexValidation as? HexDraftValidation.Invalid)?.message ?: hexSubmitError
+                    val supportingLabel = when {
+                        errorText != null -> errorText
+                        hexValidation is HexDraftValidation.Incomplete -> "请输入 3 位或 6 位十六进制色值，如 #F6A 或 #BA6B55"
+                        hexValidation is HexDraftValidation.Valid && hexValidation.isShortForm ->
+                            "已自动展开为 ${hexValidation.normalizedSixHex}"
+                        else -> null
+                    }
+
+                    Box(modifier = Modifier.padding(14.dp)) {
+                        FluentTextField(
+                            value = hexDraft,
+                            onValueChange = { raw ->
+                                val filtered = raw.replace("\n", "").uppercase()
+                                hexDraft = filtered
+                                hexSubmitError = null
+                                when (val parsed = validateHexDraft(filtered)) {
+                                    HexDraftValidation.Empty -> {
+                                        if (criteria.selectedColorHex != null) store.setColorFilter(null)
+                                    }
+                                    is HexDraftValidation.Valid -> {
+                                        if (!parsed.isShortForm) store.setColorFilter(parsed.normalizedSixHex)
+                                    }
+                                    else -> Unit
+                                }
+                            },
+                            placeholder = "自定义色值，如 #BA6B55",
+                            leadingContent = {
+                                if (previewColor != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(previewColor)
+                                            .border(1.dp, c.strokeCard, RoundedCornerShape(4.dp))
+                                    )
+                                } else {
+                                    Icon(Icons.Rounded.Palette, contentDescription = null, tint = c.textSecondary, modifier = Modifier.size(16.dp))
+                                }
+                            },
+                            trailingContent = if (hexDraft.isNotEmpty() || criteria.selectedColorHex != null) {
+                                {
+                                    FluentIconButton(
+                                        icon = Icons.Rounded.Clear,
+                                        contentDescription = "清除色值",
+                                        onClick = {
+                                            hexDraft = ""
+                                            hexSubmitError = null
+                                            store.setColorFilter(null)
+                                        },
+                                        iconSize = 14.dp,
+                                        buttonSize = 22.dp
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            isError = errorText != null,
+                            supportingText = supportingLabel,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(
+                                onDone = {
+                                    when (val parsed = validateHexDraft(hexDraft)) {
                                         is HexDraftValidation.Valid -> {
-                                            if (!parsed.isShortForm) {
-                                                store.setColorFilter(parsed.normalizedSixHex)
-                                            }
+                                            hexDraft = parsed.normalizedSixHex
+                                            hexSubmitError = null
+                                            store.setColorFilter(parsed.normalizedSixHex)
+                                            keyboardController?.hide()
                                         }
-                                        else -> Unit
-                                    }
-                                },
-                                placeholder = { Text("自定义色值，如 #F6A 或 #BA6B55") },
-                                leadingIcon = {
-                                    if (previewColor != null) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(20.dp)
-                                                .clip(CircleShape)
-                                                .background(previewColor)
-                                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
-                                        )
-                                    } else {
-                                        Icon(
-                                            Icons.Rounded.Palette,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                },
-                                trailingIcon = {
-                                    if (hexDraft.isNotEmpty() || criteria.selectedColorHex != null) {
-                                        IconButton(
-                                            onClick = {
-                                                hexDraft = ""
-                                                hexSubmitError = null
-                                                store.setColorFilter(null)
-                                            }
-                                        ) {
-                                            Icon(Icons.Rounded.Clear, contentDescription = "清除色值")
+                                        HexDraftValidation.Empty -> {
+                                            store.setColorFilter(null)
+                                            keyboardController?.hide()
+                                        }
+                                        HexDraftValidation.Incomplete -> {
+                                            hexSubmitError = "色值位数不完整，请输入 3 位或 6 位（如 #F6A 或 #BA6B55）"
+                                        }
+                                        is HexDraftValidation.Invalid -> {
+                                            hexSubmitError = parsed.message
                                         }
                                     }
-                                },
-                                isError = errorText != null,
-                                supportingText = supportingLabel?.let { msg -> { Text(msg) } },
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                                keyboardActions = KeyboardActions(
-                                    onDone = {
-                                        when (val parsed = validateHexDraft(hexDraft)) {
-                                            is HexDraftValidation.Valid -> {
-                                                hexDraft = parsed.normalizedSixHex
-                                                hexSubmitError = null
-                                                store.setColorFilter(parsed.normalizedSixHex)
-                                                keyboardController?.hide()
-                                            }
-                                            HexDraftValidation.Empty -> {
-                                                store.setColorFilter(null)
-                                                keyboardController?.hide()
-                                            }
-                                            HexDraftValidation.Incomplete -> {
-                                                hexSubmitError = "色值位数不完整，请输入 3 位或 6 位（如 #F6A 或 #BA6B55）"
-                                            }
-                                            is HexDraftValidation.Invalid -> {
-                                                hexSubmitError = parsed.message
-                                            }
-                                        }
-                                    }
-                                ),
-                                textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth()
+                                }
                             )
-                        }
+                        )
                     }
 
                     if (criteria.selectedColorHex != null) {
                         val activeHex = criteria.selectedColorHex.uppercase()
-                        val activeSwatch = parseHexColor(activeHex) ?: MaterialTheme.colorScheme.primary
-                        SegmentedRowCard(index = 2, count = rowCount) {
-                            Column(
+                        FluentCardDivider()
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(16.dp)
-                                                .clip(CircleShape)
-                                                .background(activeSwatch)
-                                                .border(0.75.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
-                                        )
-                                        Text(
-                                            text = "色差容差 · $activeHex",
-                                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.primaryContainer
-                                    ) {
-                                        Text(
-                                            text = "$toleranceLabel ${sliderTolerance.roundToInt()} · 命中 ${state.assets.size}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                        )
-                                    }
-                                }
-                                @Suppress("DEPRECATION")
-                                Slider(
-                                    value = sliderTolerance,
-                                    onValueChange = { next ->
-                                        isDraggingTolerance = true
-                                        sliderTolerance = next
-                                    },
-                                    onValueChangeFinished = {
-                                        isDraggingTolerance = false
-                                        store.setColorTolerance(sliderTolerance.toDouble())
-                                    },
-                                    valueRange = 10f..55f
+                                Text(
+                                    text = "色差容差  $activeHex",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                                    color = c.textPrimary
                                 )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text("极近", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    Text("相近", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    Text("宽泛", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
+                                Text(
+                                    text = "$toleranceLabel ${sliderTolerance.roundToInt()}  命中 ${state.assets.size}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = c.accent
+                                )
                             }
+                            Slider(
+                                value = sliderTolerance,
+                                onValueChange = { next ->
+                                    isDraggingTolerance = true
+                                    sliderTolerance = next
+                                },
+                                onValueChangeFinished = {
+                                    isDraggingTolerance = false
+                                    store.setColorTolerance(sliderTolerance.toDouble())
+                                },
+                                valueRange = 10f..55f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = c.accent,
+                                    activeTrackColor = c.accent,
+                                    inactiveTrackColor = c.subtleSurface
+                                )
+                            )
                         }
                     }
                 }
 
-                // Media Kind Adaptive Connected Group
-                SegmentedSection(title = "素材类型") {
-                    SegmentedRowCard(index = 0, count = 1) {
-                        AdaptiveConnectedBar(
-                            height = 40.dp,
-                            modifier = Modifier.fillMaxWidth(),
-                            items = listOf(
-                                CompactSegmentItem(
-                                    icon = Icons.Rounded.Image,
-                                    contentDescription = "图片",
-                                    label = "图片",
-                                    checked = "image" in criteria.kinds,
-                                    onClick = { store.toggleMediaKindFilter("image") }
-                                ),
-                                CompactSegmentItem(
-                                    icon = Icons.Rounded.Videocam,
-                                    contentDescription = "视频",
-                                    label = "视频",
-                                    checked = "video" in criteria.kinds,
-                                    onClick = { store.toggleMediaKindFilter("video") }
-                                ),
-                                CompactSegmentItem(
-                                    icon = Icons.Rounded.Language,
-                                    contentDescription = "网页",
-                                    label = "网页",
-                                    checked = "webBookmark" in criteria.kinds,
-                                    onClick = { store.toggleMediaKindFilter("webBookmark") }
-                                )
+                FluentSectionCard(title = "素材类型与评分") {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            FluentFilterChip(
+                                label = "图片",
+                                selected = "image" in criteria.kinds,
+                                leadingIcon = Icons.Rounded.Image,
+                                onClick = { store.toggleMediaKindFilter("image") }
                             )
-                        )
-                    }
-                }
-
-                // Minimum Rating Filter (adaptive full-width, zero clipping)
-                SegmentedSection(title = "最低评分") {
-                    SegmentedRowCard(index = 0, count = 1) {
-                        AdaptiveConnectedBar(
-                            height = 40.dp,
-                            modifier = Modifier.fillMaxWidth(),
-                            items = listOf(0, 3, 4, 5).map { stars ->
-                                CompactSegmentItem(
-                                    icon = if (stars == 0) null else Icons.Rounded.Star,
-                                    contentDescription = if (stars == 0) "不限评分" else "$stars 星以上",
-                                    label = if (stars == 0) "不限" else "$stars+",
-                                    checked = criteria.minRating == stars,
-                                    onClick = { store.setMinRatingFilter(stars) }
+                            FluentFilterChip(
+                                label = "视频",
+                                selected = "video" in criteria.kinds,
+                                leadingIcon = Icons.Rounded.Videocam,
+                                onClick = { store.toggleMediaKindFilter("video") }
+                            )
+                            FluentFilterChip(
+                                label = "网页",
+                                selected = "webBookmark" in criteria.kinds,
+                                leadingIcon = Icons.Rounded.Language,
+                                onClick = { store.toggleMediaKindFilter("webBookmark") }
+                            )
+                        }
+                        FluentHairlineDivider()
+                        FluentSegmentedControl(
+                            options = listOf(0, 3, 4, 5).map { stars ->
+                                FluentSegmentOption(
+                                    label = if (stars == 0) "不限" else "$stars 星+",
+                                    icon = if (stars == 0) null else Icons.Rounded.Star
                                 )
-                            }
+                            },
+                            selectedIndex = listOf(0, 3, 4, 5).indexOf(criteria.minRating).coerceAtLeast(0),
+                            onSelect = { idx ->
+                                store.setMinRatingFilter(listOf(0, 3, 4, 5)[idx])
+                            },
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
                 }
             }
 
             1 -> {
-                OutlinedTextField(
+                FluentTextField(
                     value = semanticQuery,
                     onValueChange = { semanticQuery = it },
-                    placeholder = { Text("输入画面意象，如「暖色调建筑」「深绿极简 UI」…") },
-                    leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
-                    trailingIcon = {
-                        if (semanticQuery.isNotEmpty()) {
-                            IconButton(onClick = { semanticQuery = "" }) {
-                                Icon(Icons.Rounded.Clear, contentDescription = "清空语义搜索")
-                            }
-                        }
+                    placeholder = "输入画面意象，如「暖色调建筑」「深绿极简界面」…",
+                    leadingContent = {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = c.accent, modifier = Modifier.size(16.dp))
                     },
-                    singleLine = true,
-                    shape = CircleShape,
-                    modifier = Modifier.fillMaxWidth()
+                    trailingContent = if (semanticQuery.isNotEmpty()) {
+                        {
+                            FluentIconButton(
+                                icon = Icons.Rounded.Clear,
+                                contentDescription = "清空语义搜索",
+                                onClick = { semanticQuery = "" },
+                                iconSize = 14.dp,
+                                buttonSize = 22.dp
+                            )
+                        }
+                    } else {
+                        null
+                    }
                 )
 
                 when {
                     semanticQuery.isBlank() -> {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = "本地语义搜图支持色感、构图与画面描述检索，试试：",
+                                text = "支持色感、构图与画面描述检索，试试：",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = c.textSecondary
                             )
                             FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 listOf("暖色调建筑", "极简界面", "胶片人像", "高对比光影").forEach { suggestion ->
-                                    AssistChip(
-                                        onClick = { semanticQuery = suggestion },
-                                        label = { Text(suggestion) }
+                                    FluentFilterChip(
+                                        label = suggestion,
+                                        selected = false,
+                                        onClick = { semanticQuery = suggestion }
                                     )
                                 }
                             }
                         }
                     }
-
                     isSearchingSemantic -> {
-                        SegmentedRowCard(index = 0, count = 1) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                CharkleExpressiveLoader(modifier = Modifier.size(32.dp))
-                                Spacer(Modifier.width(12.dp))
-                                Text(
-                                    text = "正在本地检索画面意象…",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 24.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            FluentSpinner(size = 20.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text("正在检索画面意象…", style = MaterialTheme.typography.bodySmall, color = c.textSecondary)
                         }
                     }
-
                     else -> {
                         val report = semanticReport
                         if (report == null && semanticAttempted) {
-                            SegmentedRowCard(index = 0, count = 1) {
-                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text("语义检索暂未返回结果", style = MaterialTheme.typography.titleSmall)
-                                    Text(
-                                        "请换个画面描述重试，或先回到素材库确认已完成本地索引。",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
+                            Text("暂未返回结果，请更换画面描述重试。", style = MaterialTheme.typography.bodySmall, color = c.textSecondary)
                         } else if (report != null) {
                             if (report.summary.isNotBlank()) {
-                                Text(
-                                    text = report.summary,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                Text(report.summary, style = MaterialTheme.typography.bodySmall, color = c.textSecondary)
                             }
                             if (report.hits.isEmpty()) {
-                                SegmentedRowCard(index = 0, count = 1) {
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Text("未找到匹配的视觉意象", style = MaterialTheme.typography.titleSmall)
-                                        Text(
-                                            text = if (criteria.hasVisualFilters) {
-                                                "当前已叠加颜色或类型筛选，尝试清空筛选或换更宽泛的描述。"
-                                            } else {
-                                                "尝试更换色感、材质或主体关键词，例如「暖色」「构图」「海报」。"
-                                            },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                        if (criteria.hasVisualFilters) {
-                                            TextButton(onClick = { store.clearAllFilters() }) {
-                                                Text("清空当前筛选条件")
-                                            }
-                                        }
-                                    }
-                                }
+                                Text("未找到匹配的视觉意象，请尝试更宽泛的描述。", style = MaterialTheme.typography.bodySmall, color = c.textSecondary)
                             } else {
                                 val displayedHits = report.hits.take(15)
-                                SegmentedSection(title = "命中素材 (${report.hits.size})") {
+                                FluentSectionCard(title = "命中素材", caption = "${report.hits.size} 项") {
                                     displayedHits.forEachIndexed { idx, hit ->
+                                        if (idx > 0) FluentCardDivider()
                                         val thumb = remember(hit.asset.id, state.mediaCacheRevision) {
                                             store.thumbnailFile(hit.asset.id)
                                         }
-                                        SegmentedRowCard(
-                                            index = idx,
-                                            count = displayedHits.size,
-                                            onClick = {
-                                                onDone()
-                                                onOpenAsset(hit.asset)
-                                            }
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    onDone()
+                                                    onOpenAsset(hit.asset)
+                                                }
+                                                .padding(horizontal = 12.dp, vertical = 9.dp)
                                         ) {
                                             Box(
+                                                contentAlignment = Alignment.Center,
                                                 modifier = Modifier
-                                                    .size(44.dp)
-                                                    .clip(RoundedCornerShape(10.dp))
-                                                    .background(MaterialTheme.colorScheme.surfaceContainer),
-                                                contentAlignment = Alignment.Center
+                                                    .size(42.dp)
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(c.subtleSurface)
+                                                    .fluentCardBorder(RoundedCornerShape(6.dp))
                                             ) {
                                                 if (thumb != null) {
                                                     AsyncImage(
@@ -751,39 +910,29 @@ fun SearchAndFilterSheetContent(
                                                         modifier = Modifier.matchParentSize()
                                                     )
                                                 } else {
-                                                    Icon(
-                                                        Icons.Rounded.Image,
-                                                        contentDescription = null,
-                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        modifier = Modifier.size(20.dp)
-                                                    )
+                                                    Icon(Icons.Rounded.Image, contentDescription = null, tint = c.textTertiary, modifier = Modifier.size(18.dp))
                                                 }
                                             }
-                                            Spacer(Modifier.width(12.dp))
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
-                                                    hit.asset.title,
-                                                    style = MaterialTheme.typography.titleSmall,
+                                                    text = hit.asset.title,
+                                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                                    color = c.textPrimary,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 val detail = hit.reason.ifBlank { hit.sourceLabel }
                                                 if (detail.isNotBlank()) {
                                                     Text(
-                                                        detail,
+                                                        text = detail,
                                                         style = MaterialTheme.typography.bodySmall,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        color = c.textSecondary,
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis
                                                     )
                                                 }
                                             }
-                                            Icon(
-                                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(18.dp)
-                                            )
+                                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = c.textTertiary, modifier = Modifier.size(16.dp))
                                         }
                                     }
                                 }
@@ -794,377 +943,81 @@ fun SearchAndFilterSheetContent(
             }
 
             2 -> {
-                OutlinedTextField(
+                FluentTextField(
                     value = jumpQuery,
                     onValueChange = { jumpQuery = it },
-                    placeholder = { Text("随处跳转：搜文件夹、标签、情绪板或素材…") },
-                    leadingIcon = { Icon(Icons.Rounded.Bolt, contentDescription = null) },
-                    trailingIcon = {
-                        if (jumpQuery.isNotEmpty()) {
-                            IconButton(onClick = { jumpQuery = "" }) {
-                                Icon(Icons.Rounded.Clear, contentDescription = "清空跳转搜索")
-                            }
-                        }
+                    placeholder = "直达文件夹、标签、情绪板或素材…",
+                    leadingContent = {
+                        Icon(Icons.Rounded.Bolt, contentDescription = null, tint = c.accent, modifier = Modifier.size(16.dp))
                     },
-                    singleLine = true,
-                    shape = CircleShape,
-                    modifier = Modifier.fillMaxWidth()
+                    trailingContent = if (jumpQuery.isNotEmpty()) {
+                        {
+                            FluentIconButton(
+                                icon = Icons.Rounded.Clear,
+                                contentDescription = "清空",
+                                onClick = { jumpQuery = "" },
+                                iconSize = 14.dp,
+                                buttonSize = 22.dp
+                            )
+                        }
+                    } else {
+                        null
+                    }
                 )
 
                 when {
-                    jumpQuery.isBlank() -> {
-                        val quickFolders = state.folders.take(4)
-                        val quickBoards = state.boards.take(3)
-                        val quickTags = state.tagCounts.take(6)
-
-                        if (quickFolders.isEmpty() && quickBoards.isEmpty() && quickTags.isEmpty()) {
-                            SegmentedRowCard(index = 0, count = 1) {
-                                Text(
-                                    "输入名称即可直达任意文件夹、情绪板、标签或单条素材。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        } else {
-                            if (quickFolders.isNotEmpty()) {
-                                SegmentedSection(title = "直达文件夹") {
-                                    quickFolders.forEachIndexed { idx, folder ->
-                                        SegmentedRowCard(
-                                            index = idx,
-                                            count = quickFolders.size,
-                                            onClick = {
-                                                onJumpToFolder(folder.id)
-                                                onDone()
-                                            }
-                                        ) {
-                                            Icon(
-                                                Icons.Rounded.Folder,
-                                                contentDescription = null,
-                                                tint = parseHexColor(folder.colorHex) ?: MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(19.dp)
-                                            )
-                                            Spacer(Modifier.width(10.dp))
-                                            Text(
-                                                folder.name,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            Text(
-                                                folder.assetCount.toString(),
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            if (quickBoards.isNotEmpty()) {
-                                SegmentedSection(title = "直达情绪板") {
-                                    quickBoards.forEachIndexed { idx, board ->
-                                        SegmentedRowCard(
-                                            index = idx,
-                                            count = quickBoards.size,
-                                            onClick = {
-                                                store.openMoodboard(board.id)
-                                                onDone()
-                                            }
-                                        ) {
-                                            Icon(
-                                                Icons.Rounded.Dashboard,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(19.dp)
-                                            )
-                                            Spacer(Modifier.width(10.dp))
-                                            Text(
-                                                board.title,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            Text(
-                                                "${board.itemCount} 项",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            if (quickTags.isNotEmpty()) {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    quickTags.forEach { tc ->
-                                        AssistChip(
-                                            onClick = {
-                                                onJumpToTag(tc.tag)
-                                                onDone()
-                                            },
-                                            label = { Text("#${tc.tag}") }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
                     isSearchingJump -> {
-                        SegmentedRowCard(index = 0, count = 1) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                CharkleExpressiveLoader(modifier = Modifier.size(32.dp))
-                                Spacer(Modifier.width(12.dp))
-                                Text(
-                                    text = "正在检索全库…",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 20.dp),
+                            horizontalArrangement = Arrangement.Center
+                        ) { FluentSpinner(size = 20.dp) }
                     }
-
                     jumpMatches.isEmpty() && jumpAttempted -> {
-                        SegmentedRowCard(index = 0, count = 1) {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("未找到匹配项目", style = MaterialTheme.typography.titleSmall)
-                                Text(
-                                    "没有与「${jumpQuery.trim()}」匹配的文件夹、情绪板、标签或素材。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
+                        Text("未找到匹配的目录、标签或素材", style = MaterialTheme.typography.bodySmall, color = c.textSecondary)
                     }
-
                     else -> {
-                        SegmentedSection(title = "快速跳转结果 (${jumpMatches.size})") {
-                            jumpMatches.forEachIndexed { idx, match ->
-                                val kindIcon = when (match.kind) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            jumpMatches.forEach { m ->
+                                val icon = when (m.kind) {
                                     "folder" -> Icons.Rounded.Folder
-                                    "moodboard" -> Icons.Rounded.Dashboard
                                     "tag" -> Icons.Rounded.Tag
+                                    "moodboard" -> Icons.Rounded.Dashboard
                                     else -> Icons.Rounded.Image
                                 }
-                                val kindLabel = when (match.kind) {
-                                    "folder" -> "文件夹"
-                                    "moodboard" -> "情绪板"
-                                    "tag" -> "标签"
-                                    else -> "素材"
-                                }
-                                SegmentedRowCard(
-                                    index = idx,
-                                    count = jumpMatches.size,
+                                JumpResultRow(
+                                    icon = icon,
+                                    title = m.title,
+                                    subtitle = m.subtitle,
                                     onClick = {
-                                        when (match.kind) {
-                                            "folder" -> {
-                                                match.targetUuid?.let { onJumpToFolder(it) }
+                                        when (m.kind) {
+                                            "folder" -> m.targetUuid?.let {
                                                 onDone()
-                                            }
-                                            "moodboard" -> {
-                                                match.targetUuid?.let { store.openMoodboard(it) }
-                                                onDone()
+                                                onJumpToFolder(it)
                                             }
                                             "tag" -> {
-                                                val tagName = match.tagName?.takeIf { it.isNotBlank() }
-                                                    ?: match.title.removePrefix("#")
-                                                onJumpToTag(tagName)
+                                                val tagName = m.tagName ?: m.title.removePrefix("#")
                                                 onDone()
+                                                onJumpToTag(tagName)
                                             }
                                             "asset" -> {
-                                                val uuid = match.targetUuid
-                                                val localHit = state.assets.firstOrNull {
-                                                    it.id.equals(uuid, ignoreCase = true)
-                                                }
-                                                if (localHit != null) {
-                                                    onDone()
-                                                    onOpenAsset(localHit)
-                                                } else if (!uuid.isNullOrBlank()) {
+                                                val targetId = m.targetUuid
+                                                if (targetId != null) {
                                                     coroutineScope.launch {
-                                                        val fetched = runCatching {
-                                                            store.repository.fetchAsset(uuid)
-                                                        }.getOrNull()
-                                                        onDone()
-                                                        if (fetched != null) {
-                                                            onOpenAsset(fetched)
-                                                        } else {
-                                                            store.showToast("未能定位该素材")
+                                                        val asset = state.assets.firstOrNull { it.id == targetId }
+                                                            ?: store.repository.fetchAsset(targetId)
+                                                        if (asset != null) {
+                                                            onDone()
+                                                            onOpenAsset(asset)
                                                         }
                                                     }
-                                                } else {
-                                                    onDone()
                                                 }
                                             }
-                                            else -> onDone()
                                         }
                                     }
-                                ) {
-                                    Icon(
-                                        imageVector = kindIcon,
-                                        contentDescription = kindLabel,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(19.dp)
-                                    )
-                                    Spacer(Modifier.width(10.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            match.title,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        if (match.subtitle.isNotBlank()) {
-                                            Text(
-                                                match.subtitle,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                    Spacer(Modifier.width(8.dp))
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.secondaryContainer
-                                    ) {
-                                        Text(
-                                            text = kindLabel,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(4.dp))
-    }
-}
-
-/**
- * Compact responsive M3 Expressive connected bar that dynamically tightens spacing or stacks
- * icon + label on narrow viewports / large font scales so labels never clip or truncate.
- */
-@Composable
-private fun AdaptiveConnectedBar(
-    items: List<CompactSegmentItem>,
-    modifier: Modifier = Modifier,
-    height: Dp = 42.dp
-) {
-    val fontScale = LocalDensity.current.fontScale
-    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-        val count = items.size.coerceAtLeast(1)
-        val perSlotWidth = (maxWidth - 2.5.dp * (count - 1)) / count
-        val useStacked = perSlotWidth < 70.dp || (perSlotWidth < 84.dp && fontScale > 1.2f)
-        val effectiveHeight = if (useStacked) 54.dp else height
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(2.5.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            items.forEachIndexed { index, item ->
-                val interactionSource = remember { MutableInteractionSource() }
-                val pressed by interactionSource.collectIsPressedAsState()
-                val shape = connectedHorizontalButtonShape(
-                    index = index,
-                    count = items.size,
-                    isChecked = item.checked,
-                    isPressed = pressed
-                )
-                val bg by animateColorAsState(
-                    targetValue = if (item.checked) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.secondaryContainer
-                    },
-                    animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
-                    label = "adaptiveConnectedBg"
-                )
-                val fg by animateColorAsState(
-                    targetValue = if (item.checked) {
-                        MaterialTheme.colorScheme.onPrimary
-                    } else {
-                        MaterialTheme.colorScheme.onSecondaryContainer
-                    },
-                    animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
-                    label = "adaptiveConnectedFg"
-                )
-
-                Surface(
-                    color = bg,
-                    contentColor = fg,
-                    shape = shape,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(effectiveHeight)
-                        .clip(shape)
-                        .clickable(
-                            interactionSource = interactionSource,
-                            indication = null,
-                            onClick = item.onClick
-                        )
-                ) {
-                    if (useStacked && item.icon != null) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = item.icon,
-                                contentDescription = item.contentDescription,
-                                modifier = Modifier.size(17.dp)
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = item.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    } else {
-                        val tightPadding = if (perSlotWidth < 92.dp) 6.dp else 10.dp
-                        val iconSize = if (perSlotWidth < 92.dp) 16.dp else 18.dp
-                        Row(
-                            modifier = Modifier.padding(horizontal = tightPadding),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            if (item.icon != null) {
-                                Icon(
-                                    imageVector = item.icon,
-                                    contentDescription = item.contentDescription,
-                                    modifier = Modifier.size(iconSize)
                                 )
-                                Spacer(Modifier.width(4.dp))
                             }
-                            Text(
-                                text = item.label,
-                                style = if (perSlotWidth < 86.dp) {
-                                    MaterialTheme.typography.labelMedium
-                                } else {
-                                    MaterialTheme.typography.labelLarge
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
                         }
                     }
                 }

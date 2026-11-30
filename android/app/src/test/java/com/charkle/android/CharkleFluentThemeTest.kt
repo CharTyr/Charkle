@@ -1,0 +1,138 @@
+package com.charkle.android
+
+import com.charkle.android.designsystem.AmbientTintVariant
+import com.charkle.android.designsystem.CharklePaletteTokens
+import com.charkle.android.designsystem.computeAmbientTintAlpha
+import com.charkle.android.designsystem.deriveFluentAccentPalette
+import com.charkle.android.designsystem.deriveWorkspaceTintPalette
+import com.charkle.android.designsystem.parseHexRgbTriple
+import com.charkle.android.designsystem.relativeLuminanceRgb
+import com.charkle.android.designsystem.rgbToHsl
+import com.charkle.android.designsystem.wcagContrastRatio
+import com.charkle.android.store.recordRecentFolderVisit
+import com.charkle.android.store.resolveRecentFolderBounceTarget
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CharkleFluentThemeTest {
+
+    @Test
+    fun deriveFluentAccentPaletteReturnsStudioCobaltDefaultsWhenNullOrInvalid() {
+        val lightDefault = deriveFluentAccentPalette(null, isDark = false)
+        assertEquals("#2A60E0", lightDefault.accentHex)
+
+        val darkDefault = deriveFluentAccentPalette("not-a-color", isDark = true)
+        assertEquals("#5B8DEF", darkDefault.accentHex)
+    }
+
+    @Test
+    fun deriveFluentAccentPaletteCalibratesExtremeSeedsToWcagAA() {
+        val lightSurfaceLum = relativeLuminanceRgb(0xF6, 0xF6, 0xF5)
+        val darkSurfaceLum = relativeLuminanceRgb(0x24, 0x26, 0x2C)
+
+        // Bright neon yellow on Light mode must darken until WCAG >= 4.5:1 against Light gallery
+        val lightYellow = deriveFluentAccentPalette("#FFFF33", isDark = false)
+        val lyRgb = parseHexRgbTriple(lightYellow.accentHex)!!
+        val lyLum = relativeLuminanceRgb(lyRgb.first, lyRgb.second, lyRgb.third)
+        assertTrue(
+            "Expected Light calibrated accent >= 4.5 contrast, got ${wcagContrastRatio(lyLum, lightSurfaceLum)}",
+            wcagContrastRatio(lyLum, lightSurfaceLum) >= 4.5
+        )
+
+        // Very dark navy on Dark mode must lighten until WCAG >= 4.5:1 against Dark elevated surface
+        val darkNavy = deriveFluentAccentPalette("#0A1633", isDark = true)
+        val dnRgb = parseHexRgbTriple(darkNavy.accentHex)!!
+        val dnLum = relativeLuminanceRgb(dnRgb.first, dnRgb.second, dnRgb.third)
+        assertTrue(
+            "Expected Dark calibrated accent >= 4.5 contrast, got ${wcagContrastRatio(dnLum, darkSurfaceLum)}",
+            wcagContrastRatio(dnLum, darkSurfaceLum) >= 4.5
+        )
+    }
+
+    @Test
+    fun deriveWorkspaceTintPaletteFallsBackToNeutralForMonochromeAndTintsSafelyForChromatic() {
+        // Null and achromatic gray inputs stay strictly neutral
+        assertNull(deriveWorkspaceTintPalette(null, isDark = false).sourceHex)
+        assertNull(deriveWorkspaceTintPalette("#808080", isDark = false).sourceHex)
+        assertNull(deriveWorkspaceTintPalette("#1E1E1E", isDark = true).sourceHex)
+
+        // Chromatic wallpaper seed derives softly tinted Light & Dark workspace palettes
+        val lightTint = deriveWorkspaceTintPalette("#2E86AB", isDark = false)
+        assertEquals("#2E86AB", lightTint.sourceHex)
+        assertTrue("Light canvas should remain bright", lightTint.canvas.red > 0.85f)
+
+        val darkTint = deriveWorkspaceTintPalette("#2E86AB", isDark = true)
+        assertEquals("#2E86AB", darkTint.sourceHex)
+        assertTrue("Dark canvas should remain dark", darkTint.canvas.red < 0.25f)
+    }
+
+    @Test
+    fun computeAmbientTintAlphaMatchesWindowsParityAndRespectsColorProofing() {
+        assertEquals(0.06f, computeAmbientTintAlpha(isDark = false, variant = AmbientTintVariant.Inspector), 0.0001f)
+        assertEquals(0.10f, computeAmbientTintAlpha(isDark = true, variant = AmbientTintVariant.Inspector), 0.0001f)
+        assertEquals(0.10f, computeAmbientTintAlpha(isDark = false, variant = AmbientTintVariant.QuickLook), 0.0001f)
+        assertEquals(0.14f, computeAmbientTintAlpha(isDark = true, variant = AmbientTintVariant.QuickLook), 0.0001f)
+
+        assertEquals(
+            0.0f,
+            computeAmbientTintAlpha(isDark = false, variant = AmbientTintVariant.QuickLook, colorProofingEnabled = true),
+            0.0001f
+        )
+        assertEquals(
+            0.0f,
+            computeAmbientTintAlpha(isDark = true, variant = AmbientTintVariant.Inspector, colorProofingEnabled = true),
+            0.0001f
+        )
+    }
+
+    @Test
+    fun studioTokensContainZeroVioletChromeHues() {
+        val hexes = buildList {
+            add(deriveFluentAccentPalette(null, isDark = false).accentHex)
+            add(deriveFluentAccentPalette(null, isDark = true).accentHex)
+            addAll(CharklePaletteTokens.filterSwatches)
+            addAll(CharklePaletteTokens.folderPalette)
+        }
+        hexes.forEach { hex ->
+            val rgb = parseHexRgbTriple(hex)
+            assertNotNull("Invalid token hex: $hex", rgb)
+            val (h, s, _) = rgbToHsl(rgb!!.first, rgb.second, rgb.third)
+            if (s >= 0.15) {
+                assertTrue(
+                    "Token $hex has forbidden violet hue ($h deg)",
+                    h < 270.0 || h > 330.0
+                )
+            }
+        }
+    }
+
+    @Test
+    fun recentFolderHistoryTracksTwoMostRecentAndBouncesCleanly() {
+        var history = emptyList<String>()
+        history = recordRecentFolderVisit(history, "folder-a")
+        assertEquals(listOf("folder-a"), history)
+
+        history = recordRecentFolderVisit(history, "folder-b")
+        assertEquals(listOf("folder-b", "folder-a"), history)
+
+        // Visiting case-variant of folder-a moves it to head without duplicates
+        history = recordRecentFolderVisit(history, "FOLDER-A")
+        assertEquals(listOf("FOLDER-A", "folder-b"), history)
+
+        val valid = setOf("folder-a", "folder-b", "folder-c")
+        // Currently in folder-a -> bounces to folder-b
+        assertEquals("folder-b", resolveRecentFolderBounceTarget(history, "folder-a", valid))
+        // Currently in AllItems (null) -> bounces to most recent folder
+        assertEquals("FOLDER-A", resolveRecentFolderBounceTarget(history, null, valid))
+        // Currently in folder-b -> bounces back to folder-a
+        assertEquals("FOLDER-A", resolveRecentFolderBounceTarget(history, "folder-b", valid))
+
+        // Deleted folder is safely skipped
+        val onlyA = setOf("folder-a")
+        assertNull(resolveRecentFolderBounceTarget(history, "folder-a", onlyA))
+        assertEquals("FOLDER-A", resolveRecentFolderBounceTarget(history, null, onlyA))
+    }
+}

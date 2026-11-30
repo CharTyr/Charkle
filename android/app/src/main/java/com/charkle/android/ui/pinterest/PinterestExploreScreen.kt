@@ -1,6 +1,5 @@
 @file:OptIn(
     ExperimentalMaterial3Api::class,
-    ExperimentalMaterial3ExpressiveApi::class,
     ExperimentalSerializationApi::class
 )
 
@@ -71,22 +70,17 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LoadingIndicator
-import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -126,10 +120,19 @@ import com.charkle.android.core.PinterestBoardDto
 import com.charkle.android.core.PinterestPinDetailResultDto
 import com.charkle.android.core.PinterestPinDto
 import com.charkle.android.core.PinterestSpatialCardDto
-import com.charkle.android.designsystem.CharkleConnectedButtonGroup
-import com.charkle.android.designsystem.CharkleWavyProgress
-import com.charkle.android.designsystem.ConnectedActionItem
-import com.charkle.android.designsystem.LocalCharkleExtendedColors
+import com.charkle.android.designsystem.FluentButton
+import com.charkle.android.designsystem.FluentButtonSize
+import com.charkle.android.designsystem.FluentButtonVariant
+import com.charkle.android.designsystem.FluentProgressBar
+import com.charkle.android.designsystem.FluentRadii
+import com.charkle.android.designsystem.FluentSegmentOption
+import com.charkle.android.designsystem.FluentSegmentedControl
+import com.charkle.android.designsystem.FluentSheetDragHandle
+import com.charkle.android.designsystem.FluentSpinner
+import com.charkle.android.designsystem.FluentTextField
+import com.charkle.android.designsystem.LocalCharkleFluentColors
+import com.charkle.android.designsystem.fluentCardBorder
+import com.charkle.android.designsystem.fluentFlyoutBorder
 import com.charkle.android.designsystem.parseHexColor
 import com.charkle.android.store.CharkleAppStore
 import com.charkle.android.store.CharkleUiState
@@ -251,12 +254,9 @@ fun PinterestExploreScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val isDark = LocalCharkleExtendedColors.current.isDark
-    val floatingSurface = if (isDark) {
-        MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f)
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.94f)
-    }
+    val fc = LocalCharkleFluentColors.current
+    val isDark = fc.isDark
+    val floatingSurface = fc.acrylicBarSurface
 
     var isCheckingSession by remember { mutableStateOf(true) }
     var account by remember { mutableStateOf<PinterestAccountDto?>(null) }
@@ -511,15 +511,14 @@ fun PinterestExploreScreen(
             isCheckingSession -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        LoadingIndicator()
+                        FluentSpinner(size = 28.dp)
                         Spacer(Modifier.height(10.dp))
-                        Text("正在检查 Pinterest 登录状态…", style = MaterialTheme.typography.bodyMedium)
+                        Text("正在检查 Pinterest 登录状态…", style = MaterialTheme.typography.bodyMedium, color = fc.textSecondary)
                     }
                 }
             }
             account == null -> {
-                // Signed-out M3 Expressive Welcome Stage
-                val cookieShape = MaterialShapes.Cookie9Sided.toShape()
+                // Signed-out Fluent 2 Studio Welcome Stage
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -529,49 +528,53 @@ fun PinterestExploreScreen(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        FilledTonalButton(onClick = onClose, shape = CircleShape) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("返回库内")
+                        FluentButton(
+                            onClick = onClose,
+                            variant = FluentButtonVariant.Standard,
+                            size = FluentButtonSize.Sm
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, null, modifier = Modifier.size(16.dp))
+                            Text("返回库内", style = MaterialTheme.typography.labelLarge)
                         }
                     }
                     Spacer(Modifier.weight(1f))
                     Surface(
-                        shape = RoundedCornerShape(28.dp),
-                        color = if (isDark) MaterialTheme.colorScheme.surfaceContainer else MaterialTheme.colorScheme.surfaceContainerLowest,
-                        tonalElevation = 2.dp,
+                        shape = FluentRadii.DialogShape,
+                        color = fc.cardSolidSurface,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(28.dp))
+                            .fluentCardBorder(FluentRadii.DialogShape)
                     ) {
                         Column(
                             modifier = Modifier.padding(24.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Surface(
-                                shape = cookieShape,
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                modifier = Modifier.size(88.dp)
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .clip(FluentRadii.DialogShape)
+                                    .background(fc.accentSoft, FluentRadii.DialogShape)
+                                    .border(1.dp, fc.accentRing, FluentRadii.DialogShape)
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        Icons.Rounded.Explore,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.size(38.dp)
-                                    )
-                                }
+                                Icon(
+                                    Icons.Rounded.Explore,
+                                    contentDescription = null,
+                                    tint = fc.accent,
+                                    modifier = Modifier.size(34.dp)
+                                )
                             }
                             Text(
                                 text = "Pinterest 无限二维灵感空间",
-                                style = MaterialTheme.typography.headlineMedium,
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = fc.textPrimary,
                                 textAlign = TextAlign.Center
                             )
                             Text(
                                 text = "四象限无限平移与双指缩放浏览、快选模式一键收集进托盘、点击 Pin 逐层探索相似灵感，以及按画板自动建目录批量导入你的收藏。",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = fc.textSecondary,
                                 textAlign = TextAlign.Center
                             )
                             Row(
@@ -583,10 +586,11 @@ fun PinterestExploreScreen(
                                 WelcomeFeatureBadge(Icons.Rounded.FolderCopy, "画板导入", Modifier.weight(1f))
                             }
                             Spacer(Modifier.height(4.dp))
-                            Button(
+                            FluentButton(
                                 onClick = { showLoginWebView = true },
-                                shape = RoundedCornerShape(20.dp),
-                                modifier = Modifier.fillMaxWidth().height(54.dp)
+                                variant = FluentButtonVariant.Accent,
+                                size = FluentButtonSize.Md,
+                                modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text("登录 Pinterest 账号", style = MaterialTheme.typography.titleSmall)
                             }
@@ -770,8 +774,8 @@ fun PinterestExploreScreen(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    LoadingIndicator()
-                                    Text("正在铺展 Pinterest 无限灵感空间…", style = MaterialTheme.typography.bodyMedium)
+                                    FluentSpinner(size = 26.dp)
+                                    Text("正在铺展 Pinterest 无限灵感空间…", style = MaterialTheme.typography.bodyMedium, color = fc.textPrimary)
                                 }
                             }
                         } else if (errorMessage != null && cards.isEmpty()) {
@@ -985,14 +989,15 @@ fun PinterestExploreScreen(
                         }
 
                         AnimatedVisibility(visible = showSearchBar) {
-                            OutlinedTextField(
+                            FluentTextField(
                                 value = searchQuery,
                                 onValueChange = { searchQuery = it },
-                                placeholder = { Text("搜索 Pinterest 视觉灵感，如 editorial typography…") },
+                                placeholder = "搜索 Pinterest 视觉灵感，如 editorial typography…",
                                 singleLine = true,
-                                shape = CircleShape,
-                                trailingIcon = {
-                                    TextButton(
+                                trailingContent = {
+                                    FluentButton(
+                                        variant = FluentButtonVariant.Accent,
+                                        size = FluentButtonSize.Xs,
                                         onClick = {
                                             val q = searchQuery.trim()
                                             if (q.isNotEmpty()) {
@@ -1000,7 +1005,9 @@ fun PinterestExploreScreen(
                                                 launchFreshFeed(PinterestSourceUi.Search(q))
                                             }
                                         }
-                                    ) { Text("搜索") }
+                                    ) {
+                                        Text("搜索", style = MaterialTheme.typography.labelMedium)
+                                    }
                                 },
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                 keyboardActions = KeyboardActions(
@@ -1012,12 +1019,7 @@ fun PinterestExploreScreen(
                                         }
                                     }
                                 ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(
-                                        if (isDark) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainerLowest,
-                                        CircleShape
-                                    )
+                                modifier = Modifier.fillMaxWidth()
                             )
                         }
                     }
@@ -1034,29 +1036,39 @@ fun PinterestExploreScreen(
                     ) {
                         if (loadMoreError != null && cards.isNotEmpty()) {
                             Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.errorContainer,
-                                contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                                shadowElevation = 4.dp
+                                shape = FluentRadii.OverlayShape,
+                                color = fc.acrylicBarSurface,
+                                contentColor = fc.danger,
+                                shadowElevation = 4.dp,
+                                modifier = Modifier.fluentFlyoutBorder(FluentRadii.OverlayShape)
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                    modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Text(
                                         text = loadMoreError.orEmpty(),
-                                        style = MaterialTheme.typography.labelSmall,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = fc.danger,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f, fill = false)
                                     )
-                                    TextButton(onClick = { launchAppendFeed(forceRetry = true) }) {
-                                        Text("重试加载")
+                                    FluentButton(
+                                        onClick = { launchAppendFeed(forceRetry = true) },
+                                        variant = FluentButtonVariant.Standard,
+                                        size = FluentButtonSize.Xs
+                                    ) {
+                                        Text("重试加载", style = MaterialTheme.typography.labelMedium)
                                     }
                                     if (loadMoreError?.contains("登录") == true) {
-                                        TextButton(onClick = { showLoginWebView = true }) {
-                                            Text("重新登录")
+                                        FluentButton(
+                                            onClick = { showLoginWebView = true },
+                                            variant = FluentButtonVariant.Accent,
+                                            size = FluentButtonSize.Xs
+                                        ) {
+                                            Text("重新登录", style = MaterialTheme.typography.labelMedium)
                                         }
                                     }
                                 }
@@ -1068,37 +1080,31 @@ fun PinterestExploreScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            CharkleConnectedButtonGroup(
-                                height = 42.dp,
-                                items = listOf(
-                                    ConnectedActionItem(
-                                        icon = Icons.Rounded.Explore,
-                                        contentDescription = "探索模式",
-                                        label = "探索",
-                                        checked = !fastPickMode,
-                                        onClick = { fastPickMode = false }
-                                    ),
-                                    ConnectedActionItem(
-                                        icon = Icons.Rounded.TouchApp,
-                                        contentDescription = "快选模式",
-                                        label = "快选",
-                                        checked = fastPickMode,
-                                        onClick = { fastPickMode = true }
-                                    )
-                                )
+                            FluentSegmentedControl(
+                                options = listOf(
+                                    FluentSegmentOption("探索", Icons.Rounded.Explore, "探索模式"),
+                                    FluentSegmentOption("快选", Icons.Rounded.TouchApp, "快选模式")
+                                ),
+                                selectedIndex = if (fastPickMode) 1 else 0,
+                                onSelect = { idx -> fastPickMode = idx == 1 },
+                                height = 38.dp,
+                                modifier = Modifier.width(164.dp)
                             )
 
                             if (isLoadingMore) {
-                                LoadingIndicator(modifier = Modifier.size(28.dp))
+                                FluentSpinner(size = 22.dp, strokeWidth = 2.dp)
                             }
 
-                            Button(
+                            FluentButton(
                                 onClick = { showTraySheet = true },
-                                shape = CircleShape
+                                variant = FluentButtonVariant.Accent,
+                                size = FluentButtonSize.Md
                             ) {
-                                Icon(Icons.Rounded.ShoppingBag, null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(if (trayPins.isEmpty()) "托盘" else "托盘 · ${trayPins.size}")
+                                Icon(Icons.Rounded.ShoppingBag, null, modifier = Modifier.size(16.dp))
+                                Text(
+                                    text = if (trayPins.isEmpty()) "托盘" else "托盘 (${trayPins.size})",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
                             }
                         }
                     }
@@ -1123,21 +1129,25 @@ fun PinterestExploreScreen(
             BackHandler(enabled = webViewCanGoBack) {
                 activeWebView?.goBack()
             }
-            Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Surface(modifier = Modifier.fillMaxSize(), color = fc.canvasSurface) {
                 Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        TextButton(
+                        FluentButton(
                             onClick = {
                                 autoLoginCheckJob?.cancel()
                                 showLoginWebView = false
-                            }
-                        ) { Text("关闭") }
-                        Text("登录 Pinterest", style = MaterialTheme.typography.titleMedium)
-                        Button(
+                            },
+                            variant = FluentButtonVariant.Standard,
+                            size = FluentButtonSize.Sm
+                        ) {
+                            Text("关闭", style = MaterialTheme.typography.labelLarge)
+                        }
+                        Text("登录 Pinterest", style = MaterialTheme.typography.titleMedium, color = fc.textPrimary)
+                        FluentButton(
                             onClick = {
                                 autoLoginCheckJob?.cancel()
                                 showLoginWebView = false
@@ -1150,11 +1160,14 @@ fun PinterestExploreScreen(
                                     }
                                 }
                             },
-                            shape = CircleShape
-                        ) { Text("完成验证") }
+                            variant = FluentButtonVariant.Accent,
+                            size = FluentButtonSize.Sm
+                        ) {
+                            Text("完成验证", style = MaterialTheme.typography.labelLarge)
+                        }
                     }
                     if (loginProgress in 1..99) {
-                        CharkleWavyProgress(
+                        FluentProgressBar(
                             progress = loginProgress / 100f,
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)
                         )
@@ -1206,7 +1219,10 @@ fun PinterestExploreScreen(
 
         ModalBottomSheet(
             onDismissRequest = { pinDetailStack = emptyList() },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+            shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
+            containerColor = fc.railSurface,
+            scrimColor = fc.smokeScrim,
+            dragHandle = { FluentSheetDragHandle() }
         ) {
             BackHandler(enabled = pinDetailStack.size > 1) {
                 pinDetailStack = pinDetailStack.dropLast(1)
@@ -1417,7 +1433,7 @@ fun PinterestExploreScreen(
                 when {
                     isLoadingDetail -> {
                         Box(Modifier.fillMaxWidth().padding(18.dp), contentAlignment = Alignment.Center) {
-                            LoadingIndicator()
+                            FluentSpinner(size = 24.dp)
                         }
                     }
                     pinDetailError != null -> {
@@ -1493,7 +1509,10 @@ fun PinterestExploreScreen(
     if (showTraySheet) {
         ModalBottomSheet(
             onDismissRequest = { if (!isImporting) showTraySheet = false },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+            shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
+            containerColor = fc.railSurface,
+            scrimColor = fc.smokeScrim,
+            dragHandle = { FluentSheetDragHandle() }
         ) {
             Column(
                 modifier = Modifier
@@ -1559,11 +1578,11 @@ fun PinterestExploreScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            LoadingIndicator(modifier = Modifier.size(28.dp))
+                            FluentSpinner(size = 22.dp, strokeWidth = 2.dp)
                             Text(
                                 text = importProgressLabel ?: "正在下载原图并去重入库…",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = fc.textSecondary
                             )
                         }
                     }
@@ -1668,7 +1687,10 @@ fun PinterestExploreScreen(
 
         ModalBottomSheet(
             onDismissRequest = { if (!isImporting) showBoardImportSheet = false },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+            shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
+            containerColor = fc.railSurface,
+            scrimColor = fc.smokeScrim,
+            dragHandle = { FluentSheetDragHandle() }
         ) {
             Column(
                 modifier = Modifier
@@ -1751,11 +1773,11 @@ fun PinterestExploreScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        LoadingIndicator(modifier = Modifier.size(28.dp))
+                        FluentSpinner(size = 22.dp, strokeWidth = 2.dp)
                         Text(
                             text = importProgressLabel ?: "正在按画板拉取并导入原图…",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = fc.textSecondary
                         )
                     }
                 }

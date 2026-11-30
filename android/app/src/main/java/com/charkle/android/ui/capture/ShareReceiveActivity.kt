@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@file:OptIn(ExperimentalMaterial3Api::class)
 
 package com.charkle.android.ui.capture
 
@@ -10,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,16 +31,12 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -59,10 +56,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.charkle.android.CharkleApplication
-import com.charkle.android.designsystem.CharkleExpressiveTheme
-import com.charkle.android.designsystem.CharkleWavyProgress
-import com.charkle.android.designsystem.ExpressivePillToggleChip
-import com.charkle.android.designsystem.LocalCharkleExtendedColors
+import com.charkle.android.designsystem.CharkleFluentTheme
+import com.charkle.android.designsystem.FluentBrandMark
+import com.charkle.android.designsystem.FluentButton
+import com.charkle.android.designsystem.FluentButtonSize
+import com.charkle.android.designsystem.FluentButtonVariant
+import com.charkle.android.designsystem.FluentFilterChip
+import com.charkle.android.designsystem.FluentProgressBar
+import com.charkle.android.designsystem.FluentRadii
+import com.charkle.android.designsystem.FluentSheetDragHandle
+import com.charkle.android.designsystem.LocalCharkleFluentColors
+import com.charkle.android.designsystem.fluentCardBorder
 import com.charkle.android.designsystem.parseHexColor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -93,8 +97,8 @@ private sealed interface ShareOutcome {
 }
 
 /**
- * Translucent system Share Sheet receiver (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`) for
- * zero-friction 1-tap saving from Xiaohongshu, X, browsers, Photos, and Files straight into Charkle.
+ * Translucent system Share Sheet receiver (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`) in Windows 11 Fluent 2
+ * style for zero-friction 1-tap saving from browsers, Photos, Files, and social apps straight into Charkle.
  */
 class ShareReceiveActivity : ComponentActivity() {
 
@@ -130,11 +134,12 @@ class ShareReceiveActivity : ComponentActivity() {
                 }
             }
 
-            CharkleExpressiveTheme(
+            CharkleFluentTheme(
                 appearanceMode = state.appearanceMode,
-                followSystemAccentOnControls = state.followSystemAccentOnControls
+                followSystemAccentOnControls = state.followSystemAccentOnControls,
+                useWallpaperWorkspaceTint = state.useWallpaperWorkspaceTint
             ) {
-                val extended = LocalCharkleExtendedColors.current
+                val c = LocalCharkleFluentColors.current
                 val sheetState = rememberBottomSheetState(
                     initialValue = SheetValue.Hidden,
                     enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
@@ -173,24 +178,37 @@ class ShareReceiveActivity : ComponentActivity() {
                     onDismissRequest = {
                         if (!state.isIngesting) finish()
                     },
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                    shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
+                    containerColor = c.railSurface,
+                    scrimColor = c.smokeScrim,
+                    dragHandle = { FluentSheetDragHandle() }
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .navigationBarsPadding()
-                            .padding(horizontal = 20.dp)
-                            .padding(bottom = 24.dp),
+                            .padding(horizontal = 16.dp)
+                            .padding(bottom = 22.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Text("收藏到 Charkle", style = MaterialTheme.typography.titleMedium)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FluentBrandMark(size = 18.dp)
+                            Text(
+                                text = "收藏到 Charkle",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = c.textPrimary
+                            )
+                        }
 
                         // Media preview strip + summary
                         if (payload.hasMedia && importMediaSelected) {
                             Text(
                                 text = buildMediaSummary(payload.mediaItems),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = c.textSecondary
                             )
                             val previewItems = payload.mediaItems.take(6)
                             val overflow = (payload.mediaItems.size - previewItems.size).coerceAtLeast(0)
@@ -202,8 +220,9 @@ class ShareReceiveActivity : ComponentActivity() {
                                     Box(
                                         modifier = Modifier
                                             .size(64.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                                            .clip(FluentRadii.CardShape)
+                                            .background(c.cardSolidSurface, FluentRadii.CardShape)
+                                            .fluentCardBorder(FluentRadii.CardShape),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         if (entry.isImage || entry.isVideo) {
@@ -217,8 +236,8 @@ class ShareReceiveActivity : ComponentActivity() {
                                             Icon(
                                                 imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
                                                 contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(24.dp)
+                                                tint = c.textSecondary,
+                                                modifier = Modifier.size(22.dp)
                                             )
                                         }
                                         if (entry.isVideo) {
@@ -226,14 +245,14 @@ class ShareReceiveActivity : ComponentActivity() {
                                                 modifier = Modifier
                                                     .size(24.dp)
                                                     .clip(CircleShape)
-                                                    .background(Color.Black.copy(alpha = 0.58f)),
+                                                    .background(Color.Black.copy(alpha = 0.62f)),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Rounded.PlayArrow,
                                                     contentDescription = "视频",
                                                     tint = Color.White,
-                                                    modifier = Modifier.size(16.dp)
+                                                    modifier = Modifier.size(15.dp)
                                                 )
                                             }
                                         }
@@ -244,14 +263,15 @@ class ShareReceiveActivity : ComponentActivity() {
                                         Box(
                                             modifier = Modifier
                                                 .size(64.dp)
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .background(MaterialTheme.colorScheme.secondaryContainer),
+                                                .clip(FluentRadii.CardShape)
+                                                .background(c.subtleSurface, FluentRadii.CardShape)
+                                                .fluentCardBorder(FluentRadii.CardShape),
                                             contentAlignment = Alignment.Center
                                         ) {
                                             Text(
                                                 text = "+$overflow",
                                                 style = MaterialTheme.typography.titleSmall,
-                                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                                color = c.textPrimary
                                             )
                                         }
                                     }
@@ -259,101 +279,102 @@ class ShareReceiveActivity : ComponentActivity() {
                             }
                         } else if (payload.extractedLink != null) {
                             val link = payload.extractedLink
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                modifier = Modifier.fillMaxWidth()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(FluentRadii.CardShape)
+                                    .background(c.cardSolidSurface, FluentRadii.CardShape)
+                                    .fluentCardBorder(FluentRadii.CardShape)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                Icon(
+                                    imageVector = Icons.Rounded.Link,
+                                    contentDescription = null,
+                                    tint = c.accent,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Link,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(FluentRadii.ControlShape)
+                                                .background(c.accentSoft, FluentRadii.ControlShape)
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
                                         ) {
-                                            Surface(
-                                                shape = CircleShape,
-                                                color = MaterialTheme.colorScheme.primaryContainer
-                                            ) {
-                                                Text(
-                                                    text = link.platformLabel ?: "网页链接",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                                )
-                                            }
                                             Text(
-                                                text = link.host,
+                                                text = link.platformLabel ?: "网页链接",
                                                 style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.onSurface,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
+                                                color = c.accent
                                             )
                                         }
                                         Text(
-                                            text = link.url,
-                                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 2,
+                                            text = link.host,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = c.textPrimary,
+                                            maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
+                                    Text(
+                                        text = link.url,
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                        color = c.textSecondary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
                         } else {
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.errorContainer,
-                                modifier = Modifier.fillMaxWidth()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(FluentRadii.ControlShape)
+                                    .background(c.dangerSoft, FluentRadii.ControlShape)
+                                    .border(1.dp, c.danger.copy(alpha = 0.32f), FluentRadii.ControlShape)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.ErrorOutline,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onErrorContainer,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Text(
-                                        text = if (payload.rawText.isNotBlank()) {
-                                            "分享文案中未检测到有效网页链接（需包含 http://、https:// 或 www.）"
-                                        } else {
-                                            "未检测到可导入的媒体文件或网页链接"
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onErrorContainer
-                                    )
-                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = c.danger,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                Text(
+                                    text = if (payload.rawText.isNotBlank()) {
+                                        "分享文案中未检测到有效网页链接（需包含 http://、https:// 或 www.）"
+                                    } else {
+                                        "未检测到可导入的媒体文件或网页链接"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = c.danger
+                                )
                             }
                         }
 
                         // When a share payload contains BOTH media and a URL, allow switching cleanly
                         if (payload.hasMedia && payload.hasLink) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                ExpressivePillToggleChip(
+                                FluentFilterChip(
                                     label = "导入媒体 (${payload.mediaItems.size})",
                                     selected = importChoice == 0,
-                                    onClick = { if (!state.isIngesting) importChoice = 0 }
+                                    enabled = !state.isIngesting,
+                                    onClick = { importChoice = 0 }
                                 )
-                                ExpressivePillToggleChip(
+                                FluentFilterChip(
                                     label = "仅收藏链接",
                                     selected = importChoice == 1,
-                                    onClick = { if (!state.isIngesting) importChoice = 1 }
+                                    enabled = !state.isIngesting,
+                                    onClick = { importChoice = 1 }
                                 )
                             }
                         }
@@ -364,62 +385,62 @@ class ShareReceiveActivity : ComponentActivity() {
                                 Text(
                                     text = "正在导入并解析内容…",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary
+                                    color = c.accent
                                 )
-                                CharkleWavyProgress(progress = 0.72f)
+                                FluentProgressBar(progress = 0.72f)
                             }
                         } else {
                             when (val current = outcome) {
                                 is ShareOutcome.Success -> {
-                                    Surface(
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = MaterialTheme.colorScheme.primaryContainer,
-                                        modifier = Modifier.fillMaxWidth()
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(FluentRadii.ControlShape)
+                                            .background(c.accentSoft, FluentRadii.ControlShape)
+                                            .border(1.dp, c.accentRing, FluentRadii.ControlShape)
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.CheckCircle,
-                                                contentDescription = null,
-                                                tint = extended.positive,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                            Text(
-                                                text = current.message,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                                            )
-                                        }
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = c.success,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = current.message,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = c.textPrimary
+                                        )
                                     }
                                 }
+
                                 is ShareOutcome.Error -> {
-                                    Surface(
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = MaterialTheme.colorScheme.errorContainer,
-                                        modifier = Modifier.fillMaxWidth()
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(FluentRadii.ControlShape)
+                                            .background(c.dangerSoft, FluentRadii.ControlShape)
+                                            .border(1.dp, c.danger.copy(alpha = 0.32f), FluentRadii.ControlShape)
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.ErrorOutline,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.onErrorContainer,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                            Text(
-                                                text = current.message,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onErrorContainer
-                                            )
-                                        }
+                                        Icon(
+                                            imageVector = Icons.Rounded.ErrorOutline,
+                                            contentDescription = null,
+                                            tint = c.danger,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                        Text(
+                                            text = current.message,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = c.danger
+                                        )
                                     }
                                 }
+
                                 ShareOutcome.Idle -> Unit
                             }
                         }
@@ -428,26 +449,28 @@ class ShareReceiveActivity : ComponentActivity() {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
                                 text = "存入位置",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                style = MaterialTheme.typography.labelMedium,
+                                color = c.textSecondary
                             )
                             LazyRow(
-                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 contentPadding = PaddingValues(vertical = 2.dp)
                             ) {
                                 item {
-                                    ExpressivePillToggleChip(
+                                    FluentFilterChip(
                                         label = "收件箱",
                                         selected = selectedFolderId == null,
-                                        onClick = { if (!state.isIngesting) selectedFolderId = null }
+                                        enabled = !state.isIngesting,
+                                        onClick = { selectedFolderId = null }
                                     )
                                 }
                                 items(state.folders, key = { it.id }) { folder ->
-                                    ExpressivePillToggleChip(
+                                    FluentFilterChip(
                                         label = folder.name,
                                         selected = selectedFolderId == folder.id,
                                         swatchColor = parseHexColor(folder.colorHex),
-                                        onClick = { if (!state.isIngesting) selectedFolderId = folder.id }
+                                        enabled = !state.isIngesting,
+                                        onClick = { selectedFolderId = folder.id }
                                     )
                                 }
                             }
@@ -457,15 +480,19 @@ class ShareReceiveActivity : ComponentActivity() {
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            TextButton(
+                            FluentButton(
                                 enabled = !state.isIngesting && outcome !is ShareOutcome.Success,
                                 onClick = { closeGracefully() },
+                                variant = FluentButtonVariant.Standard,
+                                size = FluentButtonSize.Md,
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text("取消")
+                                Text("取消", style = MaterialTheme.typography.labelLarge)
                             }
-                            Button(
+                            FluentButton(
                                 enabled = !state.isIngesting && outcome !is ShareOutcome.Success && payload.canImport,
+                                variant = FluentButtonVariant.Accent,
+                                size = FluentButtonSize.Md,
                                 onClick = {
                                     outcome = ShareOutcome.Idle
                                     if (importMediaSelected) {
@@ -481,7 +508,7 @@ class ShareReceiveActivity : ComponentActivity() {
                                             }
                                         )
                                     } else {
-                                        val link = payload.extractedLink ?: return@Button
+                                        val link = payload.extractedLink ?: return@FluentButton
                                         store.ingestWebUrl(
                                             rawText = link.url,
                                             targetFolderId = selectedFolderId,
@@ -499,12 +526,13 @@ class ShareReceiveActivity : ComponentActivity() {
                                 modifier = Modifier.weight(2f)
                             ) {
                                 Text(
-                                    when {
+                                    text = when {
                                         state.isIngesting -> "正在存入…"
                                         outcome is ShareOutcome.Success -> "已存入"
                                         outcome is ShareOutcome.Error -> "重试存入"
                                         else -> "存入素材库"
-                                    }
+                                    },
+                                    style = MaterialTheme.typography.labelLarge
                                 )
                             }
                         }
@@ -603,7 +631,7 @@ class ShareReceiveActivity : ComponentActivity() {
         return if (parts.isEmpty()) {
             "已接收 ${items.size} 个媒体文件"
         } else {
-            "已接收 ${parts.joinToString(" · ")}"
+            "已接收 ${parts.joinToString("、")}"
         }
     }
 }

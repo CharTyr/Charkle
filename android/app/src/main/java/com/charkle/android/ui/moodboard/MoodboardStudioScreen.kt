@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@file:OptIn(ExperimentalMaterial3Api::class)
 
 package com.charkle.android.ui.moodboard
 
@@ -75,25 +75,15 @@ import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LoadingIndicator
-import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -149,9 +139,20 @@ import com.charkle.android.core.LabColorDto
 import com.charkle.android.core.MoodboardDocumentDto
 import com.charkle.android.core.NoteNodeDto
 import com.charkle.android.core.cocoaNowSeconds
-import com.charkle.android.designsystem.CharkleConnectedButtonGroup
-import com.charkle.android.designsystem.ConnectedActionItem
+import com.charkle.android.designsystem.FluentButton
+import com.charkle.android.designsystem.FluentButtonSize
+import com.charkle.android.designsystem.FluentButtonVariant
+import com.charkle.android.designsystem.FluentDialogShell
+import com.charkle.android.designsystem.FluentFilterChip
+import com.charkle.android.designsystem.FluentHairlineDivider
+import com.charkle.android.designsystem.FluentIconButton
+import com.charkle.android.designsystem.FluentRadii
+import com.charkle.android.designsystem.FluentSheetDragHandle
+import com.charkle.android.designsystem.FluentSpinner
+import com.charkle.android.designsystem.FluentTextField
 import com.charkle.android.designsystem.LocalCharkleExtendedColors
+import com.charkle.android.designsystem.LocalCharkleFluentColors
+import com.charkle.android.designsystem.fluentFlyoutBorder
 import com.charkle.android.designsystem.parseHexColor
 import com.charkle.android.store.CharkleAppStore
 import com.charkle.android.store.CharkleUiState
@@ -321,12 +322,9 @@ fun MoodboardStudioScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val isDark = LocalCharkleExtendedColors.current.isDark
-    val floatingSurface = if (isDark) {
-        MaterialTheme.colorScheme.surfaceContainerHigh
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerLowest
-    }
+    val fc = LocalCharkleFluentColors.current
+    val isDark = fc.isDark
+    val floatingSurface = fc.acrylicBarSurface
 
     var document by remember(boardId) { mutableStateOf<MoodboardDocumentDto?>(null) }
     var loadFailed by remember(boardId) { mutableStateOf(false) }
@@ -688,17 +686,21 @@ fun MoodboardStudioScreen(
                         Text(
                             "情绪板可能已被删除或尚未同步完成。",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = fc.textSecondary
                         )
-                        Button(onClick = { closeWithFlush() }, shape = CircleShape) {
-                            Text("返回情绪板列表")
+                        FluentButton(
+                            onClick = { closeWithFlush() },
+                            variant = FluentButtonVariant.Accent,
+                            size = FluentButtonSize.Md
+                        ) {
+                            Text("返回情绪板列表", style = MaterialTheme.typography.labelLarge)
                         }
                     }
                 } else {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        LoadingIndicator()
+                        FluentSpinner(size = 28.dp)
                         Spacer(Modifier.height(10.dp))
-                        Text("正在打开情绪板…", style = MaterialTheme.typography.bodyMedium)
+                        Text("正在打开情绪板…", style = MaterialTheme.typography.bodyMedium, color = fc.textSecondary)
                     }
                 }
             }
@@ -710,56 +712,68 @@ fun MoodboardStudioScreen(
             }
 
             Column(modifier = Modifier.fillMaxSize()) {
-                // Top Studio App Bar (Pure Zone A Neutral)
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    tonalElevation = 1.dp,
-                    modifier = Modifier.fillMaxWidth()
+                // Top Studio App Bar (Windows Fluent 2 Neutral Header)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(fc.railSurface)
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .statusBarsPadding()
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        IconButton(onClick = { closeWithFlush() }) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回情绪板列表")
-                        }
+                        FluentIconButton(
+                            icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "返回情绪板列表",
+                            onClick = { closeWithFlush() },
+                            variant = FluentButtonVariant.Subtle
+                        )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = doc.title,
                                 style = MaterialTheme.typography.titleMedium,
+                                color = fc.textPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             val modeLabel = if (doc.mode.isAutoEditorial) {
                                 when (activeStyle) {
-                                    "magazine" -> "自动排版 · 杂志主次"
-                                    "compact" -> "自动排版 · 紧凑拼贴"
-                                    else -> "自动排版 · 呼吸均衡"
+                                    "magazine" -> "自动排版 / 杂志主次"
+                                    "compact" -> "自动排版 / 紧凑拼贴"
+                                    else -> "自动排版 / 呼吸均衡"
                                 }
                             } else {
-                                "自由画布 · ${(canvasZoom * 100).roundToInt()}%"
+                                "自由画布 ${(canvasZoom * 100).roundToInt()}%"
                             }
                             Text(
-                                text = "$modeLabel · ${doc.nodes.size} 个元素",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                text = "$modeLabel / ${doc.nodes.size} 个元素",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = fc.textSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
 
                         if (isExporting) {
-                            LoadingIndicator(modifier = Modifier.size(28.dp))
+                            FluentSpinner(size = 20.dp, strokeWidth = 2.dp)
                         }
 
                         Box {
-                            IconButton(onClick = { showTopMenu = true }) {
-                                Icon(Icons.Rounded.MoreVert, contentDescription = "画布与导出菜单")
-                            }
-                            DropdownMenu(expanded = showTopMenu, onDismissRequest = { showTopMenu = false }) {
+                            FluentIconButton(
+                                icon = Icons.Rounded.MoreVert,
+                                contentDescription = "画布与导出菜单",
+                                onClick = { showTopMenu = true },
+                                variant = FluentButtonVariant.Standard
+                            )
+                            DropdownMenu(
+                                expanded = showTopMenu,
+                                onDismissRequest = { showTopMenu = false },
+                                containerColor = fc.elevatedSurface
+                            ) {
                                 DropdownMenuItem(
                                     text = { Text(if (!doc.mode.isAutoEditorial) "自由画布  ✓" else "切换为自由画布") },
                                     leadingIcon = { Icon(Icons.Rounded.OpenInFull, null) },
@@ -775,7 +789,7 @@ fun MoodboardStudioScreen(
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text(if (activeStyle == "balanced") "自动排版 · 呼吸均衡  ✓" else "自动排版 · 呼吸均衡") },
+                                    text = { Text(if (activeStyle == "balanced") "自动排版 - 呼吸均衡  ✓" else "自动排版 - 呼吸均衡") },
                                     leadingIcon = { Icon(Icons.Rounded.AutoAwesomeMosaic, null) },
                                     onClick = {
                                         showTopMenu = false
@@ -785,7 +799,7 @@ fun MoodboardStudioScreen(
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text(if (activeStyle == "magazine") "自动排版 · 杂志主次  ✓" else "自动排版 · 杂志主次") },
+                                    text = { Text(if (activeStyle == "magazine") "自动排版 - 杂志主次  ✓" else "自动排版 - 杂志主次") },
                                     leadingIcon = { Icon(Icons.Rounded.DashboardCustomize, null) },
                                     onClick = {
                                         showTopMenu = false
@@ -795,7 +809,7 @@ fun MoodboardStudioScreen(
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text(if (activeStyle == "compact") "自动排版 · 紧凑拼贴  ✓" else "自动排版 · 紧凑拼贴") },
+                                    text = { Text(if (activeStyle == "compact") "自动排版 - 紧凑拼贴  ✓" else "自动排版 - 紧凑拼贴") },
                                     leadingIcon = { Icon(Icons.Rounded.AutoAwesomeMosaic, null) },
                                     onClick = {
                                         showTopMenu = false
@@ -878,15 +892,15 @@ fun MoodboardStudioScreen(
                             }
                         }
                     }
+                    FluentHairlineDivider()
                 }
 
-                // Top Extracted Palette Ribbon
+                // Top Extracted Palette Ribbon (4dp crisp Fluent swatches)
                 if (doc.extractedPalette.isNotEmpty()) {
-                    val cookieShape = MaterialShapes.Cookie6Sided.toShape()
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.background)
+                            .background(fc.canvasSurface)
                             .horizontalScroll(rememberScrollState())
                             .padding(horizontal = 14.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -895,43 +909,41 @@ fun MoodboardStudioScreen(
                         Text(
                             text = "主色板",
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = fc.textSecondary
                         )
                         doc.extractedPalette.take(8).forEach { swatch ->
-                            Surface(
-                                shape = CircleShape,
-                                color = floatingSurface,
+                            Row(
                                 modifier = Modifier
-                                    .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
-                                    .clip(CircleShape)
+                                    .clip(FluentRadii.ControlShape)
+                                    .background(fc.controlFill, FluentRadii.ControlShape)
+                                    .border(1.dp, fc.strokeControl, FluentRadii.ControlShape)
                                     .clickable {
                                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                         cm.setPrimaryClip(ClipData.newPlainText("Charkle Color", swatch.hex))
                                         store.showToast("已复制色值 ${swatch.hex}")
                                     }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    parseHexColor(swatch.hex)?.let { c ->
-                                        Box(
-                                            Modifier
-                                                .size(14.dp)
-                                                .clip(cookieShape)
-                                                .background(c)
-                                                .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, cookieShape)
-                                        )
-                                    }
-                                    Text(
-                                        text = swatch.hex,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+                                parseHexColor(swatch.hex)?.let { col ->
+                                    Box(
+                                        Modifier
+                                            .size(12.dp)
+                                            .clip(FluentRadii.ControlShape)
+                                            .background(col)
+                                            .border(0.5.dp, fc.strokeCard, FluentRadii.ControlShape)
                                     )
                                 }
+                                Text(
+                                    text = swatch.hex,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                                    color = fc.textPrimary
+                                )
                             }
                         }
                     }
+                    FluentHairlineDivider()
                 }
 
                 // Main Studio Stage (Auto Editorial OR Freeform Interactive Canvas)
@@ -1155,20 +1167,25 @@ fun MoodboardStudioScreen(
                             .padding(top = 10.dp, start = 16.dp, end = 16.dp)
                     ) {
                         Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                            shadowElevation = 6.dp
+                            shape = FluentRadii.OverlayShape,
+                            color = fc.acrylicBarSurface,
+                            contentColor = fc.textPrimary,
+                            shadowElevation = 8.dp,
+                            modifier = Modifier.fluentFlyoutBorder(FluentRadii.OverlayShape)
                         ) {
                             Row(
-                                modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Text("点击另一个元素以创建或断开连线", style = MaterialTheme.typography.labelMedium)
-                                TextButton(onClick = { connectingFromNodeId = null }) {
-                                    Text("取消")
+                                Icon(Icons.Rounded.Link, contentDescription = null, tint = fc.accent, modifier = Modifier.size(16.dp))
+                                Text("点击另一个元素以创建或断开连线", style = MaterialTheme.typography.labelMedium, color = fc.textPrimary)
+                                FluentButton(
+                                    onClick = { connectingFromNodeId = null },
+                                    variant = FluentButtonVariant.Standard,
+                                    size = FluentButtonSize.Xs
+                                ) {
+                                    Text("取消", style = MaterialTheme.typography.labelMedium)
                                 }
                             }
                         }
@@ -1343,15 +1360,15 @@ fun MoodboardStudioScreen(
                             exit = fadeOut() + slideOutVertically { it / 2 }
                         ) {
                             Surface(
-                                shape = CircleShape,
+                                shape = FluentRadii.OverlayShape,
                                 color = floatingSurface,
                                 shadowElevation = 8.dp,
-                                modifier = Modifier.border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
+                                modifier = Modifier.fluentFlyoutBorder(FluentRadii.OverlayShape)
                             ) {
                                 Row(
                                     modifier = Modifier
                                         .horizontalScroll(rememberScrollState())
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
@@ -1360,20 +1377,23 @@ fun MoodboardStudioScreen(
                                         val active = activeInkHex.equals(hex, ignoreCase = true)
                                         Box(
                                             modifier = Modifier
-                                                .size(if (active) 28.dp else 22.dp)
-                                                .clip(CircleShape)
+                                                .size(if (active) 24.dp else 20.dp)
+                                                .clip(FluentRadii.ControlShape)
                                                 .background(color)
                                                 .border(
-                                                    width = if (active) 2.5.dp else 1.dp,
-                                                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.55f),
-                                                    shape = CircleShape
+                                                    width = if (active) 2.dp else 1.dp,
+                                                    color = if (active) fc.accent else fc.strokeControl,
+                                                    shape = FluentRadii.ControlShape
                                                 )
                                                 .clickable { activeInkHex = hex }
                                         )
                                     }
-                                    IconButton(
+                                    FluentIconButton(
+                                        icon = Icons.AutoMirrored.Rounded.Undo,
+                                        contentDescription = "撤销笔迹",
+                                        enabled = doc.inkStrokes.isNotEmpty(),
                                         onClick = {
-                                            val cur = document ?: return@IconButton
+                                            val cur = document ?: return@FluentIconButton
                                             if (cur.inkStrokes.isNotEmpty()) {
                                                 persistDocument(
                                                     cur.copy(
@@ -1384,29 +1404,29 @@ fun MoodboardStudioScreen(
                                                 )
                                             }
                                         },
-                                        enabled = doc.inkStrokes.isNotEmpty(),
-                                        modifier = Modifier.size(32.dp)
-                                    ) {
-                                        Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "撤销笔迹", modifier = Modifier.size(18.dp))
-                                    }
-                                    TextButton(
+                                        buttonSize = 30.dp,
+                                        iconSize = 17.dp
+                                    )
+                                    FluentButton(
                                         onClick = {
                                             isDrawingInk = false
                                             activeStrokePoints = emptyList()
-                                        }
+                                        },
+                                        variant = FluentButtonVariant.Accent,
+                                        size = FluentButtonSize.Xs
                                     ) {
-                                        Text("完成")
+                                        Text("完成", style = MaterialTheme.typography.labelMedium)
                                     }
                                 }
                             }
                         }
 
-                        // Primary Bottom Studio Dock
+                        // Primary Bottom Studio Dock (Fluent 2 Acrylic 8dp Bar)
                         Surface(
-                            shape = CircleShape,
+                            shape = FluentRadii.OverlayShape,
                             color = floatingSurface,
                             shadowElevation = 10.dp,
-                            modifier = Modifier.border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
+                            modifier = Modifier.fluentFlyoutBorder(FluentRadii.OverlayShape)
                         ) {
                             Row(
                                 modifier = Modifier
@@ -1486,7 +1506,10 @@ fun MoodboardStudioScreen(
         }
         ModalBottomSheet(
             onDismissRequest = { showAssetPicker = false },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+            shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
+            containerColor = fc.railSurface,
+            scrimColor = fc.smokeScrim,
+            dragHandle = { FluentSheetDragHandle() }
         ) {
             MoodboardAssetPickerSheet(
                 assets = pickerAssets,
@@ -1555,57 +1578,28 @@ fun MoodboardStudioScreen(
     // Create / Edit Sticky Note Dialog
     if (showNoteDialog) {
         val styles = listOf("paper" to "纸白", "ink" to "墨黑", "warm" to "暖米", "sage" to "鼠尾草", "slate" to "石板蓝")
-        AlertDialog(
+        FluentDialogShell(
+            title = if (editingNoteNodeId == null) "新增便签" else "编辑便签",
             onDismissRequest = { showNoteDialog = false },
-            title = { Text(if (editingNoteNodeId == null) "新增便签" else "编辑便签") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = noteTitleDraft,
-                        onValueChange = { noteTitleDraft = it },
-                        label = { Text("标题（可选）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = noteTextDraft,
-                        onValueChange = { noteTextDraft = it },
-                        label = { Text("灵感批注或文字") },
-                        minLines = 3,
-                        maxLines = 6,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        styles.forEach { (id, label) ->
-                            val swatch = resolveNotePalette(id, isDark).previewSwatch
-                            FilterChip(
-                                selected = noteStyleDraft == id,
-                                onClick = { noteStyleDraft = id },
-                                leadingIcon = {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(12.dp)
-                                            .clip(CircleShape)
-                                            .background(swatch)
-                                            .border(0.75.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f), CircleShape)
-                                    )
-                                },
-                                label = { Text(label) }
-                            )
-                        }
-                    }
+            dismissButton = {
+                FluentButton(
+                    onClick = { showNoteDialog = false },
+                    variant = FluentButtonVariant.Standard,
+                    size = FluentButtonSize.Sm
+                ) {
+                    Text("取消", style = MaterialTheme.typography.labelLarge)
                 }
             },
             confirmButton = {
-                Button(
+                FluentButton(
+                    variant = FluentButtonVariant.Accent,
+                    size = FluentButtonSize.Sm,
+                    enabled = noteTitleDraft.isNotBlank() || noteTextDraft.isNotBlank(),
                     onClick = {
-                        val cur = document ?: return@Button
+                        val cur = document ?: return@FluentButton
                         val cleanTitle = noteTitleDraft.trim().takeIf { it.isNotEmpty() }
                         val cleanText = noteTextDraft.trim()
-                        if (cleanTitle == null && cleanText.isEmpty()) return@Button
+                        if (cleanTitle == null && cleanText.isEmpty()) return@FluentButton
                         val now = cocoaNowSeconds()
 
                         val editId = editingNoteNodeId
@@ -1653,14 +1647,42 @@ fun MoodboardStudioScreen(
                         }
                         persistDocument(cur.copy(nodes = nextNodes, updatedAt = now), immediate = true)
                         showNoteDialog = false
-                    },
-                    enabled = noteTitleDraft.isNotBlank() || noteTextDraft.isNotBlank()
-                ) { Text("保存") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showNoteDialog = false }) { Text("取消") }
+                    }
+                ) {
+                    Text("保存", style = MaterialTheme.typography.labelLarge)
+                }
             }
-        )
+        ) {
+            FluentTextField(
+                value = noteTitleDraft,
+                onValueChange = { noteTitleDraft = it },
+                label = "标题（可选）",
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            FluentTextField(
+                value = noteTextDraft,
+                onValueChange = { noteTextDraft = it },
+                label = "灵感批注或文字",
+                singleLine = false,
+                maxLines = 6,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                styles.forEach { (id, label) ->
+                    val swatch = resolveNotePalette(id, isDark).previewSwatch
+                    FluentFilterChip(
+                        label = label,
+                        selected = noteStyleDraft == id,
+                        swatchColor = swatch,
+                        onClick = { noteStyleDraft = id }
+                    )
+                }
+            }
+        }
     }
 
     // Create / Edit Group Frame Dialog
@@ -1673,44 +1695,24 @@ fun MoodboardStudioScreen(
             "terracotta" to "陶土",
             "ocean" to "海蓝"
         )
-        AlertDialog(
+        FluentDialogShell(
+            title = if (editingGroupNodeId == null) "新增分组框" else "编辑分组框",
             onDismissRequest = { showGroupDialog = false },
-            title = { Text(if (editingGroupNodeId == null) "新增分组框" else "编辑分组框") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = groupTitleDraft,
-                        onValueChange = { groupTitleDraft = it },
-                        label = { Text("分组标题（如：色彩方向 / 构图参考）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        tints.forEach { (id, label) ->
-                            FilterChip(
-                                selected = groupTintDraft == id,
-                                onClick = { groupTintDraft = id },
-                                leadingIcon = {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(12.dp)
-                                            .clip(CircleShape)
-                                            .background(resolveGroupTintColor(id))
-                                    )
-                                },
-                                label = { Text(label) }
-                            )
-                        }
-                    }
+            dismissButton = {
+                FluentButton(
+                    onClick = { showGroupDialog = false },
+                    variant = FluentButtonVariant.Standard,
+                    size = FluentButtonSize.Sm
+                ) {
+                    Text("取消", style = MaterialTheme.typography.labelLarge)
                 }
             },
             confirmButton = {
-                Button(
+                FluentButton(
+                    variant = FluentButtonVariant.Accent,
+                    size = FluentButtonSize.Sm,
                     onClick = {
-                        val cur = document ?: return@Button
+                        val cur = document ?: return@FluentButton
                         val now = cocoaNowSeconds()
                         val cleanTitle = groupTitleDraft.trim().ifEmpty { "新建分组" }
                         val editId = editingGroupNodeId
@@ -1753,12 +1755,32 @@ fun MoodboardStudioScreen(
                         )
                         showGroupDialog = false
                     }
-                ) { Text(if (editingGroupNodeId == null) "添加" else "保存") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showGroupDialog = false }) { Text("取消") }
+                ) {
+                    Text(if (editingGroupNodeId == null) "添加" else "保存", style = MaterialTheme.typography.labelLarge)
+                }
             }
-        )
+        ) {
+            FluentTextField(
+                value = groupTitleDraft,
+                onValueChange = { groupTitleDraft = it },
+                label = "分组标题（如：色彩方向 / 构图参考）",
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                tints.forEach { (id, label) ->
+                    FluentFilterChip(
+                        label = label,
+                        selected = groupTintDraft == id,
+                        swatchColor = resolveGroupTintColor(id),
+                        onClick = { groupTintDraft = id }
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -2599,6 +2621,14 @@ private fun MoodboardNodeCard(
     }
 }
 
+private data class StudioNodeAction(
+    val icon: ImageVector,
+    val contentDescription: String,
+    val active: Boolean = false,
+    val destructive: Boolean = false,
+    val onClick: () -> Unit
+)
+
 @Composable
 private fun SelectedNodeFloatingPill(
     node: BoardNodeDto,
@@ -2616,51 +2646,81 @@ private fun SelectedNodeFloatingPill(
     onBringToFront: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val c = LocalCharkleFluentColors.current
     val actions = buildList {
         if (node.kind.assetRef != null) {
-            add(ConnectedActionItem(Icons.Rounded.Visibility, "预览原图", onClick = onOpenAsset))
-            add(ConnectedActionItem(Icons.Rounded.MyLocation, "在素材库中定位", onClick = onRevealInLibrary))
+            add(StudioNodeAction(Icons.Rounded.Visibility, "预览原图", onClick = onOpenAsset))
+            add(StudioNodeAction(Icons.Rounded.MyLocation, "在素材库中定位", onClick = onRevealInLibrary))
             if (!node.isLocked) {
-                add(ConnectedActionItem(Icons.AutoMirrored.Rounded.RotateRight, "旋转 15°", onClick = onRotate))
-                add(ConnectedActionItem(Icons.Rounded.Flip, "水平翻转", onClick = onFlipH))
+                add(StudioNodeAction(Icons.AutoMirrored.Rounded.RotateRight, "旋转 15°", onClick = onRotate))
+                add(StudioNodeAction(Icons.Rounded.Flip, "水平翻转", onClick = onFlipH))
             }
         } else if (node.kind.note != null) {
             if (!node.isLocked) {
-                add(ConnectedActionItem(Icons.Rounded.Edit, "编辑便签", onClick = onEditNote))
+                add(StudioNodeAction(Icons.Rounded.Edit, "编辑便签", onClick = onEditNote))
                 if (isFreeform) {
-                    add(ConnectedActionItem(Icons.AutoMirrored.Rounded.RotateRight, "旋转 15°", onClick = onRotate))
+                    add(StudioNodeAction(Icons.AutoMirrored.Rounded.RotateRight, "旋转 15°", onClick = onRotate))
                 }
             }
         } else if (node.kind.groupFrame != null) {
             if (!node.isLocked) {
-                add(ConnectedActionItem(Icons.Rounded.Edit, "编辑分组", onClick = onEditGroup))
+                add(StudioNodeAction(Icons.Rounded.Edit, "编辑分组", onClick = onEditGroup))
             }
         }
         if (isFreeform) {
-            add(ConnectedActionItem(Icons.Rounded.Link, "连接其他元素", onClick = onStartConnect))
+            add(StudioNodeAction(Icons.Rounded.Link, "连接其他元素", onClick = onStartConnect))
             if (hasConnectors) {
-                add(ConnectedActionItem(Icons.Rounded.LinkOff, "断开全部连线", onClick = onClearConnectors))
+                add(StudioNodeAction(Icons.Rounded.LinkOff, "断开全部连线", onClick = onClearConnectors))
             }
-            add(ConnectedActionItem(Icons.Rounded.FlipToFront, "置顶层级", onClick = onBringToFront))
+            add(StudioNodeAction(Icons.Rounded.FlipToFront, "置顶层级", onClick = onBringToFront))
         }
         add(
-            ConnectedActionItem(
+            StudioNodeAction(
                 icon = if (node.isLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
                 contentDescription = if (node.isLocked) "解锁元素" else "锁定元素",
-                checked = node.isLocked,
+                active = node.isLocked,
                 onClick = onToggleLock
             )
         )
         if (!node.isLocked) {
-            add(ConnectedActionItem(Icons.Rounded.DeleteOutline, "从画布移除", onClick = onDelete))
+            add(StudioNodeAction(Icons.Rounded.DeleteOutline, "从画布移除", destructive = true, onClick = onDelete))
         }
     }
 
-    Box(modifier = Modifier.horizontalScroll(rememberScrollState())) {
-        CharkleConnectedButtonGroup(
-            items = actions,
-            height = 42.dp
-        )
+    Surface(
+        shape = FluentRadii.OverlayShape,
+        color = c.acrylicBarSurface,
+        shadowElevation = 8.dp,
+        modifier = Modifier.fluentFlyoutBorder(FluentRadii.OverlayShape)
+    ) {
+        Row(
+            modifier = Modifier
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 6.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            actions.forEach { act ->
+                if (act.destructive) {
+                    FluentButton(
+                        onClick = act.onClick,
+                        variant = FluentButtonVariant.Danger,
+                        size = FluentButtonSize.Icon
+                    ) {
+                        Icon(act.icon, contentDescription = act.contentDescription, modifier = Modifier.size(17.dp))
+                    }
+                } else {
+                    FluentIconButton(
+                        icon = act.icon,
+                        contentDescription = act.contentDescription,
+                        active = act.active,
+                        onClick = act.onClick,
+                        iconSize = 18.dp,
+                        buttonSize = 34.dp
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -2671,24 +2731,25 @@ private fun StudioDockButton(
     active: Boolean,
     onClick: () -> Unit
 ) {
-    val bg = if (active) MaterialTheme.colorScheme.primary else Color.Transparent
-    val fg = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
-    Surface(
-        shape = CircleShape,
-        color = bg,
-        contentColor = fg,
+    val c = LocalCharkleFluentColors.current
+    val bg = if (active) c.accent else Color.Transparent
+    val fg = if (active) c.accentText else c.textPrimary
+    Row(
         modifier = Modifier
-            .clip(CircleShape)
+            .clip(FluentRadii.ControlShape)
+            .background(bg, FluentRadii.ControlShape)
             .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Icon(icon, contentDescription = label, modifier = Modifier.size(18.dp))
-            Text(label, style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp), maxLines = 1)
-        }
+        Icon(icon, contentDescription = label, tint = fg, modifier = Modifier.size(17.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
+            color = fg,
+            maxLines = 1
+        )
     }
 }
 
@@ -2701,6 +2762,7 @@ private fun MoodboardAssetPickerSheet(
     store: CharkleAppStore,
     onConfirm: (List<AssetDto>) -> Unit
 ) {
+    val c = LocalCharkleFluentColors.current
     var selectedIds by remember { mutableStateOf(emptySet<String>()) }
     var searchQuery by remember { mutableStateOf("") }
 
@@ -2726,31 +2788,41 @@ private fun MoodboardAssetPickerSheet(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text("选择素材加入情绪板", style = MaterialTheme.typography.titleLarge)
-            Button(
+            Text(
+                text = "选择素材加入情绪板",
+                style = MaterialTheme.typography.titleMedium,
+                color = c.textPrimary
+            )
+            FluentButton(
                 onClick = { onConfirm(assets.filter { it.id in selectedIds }) },
                 enabled = selectedIds.isNotEmpty(),
-                shape = CircleShape
+                variant = FluentButtonVariant.Accent,
+                size = FluentButtonSize.Sm
             ) {
-                Text("添加 (${selectedIds.size})")
+                Text("添加 (${selectedIds.size})", style = MaterialTheme.typography.labelLarge)
             }
         }
 
         if (assets.size > 6) {
-            OutlinedTextField(
+            FluentTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("搜索素材标题或标签…") },
-                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                trailingIcon = if (searchQuery.isNotEmpty()) {
+                placeholder = "搜索素材标题或标签…",
+                singleLine = true,
+                leadingContent = {
+                    Icon(Icons.Rounded.Search, contentDescription = null, tint = c.textSecondary, modifier = Modifier.size(16.dp))
+                },
+                trailingContent = if (searchQuery.isNotEmpty()) {
                     {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(Icons.Rounded.Close, contentDescription = "清空搜索", modifier = Modifier.size(18.dp))
-                        }
+                        FluentIconButton(
+                            icon = Icons.Rounded.Close,
+                            contentDescription = "清空搜索",
+                            onClick = { searchQuery = "" },
+                            iconSize = 14.dp,
+                            buttonSize = 24.dp
+                        )
                     }
                 } else null,
-                singleLine = true,
-                shape = CircleShape,
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -2758,7 +2830,7 @@ private fun MoodboardAssetPickerSheet(
         when {
             isLoading && assets.isEmpty() -> {
                 Box(Modifier.fillMaxWidth().height(260.dp), contentAlignment = Alignment.Center) {
-                    LoadingIndicator()
+                    FluentSpinner(size = 26.dp)
                 }
             }
             filteredAssets.isEmpty() -> {
@@ -2766,7 +2838,7 @@ private fun MoodboardAssetPickerSheet(
                     Text(
                         text = if (assets.isEmpty()) "素材库暂无可添加素材，请先采集灵感。" else "没有匹配的素材",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = c.textSecondary
                     )
                 }
             }
@@ -2796,12 +2868,12 @@ private fun MoodboardAssetPickerSheet(
                         Box(
                             modifier = Modifier
                                 .aspectRatio(1f)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(MaterialTheme.colorScheme.surfaceContainer)
+                                .clip(FluentRadii.CardShape)
+                                .background(c.subtleSurface, FluentRadii.CardShape)
                                 .border(
-                                    width = if (picked) 2.5.dp else 0.5.dp,
-                                    color = if (picked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                                    shape = RoundedCornerShape(14.dp)
+                                    width = if (picked) 2.dp else 1.dp,
+                                    color = if (picked) c.accent else c.strokeCard,
+                                    shape = FluentRadii.CardShape
                                 )
                                 .clickable {
                                     selectedIds = if (picked) selectedIds - asset.id else selectedIds + asset.id
@@ -2816,30 +2888,35 @@ private fun MoodboardAssetPickerSheet(
                                 )
                             }
                             if (alreadyOnBoard && !picked) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = Color.Black.copy(alpha = 0.62f),
-                                    modifier = Modifier.align(Alignment.TopStart).padding(6.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(6.dp)
+                                        .clip(FluentRadii.ControlShape)
+                                        .background(Color.Black.copy(alpha = 0.65f), FluentRadii.ControlShape)
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
                                 ) {
                                     Text(
                                         text = "已在板内",
                                         color = Color.White,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        style = MaterialTheme.typography.labelMedium
                                     )
                                 }
                             }
                             if (picked) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(6.dp)
+                                        .clip(FluentRadii.ControlShape)
+                                        .background(c.accent, FluentRadii.ControlShape)
+                                        .padding(3.dp)
                                 ) {
                                     Icon(
                                         Icons.Rounded.Check,
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onPrimary,
-                                        modifier = Modifier.padding(4.dp).size(14.dp)
+                                        tint = c.accentText,
+                                        modifier = Modifier.size(14.dp)
                                     )
                                 }
                             }

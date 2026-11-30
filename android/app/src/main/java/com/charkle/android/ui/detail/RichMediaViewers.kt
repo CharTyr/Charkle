@@ -22,8 +22,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
@@ -33,7 +31,6 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay10
-import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -69,8 +66,14 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import coil3.compose.AsyncImage
 import com.charkle.android.core.AssetDto
-import com.charkle.android.designsystem.CharkleExpressiveLoader
-import com.charkle.android.designsystem.CharkleWavyProgress
+import com.charkle.android.designsystem.FluentButton
+import com.charkle.android.designsystem.FluentButtonSize
+import com.charkle.android.designsystem.FluentButtonVariant
+import com.charkle.android.designsystem.FluentProgressBar
+import com.charkle.android.designsystem.FluentRadii
+import com.charkle.android.designsystem.FluentSpinner
+import com.charkle.android.designsystem.LocalCharkleFluentColors
+import com.charkle.android.designsystem.fluentCardBorder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -83,9 +86,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Native Media3 ExoPlayer video stage for Quick Look.
- * Respects HorizontalPager active page state and Android Activity lifecycle so off-screen
- * or backgrounded videos always pause and release cleanly without leaking codecs.
+ * Native Media3 ExoPlayer video stage with Fluent 8dp framing and strict lifecycle management.
  */
 @Composable
 fun VideoPlayerStage(
@@ -119,18 +120,12 @@ fun VideoPlayerStage(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
-                    if (player.isPlaying || player.playWhenReady) {
-                        resumeOnForeground = true
-                    }
+                    if (player.isPlaying || player.playWhenReady) resumeOnForeground = true
                     player.pause()
                 }
-                Lifecycle.Event.ON_STOP -> {
-                    player.pause()
-                }
+                Lifecycle.Event.ON_STOP -> player.pause()
                 Lifecycle.Event.ON_RESUME -> {
-                    if (resumeOnForeground && latestIsActivePage) {
-                        player.play()
-                    }
+                    if (resumeOnForeground && latestIsActivePage) player.play()
                     resumeOnForeground = false
                 }
                 else -> Unit
@@ -151,23 +146,17 @@ fun VideoPlayerStage(
             }
         },
         update = { view ->
-            if (view.player !== player) {
-                view.player = player
-            }
+            if (view.player !== player) view.player = player
         },
-        onRelease = { view ->
-            view.player = null
-        },
+        onRelease = { view -> view.player = null },
         modifier = modifier
             .fillMaxSize()
-            .clip(RoundedCornerShape(24.dp))
+            .clip(FluentRadii.CardShape)
     )
 }
 
 /**
- * Material 3 Expressive Audio Player featuring `LinearWavyProgressIndicator` +
- * iconic pill/squircle transport controls matching our M3 Expressive design direction.
- * Pauses cleanly on pager page switch and Activity backgrounding; polls position only while playing.
+ * Windows Fluent 2 Audio Player stage with crisp linear progress track & Fluent transport buttons.
  */
 @Composable
 fun AudioWavyPlayerStage(
@@ -176,6 +165,7 @@ fun AudioWavyPlayerStage(
     isActivePage: Boolean = true,
     modifier: Modifier = Modifier
 ) {
+    val c = LocalCharkleFluentColors.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -193,9 +183,7 @@ fun AudioWavyPlayerStage(
     }
 
     LaunchedEffect(player, isActivePage) {
-        if (!isActivePage && player.isPlaying) {
-            player.pause()
-        }
+        if (!isActivePage && player.isPlaying) player.pause()
     }
 
     DisposableEffect(lifecycleOwner, player) {
@@ -241,38 +229,43 @@ fun AudioWavyPlayerStage(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp),
+            .padding(horizontal = 24.dp)
+            .clip(FluentRadii.CardShape)
+            .background(c.elevatedSurface, FluentRadii.CardShape)
+            .fluentCardBorder(FluentRadii.CardShape)
+            .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(22.dp)
+        verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
-        Surface(
-            shape = RoundedCornerShape(32.dp),
-            color = MaterialTheme.colorScheme.primaryContainer,
-            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-            modifier = Modifier.size(164.dp)
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(112.dp)
+                .clip(FluentRadii.CardShape)
+                .background(c.accentSoft, FluentRadii.CardShape)
         ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = Icons.Rounded.GraphicEq,
-                    contentDescription = null,
-                    modifier = Modifier.size(72.dp)
-                )
-            }
+            Icon(
+                imageVector = Icons.Rounded.GraphicEq,
+                contentDescription = null,
+                tint = c.accent,
+                modifier = Modifier.size(52.dp)
+            )
         }
 
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 text = asset.title,
-                style = MaterialTheme.typography.headlineSmall,
-                color = MaterialTheme.colorScheme.onSurface,
+                style = MaterialTheme.typography.titleMedium,
+                color = c.textPrimary,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center
             )
+            Spacer(Modifier.height(2.dp))
             Text(
                 text = asset.fileName,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = c.textSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -282,11 +275,7 @@ fun AudioWavyPlayerStage(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            CharkleWavyProgress(
-                progress = progress,
-                color = MaterialTheme.colorScheme.primary,
-                trackColor = MaterialTheme.colorScheme.primaryContainer
-            )
+            FluentProgressBar(progress = progress)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -294,12 +283,12 @@ fun AudioWavyPlayerStage(
                 Text(
                     formatTimeMs(positionMs),
                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = c.textSecondary
                 )
                 Text(
                     formatTimeMs(durationMs),
                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = c.textSecondary
                 )
             }
         }
@@ -308,72 +297,53 @@ fun AudioWavyPlayerStage(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Surface(
+            FluentButton(
                 onClick = {
                     val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
                     player.seekTo(target)
                     positionMs = target
                 },
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.size(58.dp)
+                variant = FluentButtonVariant.Standard,
+                size = FluentButtonSize.Md
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(Icons.Rounded.Replay10, contentDescription = "后退10秒")
-                }
+                Icon(Icons.Rounded.Replay10, contentDescription = "后退10秒", modifier = Modifier.size(18.dp))
             }
-            Surface(
+            FluentButton(
                 onClick = {
                     if (player.isPlaying) {
                         player.pause()
                     } else {
-                        if (player.playbackState == Player.STATE_ENDED) {
-                            player.seekTo(0L)
-                        }
+                        if (player.playbackState == Player.STATE_ENDED) player.seekTo(0L)
                         player.play()
                     }
                 },
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-                modifier = Modifier
-                    .width(96.dp)
-                    .height(64.dp)
+                variant = FluentButtonVariant.Accent,
+                size = FluentButtonSize.Md,
+                modifier = Modifier.width(104.dp)
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = if (isPlaying) "暂停" else "播放",
-                        modifier = Modifier.size(32.dp)
-                    )
-                }
+                Icon(
+                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = if (isPlaying) "暂停" else "播放",
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(if (isPlaying) "暂停" else "播放", style = MaterialTheme.typography.labelLarge)
             }
-            Surface(
+            FluentButton(
                 onClick = {
                     val maxPos = if (durationMs > 0L) durationMs else Long.MAX_VALUE
                     val target = (player.currentPosition + 10_000L).coerceAtMost(maxPos)
                     player.seekTo(target)
                     positionMs = target
                 },
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.size(58.dp)
+                variant = FluentButtonVariant.Standard,
+                size = FluentButtonSize.Md
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(Icons.Rounded.Forward10, contentDescription = "前进10秒")
-                }
+                Icon(Icons.Rounded.Forward10, contentDescription = "前进10秒", modifier = Modifier.size(18.dp))
             }
         }
     }
 }
 
-/**
- * Thread-safe, OOM-protected on-demand PDF renderer backed by a memory-bounded LruCache.
- * Decodes only visible pages on [Dispatchers.IO], caps per-page bitmap size, and closes
- * native [PdfRenderer] + [ParcelFileDescriptor] deterministically under a [Mutex].
- */
 private class PdfDocumentSession(
     private val pfd: ParcelFileDescriptor,
     private val renderer: PdfRenderer
@@ -384,7 +354,6 @@ private class PdfDocumentSession(
     @Volatile
     private var closed = false
 
-    // Bound in-memory decoded pages to ~24 MB total to eliminate OOM on long PDFs.
     private val bitmapCache = object : LruCache<Int, Bitmap>(24 * 1024) {
         override fun sizeOf(key: Int, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
     }
@@ -408,8 +377,7 @@ private class PdfDocumentSession(
                 renderer.openPage(pageIndex).use { page ->
                     val rawW = page.width.coerceAtLeast(1).toFloat()
                     val rawH = page.height.coerceAtLeast(1).toFloat()
-                    val scale = min(MAX_PAGE_WIDTH_PX / rawW, MAX_PAGE_HEIGHT_PX / rawH)
-                        .coerceAtMost(3f)
+                    val scale = min(MAX_PAGE_WIDTH_PX / rawW, MAX_PAGE_HEIGHT_PX / rawH).coerceAtMost(3f)
                     val targetW = (rawW * scale).roundToInt().coerceIn(1, MAX_PAGE_WIDTH_PX)
                     val targetH = (rawH * scale).roundToInt().coerceIn(1, MAX_PAGE_HEIGHT_PX)
 
@@ -441,10 +409,7 @@ private class PdfDocumentSession(
 
     fun closeAsyncSafe() {
         closed = true
-        synchronized(bitmapCache) {
-            bitmapCache.evictAll()
-        }
-        // Try immediate close if uncontended; otherwise schedule background close once render finishes.
+        synchronized(bitmapCache) { bitmapCache.evictAll() }
         if (mutex.tryLock()) {
             try {
                 runCatching { renderer.close() }
@@ -484,23 +449,18 @@ private class PdfDocumentSession(
     }
 }
 
-/**
- * Native Android PdfRenderer viewer for multi-page PDF documents with lazy background rendering
- * and memory-bounded page caching.
- */
 @Composable
 fun PdfDocumentStage(
     file: File,
     modifier: Modifier = Modifier
 ) {
+    val c = LocalCharkleFluentColors.current
     var session by remember(file.absolutePath) { mutableStateOf<PdfDocumentSession?>(null) }
     var loadFailed by remember(file.absolutePath) { mutableStateOf(false) }
 
     LaunchedEffect(file.absolutePath) {
         loadFailed = false
-        val opened = withContext(Dispatchers.IO) {
-            PdfDocumentSession.open(file)
-        }
+        val opened = withContext(Dispatchers.IO) { PdfDocumentSession.open(file) }
         if (opened == null || opened.pageCount <= 0) {
             opened?.closeAsyncSafe()
             loadFailed = true
@@ -511,9 +471,7 @@ fun PdfDocumentStage(
 
     DisposableEffect(session) {
         val current = session
-        onDispose {
-            current?.closeAsyncSafe()
-        }
+        onDispose { current?.closeAsyncSafe() }
     }
 
     val activeSession = session
@@ -529,32 +487,24 @@ fun PdfDocumentStage(
                 Icon(
                     imageVector = Icons.Rounded.ErrorOutline,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(36.dp)
+                    tint = c.textSecondary,
+                    modifier = Modifier.size(32.dp)
                 )
                 Spacer(Modifier.height(10.dp))
-                Text(
-                    text = "无法预览此 PDF 文档",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = "文件可能已损坏或受密码保护。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Text("无法预览此 PDF 文档", style = MaterialTheme.typography.titleSmall, color = c.textPrimary)
+                Text("文件可能已损坏或受密码保护。", style = MaterialTheme.typography.bodySmall, color = c.textSecondary)
             }
         }
         activeSession == null -> {
             Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CharkleExpressiveLoader()
+                FluentSpinner(size = 28.dp)
             }
         }
         else -> {
             LazyColumn(
                 modifier = modifier.fillMaxSize(),
                 contentPadding = PaddingValues(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(
                     count = activeSession.pageCount,
@@ -577,19 +527,19 @@ private fun PdfPageCard(
     pageIndex: Int,
     totalPages: Int
 ) {
+    val c = LocalCharkleFluentColors.current
     val cached = remember(session, pageIndex) { session.getCachedPage(pageIndex) }
     val bitmap by produceState(initialValue = cached, key1 = session, key2 = pageIndex) {
-        if (value == null) {
-            value = session.renderPage(pageIndex)
-        }
+        if (value == null) value = session.renderPage(pageIndex)
     }
 
     val bmp = bitmap
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(FluentRadii.CardShape)
             .background(Color.White)
+            .fluentCardBorder(FluentRadii.CardShape)
     ) {
         if (bmp != null) {
             val imageBitmap = remember(bmp) { bmp.asImageBitmap() }
@@ -604,17 +554,17 @@ private fun PdfPageCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(0.707f)
-                    .background(MaterialTheme.colorScheme.surfaceContainer),
+                    .background(c.subtleSurface),
                 contentAlignment = Alignment.Center
             ) {
-                CharkleExpressiveLoader()
+                FluentSpinner(size = 24.dp)
             }
         }
 
         if (totalPages > 1) {
             Surface(
-                shape = CircleShape,
-                color = Color.Black.copy(alpha = 0.52f),
+                shape = FluentRadii.ControlShape,
+                color = c.acrylicDarkSurface,
                 contentColor = Color.White,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -623,16 +573,13 @@ private fun PdfPageCard(
                 Text(
                     text = "${pageIndex + 1} / $totalPages",
                     style = MaterialTheme.typography.labelSmall,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                 )
             }
         }
     }
 }
 
-/**
- * Editorial rich preview card for Social Posts, GitHub Repositories, and Markdown / Text documents.
- */
 @Composable
 fun RichEditorialCardStage(
     asset: AssetDto,
@@ -640,13 +587,14 @@ fun RichEditorialCardStage(
     onOpenSourceUrl: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val c = LocalCharkleFluentColors.current
     val rich = asset.richMetadata
     Column(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 18.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         if (coverFile != null) {
             AsyncImage(
@@ -656,86 +604,77 @@ fun RichEditorialCardStage(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(asset.aspectRatio.coerceIn(0.6f, 1.8f))
-                    .clip(RoundedCornerShape(22.dp))
+                    .clip(FluentRadii.CardShape)
+                    .fluentCardBorder(FluentRadii.CardShape)
             )
         }
 
-        Surface(
-            shape = RoundedCornerShape(22.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLowest,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.fillMaxWidth()
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(FluentRadii.CardShape)
+                .background(c.elevatedSurface, FluentRadii.CardShape)
+                .fluentCardBorder(FluentRadii.CardShape)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(
-                modifier = Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    asset.displayTypeLabel,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    asset.title,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+            Text(
+                text = asset.displayTypeLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = c.accent
+            )
+            Text(
+                text = asset.title,
+                style = MaterialTheme.typography.titleMedium,
+                color = c.textPrimary
+            )
 
-                rich?.socialPost?.let { post ->
-                    val authorLine = listOfNotNull(
-                        post.authorName?.takeIf { it.isNotBlank() },
-                        post.authorHandle?.takeIf { it.isNotBlank() }?.let { "@$it" }
-                    ).joinToString(" · ")
-                    if (authorLine.isNotBlank()) {
-                        Text(
-                            authorLine,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    post.text?.takeIf { it.isNotBlank() }?.let {
-                        Text(it, style = MaterialTheme.typography.bodyMedium)
-                    }
+            rich?.socialPost?.let { post ->
+                val authorLine = listOfNotNull(
+                    post.authorName?.takeIf { it.isNotBlank() },
+                    post.authorHandle?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                ).joinToString("  ")
+                if (authorLine.isNotBlank()) {
+                    Text(authorLine, style = MaterialTheme.typography.labelMedium, color = c.textSecondary)
                 }
-
-                rich?.githubRepo?.let { repo ->
-                    if (repo.fullName.isNotBlank()) {
-                        Text(
-                            repo.fullName,
-                            style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace)
-                        )
-                    }
-                    repo.description?.takeIf { it.isNotBlank() }?.let {
-                        Text(it, style = MaterialTheme.typography.bodyMedium)
-                    }
-                    val meta = listOfNotNull(
-                        repo.language,
-                        repo.stars?.let { "★ $it" }
-                    ).joinToString(" · ")
-                    if (meta.isNotBlank()) {
-                        Text(
-                            meta,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                post.text?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.bodyMedium, color = c.textPrimary)
                 }
+            }
 
-                rich?.textExcerpt?.takeIf { it.isNotBlank() }?.let { excerpt ->
-                    Text(excerpt, style = MaterialTheme.typography.bodyMedium)
+            rich?.githubRepo?.let { repo ->
+                if (repo.fullName.isNotBlank()) {
+                    Text(
+                        text = repo.fullName,
+                        style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+                        color = c.textPrimary
+                    )
                 }
+                repo.description?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.bodyMedium, color = c.textPrimary)
+                }
+                val meta = listOfNotNull(
+                    repo.language,
+                    repo.stars?.let { "★ $it" }
+                ).joinToString("  ")
+                if (meta.isNotBlank()) {
+                    Text(meta, style = MaterialTheme.typography.labelMedium, color = c.textSecondary)
+                }
+            }
 
-                asset.sourceUrl?.takeIf { it.isNotBlank() }?.let { url ->
-                    Spacer(Modifier.height(4.dp))
-                    Button(onClick = { onOpenSourceUrl(url) }) {
-                        Icon(
-                            Icons.AutoMirrored.Rounded.OpenInNew,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("在浏览器中打开原链接")
-                    }
+            rich?.textExcerpt?.takeIf { it.isNotBlank() }?.let { excerpt ->
+                Text(excerpt, style = MaterialTheme.typography.bodyMedium, color = c.textPrimary)
+            }
+
+            asset.sourceUrl?.takeIf { it.isNotBlank() }?.let { url ->
+                Spacer(Modifier.height(4.dp))
+                FluentButton(
+                    onClick = { onOpenSourceUrl(url) },
+                    variant = FluentButtonVariant.Accent,
+                    size = FluentButtonSize.Sm
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Text("在浏览器中打开原链接", style = MaterialTheme.typography.labelLarge)
                 }
             }
         }
