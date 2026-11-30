@@ -153,20 +153,33 @@ public enum CustomAssetOrderEngine {
     /// - Explicit leading/trailing edge zones allow precise placement before or after non-adjacent cards.
     /// - Center drops follow drag direction (forward -> `.after`, backward -> `.before`) so dropping
     ///   onto any card naturally takes that card's slot.
-    /// - For adjacent single-card drops where the raw edge would be a no-op (e.g. card 0 dropped on
-    ///   the left rim of card 1), flips cleanly to the effective side so adjacent swaps always work.
+    /// - For adjacent single-card or contiguous multi-card drops where the raw edge would be a no-op
+    ///   (e.g. `[A, B]` dropped on the left rim of `C`), flips in preview itself so the drop indicator
+    ///   and committed order always share the exact same effective zone.
     public static func resolveReorderZone(
         point: CGPoint,
         rect: CGRect,
         axis: AssetReorderAxis,
         sourceIndex: Int,
         targetIndex: Int,
-        isSingleDrag: Bool = true
+        isSingleDrag: Bool = true,
+        sourceIndices: [Int]? = nil
     ) -> AssetReorderZone {
         let safeW = max(1, rect.width)
         let safeH = max(1, rect.height)
         let relX = max(0, min(1, (point.x - rect.minX) / safeW))
         let relY = max(0, min(1, (point.y - rect.minY) / safeH))
+
+        let resolvedIndices: [Int] = {
+            if let sourceIndices {
+                return Array(Set(sourceIndices.filter { $0 >= 0 })).sorted()
+            }
+            if isSingleDrag && sourceIndex >= 0 {
+                return [sourceIndex]
+            }
+            return []
+        }()
+        let anchorSourceIndex = resolvedIndices.first ?? sourceIndex
 
         let zone: AssetReorderZone
         switch axis {
@@ -175,8 +188,8 @@ public enum CustomAssetOrderEngine {
                 zone = .before
             } else if relX > 0.72 {
                 zone = .after
-            } else if sourceIndex >= 0 && targetIndex >= 0 && sourceIndex != targetIndex {
-                zone = sourceIndex < targetIndex ? .after : .before
+            } else if anchorSourceIndex >= 0 && targetIndex >= 0 && anchorSourceIndex != targetIndex {
+                zone = anchorSourceIndex < targetIndex ? .after : .before
             } else {
                 zone = relX < 0.5 ? .before : .after
             }
@@ -187,19 +200,23 @@ public enum CustomAssetOrderEngine {
                 zone = .before
             } else if nearTrailing && !nearLeading {
                 zone = .after
-            } else if sourceIndex >= 0 && targetIndex >= 0 && sourceIndex != targetIndex {
-                zone = sourceIndex < targetIndex ? .after : .before
+            } else if anchorSourceIndex >= 0 && targetIndex >= 0 && anchorSourceIndex != targetIndex {
+                zone = anchorSourceIndex < targetIndex ? .after : .before
             } else {
                 zone = (relX + relY) < 1.0 ? .before : .after
             }
         }
 
-        // Prevent silent no-op when dragging a single card onto its immediate neighbor
-        if isSingleDrag && sourceIndex >= 0 && targetIndex >= 0 {
-            if sourceIndex == targetIndex - 1 && zone == .before {
+        // Prevent silent no-op (and preview-vs-commit mismatch) when dragging a single card or
+        // a contiguous multi-selection onto the immediate boundary of its adjacent neighbor.
+        let count = resolvedIndices.count
+        if count >= 1, targetIndex >= 0, !resolvedIndices.contains(targetIndex) {
+            let minIdx = resolvedIndices[0]
+            let maxIdx = resolvedIndices[count - 1]
+            if zone == .before && minIdx == targetIndex - count && maxIdx == targetIndex - 1 {
                 return .after
             }
-            if sourceIndex == targetIndex + 1 && zone == .after {
+            if zone == .after && minIdx == targetIndex + 1 && maxIdx == targetIndex + count {
                 return .before
             }
         }
@@ -208,7 +225,8 @@ public enum CustomAssetOrderEngine {
     }
 
     /// Moves one or more dragged asset IDs (preserving their relative visual order in `currentOrderedIDs`)
-    /// immediately before or after `targetAssetID`. Returns `(order, changed)`.
+    /// immediately before or after `targetAssetID`. Strictly executes `zone` without flipping direction
+    /// so preview indicators and committed drops never diverge. Returns `(order, changed)`.
     public static func computeReorderedIDs(
         currentOrderedIDs: [UUID],
         draggedIDs: [UUID],
@@ -236,24 +254,12 @@ public enum CustomAssetOrderEngine {
             return (uniqueOrdered, false)
         }
 
-        func build(at insertZone: AssetReorderZone) -> [UUID] {
-            let insertIdx = insertZone == .before ? targetIdx : targetIdx + 1
-            var next = remaining
-            next.insert(contentsOf: moving, at: insertIdx)
-            return next
+        let insertIdx = zone == .before ? targetIdx : targetIdx + 1
+        var candidate = remaining
+        candidate.insert(contentsOf: moving, at: insertIdx)
+        guard candidate != uniqueOrdered else {
+            return (uniqueOrdered, false)
         }
-
-        var candidate = build(at: zone)
-        if candidate == uniqueOrdered {
-            // Flip side for contiguous multi-selections dropped on their adjacent boundary
-            let flipped = build(at: zone == .before ? .after : .before)
-            if flipped != uniqueOrdered {
-                candidate = flipped
-            } else {
-                return (uniqueOrdered, false)
-            }
-        }
-
         return (candidate, true)
     }
 

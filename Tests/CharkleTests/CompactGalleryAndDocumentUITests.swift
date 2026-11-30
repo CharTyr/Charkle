@@ -470,6 +470,28 @@ struct CompactGalleryAndDocumentUITests {
 
     // MARK: - 5. CharkleApp Store, View & Guardrail Contracts
 
+    @Test("macOS gallery layout mode stays globally sticky across all folders and migrates legacy per-folder compactList trap")
+    func macOSStickyGlobalGalleryLayoutModeAcrossFolders() throws {
+        let coordStore = try readSource("Sources/CharkleApp/Stores/AppCoordinatorStore.swift")
+
+        // 1. One-time legacy migration honors explicit `allItems` workspace layout ahead of untouched
+        //    Settings defaults and clears stale per-destination overrides.
+        #expect(coordStore.contains("static let didMigrateUnifiedGalleryLayout = \"charkle.didMigrateUnifiedGalleryLayout\""))
+        #expect(coordStore.contains("let migratedAllItemsLayout = storedOverrides[\"allItems\"]"))
+        #expect(coordStore.contains("if let migratedAllItemsLayout {\n                resolvedLayout = migratedAllItemsLayout"))
+        #expect(coordStore.contains("self.destinationLayoutOverrides = [:]"))
+
+        // 2. Selecting any layout mode globally updates defaultGalleryLayoutMode & clears stale overrides,
+        //    and applySavedLayoutMode keeps every destination pinned to defaultGalleryLayoutMode.
+        #expect(coordStore.contains("if defaultGalleryLayoutMode != mode {\n            defaultGalleryLayoutMode = mode\n        }"))
+        #expect(coordStore.contains("if galleryLayoutMode != defaultGalleryLayoutMode {\n            galleryLayoutMode = defaultGalleryLayoutMode\n        }"))
+        #expect(!coordStore.contains("if let raw = destinationLayoutOverrides[key]"))
+
+        // 3. Uses injected `defaults` instead of hardcoded `UserDefaults.standard` in layout property didSets.
+        #expect(coordStore.contains("didSet { defaults.set(galleryLayoutMode.rawValue, forKey: Keys.galleryLayoutMode) }"))
+        #expect(coordStore.contains("didSet { defaults.set(defaultGalleryLayoutMode.rawValue, forKey: Keys.defaultGalleryLayoutMode) }"))
+    }
+
     @Test("CharkleApp wires CompactIndexGalleryView, per-destination layout persistence, Version Stack folding, JumpAnywhere Cmd+C, Notch/Gallery drop prompts, Inspector parity, and Document Studio")
     func macOSAppIntegrationAndGuardrailContracts() throws {
         let compactView = try readSource("Sources/CharkleApp/Views/CompactIndexGalleryView.swift")
@@ -487,7 +509,7 @@ struct CompactGalleryAndDocumentUITests {
         let appEntry = try readSource("Sources/CharkleApp/CharkleAppEntry.swift")
         let iconMap = try readSource("Sources/CharkleApp/DesignSystem/CharkleIcon.swift")
 
-        // 1. 5th Gallery Mode (`compactList`, shortcut `5`, per-destination persistence, Onboarding & Settings)
+        // 1. 5th Gallery Mode (`compactList`, shortcut `5`, sticky global persistence, Onboarding & Settings)
         #expect(iconMap.contains("\"compact-list\": \"list.bullet\""))
         #expect(coordStore.contains("destinationLayoutOverrides"))
         #expect(coordStore.contains("selectGalleryLayoutModeForCurrentDestination"))

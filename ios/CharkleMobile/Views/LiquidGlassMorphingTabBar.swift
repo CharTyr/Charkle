@@ -129,11 +129,13 @@ struct LiquidGlassMorphingTabBar: View {
     @State private var scrubHoverTab: MobilePrimaryTab? = nil
     @State private var dragStartTab: MobilePrimaryTab? = nil
     @State private var didTriggerLibrarySwipeUp: Bool = false
+    @State private var expandedPrimaryWidth: CGFloat = 244
+    @State private var expandedSearchWidth: CGFloat = 224
 
-    private var morphAnimation: Animation {
+    private var morphAnimation: Animation? {
         reduceMotion
-            ? MobileMotion.reducedFade
-            : .spring(response: 0.42, dampingFraction: 0.82)
+            ? nil
+            : .spring(response: 0.38, dampingFraction: 0.82)
     }
 
     private var syncStatusDotColor: Color {
@@ -171,30 +173,32 @@ struct LiquidGlassMorphingTabBar: View {
         let isMinimized = dockMinimizeController.isMinimized
 
         CharkleGlassCluster(spacing: 8) {
-            HStack(spacing: 8) {
-                if isMinimized {
-                    minimizedLeftCornerCircle
+            if !isSearchExpanded {
+                HStack(spacing: 8) {
+                    morphingPrimaryTabCapsule(isMinimized: isMinimized)
                         .charkleMorphGlassID("primaryTabs", in: morphNamespace)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Spacer(minLength: 0)
-
-                    minimizedRightSearchCircle
+                    morphingRightCompanionCapsule(isMinimized: isMinimized)
                         .charkleMorphGlassID("companionDock", in: morphNamespace)
-                } else if !isSearchExpanded {
-                    primaryTabCapsule
-                        .charkleMorphGlassID("primaryTabs", in: morphNamespace)
-
-                    rightCompanionCapsule
-                        .charkleMorphGlassID("companionDock", in: morphNamespace)
-                } else {
-                    collapsedReturnCircle
+                }
+            } else {
+                HStack(spacing: isMinimized ? 0 : 8) {
+                    collapsedReturnCircle(isMinimized: isMinimized)
                         .charkleMorphGlassID("primaryTabs", in: morphNamespace)
 
                     detachedSettingsCircle
                         .charkleMorphGlassID("settingsSlot", in: morphNamespace)
+                        .frame(width: isMinimized ? 0 : 56, height: isMinimized ? 48 : 56)
+                        .opacity(isMinimized ? 0 : 1)
+                        .scaleEffect(isMinimized && !reduceMotion ? 0.45 : 1.0)
+                        .allowsHitTesting(!isMinimized)
+                        .accessibilityHidden(isMinimized)
+                        .clipped()
 
-                    expandedSearchCapsule
+                    morphingExpandedSearchCapsule(isMinimized: isMinimized)
                         .charkleMorphGlassID("companionDock", in: morphNamespace)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                 }
             }
         }
@@ -217,14 +221,12 @@ struct LiquidGlassMorphingTabBar: View {
         }
     }
 
-    // MARK: - Scroll-Minimized Corner Circles (Tap to Expand)
+    // MARK: - Scroll-Minimized Corner Controls (Continuous Single-Identity Liquid Glass Morph)
 
     private var minimizedLeftCornerCircle: some View {
         Button {
             MobileHaptics.light()
-            withAnimation(morphAnimation) {
-                dockMinimizeController.expand()
-            }
+            dockMinimizeController.expand()
         } label: {
             Image(systemName: minimizedLeftSymbol)
                 .font(.system(size: 17.5, weight: .semibold))
@@ -233,7 +235,6 @@ struct LiquidGlassMorphingTabBar: View {
                 .contentShape(Circle())
         }
         .buttonStyle(MobileTactileButtonStyle())
-        .charkleFloatingCircle(interactive: true)
         .accessibilityLabel("展开导航栏")
     }
 
@@ -241,23 +242,9 @@ struct LiquidGlassMorphingTabBar: View {
         Button {
             MobileHaptics.light()
             if isSearchExpanded {
-                withAnimation(morphAnimation) {
-                    dockMinimizeController.expand()
-                }
+                dockMinimizeController.expand()
             } else {
-                let focusToken = MobileKeyboard.dismissSequence
-                withAnimation(morphAnimation) {
-                    dockMinimizeController.expand()
-                    isSearchExpanded = true
-                    activeTab = .search
-                }
-                if searchScopeMode != .pinterest {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-                        if isSearchExpanded && !dockMinimizeController.isMinimized && MobileKeyboard.dismissSequence == focusToken {
-                            isSearchFieldFocused = true
-                        }
-                    }
-                }
+                enterSearchFromDock()
             }
         } label: {
             Image(systemName: "magnifyingglass")
@@ -267,11 +254,60 @@ struct LiquidGlassMorphingTabBar: View {
                 .contentShape(Circle())
         }
         .buttonStyle(MobileTactileButtonStyle())
-        .charkleFloatingCircle(interactive: true)
         .accessibilityLabel(isSearchExpanded ? "展开搜索栏" : "打开搜图")
     }
 
+    private func enterSearchFromDock() {
+        let focusToken = MobileKeyboard.dismissSequence
+        withAnimation(morphAnimation) {
+            dockMinimizeController.expand()
+            isSearchExpanded = true
+            activeTab = .search
+        }
+        if searchScopeMode != .pinterest {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                if isSearchExpanded && !dockMinimizeController.isMinimized && MobileKeyboard.dismissSequence == focusToken {
+                    isSearchFieldFocused = true
+                }
+            }
+        }
+    }
+
     // MARK: - Default Left 3-Tab Capsule with Interactive Scrubbing Lens
+
+    private func morphingPrimaryTabCapsule(isMinimized: Bool) -> some View {
+        Color.clear
+            .frame(maxWidth: isMinimized ? 48 : .infinity)
+            .frame(height: isMinimized ? 48 : 60)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                floor(proxy.size.width)
+            } action: { _, width in
+                if !isMinimized && width > 120 && abs(width - expandedPrimaryWidth) >= 2 {
+                    expandedPrimaryWidth = width
+                }
+            }
+            .overlay(alignment: .leading) {
+                primaryTabCapsule
+                    .frame(
+                        width: isMinimized ? expandedPrimaryWidth : nil,
+                        height: 60
+                    )
+                    .frame(maxWidth: isMinimized ? nil : .infinity)
+                    .opacity(isMinimized ? 0 : 1)
+                    .scaleEffect(isMinimized && !reduceMotion ? 0.84 : 1.0, anchor: .leading)
+                    .allowsHitTesting(!isMinimized)
+                    .accessibilityHidden(isMinimized)
+            }
+            .overlay {
+                minimizedLeftCornerCircle
+                    .opacity(isMinimized ? 1 : 0)
+                    .scaleEffect(isMinimized || reduceMotion ? 1.0 : 0.68)
+                    .allowsHitTesting(isMinimized)
+                    .accessibilityHidden(!isMinimized)
+            }
+            .clipShape(Capsule())
+            .charkleFloatingCapsule(interactive: true)
+    }
 
     private var primaryTabCapsule: some View {
         GeometryReader { proxy in
@@ -401,7 +437,6 @@ struct LiquidGlassMorphingTabBar: View {
         }
         .frame(height: 60)
         .frame(maxWidth: .infinity)
-        .charkleFloatingCapsule(interactive: true)
     }
 
     private func activatePrimaryTab(_ chosen: MobilePrimaryTab, allowLibraryRetapDrawer: Bool = true) {
@@ -461,77 +496,87 @@ struct LiquidGlassMorphingTabBar: View {
 
     // MARK: - Default Right Companion Capsule (`⚙️` 1-Tap Settings + `🔍` Liquid Search)
 
-    private var rightCompanionCapsule: some View {
-        HStack(spacing: 5) {
-            Button {
-                MobileHaptics.light()
-                onSelectSettings()
-            } label: {
-                ZStack(alignment: .bottomTrailing) {
-                    Circle()
-                        .fill(
-                            activeTab == .settings
-                                ? MobileTheme.accentSoft(for: colorScheme)
-                                : MobileTheme.surfaceSubtle(for: colorScheme).opacity(colorScheme == .dark ? 0.55 : 0.72)
-                        )
-                        .frame(width: 44, height: 44)
-                        .overlay {
-                            Image(systemName: activeTab == .settings ? "gearshape.fill" : "gearshape")
-                                .font(.system(size: 17, weight: .semibold))
-                                .foregroundStyle(activeTab == .settings ? MobileTheme.accent(for: colorScheme) : .primary)
-                        }
+    private func morphingRightCompanionCapsule(isMinimized: Bool) -> some View {
+        ZStack(alignment: .trailing) {
+            HStack(spacing: 5) {
+                Button {
+                    MobileHaptics.light()
+                    onSelectSettings()
+                } label: {
+                    ZStack(alignment: .bottomTrailing) {
+                        Circle()
+                            .fill(
+                                activeTab == .settings
+                                    ? MobileTheme.accentSoft(for: colorScheme)
+                                    : MobileTheme.surfaceSubtle(for: colorScheme).opacity(colorScheme == .dark ? 0.55 : 0.72)
+                            )
+                            .frame(width: 44, height: 44)
+                            .overlay {
+                                Image(systemName: activeTab == .settings ? "gearshape.fill" : "gearshape")
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(activeTab == .settings ? MobileTheme.accent(for: colorScheme) : .primary)
+                            }
 
-                    Circle()
-                        .fill(syncStatusDotColor)
-                        .frame(width: 9.5, height: 9.5)
-                        .overlay(
-                            Circle().strokeBorder(MobileTheme.surfaceElevated(for: colorScheme), lineWidth: 1.6)
-                        )
-                        .offset(x: -1, y: -1)
-                }
-                .contentShape(Circle())
-            }
-            .buttonStyle(MobileTactileButtonStyle())
-            .accessibilityLabel("设置")
-
-            Button {
-                MobileHaptics.light()
-                let focusToken = MobileKeyboard.dismissSequence
-                withAnimation(morphAnimation) {
-                    isSearchExpanded = true
-                    activeTab = .search
-                }
-                if searchScopeMode != .pinterest {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-                        if isSearchExpanded && MobileKeyboard.dismissSequence == focusToken {
-                            isSearchFieldFocused = true
-                        }
-                    }
-                }
-            } label: {
-                Circle()
-                    .fill(MobileTheme.accentSoft(for: colorScheme))
-                    .frame(width: 44, height: 44)
-                    .overlay {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(MobileTheme.accent(for: colorScheme))
+                        Circle()
+                            .fill(syncStatusDotColor)
+                            .frame(width: 9.5, height: 9.5)
+                            .overlay(
+                                Circle().strokeBorder(MobileTheme.surfaceElevated(for: colorScheme), lineWidth: 1.6)
+                            )
+                            .offset(x: -1, y: -1)
                     }
                     .contentShape(Circle())
+                }
+                .buttonStyle(MobileTactileButtonStyle())
+                .opacity(isMinimized ? 0 : 1)
+                .scaleEffect(isMinimized && !reduceMotion ? 0.55 : 1.0)
+                .allowsHitTesting(!isMinimized)
+                .accessibilityHidden(isMinimized)
+                .accessibilityLabel("设置")
+
+                Button {
+                    MobileHaptics.light()
+                    enterSearchFromDock()
+                } label: {
+                    Circle()
+                        .fill(MobileTheme.accentSoft(for: colorScheme))
+                        .frame(width: 44, height: 44)
+                        .overlay {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(MobileTheme.accent(for: colorScheme))
+                        }
+                        .contentShape(Circle())
+                }
+                .buttonStyle(MobileTactileButtonStyle())
+                .opacity(isMinimized ? 0 : 1)
+                .allowsHitTesting(!isMinimized)
+                .accessibilityHidden(isMinimized)
+                .accessibilityLabel("搜图")
             }
-            .buttonStyle(MobileTactileButtonStyle())
-            .accessibilityLabel("搜图")
+            .padding(.horizontal, 7)
+            .frame(width: 107, height: 60)
+
+            minimizedRightSearchCircle
+                .opacity(isMinimized ? 1 : 0)
+                .scaleEffect(isMinimized || reduceMotion ? 1.0 : 0.78)
+                .allowsHitTesting(isMinimized)
+                .accessibilityHidden(!isMinimized)
         }
-        .padding(.horizontal, 7)
-        .frame(height: 60)
+        .frame(width: isMinimized ? 48 : 107, height: isMinimized ? 48 : 60, alignment: .trailing)
+        .clipShape(Capsule())
         .charkleFloatingCapsule(interactive: true)
     }
 
     // MARK: - Expanded Morph State: [Return Circle] [Settings Circle] [Liquid Search Bar]
 
-    private var collapsedReturnCircle: some View {
+    private func collapsedReturnCircle(isMinimized: Bool) -> some View {
         Button {
             MobileHaptics.light()
+            if isMinimized {
+                dockMinimizeController.expand()
+                return
+            }
             isSearchFieldFocused = false
             MobileKeyboard.dismiss()
             withAnimation(morphAnimation) {
@@ -544,14 +589,14 @@ struct LiquidGlassMorphingTabBar: View {
             }
         } label: {
             Image(systemName: lastPrimaryTab.activeIcon)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(.primary)
-                .frame(width: 56, height: 56)
+                .font(.system(size: isMinimized ? 17.5 : 18, weight: .semibold))
+                .foregroundStyle(isMinimized ? MobileTheme.accent(for: colorScheme, source: store.accentSource) : .primary)
+                .frame(width: isMinimized ? 48 : 56, height: isMinimized ? 48 : 56)
                 .contentShape(Circle())
         }
         .buttonStyle(MobileTactileButtonStyle())
-        .charkleFloatingCircle(interactive: true)
-        .accessibilityLabel("返回\(lastPrimaryTab.title)")
+        .charkleFloatingCapsule(interactive: true)
+        .accessibilityLabel(isMinimized ? "展开搜索栏" : "返回\(lastPrimaryTab.title)")
     }
 
     private var detachedSettingsCircle: some View {
@@ -581,8 +626,42 @@ struct LiquidGlassMorphingTabBar: View {
             .contentShape(Circle())
         }
         .buttonStyle(MobileTactileButtonStyle())
-        .charkleFloatingCircle(interactive: true)
+        .charkleFloatingCapsule(interactive: true)
         .accessibilityLabel("打开设置")
+    }
+
+    private func morphingExpandedSearchCapsule(isMinimized: Bool) -> some View {
+        Color.clear
+            .frame(maxWidth: isMinimized ? 48 : .infinity)
+            .frame(height: isMinimized ? 48 : 56)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                floor(proxy.size.width)
+            } action: { _, width in
+                if !isMinimized && width > 120 && abs(width - expandedSearchWidth) >= 2 {
+                    expandedSearchWidth = width
+                }
+            }
+            .overlay(alignment: .trailing) {
+                expandedSearchCapsule
+                    .frame(
+                        width: isMinimized ? expandedSearchWidth : nil,
+                        height: 56
+                    )
+                    .frame(maxWidth: isMinimized ? nil : .infinity)
+                    .opacity(isMinimized ? 0 : 1)
+                    .scaleEffect(isMinimized && !reduceMotion ? 0.84 : 1.0, anchor: .trailing)
+                    .allowsHitTesting(!isMinimized)
+                    .accessibilityHidden(isMinimized)
+            }
+            .overlay {
+                minimizedRightSearchCircle
+                    .opacity(isMinimized ? 1 : 0)
+                    .scaleEffect(isMinimized || reduceMotion ? 1.0 : 0.72)
+                    .allowsHitTesting(isMinimized)
+                    .accessibilityHidden(!isMinimized)
+            }
+            .clipShape(Capsule())
+            .charkleFloatingCapsule(interactive: true)
     }
 
     private var expandedSearchCapsule: some View {
@@ -637,7 +716,7 @@ struct LiquidGlassMorphingTabBar: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清空搜索词")
-                .transition(.scale(scale: 0.7).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.7).combined(with: .opacity))
             }
 
             if showsTrailingAction {
@@ -670,7 +749,7 @@ struct LiquidGlassMorphingTabBar: View {
                 }
                 .buttonStyle(MobileTactileButtonStyle())
                 .accessibilityLabel(hasQuery ? "执行搜索" : "收起键盘")
-                .transition(.scale(scale: 0.72).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.72).combined(with: .opacity))
             }
         }
         .padding(.leading, 14)
@@ -683,7 +762,6 @@ struct LiquidGlassMorphingTabBar: View {
                 isSearchFieldFocused = true
             }
         }
-        .charkleFloatingCapsule(interactive: true)
         .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: showsTrailingAction)
         .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: hasQuery)
     }

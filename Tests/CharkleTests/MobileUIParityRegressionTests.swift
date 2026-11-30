@@ -184,19 +184,35 @@ struct MobileUIParityRegressionTests {
         #expect(filterBar.contains("class VisualSearchColumnsCache"))
         #expect(filterBar.contains(".onGeometryChange(for: CGFloat.self)"))
 
-        // 4. Scroll-down minimized Liquid Glass dock collapses to left active-tab circle & right search circle
-        //    and only expands back on tap (never auto-expanding on mid-list upward scroll)
+        // 4. Apple Music-style scroll-minimized Liquid Glass dock:
+        //    - Escapes scroll-geometry disablesAnimations transaction via explicit animated Transaction
+        //    - Minimizes on downward scroll AND expands smoothly on upward scroll, top return, or tap
+        //    - Keeps persistent single-identity Capsule glass surfaces for continuous spring morphing
         let gallery = try readSource("ios/CharkleMobile/Views/MasonryGalleryView.swift")
         let inbox = try readSource("ios/CharkleMobile/Views/InboxTriageView.swift")
         let moodboards = try readSource("ios/CharkleMobile/Views/MoodboardsListView.swift")
         let compactIndex = try readSource("ios/CharkleMobile/Views/MobileCompactIndexGalleryView.swift")
         let settings = try readSource("ios/CharkleMobile/Views/MobileSettingsView.swift")
         #expect(theme.contains("final class MobileDockMinimizeController"))
+        #expect(theme.contains("func minimizeFromScroll()"))
+        #expect(theme.contains("func expandFromScroll()"))
+        #expect(theme.contains("private var stateGeneration: UInt64 = 0"))
+        #expect(theme.contains("private var pendingMinimizedTarget: Bool = false"))
+        #expect(theme.contains("tx.disablesAnimations = true"))
+        #expect(theme.contains("tx.disablesAnimations = false"))
+        #expect(theme.contains("withTransaction(tx)"))
+        #expect(theme.contains("struct DockScrollSample"))
         #expect(theme.contains("func charkleMinimizeDockOnScroll("))
+        #expect(tabBar.contains("func morphingPrimaryTabCapsule("))
+        #expect(tabBar.contains("func morphingRightCompanionCapsule("))
+        #expect(tabBar.contains("func morphingExpandedSearchCapsule("))
+        #expect(tabBar.contains("isMinimized && !reduceMotion"))
         #expect(tabBar.contains("minimizedLeftCornerCircle"))
         #expect(tabBar.contains("minimizedRightSearchCircle"))
         #expect(tabBar.contains("dockMinimizeController.expand()"))
+        #expect(rootShell.contains("savedLibraryScopeBeforeSearch"))
         #expect(rootShell.contains(".environment(\\.mobileDockMinimizeController, dockMinimizeController)"))
+        #expect(filterBar.contains("Text(\"全库素材\")"))
         #expect(gallery.contains(".charkleMinimizeDockOnScroll("))
         #expect(compactIndex.contains(".charkleMinimizeDockOnScroll("))
         #expect(inbox.contains(".charkleMinimizeDockOnScroll()"))

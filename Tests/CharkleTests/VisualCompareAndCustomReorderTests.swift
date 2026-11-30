@@ -158,15 +158,37 @@ struct VisualCompareAndCustomReorderTests {
         #expect(multi.changed)
         #expect(multi.order == [ids[0], ids[2], ids[4], ids[1], ids[3]])
 
-        // Contiguous [ids[0], ids[1]] dropped on .before of ids[2] flips to .after so it moves past ids[2]
-        let contiguous = CustomAssetOrderEngine.computeReorderedIDs(
+        // Contiguous [ids[0], ids[1]] dragged onto leading rim of ids[2]:
+        // 1. Preview zone flips to .after so indicator and commit match 1:1
+        let previewZone = CustomAssetOrderEngine.resolveReorderZone(
+            point: CGPoint(x: 108, y: 280),
+            rect: CGRect(x: 100, y: 200, width: 200, height: 160),
+            axis: .horizontal,
+            sourceIndex: 0,
+            targetIndex: 2,
+            isSingleDrag: false,
+            sourceIndices: [0, 1]
+        )
+        #expect(previewZone == .after)
+
+        let contiguousCommitted = CustomAssetOrderEngine.computeReorderedIDs(
+            currentOrderedIDs: ids,
+            draggedIDs: [ids[0], ids[1]],
+            targetAssetID: ids[2],
+            zone: previewZone
+        )
+        #expect(contiguousCommitted.changed)
+        #expect(contiguousCommitted.order == [ids[2], ids[0], ids[1], ids[3], ids[4]])
+
+        // 2. Direct commit with .before does NOT secretly flip behind the preview's back
+        let rawBeforeNoOp = CustomAssetOrderEngine.computeReorderedIDs(
             currentOrderedIDs: ids,
             draggedIDs: [ids[0], ids[1]],
             targetAssetID: ids[2],
             zone: .before
         )
-        #expect(contiguous.changed)
-        #expect(contiguous.order == [ids[2], ids[0], ids[1], ids[3], ids[4]])
+        #expect(!rawBeforeNoOp.changed)
+        #expect(rawBeforeNoOp.order == ids)
 
         // Dropping onto one of the dragged IDs is a safe no-op
         let selfDrop = CustomAssetOrderEngine.computeReorderedIDs(
@@ -250,6 +272,24 @@ struct VisualCompareAndCustomReorderTests {
         #expect(visualCompareSource.contains("NSCursor.resizeLeftRight"))
         #expect(visualCompareSource.contains("title: \"并排\""))
         #expect(visualCompareSource.contains("title: \"卷帘\""))
+        #expect(visualCompareSource.contains(".task(id: resolvedPairTaskID)"))
+        #expect(visualCompareSource.contains(".onChange(of: siblings.map(\\.id))"))
+        #expect(visualCompareSource.contains("curtainVersionPlane("))
+        #expect(visualCompareSource.contains(".mask(alignment: .trailing)"))
+
+        let filmstripSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/CharkleApp/Views/GalleryFilmstripView.swift"),
+            encoding: .utf8
+        )
+        #expect(filmstripSource.contains("struct FilmstripDragSession"))
+        #expect(filmstripSource.contains("resolveLiveIDs("))
+        #expect(!filmstripSource.contains("@State private var activeDraggedIDs"))
+
+        let libraryStoreSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/CharkleApp/Stores/LibraryStore.swift"),
+            encoding: .utf8
+        )
+        #expect(libraryStoreSource.contains("savedSortByBeforeRecent"))
 
         let quickLookSource = try String(
             contentsOf: repoRoot.appendingPathComponent("Sources/CharkleApp/Views/QuickLookOverlayView.swift"),

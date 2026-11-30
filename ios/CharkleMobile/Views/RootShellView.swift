@@ -40,6 +40,7 @@ struct RootShellView: View {
     @State private var isBottomSearchExpanded: Bool = false
     @State private var searchScopeMode: MobileSearchScopeMode = .all
     @State private var rememberedFolderID: UUID? = nil
+    @State private var savedLibraryScopeBeforeSearch: MobileScope? = nil
 
     @State private var searchTabIsPinterest: Bool = false
     @State private var moodboardPath: [UUID] = []
@@ -506,6 +507,9 @@ struct RootShellView: View {
                                     activeFolderScopeTitle: activeFolderScopeTitle,
                                     onClearFolderScope: {
                                         applySearchScopeMode(.all)
+                                    },
+                                    onSelectFolderScope: { useCurrentFolder in
+                                        applySearchScopeMode(useCurrentFolder ? .currentFolder : .all)
                                     }
                                 )
                                 .navigationTitle("搜图")
@@ -567,25 +571,50 @@ struct RootShellView: View {
                 dockMinimizeController.expand()
             }
         }
-        .onChange(of: compactTab) { _, next in
+        .onChange(of: compactTab) { previousTab, next in
             visitedCompactTabs.insert(next)
             dockMinimizeController.expand()
             switch next {
             case .library:
                 lastPrimaryTab = .library
                 isBottomSearchExpanded = false
-                if store.scope == .inbox || isMoodboardScope(store.scope) {
+                if let restoredScope = savedLibraryScopeBeforeSearch {
+                    savedLibraryScopeBeforeSearch = nil
+                    if store.scope != restoredScope {
+                        store.selectScope(restoredScope)
+                    }
+                } else if store.scope == .inbox || isMoodboardScope(store.scope) {
                     store.selectScope(.allItems)
                 }
             case .inbox:
                 lastPrimaryTab = .inbox
+                savedLibraryScopeBeforeSearch = nil
                 isBottomSearchExpanded = false
             case .moodboards:
                 lastPrimaryTab = .moodboards
+                savedLibraryScopeBeforeSearch = nil
                 isBottomSearchExpanded = false
             case .search:
-                if searchScopeMode != .currentFolder,
-                   (store.scope == .inbox || store.scope == .trash || isMoodboardScope(store.scope)) {
+                if previousTab == .library && savedLibraryScopeBeforeSearch == nil {
+                    savedLibraryScopeBeforeSearch = store.scope
+                    if case .folder(let folderID) = store.scope {
+                        rememberedFolderID = folderID
+                    }
+                }
+                if searchScopeMode == .currentFolder {
+                    if let folderID = rememberedFolderID ?? store.activeFolderIDForCapture {
+                        if store.scope != .folder(folderID) {
+                            store.selectScope(.folder(folderID))
+                        }
+                    } else {
+                        searchScopeMode = .all
+                        if store.scope != .allItems {
+                            store.selectScope(.allItems)
+                        }
+                    }
+                } else if !searchTabIsPinterest && store.scope != .allItems {
+                    // Full-library search must query the entire library instead of silently inheriting
+                    // the active folder/tag/smart-folder scope from the Library tab.
                     store.selectScope(.allItems)
                 }
             case .settings:
@@ -671,6 +700,7 @@ struct RootShellView: View {
             isBottomSearchExpanded = true
             compactTab = .search
         default:
+            savedLibraryScopeBeforeSearch = nil
             if case .folder(let id) = scope {
                 rememberedFolderID = id
             }
