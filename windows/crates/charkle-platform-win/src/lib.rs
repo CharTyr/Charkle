@@ -37,3 +37,67 @@ pub type WinSecretVaultStub = WinCredentialVault;
 pub type WinOcrProviderStub = WinRtOcrProvider;
 pub type WinShellThumbnailStub = WinShellThumbnailProvider;
 pub type WinVolumeMountInspectorStub = WinVolumeMountInspector;
+
+/// Reads active Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+/// system proxy hosts (`ProxyEnable != 0` + `ProxyServer`) so `charkle_types::net_safety`
+/// permits `reqwest` to connect through the user's configured desktop HTTP/SOCKS proxy while
+/// keeping strict SSRF validation on all target URLs and redirects.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub fn read_windows_system_proxy_hosts() -> Vec<String> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    use windows::core::w;
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    };
+
+    const SUBKEY: windows::core::PCWSTR =
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+
+    // SAFETY: `RegGetValueW` writes into stack-owned buffers bounded by `size` in bytes
+    // and guarantees NUL-termination for `RRF_RT_REG_SZ` strings.
+    unsafe {
+        let mut enabled: u32 = 0;
+        let mut enabled_size = size_of::<u32>() as u32;
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            SUBKEY,
+            w!("ProxyEnable"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut enabled as *mut u32).cast::<c_void>()),
+            Some(&mut enabled_size),
+        )
+        .is_err()
+            || enabled == 0
+        {
+            return Vec::new();
+        }
+
+        let mut buf = [0u16; 1024];
+        let mut buf_size = (buf.len() * size_of::<u16>()) as u32;
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            SUBKEY,
+            w!("ProxyServer"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast::<c_void>()),
+            Some(&mut buf_size),
+        )
+        .is_err()
+        {
+            return Vec::new();
+        }
+        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let raw = String::from_utf16_lossy(&buf[..nul]);
+        charkle_types::net_safety::parse_windows_proxy_server_hosts(&raw)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn read_windows_system_proxy_hosts() -> Vec<String> {
+    Vec::new()
+}

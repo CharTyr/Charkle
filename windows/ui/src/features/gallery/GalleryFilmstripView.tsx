@@ -48,6 +48,7 @@ import {
 } from '../../types/domain';
 import { useDndStore } from '../dnd/dndStore';
 import { beginPointerDrag, wasRecentPointerDrag } from '../dnd/PointerDragContext';
+import { useResilientVideoError } from '../quicklook/videoPlaybackRecovery';
 import { AudioStudioViewer } from '../quicklook/AudioStudioViewer';
 import { DocumentMarkdownViewer } from '../quicklook/DocumentMarkdownViewer';
 import { GitHubRepoViewer } from '../quicklook/GitHubRepoViewer';
@@ -170,6 +171,11 @@ const FilmstripStageVideo: React.FC<{
 }> = ({ src, poster, assetHex, assetColors }) => {
   const autoPlayVideo = useCoordinatorStore((s) => s.quickLookPreviewPrefs.autoPlayVideo);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const { handleError: handleVideoError, handlePlaying: handleVideoPlaying } =
+    useResilientVideoError({
+      src,
+      videoRef,
+    });
 
   useEffect(() => {
     const v = videoRef.current;
@@ -199,6 +205,9 @@ const FilmstripStageVideo: React.FC<{
       preload="metadata"
       autoPlay={autoPlayVideo}
       playsInline
+      onPlaying={handleVideoPlaying}
+      onCanPlay={handleVideoPlaying}
+      onError={handleVideoError}
       data-asset-hex={assetHex}
       data-asset-colors={assetColors}
       className="max-w-full max-h-full rounded-[var(--radius-settings-outer)] shadow-[0_14px_38px_rgba(0,0,0,0.22)] bg-black"

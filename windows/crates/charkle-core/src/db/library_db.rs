@@ -1146,10 +1146,20 @@ impl LibraryDatabase {
         }
 
         if !filters.kinds.is_empty() {
+            let includes_video = filters.kinds.contains(&MediaKind::Video);
             let mut kinds: Vec<&str> = filters.kinds.iter().map(|k| k.raw_value()).collect();
             kinds.sort_unstable();
             let placeholders = vec!["?"; kinds.len()].join(",");
-            clauses.push(format!("a.kind IN ({placeholders})"));
+            if includes_video {
+                clauses.push(format!(
+                    "(a.kind IN ({placeholders}) OR (a.kind='webBookmark' AND (\
+                     json_extract(CAST(a.payload AS TEXT), '$.richMetadata.socialPost.hasVideo') = 1 \
+                     OR lower(coalesce(json_extract(CAST(a.payload AS TEXT), '$.richMetadata.socialPost.platform'), '')) IN ('youtube', 'bilibili') \
+                     OR json_extract(CAST(a.payload AS TEXT), '$.richMetadata.webPage.hasVideo') = 1)))"
+                ));
+            } else {
+                clauses.push(format!("a.kind IN ({placeholders})"));
+            }
             for k in kinds {
                 args.push(SqlValue::Text(k.to_string()));
             }

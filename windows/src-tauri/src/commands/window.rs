@@ -1,8 +1,10 @@
 use charkle_platform_win::windowing::{
-    apply_window_chrome, read_desktop_backdrop_hex, register_surface_change_callback,
-    start_native_window_resize, update_cached_window_desktop_backdrop, update_maximize_button_rect,
-    BackdropKind, ClientRect, WindowSurfaceState, HIT_BOTTOM, HIT_BOTTOMLEFT, HIT_BOTTOMRIGHT,
-    HIT_LEFT, HIT_RIGHT, HIT_TOP, HIT_TOPLEFT, HIT_TOPRIGHT,
+    apply_window_chrome, is_window_fullscreen_chrome_active, read_desktop_backdrop_hex,
+    register_surface_change_callback,
+    set_window_fullscreen_chrome as apply_window_fullscreen_chrome, start_native_window_resize,
+    update_cached_window_desktop_backdrop, update_maximize_button_rect, BackdropKind, ClientRect,
+    WindowSurfaceState, HIT_BOTTOM, HIT_BOTTOMLEFT, HIT_BOTTOMRIGHT, HIT_LEFT, HIT_RIGHT, HIT_TOP,
+    HIT_TOPLEFT, HIT_TOPRIGHT,
 };
 use tauri::window::Color;
 use tauri::{Emitter, Manager, WebviewWindow};
@@ -60,13 +62,19 @@ pub async fn set_window_theme(window: WebviewWindow, is_dark: bool) -> WindowSur
     }
     let hwnd = raw_hwnd(&window);
     let mut surface = apply_window_chrome(hwnd, is_dark);
-    let bg = match surface.backdrop {
-        BackdropKind::Mica => Color(0, 0, 0, 0),
-        BackdropKind::SolidFallback => {
-            if is_dark {
-                Color(28, 30, 34, 255)
-            } else {
-                Color(246, 246, 246, 255)
+    let in_fullscreen =
+        window.is_fullscreen().unwrap_or(false) || is_window_fullscreen_chrome_active(hwnd);
+    let bg = if in_fullscreen {
+        Color(0, 0, 0, 255)
+    } else {
+        match surface.backdrop {
+            BackdropKind::Mica => Color(0, 0, 0, 0),
+            BackdropKind::SolidFallback => {
+                if is_dark {
+                    Color(28, 30, 34, 255)
+                } else {
+                    Color(246, 246, 246, 255)
+                }
             }
         }
     };
@@ -82,6 +90,27 @@ pub async fn set_window_theme(window: WebviewWindow, is_dark: bool) -> WindowSur
         let _ = update_cached_window_desktop_backdrop(hwnd, Some(hex));
     }
     surface
+}
+
+#[tauri::command]
+pub fn set_window_fullscreen_chrome(window: WebviewWindow, is_fullscreen: bool) {
+    let hwnd = raw_hwnd(&window);
+    let surface = apply_window_fullscreen_chrome(hwnd, is_fullscreen);
+    let bg = if is_fullscreen {
+        Color(0, 0, 0, 255)
+    } else {
+        match surface.backdrop {
+            BackdropKind::Mica => Color(0, 0, 0, 0),
+            BackdropKind::SolidFallback => {
+                if surface.is_dark {
+                    Color(28, 30, 34, 255)
+                } else {
+                    Color(246, 246, 246, 255)
+                }
+            }
+        }
+    };
+    let _ = window.set_background_color(Some(bg));
 }
 
 #[tauri::command]

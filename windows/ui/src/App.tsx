@@ -484,7 +484,11 @@ export const App: React.FC = () => {
           useCoordinatorStore.getState().applySurfaceState(surface);
         },
         onLibraryChanged: () => {
-          useLibraryStore.getState().bumpMediaRevision();
+          // Do not bump global `mediaRevision` here: metadata/folder mutations (such as
+          // deleting or renaming a folder) never change thumbnail bytes on disk, and bumping
+          // `mediaRevision` invalidates every AssetCard `<img>` URL across the gallery.
+          // Targeted cover edits and sync thumbnail arrivals use `bumpThumbnailRevisions` /
+          // `asset.updatedAt` / `onSyncStatus` idle refresh instead.
           void refreshAll(useCoordinatorStore.getState().destination);
         },
         onSyncStatus: (status) => {
@@ -676,6 +680,37 @@ export const App: React.FC = () => {
     return () => mq.removeEventListener?.('change', handler);
   }, [themeMode, syncWindowChrome]);
 
+  // Synchronize native Win32/DWM borderless fullscreen chrome & WebView2 opaque black
+  // clear color whenever HTML5 fullscreen enters or exits (eliminates 4-sided gaps/borders).
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const getFullscreenElement = () =>
+      document.fullscreenElement ??
+      (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement ??
+      null;
+    const handleFullscreenChange = () => {
+      const isFullscreen = Boolean(getFullscreenElement());
+      if (isFullscreen) {
+        document.documentElement.dataset.fullscreen = 'true';
+      } else {
+        delete document.documentElement.dataset.fullscreen;
+      }
+      void getTransport()
+        .setWindowFullscreenChrome(isFullscreen)
+        .catch(() => {});
+      if (!isFullscreen) {
+        void syncWindowChrome();
+      }
+    };
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
+      delete document.documentElement.dataset.fullscreen;
+    };
+  }, [syncWindowChrome]);
+
   const lastForegroundSyncAtRef = useRef<number>(Date.now());
 
   // Refresh Win11 Mica & OS transparency state when returning from Windows Settings,
@@ -683,7 +718,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!isTauriRuntime() || typeof window === 'undefined') return;
     const handleFocus = () => {
-      void syncWindowChrome();
+      const inFullscreen = Boolean(
+        document.fullscreenElement ??
+          (document as Document & { webkitFullscreenElement?: Element | null })
+            .webkitFullscreenElement,
+      );
+      if (!inFullscreen) {
+        void syncWindowChrome();
+      }
       const { syncConfig, syncStatus, syncQuietlyIfReady } = useSyncAIStore.getState();
       const cooldownMs = foregroundSyncCooldownMs(syncConfig?.autoSyncIntervalSeconds ?? 0);
       if (cooldownMs === null) return;
@@ -1061,9 +1103,15 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Case 1: Quick Look is OPEN -> unmodified Space closes Quick Look (unless editing or focusing media playback)
+      // Case 1: Quick Look is OPEN -> unmodified Space closes Quick Look (unless editing, focusing media playback, or in HTML5 fullscreen)
       if (coord.quickLookAssetId) {
+        const inFullscreen = Boolean(
+          document.fullscreenElement ??
+            (document as Document & { webkitFullscreenElement?: Element | null })
+              .webkitFullscreenElement,
+        );
         if (
+          inFullscreen ||
           isTypingTarget(e.target) ||
           isTypingTarget(document.activeElement) ||
           isMediaPlaybackTarget(e.target) ||

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useMemo, useRef } from 'react';
 import { Popover as BasePopover } from '@base-ui/react/popover';
 import { Button } from './Button';
 
@@ -88,11 +88,11 @@ export const Popover: React.FC<PopoverProps> = ({
   );
 
   const lastRectRef = useRef<DOMRect | null>(null);
-  useEffect(() => {
-    if (!open) {
-      lastRectRef.current = null;
-    }
-  }, [open]);
+  const lastElRef = useRef<HTMLElement | null | undefined>(anchorEl);
+  if (lastElRef.current !== anchorEl) {
+    lastElRef.current = anchorEl;
+    lastRectRef.current = null;
+  }
 
   const resilientAnchor = useMemo(() => {
     if (!anchorEl) return null;
@@ -113,7 +113,13 @@ export const Popover: React.FC<PopoverProps> = ({
     };
   }, [anchorEl]);
 
-  const anchor = virtualAnchor ?? resilientAnchor ?? undefined;
+  const resolvedAnchor = virtualAnchor ?? resilientAnchor ?? undefined;
+  // Preserve the active anchor throughout the exit transition so popovers never jump to (0, 0) on close.
+  const lastAnchorRef = useRef(resolvedAnchor);
+  if (open && resolvedAnchor) {
+    lastAnchorRef.current = resolvedAnchor;
+  }
+  const anchor = !open ? (lastAnchorRef.current ?? resolvedAnchor) : resolvedAnchor;
 
   return (
     <BasePopover.Root

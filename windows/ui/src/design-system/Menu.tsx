@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useMemo, useRef } from 'react';
 import { Menu as BaseMenu } from '@base-ui/react/menu';
 import { ContextMenu as BaseContextMenu } from '@base-ui/react/context-menu';
 import { Checkmark16Regular, ChevronRight16Regular } from '@fluentui/react-icons';
@@ -27,15 +27,14 @@ function createVirtualAnchor(point: { x: number; y: number }) {
  */
 function useResilientElementAnchor(
   anchorEl: HTMLElement | null | undefined,
-  open: boolean | undefined,
 ) {
   const lastRectRef = useRef<DOMRect | null>(null);
+  const lastElRef = useRef<HTMLElement | null | undefined>(anchorEl);
 
-  useEffect(() => {
-    if (open === false) {
-      lastRectRef.current = null;
-    }
-  }, [open]);
+  if (lastElRef.current !== anchorEl) {
+    lastElRef.current = anchorEl;
+    lastRectRef.current = null;
+  }
 
   return useMemo(() => {
     if (!anchorEl) return null;
@@ -112,9 +111,32 @@ export const DropdownMenu: React.FC<DropdownMenuProps> = ({
     () => (anchorPoint ? createVirtualAnchor(anchorPoint) : null),
     [anchorPoint?.x, anchorPoint?.y],
   );
-  const resilientAnchor = useResilientElementAnchor(anchorEl, open);
+  const resilientAnchor = useResilientElementAnchor(anchorEl);
 
-  const anchor = virtualAnchor ?? resilientAnchor ?? undefined;
+  const resolvedAnchor = virtualAnchor ?? resilientAnchor ?? undefined;
+  const resolvedSideOffset = anchorPoint ? 2 : sideOffset;
+  // Preserve the active anchor & placement throughout the 135ms exit transition so menus whose trigger
+  // hides (e.g. hover-only `...` buttons) or whose `anchorPoint` clears on close never jump to (0, 0).
+  const lastPlacementRef = useRef({
+    anchor: resolvedAnchor,
+    side,
+    align,
+    sideOffset: resolvedSideOffset,
+  });
+  if (open !== false && resolvedAnchor) {
+    lastPlacementRef.current = {
+      anchor: resolvedAnchor,
+      side,
+      align,
+      sideOffset: resolvedSideOffset,
+    };
+  }
+  const anchor =
+    open === false ? (lastPlacementRef.current.anchor ?? resolvedAnchor) : resolvedAnchor;
+  const effectiveSide = open === false ? lastPlacementRef.current.side : side;
+  const effectiveAlign = open === false ? lastPlacementRef.current.align : align;
+  const effectiveSideOffset =
+    open === false ? lastPlacementRef.current.sideOffset : resolvedSideOffset;
 
   return (
     <BaseMenu.Root
@@ -140,16 +162,16 @@ export const DropdownMenu: React.FC<DropdownMenuProps> = ({
       <BaseMenu.Portal>
         <BaseMenu.Positioner
           anchor={anchor}
-          side={side}
-          align={align}
-          sideOffset={anchorPoint ? 2 : sideOffset}
+          side={effectiveSide}
+          align={effectiveAlign}
+          sideOffset={effectiveSideOffset}
           collisionPadding={10}
           sticky
           positionMethod="fixed"
           className="z-[170] outline-none"
         >
           <BaseMenu.Popup
-            data-charkle-popover-open="true"
+            data-charkle-popover-open={open === false ? undefined : 'true'}
             className={`${MENU_POPUP_CLASS} ${className}`}
             {...stopSurfacePropagation}
           >
@@ -213,7 +235,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           className="z-[150] outline-none"
         >
           <BaseContextMenu.Popup
-            data-charkle-popover-open="true"
+            data-charkle-popover-open={open === false ? undefined : 'true'}
             className={`${MENU_POPUP_CLASS} ${className}`}
             {...stopSurfacePropagation}
           >

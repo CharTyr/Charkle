@@ -913,47 +913,71 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
     [pendingDeleteWithContents, allAssets, folders],
   );
 
-  if (tree.length === 0) {
-    return (
-      <div className="px-2.5 py-2 text-[12px] text-[var(--text-tertiary)]">
-        暂无文件夹，点击 + 或拖入外部文件夹
-      </div>
-    );
+  // Retain last non-empty confirmation payload so closing/confirming never flashes an empty
+  // folder name ("删除「」及其中素材？") during the 135ms ContentDialog exit animation.
+  const lastPendingDeleteRef = useRef<{ targets: FolderRecord[]; subtreeCount: number }>({
+    targets: [],
+    subtreeCount: 0,
+  });
+  if (pendingDeleteWithContents.length > 0) {
+    lastPendingDeleteRef.current = {
+      targets: pendingDeleteWithContents,
+      subtreeCount: pendingSubtreeCount,
+    };
   }
+  const dialogTargets =
+    pendingDeleteWithContents.length > 0
+      ? pendingDeleteWithContents
+      : lastPendingDeleteRef.current.targets;
+  const dialogSubtreeCount =
+    pendingDeleteWithContents.length > 0
+      ? pendingSubtreeCount
+      : lastPendingDeleteRef.current.subtreeCount;
 
   return (
     <>
-      <div className="flex flex-col gap-0.5">
-        {tree.map((node) => (
-          <FolderRow
-            key={node.folder.id}
-            node={node}
-            allFolders={folders}
-            activeFolderId={activeFolderId}
-            suppressSelectionMotion={suppressSelectionMotion}
-            selectedFolderIds={selectedFolderIds}
-            expandedIds={expandedIds}
-            onToggleExpand={toggleExpand}
-            onEnsureExpanded={ensureExpanded}
-            onRowClick={handleRowClick}
-            onCreateSubfolder={onCreateSubfolder}
-            onRenameFolder={onRenameFolder}
-            onMoveFolderToRoot={handleMoveToRoot}
-            onUpdateAppearanceBatch={handleUpdateAppearanceBatch}
-            onDeleteFolders={handleDeleteBatch}
-            onRequestDeleteWithContents={setPendingDeleteWithContents}
-          />
-        ))}
-      </div>
+      {tree.length === 0 ? (
+        <div className="px-2.5 py-2 text-[12px] text-[var(--text-tertiary)]">
+          暂无文件夹，点击 + 或拖入外部文件夹
+        </div>
+      ) : (
+        <div className="flex flex-col gap-0.5">
+          {tree.map((node) => (
+            <FolderRow
+              key={node.folder.id}
+              node={node}
+              allFolders={folders}
+              activeFolderId={activeFolderId}
+              suppressSelectionMotion={suppressSelectionMotion}
+              selectedFolderIds={selectedFolderIds}
+              expandedIds={expandedIds}
+              onToggleExpand={toggleExpand}
+              onEnsureExpanded={ensureExpanded}
+              onRowClick={handleRowClick}
+              onCreateSubfolder={onCreateSubfolder}
+              onRenameFolder={onRenameFolder}
+              onMoveFolderToRoot={handleMoveToRoot}
+              onUpdateAppearanceBatch={handleUpdateAppearanceBatch}
+              onDeleteFolders={handleDeleteBatch}
+              onRequestDeleteWithContents={setPendingDeleteWithContents}
+            />
+          ))}
+        </div>
+      )}
 
-      {/* Destructive Delete Folder + Contents Confirmation Modal */}
+      {/* Destructive Delete Folder + Contents Confirmation Modal (always mounted even when the last
+          folder is removed so Base UI finishes its exit transition and focus handoff cleanly;
+          zIndexBase=180 sits above fading DropdownMenu z-[170] and closeOnBackdrop=false matches
+          WinUI 3 destructive ContentDialog behavior so rapid clicks cannot dismiss it by accident) */}
       <ModalShell
         open={pendingDeleteWithContents.length > 0}
         onClose={() => setPendingDeleteWithContents([])}
+        closeOnBackdrop={false}
+        zIndexBase={180}
         title={
-          pendingDeleteWithContents.length > 1
-            ? `删除所选 ${pendingDeleteWithContents.length} 个文件夹及其中素材？`
-            : `删除「${pendingDeleteWithContents[0]?.name ?? ''}」及其中素材？`
+          dialogTargets.length > 1
+            ? `删除所选 ${dialogTargets.length} 个文件夹及其中素材？`
+            : `删除「${dialogTargets[0]?.name ?? ''}」及其中素材？`
         }
         width="sm"
         footer={
@@ -966,7 +990,9 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
               onClick={async () => {
                 const targets = pendingDeleteWithContents.map((f) => f.id);
                 setPendingDeleteWithContents([]);
-                await handleDeleteBatch(targets, true);
+                if (targets.length > 0) {
+                  await handleDeleteBatch(targets, true);
+                }
               }}
             >
               连同素材一起删除
@@ -975,8 +1001,8 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
         }
       >
         <p className="text-[13px] text-[var(--text-secondary)] leading-relaxed charkle-prose">
-          {pendingSubtreeCount > 0
-            ? `将删除所选文件夹及其子文件夹，并将里面的 ${pendingSubtreeCount} 项素材一并移至回收站（可在回收站中恢复或彻底删除）。`
+          {dialogSubtreeCount > 0
+            ? `将删除所选文件夹及其子文件夹，并将里面的 ${dialogSubtreeCount} 项素材一并移至回收站（可在回收站中恢复或彻底删除）。`
             : '将删除所选文件夹及其子文件夹。'}
         </p>
       </ModalShell>

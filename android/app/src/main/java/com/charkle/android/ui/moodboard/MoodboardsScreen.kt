@@ -1,5 +1,3 @@
-@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
-
 package com.charkle.android.ui.moodboard
 
 import androidx.compose.foundation.background
@@ -18,13 +16,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -32,25 +27,13 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesomeMosaic
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
-import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.PushPin
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -62,16 +45,26 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.charkle.android.core.MoodboardSummaryDto
-import com.charkle.android.designsystem.CharkleConnectedButtonGroup
-import com.charkle.android.designsystem.ConnectedActionItem
 import com.charkle.android.designsystem.EmptyVignetteKind
-import com.charkle.android.designsystem.LocalCharkleExtendedColors
+import com.charkle.android.designsystem.FluentButton
+import com.charkle.android.designsystem.FluentButtonSize
+import com.charkle.android.designsystem.FluentButtonVariant
+import com.charkle.android.designsystem.FluentDialogShell
+import com.charkle.android.designsystem.FluentHairlineDivider
+import com.charkle.android.designsystem.FluentIconButton
+import com.charkle.android.designsystem.FluentRadii
+import com.charkle.android.designsystem.FluentTextField
+import com.charkle.android.designsystem.LocalCharkleFluentColors
 import com.charkle.android.designsystem.MiniatureEmptyState
+import com.charkle.android.designsystem.fluentCardBorder
+import com.charkle.android.designsystem.fluentFlyoutBorder
 import com.charkle.android.designsystem.parseHexColor
 import com.charkle.android.store.CharkleAppStore
 import com.charkle.android.store.CharkleUiState
@@ -84,8 +77,10 @@ fun MoodboardsScreen(
     state: CharkleUiState,
     store: CharkleAppStore,
     onOpenBoard: (String) -> Unit,
+    isExpandedWidth: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    val c = LocalCharkleFluentColors.current
     var showCreateDialog by remember { mutableStateOf(false) }
     var newBoardTitle by remember { mutableStateOf("") }
     var renamingBoard by remember { mutableStateOf<MoodboardSummaryDto?>(null) }
@@ -109,66 +104,82 @@ fun MoodboardsScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .statusBarsPadding()
+            .background(c.canvasSurface)
     ) {
+        // Fluent 2 sticky section header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("情绪板", style = MaterialTheme.typography.headlineSmall)
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "情绪板",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = c.textPrimary
+                    )
+                    if (state.boards.isNotEmpty()) {
+                        Text(
+                            text = "${state.boards.size} 个",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = c.textTertiary
+                        )
+                    }
+                }
                 Text(
-                    "支持自由画布、自动杂志排版与 Figma (.charkleboard) 导出",
+                    text = "支持自由画布、自动杂志排版与 Figma (.charkleboard) 导出",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = c.textSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Spacer(Modifier.width(8.dp))
-            FilledTonalButton(
+            Spacer(Modifier.width(10.dp))
+            FluentButton(
                 onClick = {
                     newBoardTitle = ""
                     showCreateDialog = true
                 },
-                shape = CircleShape
+                variant = FluentButtonVariant.Accent,
+                size = FluentButtonSize.Sm
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("新建")
+                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Text("新建", style = MaterialTheme.typography.labelLarge)
             }
         }
+        FluentHairlineDivider()
 
         if (state.boards.isEmpty()) {
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    MiniatureEmptyState(
-                        kind = EmptyVignetteKind.EmptyMoodboard,
-                        title = "还没有情绪板",
-                        subtitle = "创建一个情绪板，自由拼贴灵感素材、色板、便签与手写批注，并与 Mac / Windows 双向无损同步。"
-                    )
-                    Spacer(Modifier.height(14.dp))
-                    Button(
-                        onClick = {
-                            newBoardTitle = ""
-                            showCreateDialog = true
-                        },
-                        shape = CircleShape
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("创建第一个情绪板")
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                MiniatureEmptyState(
+                    kind = EmptyVignetteKind.EmptyMoodboard,
+                    title = "还没有情绪板",
+                    subtitle = "创建一个情绪板，自由拼贴灵感素材、色板、便签与手写批注，并与 Mac / Windows 双向无损同步。",
+                    actionLabel = "创建第一个情绪板",
+                    onAction = {
+                        newBoardTitle = ""
+                        showCreateDialog = true
                     }
-                }
+                )
             }
         } else {
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 172.dp),
-                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 112.dp),
+                columns = GridCells.Adaptive(minSize = if (isExpandedWidth) 220.dp else 172.dp),
+                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.weight(1f)
@@ -192,76 +203,108 @@ fun MoodboardsScreen(
     }
 
     if (showCreateDialog) {
-        AlertDialog(
+        FluentDialogShell(
+            title = "新建情绪板",
+            subtitle = "创建后将立即进入自由画布工作台",
             onDismissRequest = { showCreateDialog = false },
-            title = { Text("新建情绪板") },
-            text = {
-                OutlinedTextField(
-                    value = newBoardTitle,
-                    onValueChange = { newBoardTitle = it },
-                    placeholder = { Text("例如：陶土陶瓷光影 / 杂志排版") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { submitCreateBoard() }),
-                    modifier = Modifier.fillMaxWidth()
-                )
+            dismissButton = {
+                FluentButton(
+                    onClick = { showCreateDialog = false },
+                    variant = FluentButtonVariant.Standard,
+                    size = FluentButtonSize.Sm
+                ) {
+                    Text("取消", style = MaterialTheme.typography.labelLarge)
+                }
             },
             confirmButton = {
-                Button(onClick = { submitCreateBoard() }) { Text("创建并进入") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCreateDialog = false }) { Text("取消") }
+                FluentButton(
+                    onClick = { submitCreateBoard() },
+                    variant = FluentButtonVariant.Accent,
+                    size = FluentButtonSize.Sm
+                ) {
+                    Text("创建并进入", style = MaterialTheme.typography.labelLarge)
+                }
             }
-        )
+        ) {
+            FluentTextField(
+                value = newBoardTitle,
+                onValueChange = { newBoardTitle = it },
+                placeholder = "例如：陶土陶瓷光影 / 杂志排版",
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submitCreateBoard() }),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
     }
 
     renamingBoard?.let { target ->
-        AlertDialog(
+        FluentDialogShell(
+            title = "重命名情绪板",
             onDismissRequest = { renamingBoard = null },
-            title = { Text("重命名情绪板") },
-            text = {
-                OutlinedTextField(
-                    value = renameDraft,
-                    onValueChange = { renameDraft = it },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { submitRenameBoard(target) }),
-                    modifier = Modifier.fillMaxWidth()
-                )
+            dismissButton = {
+                FluentButton(
+                    onClick = { renamingBoard = null },
+                    variant = FluentButtonVariant.Standard,
+                    size = FluentButtonSize.Sm
+                ) {
+                    Text("取消", style = MaterialTheme.typography.labelLarge)
+                }
             },
             confirmButton = {
-                Button(
+                FluentButton(
                     onClick = { submitRenameBoard(target) },
-                    enabled = renameDraft.isNotBlank()
-                ) { Text("保存") }
-            },
-            dismissButton = {
-                TextButton(onClick = { renamingBoard = null }) { Text("取消") }
+                    enabled = renameDraft.isNotBlank(),
+                    variant = FluentButtonVariant.Accent,
+                    size = FluentButtonSize.Sm
+                ) {
+                    Text("保存", style = MaterialTheme.typography.labelLarge)
+                }
             }
-        )
+        ) {
+            FluentTextField(
+                value = renameDraft,
+                onValueChange = { renameDraft = it },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submitRenameBoard(target) }),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
     }
 
     deletingBoard?.let { target ->
-        AlertDialog(
+        FluentDialogShell(
+            title = "删除情绪板",
             onDismissRequest = { deletingBoard = null },
-            title = { Text("删除情绪板") },
-            text = { Text("确认删除「${target.title}」？原素材库中的图片文件不会被删除。") },
+            dismissButton = {
+                FluentButton(
+                    onClick = { deletingBoard = null },
+                    variant = FluentButtonVariant.Standard,
+                    size = FluentButtonSize.Sm
+                ) {
+                    Text("取消", style = MaterialTheme.typography.labelLarge)
+                }
+            },
             confirmButton = {
-                Button(
+                FluentButton(
                     onClick = {
                         store.deleteMoodboard(target.id)
                         deletingBoard = null
                     },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError
-                    )
-                ) { Text("删除情绪板") }
-            },
-            dismissButton = {
-                TextButton(onClick = { deletingBoard = null }) { Text("取消") }
+                    variant = FluentButtonVariant.Danger,
+                    size = FluentButtonSize.Sm
+                ) {
+                    Text("删除情绪板", style = MaterialTheme.typography.labelLarge)
+                }
             }
-        )
+        ) {
+            Text(
+                text = "确认删除「${target.title}」？原素材库中的图片文件不会被删除。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = c.textSecondary
+            )
+        }
     }
 }
 
@@ -275,7 +318,7 @@ private fun MoodboardCard(
     onTogglePin: () -> Unit,
     onDelete: () -> Unit
 ) {
-    val isDark = LocalCharkleExtendedColors.current.isDark
+    val c = LocalCharkleFluentColors.current
     val previewIds = remember(board.previewAssetIDs) { board.previewAssetIDs.take(3) }
     var previewFiles by remember(previewIds) {
         mutableStateOf(previewIds.mapNotNull { thumbFileCache[it.uppercase()] })
@@ -301,189 +344,193 @@ private fun MoodboardCard(
     val tintAccent = remember(board.paletteHexes) {
         board.paletteHexes.firstOrNull()?.let { parseHexColor(it) }
     }
-    val cookieShape = MaterialShapes.Cookie6Sided.toShape()
     var menuExpanded by remember { mutableStateOf(false) }
 
-    val cardSurface = if (isDark) {
-        MaterialTheme.colorScheme.surfaceContainer
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerLowest
-    }
-    val overlayButtonSurface = if (isDark) {
-        MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f)
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.92f)
-    }
-
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = cardSurface,
-        tonalElevation = 1.dp,
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(20.dp))
-            .clip(RoundedCornerShape(20.dp))
-            .clickable(onClick = onOpen)
+            .clip(FluentRadii.CardShape)
+            .background(c.cardSolidSurface, FluentRadii.CardShape)
+            .fluentCardBorder(FluentRadii.CardShape)
+            .clickable(role = Role.Button, onClick = onOpen)
     ) {
-        Column {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(1.25f)
-                    .background(
-                        tintAccent?.copy(alpha = if (isDark) 0.20f else 0.14f)
-                            ?: if (isDark) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainer
-                    )
-            ) {
-                when {
-                    previewFiles.size >= 3 -> {
-                        Row(
-                            modifier = Modifier.fillMaxSize(),
-                            horizontalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            AsyncImage(
-                                model = previewFiles[0],
-                                contentDescription = board.title,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.weight(1.2f).fillMaxHeight()
-                            )
-                            Column(
-                                modifier = Modifier.weight(1f).fillMaxHeight(),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                AsyncImage(
-                                    model = previewFiles[1],
-                                    contentDescription = null,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.weight(1f).fillMaxWidth()
-                                )
-                                AsyncImage(
-                                    model = previewFiles[2],
-                                    contentDescription = null,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.weight(1f).fillMaxWidth()
-                                )
-                            }
-                        }
-                    }
-                    previewFiles.size == 2 -> {
-                        Row(
-                            modifier = Modifier.fillMaxSize(),
-                            horizontalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            previewFiles.forEach { file ->
-                                AsyncImage(
-                                    model = file,
-                                    contentDescription = board.title,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.weight(1f).fillMaxHeight()
-                                )
-                            }
-                        }
-                    }
-                    previewFiles.size == 1 -> {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1.25f)
+                .background(
+                    tintAccent?.copy(alpha = if (c.isDark) 0.14f else 0.08f) ?: c.subtleSurface
+                )
+        ) {
+            when {
+                previewFiles.size >= 3 -> {
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalArrangement = Arrangement.spacedBy(1.5.dp)
+                    ) {
                         AsyncImage(
                             model = previewFiles[0],
                             contentDescription = board.title,
                             contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier
+                                .weight(1.2f)
+                                .fillMaxHeight()
                         )
-                    }
-                    else -> {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Rounded.AutoAwesomeMosaic,
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                            verticalArrangement = Arrangement.spacedBy(1.5.dp)
+                        ) {
+                            AsyncImage(
+                                model = previewFiles[1],
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                                modifier = Modifier.size(34.dp)
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                            )
+                            AsyncImage(
+                                model = previewFiles[2],
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
                             )
                         }
                     }
                 }
 
-                if (board.pinnedOffline) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f),
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(8.dp)
+                previewFiles.size == 2 -> {
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalArrangement = Arrangement.spacedBy(1.5.dp)
                     ) {
-                        Icon(
-                            Icons.Rounded.PushPin,
-                            contentDescription = "已离线置顶",
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(5.dp).size(13.dp)
-                        )
+                        previewFiles.forEach { file ->
+                            AsyncImage(
+                                model = file,
+                                contentDescription = board.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                            )
+                        }
                     }
                 }
 
-                Box(modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp)) {
-                    CharkleConnectedButtonGroup(
-                        height = 34.dp,
-                        containerColor = overlayButtonSurface,
-                        contentColor = MaterialTheme.colorScheme.onSurface,
-                        items = listOf(
-                            ConnectedActionItem(
-                                icon = Icons.Rounded.PlayArrow,
-                                contentDescription = "打开情绪板",
-                                onClick = onOpen
-                            ),
-                            ConnectedActionItem(
-                                icon = Icons.Rounded.MoreVert,
-                                contentDescription = "更多操作",
-                                onClick = { menuExpanded = true }
-                            )
-                        )
+                previewFiles.size == 1 -> {
+                    AsyncImage(
+                        model = previewFiles[0],
+                        contentDescription = board.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
                     )
-                    DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                        DropdownMenuItem(
-                            text = { Text("重命名") },
-                            leadingIcon = { Icon(Icons.Rounded.DriveFileRenameOutline, null) },
-                            onClick = { menuExpanded = false; onRename() }
-                        )
-                        DropdownMenuItem(
-                            text = { Text(if (board.pinnedOffline) "取消离线置顶" else "离线置顶") },
-                            leadingIcon = { Icon(Icons.Rounded.PushPin, null) },
-                            onClick = { menuExpanded = false; onTogglePin() }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("删除情绪板", color = MaterialTheme.colorScheme.error) },
-                            leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
-                            onClick = { menuExpanded = false; onDelete() }
+                }
+
+                else -> {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesomeMosaic,
+                            contentDescription = null,
+                            tint = c.textTertiary.copy(alpha = 0.45f),
+                            modifier = Modifier.size(30.dp)
                         )
                     }
                 }
             }
-            Column(modifier = Modifier.padding(14.dp)) {
-                Text(
-                    text = board.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
+
+            if (board.pinnedOffline) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                        .clip(FluentRadii.ControlShape)
+                        .background(c.acrylicSurface, FluentRadii.ControlShape)
+                        .fluentFlyoutBorder(FluentRadii.ControlShape)
+                        .padding(5.dp)
                 ) {
-                    Text(
-                        text = "${board.itemCount} 个元素",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    Icon(
+                        imageVector = Icons.Rounded.PushPin,
+                        contentDescription = "已离线置顶",
+                        tint = c.accent,
+                        modifier = Modifier.size(13.dp)
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        board.paletteHexes.take(4).forEach { hex ->
-                            parseHexColor(hex)?.let { c ->
-                                Box(
-                                    Modifier
-                                        .size(13.dp)
-                                        .clip(cookieShape)
-                                        .background(c)
-                                        .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, cookieShape)
-                                )
-                            }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+            ) {
+                FluentIconButton(
+                    icon = Icons.Rounded.MoreHoriz,
+                    contentDescription = "更多操作",
+                    onClick = { menuExpanded = true },
+                    variant = FluentButtonVariant.Acrylic,
+                    iconSize = 16.dp,
+                    buttonSize = 28.dp
+                )
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    containerColor = c.elevatedSurface
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("重命名", color = c.textPrimary) },
+                        leadingIcon = { Icon(Icons.Rounded.DriveFileRenameOutline, null, tint = c.textSecondary) },
+                        onClick = { menuExpanded = false; onRename() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (board.pinnedOffline) "取消离线置顶" else "离线置顶", color = c.textPrimary) },
+                        leadingIcon = { Icon(Icons.Rounded.PushPin, null, tint = c.textSecondary) },
+                        onClick = { menuExpanded = false; onTogglePin() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("删除情绪板", color = c.danger) },
+                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = c.danger) },
+                        onClick = { menuExpanded = false; onDelete() }
+                    )
+                }
+            }
+        }
+
+        FluentHairlineDivider()
+
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = board.title,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
+                color = c.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "${board.itemCount} 个元素",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = c.textTertiary
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    board.paletteHexes.take(4).forEach { hex ->
+                        parseHexColor(hex)?.let { swatch ->
+                            Box(
+                                modifier = Modifier
+                                    .size(12.dp)
+                                    .clip(FluentRadii.ControlShape)
+                                    .background(swatch)
+                                    .border(0.5.dp, c.strokeCard, FluentRadii.ControlShape)
+                            )
                         }
                     }
                 }

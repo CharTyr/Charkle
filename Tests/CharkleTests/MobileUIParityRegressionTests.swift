@@ -157,4 +157,51 @@ struct MobileUIParityRegressionTests {
         #expect(designDoc.contains("手动打标拼音联想"))
         #expect(designDoc.contains("videoClipAnnotations"))
     }
+
+    @Test("iOS bottom search bar uses direct submit/dismiss action without redundant scope popover and animates keyboard dismissal smoothly")
+    func mobileSearchBarDirectActionAndSmoothKeyboardDismissContracts() throws {
+        let tabBar = try readSource("ios/CharkleMobile/Views/LiquidGlassMorphingTabBar.swift")
+        let rootShell = try readSource("ios/CharkleMobile/Views/RootShellView.swift")
+        let theme = try readSource("ios/CharkleMobile/DesignSystem/MobileTheme.swift")
+        let filterBar = try readSource("ios/CharkleMobile/Views/FilterBarView.swift")
+
+        // 1. No redundant scope popover menu on bottom search bar; direct submit / keyboard-dismiss button instead
+        #expect(!tabBar.contains("searchScopePopoverMenu"))
+        #expect(!tabBar.contains("isScopeMenuOpen"))
+        #expect(tabBar.contains("keyboard.chevron.compact.down"))
+        #expect(tabBar.contains("store.submitSearch()"))
+
+        // 2. Smooth UIKit-synchronized keyboard tracking + tab-stack keyboard safe-area isolation
+        #expect(theme.contains("final class MobileKeyboardObserver"))
+        #expect(theme.contains("keyboardWillChangeFrameNotification"))
+        #expect(theme.contains("keyboardWillHideNotification"))
+        #expect(theme.contains("static func dismissFromScroll()"))
+        #expect(rootShell.contains("struct CompactKeyboardFloatingDock"))
+        #expect(rootShell.contains("keyboardObserver.bottomOverlap"))
+        #expect(rootShell.contains(".ignoresSafeArea(.keyboard, edges: .bottom)"))
+
+        // 3. VisualSearchTabView caches distributed masonry columns and tracks width-only geometry
+        #expect(filterBar.contains("class VisualSearchColumnsCache"))
+        #expect(filterBar.contains(".onGeometryChange(for: CGFloat.self)"))
+
+        // 4. Scroll-down minimized Liquid Glass dock collapses to left active-tab circle & right search circle
+        //    and only expands back on tap (never auto-expanding on mid-list upward scroll)
+        let gallery = try readSource("ios/CharkleMobile/Views/MasonryGalleryView.swift")
+        let inbox = try readSource("ios/CharkleMobile/Views/InboxTriageView.swift")
+        let moodboards = try readSource("ios/CharkleMobile/Views/MoodboardsListView.swift")
+        let compactIndex = try readSource("ios/CharkleMobile/Views/MobileCompactIndexGalleryView.swift")
+        let settings = try readSource("ios/CharkleMobile/Views/MobileSettingsView.swift")
+        #expect(theme.contains("final class MobileDockMinimizeController"))
+        #expect(theme.contains("func charkleMinimizeDockOnScroll("))
+        #expect(tabBar.contains("minimizedLeftCornerCircle"))
+        #expect(tabBar.contains("minimizedRightSearchCircle"))
+        #expect(tabBar.contains("dockMinimizeController.expand()"))
+        #expect(rootShell.contains(".environment(\\.mobileDockMinimizeController, dockMinimizeController)"))
+        #expect(gallery.contains(".charkleMinimizeDockOnScroll("))
+        #expect(compactIndex.contains(".charkleMinimizeDockOnScroll("))
+        #expect(inbox.contains(".charkleMinimizeDockOnScroll()"))
+        #expect(moodboards.contains(".charkleMinimizeDockOnScroll()"))
+        #expect(filterBar.contains(".charkleMinimizeDockOnScroll()"))
+        #expect(settings.contains(".charkleMinimizeDockOnScroll("))
+    }
 }

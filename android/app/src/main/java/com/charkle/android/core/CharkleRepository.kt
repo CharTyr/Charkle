@@ -23,6 +23,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
 import uniffi.charkle_android_ffi.AndroidEngineEventListener
 import uniffi.charkle_android_ffi.AndroidEngineHandle
+import uniffi.charkle_android_ffi.GoogleLoopbackAuthStartDto
 import uniffi.charkle_android_ffi.GoogleOAuthClientSummaryDto
 import uniffi.charkle_android_ffi.GooglePkceStartDto
 
@@ -432,6 +433,13 @@ class CharkleRepository(
         json.decodeFromString(awaitEngine().syncNowJson())
     }
 
+    suspend fun syncQuietlyIfReady(respectAutoSyncEnabled: Boolean = true): SyncReportDto? =
+        withContext(Dispatchers.IO) {
+            awaitEngine().syncQuietlyIfReadyJson(respectAutoSyncEnabled)?.let {
+                json.decodeFromString(it)
+            }
+        }
+
     suspend fun syncBackend(backendId: String): SyncReportDto = withContext(Dispatchers.IO) {
         json.decodeFromString(awaitEngine().syncBackendJson(backendId))
     }
@@ -446,6 +454,10 @@ class CharkleRepository(
 
     suspend fun hasGoogleOAuthClient(): Boolean = withContext(Dispatchers.IO) {
         awaitEngine().hasGoogleOauthClient()
+    }
+
+    suspend fun googleOAuthClientSummary(): GoogleOAuthClientSummaryDto? = withContext(Dispatchers.IO) {
+        awaitEngine().googleOauthClientSummary()
     }
 
     suspend fun saveGoogleOAuthClientId(
@@ -463,6 +475,27 @@ class CharkleRepository(
     suspend fun googleOAuthSignOut() = withContext(Dispatchers.IO) {
         awaitEngine().googleOauthSignOut()
     }
+
+    suspend fun startGoogleLoopbackAuth(
+        fullDriveScope: Boolean = true,
+        forceAccountPicker: Boolean = false
+    ): GoogleLoopbackAuthStartDto = withContext(Dispatchers.IO) {
+        awaitEngine().startGoogleLoopbackAuth(fullDriveScope, forceAccountPicker)
+    }
+
+    suspend fun awaitGoogleLoopbackAuth(sessionId: String): SyncStatusDto = withContext(Dispatchers.IO) {
+        val raw = awaitEngine().awaitGoogleLoopbackAuth(sessionId)
+        json.decodeFromString(raw)
+    }
+
+    suspend fun cancelGoogleLoopbackAuth(sessionId: String? = null) = withContext(Dispatchers.IO) {
+        awaitEngine().cancelGoogleLoopbackAuth(sessionId)
+    }
+
+    suspend fun submitGoogleLoopbackCallback(sessionId: String, callbackInput: String) =
+        withContext(Dispatchers.IO) {
+            awaitEngine().submitGoogleLoopbackCallback(sessionId, callbackInput)
+        }
 
     suspend fun prepareGooglePkceAuth(
         redirectUri: String,

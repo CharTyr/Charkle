@@ -10,16 +10,12 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.charkle.android.CharkleApplication
 import com.charkle.android.core.DriveSyncConfigDto
+import com.charkle.android.core.enabledBackends
+import com.charkle.android.core.hasOnlyUnauthenticatedGoogleBackends
 import java.util.concurrent.TimeUnit
 
-internal fun hasActiveSyncTarget(config: DriveSyncConfigDto): Boolean {
-    if (config.backends.isEmpty()) {
-        return config.mode != "localOnly" || config.localLibraryPath.isNotBlank()
-    }
-    return config.backends.any { backend ->
-        backend.isEnabled && (backend.mode != "localOnly" || backend.localLibraryPath.isNotBlank())
-    }
-}
+internal fun hasActiveSyncTarget(config: DriveSyncConfigDto): Boolean =
+    config.enabledBackends().isNotEmpty()
 
 internal fun shouldRetrySyncError(error: Throwable, runAttemptCount: Int): Boolean {
     if (runAttemptCount >= 3) return false
@@ -47,6 +43,10 @@ class CharkleSyncWorker(
         val app = applicationContext as? CharkleApplication ?: return Result.success()
         val config = runCatching { app.repository.syncConfig() }.getOrNull() ?: return Result.success()
         if (!hasActiveSyncTarget(config)) return Result.success()
+        val status = runCatching { app.repository.syncStatus() }.getOrNull()
+        if (status != null && config.hasOnlyUnauthenticatedGoogleBackends(status)) {
+            return Result.success()
+        }
 
         return runCatching {
             val report = app.repository.syncNow()
@@ -62,7 +62,11 @@ class CharkleSyncWorker(
     companion object {
         private const val WORK_NAME = "charkle_periodic_sync"
 
-        fun schedule(context: Context, intervalMinutes: Long) {
+        fun schedule(
+            context: Context,
+            intervalMinutes: Long,
+            replaceExisting: Boolean = true
+        ) {
             val wm = WorkManager.getInstance(context)
             if (intervalMinutes <= 0L) {
                 wm.cancelUniqueWork(WORK_NAME)
@@ -78,7 +82,7 @@ class CharkleSyncWorker(
                 .build()
             wm.enqueueUniquePeriodicWork(
                 WORK_NAME,
-                ExistingPeriodicWorkPolicy.UPDATE,
+                if (replaceExisting) ExistingPeriodicWorkPolicy.UPDATE else ExistingPeriodicWorkPolicy.KEEP,
                 request
             )
         }

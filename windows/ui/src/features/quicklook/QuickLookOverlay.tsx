@@ -95,6 +95,7 @@ import {
   captureVideoElementFrameJpeg,
   type CapturedVideoFrame,
 } from './QuickLookStreamingVideoView';
+import { useResilientVideoError } from './videoPlaybackRecovery';
 import { SocialPostViewer } from './SocialPostViewer';
 import { VideoClipAnnotationPanel } from './VideoClipAnnotationPanel';
 import { VideoDownloadModal } from '../video/VideoDownloadModal';
@@ -256,6 +257,17 @@ const QuickLookVideoStage: React.FC<{
   videoElRefHolder.current = videoElRef;
   const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
   const [failed, setFailed] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
+
+  const effectiveSrc =
+    reloadNonce > 0 ? withQuickLookThumbCacheBust(src, `retry-${reloadNonce}`) : src;
+
+  const { handleError: handleVideoError, handlePlaying: handleVideoPlaying } =
+    useResilientVideoError({
+      src: effectiveSrc,
+      videoRef,
+      onFatalError: () => setFailed(true),
+    });
 
   const teardownVideoElement = useCallback((el: HTMLVideoElement | null) => {
     if (!el) return;
@@ -289,6 +301,7 @@ const QuickLookVideoStage: React.FC<{
 
   useEffect(() => {
     setFailed(false);
+    setReloadNonce(0);
   }, [asset.id, src]);
 
   useEffect(() => {
@@ -311,16 +324,30 @@ const QuickLookVideoStage: React.FC<{
         <VideoClip24Regular className="w-7 h-7 text-[var(--text-tertiary)]" />
         <div className="text-[14px] font-semibold text-[var(--text-primary)]">{asset.title}</div>
         <p className="text-[12.5px] text-[var(--text-secondary)]">
-          当前视频编码或文件暂无法内嵌播放，可在资源管理器中使用系统播放器打开。
+          当前视频编码或文件暂无法内嵌播放，可尝试重新加载或在资源管理器中使用系统播放器打开。
         </p>
-        <Button
-          variant="accent"
-          size="sm"
-          onClick={() => void getTransport().revealInExplorer(asset.id)}
-        >
-          <FolderOpen16Regular className="w-4 h-4" />
-          在资源管理器中显示
-        </Button>
+        <div className="flex items-center justify-center gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            data-testid="quicklook-video-retry-btn"
+            onClick={() => {
+              setFailed(false);
+              setReloadNonce((n) => n + 1);
+            }}
+          >
+            <ArrowClockwise16Regular className="w-4 h-4" />
+            重新加载播放
+          </Button>
+          <Button
+            variant="accent"
+            size="sm"
+            onClick={() => void getTransport().revealInExplorer(asset.id)}
+          >
+            <FolderOpen16Regular className="w-4 h-4" />
+            在资源管理器中显示
+          </Button>
+        </div>
       </div>
     );
   }
@@ -336,17 +363,19 @@ const QuickLookVideoStage: React.FC<{
       ].join(' ')}
     >
       <video
-        key={src}
+        key={effectiveSrc}
         ref={handleVideoRef}
         data-testid="quicklook-local-video"
-        src={src}
+        src={effectiveSrc}
         poster={poster}
         crossOrigin="anonymous"
         controls
         preload="metadata"
         autoPlay={autoPlayVideo}
         playsInline
-        onError={() => setFailed(true)}
+        onPlaying={handleVideoPlaying}
+        onCanPlay={handleVideoPlaying}
+        onError={handleVideoError}
         className={[
           'w-full rounded-[var(--win-radius-card)] shadow-[0_24px_60px_rgba(0,0,0,0.48)] bg-black object-contain',
           previewMode === 'cinema' ? 'max-h-[calc(100vh-156px)]' : 'max-h-[calc(100vh-220px)]',
@@ -412,7 +441,7 @@ export const QuickLookOverlay: React.FC = () => {
   const assets = useLibraryStore((s) => s.assets);
   const allAssets = useLibraryStore((s) => s.allAssets);
   const versionStacksByGroupId = useLibraryStore((s) => s.versionStacksByGroupId);
-  const mediaRevision = useLibraryStore((s) => s.mediaRevision);
+  const videoRevisions = useLibraryStore((s) => s.videoRevisions);
   const thumbnailRevisions = useLibraryStore((s) => s.thumbnailRevisions);
   const bootstrapped = useLibraryStore((s) => s.bootstrapped);
   const updateAssets = useLibraryStore((s) => s.updateAssets);
@@ -666,6 +695,33 @@ export const QuickLookOverlay: React.FC = () => {
     }
   };
 
+  const fullscreenExitGuardUntilRef = useRef<number>(0);
+  const pointerDownInMediaRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (!quickLookAssetId || typeof document === 'undefined') return;
+    const isFullscreenActive = () =>
+      Boolean(
+        document.fullscreenElement ??
+          (document as Document & { webkitFullscreenElement?: Element | null })
+            .webkitFullscreenElement,
+      );
+    let wasFullscreen = isFullscreenActive();
+    const handleFsChange = () => {
+      const nowFullscreen = isFullscreenActive();
+      if (wasFullscreen && !nowFullscreen) {
+        fullscreenExitGuardUntilRef.current = Date.now() + 280;
+      }
+      wasFullscreen = nowFullscreen;
+    };
+    document.addEventListener('fullscreenchange', handleFsChange);
+    document.addEventListener('webkitfullscreenchange', handleFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFsChange);
+      document.removeEventListener('webkitfullscreenchange', handleFsChange);
+    };
+  }, [quickLookAssetId]);
+
   useEffect(() => {
     if (!quickLookAssetId) return;
     const handleKey = (e: KeyboardEvent) => {
@@ -739,10 +795,27 @@ export const QuickLookOverlay: React.FC = () => {
         return;
       }
 
+      const inFullscreen = Boolean(
+        document.fullscreenElement ??
+          (document as Document & { webkitFullscreenElement?: Element | null })
+            .webkitFullscreenElement,
+      );
+
       if (
         (e.key === 'Escape' && !hasPrimaryModifiers) ||
         (e.code === 'Space' && !hasPrimaryModifiers)
       ) {
+        // While HTML5 fullscreen is active, let the browser/video player own Escape (exit
+        // fullscreen) and Space (toggle playback) without dismissing Quick Look.
+        if (inFullscreen) {
+          return;
+        }
+        if (e.key === 'Escape' && Date.now() < fullscreenExitGuardUntilRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          return;
+        }
         if (e.repeat) {
           e.preventDefault();
           e.stopPropagation();
@@ -1188,7 +1261,7 @@ export const QuickLookOverlay: React.FC = () => {
           <QuickLookBoundLocalVideoView
             src={withQuickLookThumbCacheBust(
               transport.originalUrl(active.id),
-              `${active.contentHash || String(active.updatedAt ?? 0)}-${mediaRevision}-${webPlayerRemountNonce}`,
+              `${active.contentHash || active.fileName || active.id}-${videoRevisions[active.id] ?? 0}-${webPlayerRemountNonce}`,
             )}
             poster={previewUrl}
             testId="web-bound-local-video"
@@ -1696,7 +1769,63 @@ export const QuickLookOverlay: React.FC = () => {
           <div className="flex-1 min-h-0 flex overflow-hidden">
             {/* Left Hero Ambient Stage (Smoke scrim + subtle radial ambient tint, pure composited layer) */}
             <div
-              onClick={closeQuickLook}
+              onPointerDown={(e) => {
+                const insideMedia =
+                  e.target instanceof Element &&
+                  Boolean(
+                    e.target.closest(
+                      'video, audio, iframe, button, input, textarea, select, [role="slider"], [data-testid="quicklook-local-video-stage"], [data-testid="quicklook-bound-local-video-stage"], [data-testid="video-bookmark-stage"], [data-testid="social-post-viewer"]',
+                    ),
+                  );
+                pointerDownInMediaRef.current = insideMedia;
+                if (insideMedia && typeof window !== 'undefined') {
+                  window.addEventListener(
+                    'pointerup',
+                    () => {
+                      window.setTimeout(() => {
+                        pointerDownInMediaRef.current = false;
+                      }, 0);
+                    },
+                    { once: true },
+                  );
+                }
+              }}
+              onMouseDown={(e) => {
+                const insideMedia =
+                  e.target instanceof Element &&
+                  Boolean(
+                    e.target.closest(
+                      'video, audio, iframe, button, input, textarea, select, [role="slider"], [data-testid="quicklook-local-video-stage"], [data-testid="quicklook-bound-local-video-stage"], [data-testid="video-bookmark-stage"], [data-testid="social-post-viewer"]',
+                    ),
+                  );
+                pointerDownInMediaRef.current = insideMedia;
+                if (insideMedia && typeof window !== 'undefined') {
+                  window.addEventListener(
+                    'mouseup',
+                    () => {
+                      window.setTimeout(() => {
+                        pointerDownInMediaRef.current = false;
+                      }, 0);
+                    },
+                    { once: true },
+                  );
+                }
+              }}
+              onClick={() => {
+                if (pointerDownInMediaRef.current) {
+                  pointerDownInMediaRef.current = false;
+                  return;
+                }
+                const inFullscreen = Boolean(
+                  document.fullscreenElement ??
+                    (document as Document & { webkitFullscreenElement?: Element | null })
+                      .webkitFullscreenElement,
+                );
+                if (inFullscreen) {
+                  return;
+                }
+                closeQuickLook();
+              }}
               style={{
                 backgroundColor:
                   previewMode === 'cinema'

@@ -77,6 +77,11 @@ const WEBDAV_PASSWORD_VAULT_KEY: &str = "sync.webdav.password";
 /// Maximum bounded follow-up passes after an initial sync pass finishes with leftover
 /// `sync_ops` (e.g. concurrent projecting mutations recorded mid-upload or >10,000 op batches).
 const MAX_FOLLOW_UP_DRAIN_PASSES: usize = 2;
+/// How long an actively streamed/opened original remains protected from automatic LRU cache
+/// eviction (refreshed on every `/original/{id}` Range read and Quick Look open).
+const ACTIVE_ORIGINAL_LEASE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+/// Minimum interval between SQLite `touch_original` writes for the same actively streaming asset.
+const ACTIVE_ORIGINAL_DB_TOUCH_THROTTLE: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct AtomicBoolResetGuard(Arc<AtomicBool>);
 
@@ -143,6 +148,9 @@ pub struct LiveCharkleEngine {
     alpha_thumb_checked: std::sync::Mutex<HashSet<Uuid>>,
     pub(crate) version_stacks_healed: AtomicBool,
     sync_run_lock: Arc<tokio::sync::Mutex<()>>,
+    original_download_locks: std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    active_original_leases: std::sync::Mutex<HashMap<Uuid, std::time::Instant>>,
+    last_db_original_touch: std::sync::Mutex<HashMap<Uuid, std::time::Instant>>,
     is_migrating: Arc<AtomicBool>,
     last_sync_completed_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     auto_sync_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -218,6 +226,9 @@ impl LiveCharkleEngine {
             alpha_thumb_checked: std::sync::Mutex::new(HashSet::new()),
             version_stacks_healed: AtomicBool::new(false),
             sync_run_lock: Arc::new(tokio::sync::Mutex::new(())),
+            original_download_locks: std::sync::Mutex::new(HashMap::new()),
+            active_original_leases: std::sync::Mutex::new(HashMap::new()),
+            last_db_original_touch: std::sync::Mutex::new(HashMap::new()),
             is_migrating: Arc::new(AtomicBool::new(false)),
             last_sync_completed_at: Arc::new(std::sync::Mutex::new(None)),
             auto_sync_handle: std::sync::Mutex::new(None),
@@ -791,7 +802,8 @@ impl LiveCharkleEngine {
             self.append_assets_to_board(bid, &committed)?;
         }
 
-        let keep_ids: HashSet<Uuid> = committed.iter().map(|a| a.id).collect();
+        let keep_ids = self
+            .merge_active_original_leases(&committed.iter().map(|a| a.id).collect::<HashSet<_>>());
         let _ = self
             .media
             .cache_stats_and_evict(&self.db, true, &keep_ids, None)?;
@@ -1170,7 +1182,9 @@ impl LiveCharkleEngine {
         }
 
         if !committed.is_empty() {
-            let keep_ids: HashSet<Uuid> = committed.iter().map(|a| a.id).collect();
+            let keep_ids = self.merge_active_original_leases(
+                &committed.iter().map(|a| a.id).collect::<HashSet<_>>(),
+            );
             let _ = self
                 .media
                 .cache_stats_and_evict(&self.db, true, &keep_ids, None)?;
@@ -1411,9 +1425,10 @@ impl LiveCharkleEngine {
             self.invalidate_closed_set_funnel_cache();
         }
         if patch.pinned_offline == Some(false) {
+            let keep_ids = self.recently_active_original_ids();
             let _ = self
                 .media
-                .cache_stats_and_evict(&self.db, true, &HashSet::new(), None)?;
+                .cache_stats_and_evict(&self.db, true, &keep_ids, None)?;
         }
         if !changed.is_empty() {
             self.emit(EngineEvent::LibraryChanged);
@@ -2060,8 +2075,10 @@ impl LiveCharkleEngine {
         Ok(())
     }
 
-    /// Updates `last_opened_at` locally without emitting a cloud sync operation.
+    /// Updates `last_opened_at` locally without emitting a cloud sync operation, and refreshes
+    /// the in-memory active-playback lease so background cache eviction never reclaims the open asset.
     pub fn mark_asset_opened(&self, id: Uuid) -> CoreResult<Option<AssetRecord>> {
+        self.touch_active_original(id);
         self.db.mark_asset_opened(id)
     }
 
@@ -2968,6 +2985,21 @@ impl LiveCharkleEngine {
 
         if let Some(social_ref) = SocialPostURLParser::parse(&url) {
             if let Some(resolved) = SocialPostResolver::resolve(&social_ref).await {
+                let had_existing_social = current
+                    .rich_metadata
+                    .as_ref()
+                    .and_then(|r| r.social_post.as_ref())
+                    .is_some();
+                let is_sparse_video_fallback = resolved.metadata.platform.is_video_platform()
+                    && resolved.metadata.author_name.trim().is_empty()
+                    && resolved
+                        .metadata
+                        .article_title
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                    && resolved.metadata.body_text.trim().is_empty();
                 let mut merged_meta = match current
                     .rich_metadata
                     .as_ref()
@@ -2978,6 +3010,25 @@ impl LiveCharkleEngine {
                     }
                     None => resolved.metadata,
                 };
+                // When upgrading a previously misclassified `WEB` card via sparse offline fallback,
+                // preserve its cleaned existing title instead of reverting to a bare video ID.
+                if !had_existing_social
+                    && merged_meta.platform.is_video_platform()
+                    && merged_meta
+                        .article_title
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                {
+                    let cleaned = VideoPlatformResolver::strip_video_site_title_suffix(
+                        merged_meta.platform.clone(),
+                        &current.title,
+                    );
+                    if !cleaned.is_empty() {
+                        merged_meta.article_title = Some(cleaned);
+                    }
+                }
                 let mut cover = None;
                 let mut cover_candidates = Vec::new();
                 if let Some(ref thumb) = resolved.primary_thumbnail_url {
@@ -3014,6 +3065,9 @@ impl LiveCharkleEngine {
                             break;
                         }
                     }
+                }
+                if had_existing_social && is_sparse_video_fallback && cover.is_none() {
+                    return Ok(current);
                 }
                 merged_meta.media_fetch_failed = !merged_meta.effective_attachments().is_empty()
                     && cover.is_none()
@@ -3064,6 +3118,22 @@ impl LiveCharkleEngine {
                 if !ocr_parts.is_empty() {
                     current.ocr_text = Some(ocr_parts.join("\n"));
                 }
+                let platform_tag = merged_meta.platform.display_name().to_string();
+                if !current
+                    .tags
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(&platform_tag))
+                {
+                    current.tags.push(platform_tag);
+                }
+                if merged_meta.platform == SocialPlatform::Douyin {
+                    let dy_tag =
+                        crate::media::douyin::douyin_classification_tag(merged_meta.has_video)
+                            .to_string();
+                    if !current.tags.iter().any(|t| t.eq_ignore_ascii_case(&dy_tag)) {
+                        current.tags.push(dy_tag);
+                    }
+                }
                 for tag in resolved.extracted_tags {
                     let clean = tag.trim();
                     if !clean.is_empty()
@@ -3083,6 +3153,7 @@ impl LiveCharkleEngine {
                 }
                 let mut rich = current.rich_metadata.clone().unwrap_or_default();
                 rich.social_post = Some(merged_meta);
+                rich.web_page = None;
                 current.rich_metadata = Some(rich);
                 let saved = self.db.save_asset_locally(&current, true)?;
                 self.emit(EngineEvent::AssetEnriched(saved.id));
@@ -3116,11 +3187,14 @@ impl LiveCharkleEngine {
                     current.notes = desc.clone();
                 }
             }
+            let is_video_page = bm.is_video_page
+                || VideoPlatformURLParser::is_known_video_site_url(&url)
+                || VideoPlatformResolver::embed_player(&url, None, None).is_some();
             let has_rich_web = bm.author_name.is_some()
                 || bm.published_at_text.is_some()
                 || bm.description.is_some()
                 || !bm.attachments.is_empty()
-                || bm.is_video_page
+                || is_video_page
                 || bm.duration_seconds.is_some()
                 || bm.site_name.is_some();
             if has_rich_web {
@@ -3136,7 +3210,7 @@ impl LiveCharkleEngine {
                     published_at_text: bm.published_at_text.clone(),
                     summary: bm.description.clone(),
                     attachments: bm.attachments.clone(),
-                    has_video: bm.is_video_page,
+                    has_video: is_video_page,
                     duration_seconds: bm.duration_seconds,
                     canonical_url: bm.final_url.clone(),
                 });
@@ -3682,9 +3756,10 @@ impl LiveCharkleEngine {
             return Ok(());
         }
         self.db.record(SyncOperationChange::DeleteBoard(id), true)?;
+        let keep = self.recently_active_original_ids();
         let _ = self
             .media
-            .cache_stats_and_evict(&self.db, true, &HashSet::new(), None)?;
+            .cache_stats_and_evict(&self.db, true, &keep, None)?;
         self.emit(EngineEvent::LibraryChanged);
         Ok(())
     }
@@ -3700,9 +3775,10 @@ impl LiveCharkleEngine {
         board.pinned_offline = pinned;
         let saved = self.db.save_board_locally(&board)?;
         if !pinned {
+            let keep = self.recently_active_original_ids();
             let _ = self
                 .media
-                .cache_stats_and_evict(&self.db, true, &HashSet::new(), None)?;
+                .cache_stats_and_evict(&self.db, true, &keep, None)?;
         }
         self.emit(EngineEvent::BoardUpdated(saved.id));
         Ok(saved)
@@ -3769,17 +3845,133 @@ impl LiveCharkleEngine {
         self.media.cached_original(asset)
     }
 
-    pub async fn original_path_or_download(&self, asset_id: Uuid) -> CoreResult<PathBuf> {
+    /// Refreshes the in-memory active playback lease for `asset_id` so automatic LRU cache
+    /// eviction never deletes a cloud original while a media player is streaming it, and
+    /// throttles SQLite `touch_original` updates to avoid per-Range write contention.
+    pub fn touch_active_original(&self, asset_id: Uuid) {
+        let now = std::time::Instant::now();
+        {
+            let mut leases = self
+                .active_original_leases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if leases.len() > 128 {
+                leases
+                    .retain(|_, ts| now.saturating_duration_since(*ts) < ACTIVE_ORIGINAL_LEASE_TTL);
+            }
+            leases.insert(asset_id, now);
+        }
+        let should_touch_db = {
+            let mut last_touches = self
+                .last_db_original_touch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last_touches.len() > 128 {
+                last_touches
+                    .retain(|_, ts| now.saturating_duration_since(*ts) < ACTIVE_ORIGINAL_LEASE_TTL);
+            }
+            let due = last_touches
+                .get(&asset_id)
+                .map(|ts| now.saturating_duration_since(*ts) >= ACTIVE_ORIGINAL_DB_TOUCH_THROTTLE)
+                .unwrap_or(true);
+            if due {
+                last_touches.insert(asset_id, now);
+            }
+            due
+        };
+        if should_touch_db {
+            let _ = self.db.touch_original(asset_id, Utc::now());
+        }
+    }
+
+    /// Returns asset IDs with an active playback/viewing lease that must be excluded from
+    /// automatic LRU eviction.
+    pub fn recently_active_original_ids(&self) -> HashSet<Uuid> {
+        let now = std::time::Instant::now();
+        let mut leases = self
+            .active_original_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        leases.retain(|_, ts| now.saturating_duration_since(*ts) < ACTIVE_ORIGINAL_LEASE_TTL);
+        leases.keys().copied().collect()
+    }
+
+    fn merge_active_original_leases(&self, extra_keep: &HashSet<Uuid>) -> HashSet<Uuid> {
+        let mut keep = self.recently_active_original_ids();
+        keep.extend(extra_keep.iter().copied());
+        keep
+    }
+
+    fn original_download_lock_for(&self, asset_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .original_download_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if locks.len() > 64 {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        locks
+            .entry(asset_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Returns `true` when `asset` has a remote original binding on either the primary backend
+    /// (`drive_file_id`) or any enabled secondary backend (`backend.remoteAssets.<id>`).
+    pub fn has_remote_original_binding(&self, asset: &AssetRecord) -> bool {
+        if asset.drive_file_id.is_some() {
+            return true;
+        }
+        let asset_id_str = format_swift_uuid(&asset.id);
+        let config = self.sync_config();
+        for profile in config.enabled_backends() {
+            if profile.is_primary {
+                continue;
+            }
+            let key = crate::sync::DriveSyncEngine::active_secondary_remote_assets_key(
+                &self.db, profile.id,
+            );
+            if let Ok(Some(map)) = self
+                .db
+                .state::<HashMap<String, crate::models::sync::SecondaryAssetBinding>>(&key)
+            {
+                if map.contains_key(&asset_id_str) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn try_cached_original_fast_path(&self, asset_id: Uuid) -> CoreResult<Option<PathBuf>> {
         if let Some(mut asset) = self.db.asset(asset_id)? {
             if let Some(path) = self.media.cached_original(&asset) {
                 if !asset.is_local_original_cached {
                     asset.is_local_original_cached = true;
                     self.db.put_asset(&asset)?;
                 }
-                self.db.touch_original(asset_id, Utc::now())?;
-                return Ok(path);
+                self.touch_active_original(asset_id);
+                return Ok(Some(path));
             }
         }
+        Ok(None)
+    }
+
+    pub async fn original_path_or_download(&self, asset_id: Uuid) -> CoreResult<PathBuf> {
+        if let Some(path) = self.try_cached_original_fast_path(asset_id)? {
+            return Ok(path);
+        }
+
+        // Single-flight per asset: Chromium `<video>` routinely fires multiple concurrent
+        // Range requests against `/original/{id}` when probing duration/seek headers. Serializing
+        // on-demand cloud downloads prevents duplicate transfers and file-replace races.
+        let download_lock = self.original_download_lock_for(asset_id);
+        let _download_guard = download_lock.lock().await;
+
+        if let Some(path) = self.try_cached_original_fast_path(asset_id)? {
+            return Ok(path);
+        }
+
         let config = self.sync_config();
         let mut ordered = config.enabled_backends();
         ordered.sort_by_key(|p| i32::from(!p.is_primary));
@@ -3817,7 +4009,8 @@ impl LiveCharkleEngine {
                         .await
                     {
                         Ok(downloaded) => {
-                            let mut keep = HashSet::new();
+                            self.touch_active_original(asset_id);
+                            let mut keep = self.recently_active_original_ids();
                             keep.insert(asset_id);
                             let _ = self
                                 .media
@@ -3840,9 +4033,10 @@ impl LiveCharkleEngine {
 
     pub fn set_cache_budget_bytes(&self, bytes: i64) -> CoreResult<i64> {
         let clamped = MediaPipeline::set_cache_budget_bytes(&self.db, bytes)?;
-        let (_, reverted_ids, evicted_other) =
-            self.media
-                .cache_stats_and_evict_with_report(&self.db, true, &HashSet::new(), None)?;
+        let keep = self.recently_active_original_ids();
+        let (_, reverted_ids, evicted_other) = self
+            .media
+            .cache_stats_and_evict_with_report(&self.db, true, &keep, None)?;
         for &id in &reverted_ids {
             self.invalidate_dedup_fingerprint(id);
         }
@@ -5113,9 +5307,10 @@ impl LiveCharkleEngine {
                 || aggregated.has_visible_library_changes()
                 || aggregated.uploaded_ops > 0)
         {
-            if let Err(err) =
-                self.media
-                    .cache_stats_and_evict(&self.db, true, &HashSet::new(), None)
+            let keep = self.recently_active_original_ids();
+            if let Err(err) = self
+                .media
+                .cache_stats_and_evict(&self.db, true, &keep, None)
             {
                 tracing::warn!(error = %err, "Best-effort post-sync LRU eviction failed");
             }
@@ -8202,5 +8397,134 @@ mod tests {
             ops_after > ops_before,
             "Auto-applied Jev formal tags MUST emit HLC sync ops"
         );
+    }
+
+    #[tokio::test]
+    async fn original_path_or_download_deduplicates_concurrent_downloads_and_protects_active_lease()
+    {
+        use std::fs;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = tempdir().unwrap();
+        let engine = Arc::new(LiveCharkleEngine::open(tmp.path()).unwrap());
+
+        let payload: Vec<u8> = (0..65_536usize).map(|i| (i % 251) as u8).collect();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_payload = payload.clone();
+        let server_hits = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = server_payload.clone();
+                let hit_counter = Arc::clone(&server_hits);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = socket.read(&mut req_buf).await;
+                    hit_counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let mut cfg = engine.sync_config();
+        cfg.mode = DriveTransportMode::WebDav;
+        cfg.webdav_server_url = format!("http://127.0.0.1:{}/dav/", addr.port());
+        cfg.webdav_username = "tester".to_string();
+        cfg.webdav_remote_path = "Charkle".to_string();
+        if let Some(primary) = cfg.backends.first_mut() {
+            primary.mode = DriveTransportMode::WebDav;
+            primary.webdav_server_url = cfg.webdav_server_url.clone();
+            primary.webdav_username = cfg.webdav_username.clone();
+            primary.webdav_remote_path = cfg.webdav_remote_path.clone();
+        }
+        engine.save_sync_config(cfg).unwrap();
+
+        let mut video = AssetRecord::new("Cloud Demo Video", "cloud-demo.mp4");
+        video.media_kind = MediaKind::Video;
+        video.mime_type = "video/mp4".to_string();
+        video.drive_file_id = Some("Charkle/Originals/cloud-demo.mp4".to_string());
+        video.is_local_original_cached = false;
+        video.file_size_bytes = payload.len() as i64;
+        let video_id = video.id;
+        engine.db.put_asset(&video).unwrap();
+
+        // Fire 6 concurrent on-demand download requests (simulating Chromium `<video>` Range bursts)
+        let mut join_set = tokio::task::JoinSet::new();
+        for _ in 0..6 {
+            let eng = Arc::clone(&engine);
+            join_set.spawn(async move { eng.original_path_or_download(video_id).await });
+        }
+        let mut paths = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            paths.push(
+                res.unwrap()
+                    .expect("concurrent original download should succeed"),
+            );
+        }
+        server.abort();
+
+        assert_eq!(paths.len(), 6);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "single-flight download lock MUST collapse concurrent requests into 1 cloud fetch"
+        );
+        for p in &paths {
+            assert_eq!(p, &paths[0]);
+            assert_eq!(fs::read(p).unwrap(), payload);
+        }
+
+        // Active playback lease MUST protect the playing cloud video from automatic LRU eviction
+        // while allowing an unleased cloud asset to be evicted cleanly.
+        let mut idle_video = AssetRecord::new("Idle Cloud Video", "idle-cloud.mp4");
+        idle_video.media_kind = MediaKind::Video;
+        idle_video.mime_type = "video/mp4".to_string();
+        idle_video.drive_file_id = Some("Charkle/Originals/idle-cloud.mp4".to_string());
+        idle_video.is_local_original_cached = true;
+        idle_video.file_size_bytes = payload.len() as i64;
+        let idle_staged = tmp.path().join("idle-staged.mp4");
+        fs::write(&idle_staged, &payload).unwrap();
+        let idle_installed = engine
+            .media
+            .install_original(&idle_staged, &idle_video, true)
+            .unwrap();
+        engine.db.put_asset(&idle_video).unwrap();
+        assert!(idle_installed.is_file());
+
+        engine.touch_active_original(video_id);
+        let active_keep = engine.recently_active_original_ids();
+        assert!(active_keep.contains(&video_id));
+        assert!(!active_keep.contains(&idle_video.id));
+
+        let _ = engine
+            .media
+            .cache_stats_and_evict(&engine.db, true, &active_keep, Some(1))
+            .unwrap();
+        assert!(
+            paths[0].is_file(),
+            "actively leased cloud video MUST remain on disk during automatic LRU eviction"
+        );
+        assert!(
+            !idle_installed.is_file(),
+            "idle unleased cloud video should be evicted when budget is exceeded"
+        );
+
+        // Explicit manual cache clear still evicts unpinned cache when requested by the user
+        let _ = engine.evict_cache_now().unwrap();
+        assert!(!paths[0].is_file());
     }
 }

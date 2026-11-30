@@ -66,6 +66,7 @@ struct MoodboardsListView: View {
                     }
                     .padding(14)
                 }
+                .charkleMinimizeDockOnScroll()
                 .refreshable {
                     if store.hasConnectedCloudBackend {
                         await store.syncNow(quiet: false)

@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -35,9 +34,9 @@ enum class EmptyVignetteKind {
 }
 
 /**
- * Miniature UI Vignettes strictly following `DESIGN.md §5.2`:
- * 160x120 aspect rounded plate with subtle 45-degree hatch + 2-3 miniature product shapes
- * and at most 1 accent focal point (never cheesy illustrations or emoji).
+ * Windows Fluent 2 Miniature UI Vignettes (`DESIGN.md §5.2`):
+ * Crisp 160x120dp plate with 10dp Fluent radius, subtle 45-degree hatch, 2-3 miniature
+ * product objects (6dp card radius, 1dp strokes), and at most 1 Studio Cobalt accent focal point.
  */
 @Composable
 fun MiniatureEmptyState(
@@ -46,19 +45,17 @@ fun MiniatureEmptyState(
     subtitle: String,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    val isDark = LocalCharkleExtendedColors.current.isDark
-    val plateColor = if (isDark) {
-        MaterialTheme.colorScheme.surfaceContainerHigh
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerLow
-    }
-    val hatchColor = if (isDark) Color.White.copy(alpha = 0.045f) else Color.Black.copy(alpha = 0.045f)
-    val cardColor = MaterialTheme.colorScheme.surfaceContainerLowest
-    val strokeColor = MaterialTheme.colorScheme.outlineVariant
-    val accent = MaterialTheme.colorScheme.primary
-    val positive = LocalCharkleExtendedColors.current.positive
+    val c = LocalCharkleFluentColors.current
+    val plateColor = if (c.isDark) Color(0xFF26262B) else Color(0xFFFAFAFA)
+    val hatchColor = if (c.isDark) Color.White.copy(alpha = 0.035f) else Color.Black.copy(alpha = 0.05f)
+    val cardColor = c.elevatedSurface
+    val strokeColor = if (c.isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.10f)
+    val accent = c.accent
+    val positive = c.success
 
     Column(
         modifier = modifier
@@ -71,7 +68,7 @@ fun MiniatureEmptyState(
             modifier = Modifier
                 .size(width = 160.dp, height = 120.dp)
                 .drawWithCache {
-                    val corner = 18.dp.toPx()
+                    val corner = 10.dp.toPx()
                     val strokePx = 1.dp.toPx()
                     val stroke = Stroke(width = strokePx)
                     val clip = Path().apply {
@@ -89,13 +86,13 @@ fun MiniatureEmptyState(
                     val pad = 18.dp.toPx()
                     val w = size.width - pad * 2
                     val h = size.height - pad * 2
-                    val cardR = CornerRadius(8.dp.toPx(), 8.dp.toPx())
+                    val cardR = CornerRadius(6.dp.toPx(), 6.dp.toPx())
                     val plateCorner = CornerRadius(corner, corner)
-                    val searchBarCorner = CornerRadius(9.dp.toPx(), 9.dp.toPx())
-                    val inboxCorner = CornerRadius(12.dp.toPx(), 12.dp.toPx())
-                    val connectorWidth = 2.dp.toPx()
-                    val dotRadius = 5.dp.toPx()
-                    val haloRadius = 16.dp.toPx()
+                    val searchBarCorner = CornerRadius(6.dp.toPx(), 6.dp.toPx())
+                    val inboxCorner = CornerRadius(8.dp.toPx(), 8.dp.toPx())
+                    val connectorWidth = 1.75.dp.toPx()
+                    val dotRadius = 4.5.dp.toPx()
+                    val haloRadius = 15.dp.toPx()
 
                     onDrawBehind {
                         clipPath(clip) {
@@ -123,13 +120,13 @@ fun MiniatureEmptyState(
                                 drawRoundRect(strokeColor, Offset(pad, pad), Size(w * 0.45f, h * 0.62f), cardR, style = stroke)
                                 drawRoundRect(cardColor, Offset(pad + w * 0.52f, pad), Size(w * 0.48f, h * 0.40f), cardR)
                                 drawRoundRect(strokeColor, Offset(pad + w * 0.52f, pad), Size(w * 0.48f, h * 0.40f), cardR, style = stroke)
-                                drawRoundRect(accent.copy(alpha = 0.16f), Offset(pad + w * 0.52f, pad + h * 0.48f), Size(w * 0.48f, h * 0.52f), cardR)
+                                drawRoundRect(accent.copy(alpha = 0.14f), Offset(pad + w * 0.52f, pad + h * 0.48f), Size(w * 0.48f, h * 0.52f), cardR)
                                 drawCircle(accent, radius = dotRadius, center = Offset(pad + w * 0.76f, pad + h * 0.74f))
                             }
                             EmptyVignetteKind.InboxZero -> {
                                 drawRoundRect(cardColor, Offset(pad + w * 0.14f, pad + h * 0.14f), Size(w * 0.72f, h * 0.72f), inboxCorner)
                                 drawRoundRect(strokeColor, Offset(pad + w * 0.14f, pad + h * 0.14f), Size(w * 0.72f, h * 0.72f), inboxCorner, style = stroke)
-                                drawCircle(positive.copy(alpha = 0.16f), radius = haloRadius, center = center)
+                                drawCircle(positive.copy(alpha = 0.14f), radius = haloRadius, center = center)
                                 drawCircle(positive, radius = dotRadius, center = center)
                             }
                             EmptyVignetteKind.NoResults -> {
@@ -143,7 +140,7 @@ fun MiniatureEmptyState(
                             EmptyVignetteKind.EmptyMoodboard -> {
                                 drawRoundRect(cardColor, Offset(pad, pad + 8.dp.toPx()), Size(w * 0.44f, h * 0.58f), cardR)
                                 drawRoundRect(strokeColor, Offset(pad, pad + 8.dp.toPx()), Size(w * 0.44f, h * 0.58f), cardR, style = stroke)
-                                drawRoundRect(accent.copy(alpha = 0.15f), Offset(pad + w * 0.50f, pad + 20.dp.toPx()), Size(w * 0.46f, h * 0.52f), cardR)
+                                drawRoundRect(accent.copy(alpha = 0.14f), Offset(pad + w * 0.50f, pad + 20.dp.toPx()), Size(w * 0.46f, h * 0.52f), cardR)
                                 drawLine(accent, Offset(pad + w * 0.44f, pad + h * 0.36f), Offset(pad + w * 0.50f, pad + h * 0.46f), strokeWidth = connectorWidth)
                             }
                         }
@@ -151,24 +148,44 @@ fun MiniatureEmptyState(
                 }
         )
 
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(16.dp))
         Text(
             text = title,
             style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onSurface,
+            color = c.textPrimary,
             textAlign = TextAlign.Center
         )
         Spacer(Modifier.height(6.dp))
         Text(
             text = subtitle,
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = c.textSecondary,
             textAlign = TextAlign.Center
         )
-        if (!actionLabel.isNullOrBlank() && onAction != null) {
+        if ((!actionLabel.isNullOrBlank() && onAction != null) || (!secondaryActionLabel.isNullOrBlank() && onSecondaryAction != null)) {
             Spacer(Modifier.height(16.dp))
-            Button(onClick = onAction) {
-                Text(actionLabel)
+            androidx.compose.foundation.layout.Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (!secondaryActionLabel.isNullOrBlank() && onSecondaryAction != null) {
+                    FluentButton(
+                        onClick = onSecondaryAction,
+                        variant = FluentButtonVariant.Standard,
+                        size = FluentButtonSize.Sm
+                    ) {
+                        Text(secondaryActionLabel, style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+                if (!actionLabel.isNullOrBlank() && onAction != null) {
+                    FluentButton(
+                        onClick = onAction,
+                        variant = FluentButtonVariant.Accent,
+                        size = FluentButtonSize.Sm
+                    ) {
+                        Text(actionLabel, style = MaterialTheme.typography.labelLarge)
+                    }
+                }
             }
         }
     }

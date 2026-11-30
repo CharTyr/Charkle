@@ -82,7 +82,7 @@ const QUICK_COMMANDS: QuickCommandItem[] = [
     keywords: ['去重', '重复', 'dedup', 'duplicate', '智能去重'],
   },
   { id: 'openInbox', title: '前往收件箱清理台', keywords: ['收件箱', 'inbox'] },
-  { id: 'toggleShelf', title: '展开 / 收起顶部悬浮窗', shortcut: 'Alt+Shift+S', keywords: ['悬浮窗', 'shelf'] },
+  { id: 'toggleShelf', title: '展开 / 收起悬浮窗', shortcut: 'Alt+Shift+S', keywords: ['悬浮窗', 'shelf'] },
   { id: 'captureArea', title: '交互式区域截图', shortcut: 'Alt+Shift+A', keywords: ['截图', 'capture'] },
   {
     id: 'cycleTheme',
@@ -269,7 +269,7 @@ export const JumpAnywhereModal: React.FC = () => {
       void getTransport()
         .toggleShelf()
         .catch(() => {
-          pushToast({ message: '无法切换顶部悬浮窗', tone: 'error' });
+          pushToast({ message: '无法切换悬浮窗', tone: 'error' });
         });
     } else if (cmd === 'captureArea') {
       void getTransport()

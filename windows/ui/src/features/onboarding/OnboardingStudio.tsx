@@ -620,7 +620,7 @@ export const OnboardingStudio: React.FC = () => {
     } catch (err) {
       setShelfSettings(prev);
       setActionHint({
-        text: err instanceof Error ? err.message : '保存顶部浮窗设置失败',
+        text: err instanceof Error ? err.message : '保存悬浮窗设置失败',
         isError: true,
       });
     }
@@ -734,8 +734,8 @@ export const OnboardingStudio: React.FC = () => {
 
   const captureSummary = `${
     shelfSettings.enabled
-      ? `浮窗 → ${targetModeLabel(shelfSettings.defaultTargetMode)}`
-      : '浮窗已关闭'
+      ? `悬浮窗 → ${targetModeLabel(shelfSettings.defaultTargetMode)}`
+      : '悬浮窗已关闭'
   } · ${hotkeys.enabled ? '热键已开启' : '热键已关闭'}`;
 
   const aiSummary =
@@ -900,7 +900,7 @@ export const OnboardingStudio: React.FC = () => {
                       {
                         iconName: 'notch',
                         accent: '#3B74E8',
-                        title: '顶部浮窗随手拖',
+                        title: '悬浮窗随手拖',
                         subtitle: '跨应用拖起即收纳，不抢窗口焦点，支持反向拖出复用',
                         target: 2 as OnboardingStep,
                       },
@@ -1250,7 +1250,7 @@ export const OnboardingStudio: React.FC = () => {
                     <div className="flex items-start gap-2">
                       <CharkleIcon name="notch" style="layered" size={30} />
                       <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
-                        拖起素材靠近屏幕顶边即展，不抢焦点、不切桌面。
+                        拖起素材靠近屏幕边缘即展，不抢焦点、不切桌面。
                       </p>
                     </div>
                   </div>
@@ -1263,7 +1263,7 @@ export const OnboardingStudio: React.FC = () => {
                         .toggleShelf()
                         .catch((err) => {
                           pushToast({
-                            message: err instanceof Error ? err.message : '预览顶部浮窗失败',
+                            message: err instanceof Error ? err.message : '预览悬浮窗失败',
                             tone: 'error',
                           });
                         })
@@ -1271,30 +1271,30 @@ export const OnboardingStudio: React.FC = () => {
                     className="w-full"
                   >
                     <CharkleIcon name="notch" style="duotone" size={14} />
-                    <span>预览顶部浮窗 ({hotkeys.toggleShelf})</span>
+                    <span>预览悬浮窗 ({hotkeys.toggleShelf})</span>
                   </SettingsButton>
                 </div>
 
                 {/* Right Live Switches */}
                 <div className="flex-1 min-w-0 overflow-y-auto charkle-scroll-hidden pr-0.5 flex flex-col gap-3">
                   <StepHeading
-                    title="顶部浮窗与快捷采集"
-                    subtitle="在任意应用中拖拽靠近屏幕顶部即可收纳灵感，以下开关即时生效，不需要的项目可留空跳过。"
+                    title="悬浮窗与快捷采集"
+                    subtitle="在任意应用中拖拽靠近屏幕边缘即可收纳灵感，以下开关即时生效，不需要的项目可留空跳过。"
                   />
 
                   <div className="rounded-[12px] bg-[var(--settings-card)] border border-[var(--settings-border)] overflow-hidden">
                     <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
                       <div className="min-w-0">
                         <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                          启用屏幕顶部灵感浮窗
+                          启用悬浮窗
                         </div>
                         <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
-                          拖起图片、链接或文件靠近顶边时自动滑出收纳区
+                          拖起图片、链接或文件靠近屏幕边缘时自动滑出收纳区
                         </div>
                       </div>
                       <SettingsSwitch
                         checked={shelfSettings.enabled}
-                        ariaLabel="引导启用顶部灵感浮窗"
+                        ariaLabel="引导启用悬浮窗"
                         onChange={(enabled) => void persistShelf({ enabled })}
                       />
                     </div>
@@ -1309,16 +1309,16 @@ export const OnboardingStudio: React.FC = () => {
                     >
                       <div className="min-w-0">
                         <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                          悬停顶部中央自动展开
+                          悬停屏幕边缘自动展开
                         </div>
                         <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
-                          鼠标停留在屏幕顶边中央片刻即可浏览最近素材或反向拖出
+                          鼠标停留在悬浮窗停靠边缘中央片刻即可浏览最近素材或反向拖出
                         </div>
                       </div>
                       <SettingsSwitch
                         checked={shelfSettings.hoverTriggerEnabled}
                         disabled={!shelfSettings.enabled}
-                        ariaLabel="引导悬停顶部自动展开"
+                        ariaLabel="引导悬停屏幕边缘自动展开"
                         onChange={(hoverTriggerEnabled) =>
                           void persistShelf({ hoverTriggerEnabled })
                         }
@@ -1338,7 +1338,7 @@ export const OnboardingStudio: React.FC = () => {
                           默认收纳目标
                         </div>
                         <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
-                          拖入浮窗或快捷键采集的新灵感默认落入位置
+                          拖入悬浮窗或快捷键采集的新灵感默认落入位置
                         </div>
                       </div>
                       <SegmentedControl<'inbox' | 'folder' | 'activeMoodboard'>
@@ -1392,7 +1392,7 @@ export const OnboardingStudio: React.FC = () => {
                         </div>
                         <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
                           任意应用中随时按 {hotkeys.captureArea} 截图、{hotkeys.collectClipboard}{' '}
-                          收藏剪贴板与推文、{hotkeys.toggleShelf} 呼出浮窗
+                          收藏剪贴板与推文、{hotkeys.toggleShelf} 呼出悬浮窗
                         </div>
                       </div>
                       <SettingsSwitch
@@ -1425,7 +1425,7 @@ export const OnboardingStudio: React.FC = () => {
                         <kbd className="font-mono font-semibold text-[var(--text-primary)]">
                           {hotkeys.toggleShelf}
                         </kbd>
-                        <div className="mt-0.5">呼出 / 隐藏浮窗</div>
+                        <div className="mt-0.5">呼出 / 隐藏悬浮窗</div>
                       </div>
                       <div className="rounded-[8px] bg-[var(--settings-subtle)] px-2.5 py-1.5">
                         <kbd className="font-mono font-semibold text-[var(--text-primary)]">
@@ -1859,7 +1859,7 @@ export const OnboardingStudio: React.FC = () => {
                       },
                       {
                         iconName: 'notch',
-                        title: '顶部浮窗与采集',
+                        title: '悬浮窗与采集',
                         value: captureSummary,
                         skipped: skippedSteps.has(2),
                         target: 2 as OnboardingStep,

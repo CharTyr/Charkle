@@ -565,11 +565,42 @@ impl DriveTransport for WebDAVTransport {
     }
 
     async fn download_file(&self, file_id: &str, destination: &Path) -> CoreResult<()> {
-        let data = self.download_data(file_id).await?;
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
+        let mut resp = self
+            .request(Method::GET, self.build_url(file_id, false)?)
+            .timeout(Duration::from_secs(600))
+            .send()
+            .await?;
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Err(CoreError::NotFound(file_id.to_string()));
         }
-        fs::write(destination, data)?;
+        if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
+            let body = resp.bytes().await.unwrap_or_default();
+            Self::validate_status(status, &body, &[200, 206])?;
+            return Err(CoreError::Http {
+                status_code: status.as_u16(),
+                message: format!("HTTP {}", status.as_u16()),
+            });
+        }
+        if let Some(parent) = destination.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mut file = tokio::fs::File::create(destination).await?;
+        let write_res: CoreResult<()> = async {
+            while let Some(chunk) = resp.chunk().await? {
+                if !chunk.is_empty() {
+                    tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await?;
+                }
+            }
+            tokio::io::AsyncWriteExt::flush(&mut file).await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = write_res {
+            drop(file);
+            let _ = tokio::fs::remove_file(destination).await;
+            return Err(err);
+        }
         Ok(())
     }
 

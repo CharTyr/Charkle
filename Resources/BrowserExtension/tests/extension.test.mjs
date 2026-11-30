@@ -2811,3 +2811,53 @@ test('Douyin UX upgrades: content.js filter never pollutes knownStreak, picker s
     assert.ok(popupJs.includes(fnName), `popup.js missing ${fnName}`);
   }
 });
+
+test('detectSpecialSource and canonicalDedupKey recognize Bilibili, YouTube, and generic video sites', () => {
+  const biliTracked = detectSpecialSource(
+    'https://www.bilibili.com/video/BV14i1Ez8Ejb/?spm_id_from=333.1007.top_right_bar_window_default_collection.content.click&vd_source=2f4a6384300e501a531ad8a044d02080',
+  );
+  assert.equal(biliTracked.kind, 'bilibili');
+  assert.equal(biliTracked.badgeText, 'B站视频');
+  assert.equal(biliTracked.postID, 'BV14i1Ez8Ejb');
+  assert.equal(
+    canonicalDedupKey(
+      'https://www.bilibili.com/video/BV14i1Ez8Ejb/?spm_id_from=333.1007&vd_source=abc',
+    ),
+    'bili:BV14i1Ez8Ejb',
+  );
+
+  const biliList = detectSpecialSource(
+    'https://www.bilibili.com/list/watchlater?bvid=bv14i1Ez8Ejb&p=3',
+  );
+  assert.equal(biliList.kind, 'bilibili');
+  assert.equal(biliList.postID, 'BV14i1Ez8Ejb');
+  assert.equal(biliList.page, 3);
+  assert.equal(
+    canonicalDedupKey('https://www.bilibili.com/list/watchlater?bvid=bv14i1Ez8Ejb&p=3'),
+    'bili:BV14i1Ez8Ejb:p3',
+  );
+
+  const biliShort = detectSpecialSource('https://b23.tv/XyZ9870');
+  assert.equal(biliShort.kind, 'bilibili');
+  assert.equal(canonicalDedupKey('https://b23.tv/XyZ9870'), 'bili:short:XyZ9870');
+
+  const yt = detectSpecialSource('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s');
+  assert.equal(yt.kind, 'youtube');
+  assert.equal(yt.badgeText, 'YouTube 视频');
+  assert.equal(
+    canonicalDedupKey('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s'),
+    'yt:dQw4w9WgXcQ',
+  );
+  assert.equal(canonicalDedupKey('https://youtu.be/dQw4w9WgXcQ?si=123'), 'yt:dQw4w9WgXcQ');
+
+  for (const url of [
+    'https://vimeo.com/123456789',
+    'https://www.dailymotion.com/video/x8abcde',
+    'https://www.bilibili.com/bangumi/play/ep123456',
+    'https://www.twitch.tv/videos/987654321',
+  ]) {
+    const info = detectSpecialSource(url);
+    assert.equal(info.kind, 'video', `expected video kind for ${url}`);
+    assert.equal(info.badgeText, '视频');
+  }
+});

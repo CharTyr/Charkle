@@ -349,9 +349,25 @@ impl WebBookmarkResolver {
         None
     }
 
-    /// Decodes HTML bytes honoring HTTP `Content-Type` charset, `<meta charset>`, and common CJK
-    /// encodings (`utf-8`, `gb18030`, `gbk`, `gb2312`, `big5`, `shift_jis`, `euc-jp`, `iso-8859-1`).
+    /// Decodes HTML bytes honoring optional gzip framing (`0x1f 0x8b`), HTTP `Content-Type`
+    /// charset, `<meta charset>`, and common CJK encodings (`utf-8`, `gb18030`, `gbk`, `gb2312`,
+    /// `big5`, `shift_jis`, `euc-jp`, `iso-8859-1`).
     pub fn decode_html(bytes: &[u8], content_type: Option<&str>) -> String {
+        let decompressed: Vec<u8>;
+        let bytes: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+            use std::io::Read;
+            let mut decoder = flate2::read::GzDecoder::new(bytes).take((MAX_HTML_BYTES * 2) as u64);
+            let mut out = Vec::new();
+            if decoder.read_to_end(&mut out).is_ok() && !out.is_empty() {
+                decompressed = out;
+                &decompressed
+            } else {
+                bytes
+            }
+        } else {
+            bytes
+        };
+
         if let Some(label) = extract_charset_from_content_type(content_type) {
             if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
                 let (cow, _, _) = enc.decode(bytes);
@@ -468,6 +484,7 @@ impl WebBookmarkResolver {
         });
         let og_title = select_meta(&doc, "og:title")
             .or_else(|| select_meta(&doc, "twitter:title"))
+            .or_else(|| select_meta(&doc, "name"))
             .map(|s| collapse_whitespace(&s, 220))
             .filter(|s| !s.is_empty());
         let fallback_title = title_tag
@@ -525,6 +542,8 @@ impl WebBookmarkResolver {
             "og:image:url",
             "twitter:image",
             "twitter:image:src",
+            "image",
+            "thumbnailUrl",
         ] {
             for raw in select_all_meta(&doc, key) {
                 push_img(&raw);
@@ -591,6 +610,12 @@ impl WebBookmarkResolver {
             if og_type.to_ascii_lowercase().contains("video") {
                 is_video_page = true;
             }
+        }
+        if base_url.is_some_and(|u| {
+            VideoPlatformURLParser::is_known_video_site_url(u)
+                || VideoPlatformResolver::embed_player(u, None, None).is_some()
+        }) {
+            is_video_page = true;
         }
         let duration_seconds = ld.duration_seconds;
 
@@ -951,6 +976,14 @@ impl WebBookmarkResolver {
                     }
                 }
             }
+        }
+
+        if VideoPlatformURLParser::is_known_video_site_url(url)
+            || VideoPlatformURLParser::is_known_video_site_url(&final_url)
+            || VideoPlatformResolver::embed_player(url, None, None).is_some()
+            || VideoPlatformResolver::embed_player(&final_url, None, None).is_some()
+        {
+            is_video_page = true;
         }
 
         let effective_final = canonical_url.unwrap_or_else(|| final_url.to_string());
@@ -1577,6 +1610,7 @@ fn select_all_meta(doc: &Html, name: &str) -> Vec<String> {
             .value()
             .attr("property")
             .or_else(|| el.value().attr("name"))
+            .or_else(|| el.value().attr("itemprop"))
         else {
             continue;
         };
@@ -2740,9 +2774,10 @@ impl SocialPostResolver {
         };
 
         let author_name = if live.author_name.trim().is_empty()
-            || live.author_name.trim() == "小红书笔记"
-            || live.author_name.trim() == "小红书用户"
-        {
+            || matches!(
+                live.author_name.trim(),
+                "小红书笔记" | "小红书用户" | "B站 UP 主" | "YouTube 频道"
+            ) {
             pick_str(&fallback.author_name, &live.author_name)
         } else {
             live.author_name

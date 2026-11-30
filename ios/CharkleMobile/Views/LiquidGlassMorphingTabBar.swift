@@ -95,15 +95,19 @@ private extension View {
     }
 }
 
-/// Video-inspired Liquid Glass Morphing Bottom Bar for iPhone (Scheme A):
+/// Liquid Glass Morphing Bottom Bar for iPhone (Scheme A):
 /// - Default state: Left 3-tab Liquid Glass capsule (`素材库` / `收件箱` / `情绪板`) with real-time
 ///   horizontal drag-scrubbing refracting lens + swipe-up/re-tap on `素材库` to open Directory & Filters;
 ///   Right compact companion capsule (`⚙️` 1-tap Settings with live sync status dot + `🔍` Liquid Search).
-/// - Expanded state: Tapping `🔍` morphs the 3-tab bar into a circular return button, detaches `⚙️` into
-///   its own circle, and stretches `🔍` into a full thumb-reachable bottom Liquid Search input bar with a
-///   trailing scope circle that melts open a 4-mode Liquid Glass picker popover.
+/// - Scroll-minimized state: Scrolling down collapses the left 3-tab capsule into a compact circular
+///   active-tab button tucked into the bottom-left corner and collapses the right capsule into a compact
+///   circular search button tucked into the bottom-right corner; tapping expands back to normal size.
+/// - Expanded search state: Tapping `🔍` morphs the 3-tab bar into a circular return button, detaches `⚙️`
+///   into its own circle, and stretches `🔍` into a full thumb-reachable bottom Liquid Search input bar with
+///   a direct contextual submit / keyboard-dismiss action button (zero redundant scope submenu).
 struct LiquidGlassMorphingTabBar: View {
     @Bindable var store: MobileAppStore
+    @Bindable var dockMinimizeController: MobileDockMinimizeController
     @Binding var activeTab: CompactTab
     @Binding var lastPrimaryTab: MobilePrimaryTab
     @Binding var isSearchExpanded: Bool
@@ -111,7 +115,6 @@ struct LiquidGlassMorphingTabBar: View {
 
     let onOpenDirectoryAndFilters: () -> Void
     let onSelectSettings: () -> Void
-    let onSelectSearchMode: (MobileSearchScopeMode) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -119,8 +122,6 @@ struct LiquidGlassMorphingTabBar: View {
 
     @Namespace private var morphNamespace
     @FocusState private var isSearchFieldFocused: Bool
-
-    @State private var isScopeMenuOpen: Bool = false
 
     // Horizontal drag-scrubbing refracting lens state
     @State private var isScrubbing: Bool = false
@@ -133,12 +134,6 @@ struct LiquidGlassMorphingTabBar: View {
         reduceMotion
             ? MobileMotion.reducedFade
             : .spring(response: 0.42, dampingFraction: 0.82)
-    }
-
-    private var popoverAnimation: Animation {
-        reduceMotion
-            ? MobileMotion.reducedFade
-            : .spring(response: 0.36, dampingFraction: 0.80)
     }
 
     private var syncStatusDotColor: Color {
@@ -162,67 +157,118 @@ struct LiquidGlassMorphingTabBar: View {
         }
     }
 
+    private var minimizedLeftSymbol: String {
+        switch activeTab {
+        case .library: MobilePrimaryTab.library.activeIcon
+        case .inbox: MobilePrimaryTab.inbox.activeIcon
+        case .moodboards: MobilePrimaryTab.moodboards.activeIcon
+        case .settings: "gearshape.fill"
+        case .search: lastPrimaryTab.activeIcon
+        }
+    }
+
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            // Transparent hit-catcher when the scope picker popover is open
-            if isScopeMenuOpen {
-                Color.black.opacity(0.001)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        withAnimation(popoverAnimation) {
-                            isScopeMenuOpen = false
-                        }
-                    }
-                    .zIndex(1)
-            }
+        let isMinimized = dockMinimizeController.isMinimized
 
-            VStack(alignment: .trailing, spacing: 10) {
-                if isScopeMenuOpen && isSearchExpanded {
-                    searchScopePopoverMenu
-                        .padding(.trailing, 14)
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .scale(scale: 0.22, anchor: .bottomTrailing).combined(with: .opacity)
-                        )
-                        .zIndex(3)
+        CharkleGlassCluster(spacing: 8) {
+            HStack(spacing: 8) {
+                if isMinimized {
+                    minimizedLeftCornerCircle
+                        .charkleMorphGlassID("primaryTabs", in: morphNamespace)
+
+                    Spacer(minLength: 0)
+
+                    minimizedRightSearchCircle
+                        .charkleMorphGlassID("companionDock", in: morphNamespace)
+                } else if !isSearchExpanded {
+                    primaryTabCapsule
+                        .charkleMorphGlassID("primaryTabs", in: morphNamespace)
+
+                    rightCompanionCapsule
+                        .charkleMorphGlassID("companionDock", in: morphNamespace)
+                } else {
+                    collapsedReturnCircle
+                        .charkleMorphGlassID("primaryTabs", in: morphNamespace)
+
+                    detachedSettingsCircle
+                        .charkleMorphGlassID("settingsSlot", in: morphNamespace)
+
+                    expandedSearchCapsule
+                        .charkleMorphGlassID("companionDock", in: morphNamespace)
                 }
-
-                CharkleGlassCluster(spacing: 8) {
-                    HStack(spacing: 8) {
-                        if !isSearchExpanded {
-                            primaryTabCapsule
-                                .charkleMorphGlassID("primaryTabs", in: morphNamespace)
-
-                            rightCompanionCapsule
-                                .charkleMorphGlassID("companionDock", in: morphNamespace)
-                        } else {
-                            collapsedReturnCircle
-                                .charkleMorphGlassID("primaryTabs", in: morphNamespace)
-
-                            detachedSettingsCircle
-                                .charkleMorphGlassID("settingsSlot", in: morphNamespace)
-
-                            expandedSearchCapsule
-                                .charkleMorphGlassID("companionDock", in: morphNamespace)
-                        }
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.bottom, 8)
-                .zIndex(2)
             }
         }
+        .padding(.horizontal, isMinimized ? 16 : 14)
+        .padding(.bottom, isMinimized ? 6 : 8)
         .animation(morphAnimation, value: isSearchExpanded)
-        .animation(popoverAnimation, value: isScopeMenuOpen)
+        .animation(morphAnimation, value: isMinimized)
+        .onChange(of: isMinimized) { _, minimized in
+            if minimized {
+                isScrubbing = false
+                scrubHoverTab = nil
+                dragStartTab = nil
+            }
+        }
         .onChange(of: isSearchExpanded) { _, expanded in
             if !expanded {
-                isScopeMenuOpen = false
                 isSearchFieldFocused = false
                 MobileKeyboard.dismiss()
             }
         }
+    }
+
+    // MARK: - Scroll-Minimized Corner Circles (Tap to Expand)
+
+    private var minimizedLeftCornerCircle: some View {
+        Button {
+            MobileHaptics.light()
+            withAnimation(morphAnimation) {
+                dockMinimizeController.expand()
+            }
+        } label: {
+            Image(systemName: minimizedLeftSymbol)
+                .font(.system(size: 17.5, weight: .semibold))
+                .foregroundStyle(MobileTheme.accent(for: colorScheme, source: store.accentSource))
+                .frame(width: 48, height: 48)
+                .contentShape(Circle())
+        }
+        .buttonStyle(MobileTactileButtonStyle())
+        .charkleFloatingCircle(interactive: true)
+        .accessibilityLabel("展开导航栏")
+    }
+
+    private var minimizedRightSearchCircle: some View {
+        Button {
+            MobileHaptics.light()
+            if isSearchExpanded {
+                withAnimation(morphAnimation) {
+                    dockMinimizeController.expand()
+                }
+            } else {
+                let focusToken = MobileKeyboard.dismissSequence
+                withAnimation(morphAnimation) {
+                    dockMinimizeController.expand()
+                    isSearchExpanded = true
+                    activeTab = .search
+                }
+                if searchScopeMode != .pinterest {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                        if isSearchExpanded && !dockMinimizeController.isMinimized && MobileKeyboard.dismissSequence == focusToken {
+                            isSearchFieldFocused = true
+                        }
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(MobileTheme.accent(for: colorScheme, source: store.accentSource))
+                .frame(width: 48, height: 48)
+                .contentShape(Circle())
+        }
+        .buttonStyle(MobileTactileButtonStyle())
+        .charkleFloatingCircle(interactive: true)
+        .accessibilityLabel(isSearchExpanded ? "展开搜索栏" : "打开搜图")
     }
 
     // MARK: - Default Left 3-Tab Capsule with Interactive Scrubbing Lens
@@ -481,7 +527,7 @@ struct LiquidGlassMorphingTabBar: View {
         .charkleFloatingCapsule(interactive: true)
     }
 
-    // MARK: - Expanded Morph State: [Return Circle] [Settings Circle] [Liquid Search Bar + Scope Button]
+    // MARK: - Expanded Morph State: [Return Circle] [Settings Circle] [Liquid Search Bar]
 
     private var collapsedReturnCircle: some View {
         Button {
@@ -489,7 +535,6 @@ struct LiquidGlassMorphingTabBar: View {
             isSearchFieldFocused = false
             MobileKeyboard.dismiss()
             withAnimation(morphAnimation) {
-                isScopeMenuOpen = false
                 isSearchExpanded = false
                 switch lastPrimaryTab {
                 case .library: activeTab = .library
@@ -515,7 +560,6 @@ struct LiquidGlassMorphingTabBar: View {
             isSearchFieldFocused = false
             MobileKeyboard.dismiss()
             withAnimation(morphAnimation) {
-                isScopeMenuOpen = false
                 isSearchExpanded = false
             }
             onSelectSettings()
@@ -542,7 +586,11 @@ struct LiquidGlassMorphingTabBar: View {
     }
 
     private var expandedSearchCapsule: some View {
-        let modeColor = searchScopeMode.accentColor(for: colorScheme)
+        let trimmedQuery = store.criteria.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasQuery = !trimmedQuery.isEmpty
+        let accentColor = MobileTheme.accent(for: colorScheme, source: store.accentSource)
+        let showsTrailingAction = isSearchFieldFocused || hasQuery
+
         return HStack(spacing: 8) {
             Group {
                 if store.isRunningSemanticSearch {
@@ -551,7 +599,11 @@ struct LiquidGlassMorphingTabBar: View {
                 } else {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                        .foregroundStyle(
+                            isSearchFieldFocused
+                                ? accentColor
+                                : MobileTheme.secondaryInk(for: colorScheme)
+                        )
                 }
             }
             .frame(width: 18, height: 18)
@@ -570,6 +622,8 @@ struct LiquidGlassMorphingTabBar: View {
             .focused($isSearchFieldFocused)
             .onSubmit {
                 store.submitSearch()
+                isSearchFieldFocused = false
+                MobileKeyboard.dismiss()
             }
 
             if !store.criteria.searchQuery.isEmpty {
@@ -578,94 +632,59 @@ struct LiquidGlassMorphingTabBar: View {
                     store.updateSearchQuery("")
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 15.5))
+                        .font(.system(size: 16))
                         .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清空搜索词")
+                .transition(.scale(scale: 0.7).combined(with: .opacity))
             }
 
-            Button {
-                MobileHaptics.light()
-                isSearchFieldFocused = false
-                MobileKeyboard.dismiss()
-                withAnimation(popoverAnimation) {
-                    isScopeMenuOpen.toggle()
-                }
-            } label: {
-                Circle()
-                    .fill(modeColor.opacity(colorScheme == .dark ? 0.24 : 0.16))
-                    .frame(width: 40, height: 40)
-                    .overlay {
-                        Image(systemName: searchScopeMode.symbol)
-                            .font(.system(size: 15.5, weight: .semibold))
-                            .foregroundStyle(modeColor)
-                            .contentTransition(.symbolEffect(.replace))
-                    }
-                    .contentShape(Circle())
-            }
-            .buttonStyle(MobileTactileButtonStyle())
-            .accessibilityLabel("切换搜索范围")
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, 8)
-        .frame(height: 56)
-        .frame(maxWidth: .infinity)
-        .charkleFloatingCapsule(interactive: true)
-    }
-
-    // MARK: - Liquid Glass Floating Scope Popover (Grows Above Trailing Circle)
-
-    private var searchScopePopoverMenu: some View {
-        VStack(spacing: 3) {
-            ForEach(MobileSearchScopeMode.allCases) { mode in
-                let isSelected = searchScopeMode == mode
-                let modeColor = mode.accentColor(for: colorScheme)
+            if showsTrailingAction {
                 Button {
                     MobileHaptics.light()
-                    withAnimation(popoverAnimation) {
-                        isScopeMenuOpen = false
+                    if hasQuery {
+                        store.submitSearch()
                     }
-                    onSelectSearchMode(mode)
+                    isSearchFieldFocused = false
+                    MobileKeyboard.dismiss()
                 } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 12.5, weight: .bold))
-                            .foregroundStyle(.primary)
-                            .opacity(isSelected ? 1 : 0)
-                            .frame(width: 15)
-
-                        Text(mode.title)
-                            .font(.system(size: 14.5, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-
-                        Spacer(minLength: 4)
-
-                        Circle()
-                            .fill(modeColor.opacity(colorScheme == .dark ? 0.24 : 0.16))
-                            .frame(width: 28, height: 28)
-                            .overlay {
-                                Image(systemName: mode.symbol)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(modeColor)
-                            }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(
-                        isSelected
-                            ? MobileTheme.surfaceSubtle(for: colorScheme).opacity(colorScheme == .dark ? 0.72 : 0.88)
-                            : .clear,
-                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    Circle()
+                        .fill(
+                            hasQuery
+                                ? accentColor.opacity(colorScheme == .dark ? 0.24 : 0.16)
+                                : MobileTheme.surfaceSubtle(for: colorScheme).opacity(colorScheme == .dark ? 0.72 : 0.90)
+                        )
+                        .frame(width: 38, height: 38)
+                        .overlay {
+                            Image(systemName: hasQuery ? "magnifyingglass" : "keyboard.chevron.compact.down")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(
+                                    hasQuery
+                                        ? accentColor
+                                        : MobileTheme.secondaryInk(for: colorScheme)
+                                )
+                                .contentTransition(.symbolEffect(.replace))
+                        }
+                        .contentShape(Circle())
                 }
                 .buttonStyle(MobileTactileButtonStyle())
+                .accessibilityLabel(hasQuery ? "执行搜索" : "收起键盘")
+                .transition(.scale(scale: 0.72).combined(with: .opacity))
             }
         }
-        .padding(7)
-        .frame(width: 218)
-        .charkleFloatingCard(cornerRadius: 24, interactive: true)
+        .padding(.leading, 14)
+        .padding(.trailing, showsTrailingAction ? 8 : 14)
+        .frame(height: 56)
+        .frame(maxWidth: .infinity)
+        .contentShape(Capsule())
+        .onTapGesture {
+            if !isSearchFieldFocused {
+                isSearchFieldFocused = true
+            }
+        }
+        .charkleFloatingCapsule(interactive: true)
+        .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: showsTrailingAction)
+        .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: hasQuery)
     }
 }

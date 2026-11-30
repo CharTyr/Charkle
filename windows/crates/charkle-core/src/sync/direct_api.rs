@@ -476,11 +476,43 @@ impl DriveTransport for DirectAPITransport {
     }
 
     async fn download_file(&self, file_id: &str, destination: &Path) -> CoreResult<()> {
-        let bytes = self.download_data(file_id).await?;
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
+        let seg = Self::validate_segment(file_id)?;
+        let url = format!("{DRIVE_API_BASE}/files/{seg}?alt=media&supportsAllDrives=true");
+        let mut resp = self
+            .client
+            .get(url)
+            .timeout(Duration::from_secs(600))
+            .header(reqwest::header::AUTHORIZATION, self.bearer().await?)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let bytes = resp.bytes().await.unwrap_or_default();
+            Self::check_status(status, &bytes)?;
+            return Err(CoreError::Http {
+                status_code: status.as_u16(),
+                message: String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned(),
+            });
         }
-        fs::write(destination, bytes)?;
+        if let Some(parent) = destination.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mut file = tokio::fs::File::create(destination).await?;
+        let write_res: CoreResult<()> = async {
+            while let Some(chunk) = resp.chunk().await? {
+                if !chunk.is_empty() {
+                    tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await?;
+                }
+            }
+            tokio::io::AsyncWriteExt::flush(&mut file).await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = write_res {
+            drop(file);
+            let _ = tokio::fs::remove_file(destination).await;
+            return Err(err);
+        }
         Ok(())
     }
 

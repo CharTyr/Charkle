@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { InMemoryMockTransport, setTransport } from '../api/transport';
+import { AssetCard } from '../features/gallery/AssetCard';
 import { BatchActionPill } from '../features/gallery/BatchActionPill';
 import { MoodboardsHome } from '../features/moodboard/MoodboardsHome';
 import { QuickLookOverlay } from '../features/quicklook/QuickLookOverlay';
@@ -311,5 +312,138 @@ describe('Charkle Windows v1.5.0 parity (unified search, video bookmarks, univer
     await waitFor(() => {
       expect(useCoordinatorStore.getState().destination.type).toBe('moodboard');
     });
+  });
+
+  it('marks generic video webpages with VIDEO/duration badges and includes online video bookmarks under Video filter', async () => {
+    const vimeoNoDur = makeAsset({
+      id: 'VIMEO-01',
+      title: 'Motion Reel',
+      fileName: 'vimeo.url',
+      sourceURL: 'https://vimeo.com/123456789',
+      sourceDomain: 'vimeo.com',
+      richMetadata: {
+        webPage: {
+          siteName: 'Vimeo',
+          attachments: [],
+          hasVideo: true,
+          canonicalURL: 'https://vimeo.com/123456789',
+        },
+      },
+    });
+    const vimeoWithDur = makeAsset({
+      id: 'VIMEO-02',
+      title: 'Title Sequence',
+      fileName: 'vimeo-dur.url',
+      sourceURL: 'https://vimeo.com/987654321',
+      sourceDomain: 'vimeo.com',
+      durationSeconds: 155,
+      richMetadata: {
+        webPage: {
+          siteName: 'Vimeo',
+          attachments: [],
+          hasVideo: true,
+          durationSeconds: 155,
+          canonicalURL: 'https://vimeo.com/987654321',
+        },
+      },
+    });
+    const biliCard = makeAsset({
+      id: 'BILI-01',
+      title: 'After Effect PV文字教学#19',
+      fileName: 'ae.md',
+      sourceURL: 'https://www.bilibili.com/video/BV14i1Ez8Ejb',
+      sourceDomain: 'www.bilibili.com',
+      richMetadata: {
+        socialPost: {
+          platform: 'bilibili',
+          authorName: 'MotionLab',
+          authorHandle: 'UP 100',
+          bodyText: '',
+          articleTitle: 'After Effect PV文字教学#19',
+          mediaURLs: [],
+          mediaThumbnailURLs: [],
+          attachments: [],
+          hasVideo: true,
+          originalURL: 'https://www.bilibili.com/video/BV14i1Ez8Ejb',
+          videoID: 'BV14i1Ez8Ejb',
+        },
+      },
+    });
+    const plainWeb = makeAsset({
+      id: 'WEB-01',
+      title: 'Design Essay',
+      fileName: 'essay.url',
+      sourceURL: 'https://example.com/essay',
+      sourceDomain: 'example.com',
+      richMetadata: {
+        webPage: {
+          siteName: 'Example',
+          attachments: [],
+          hasVideo: false,
+          canonicalURL: 'https://example.com/essay',
+        },
+      },
+    });
+
+    const { rerender } = render(
+      <AssetCard
+        asset={vimeoNoDur}
+        selected={false}
+        orderedIds={[vimeoNoDur.id]}
+        width={280}
+        height={180}
+      />,
+    );
+    expect(screen.getByTestId('asset-card-media-badge')).toHaveTextContent('VIDEO');
+
+    rerender(
+      <AssetCard
+        asset={vimeoWithDur}
+        selected={false}
+        orderedIds={[vimeoWithDur.id]}
+        width={280}
+        height={180}
+      />,
+    );
+    expect(screen.getByTestId('asset-card-media-badge')).toHaveTextContent('2:35');
+
+    rerender(
+      <AssetCard
+        asset={biliCard}
+        selected={false}
+        orderedIds={[biliCard.id]}
+        width={280}
+        height={180}
+      />,
+    );
+    expect(screen.getByTestId('asset-card-media-badge')).toHaveTextContent('BILIBILI');
+
+    rerender(
+      <AssetCard
+        asset={plainWeb}
+        selected={false}
+        orderedIds={[plainWeb.id]}
+        width={280}
+        height={180}
+      />,
+    );
+    expect(screen.getByTestId('asset-card-media-badge')).toHaveTextContent('WEB');
+
+    // Mock transport Video filter includes Bilibili + Vimeo video bookmarks and excludes plain web
+    (mock as unknown as { assets: AssetRecord[] }).assets = [
+      vimeoNoDur,
+      vimeoWithDur,
+      biliCard,
+      plainWeb,
+    ];
+    const filtered = await mock.fetchAssets({
+      ...createDefaultFilterCriteria(),
+      kinds: ['video'],
+    });
+    const ids = filtered.map((a) => a.id);
+    expect(ids).toContain('BILI-01');
+    expect(ids).toContain('VIMEO-01');
+    expect(ids).toContain('VIMEO-02');
+    expect(ids).not.toContain('WEB-01');
   });
 });

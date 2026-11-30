@@ -294,6 +294,42 @@ impl VideoPlatformURLParser {
                     });
                 }
             }
+            // Also recognize Bilibili watch-later / collection / festival URLs carrying `?bvid=` or `?aid=`
+            for (k, v) in url.query_pairs() {
+                if k.eq_ignore_ascii_case("bvid") {
+                    if let Some(bvid) = Self::extract_bvid(&v) {
+                        let canonical =
+                            Url::parse(&format!("https://www.bilibili.com/video/{bvid}{suffix}"))
+                                .unwrap_or_else(|_| url.clone());
+                        return Some(VideoPlatformReference::Bilibili {
+                            bvid: Some(bvid),
+                            aid: None,
+                            short_url: None,
+                            page,
+                            canonical_url: canonical,
+                        });
+                    }
+                } else if k.eq_ignore_ascii_case("aid") || k.eq_ignore_ascii_case("avid") {
+                    let aid = Self::extract_aid(&v).or_else(|| {
+                        let trimmed = v.trim();
+                        (!trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()))
+                            .then(|| trimmed.parse::<i64>().ok())
+                            .flatten()
+                    });
+                    if let Some(aid) = aid {
+                        let canonical =
+                            Url::parse(&format!("https://www.bilibili.com/video/av{aid}{suffix}"))
+                                .unwrap_or_else(|_| url.clone());
+                        return Some(VideoPlatformReference::Bilibili {
+                            bvid: None,
+                            aid: Some(aid),
+                            short_url: None,
+                            page,
+                            canonical_url: canonical,
+                        });
+                    }
+                }
+            }
             return None;
         }
 
@@ -374,10 +410,10 @@ impl VideoPlatformURLParser {
     pub fn extract_bvid(segment: &str) -> Option<String> {
         let clean = segment.trim_matches('/');
         if clean.len() == 12
-            && clean.starts_with("BV")
+            && (clean.starts_with("BV") || clean.starts_with("bv"))
             && clean[2..].bytes().all(|b| b.is_ascii_alphanumeric())
         {
-            Some(clean.to_string())
+            Some(format!("BV{}", &clean[2..]))
         } else {
             None
         }
@@ -392,6 +428,136 @@ impl VideoPlatformURLParser {
             None
         }
     }
+
+    /// Returns `true` for dedicated video watch pages across both first-class video platforms
+    /// (YouTube, Bilibili) and major generic video sites (Vimeo, Dailymotion, Bilibili Bangumi,
+    /// Twitch, Niconico, AcFun, Tencent Video, iQiyi, Youku, TikTok) so universal webpage capture
+    /// automatically marks them as video pages even when HTML scraping is restricted.
+    pub fn is_known_video_site_url(url: &Url) -> bool {
+        if Self::parse(url).is_some() {
+            return true;
+        }
+        if !matches!(url.scheme(), "http" | "https") {
+            return false;
+        }
+        let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+            return false;
+        };
+        let segments: Vec<&str> = url
+            .path_segments()
+            .map(|segs| segs.filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+
+        // Bilibili Bangumi / Cheese episode watch pages
+        if matches!(
+            host.as_str(),
+            "bilibili.com" | "www.bilibili.com" | "m.bilibili.com"
+        ) && segments.len() >= 3
+            && matches!(
+                segments[0].to_ascii_lowercase().as_str(),
+                "bangumi" | "cheese"
+            )
+            && segments[1].eq_ignore_ascii_case("play")
+        {
+            let ep = segments[2].to_ascii_lowercase();
+            return ep.starts_with("ep") || ep.starts_with("ss");
+        }
+
+        // Vimeo
+        if matches!(host.as_str(), "vimeo.com" | "www.vimeo.com") {
+            return segments.iter().rev().any(|seg| {
+                seg.len() >= 5 && seg.len() <= 14 && seg.bytes().all(|b| b.is_ascii_digit())
+            });
+        }
+        if host == "player.vimeo.com"
+            && segments.len() >= 2
+            && segments[0].eq_ignore_ascii_case("video")
+        {
+            return segments[1].bytes().all(|b| b.is_ascii_digit());
+        }
+
+        // Dailymotion
+        if matches!(
+            host.as_str(),
+            "dailymotion.com" | "www.dailymotion.com" | "m.dailymotion.com"
+        ) && segments.len() >= 2
+            && segments[0].eq_ignore_ascii_case("video")
+        {
+            return !segments[1].is_empty();
+        }
+        if matches!(host.as_str(), "dai.ly" | "www.dai.ly") {
+            return !segments.is_empty();
+        }
+
+        // Twitch VODs & clips
+        if matches!(host.as_str(), "twitch.tv" | "www.twitch.tv" | "m.twitch.tv")
+            && segments.len() >= 2
+            && segments[0].eq_ignore_ascii_case("videos")
+        {
+            return segments[1].bytes().all(|b| b.is_ascii_digit());
+        }
+        if host == "clips.twitch.tv" {
+            return !segments.is_empty();
+        }
+
+        // Niconico
+        if matches!(
+            host.as_str(),
+            "nicovideo.jp" | "www.nicovideo.jp" | "sp.nicovideo.jp"
+        ) && segments.len() >= 2
+            && segments[0].eq_ignore_ascii_case("watch")
+        {
+            return !segments[1].is_empty();
+        }
+        if host == "nico.ms" {
+            return segments.first().is_some_and(|s| {
+                let l = s.to_ascii_lowercase();
+                l.starts_with("sm") || l.starts_with("nm") || l.starts_with("so")
+            });
+        }
+
+        // AcFun
+        if matches!(host.as_str(), "acfun.cn" | "www.acfun.cn" | "m.acfun.cn")
+            && segments.len() >= 2
+            && segments[0].eq_ignore_ascii_case("v")
+        {
+            return segments[1].to_ascii_lowercase().starts_with("ac");
+        }
+
+        // Tencent Video / iQiyi / Youku
+        if host == "v.qq.com"
+            && segments.len() >= 2
+            && segments[0].eq_ignore_ascii_case("x")
+            && matches!(segments[1].to_ascii_lowercase().as_str(), "cover" | "page")
+        {
+            return true;
+        }
+        if matches!(host.as_str(), "iqiyi.com" | "www.iqiyi.com" | "m.iqiyi.com")
+            && segments
+                .first()
+                .is_some_and(|s| s.to_ascii_lowercase().starts_with("v_"))
+        {
+            return true;
+        }
+        if host == "v.youku.com"
+            && segments
+                .first()
+                .is_some_and(|s| s.eq_ignore_ascii_case("v_show"))
+        {
+            return true;
+        }
+
+        // TikTok video
+        if matches!(
+            host.as_str(),
+            "tiktok.com" | "www.tiktok.com" | "m.tiktok.com"
+        ) && segments.iter().any(|s| s.eq_ignore_ascii_case("video"))
+        {
+            return true;
+        }
+
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -404,23 +570,22 @@ struct CachedWbiKeys {
 static WBI_CACHE: OnceLock<Mutex<Option<CachedWbiKeys>>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
-struct BilibiliViewInfo {
-    bvid: String,
-    #[allow(dead_code)]
-    aid: i64,
-    cid: i64,
-    title: String,
-    desc: String,
-    cover_url: Option<Url>,
-    duration_seconds: f64,
-    published_date_text: Option<String>,
-    owner_name: String,
-    owner_mid: i64,
-    owner_face_url: Option<Url>,
-    view_count: Option<i64>,
-    like_count: Option<i64>,
-    reply_count: Option<i64>,
-    share_count: Option<i64>,
+pub struct BilibiliViewInfo {
+    pub bvid: String,
+    pub aid: i64,
+    pub cid: i64,
+    pub title: String,
+    pub desc: String,
+    pub cover_url: Option<Url>,
+    pub duration_seconds: f64,
+    pub published_date_text: Option<String>,
+    pub owner_name: String,
+    pub owner_mid: i64,
+    pub owner_face_url: Option<Url>,
+    pub view_count: Option<i64>,
+    pub like_count: Option<i64>,
+    pub reply_count: Option<i64>,
+    pub share_count: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -468,11 +633,33 @@ impl YouTubeClientProfile {
     }
 }
 
-static API_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
-static AUTH_API_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
-static DOWNLOAD_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
-static MANUAL_REDIRECT_DOWNLOAD_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
-static STREAM_PROXY_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+type ProxyKeyedClient = OnceLock<Mutex<Option<(String, Client)>>>;
+
+static API_CLIENT: ProxyKeyedClient = OnceLock::new();
+static AUTH_API_CLIENT: ProxyKeyedClient = OnceLock::new();
+static DOWNLOAD_CLIENT: ProxyKeyedClient = OnceLock::new();
+static MANUAL_REDIRECT_DOWNLOAD_CLIENT: ProxyKeyedClient = OnceLock::new();
+static STREAM_PROXY_CLIENT: ProxyKeyedClient = OnceLock::new();
+
+fn cached_proxy_client(
+    slot: &ProxyKeyedClient,
+    build: impl FnOnce() -> Option<Client>,
+) -> Option<Client> {
+    let sig = crate::net_safety::configured_proxy_signature();
+    let mutex = slot.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = mutex.lock() {
+        if let Some((ref cached_sig, ref client)) = *guard {
+            if cached_sig == &sig {
+                return Some(client.clone());
+            }
+        }
+    }
+    let built = build()?;
+    if let Ok(mut guard) = mutex.lock() {
+        *guard = Some((sig, built.clone()));
+    }
+    Some(built)
+}
 
 struct BoundedCommandOutput {
     status: std::process::ExitStatus,
@@ -600,75 +787,215 @@ fn apply_yt_dlp_js_runtime(cmd: &mut tokio::process::Command) {
 pub struct VideoPlatformResolver;
 
 impl VideoPlatformResolver {
-    fn api_client() -> Option<&'static Client> {
-        API_CLIENT
-            .get_or_init(|| {
-                Client::builder()
-                    .timeout(Duration::from_secs(12))
-                    .user_agent(BROWSER_UA)
-                    .dns_resolver(crate::net_safety::public_dns_resolver())
-                    .redirect(crate::net_safety::public_redirect_policy(8, false))
-                    .build()
-                    .ok()
-            })
-            .as_ref()
+    fn api_client() -> Option<Client> {
+        cached_proxy_client(&API_CLIENT, || {
+            Client::builder()
+                .timeout(Duration::from_secs(12))
+                .user_agent(BROWSER_UA)
+                .dns_resolver(crate::net_safety::public_dns_resolver())
+                .redirect(crate::net_safety::public_redirect_policy(8, false))
+                .build()
+                .ok()
+        })
     }
 
-    fn authenticated_api_client() -> Option<&'static Client> {
-        AUTH_API_CLIENT
-            .get_or_init(|| {
-                Client::builder()
-                    .timeout(Duration::from_secs(12))
-                    .user_agent(BROWSER_UA)
-                    .dns_resolver(crate::net_safety::public_dns_resolver())
-                    .redirect(crate::net_safety::same_origin_no_downgrade_redirect_policy(
-                        4,
-                    ))
-                    .build()
-                    .ok()
-            })
-            .as_ref()
+    fn authenticated_api_client() -> Option<Client> {
+        cached_proxy_client(&AUTH_API_CLIENT, || {
+            Client::builder()
+                .timeout(Duration::from_secs(12))
+                .user_agent(BROWSER_UA)
+                .dns_resolver(crate::net_safety::public_dns_resolver())
+                .redirect(crate::net_safety::same_origin_no_downgrade_redirect_policy(
+                    4,
+                ))
+                .build()
+                .ok()
+        })
     }
 
-    fn download_client() -> Option<&'static Client> {
-        DOWNLOAD_CLIENT
-            .get_or_init(|| {
-                Client::builder()
-                    .timeout(Duration::from_secs(240))
-                    .user_agent(BROWSER_UA)
-                    .dns_resolver(crate::net_safety::public_dns_resolver())
-                    .redirect(crate::net_safety::public_redirect_policy(8, false))
-                    .build()
-                    .ok()
-            })
-            .as_ref()
+    fn download_client() -> Option<Client> {
+        cached_proxy_client(&DOWNLOAD_CLIENT, || {
+            Client::builder()
+                .timeout(Duration::from_secs(240))
+                .user_agent(BROWSER_UA)
+                .dns_resolver(crate::net_safety::public_dns_resolver())
+                .redirect(crate::net_safety::public_redirect_policy(8, false))
+                .build()
+                .ok()
+        })
     }
 
-    fn manual_redirect_download_client() -> Option<&'static Client> {
-        MANUAL_REDIRECT_DOWNLOAD_CLIENT
-            .get_or_init(|| {
-                Client::builder()
-                    .timeout(Duration::from_secs(240))
-                    .user_agent(BROWSER_UA)
-                    .dns_resolver(crate::net_safety::public_dns_resolver())
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .ok()
-            })
-            .as_ref()
+    fn manual_redirect_download_client() -> Option<Client> {
+        cached_proxy_client(&MANUAL_REDIRECT_DOWNLOAD_CLIENT, || {
+            Client::builder()
+                .timeout(Duration::from_secs(240))
+                .user_agent(BROWSER_UA)
+                .dns_resolver(crate::net_safety::public_dns_resolver())
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .ok()
+        })
     }
 
-    fn stream_proxy_client() -> Option<&'static Client> {
-        STREAM_PROXY_CLIENT
-            .get_or_init(|| {
-                Client::builder()
-                    .timeout(Duration::from_secs(20))
-                    .dns_resolver(crate::net_safety::public_dns_resolver())
-                    .redirect(crate::net_safety::public_redirect_policy(6, true))
-                    .build()
-                    .ok()
-            })
-            .as_ref()
+    fn stream_proxy_client() -> Option<Client> {
+        cached_proxy_client(&STREAM_PROXY_CLIENT, || {
+            Client::builder()
+                .timeout(Duration::from_secs(20))
+                .dns_resolver(crate::net_safety::public_dns_resolver())
+                .redirect(crate::net_safety::public_redirect_policy(6, true))
+                .build()
+                .ok()
+        })
+    }
+
+    /// Strips noisy video-platform suffixes appended to browser tab `<title>` strings
+    /// (e.g. `_哔哩哔哩_bilibili`, ` - YouTube`).
+    pub fn strip_video_site_title_suffix(platform: SocialPlatform, raw: &str) -> String {
+        let mut s = raw.trim().to_string();
+        match platform {
+            SocialPlatform::Bilibili => {
+                const SUFFIXES: &[&str] = &[
+                    "_哔哩哔哩 (゜-゜)つロ 干杯~-bilibili",
+                    "_哔哩哔哩_bilibili",
+                    "-哔哩哔哩_bilibili",
+                    " - 哔哩哔哩",
+                    "_哔哩哔哩",
+                    "_bilibili",
+                    " - bilibili",
+                    "-bilibili",
+                ];
+                loop {
+                    let lower = s.to_ascii_lowercase();
+                    let mut stripped = false;
+                    for suf in SUFFIXES {
+                        if lower.ends_with(&suf.to_ascii_lowercase()) && s.len() > suf.len() {
+                            s.truncate(s.len() - suf.len());
+                            s = s.trim_end_matches([' ', '-', '_', '·']).to_string();
+                            stripped = true;
+                            break;
+                        }
+                    }
+                    if !stripped {
+                        break;
+                    }
+                }
+            }
+            SocialPlatform::Youtube => {
+                let lower = s.to_ascii_lowercase();
+                if lower.ends_with(" - youtube") && s.len() > " - youtube".len() {
+                    s.truncate(s.len() - " - youtube".len());
+                    s = s.trim().to_string();
+                }
+            }
+            _ => {}
+        }
+        s
+    }
+
+    /// Synthesizes a valid video-bookmark `ResolvedSocialPost` when live API/HTML enrichment
+    /// fails (offline, rate-limited, or blocked) so recognized Bilibili / YouTube URLs NEVER
+    /// degrade into generic `WEB` webpage screenshots and still support zero-download inline
+    /// playback and one-click refresh.
+    pub fn build_fallback_post(
+        reference: &VideoPlatformReference,
+        preferred_title: Option<&str>,
+    ) -> ResolvedSocialPost {
+        let platform = reference.platform();
+        let canonical = reference.canonical_url().to_string();
+        let clean_title = preferred_title
+            .map(|t| Self::strip_video_site_title_suffix(platform.clone(), t))
+            .filter(|t| !t.is_empty());
+
+        match reference {
+            VideoPlatformReference::Bilibili { bvid, aid, .. } => {
+                let vid = bvid
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| aid.map(|a| format!("av{a}")));
+                let attachment = SocialMediaAttachment::new(
+                    SocialMediaAttachmentKind::Video,
+                    canonical.clone(),
+                    None,
+                );
+                let metadata = SocialPostMetadata {
+                    platform: SocialPlatform::Bilibili,
+                    author_name: String::new(),
+                    author_handle: "bilibili".to_string(),
+                    author_avatar_url: None,
+                    published_at_text: None,
+                    body_text: String::new(),
+                    quoted_author: None,
+                    quoted_text: None,
+                    article_title: clean_title,
+                    media_urls: Vec::new(),
+                    media_thumbnail_urls: Vec::new(),
+                    attachments: vec![attachment],
+                    has_video: true,
+                    video_url: Some(canonical.clone()),
+                    reply_count: None,
+                    repost_count: None,
+                    like_count: None,
+                    view_count: None,
+                    original_url: canonical,
+                    media_fetch_failed: false,
+                    video_duration_seconds: None,
+                    video_summary: None,
+                    video_outline: Vec::new(),
+                    video_id: vid,
+                    video_cid: None,
+                };
+                ResolvedSocialPost {
+                    metadata,
+                    primary_media_download_url: None,
+                    primary_media_kind: None,
+                    primary_thumbnail_url: None,
+                    extracted_tags: Vec::new(),
+                }
+            }
+            VideoPlatformReference::Youtube { video_id, .. } => {
+                let cover = format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg");
+                let attachment = SocialMediaAttachment::new(
+                    SocialMediaAttachmentKind::Video,
+                    canonical.clone(),
+                    Some(cover.clone()),
+                );
+                let metadata = SocialPostMetadata {
+                    platform: SocialPlatform::Youtube,
+                    author_name: String::new(),
+                    author_handle: "youtube".to_string(),
+                    author_avatar_url: None,
+                    published_at_text: None,
+                    body_text: String::new(),
+                    quoted_author: None,
+                    quoted_text: None,
+                    article_title: clean_title,
+                    media_urls: vec![cover.clone()],
+                    media_thumbnail_urls: vec![cover.clone()],
+                    attachments: vec![attachment],
+                    has_video: true,
+                    video_url: Some(canonical.clone()),
+                    reply_count: None,
+                    repost_count: None,
+                    like_count: None,
+                    view_count: None,
+                    original_url: canonical,
+                    media_fetch_failed: false,
+                    video_duration_seconds: None,
+                    video_summary: None,
+                    video_outline: Vec::new(),
+                    video_id: Some(video_id.clone()),
+                    video_cid: None,
+                };
+                ResolvedSocialPost {
+                    metadata,
+                    primary_media_download_url: None,
+                    primary_media_kind: None,
+                    primary_thumbnail_url: Some(cover),
+                    extracted_tags: Vec::new(),
+                }
+            }
+        }
     }
 
     // MARK: - 1. Default Metadata + Cover + Video Summary Resolution (ZERO Video Download)
@@ -716,15 +1043,45 @@ impl VideoPlatformResolver {
                 }
             }
         }
-        if bvid.is_none() && aid.is_none() {
-            return None;
-        }
 
-        let info = Self::fetch_bilibili_view_info(bvid.as_deref(), aid, page, None).await?;
         let suffix = page
             .filter(|&p| p > 1)
             .map(|p| format!("?p={p}"))
             .unwrap_or_default();
+        let fallback_ref = VideoPlatformReference::Bilibili {
+            bvid: bvid.clone(),
+            aid,
+            short_url: short_url.cloned(),
+            page,
+            canonical_url: bvid
+                .as_deref()
+                .and_then(|bv| {
+                    Url::parse(&format!("https://www.bilibili.com/video/{bv}{suffix}")).ok()
+                })
+                .or_else(|| {
+                    aid.and_then(|a| {
+                        Url::parse(&format!("https://www.bilibili.com/video/av{a}{suffix}")).ok()
+                    })
+                })
+                .unwrap_or_else(|| fallback_canonical.clone()),
+        };
+
+        if bvid.is_none() && aid.is_none() {
+            return Some(Self::build_fallback_post(&fallback_ref, None));
+        }
+
+        // Tier 1: Official JSON API (`x/web-interface/view`)
+        // Tier 2: Desktop HTML page (`window.__INITIAL_STATE__` + `<meta itemprop="image|name">`)
+        // Tier 3: Structural Bilibili video fallback (never degrades into a `WEB` webpage card)
+        let info = match Self::fetch_bilibili_view_info(bvid.as_deref(), aid, page, None).await {
+            Some(v) => v,
+            None => {
+                match Self::fetch_bilibili_view_info_from_html(bvid.as_deref(), aid, page).await {
+                    Some(v) => v,
+                    None => return Some(Self::build_fallback_post(&fallback_ref, None)),
+                }
+            }
+        };
         let canonical_url = Url::parse(&format!(
             "https://www.bilibili.com/video/{}{suffix}",
             info.bvid
@@ -789,43 +1146,152 @@ impl VideoPlatformResolver {
         })
     }
 
-    async fn fetch_bilibili_view_info(
+    /// Parses Bilibili video metadata offline from a desktop video HTML page (`window.__INITIAL_STATE__`
+    /// `videoData` or `<meta itemprop="name|image|description">` / `<title>`), used as Tier 2 fallback
+    /// whenever `api.bilibili.com/x/web-interface/view` is rate-limited or unreachable.
+    pub fn parse_bilibili_html_fallback(
+        html: &str,
+        fallback_bvid: Option<&str>,
+        fallback_aid: Option<i64>,
+        page: Option<u32>,
+    ) -> Option<BilibiliViewInfo> {
+        if let Some(state_val) = extract_bilibili_initial_state_json(html) {
+            if let Some(info) = state_val
+                .get("videoData")
+                .and_then(Value::as_object)
+                .and_then(|vd| {
+                    Self::parse_bilibili_view_object(vd, fallback_bvid, fallback_aid, page)
+                })
+            {
+                return Some(info);
+            }
+        }
+
+        let doc = scraper::Html::parse_document(html);
+        let pick_meta = |selectors: &[&str]| -> Option<String> {
+            for sel_str in selectors {
+                if let Ok(sel) = scraper::Selector::parse(sel_str) {
+                    if let Some(val) = doc
+                        .select(&sel)
+                        .filter_map(|el| el.value().attr("content"))
+                        .map(str::trim)
+                        .find(|s| !s.is_empty())
+                    {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+            None
+        };
+
+        let raw_title = pick_meta(&[
+            r#"meta[itemprop="name"]"#,
+            r#"meta[property="og:title"]"#,
+            r#"meta[name="title"]"#,
+        ])
+        .or_else(|| {
+            scraper::Selector::parse("title").ok().and_then(|sel| {
+                doc.select(&sel)
+                    .next()
+                    .map(|el| el.text().collect::<String>())
+            })
+        });
+        let clean_title = raw_title
+            .as_deref()
+            .map(|t| Self::strip_video_site_title_suffix(SocialPlatform::Bilibili, t))
+            .filter(|t| !t.is_empty());
+
+        let cover_url = pick_meta(&[
+            r#"meta[itemprop="image"]"#,
+            r#"meta[property="og:image"]"#,
+            r#"meta[property="og:image:secure_url"]"#,
+        ])
+        .and_then(|raw| normalized_https_url(Some(&raw)));
+
+        if clean_title.is_none() && cover_url.is_none() {
+            return None;
+        }
+
+        let desc = pick_meta(&[
+            r#"meta[itemprop="description"]"#,
+            r#"meta[property="og:description"]"#,
+            r#"meta[name="description"]"#,
+        ])
+        .unwrap_or_default();
+        let owner_name = pick_meta(&[r#"meta[itemprop="author"]"#, r#"meta[name="author"]"#])
+            .unwrap_or_else(|| "B站 UP 主".to_string());
+
+        let resolved_bvid = fallback_bvid
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| fallback_aid.map(|a| format!("av{a}")))
+            .unwrap_or_default();
+
+        Some(BilibiliViewInfo {
+            title: clean_title.unwrap_or_else(|| resolved_bvid.clone()),
+            bvid: resolved_bvid,
+            aid: fallback_aid.unwrap_or(0),
+            cid: 0,
+            desc,
+            cover_url,
+            duration_seconds: 0.0,
+            published_date_text: None,
+            owner_name,
+            owner_mid: 0,
+            owner_face_url: None,
+            view_count: None,
+            like_count: None,
+            reply_count: None,
+            share_count: None,
+        })
+    }
+
+    async fn fetch_bilibili_view_info_from_html(
         bvid: Option<&str>,
         aid: Option<i64>,
         page: Option<u32>,
-        cookie_header: Option<&str>,
     ) -> Option<BilibiliViewInfo> {
-        let mut url = Url::parse("https://api.bilibili.com/x/web-interface/view").ok()?;
-        if let Some(bv) = bvid.filter(|s| !s.is_empty()) {
-            url.query_pairs_mut().append_pair("bvid", bv);
+        let target = if let Some(bv) = bvid.filter(|s| !s.is_empty()) {
+            format!("https://www.bilibili.com/video/{bv}/")
         } else {
             let a = aid?;
-            url.query_pairs_mut().append_pair("aid", &a.to_string());
-        }
-
-        let client = if cookie_header.is_some() {
-            Self::authenticated_api_client()?
-        } else {
-            Self::api_client()?
+            format!("https://www.bilibili.com/video/av{a}/")
         };
-        let mut req = client
+        let url = Url::parse(&target).ok()?;
+        let client = Self::api_client()?;
+        let mut resp = client
             .get(url)
-            .header("Referer", "https://www.bilibili.com/");
-        if let Some(ck) = cookie_header.filter(|s| !s.is_empty()) {
-            req = req.header("Cookie", ck);
-        }
-        let mut resp = req.send().await.ok()?;
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.7")
+            .header("Referer", "https://www.bilibili.com/")
+            .send()
+            .await
+            .ok()?;
         if !resp.status().is_success() {
             return None;
         }
-        let root: Value = crate::net_safety::read_bounded_json(&mut resp, 2 * 1024 * 1024)
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let bytes = crate::net_safety::read_bounded_bytes(&mut resp, 2 * 1024 * 1024)
             .await
             .ok()?;
-        if root.get("code").and_then(Value::as_i64) != Some(0) {
-            return None;
-        }
-        let info = root.get("data")?.as_object()?;
+        let html =
+            crate::resolvers::WebBookmarkResolver::decode_html(&bytes, content_type.as_deref());
+        Self::parse_bilibili_html_fallback(&html, bvid, aid, page)
+    }
 
+    fn parse_bilibili_view_object(
+        info: &serde_json::Map<String, Value>,
+        bvid: Option<&str>,
+        aid: Option<i64>,
+        page: Option<u32>,
+    ) -> Option<BilibiliViewInfo> {
         let resolved_bvid = info
             .get("bvid")
             .and_then(Value::as_str)
@@ -858,6 +1324,9 @@ impl VideoPlatformResolver {
             .map(str::trim)
             .unwrap_or("")
             .to_string();
+        if title.is_empty() && resolved_bvid.is_empty() && resolved_aid == 0 {
+            return None;
+        }
         let raw_desc = info
             .get("desc")
             .and_then(Value::as_str)
@@ -911,6 +1380,45 @@ impl VideoPlatformResolver {
             reply_count: stat.and_then(|s| parse_i64(s.get("reply"))),
             share_count: stat.and_then(|s| parse_i64(s.get("share"))),
         })
+    }
+
+    async fn fetch_bilibili_view_info(
+        bvid: Option<&str>,
+        aid: Option<i64>,
+        page: Option<u32>,
+        cookie_header: Option<&str>,
+    ) -> Option<BilibiliViewInfo> {
+        let mut url = Url::parse("https://api.bilibili.com/x/web-interface/view").ok()?;
+        if let Some(bv) = bvid.filter(|s| !s.is_empty()) {
+            url.query_pairs_mut().append_pair("bvid", bv);
+        } else {
+            let a = aid?;
+            url.query_pairs_mut().append_pair("aid", &a.to_string());
+        }
+
+        let client = if cookie_header.is_some() {
+            Self::authenticated_api_client()?
+        } else {
+            Self::api_client()?
+        };
+        let mut req = client
+            .get(url)
+            .header("Referer", "https://www.bilibili.com/");
+        if let Some(ck) = cookie_header.filter(|s| !s.is_empty()) {
+            req = req.header("Cookie", ck);
+        }
+        let mut resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let root: Value = crate::net_safety::read_bounded_json(&mut resp, 2 * 1024 * 1024)
+            .await
+            .ok()?;
+        if root.get("code").and_then(Value::as_i64) != Some(0) {
+            return None;
+        }
+        let info = root.get("data")?.as_object()?;
+        Self::parse_bilibili_view_object(info, bvid, aid, page)
     }
 
     async fn fetch_wbi_keys() -> Option<(String, String)> {
@@ -1115,8 +1623,11 @@ impl VideoPlatformResolver {
     // MARK: - YouTube Metadata + Chapters + Caption Digest
 
     async fn resolve_youtube(video_id: &str, canonical_url: &Url) -> Option<ResolvedSocialPost> {
-        let player =
+        let mut player =
             Self::fetch_youtube_player_response(video_id, YouTubeClientProfile::Android).await;
+        if player.is_none() {
+            player = Self::fetch_youtube_player_response(video_id, YouTubeClientProfile::Ios).await;
+        }
         let oembed = if player.is_none() {
             Self::fetch_youtube_oembed(canonical_url).await
         } else {
@@ -1133,7 +1644,7 @@ impl VideoPlatformResolver {
             .and_then(|m| m.get("playerMicroformatRenderer"))
             .and_then(Value::as_object);
 
-        let title = video_details
+        let Some(title) = video_details
             .and_then(|d| d.get("title"))
             .and_then(Value::as_str)
             .or_else(|| {
@@ -1143,8 +1654,15 @@ impl VideoPlatformResolver {
                     .and_then(Value::as_str)
             })
             .map(str::trim)
-            .filter(|s| !s.is_empty())?
-            .to_string();
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            let yt_ref = VideoPlatformReference::Youtube {
+                video_id: video_id.to_string(),
+                canonical_url: canonical_url.clone(),
+            };
+            return Some(Self::build_fallback_post(&yt_ref, None));
+        };
 
         let author_name = video_details
             .and_then(|d| d.get("author"))
@@ -5125,6 +5643,53 @@ fn sanitized_file_name(raw: &str) -> String {
     } else {
         truncated
     }
+}
+
+/// Extracts and parses the balanced JSON object assigned to `window.__INITIAL_STATE__ = {...}`
+/// in a Bilibili desktop watch page HTML document.
+fn extract_bilibili_initial_state_json(html: &str) -> Option<Value> {
+    let marker = "window.__INITIAL_STATE__";
+    let pos = html.find(marker)?;
+    let after = &html[pos + marker.len()..];
+    let eq_pos = after.find('=')?;
+    let rest = after[eq_pos + 1..].trim_start();
+    if !rest.starts_with('{') {
+        return None;
+    }
+
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut end_idx = None;
+    for (idx, ch) in rest.char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end_idx = Some(idx + ch.len_utf8());
+                    break;
+                }
+            }
+            _ => {}
+        }
+        if idx > 1_500_000 {
+            return None;
+        }
+    }
+    let slice = &rest[..end_idx?];
+    serde_json::from_str::<Value>(slice).ok()
 }
 
 #[cfg(test)]

@@ -77,7 +77,7 @@ const DEFAULT_SYNC_CONFIG: DriveSyncConfig = {
 };
 
 // =========================================================================
-// Pane 4: 顶部悬浮窗 (DropShelfSettingsPane) — mirrors NotchShelfSettingsPane.swift 1:1
+// Pane 4: 悬浮窗 (DropShelfSettingsPane) — mirrors NotchShelfSettingsPane.swift 1:1
 // =========================================================================
 
 function edgeZoneLabel(edge: ShelfDockEdge): string {
@@ -131,7 +131,7 @@ export const DropShelfSettingsPane: React.FC = () => {
     } catch (err) {
       setSettings(prev);
       pushToast({
-        message: err instanceof Error ? err.message : '保存边缘悬浮窗配置失败',
+        message: err instanceof Error ? err.message : '保存悬浮窗配置失败',
         tone: 'error',
       });
     }
@@ -143,14 +143,14 @@ export const DropShelfSettingsPane: React.FC = () => {
 
   return (
     <div data-testid="settings-pane-dropShelf" className="flex flex-col gap-5">
-      <SettingsSection title="屏幕边缘灵感浮窗">
+      <SettingsSection title="悬浮窗">
         <SettingsRow
-          title="启用屏幕顶部灵感浮窗"
+          title="启用悬浮窗"
           subtitle={`在其他应用中拖起图片、链接或文件靠近${activeEdgeName}时，自动滑出收纳区`}
         >
           <SettingsSwitch
             checked={settings.enabled}
-            ariaLabel="启用屏幕顶部灵感浮窗"
+            ariaLabel="启用悬浮窗"
             onChange={(enabled) => void persistSettings({ enabled })}
           />
         </SettingsRow>
@@ -159,7 +159,7 @@ export const DropShelfSettingsPane: React.FC = () => {
 
         <SettingsRow
           title="悬浮窗停靠位置"
-          subtitle="选择灵感浮窗贴合的屏幕边缘：顶部横条样式，或贴合左/右侧边的竖向收纳抽屉"
+          subtitle="选择悬浮窗贴合的屏幕边缘：顶部横条样式，或贴合左/右侧边的竖向收纳抽屉"
           disabled={!settings.enabled}
         >
           <SegmentedControl<ShelfDockEdge>
@@ -181,13 +181,13 @@ export const DropShelfSettingsPane: React.FC = () => {
 
         <SettingsRow
           title={`悬停${activeEdgeZone}自动展开`}
-          subtitle={`鼠标移至屏幕${activeEdgeZone}时轻滑唤出浮窗，快速查看最近素材或拖出使用`}
+          subtitle={`鼠标移至屏幕${activeEdgeZone}时轻滑唤出悬浮窗，快速查看最近素材或拖出使用`}
           disabled={!settings.enabled}
         >
           <SettingsSwitch
             checked={settings.hoverTriggerEnabled}
             disabled={!settings.enabled}
-            ariaLabel="鼠标悬停屏幕顶部中央自动唤出"
+            ariaLabel={`鼠标悬停屏幕${activeEdgeZone}自动唤出`}
             onChange={(hoverTriggerEnabled) => void persistSettings({ hoverTriggerEnabled })}
           />
         </SettingsRow>
@@ -196,7 +196,7 @@ export const DropShelfSettingsPane: React.FC = () => {
 
         <SettingsRow
           title="默认收纳目标"
-          subtitle="拖入浮窗或通过快捷键采集的新灵感默认落入此位置（也可在浮窗顶部随时切换）"
+          subtitle="拖入悬浮窗或通过快捷键采集的新灵感默认落入此位置（也可在悬浮窗内随时切换）"
           disabled={!settings.enabled}
         >
           <SegmentedControl<'inbox' | 'folder' | 'activeMoodboard'>
@@ -245,8 +245,8 @@ export const DropShelfSettingsPane: React.FC = () => {
         <SettingsCardDivider />
 
         <SettingsRow
-          title="预览边缘浮窗效果"
-          subtitle={`立即在${activeEdgeName}展开浮窗，体验收纳与快速拖出交互（快捷键 ${toggleShortcut}）`}
+          title="预览悬浮窗效果"
+          subtitle={`立即在${activeEdgeName}展开悬浮窗，体验收纳与快速拖出交互（快捷键 ${toggleShortcut}）`}
           disabled={!settings.enabled}
         >
           <SettingsButton
@@ -257,7 +257,7 @@ export const DropShelfSettingsPane: React.FC = () => {
                 const next = await getTransport().setShelfPinned(!pinned);
                 setPinned(next);
                 pushToast({
-                  message: next ? '已固定顶部浮窗' : '已取消固定顶部浮窗',
+                  message: next ? '已固定悬浮窗' : '已取消固定悬浮窗',
                   tone: 'info',
                 });
               } catch (err) {
@@ -283,14 +283,14 @@ export const DropShelfSettingsPane: React.FC = () => {
                 .toggleShelf()
                 .catch((err) => {
                   pushToast({
-                    message: err instanceof Error ? err.message : '展开顶部浮窗失败',
+                    message: err instanceof Error ? err.message : '展开悬浮窗失败',
                     tone: 'error',
                   });
                 })
             }
           >
             <WindowHeaderHorizontal20Regular className="w-3.5 h-3.5 shrink-0" />
-            预览顶部浮窗
+            预览悬浮窗
           </SettingsButton>
         </SettingsRow>
 
@@ -298,17 +298,17 @@ export const DropShelfSettingsPane: React.FC = () => {
           <SettingsGuideStep
             number="1"
             title="浏览器 / Figma / 文件资源管理器直接往屏幕顶部或侧边边缘甩"
-            detail="无需切换回 Charkle 窗口，拖起图片靠近已设定的屏幕边缘时，灵感浮窗会自动滑出接住素材。"
+            detail="无需切换回 Charkle 窗口，拖起图片靠近已设定的屏幕边缘时，悬浮窗会自动滑出接住素材。"
           />
           <SettingsGuideStep
             number="2"
             title="锁定「当前活跃情绪板」，边逛网页边长出一块板"
-            detail="在浮窗中切换目标为「活跃情绪板」，之后所有截图、剪贴板收藏和拖图都会自动同步追加进画布。"
+            detail="在悬浮窗中切换目标为「活跃情绪板」，之后所有截图、剪贴板收藏和拖图都会自动同步追加进画布。"
           />
           <SettingsGuideStep
             number="3"
             title="反向拖出素材同样顺手"
-            detail="悬停屏幕边缘唤出浮窗后，可将最近收藏或完整瀑布流中的参考图直接拖进 Figma、Photoshop 或设计软件。"
+            detail="悬停屏幕边缘唤出悬浮窗后，可将最近收藏或完整瀑布流中的参考图直接拖进 Figma、Photoshop 或设计软件。"
           />
         </InlineGuideDisclosure>
       </SettingsSection>
@@ -317,7 +317,7 @@ export const DropShelfSettingsPane: React.FC = () => {
         <SettingsSection title="极简低占用后台模式">
           <SettingsRow
             title="立即进入极简后台模式"
-            subtitle="关闭主窗口并释放画廊与缓存内存，仅保留系统托盘、顶部浮窗采集与最近素材横条，随时可从托盘恢复主窗口"
+            subtitle="关闭主窗口并释放画廊与缓存内存，仅保留系统托盘、悬浮窗采集与最近素材横条，随时可从托盘恢复主窗口"
           >
             <SettingsButton
               variant="secondary"
@@ -350,7 +350,7 @@ export const DropShelfSettingsPane: React.FC = () => {
 
           <SettingsRow
             title="关闭主窗口时自动进入极简后台模式"
-            subtitle="开启后关闭主窗口将释放画廊内存并驻留系统托盘，顶部浮窗与最近素材快捷取用保持随时待命"
+            subtitle="开启后关闭主窗口将释放画廊内存并驻留系统托盘，悬浮窗与最近素材快捷取用保持随时待命"
           >
             <SettingsSwitch
               checked={Boolean(settings.minimalMode)}
@@ -462,7 +462,7 @@ export const CaptureShortcutsSettingsPane: React.FC = () => {
 
         <SettingsRow
           title="启用系统全局快捷键"
-          subtitle={`在任意应用中通过 ${hotkeys.captureArea} 区域截图、${hotkeys.collectClipboard} 收藏剪贴板、${hotkeys.toggleShelf} 展开顶部浮窗`}
+          subtitle={`在任意应用中通过 ${hotkeys.captureArea} 区域截图、${hotkeys.collectClipboard} 收藏剪贴板、${hotkeys.toggleShelf} 展开悬浮窗`}
         >
           <SettingsSwitch
             checked={hotkeys.enabled}
@@ -496,7 +496,7 @@ export const CaptureShortcutsSettingsPane: React.FC = () => {
             <label className="flex flex-col gap-1 text-[11.5px]">
               <span className="text-[var(--text-secondary)] inline-flex items-center gap-1">
                 <WindowHeaderHorizontal20Regular className="w-3.5 h-3.5 shrink-0" />
-                呼出顶部浮窗
+                呼出悬浮窗
               </span>
               <SettingsInput
                 type="text"
@@ -548,7 +548,7 @@ export const CaptureShortcutsSettingsPane: React.FC = () => {
         <SettingsCardDivider />
         <ShortcutRow description="一键收藏当前剪贴板（含 X 推文与媒体）" keys={hotkeys.collectClipboard} />
         <SettingsCardDivider />
-        <ShortcutRow description="展开 / 收起顶部灵感浮窗" keys={hotkeys.toggleShelf} />
+        <ShortcutRow description="展开 / 收起悬浮窗" keys={hotkeys.toggleShelf} />
       </SettingsSection>
 
       <SettingsSection title="画廊与整理">
@@ -1259,7 +1259,7 @@ export const AdvancedAboutSettingsPane: React.FC = () => {
 
         <SettingsRow
           title="快速上手引导"
-          subtitle="重新打开 6 步交互式引导，逐项核对素材库存储、顶部浮窗、AI 与外观设置"
+          subtitle="重新打开 6 步交互式引导，逐项核对素材库存储、悬浮窗、AI 与外观设置"
         >
           <SettingsButton variant="standard" onClick={openOnboarding}>
             <ArrowReset20Regular className="w-3.5 h-3.5 shrink-0" />

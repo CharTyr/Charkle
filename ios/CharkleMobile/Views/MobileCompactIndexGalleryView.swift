@@ -275,6 +275,7 @@ struct MobileCompactIndexGalleryView: View {
                 .padding(.horizontal, horizontalPad)
             }
             .charkleDismissKeyboardOnScroll()
+            .charkleMinimizeDockOnScroll(enabled: isCompact)
             .charkleScrollEdgeSoft(for: [.top, .bottom])
             .onScrollGeometryChange(for: Int.self) { geo in
                 Int(floor(max(0, geo.visibleRect.minY) / 16.0))

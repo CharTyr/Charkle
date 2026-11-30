@@ -1,9 +1,8 @@
-@file:OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class)
 
 package com.charkle.android.ui.inbox
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.snap
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -11,27 +10,25 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -47,14 +44,12 @@ import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Style
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -67,33 +62,44 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.charkle.android.core.AssetDto
 import com.charkle.android.core.FolderSuggestionDto
-import com.charkle.android.designsystem.ArtworkDynamicExpressiveTheme
-import com.charkle.android.designsystem.CharkleConnectedButtonGroup
-import com.charkle.android.designsystem.CharkleWavyProgress
-import com.charkle.android.designsystem.ConnectedActionItem
+import com.charkle.android.designsystem.AmbientTintVariant
+import com.charkle.android.designsystem.CharkleDuotoneIcon
 import com.charkle.android.designsystem.EmptyVignetteKind
-import com.charkle.android.designsystem.ExpressiveHeroTransportRow
-import com.charkle.android.designsystem.LocalCharkleExtendedColors
+import com.charkle.android.designsystem.FluentButton
+import com.charkle.android.designsystem.FluentButtonSize
+import com.charkle.android.designsystem.FluentButtonVariant
+import com.charkle.android.designsystem.FluentCardDivider
+import com.charkle.android.designsystem.FluentIconButton
+import com.charkle.android.designsystem.FluentMotion
+import com.charkle.android.designsystem.FluentProgressBar
+import com.charkle.android.designsystem.FluentRadii
+import com.charkle.android.designsystem.FluentSectionCard
+import com.charkle.android.designsystem.FluentSegmentOption
+import com.charkle.android.designsystem.FluentSegmentedControl
+import com.charkle.android.designsystem.FluentSheetDragHandle
+import com.charkle.android.designsystem.LocalCharkleFluentColors
 import com.charkle.android.designsystem.LocalCharkleReduceMotion
 import com.charkle.android.designsystem.MiniatureEmptyState
-import com.charkle.android.designsystem.SegmentedRowCard
-import com.charkle.android.designsystem.SegmentedSection
-import com.charkle.android.designsystem.expressiveZoneBBackdropBrush
+import com.charkle.android.designsystem.fluentCardBorder
+import com.charkle.android.designsystem.fluentFlyoutBorder
 import com.charkle.android.designsystem.parseHexColor
 import com.charkle.android.designsystem.rememberAssetPreviewFile
 import com.charkle.android.designsystem.rememberAssetThumbnailFile
+import com.charkle.android.designsystem.rememberFluentAmbientTintBrush
 import com.charkle.android.store.CharkleAppStore
 import com.charkle.android.store.CharkleUiState
 
 /**
- * Zone B (Focus Triage) + Zone A (Grid):
- * Full Material 3 Expressive triage stage with rich artwork-driven tonal gradient,
- * 4-tile connected quick strip, wavy progress track, and pill-flanked hero squircle CTA.
+ * Windows 11 Fluent 2 Inbox Triage Stage:
+ * - High-purity neutral studio ground with subtle optional radial ambient glow (10%/14%, zero saturated wash)
+ * - Dual mode: Focus Triage deck (crisp 8dp framed artwork, linear progress, Fluent triage controls)
+ *   AND Grid Overview with Windows-style single-row quick-archive folder strip (`InboxTriageBar.tsx`).
  */
 @Composable
 fun InboxTriageScreen(
@@ -101,10 +107,12 @@ fun InboxTriageScreen(
     store: CharkleAppStore,
     onOpenAsset: (AssetDto) -> Unit,
     onOpenCapture: () -> Unit,
-    onActiveArtworkColorsChanged: (List<String>?) -> Unit = {},
     isExpandedWidth: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    val c = LocalCharkleFluentColors.current
+    val reduceMotion = LocalCharkleReduceMotion.current
+
     var isGridMode by remember { mutableStateOf(false) }
     var colorProofing by remember { mutableStateOf(state.defaultColorProofing) }
     var focusedAssetId by remember { mutableStateOf<String?>(null) }
@@ -114,41 +122,19 @@ fun InboxTriageScreen(
 
     val inbox = state.inboxAssets
     val safeIndex = remember(inbox, focusedAssetId, lastValidIndex) {
-        if (inbox.isEmpty()) {
-            0
-        } else {
+        if (inbox.isEmpty()) 0
+        else {
             val byId = focusedAssetId?.let { id -> inbox.indexOfFirst { it.id == id } } ?: -1
             if (byId >= 0) byId else lastValidIndex.coerceIn(0, inbox.lastIndex)
         }
     }
     val activeAsset = inbox.getOrNull(safeIndex)
-    val isDark = LocalCharkleExtendedColors.current.isDark
-    val reduceMotion = LocalCharkleReduceMotion.current
-    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
-    // Keep active asset anchor and normalized index locked so deletions/insertions never jump unexpectedly.
     LaunchedEffect(activeAsset?.id, safeIndex) {
         focusedAssetId = activeAsset?.id
         lastValidIndex = safeIndex
     }
 
-    // Clear dynamic dock palette whenever leaving Inbox tab.
-    DisposableEffect(Unit) {
-        onDispose {
-            onActiveArtworkColorsChanged(null)
-        }
-    }
-
-    LaunchedEffect(isGridMode, activeAsset?.id, activeAsset?.dominantColors, inbox.isEmpty(), colorProofing) {
-        val hexes = if (!isGridMode && !colorProofing && activeAsset != null) {
-            activeAsset.dominantColors.map { it.hex }
-        } else {
-            null
-        }
-        onActiveArtworkColorsChanged(hexes)
-    }
-
-    // Reset suggestion immediately on asset change (preventing stale folder archive) and refresh when folders mutate.
     LaunchedEffect(activeAsset?.id, state.folders) {
         suggestion = null
         val target = activeAsset ?: return@LaunchedEffect
@@ -158,7 +144,6 @@ fun InboxTriageScreen(
         }
     }
 
-    // Validate recommendation against live folder list (prevents archived moves to deleted/renamed folders).
     val validSuggestion = remember(suggestion, state.folders) {
         val rec = suggestion ?: return@remember null
         val liveFolder = state.folders.firstOrNull {
@@ -171,21 +156,21 @@ fun InboxTriageScreen(
         Box(
             modifier = modifier
                 .fillMaxSize()
-                .background(MaterialTheme.colorScheme.background)
-                .statusBarsPadding()
-                .padding(bottom = if (isExpandedWidth) 24.dp + navBarBottom else 96.dp + navBarBottom),
+                .background(c.canvasSurface),
             contentAlignment = Alignment.Center
         ) {
             MiniatureEmptyState(
                 kind = EmptyVignetteKind.InboxZero,
                 title = "收件箱已清空",
                 subtitle = "新采集或从任意应用系统分享存入的灵感会先出现在这里，等待一键归档。",
-                actionLabel = "采集新素材",
+                actionLabel = "导入素材",
                 onAction = onOpenCapture
             )
         }
         return
     }
+
+    val focused = activeAsset ?: return
 
     if (isGridMode) {
         val gridCols = state.columnCount.coerceIn(
@@ -195,25 +180,103 @@ fun InboxTriageScreen(
         Column(
             modifier = modifier
                 .fillMaxSize()
-                .background(MaterialTheme.colorScheme.background)
-                .statusBarsPadding()
+                .background(c.canvasSurface)
         ) {
-            InboxHeaderRow(
+            InboxFluentHeaderRow(
                 count = inbox.size,
                 isGridMode = true,
                 colorProofing = colorProofing,
                 onToggleColorProofing = { colorProofing = !colorProofing },
                 onSelectMode = { isGridMode = it }
             )
+
+            // Windows `InboxTriageBar.tsx` single-row quick-archive strip
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 8.dp)
+                    .clip(FluentRadii.CardShape)
+                    .background(c.acrylicBarSurface, FluentRadii.CardShape)
+                    .fluentFlyoutBorder(FluentRadii.CardShape)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                if (validSuggestion != null) {
+                    FluentButton(
+                        onClick = {
+                            store.moveAssetsToFolder(
+                                listOf(focused.id),
+                                validSuggestion.folderId,
+                                validSuggestion.folderName
+                            )
+                        },
+                        variant = FluentButtonVariant.Standard,
+                        size = FluentButtonSize.Xs,
+                        active = true
+                    ) {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(13.dp))
+                        Text(
+                            text = "推荐 ${validSuggestion.folderName}",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState())
+                ) {
+                    state.folders.take(8).forEachIndexed { idx, folder ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .clip(FluentRadii.ControlShape)
+                                .background(c.subtleHover, FluentRadii.ControlShape)
+                                .clickable {
+                                    store.moveAssetsToFolder(listOf(focused.id), folder.id, folder.name)
+                                }
+                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = (idx + 1).toString(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.textTertiary
+                            )
+                            CharkleDuotoneIcon(
+                                name = "folder",
+                                contentDescription = null,
+                                customHex = folder.colorHex,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = folder.name,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = c.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                FluentButton(
+                    onClick = { showFolderPicker = true },
+                    variant = FluentButtonVariant.Subtle,
+                    size = FluentButtonSize.Xs
+                ) {
+                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Text("目录", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
             LazyVerticalStaggeredGrid(
                 columns = StaggeredGridCells.Fixed(gridCols),
                 modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(
-                    start = 10.dp,
-                    end = 10.dp,
-                    top = 4.dp,
-                    bottom = if (isExpandedWidth) 28.dp + navBarBottom else 104.dp + navBarBottom
-                ),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 20.dp),
                 verticalItemSpacing = 8.dp,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -226,280 +289,317 @@ fun InboxTriageScreen(
                 }
             }
         }
-        return
-    }
-
-    // Zone B: Rich Dynamic Artwork-Driven Expressive Focus Triage Deck
-    val focused = activeAsset ?: return
-    val focusedHexes = remember(focused.id, focused.dominantColors) {
-        focused.dominantColors.map { it.hex }
-    }
-
-    ArtworkDynamicExpressiveTheme(
-        dominantHexes = focusedHexes,
-        isDark = isDark,
-        colorProofingEnabled = colorProofing
-    ) {
-        val backdrop = expressiveZoneBBackdropBrush(
-            isDark = isDark,
+    } else {
+        // Calm Neutral Focus Triage Deck + Subtle Radial Ambient Glow (10%/14%)
+        val ambientBrush = rememberFluentAmbientTintBrush(
+            dominantHex = focused.primarySwatchHex,
+            isDark = c.isDark,
+            variant = AmbientTintVariant.QuickLook,
             colorProofingEnabled = colorProofing
         )
         val queueProgress = (safeIndex + 1f) / inbox.size.coerceAtLeast(1).toFloat()
 
-        Column(
+        Box(
             modifier = modifier
                 .fillMaxSize()
-                .background(backdrop)
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(bottom = if (isExpandedWidth) 20.dp else 94.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .background(c.canvasSurface)
+                .background(ambientBrush)
         ) {
-            InboxHeaderRow(
-                count = inbox.size,
-                isGridMode = false,
-                colorProofing = colorProofing,
-                onToggleColorProofing = { colorProofing = !colorProofing },
-                onSelectMode = { isGridMode = it }
-            )
-
-            // Full-bleed Expressive Hero Artwork Card with smooth item handoff
-            val heroFadeSpec = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
-            val heroScaleSpec = MaterialTheme.motionScheme.fastSpatialSpec<Float>()
-            AnimatedContent(
-                targetState = focused,
-                contentKey = { it.id },
-                transitionSpec = {
-                    if (reduceMotion) {
-                        fadeIn(snap()) togetherWith fadeOut(snap())
-                    } else {
-                        (fadeIn(heroFadeSpec) +
-                            scaleIn(
-                                initialScale = 0.97f,
-                                animationSpec = heroScaleSpec
-                            )) togetherWith fadeOut(heroFadeSpec)
-                    }
-                },
-                label = "inboxHeroTransition",
+            Column(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-            ) { heroAsset ->
-                val previewFile = rememberAssetPreviewFile(
-                    store = store,
-                    assetId = heroAsset.id,
-                    updatedAt = heroAsset.updatedAt,
-                    upgradeToOriginal = true
+                    .fillMaxSize()
+                    .padding(bottom = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                InboxFluentHeaderRow(
+                    count = inbox.size,
+                    isGridMode = false,
+                    colorProofing = colorProofing,
+                    onToggleColorProofing = { colorProofing = !colorProofing },
+                    onSelectMode = { isGridMode = it }
                 )
-                Box(
+
+                // Crisp 8dp-radius Framed Hero Artwork Preview
+                AnimatedContent(
+                    targetState = focused,
+                    contentKey = { it.id },
+                    transitionSpec = {
+                        (fadeIn(FluentMotion.fastSpec(reduceMotion)) +
+                            scaleIn(
+                                initialScale = 0.985f,
+                                animationSpec = FluentMotion.fastSpec(reduceMotion)
+                            )) togetherWith fadeOut(FluentMotion.exitSpec(reduceMotion))
+                    },
+                    label = "fluentInboxHero",
                     modifier = Modifier
-                        .fillMaxSize()
-                        .clip(RoundedCornerShape(28.dp))
-                        .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.48f))
-                        .clickable { onOpenAsset(heroAsset) }
-                ) {
-                    if (previewFile != null) {
-                        AsyncImage(
-                            model = previewFile,
-                            contentDescription = heroAsset.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-
-                    // Top-right queue index pill
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.90f),
-                        contentColor = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(14.dp)
-                    ) {
-                        Text(
-                            text = "${safeIndex + 1} / ${inbox.size}",
-                            style = MaterialTheme.typography.labelMedium,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
-                        )
-                    }
-
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp)
+                ) { heroAsset ->
+                    val previewFile = rememberAssetPreviewFile(
+                        store = store,
+                        assetId = heroAsset.id,
+                        updatedAt = heroAsset.updatedAt,
+                        upgradeToOriginal = true
+                    )
                     Box(
                         modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .height(112.dp)
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(
-                                        Color.Transparent,
-                                        Color.Black.copy(alpha = 0.28f),
-                                        Color.Black.copy(alpha = 0.72f)
+                            .fillMaxSize()
+                            .clip(FluentRadii.CardShape)
+                            .background(c.elevatedSurface)
+                            .fluentCardBorder(FluentRadii.CardShape)
+                            .clickable { onOpenAsset(heroAsset) }
+                    ) {
+                        if (previewFile != null) {
+                            AsyncImage(
+                                model = previewFile,
+                                contentDescription = heroAsset.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+
+                        // Quiet top-right queue counter badge (4dp Fluent corner)
+                        Surface(
+                            shape = FluentRadii.ControlShape,
+                            color = c.acrylicDarkSurface,
+                            contentColor = Color.White,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                text = "${safeIndex + 1} / ${inbox.size}",
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(92.dp)
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            Color.Black.copy(alpha = 0.28f),
+                                            Color.Black.copy(alpha = 0.72f)
+                                        )
                                     )
                                 )
+                        )
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(14.dp)
+                        ) {
+                            Text(
+                                text = heroAsset.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                    )
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(18.dp)
-                    ) {
-                        Text(
-                            text = heroAsset.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "${heroAsset.displayTypeLabel} · ${heroAsset.pixelWidth} × ${heroAsset.pixelHeight}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White.copy(alpha = 0.88f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                            Text(
+                                text = "${heroAsset.displayTypeLabel}  ${heroAsset.pixelWidth} × ${heroAsset.pixelHeight}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White.copy(alpha = 0.84f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
-            }
 
-            // Expressive 4-Tile Full-Width Connected Action Strip
-            CharkleConnectedButtonGroup(
-                height = 46.dp,
-                fillWidth = true,
-                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.padding(horizontal = 16.dp),
-                items = listOf(
-                    ConnectedActionItem(
-                        icon = if (focused.rating > 0) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                        contentDescription = "标星",
-                        checked = focused.rating > 0,
-                        organicActiveShape = true,
-                        onClick = {
-                            store.setAssetRating(focused.id, if (focused.rating > 0) 0 else 5)
-                        }
-                    ),
-                    ConnectedActionItem(
-                        icon = Icons.Rounded.PushPin,
-                        contentDescription = "离线置顶",
-                        checked = focused.pinnedOffline,
-                        onClick = { store.toggleOfflinePin(focused) }
-                    ),
-                    ConnectedActionItem(
-                        icon = Icons.Rounded.FolderOpen,
-                        contentDescription = "选择目录",
-                        onClick = { showFolderPicker = true }
-                    ),
-                    ConnectedActionItem(
-                        icon = Icons.Rounded.DeleteOutline,
-                        contentDescription = "移至回收站",
-                        onClick = { store.trashAssets(listOf(focused.id)) }
-                    )
+                // Crisp 3dp Fluent Linear Queue Progress
+                FluentProgressBar(
+                    progress = queueProgress,
+                    modifier = Modifier.padding(horizontal = 14.dp)
                 )
-            )
 
-            // Expressive Wavy Queue Progress
-            CharkleWavyProgress(
-                progress = queueProgress,
-                color = MaterialTheme.colorScheme.primary,
-                trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.16f),
-                modifier = Modifier.padding(horizontal = 18.dp)
-            )
-
-            // Signature M3 Expressive Hero Triage Row (Pill Flanks + Deep Squircle Primary CTA)
-            ExpressiveHeroTransportRow(
-                leadingIcon = Icons.Rounded.DeleteOutline,
-                leadingDescription = "移至回收站",
-                onLeadingClick = { store.trashAssets(listOf(focused.id)) },
-                centerIcon = if (validSuggestion != null) {
-                    Icons.Rounded.AutoAwesome
-                } else {
-                    Icons.AutoMirrored.Rounded.DriveFileMove
-                },
-                centerLabel = if (validSuggestion != null) {
-                    "归入「${validSuggestion.folderName}」"
-                } else {
-                    "归入文件夹"
-                },
-                onCenterClick = {
-                    if (validSuggestion != null) {
-                        store.moveAssetsToFolder(
-                            listOf(focused.id),
-                            validSuggestion.folderId,
-                            validSuggestion.folderName
-                        )
-                    } else {
-                        showFolderPicker = true
-                    }
-                },
-                trailingIcon = Icons.Rounded.SkipNext,
-                trailingDescription = "下一张",
-                trailingEnabled = inbox.size > 1,
-                trailingProgress = queueProgress,
-                onTrailingClick = {
-                    if (inbox.size > 1) {
-                        val nextIdx = (safeIndex + 1) % inbox.size
-                        lastValidIndex = nextIdx
-                        focusedAssetId = inbox[nextIdx].id
-                    }
-                },
-                modifier = Modifier.padding(horizontal = 16.dp)
-            )
-        }
-
-        if (showFolderPicker) {
-            ModalBottomSheet(
-                onDismissRequest = { showFolderPicker = false },
-                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-            ) {
+                // Fluent Acrylic Action Deck (Secondary micro-tools + Primary Triage Row)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .navigationBarsPadding()
-                        .padding(horizontal = 20.dp)
-                        .padding(bottom = 28.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                        .padding(horizontal = 14.dp)
+                        .clip(FluentRadii.CardShape)
+                        .background(c.acrylicBarSurface, FluentRadii.CardShape)
+                        .fluentFlyoutBorder(FluentRadii.CardShape)
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("选择目标文件夹", style = MaterialTheme.typography.titleMedium)
-                    if (state.folders.isEmpty()) {
-                        Text(
-                            "还没有文件夹，先去目录抽屉里新建一个吧。",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    } else {
-                        SegmentedSection {
-                            state.folders.forEachIndexed { idx, folder ->
-                                SegmentedRowCard(
-                                    index = idx,
-                                    count = state.folders.size,
-                                    onClick = {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FluentButton(
+                            onClick = {
+                                store.setAssetRating(focused.id, if (focused.rating > 0) 0 else 5)
+                            },
+                            variant = FluentButtonVariant.Standard,
+                            size = FluentButtonSize.Xs,
+                            active = focused.rating > 0,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = if (focused.rating > 0) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text("标星", style = MaterialTheme.typography.labelMedium)
+                        }
+                        FluentButton(
+                            onClick = { store.toggleOfflinePin(focused) },
+                            variant = FluentButtonVariant.Standard,
+                            size = FluentButtonSize.Xs,
+                            active = focused.pinnedOffline,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.PushPin, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Text(if (focused.pinnedOffline) "已置顶" else "离线", style = MaterialTheme.typography.labelMedium)
+                        }
+                        FluentButton(
+                            onClick = { showFolderPicker = true },
+                            variant = FluentButtonVariant.Standard,
+                            size = FluentButtonSize.Xs,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Text("选目录", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FluentButton(
+                            onClick = { store.trashAssets(listOf(focused.id)) },
+                            variant = FluentButtonVariant.Danger,
+                            size = FluentButtonSize.Md
+                        ) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "移至回收站", modifier = Modifier.size(17.dp))
+                        }
+
+                        FluentButton(
+                            onClick = {
+                                if (validSuggestion != null) {
+                                    store.moveAssetsToFolder(
+                                        listOf(focused.id),
+                                        validSuggestion.folderId,
+                                        validSuggestion.folderName
+                                    )
+                                } else {
+                                    showFolderPicker = true
+                                }
+                            },
+                            variant = FluentButtonVariant.Accent,
+                            size = FluentButtonSize.Md,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = if (validSuggestion != null) {
+                                    Icons.Rounded.AutoAwesome
+                                } else {
+                                    Icons.AutoMirrored.Rounded.DriveFileMove
+                                },
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (validSuggestion != null) {
+                                    "归入「${validSuggestion.folderName}」"
+                                } else {
+                                    "归入文件夹"
+                                },
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        FluentButton(
+                            onClick = {
+                                if (inbox.size > 1) {
+                                    val nextIdx = (safeIndex + 1) % inbox.size
+                                    lastValidIndex = nextIdx
+                                    focusedAssetId = inbox[nextIdx].id
+                                }
+                            },
+                            enabled = inbox.size > 1,
+                            variant = FluentButtonVariant.Standard,
+                            size = FluentButtonSize.Md
+                        ) {
+                            Icon(Icons.Rounded.SkipNext, contentDescription = "下一张", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showFolderPicker) {
+        ModalBottomSheet(
+            onDismissRequest = { showFolderPicker = false },
+            shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
+            containerColor = c.railSurface,
+            scrimColor = c.smokeScrim,
+            dragHandle = { FluentSheetDragHandle() }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("选择目标文件夹", style = MaterialTheme.typography.titleMedium, color = c.textPrimary)
+                if (state.folders.isEmpty()) {
+                    Text(
+                        text = "还没有文件夹，请先在左侧目录中新建。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = c.textSecondary
+                    )
+                } else {
+                    FluentSectionCard {
+                        state.folders.forEachIndexed { idx, folder ->
+                            if (idx > 0) FluentCardDivider()
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
                                         store.moveAssetsToFolder(listOf(focused.id), folder.id, folder.name)
                                         showFolderPicker = false
                                     }
-                                ) {
-                                    val dotColor = parseHexColor(folder.colorHex) ?: MaterialTheme.colorScheme.primary
-                                    Box(
-                                        modifier = Modifier
-                                            .padding(end = 10.dp)
-                                            .size(10.dp)
-                                            .clip(CircleShape)
-                                            .background(dotColor)
-                                    )
-                                    Text(
-                                        folder.name,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Text(
-                                        "${folder.assetCount} 项",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
+                                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                            ) {
+                                CharkleDuotoneIcon(
+                                    name = "folder",
+                                    contentDescription = null,
+                                    customHex = folder.colorHex,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = folder.name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = c.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "${folder.assetCount} 项",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = c.textTertiary
+                                )
                             }
                         }
                     }
@@ -515,6 +615,7 @@ private fun InboxGridCard(
     store: CharkleAppStore,
     onClick: () -> Unit
 ) {
+    val c = LocalCharkleFluentColors.current
     val file = rememberAssetThumbnailFile(
         store = store,
         assetId = item.id,
@@ -522,16 +623,16 @@ private fun InboxGridCard(
         previewTier = false
     )
     val placeholderTint = remember(item.primarySwatchHex) {
-        parseHexColor(item.primarySwatchHex)?.copy(alpha = 0.22f)
-    } ?: MaterialTheme.colorScheme.surfaceContainer
+        parseHexColor(item.primarySwatchHex)?.copy(alpha = 0.16f)
+    } ?: c.subtleSurface
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .aspectRatio(item.aspectRatio)
-            .clip(RoundedCornerShape(14.dp))
+            .clip(FluentRadii.CardShape)
             .background(placeholderTint)
-            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp))
+            .border(1.dp, c.strokeCard, FluentRadii.CardShape)
             .clickable(onClick = onClick)
     ) {
         if (file != null) {
@@ -546,82 +647,61 @@ private fun InboxGridCard(
 }
 
 @Composable
-private fun InboxHeaderRow(
+private fun InboxFluentHeaderRow(
     count: Int,
     isGridMode: Boolean,
     colorProofing: Boolean,
     onToggleColorProofing: () -> Unit,
     onSelectMode: (Boolean) -> Unit
 ) {
+    val c = LocalCharkleFluentColors.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Column(modifier = Modifier.weight(1f)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f)
+        ) {
             Text(
                 text = "收件箱",
-                style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                style = MaterialTheme.typography.headlineSmall,
+                color = c.textPrimary,
+                maxLines = 1
             )
             Text(
                 text = "待整理 $count 项",
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.76f),
+                color = c.textTertiary,
                 maxLines = 1
             )
         }
 
         if (!isGridMode) {
-            Surface(
+            FluentIconButton(
+                icon = Icons.Rounded.ColorLens,
+                contentDescription = if (colorProofing) "开启微弱环境光" else "原色校对",
+                active = colorProofing,
+                variant = FluentButtonVariant.Standard,
                 onClick = onToggleColorProofing,
-                shape = CircleShape,
-                color = if (colorProofing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primaryContainer,
-                contentColor = if (colorProofing) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.size(40.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        Icons.Rounded.ColorLens,
-                        contentDescription = if (colorProofing) "恢复作品氛围色" else "原色校对",
-                        modifier = Modifier.size(19.dp)
-                    )
-                }
-            }
+                buttonSize = 32.dp,
+                iconSize = 16.dp
+            )
         }
 
-        CharkleConnectedButtonGroup(
-            height = 40.dp,
-            containerColor = if (isGridMode) {
-                MaterialTheme.colorScheme.surfaceContainerHigh
-            } else {
-                MaterialTheme.colorScheme.primaryContainer
-            },
-            contentColor = if (isGridMode) {
-                MaterialTheme.colorScheme.onSurface
-            } else {
-                MaterialTheme.colorScheme.onPrimaryContainer
-            },
-            items = listOf(
-                ConnectedActionItem(
-                    icon = Icons.Rounded.Style,
-                    contentDescription = "逐张归档",
-                    label = "逐张",
-                    checked = !isGridMode,
-                    onClick = { onSelectMode(false) }
-                ),
-                ConnectedActionItem(
-                    icon = Icons.Rounded.GridView,
-                    contentDescription = "瀑布流总览",
-                    label = "总览",
-                    checked = isGridMode,
-                    onClick = { onSelectMode(true) }
-                )
-            )
+        FluentSegmentedControl(
+            options = listOf(
+                FluentSegmentOption("逐张", Icons.Rounded.Style),
+                FluentSegmentOption("总览", Icons.Rounded.GridView)
+            ),
+            selectedIndex = if (isGridMode) 1 else 0,
+            onSelect = { onSelectMode(it == 1) },
+            height = 32.dp,
+            modifier = Modifier.width(136.dp)
         )
     }
 }

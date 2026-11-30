@@ -3,7 +3,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -12,9 +12,157 @@ use serde::de::DeserializeOwned;
 use url::{Host, Url};
 use uuid::Uuid;
 
+/// Optional platform hook returning active OS-level HTTP/HTTPS/SOCKS proxy hostnames or IP
+/// literals (e.g. Windows Registry `Internet Settings\ProxyServer`) without pulling OS-specific
+/// dependencies into pure `charkle-types`.
+pub type SystemProxyHostsProvider = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+static SYSTEM_PROXY_HOSTS_PROVIDER: OnceLock<SystemProxyHostsProvider> = OnceLock::new();
+
+/// Registers an OS-specific provider for active system proxy hostnames/IPs (called once by the
+/// Windows desktop host during startup).
+pub fn register_system_proxy_hosts_provider(provider: SystemProxyHostsProvider) {
+    let _ = SYSTEM_PROXY_HOSTS_PROVIDER.set(provider);
+}
+
+fn normalize_proxy_host_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = Url::parse(&candidate).ok()?;
+    let host = parsed.host_str()?.trim().trim_end_matches('.');
+    if host.is_empty() {
+        return None;
+    }
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    (!unbracketed.is_empty()).then(|| unbracketed.to_ascii_lowercase())
+}
+
+/// Parses a Windows `Internet Settings\ProxyServer` string (such as `"127.0.0.1:7890"`,
+/// `"http://127.0.0.1:7897"`, or `"http=127.0.0.1:7890;https=127.0.0.1:7890;socks=localhost:10808"`)
+/// into deduplicated lowercase proxy hostnames/IP literals.
+pub fn parse_windows_proxy_server_hosts(raw: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for entry in raw.split([';', ',', ' ', '\t', '\r', '\n']) {
+        let piece = entry.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let target = piece
+            .split_once('=')
+            .map(|(_, rhs)| rhs.trim())
+            .unwrap_or(piece);
+        if let Some(host) = normalize_proxy_host_token(target) {
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+    }
+    hosts
+}
+
+/// Collects active configured proxy hostnames/IP literals from standard environment variables
+/// (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`) and any registered OS system-proxy provider.
+pub fn configured_proxy_hosts() -> Vec<String> {
+    let mut hosts = Vec::new();
+    for var in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            for host in parse_windows_proxy_server_hosts(&val) {
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+        }
+    }
+    if let Some(provider) = SYSTEM_PROXY_HOSTS_PROVIDER.get() {
+        for raw in provider() {
+            if let Some(host) = normalize_proxy_host_token(&raw) {
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+        }
+    }
+    hosts
+}
+
+/// Stable signature of currently configured proxy hosts (used to refresh cached HTTP clients when
+/// the user toggles a desktop proxy tool mid-session).
+pub fn configured_proxy_signature() -> String {
+    let mut hosts = configured_proxy_hosts();
+    hosts.sort();
+    hosts.dedup();
+    hosts.join(",")
+}
+
+/// Returns `true` when any HTTP/HTTPS/SOCKS proxy is currently configured via environment or OS.
+pub fn has_configured_proxy() -> bool {
+    !configured_proxy_hosts().is_empty()
+}
+
+/// Returns `true` if `host` matches a currently configured proxy host (e.g. `127.0.0.1` or
+/// `localhost` when a local proxy is active), allowing `reqwest` to connect to the proxy itself
+/// while still enforcing `is_safe_public_url` on target request URLs and redirects.
+pub fn is_configured_proxy_host(host: &str) -> bool {
+    let normalized = host
+        .trim()
+        .trim_end_matches('.')
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.trim().trim_end_matches('.'))
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    configured_proxy_hosts().iter().any(|h| h == &normalized)
+}
+
+/// Returns `true` for RFC 2544 (`198.18.0.0/15`, including IPv4-mapped IPv6) virtual addresses
+/// commonly assigned by local TUN Fake-IP DNS engines when resolving public domain names.
+/// Direct IP-literal URLs in this range are still rejected by `is_safe_public_url`.
+pub fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && (o[1] == 18 || o[1] == 19)
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            if segs[0..5] == [0, 0, 0, 0, 0] && (segs[5] == 0xffff || segs[5] == 0) {
+                let v4 = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                let o = v4.octets();
+                return o[0] == 198 && (o[1] == 18 || o[1] == 19);
+            }
+            false
+        }
+    }
+}
+
 /// `reqwest` custom DNS resolver that validates every resolved IP address at connect time,
 /// blocking loopback, RFC1918 private, link-local/cloud metadata, CGNAT, and DNS-rebinding
-/// hops across both initial requests and redirects.
+/// hops across both initial requests and redirects, while honoring actively configured desktop
+/// HTTP proxies and local TUN Fake-IP (`198.18.0.0/15`) domain resolutions.
 #[derive(Debug, Default)]
 pub struct PublicDnsResolver;
 
@@ -23,6 +171,42 @@ impl Resolve for PublicDnsResolver {
         let host = name.as_str().to_string();
         Box::pin(async move {
             let trimmed = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            let unbracketed = trimmed
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&trimmed);
+
+            // Allow connecting to the actively configured local/LAN HTTP proxy host itself;
+            // target URLs and redirects remain strictly checked by `is_safe_public_url`.
+            if is_configured_proxy_host(unbracketed) {
+                if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+                    let addrs: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                    return Ok(addrs);
+                }
+                let lookup = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::net::lookup_host((host.as_str(), 0)),
+                )
+                .await
+                .map_err(|_| {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Proxy DNS lookup timed out",
+                    )) as Box<dyn std::error::Error + Send + Sync>
+                })?
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+                let resolved: Vec<SocketAddr> = lookup.collect();
+                if resolved.is_empty() {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        "Proxy DNS lookup returned no addresses",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                let addrs: Addrs = Box::new(resolved.into_iter());
+                return Ok(addrs);
+            }
+
             if trimmed.is_empty()
                 || trimmed == "localhost"
                 || trimmed.ends_with(".localhost")
@@ -37,12 +221,7 @@ impl Resolve for PublicDnsResolver {
                 ))
                     as Box<dyn std::error::Error + Send + Sync>);
             }
-            if let Ok(ip) = trimmed
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .unwrap_or(&trimmed)
-                .parse::<IpAddr>()
-            {
+            if let Ok(ip) = unbracketed.parse::<IpAddr>() {
                 if !is_public_ip(ip) {
                     return Err(Box::new(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
@@ -68,7 +247,7 @@ impl Resolve for PublicDnsResolver {
 
             let mut resolved = Vec::new();
             for sock_addr in lookup {
-                if !is_public_ip(sock_addr.ip()) {
+                if !is_public_ip(sock_addr.ip()) && !is_tun_fake_ip(sock_addr.ip()) {
                     return Err(Box::new(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         format!(
@@ -232,12 +411,22 @@ pub fn is_safe_public_url(url: &Url, require_https: bool) -> bool {
 
 /// Performs syntactic public URL validation followed by async DNS resolution verification
 /// so hostnames resolving to loopback/private/link-local/metadata IPs are rejected before connect.
+/// Allows TUN Fake-IP (`198.18.0.0/15`) answers for validated public domain names and honors
+/// active desktop HTTP/SOCKS proxies (where unproxied local DNS may be unavailable).
 pub async fn validate_public_url_with_dns(url: &Url, require_https: bool) -> Result<(), String> {
     if !is_safe_public_url(url, require_https) {
         return Err(format!(
             "Rejected unsafe or non-public URL: {}",
             url.as_str()
         ));
+    }
+    let Some(host) = url.host() else {
+        return Err("URL missing host".to_string());
+    };
+    if matches!(host, Host::Domain(_)) && has_configured_proxy() {
+        // Syntactic SSRF validation already blocked IP literals, localhost, and private/internal
+        // suffixes; outbound traffic resolves through the configured proxy rather than local DNS.
+        return Ok(());
     }
     let Some(host_str) = url.host_str() else {
         return Err("URL missing host".to_string());
@@ -253,13 +442,12 @@ pub async fn validate_public_url_with_dns(url: &Url, require_https: bool) -> Res
     .map_err(|e| format!("DNS lookup failed: {e}"))?;
 
     let mut resolved_any = false;
+    let is_domain = matches!(host, Host::Domain(_));
     for sock_addr in addrs {
         resolved_any = true;
-        if !is_public_ip(sock_addr.ip()) {
-            return Err(format!(
-                "Blocked host resolving to non-public IP: {}",
-                sock_addr.ip()
-            ));
+        let ip = sock_addr.ip();
+        if !is_public_ip(ip) && !(is_domain && is_tun_fake_ip(ip)) {
+            return Err(format!("Blocked host resolving to non-public IP: {ip}"));
         }
     }
     if !resolved_any {
@@ -421,5 +609,39 @@ mod tests {
         let http_good = Url::parse("http://example.com/a.png").unwrap();
         assert!(is_safe_public_url(&http_good, false));
         assert!(!is_safe_public_url(&http_good, true));
+        // Direct RFC 2544 IP literal URLs must still be rejected by `is_safe_public_url`
+        let fake_ip_literal = Url::parse("https://198.18.0.42/secret").unwrap();
+        assert!(!is_safe_public_url(&fake_ip_literal, false));
+    }
+
+    #[test]
+    fn tun_fake_ip_and_windows_proxy_host_parsing_preserve_ssrf_boundaries() {
+        assert!(is_tun_fake_ip("198.18.0.1".parse().unwrap()));
+        assert!(is_tun_fake_ip("198.19.255.254".parse().unwrap()));
+        assert!(is_tun_fake_ip("::ffff:198.18.12.34".parse().unwrap()));
+        assert!(!is_tun_fake_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_tun_fake_ip("10.0.0.1".parse().unwrap()));
+        assert!(!is_tun_fake_ip("169.254.169.254".parse().unwrap()));
+        assert!(!is_tun_fake_ip("192.168.1.1".parse().unwrap()));
+        assert!(!is_tun_fake_ip("8.8.8.8".parse().unwrap()));
+
+        assert_eq!(
+            parse_windows_proxy_server_hosts("127.0.0.1:7890"),
+            vec!["127.0.0.1".to_string()]
+        );
+        assert_eq!(
+            parse_windows_proxy_server_hosts("http://LocalHost:7897/"),
+            vec!["localhost".to_string()]
+        );
+        assert_eq!(
+            parse_windows_proxy_server_hosts(
+                "http=127.0.0.1:7890;https=127.0.0.1:7890;socks=localhost:10808"
+            ),
+            vec!["127.0.0.1".to_string(), "localhost".to_string()]
+        );
+        assert_eq!(
+            parse_windows_proxy_server_hosts("http://user:pass@[::1]:7890"),
+            vec!["::1".to_string()]
+        );
     }
 }

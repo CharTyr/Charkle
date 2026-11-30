@@ -61,6 +61,20 @@ const PIXIV_HOSTS = new Set(['pixiv.net', 'www.pixiv.net', 'touch.pixiv.net']);
 
 const INSTAGRAM_HOSTS = new Set(['instagram.com', 'www.instagram.com', 'm.instagram.com']);
 
+const YOUTUBE_HOSTS = new Set([
+  'youtube.com',
+  'www.youtube.com',
+  'm.youtube.com',
+  'music.youtube.com',
+  'youtu.be',
+  'www.youtu.be',
+  'youtube-nocookie.com',
+  'www.youtube-nocookie.com',
+]);
+
+const BILIBILI_HOSTS = new Set(['bilibili.com', 'www.bilibili.com', 'm.bilibili.com']);
+const BILIBILI_SHORT_HOSTS = new Set(['b23.tv', 'www.b23.tv', 'bili2233.cn', 'www.bili2233.cn']);
+
 const GITHUB_HOSTS = new Set(['github.com', 'www.github.com']);
 
 const GITHUB_RESERVED_OWNERS = new Set([
@@ -134,6 +148,26 @@ export function isValidXhsNoteId(candidate) {
 
 export function isValidDouyinAwemeId(candidate) {
   return typeof candidate === 'string' && /^\d{15,22}$/.test(candidate.trim());
+}
+
+export function isValidYouTubeVideoId(candidate) {
+  return typeof candidate === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(candidate.trim());
+}
+
+export function extractBilibiliBvid(segment) {
+  const clean = String(segment ?? '').trim().replace(/^\/+|\/+$/g, '');
+  if (/^[bB][vV][a-zA-Z0-9]{10}$/.test(clean)) {
+    return `BV${clean.slice(2)}`;
+  }
+  return null;
+}
+
+export function extractBilibiliAid(segment) {
+  const clean = String(segment ?? '').trim().replace(/^\/+|\/+$/g, '').toLowerCase();
+  if (/^av\d+$/.test(clean)) {
+    return clean.slice(2);
+  }
+  return null;
 }
 
 /**
@@ -426,6 +460,143 @@ export function detectSpecialSource(rawUrl) {
         postID: parts[igIdx + 1],
       };
     }
+  }
+
+  // YouTube video (watch, youtu.be, shorts, live, embed)
+  if (YOUTUBE_HOSTS.has(host)) {
+    let ytId = null;
+    if (host === 'youtu.be' || host === 'www.youtu.be') {
+      if (parts[0] && isValidYouTubeVideoId(parts[0])) ytId = parts[0];
+    } else {
+      const qv = (u.searchParams.get('v') || '').trim();
+      if (isValidYouTubeVideoId(qv)) {
+        ytId = qv;
+      } else if (
+        parts.length >= 2 &&
+        ['shorts', 'live', 'embed', 'v'].includes(parts[0].toLowerCase()) &&
+        isValidYouTubeVideoId(parts[1])
+      ) {
+        ytId = parts[1];
+      }
+    }
+    if (ytId) {
+      return {
+        kind: 'youtube',
+        label: 'YouTube 视频',
+        badgeText: 'YouTube 视频',
+        actionLabel: '收藏 YouTube 视频',
+        hostname: 'youtube.com',
+        postID: ytId,
+      };
+    }
+  }
+
+  // Bilibili video (/video/BV..., /video/av..., ?bvid=BV..., b23.tv/...)
+  if (BILIBILI_SHORT_HOSTS.has(host) && parts.length >= 1) {
+    const code = parts[0];
+    const bvid = extractBilibiliBvid(code);
+    const aid = extractBilibiliAid(code);
+    return {
+      kind: 'bilibili',
+      label: 'B 站视频',
+      badgeText: 'B站视频',
+      actionLabel: '收藏 B 站视频',
+      hostname: bvid || aid ? 'bilibili.com' : 'b23.tv',
+      postID: bvid || (aid ? `av${aid}` : code),
+      isShortLink: !bvid && !aid,
+    };
+  }
+  if (BILIBILI_HOSTS.has(host)) {
+    const rawPage = Number.parseInt(u.searchParams.get('p') || '', 10);
+    const page = Number.isFinite(rawPage) && rawPage > 1 ? rawPage : null;
+    let bvid = null;
+    let aid = null;
+    for (const seg of parts) {
+      bvid = extractBilibiliBvid(seg);
+      if (bvid) break;
+      aid = extractBilibiliAid(seg);
+      if (aid) break;
+    }
+    if (!bvid && !aid) {
+      const qBvid = u.searchParams.get('bvid');
+      if (qBvid) bvid = extractBilibiliBvid(qBvid);
+    }
+    if (!bvid && !aid) {
+      const qAid = (u.searchParams.get('aid') || u.searchParams.get('avid') || '').trim();
+      aid = extractBilibiliAid(qAid) || (/^\d+$/.test(qAid) ? qAid : null);
+    }
+    if (bvid || aid) {
+      return {
+        kind: 'bilibili',
+        label: 'B 站视频',
+        badgeText: 'B站视频',
+        actionLabel: '收藏 B 站视频',
+        hostname: 'bilibili.com',
+        postID: bvid || `av${aid}`,
+        page,
+      };
+    }
+    // Bilibili Bangumi / Cheese watch pages
+    if (
+      parts.length >= 3 &&
+      ['bangumi', 'cheese'].includes(parts[0].toLowerCase()) &&
+      parts[1].toLowerCase() === 'play' &&
+      /^(ep|ss)\d+/i.test(parts[2])
+    ) {
+      return {
+        kind: 'video',
+        label: '在线视频',
+        badgeText: '视频',
+        actionLabel: '收藏在线视频',
+        hostname: 'bilibili.com',
+        postID: parts[2],
+      };
+    }
+  }
+
+  // Generic dedicated video watch pages (Vimeo, Dailymotion, Twitch, Niconico, AcFun, Tencent/iQiyi/Youku, TikTok)
+  const isGenericVideoWatchPage =
+    ((host === 'vimeo.com' || host === 'www.vimeo.com') &&
+      parts.some((seg) => /^\d{5,14}$/.test(seg))) ||
+    (host === 'player.vimeo.com' &&
+      parts.length >= 2 &&
+      parts[0].toLowerCase() === 'video' &&
+      /^\d+$/.test(parts[1])) ||
+    ((host === 'dailymotion.com' || host === 'www.dailymotion.com' || host === 'm.dailymotion.com') &&
+      parts.length >= 2 &&
+      parts[0].toLowerCase() === 'video') ||
+    ((host === 'dai.ly' || host === 'www.dai.ly') && parts.length >= 1) ||
+    ((host === 'twitch.tv' || host === 'www.twitch.tv' || host === 'm.twitch.tv') &&
+      parts.length >= 2 &&
+      parts[0].toLowerCase() === 'videos' &&
+      /^\d+$/.test(parts[1])) ||
+    (host === 'clips.twitch.tv' && parts.length >= 1) ||
+    ((host === 'nicovideo.jp' || host === 'www.nicovideo.jp' || host === 'sp.nicovideo.jp') &&
+      parts.length >= 2 &&
+      parts[0].toLowerCase() === 'watch') ||
+    (host === 'nico.ms' && parts.length >= 1 && /^(sm|nm|so)/i.test(parts[0])) ||
+    ((host === 'acfun.cn' || host === 'www.acfun.cn' || host === 'm.acfun.cn') &&
+      parts.length >= 2 &&
+      parts[0].toLowerCase() === 'v' &&
+      /^ac/i.test(parts[1])) ||
+    (host === 'v.qq.com' &&
+      parts.length >= 2 &&
+      parts[0].toLowerCase() === 'x' &&
+      ['cover', 'page'].includes(parts[1].toLowerCase())) ||
+    ((host === 'iqiyi.com' || host === 'www.iqiyi.com' || host === 'm.iqiyi.com') &&
+      parts.length >= 1 &&
+      /^v_/i.test(parts[0])) ||
+    (host === 'v.youku.com' && parts.length >= 1 && parts[0].toLowerCase() === 'v_show') ||
+    ((host === 'tiktok.com' || host === 'www.tiktok.com' || host === 'm.tiktok.com') &&
+      parts.some((seg) => seg.toLowerCase() === 'video'));
+  if (isGenericVideoWatchPage) {
+    return {
+      kind: 'video',
+      label: '在线视频',
+      badgeText: '视频',
+      actionLabel: '收藏在线视频',
+      hostname: host.replace(/^www\./, ''),
+    };
   }
 
   // GitHub repository
@@ -845,6 +1016,16 @@ export function canonicalDedupKey(rawUrl) {
   }
   if (info.kind === 'instagram' && info.postID) {
     return `ig:${info.postID}`;
+  }
+  if (info.kind === 'youtube' && info.postID) {
+    return `yt:${info.postID}`;
+  }
+  if (info.kind === 'bilibili' && info.postID) {
+    if (info.isShortLink) {
+      return `bili:short:${info.postID}`;
+    }
+    const pageSuffix = info.page && info.page > 1 ? `:p${info.page}` : '';
+    return `bili:${info.postID}${pageSuffix}`;
   }
   return `url:${trimmed.toLowerCase()}`;
 }

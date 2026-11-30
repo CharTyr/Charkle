@@ -246,7 +246,35 @@ data class MoodboardSummaryDto(
     val updatedAt: Double = 0.0
 )
 
-fun cocoaNowSeconds(): Double = (System.currentTimeMillis() / 1000.0) - 978307200.0
+const val COCOA_EPOCH_OFFSET_SECONDS = 978307200.0
+const val LEGACY_PRIMARY_BACKEND_ID = "00000000-0000-0000-0000-000000000001"
+
+fun cocoaNowSeconds(): Double = (System.currentTimeMillis() / 1000.0) - COCOA_EPOCH_OFFSET_SECONDS
+
+fun formatRelativeCocoaTime(
+    cocoaSeconds: Double?,
+    nowUnixMs: Long = System.currentTimeMillis()
+): String? {
+    if (cocoaSeconds == null || !cocoaSeconds.isFinite()) return null
+    val tsMs = ((cocoaSeconds + COCOA_EPOCH_OFFSET_SECONDS) * 1000.0).toLong()
+    val diffSec = ((nowUnixMs - tsMs) / 1000L).coerceAtLeast(0L)
+    return when {
+        diffSec < 60L -> "刚刚"
+        diffSec < 3600L -> "${diffSec / 60L} 分钟前"
+        diffSec < 86400L -> "${diffSec / 3600L} 小时前"
+        else -> "${diffSec / 86400L} 天前"
+    }
+}
+
+fun foregroundSyncCooldownMs(autoSyncIntervalSeconds: Int): Long? {
+    if (autoSyncIntervalSeconds <= 0) return null
+    val secs = if (autoSyncIntervalSeconds <= 180) {
+        autoSyncIntervalSeconds.toLong()
+    } else {
+        (autoSyncIntervalSeconds / 2).coerceIn(180, 600).toLong()
+    }
+    return secs * 1000L
+}
 
 @Serializable
 class EmptyWireObj {
@@ -645,6 +673,129 @@ data class DriveSyncConfigDto(
     val syncEmbeddings: Boolean = true
 )
 
+fun isGoogleDriveBackendMode(mode: String): Boolean =
+    mode == "directAPIWithGDirect" || mode == "gdirectMount"
+
+fun isPlaceholderLocalSyncPath(path: String): Boolean {
+    val trimmed = path.trim()
+    return trimmed.isEmpty() || trimmed == "./Charkle"
+}
+
+fun defaultSyncBackendLabel(mode: String): String = when (mode) {
+    "directAPIWithGDirect" -> "Google Drive"
+    "gdirectMount" -> "Google Drive 挂载盘"
+    "iCloudDrive" -> "iCloud Drive"
+    "webDAV" -> "WebDAV 云盘"
+    else -> "本地同步目录"
+}
+
+/**
+ * Mirrors `charkle-core`'s `DriveSyncConfig::resolved_backends()` so legacy single-backend
+ * configs (such as a fresh install's default `mode = "directAPIWithGDirect", backends = []`)
+ * are represented consistently across Android UI, store mutations, and background sync workers.
+ */
+fun DriveSyncConfigDto.resolvedBackends(): List<SyncBackendProfileDto> {
+    if (backends.isNotEmpty()) {
+        val normalized = backends.map { profile ->
+            if (profile.name.isBlank()) {
+                profile.copy(name = defaultSyncBackendLabel(profile.mode))
+            } else {
+                profile
+            }
+        }
+        return if (normalized.any { it.isPrimary }) {
+            normalized
+        } else {
+            normalized.mapIndexed { idx, profile -> profile.copy(isPrimary = idx == 0) }
+        }
+    }
+    if (mode == "localOnly" && isPlaceholderLocalSyncPath(localLibraryPath)) {
+        return emptyList()
+    }
+    return listOf(
+        SyncBackendProfileDto(
+            id = LEGACY_PRIMARY_BACKEND_ID,
+            name = defaultSyncBackendLabel(mode),
+            mode = mode,
+            isEnabled = true,
+            isPrimary = true,
+            rootFolderName = rootFolderName.ifBlank { "Charkle" },
+            sharedFolderUrlOrId = sharedFolderUrlOrId,
+            mountPath = mountPath,
+            selectedGDirectAccount = selectedGDirectAccount,
+            useGDirectIpAcceleration = useGDirectIpAcceleration,
+            icloudFolderName = icloudFolderName.ifBlank { "Charkle" },
+            icloudCustomFolderPath = icloudCustomFolderPath,
+            webdavServerUrl = webdavServerUrl,
+            webdavUsername = webdavUsername,
+            webdavRemotePath = webdavRemotePath.ifBlank { "/Charkle" },
+            localLibraryPath = localLibraryPath
+        )
+    )
+}
+
+fun DriveSyncConfigDto.enabledBackends(): List<SyncBackendProfileDto> =
+    resolvedBackends().filter { backend ->
+        backend.isEnabled &&
+            (backend.mode != "localOnly" || !isPlaceholderLocalSyncPath(backend.localLibraryPath))
+    }
+
+fun DriveSyncConfigDto.synchronizePrimaryFields(): DriveSyncConfigDto {
+    if (backends.isEmpty()) {
+        return if (mode == "localOnly" && isPlaceholderLocalSyncPath(localLibraryPath)) {
+            copy(localLibraryPath = "")
+        } else {
+            this
+        }
+    }
+    val primaryIdx = backends.indexOfFirst { it.isPrimary && it.isEnabled }
+        .takeIf { it >= 0 }
+        ?: backends.indexOfFirst { it.isPrimary }.takeIf { it >= 0 }
+        ?: backends.indexOfFirst { it.isEnabled }.takeIf { it >= 0 }
+        ?: 0
+    val normalized = backends.mapIndexed { idx, profile ->
+        profile.copy(
+            isPrimary = idx == primaryIdx,
+            name = profile.name.ifBlank { defaultSyncBackendLabel(profile.mode) }
+        )
+    }
+    val primary = normalized[primaryIdx]
+    return copy(
+        mode = primary.mode,
+        rootFolderName = primary.rootFolderName,
+        sharedFolderUrlOrId = primary.sharedFolderUrlOrId,
+        mountPath = primary.mountPath,
+        selectedGDirectAccount = primary.selectedGDirectAccount,
+        useGDirectIpAcceleration = primary.useGDirectIpAcceleration,
+        icloudFolderName = primary.icloudFolderName,
+        icloudCustomFolderPath = primary.icloudCustomFolderPath,
+        webdavServerUrl = primary.webdavServerUrl,
+        webdavUsername = primary.webdavUsername,
+        webdavRemotePath = primary.webdavRemotePath,
+        localLibraryPath = primary.localLibraryPath,
+        backends = normalized
+    )
+}
+
+fun DriveSyncConfigDto.activeLocationSummary(): String {
+    val active = enabledBackends()
+    if (active.isEmpty()) return "纯本地离线运行"
+    if (active.size > 1) {
+        val names = active.joinToString(" + ") { it.name.ifBlank { defaultSyncBackendLabel(it.mode) } }
+        return "$names（${active.size} 个同步后端）"
+    }
+    val single = active.first()
+    return when (single.mode) {
+        "directAPIWithGDirect" -> {
+            if (single.sharedFolderUrlOrId.isNotBlank()) "Google Drive 共享目录"
+            else "Google Drive / ${single.rootFolderName.trim('/').ifBlank { "Charkle" }}"
+        }
+        "webDAV" -> "WebDAV / ${single.webdavRemotePath.trim('/').ifBlank { "Charkle" }}"
+        "localOnly" -> single.localLibraryPath.ifBlank { "本地同步目录" }
+        else -> single.name.ifBlank { defaultSyncBackendLabel(single.mode) }
+    }
+}
+
 @Serializable
 data class DriveAccountInfoDto(
     val displayName: String = "",
@@ -653,6 +804,13 @@ data class DriveAccountInfoDto(
     val storageLimitBytes: Long? = null,
     val source: String = ""
 )
+
+fun DriveAccountInfoDto.isGoogleDirectAccount(): Boolean {
+    val cleanEmail = email.trim()
+    if (cleanEmail.isEmpty() || !cleanEmail.contains('@')) return false
+    val normalizedSource = source.trim().lowercase()
+    return normalizedSource !in setOf("webdav", "本地文件夹", "local folder", "icloud drive", "icloud")
+}
 
 internal fun isSyncPhaseActive(phase: JsonElement?): Boolean {
     return when (phase) {
@@ -698,6 +856,20 @@ data class SyncStatusDto(
 ) {
     val isSyncing: Boolean
         get() = isSyncPhaseActive(phase) || backendStatuses.any { it.isSyncing }
+
+    fun signedInGoogleAccount(): DriveAccountInfoDto? {
+        return backendStatuses
+            .firstOrNull { isGoogleDriveBackendMode(it.mode) && it.account?.isGoogleDirectAccount() == true }
+            ?.account
+            ?: account?.takeIf { it.isGoogleDirectAccount() }
+    }
+}
+
+fun DriveSyncConfigDto.hasOnlyUnauthenticatedGoogleBackends(syncStatus: SyncStatusDto): Boolean {
+    val active = enabledBackends()
+    if (active.isEmpty()) return false
+    return active.all { isGoogleDriveBackendMode(it.mode) } &&
+        syncStatus.signedInGoogleAccount() == null
 }
 
 @Serializable

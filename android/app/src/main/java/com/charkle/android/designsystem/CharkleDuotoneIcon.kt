@@ -35,15 +35,24 @@ fun CharkleDuotoneIcon(
     customHex: String? = null
 ) {
     val context = LocalContext.current
-    val isDark = LocalCharkleExtendedColors.current.isDark
+    val fluentColors = LocalCharkleFluentColors.current
+    val isDark = fluentColors.isDark
 
-    val (primaryHex, secondaryHex) = remember(isDark, active, customHex) {
+    val (primaryHex, secondaryHex) = remember(isDark, active, customHex, fluentColors.accentHex) {
         if (!customHex.isNullOrBlank()) {
             deriveFolderDuotoneHex(customHex, isDark)
+        } else if (active) {
+            val isDefaultCobalt = fluentColors.accentHex.equals("#2A60E0", ignoreCase = true) ||
+                fluentColors.accentHex.equals("#5B8DEF", ignoreCase = true)
+            when {
+                isDefaultCobalt && isDark -> "#9BB7FF" to "#3E5998"
+                isDefaultCobalt && !isDark -> "#2A60E0" to "#AFC6F7"
+                else -> deriveFolderDuotoneHex(fluentColors.accentHex, isDark)
+            }
         } else if (isDark) {
-            if (active) "#9BB7FF" to "#3E5998" else "#8EA8E8" to "#3D4E75"
+            "#8EA8E8" to "#3D4E75"
         } else {
-            if (active) "#2A60E0" to "#AFC6F7" else "#445C94" to "#B4BED4"
+            "#445C94" to "#B4BED4"
         }
     }
 

@@ -1,4 +1,5 @@
 import CharkleCore
+import Observation
 import SwiftUI
 import UIKit
 
@@ -439,6 +440,141 @@ enum MobileKeyboard {
             for: nil
         )
     }
+
+    /// Defers `resignFirstResponder` out of SwiftUI's non-animated `onScrollPhaseChange`
+    /// transaction so UIKit always runs its native smooth keyboard-dismiss curve instead
+    /// of snapping the keyboard and floating dock shut in 1 frame.
+    static func dismissFromScroll() {
+        dismissSequence &+= 1
+        DispatchQueue.main.async {
+            UIApplication.shared.sendAction(
+                #selector(UIResponder.resignFirstResponder),
+                to: nil,
+                from: nil,
+                for: nil
+            )
+        }
+    }
+}
+
+/// Tracks UIKit keyboard frame transitions and animates floating bottom docks in 1:1 lockstep
+/// with iOS's native keyboard spring curve while allowing background tab stacks to stay
+/// keyboard-safe-area-isolated (zero multi-thousand-card relayout hitch on dismiss).
+@Observable
+@MainActor
+final class MobileKeyboardObserver {
+    var bottomOverlap: CGFloat = 0
+    var isVisible: Bool = false
+
+    @ObservationIgnored
+    private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
+
+    init() {
+        let nc = NotificationCenter.default
+        observers.append(
+            nc.addObserver(
+                forName: UIResponder.keyboardWillChangeFrameNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                let info = notification.userInfo
+                let duration = (info?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+                let curveRaw = (info?[UIResponder.keyboardAnimationCurveUserInfoKey] as? Int) ?? 7
+                let endFrame = info?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+                MainActor.assumeIsolated {
+                    self?.applyKeyboardTransition(
+                        endFrame: endFrame,
+                        duration: duration,
+                        curveRaw: curveRaw,
+                        isHiding: false
+                    )
+                }
+            }
+        )
+        observers.append(
+            nc.addObserver(
+                forName: UIResponder.keyboardWillHideNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                let info = notification.userInfo
+                let duration = (info?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+                let curveRaw = (info?[UIResponder.keyboardAnimationCurveUserInfoKey] as? Int) ?? 7
+                MainActor.assumeIsolated {
+                    self?.applyKeyboardTransition(
+                        endFrame: nil,
+                        duration: duration,
+                        curveRaw: curveRaw,
+                        isHiding: true
+                    )
+                }
+            }
+        )
+    }
+
+    deinit {
+        for token in observers {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    private func applyKeyboardTransition(
+        endFrame: CGRect?,
+        duration: Double,
+        curveRaw: Int,
+        isHiding: Bool
+    ) {
+        let targetOverlap: CGFloat
+        if isHiding {
+            targetOverlap = 0
+        } else if let endFrame {
+            targetOverlap = Self.resolvedOverlap(for: endFrame)
+        } else {
+            targetOverlap = 0
+        }
+
+        let targetVisible = targetOverlap > 1
+        guard abs(targetOverlap - bottomOverlap) > 0.5 || targetVisible != isVisible else { return }
+
+        let animation: Animation
+        if UIAccessibility.isReduceMotionEnabled {
+            animation = .easeOut(duration: 0.16)
+        } else if curveRaw == 7 {
+            // Critically damped spring (~95% settled at 0.25s, zero overshoot) matching iOS's
+            // native keyboard slide curve (UIView.AnimationCurve 7).
+            animation = .spring(duration: max(0.34, duration), bounce: 0)
+        } else {
+            switch curveRaw {
+            case 0: animation = .easeInOut(duration: max(0.22, duration))
+            case 1: animation = .easeIn(duration: max(0.22, duration))
+            case 3: animation = .linear(duration: max(0.22, duration))
+            default: animation = .easeOut(duration: max(0.22, duration))
+            }
+        }
+
+        withAnimation(animation) {
+            bottomOverlap = targetOverlap
+            isVisible = targetVisible
+        }
+    }
+
+    private static func resolvedOverlap(for endFrame: CGRect) -> CGFloat {
+        guard endFrame.height > 1 else { return 0 }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes
+            .first(where: { $0.activationState == .foregroundActive })?
+            .windows.first(where: \.isKeyWindow)
+            ?? scenes.flatMap(\.windows).first(where: \.isKeyWindow)
+        guard let window else { return 0 }
+        let frameInWindow = window.convert(endFrame, from: nil)
+        // Ignore detached floating iPad keyboards that do not dock to the bottom edge
+        if frameInWindow.maxY < window.bounds.maxY - 24 {
+            return 0
+        }
+        let rawOverlap = max(0, window.bounds.maxY - frameInWindow.minY)
+        guard rawOverlap > 1 else { return 0 }
+        return max(0, rawOverlap - window.safeAreaInsets.bottom)
+    }
 }
 
 private struct CharkleDismissKeyboardOnScrollModifier: ViewModifier {
@@ -447,7 +583,108 @@ private struct CharkleDismissKeyboardOnScrollModifier: ViewModifier {
             .scrollDismissesKeyboard(.immediately)
             .onScrollPhaseChange { _, newPhase in
                 if newPhase == .interacting {
-                    MobileKeyboard.dismiss()
+                    MobileKeyboard.dismissFromScroll()
+                }
+            }
+    }
+}
+
+/// Coordinates one-way scroll-down minimization of the iPhone floating Liquid Glass dock.
+/// Observed ONLY inside the floating dock overlay so minimizing or expanding never invalidates
+/// `RootShellView` or its mounted multi-thousand-card tab views.
+@Observable
+@MainActor
+final class MobileDockMinimizeController {
+    var isMinimized: Bool = false
+
+    @ObservationIgnored
+    private var isKeyboardVisible: Bool = false
+    @ObservationIgnored
+    private var lastExpandedUptime: TimeInterval = 0
+    @ObservationIgnored
+    private var lastKeyboardDismissedUptime: TimeInterval = 0
+
+    func minimize() {
+        guard !isMinimized, !isKeyboardVisible else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastExpandedUptime >= 0.45 else { return }
+        guard now - lastKeyboardDismissedUptime >= 0.45 else { return }
+        isMinimized = true
+    }
+
+    func expand() {
+        lastExpandedUptime = ProcessInfo.processInfo.systemUptime
+        guard isMinimized else { return }
+        isMinimized = false
+    }
+
+    func setKeyboardVisible(_ visible: Bool) {
+        isKeyboardVisible = visible
+        if visible {
+            if isMinimized {
+                isMinimized = false
+            }
+        } else {
+            lastKeyboardDismissedUptime = ProcessInfo.processInfo.systemUptime
+        }
+    }
+}
+
+private struct MobileDockMinimizeControllerKey: EnvironmentKey {
+    static let defaultValue: MobileDockMinimizeController? = nil
+}
+
+extension EnvironmentValues {
+    var mobileDockMinimizeController: MobileDockMinimizeController? {
+        get { self[MobileDockMinimizeControllerKey.self] }
+        set { self[MobileDockMinimizeControllerKey.self] = newValue }
+    }
+}
+
+/// Triggers bottom dock minimization when the user scrolls downward past a short deadzone.
+/// Scrolling back upward never auto-expands the dock; tapping either corner button expands it.
+private struct CharkleMinimizeDockOnScrollModifier: ViewModifier {
+    let isEnabled: Bool
+    @Environment(\.mobileDockMinimizeController) private var controller
+
+    @State private var isUserScrolling: Bool = false
+    @State private var lastStepY: CGFloat = 0
+    @State private var downwardAnchorY: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollPhaseChange { _, newPhase in
+                switch newPhase {
+                case .interacting:
+                    isUserScrolling = true
+                    downwardAnchorY = lastStepY
+                case .decelerating:
+                    break
+                case .idle, .tracking, .animating:
+                    isUserScrolling = false
+                    downwardAnchorY = lastStepY
+                @unknown default:
+                    isUserScrolling = false
+                }
+            }
+            .onScrollGeometryChange(for: Int.self) { geo in
+                let offsetY = geo.contentOffset.y + geo.contentInsets.top
+                return Int(floor(max(0, offsetY) / 16.0))
+            } action: { _, step in
+                let y = CGFloat(step) * 16.0
+                let prevY = lastStepY
+                lastStepY = y
+                guard isEnabled, let controller, !controller.isMinimized else { return }
+                guard isUserScrolling else {
+                    downwardAnchorY = y
+                    return
+                }
+                if y < prevY {
+                    downwardAnchorY = y
+                    return
+                }
+                if y >= 48 && (y - downwardAnchorY) >= 32 {
+                    controller.minimize()
                 }
             }
     }
@@ -482,6 +719,10 @@ extension View {
 
     func charkleDismissKeyboardOnScroll() -> some View {
         modifier(CharkleDismissKeyboardOnScrollModifier())
+    }
+
+    func charkleMinimizeDockOnScroll(enabled: Bool = true) -> some View {
+        modifier(CharkleMinimizeDockOnScrollModifier(isEnabled: enabled))
     }
 }
 

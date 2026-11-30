@@ -118,6 +118,9 @@ async fn main() {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .try_init();
+    charkle_core::net_safety::register_system_proxy_hosts_provider(Arc::new(
+        charkle_platform_win::read_windows_system_proxy_hosts,
+    ));
 
     let stdin_is_tty = io::stdin().is_terminal();
     let stdout_is_tty = io::stdout().is_terminal();

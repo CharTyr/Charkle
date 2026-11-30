@@ -1,5 +1,3 @@
-@file:OptIn(ExperimentalMaterial3ExpressiveApi::class)
-
 package com.charkle.android.ui.capture
 
 import android.content.ClipboardManager
@@ -7,6 +5,8 @@ import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,13 +15,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircleOutline
@@ -30,16 +29,9 @@ import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -49,34 +41,45 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.charkle.android.designsystem.CharkleWavyProgress
-import com.charkle.android.designsystem.ExpressivePillToggleChip
-import com.charkle.android.designsystem.LocalCharkleExtendedColors
+import com.charkle.android.designsystem.FluentButton
+import com.charkle.android.designsystem.FluentButtonSize
+import com.charkle.android.designsystem.FluentButtonVariant
+import com.charkle.android.designsystem.FluentFilterChip
+import com.charkle.android.designsystem.FluentIconButton
+import com.charkle.android.designsystem.FluentProgressBar
+import com.charkle.android.designsystem.FluentRadii
+import com.charkle.android.designsystem.FluentTextField
+import com.charkle.android.designsystem.LocalCharkleFluentColors
+import com.charkle.android.designsystem.fluentCardBorder
 import com.charkle.android.designsystem.parseHexColor
 import com.charkle.android.store.CharkleAppStore
 import com.charkle.android.store.CharkleUiState
 
+/**
+ * Windows Fluent 2 Quick Capture Sheet (`QuickCaptureModal.tsx` Android counterpart):
+ * Crisp 8dp bordered source cards, 4dp accent-soft icon badges, Fluent link field & linear progress.
+ */
 @Composable
 fun CaptureSheetContent(
     state: CharkleUiState,
     store: CharkleAppStore,
     onDone: () -> Unit
 ) {
+    val c = LocalCharkleFluentColors.current
     val context = LocalContext.current
-    val isDark = LocalCharkleExtendedColors.current.isDark
     var targetFolderId by remember(state.activeFolderIdForCapture) {
         mutableStateOf(state.activeFolderIdForCapture)
     }
     var rawLink by remember { mutableStateOf("") }
 
-    // Guard against stale selection if a folder was deleted while the sheet is open
     LaunchedEffect(state.folders) {
         val current = targetFolderId
         if (current != null && state.folders.none { it.id == current }) {
@@ -84,9 +87,7 @@ fun CaptureSheetContent(
         }
     }
 
-    val extractedLink = remember(rawLink) {
-        SharedContentParser.extractLink(rawLink)
-    }
+    val extractedLink = remember(rawLink) { SharedContentParser.extractLink(rawLink) }
     val hasLinkInputError = rawLink.isNotBlank() && extractedLink == null
 
     val photoPicker = rememberLauncherForActivityResult(
@@ -109,89 +110,88 @@ fun CaptureSheetContent(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp)
-            .padding(bottom = 32.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+            .navigationBarsPadding()
+            .padding(horizontal = 18.dp)
+            .padding(bottom = 26.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Text("快速采集素材", style = MaterialTheme.typography.headlineSmall)
+        Text(
+            text = "采集素材",
+            style = MaterialTheme.typography.headlineSmall,
+            color = c.textPrimary
+        )
 
         if (state.isIngesting) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = "正在解析并导入素材…",
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary
+                    color = c.accent
                 )
-                CharkleWavyProgress(progress = 0.68f)
+                FluentProgressBar(progress = 0.68f)
             }
         }
 
-        // Destination folder Expressive pill strip
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("存入位置", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        // Destination folder strip (4dp Fluent chips)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "存入位置",
+                style = MaterialTheme.typography.labelMedium,
+                color = c.textSecondary
+            )
             LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 contentPadding = PaddingValues(vertical = 2.dp)
             ) {
                 item {
-                    ExpressivePillToggleChip(
+                    FluentFilterChip(
                         label = "收件箱",
                         selected = targetFolderId == null,
-                        onClick = { if (!state.isIngesting) targetFolderId = null }
+                        enabled = !state.isIngesting,
+                        onClick = { targetFolderId = null }
                     )
                 }
                 items(state.folders, key = { it.id }) { folder ->
-                    ExpressivePillToggleChip(
+                    FluentFilterChip(
                         label = folder.name,
                         selected = targetFolderId == folder.id,
                         swatchColor = parseHexColor(folder.colorHex),
-                        onClick = { if (!state.isIngesting) targetFolderId = folder.id }
+                        enabled = !state.isIngesting,
+                        onClick = { targetFolderId = folder.id }
                     )
                 }
             }
         }
 
-        val tileSurface = if (isDark) {
-            MaterialTheme.colorScheme.surfaceContainerHigh
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerLowest
-        }
-
-        // Multi-source expressive capture tiles with organic MaterialShapes icon medallions
+        // Crisp 8dp Fluent Capture Source Cards
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            CaptureTile(
+            FluentCaptureCard(
                 icon = Icons.Rounded.PhotoLibrary,
-                badgeShape = MaterialShapes.Clover4Leaf.toShape(),
                 title = "从相册导入",
-                subtitle = "支持图/视频多选",
-                containerColor = tileSurface,
+                subtitle = "支持图片与视频多选",
                 enabled = !state.isIngesting,
                 modifier = Modifier.weight(1f),
                 onClick = {
                     photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                 }
             )
-            CaptureTile(
+            FluentCaptureCard(
                 icon = Icons.Rounded.FolderOpen,
-                badgeShape = MaterialShapes.Cookie7Sided.toShape(),
                 title = "从文件导入",
                 subtitle = "图片、PDF、设计稿",
-                containerColor = tileSurface,
                 enabled = !state.isIngesting,
                 modifier = Modifier.weight(1f),
                 onClick = { filePicker.launch(arrayOf("*/*")) }
             )
         }
 
-        CaptureTile(
+        FluentCaptureCard(
             icon = Icons.Rounded.ContentPaste,
-            badgeShape = MaterialShapes.SoftBurst.toShape(),
             title = "一键收藏剪贴板",
-            subtitle = "自动识别小红书 / X / 网页链接与分享文案",
-            containerColor = tileSurface,
+            subtitle = "自动识别小红书 / X / 抖音 / 网页链接与分享文案",
             enabled = !state.isIngesting,
             modifier = Modifier.fillMaxWidth(),
             onClick = {
@@ -204,7 +204,7 @@ fun CaptureSheetContent(
                 }
                 if (text.isNullOrBlank()) {
                     store.showToast("剪贴板暂无内容")
-                    return@CaptureTile
+                    return@FluentCaptureCard
                 }
                 val parsed = SharedContentParser.extractLink(text)
                 if (parsed == null) {
@@ -223,89 +223,90 @@ fun CaptureSheetContent(
             }
         )
 
-        // Link / share copy input with live URL extraction preview
-        OutlinedTextField(
+        FluentTextField(
             value = rawLink,
             onValueChange = { rawLink = it },
             enabled = !state.isIngesting,
-            label = { Text("网页或社媒分享链接") },
-            placeholder = { Text("粘贴小红书、X、GitHub 或含链接的分享文案…") },
-            leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null) },
-            trailingIcon = {
-                if (rawLink.isNotEmpty() && !state.isIngesting) {
-                    IconButton(onClick = { rawLink = "" }) {
-                        Icon(Icons.Rounded.Clear, contentDescription = "清空链接")
-                    }
-                }
+            label = "网页或社媒分享链接",
+            placeholder = "粘贴小红书、X、GitHub 或含链接的分享文案…",
+            leadingContent = {
+                Icon(Icons.Rounded.Link, contentDescription = null, tint = c.textSecondary, modifier = Modifier.size(16.dp))
             },
-            isError = hasLinkInputError,
-            supportingText = if (hasLinkInputError) {
-                { Text("未检测到有效链接，请包含 http://、https:// 或 www. 网址") }
+            trailingContent = if (rawLink.isNotEmpty() && !state.isIngesting) {
+                {
+                    FluentIconButton(
+                        icon = Icons.Rounded.Clear,
+                        contentDescription = "清空链接",
+                        onClick = { rawLink = "" },
+                        iconSize = 14.dp,
+                        buttonSize = 22.dp
+                    )
+                }
             } else {
                 null
             },
-            maxLines = 4,
-            shape = RoundedCornerShape(18.dp),
-            modifier = Modifier.fillMaxWidth()
+            isError = hasLinkInputError,
+            supportingText = if (hasLinkInputError) "未检测到有效链接，请包含 http://、https:// 或 www. 网址" else null,
+            singleLine = false,
+            maxLines = 4
         )
 
         if (extractedLink != null) {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                modifier = Modifier.fillMaxWidth()
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(FluentRadii.CardShape)
+                    .background(c.cardSolidSurface, FluentRadii.CardShape)
+                    .fluentCardBorder(FluentRadii.CardShape)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircleOutline,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircleOutline,
+                    contentDescription = null,
+                    tint = c.success,
+                    modifier = Modifier.size(17.dp)
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(FluentRadii.ControlShape)
+                                .background(c.accentSoft, FluentRadii.ControlShape)
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
                         ) {
-                            Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.primaryContainer
-                            ) {
-                                Text(
-                                    text = extractedLink.platformLabel ?: "网页链接",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                )
-                            }
                             Text(
-                                text = extractedLink.host,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                text = extractedLink.platformLabel ?: "网页链接",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.accent
                             )
                         }
-                        Spacer(Modifier.height(2.dp))
                         Text(
-                            text = extractedLink.url,
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            text = extractedLink.host,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = c.textPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                    Text(
+                        text = extractedLink.url,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = c.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
 
-        Button(
+        FluentButton(
             onClick = {
-                val parsed = extractedLink ?: return@Button
+                val parsed = extractedLink ?: return@FluentButton
                 store.ingestWebUrl(
                     rawText = parsed.url,
                     targetFolderId = targetFolderId,
@@ -315,62 +316,64 @@ fun CaptureSheetContent(
                 )
             },
             enabled = extractedLink != null && !state.isIngesting,
-            shape = RoundedCornerShape(20.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(54.dp)
+            variant = FluentButtonVariant.Accent,
+            size = FluentButtonSize.Md,
+            modifier = Modifier.fillMaxWidth()
         ) {
             Text(
                 text = if (state.isIngesting) "正在解析并收藏…" else "解析并收藏链接",
-                style = MaterialTheme.typography.titleSmall
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
             )
         }
 
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(2.dp))
     }
 }
 
 @Composable
-private fun CaptureTile(
+private fun FluentCaptureCard(
     icon: ImageVector,
-    badgeShape: Shape,
     title: String,
     subtitle: String,
-    containerColor: Color,
     enabled: Boolean = true,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    Surface(
-        onClick = onClick,
-        enabled = enabled,
-        shape = RoundedCornerShape(22.dp),
-        color = containerColor,
-        modifier = modifier.alpha(if (enabled) 1f else 0.55f)
+    val c = LocalCharkleFluentColors.current
+    Column(
+        modifier = modifier
+            .alpha(if (enabled) 1f else 0.5f)
+            .clip(FluentRadii.CardShape)
+            .background(c.cardSolidSurface, FluentRadii.CardShape)
+            .fluentCardBorder(FluentRadii.CardShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(34.dp)
+                .clip(FluentRadii.ControlShape)
+                .background(c.accentSoft, FluentRadii.ControlShape)
         ) {
-            Surface(
-                shape = badgeShape,
-                color = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.size(42.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = title,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-            Text(title, style = MaterialTheme.typography.titleSmall)
+            Icon(
+                imageVector = icon,
+                contentDescription = title,
+                tint = c.accent,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
-                subtitle,
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = c.textPrimary
+            )
+            Text(
+                text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = c.textSecondary
             )
         }
     }

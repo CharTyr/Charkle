@@ -111,6 +111,9 @@ fn install_crash_panic_hook() {
 
 pub fn run() {
     install_crash_panic_hook();
+    charkle_core::net_safety::register_system_proxy_hosts_provider(Arc::new(
+        charkle_platform_win::read_windows_system_proxy_hosts,
+    ));
 
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -522,6 +525,7 @@ pub fn run() {
             commands::sync::sync_backend,
             // Window Chrome & Snap Layouts
             commands::window::set_window_theme,
+            commands::window::set_window_fullscreen_chrome,
             commands::window::set_maximize_button_rect,
             commands::window::window_minimize,
             commands::window::window_toggle_maximize,
