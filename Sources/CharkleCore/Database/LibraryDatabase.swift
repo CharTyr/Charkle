@@ -243,10 +243,8 @@ public final actor LibraryDatabase {
     }
 
     private static func searchFields(_ asset: AssetRecord, cachedDocumentText: String? = nil) -> [String] {
-        var extraOCR = asset.ocrText ?? ""
-        if let cachedDocumentText, !cachedDocumentText.isEmpty {
-            extraOCR = extraOCR.isEmpty ? cachedDocumentText : (extraOCR + "\n" + cachedDocumentText)
-        }
+        // The content-hash-scoped document cache supersedes excerpts from earlier file versions.
+        var extraOCR = cachedDocumentText ?? asset.ocrText ?? ""
         if let stack = asset.richMetadata?.versionStack {
             let stackText = [
                 stack.versionLabel ?? "",
@@ -707,11 +705,14 @@ public final actor LibraryDatabase {
                 (a.title LIKE ? ESCAPE '\\'
                  OR COALESCE(json_extract(CAST(a.payload AS TEXT), '$.notes'), '') LIKE ? ESCAPE '\\'
                  OR COALESCE(json_extract(CAST(a.payload AS TEXT), '$.fileName'), '') LIKE ? ESCAPE '\\'
-                 OR COALESCE(json_extract(CAST(a.payload AS TEXT), '$.ocrText'), '') LIKE ? ESCAPE '\\'
+                 OR COALESCE(
+                     (SELECT dc.plain_text FROM document_content_cache dc
+                      WHERE dc.asset_id=a.id AND dc.content_hash=json_extract(CAST(a.payload AS TEXT), '$.contentHash')),
+                     json_extract(CAST(a.payload AS TEXT), '$.ocrText'), ''
+                 ) LIKE ? ESCAPE '\\'
                  OR COALESCE(json_extract(CAST(a.payload AS TEXT), '$.aiDescription'), '') LIKE ? ESCAPE '\\'
-                 OR EXISTS (SELECT 1 FROM document_content_cache dc WHERE dc.asset_id=a.id AND dc.plain_text LIKE ? ESCAPE '\\')
                  OR EXISTS (SELECT 1 FROM asset_tags t WHERE t.asset_id=a.id AND t.tag LIKE ? ESCAPE '\\'))
-                """, pattern, pattern, pattern, pattern, pattern, pattern, pattern)
+                """, pattern, pattern, pattern, pattern, pattern, pattern)
         }
         let source = query.isEmpty ? "assets a" : "assets_fts JOIN assets a ON a.rowid=assets_fts.rowid"
         let order = switch filters.sortBy {

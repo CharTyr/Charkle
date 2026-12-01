@@ -26,6 +26,7 @@ public struct QuickLookOverlayView: View {
 
     @State private var originalURL: URL?
     @State private var highResImage: NSImage?
+    @State private var previewAssetID: UUID?
     @State private var isLoadingOriginalImage: Bool = false
     @State private var isLongStripScrollMode: Bool = false
     @State private var stageAppeared: Bool = false
@@ -819,46 +820,26 @@ public struct QuickLookOverlayView: View {
         .onChange(of: coordinator.quickLookDiffRequest) { _, _ in
             consumeVisualDiffRequestIfNeeded()
         }
-        .task(id: asset.id) {
+        .task(id: "\(asset.id.uuidString)|\(asset.contentHash)") {
             let assetID = asset.id
-            await swapPlaybackLease(for: asset)
-            if visualComparePair?.groupKey != activeVersionGroupKey {
-                visualComparePair = nil
-            }
-            consumeVisualDiffRequestIfNeeded()
+            let switchedAsset = previewAssetID != assetID
             let isRichWebCard = asset.isGitHubRepo || asset.isSocialPost
             let wantsOriginalRaster = !isRichWebCard && (asset.mediaKind == .image || asset.mediaKind == .designFile)
 
-            // Keep a manual inspector choice across items only while the rule-resolved default stays the same.
-            if quickLookInspectorOverride != nil,
-               !hasExplicitQuickLookModePref || quickLookOverrideBaseline != ruleDefaultShowsInspector {
-                quickLookInspectorOverride = nil
-                quickLookOverrideBaseline = nil
-            }
-            isCinemaControlsCollapsed = false
-            showClipStudio = !asset.videoClipAnnotations.isEmpty
-            isClipComposerExpanded = false
-            zoomScale = 1.0
-            panOffset = .zero
-            panStartOffset = .zero
-            rotationDegrees = 0
-            flipHorizontal = false
-            flipVertical = false
-            isLongStripScrollMode = isTallStripImage
-            originalURL = nil
-
-            if let pendingSeek = coordinator.quickLookSeekRequest, pendingSeek.assetID == assetID {
-                localVideoCaptureBridge.seek(to: pendingSeek.seconds, autoPlay: pendingSeek.autoPlay)
-                coordinator.quickLookSeekRequest = nil
+            if switchedAsset {
+                await swapPlaybackLease(for: asset)
+                guard !Task.isCancelled else { return }
+                previewAssetID = assetID
+                preparePreviewForAssetSwitch()
             }
 
             if wantsOriginalRaster {
                 highResImage = library.thumbnailLoader.cachedOriginalImage(for: assetID)
                     ?? library.thumbnailLoader.cachedImage(for: assetID, tier: .preview1400)
                     ?? library.thumbnailLoader.cachedImage(for: assetID, tier: .grid520)
+                    ?? highResImage
                 isLoadingOriginalImage = (library.thumbnailLoader.cachedOriginalImage(for: assetID) == nil)
             } else {
-                highResImage = nil
                 isLoadingOriginalImage = false
             }
 
@@ -887,6 +868,7 @@ public struct QuickLookOverlayView: View {
             }
 
             // Defer non-critical background bookkeeping so opening animations never contend with DB/vector work.
+            guard switchedAsset else { return }
             try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled else { return }
             library.markAssetOpened(assetID)
@@ -926,6 +908,7 @@ public struct QuickLookOverlayView: View {
             dismissTask?.cancel()
             dismissTask = nil
             highResImage = nil
+            previewAssetID = nil
             originalURL = nil
             isLoadingOriginalImage = false
             visualComparePair = nil
@@ -1993,6 +1976,37 @@ public struct QuickLookOverlayView: View {
         Rectangle()
             .fill(Color.white.opacity(0.16))
             .frame(width: 1, height: 16)
+    }
+
+    private func preparePreviewForAssetSwitch() {
+        if visualComparePair?.groupKey != activeVersionGroupKey {
+            visualComparePair = nil
+        }
+        consumeVisualDiffRequestIfNeeded()
+
+        // Keep a manual inspector choice across items only while the rule-resolved default stays the same.
+        if quickLookInspectorOverride != nil,
+           !hasExplicitQuickLookModePref || quickLookOverrideBaseline != ruleDefaultShowsInspector {
+            quickLookInspectorOverride = nil
+            quickLookOverrideBaseline = nil
+        }
+        isCinemaControlsCollapsed = false
+        showClipStudio = !asset.videoClipAnnotations.isEmpty
+        isClipComposerExpanded = false
+        zoomScale = 1.0
+        panOffset = .zero
+        panStartOffset = .zero
+        rotationDegrees = 0
+        flipHorizontal = false
+        flipVertical = false
+        isLongStripScrollMode = isTallStripImage
+        originalURL = nil
+        highResImage = nil
+
+        if let pendingSeek = coordinator.quickLookSeekRequest, pendingSeek.assetID == asset.id {
+            localVideoCaptureBridge.seek(to: pendingSeek.seconds, autoPlay: pendingSeek.autoPlay)
+            coordinator.quickLookSeekRequest = nil
+        }
     }
 
     @MainActor

@@ -171,6 +171,7 @@ public final class CharkleRuntime {
 
     public func markTerminating() {
         isTerminating = true
+        library.stopOriginalsWatcherForTermination()
         moodboards.triggerImmediateSaveFlush()
         extensionBridge.stop()
         appUpdater.cancelBackgroundWorkForTermination()

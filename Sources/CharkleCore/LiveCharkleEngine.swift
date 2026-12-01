@@ -31,6 +31,9 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     private var seeding = false
     private var isMigrating = false
     private var isMigratingReadableOriginals = false
+    private var verifiedOriginals: [UUID: VerifiedOriginal] = [:]
+
+    package nonisolated var originalsDirectory: URL { media.originals }
     private var isUpgradingXHSCovers = false
     var isUpgradingOfficeThumbnails = false
     var attemptedOfficeThumbnailUpgradeIDs: Set<UUID> = []
@@ -801,6 +804,132 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             engineLogger.error("Readable originals migration could not access its database state: \(error.localizedDescription, privacy: .private)")
         }
         return moved
+    }
+
+    struct OriginalFileState: Equatable, Sendable {
+        let size: Int64
+        let modificationDate: Date
+
+        init(_ file: URL) throws {
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            guard let size = attributes[.size] as? NSNumber, let date = attributes[.modificationDate] as? Date else {
+                throw CocoaError(.fileReadUnknown, userInfo: [NSURLErrorKey: file])
+            }
+            self.size = size.int64Value
+            modificationDate = date
+        }
+    }
+
+    private struct VerifiedOriginal: Equatable {
+        let path: String
+        let fileState: OriginalFileState
+        let contentHash: String
+    }
+
+    public func refreshOriginalAfterExternalEdit(assetID: UUID) async throws -> AssetRecord? {
+        guard !media.recentInternalWrites.contains(assetID, within: 15),
+              let asset = try await database.asset(id: assetID),
+              !asset.isTrashed, asset.mediaKind != .webBookmark,
+              let file = media.cachedOriginal(for: asset) else { return nil }
+
+        let fileState = try OriginalFileState(file)
+        let verified = VerifiedOriginal(path: file.path, fileState: fileState, contentHash: asset.contentHash)
+        guard verifiedOriginals[assetID] != verified else { return nil }
+        let digest = try await Self.digestOriginalOffActor(file)
+        guard digest.bytes == fileState.size, try OriginalFileState(file) == fileState else { return nil }
+        guard digest.sha256 != asset.contentHash else {
+            verifiedOriginals[assetID] = verified
+            return nil
+        }
+
+        let staged = try MediaPipeline(directory: media.staging.appending(path: UUID().uuidString, directoryHint: .isDirectory))
+        defer { try? FileManager.default.removeItem(at: staged.directory) }
+        var edited = asset
+        edited.contentHash = digest.sha256
+        edited.fileSizeBytes = digest.bytes
+        var publishesThumbnails = true
+        let render: MediaPipeline.Import
+        do {
+            render = try await staged.refreshed(edited, from: file, requiringValidSource: true)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // A file that rendered before and fails now is treated as half-written or corrupt: keep the
+            // previous state so a broken save never replaces the synced copy. A format that never had a
+            // preview (no thumbnail) still needs its new bytes synced, so record hash and size only.
+            guard !FileManager.default.fileExists(atPath: media.thumbnailPath(assetID).path) else { throw error }
+            guard try OriginalFileState(file) == fileState else { return nil }
+            render = MediaPipeline.Import(asset: edited, original: file, parsedDocument: nil)
+            publishesThumbnails = false
+        }
+        let analysis = publishesThumbnails
+            ? await DriveSyncEngine.analyzeRenderedMedia(
+                render.asset, media: staged, intelligence: intelligence, includeOCR: false
+            )
+            : LocalAnalysisResult()
+        let saved = try await Self.persistExternalOriginalRefresh(
+            render, analysis: analysis, previous: asset, fileState: fileState, staged: staged,
+            publishesThumbnails: publishesThumbnails, media: media, in: database
+        )
+        if let saved {
+            verifiedOriginals[assetID] = VerifiedOriginal(path: file.path, fileState: fileState, contentHash: saved.contentHash)
+            NotificationCenter.default.post(name: CharkleCoreNotifications.libraryDidEnrichInBackground, object: nil)
+        }
+        return saved
+    }
+
+    @concurrent
+    private static func digestOriginalOffActor(_ file: URL) async throws -> (sha256: String, md5: String, bytes: Int64) {
+        try MediaPipeline.digests(file)
+    }
+
+    static func persistExternalOriginalRefresh(
+        _ render: MediaPipeline.Import, analysis: LocalAnalysisResult,
+        previous: AssetRecord, fileState: OriginalFileState, staged: MediaPipeline,
+        publishesThumbnails: Bool = true, media: MediaPipeline, in database: isolated LibraryDatabase
+    ) throws -> AssetRecord? {
+        let updated = render.asset
+        do {
+            return try database.transaction { store in
+                try Task.checkCancellation()
+                guard var current = try store.asset(id: updated.id),
+                      !current.isTrashed, current.mediaKind != .webBookmark,
+                      current.contentHash == previous.contentHash,
+                      !media.recentInternalWrites.contains(current.id, within: 15),
+                      let file = media.cachedOriginal(for: current), file == render.original,
+                      try OriginalFileState(file) == fileState else { return nil }
+
+                current.contentHash = updated.contentHash
+                current.fileSizeBytes = updated.fileSizeBytes
+                current.mimeType = updated.mimeType
+                current.pixelWidth = updated.pixelWidth
+                current.pixelHeight = updated.pixelHeight
+                current.durationSeconds = updated.durationSeconds
+                current.waveformPeaks = updated.waveformPeaks
+                current.dominantColors = updated.dominantColors
+                if let incoming = updated.richMetadata {
+                    current.richMetadata = DriveSyncEngine.mergeRefreshedRichMetadata(incoming: incoming, into: current.richMetadata)
+                    if render.parsedDocument != nil { current.richMetadata?.textExcerpt = incoming.textExcerpt }
+                }
+                let saved = try store.saveAssetLocally(current, projectLocation: true)
+                try Self.cacheDocumentContent(render.parsedDocument, for: saved, in: store)
+                try store.touchOriginal(current.id)
+                let config = (try? store.state("driveConfig", as: DriveSyncConfig.self)) ?? DriveSyncConfig()
+                if let print = analysis.featurePrintData {
+                    let vector = AssetVector(featurePrint: print)
+                    if config.syncEmbeddings { try store.record(.vector(current.id, vector)) }
+                    else { try store.saveVector(vector, for: current.id) }
+                }
+                if publishesThumbnails {
+                    if config.syncThumbnails { try store.markProjection("thumbnails", id: current.id) }
+                    try media.publishRefreshedThumbnails(for: current.id, staged: staged)
+                }
+                return saved
+            }
+        } catch {
+            media.restoreThumbnailsAfterFailedRefresh(for: updated.id, staged: staged)
+            throw error
+        }
     }
 
     @concurrent
@@ -2481,20 +2610,23 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         )
     }
 
+    private static func cacheDocumentContent(
+        _ document: DocumentParserEngine.ParsedDocumentBundle?, for asset: AssetRecord,
+        in store: isolated LibraryDatabase
+    ) throws {
+        guard let document else { return }
+        var payload = document.payload
+        payload.assetID = asset.id
+        payload.title = asset.title
+        try store.upsertDocumentContentCache(
+            assetID: asset.id, contentHash: asset.contentHash, payload: payload, simhash64: document.simhash64
+        )
+    }
+
     private static func commit(_ prepared: PreparedAsset, in store: isolated LibraryDatabase,
                                syncConfig: DriveSyncConfig) throws -> AssetRecord {
         let asset = try store.saveAssetLocally(prepared.asset)
-        if let docBundle = prepared.parsedDocument {
-            var hydratedPayload = docBundle.payload
-            hydratedPayload.assetID = asset.id
-            hydratedPayload.title = asset.title
-            try store.upsertDocumentContentCache(
-                assetID: asset.id,
-                contentHash: asset.contentHash,
-                payload: hydratedPayload,
-                simhash64: docBundle.simhash64
-            )
-        }
+        try cacheDocumentContent(prepared.parsedDocument, for: asset, in: store)
         if !asset.contentHash.isEmpty {
             // Re-importing the same content intentionally clears prior deletion suppression fingerprints.
             if let oldFP = try store.state("deleted.content." + asset.contentHash, as: DeletedAssetFingerprint.self),

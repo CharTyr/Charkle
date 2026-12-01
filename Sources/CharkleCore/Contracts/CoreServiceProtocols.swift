@@ -114,6 +114,7 @@ public protocol CharkleEngineProtocol: Sendable {
     nonisolated func cachedOriginalURL(for asset: AssetRecord) -> URL?
     func thumbnailURL(for assetID: UUID, tier: ThumbnailTier) async -> URL?
     func originalURL(for assetID: UUID) async throws -> URL
+    func refreshOriginalAfterExternalEdit(assetID: UUID) async throws -> AssetRecord?
     func renameOriginalFile(assetID: UUID, toTitle: String) async throws -> AssetRecord
     func beginPlaybackLease(for assetID: UUID) async -> UUID
     func endPlaybackLease(_ token: UUID) async
@@ -439,6 +440,7 @@ public extension CharkleEngineProtocol {
     }
 
     func migrateOriginalsToReadableLayoutIfNeeded() async -> Int { 0 }
+    func refreshOriginalAfterExternalEdit(assetID: UUID) async throws -> AssetRecord? { nil }
     func upgradeLegacyXiaohongshuCoversIfNeeded() async -> [UUID] { [] }
     func upgradeLegacyOfficeDocumentThumbnailsIfNeeded() async -> [UUID] { [] }
 

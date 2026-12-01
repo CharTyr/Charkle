@@ -473,6 +473,7 @@ public actor PlaceholderCharkleEngine: CharkleEngineProtocol {
     public func syncNow() async throws -> SyncReport { SyncReport() }
 
     public func migrateOriginalsToReadableLayoutIfNeeded() async -> Int { 0 }
+    public func refreshOriginalAfterExternalEdit(assetID: UUID) async throws -> AssetRecord? { nil }
 
     public func seedSampleLibraryIfEmpty() async throws -> Bool { false }
 

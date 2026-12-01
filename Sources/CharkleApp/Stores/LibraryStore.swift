@@ -129,6 +129,8 @@ public final class LibraryStore {
     @ObservationIgnored private var activeRefreshAssetsTask: Task<Void, Never>?
     @ObservationIgnored private var enrichmentDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var enrichmentObserver: NSObjectProtocol?
+    @ObservationIgnored private var originalsWatcher: OriginalsEditWatcher?
+    @ObservationIgnored private var originalsWatcherStartup: Task<Void, Never>?
     @ObservationIgnored private var visibleAssetIndexByID: [UUID: Int] = [:]
     @ObservationIgnored private var cachedDirectActiveCountByFolder: [UUID: Int] = [:]
     @ObservationIgnored private var cachedDirectUnpinnedCountByFolder: [UUID: Int] = [:]
@@ -186,6 +188,7 @@ public final class LibraryStore {
         activeRefreshAllTask?.cancel()
         activeRefreshAssetsTask?.cancel()
         enrichmentDebounceTask?.cancel()
+        stopOriginalsWatcherForTermination()
         if let observer = enrichmentObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -234,6 +237,7 @@ public final class LibraryStore {
             return
         }
         if hasBootstrapped && !allAssetsByID.isEmpty {
+            startOriginalsWatcherIfNeeded()
             await refreshAll()
             return
         }
@@ -243,13 +247,13 @@ public final class LibraryStore {
             _ = try await engine.seedSampleLibraryIfEmpty()
             await refreshAll()
             hasBootstrapped = true
-            Task { [weak self] in
-                guard let self else { return }
-                _ = await self.engine.migrateOriginalsToReadableLayoutIfNeeded()
-                let upgradedXHS = await self.engine.upgradeLegacyXiaohongshuCoversIfNeeded()
-                let upgradedDocs = await self.engine.upgradeLegacyOfficeDocumentThumbnailsIfNeeded()
+            startOriginalsWatcherIfNeeded()
+            Task { [weak self, engine, originalsWatcherStartup] in
+                await originalsWatcherStartup?.value
+                let upgradedXHS = await engine.upgradeLegacyXiaohongshuCoversIfNeeded()
+                let upgradedDocs = await engine.upgradeLegacyOfficeDocumentThumbnailsIfNeeded()
                 let upgradedIDs = upgradedXHS + upgradedDocs
-                guard !upgradedIDs.isEmpty else { return }
+                guard !upgradedIDs.isEmpty, let self else { return }
                 self.thumbnailLoader.invalidate(assetIDs: upgradedIDs)
                 await self.refreshAll()
             }
@@ -259,6 +263,31 @@ public final class LibraryStore {
         }
     }
 
+    private func startOriginalsWatcherIfNeeded() {
+        guard !isMinimalCaptureMode, originalsWatcher == nil, originalsWatcherStartup == nil,
+              let liveEngine = engine as? LiveCharkleEngine else { return }
+        originalsWatcherStartup = Task { [weak self] in
+            _ = await liveEngine.migrateOriginalsToReadableLayoutIfNeeded()
+            let path = await OriginalsEditWatcher.resolvedOriginalsPath(liveEngine.originalsDirectory)
+            guard !Task.isCancelled, let self else { return }
+            self.originalsWatcherStartup = nil
+            guard !self.isMinimalCaptureMode else { return }
+            self.originalsWatcher = OriginalsEditWatcher(originalsPath: path, engine: liveEngine) { [weak self] updated in
+                self?.publishUpdatedAssetThumbnail(updated)
+            }
+            if self.originalsWatcher == nil {
+                libraryStoreLogger.error("Could not start watching originals for external edits.")
+            }
+        }
+    }
+
+    func stopOriginalsWatcherForTermination() {
+        originalsWatcherStartup?.cancel()
+        originalsWatcherStartup = nil
+        originalsWatcher?.stop()
+        originalsWatcher = nil
+    }
+
     private static let minimalRecentLimit: Int = 16
 
     /// Drops heavy in-memory full-library asset lists, search results, metadata caches, and decoded image buffers
@@ -266,6 +295,8 @@ public final class LibraryStore {
     /// remain instant at minimal RAM.
     public func enterMinimalCaptureMode() {
         isMinimalCaptureMode = true
+        originalsWatcher?.stop()
+        originalsWatcher = nil
         assetsRequestGeneration &+= 1
         fullRefreshGeneration &+= 1
         semanticSearchGeneration &+= 1
@@ -319,6 +350,7 @@ public final class LibraryStore {
         isMinimalCaptureMode = false
         minimalRefreshGeneration &+= 1
         thumbnailLoader.setLowResourceMode(false)
+        if hasBootstrapped { startOriginalsWatcherIfNeeded() }
     }
 
     /// Lightweight metadata refresh used in Minimal Capture Mode (folders, inbox count, and latest 16 recent items only).
@@ -883,19 +915,23 @@ public final class LibraryStore {
     public func refreshRichAsset(_ id: UUID) async -> AssetRecord? {
         do {
             let updated = try await engine.refreshRichAsset(id: id)
-            thumbnailLoader.invalidate(assetID: updated.id)
-            allAssetsByID[updated.id] = updated
-            if let idx = visibleAssetIndexByID[updated.id], idx < assets.count, assets[idx].id == updated.id {
-                isUpdatingAssetsInPlace = true
-                assets[idx] = updated
-                isUpdatingAssetsInPlace = false
-            }
-            rebuildRecentActivityCache()
+            publishUpdatedAssetThumbnail(updated)
             return updated
         } catch {
             lastError = error.localizedDescription
             return nil
         }
+    }
+
+    private func publishUpdatedAssetThumbnail(_ updated: AssetRecord) {
+        thumbnailLoader.invalidate(assetID: updated.id)
+        allAssetsByID[updated.id] = updated
+        if let idx = visibleAssetIndexByID[updated.id], idx < assets.count, assets[idx].id == updated.id {
+            isUpdatingAssetsInPlace = true
+            assets[idx] = updated
+            isUpdatingAssetsInPlace = false
+        }
+        rebuildRecentActivityCache()
     }
 
     @discardableResult

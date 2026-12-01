@@ -3027,12 +3027,7 @@ extension DriveSyncEngine {
                     || thumbnails[existing.id.uuidString.lowercased() + ".jpg"] != nil { continue }
                 if let cached = media.cachedOriginal(for: existing) {
                     let rendered = try await media.refreshed(existing, from: cached)
-                    let analysis: LocalAnalysisResult
-                    if rendered.mediaKind != .audio, let thumbnail = media.thumbnailURL(for: rendered.id, tier: .grid520) {
-                        analysis = await intelligence.analyze(thumbnailURL: thumbnail, includeColors: false)
-                    } else {
-                        analysis = LocalAnalysisResult()
-                    }
+                    let analysis = await Self.analyzeRenderedMedia(rendered, media: media, intelligence: intelligence)
                     _ = try await persistRemoteMedia(rendered, matching: existing, temporary: nil, analysis: analysis, config: config, afterContentSeq: afterContentSeq)
                     continue
                 }
@@ -3404,12 +3399,7 @@ extension DriveSyncEngine {
                              mime: mime, hash: hash.sha256, size: hash.bytes)
             if job.isConflict { asset.driveFileID = nil }
             let rendered = try await media.refreshed(asset, from: temporary)
-            let analysis: LocalAnalysisResult
-            if rendered.mediaKind != .audio, let thumbnail = media.thumbnailURL(for: rendered.id, tier: .grid520) {
-                analysis = await intelligence.analyze(thumbnailURL: thumbnail, includeColors: false)
-            } else {
-                analysis = LocalAnalysisResult()
-            }
+            let analysis = await Self.analyzeRenderedMedia(rendered, media: media, intelligence: intelligence)
             return .prepared(PreparedRemoteAsset(
                 file: file,
                 existing: job.existing,
@@ -3425,6 +3415,16 @@ extension DriveSyncEngine {
             if Self.isFatalSyncError(error) { throw error }
             return .deferred(fileID: file.id, fileName: file.name)
         }
+    }
+
+    nonisolated static func analyzeRenderedMedia(
+        _ asset: AssetRecord, media: MediaPipeline, intelligence: IntelligenceEngine, includeOCR: Bool = true
+    ) async -> LocalAnalysisResult {
+        guard asset.mediaKind != .audio, let thumbnail = media.thumbnailURL(for: asset.id, tier: .grid520) else {
+            return LocalAnalysisResult()
+        }
+        // Rendering already extracts dominant colors from the grid image.
+        return await intelligence.analyze(thumbnailURL: thumbnail, includeColors: false, includeOCR: includeOCR)
     }
 
     nonisolated static func mergeRefreshedRichMetadata(

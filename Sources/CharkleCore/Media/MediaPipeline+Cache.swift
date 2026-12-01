@@ -49,6 +49,19 @@ extension MediaPipeline {
         let pinnedIDs: Set<UUID>
     }
 
+    /// An external save becomes a pending content op only after its refresh commits. Until then the file
+    /// on disk may be the only copy of the edit, so keep originals whose size no longer matches the record
+    /// or that were modified after Charkle last installed, opened or refreshed them (`original_cache`).
+    static func mayHoldUnrefreshedEdit(_ file: URL, asset: AssetRecord, lastTouched: Date?) -> Bool {
+        // Read attributes directly: URL resource values are cached per URL instance.
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path) else { return true }
+        if let size = (attributes[.size] as? NSNumber)?.int64Value, asset.fileSizeBytes > 0,
+           size != asset.fileSizeBytes { return true }
+        if let lastTouched, let modified = attributes[.modificationDate] as? Date,
+           modified.timeIntervalSince(lastTouched) > 2 { return true }
+        return false
+    }
+
     private static func contentProtectedFromEviction(
         in store: isolated LibraryDatabase, config: DriveSyncConfig?, bound: Set<UUID>
     ) throws -> Set<UUID> {
@@ -132,13 +145,15 @@ extension MediaPipeline {
                 let pendingContent = try Self.contentProtectedFromEviction(
                     in: store, config: store.state("driveConfig"), bound: Set(store.assetDriveBindings().map { $0.1 })
                 )
+                let lastTouched = try store.originalAccessTimes()
                 var reverted = Set<UUID>()
                 var uncached: [UUID] = []
                 for entry in plan.candidatesToRemove {
                     guard !pendingContent.contains(entry.id), var asset = try store.asset(id: entry.id),
                           try !store.isProtectedAsset(entry.id),
                           let current = cachedOriginal(for: asset),
-                          current.resolvingSymlinksInPath().path == entry.url.resolvingSymlinksInPath().path else { continue }
+                          current.resolvingSymlinksInPath().path == entry.url.resolvingSymlinksInPath().path,
+                          !Self.mayHoldUnrefreshedEdit(current, asset: asset, lastTouched: lastTouched[entry.id]) else { continue }
                     if entry.isBookmarkVideo {
                         guard !asset.isTrashed, asset.hasAttachedVideoFile else { continue }
                         let didRevert = try? playbackLeases.evictIfUnleased(entry.id) {
