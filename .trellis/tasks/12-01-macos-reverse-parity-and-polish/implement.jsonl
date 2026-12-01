@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "CharkleCore conventions, pre-development checklist (PlaceholderEngine sync, Codable compat, no SwiftUI)"}
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "C3 SQLite JSON payload queries"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "C1 file replace fallback and C4 resolver failure handling"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "Wire compatibility with Windows Rust core (C3 SQL parity, C4 resolver parity)"}
+{"file": ".trellis/spec/frontend/index.md", "reason": "CharkleApp/CharkleCanvas conventions for F1-F9"}
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "F1 store return values, F4 Quick Look view state"}
+{"file": ".trellis/spec/macos/native-design-system.md", "reason": "Inspector 1:1 sync rule (F4), motion/reduce-motion (F6), breadcrumbs (F5)"}
