@@ -1,6 +1,6 @@
 # Charkle 系统架构全景（Architecture）
 
-> **当前基线**：macOS `v1.6.0+`（`main`）| iOS/iPadOS `v1.6.0+`（`main`）| Windows `v1.5.1+`（`main`）| Android `v1.5.0-alpha01`（持续迭代中）| Web（Node.js / Docker / Cloudflare Workers）| Browser Extension `v1.4.0`  
+> **当前基线**：macOS `v1.6.0+`（`main`）| iOS/iPadOS `v1.6.0+`（`main`）| Windows `v1.6.0+`（`main`）| Android `v1.6.0`（`main`，持续迭代中）| Web（Node.js / Docker / Cloudflare Workers）| Browser Extension `v1.4.0`  
 > 本文档描述 Charkle 当前真实的五端与伴生插件架构，替代早期仅面向 v1.0 macOS 的规划稿 [`BLUEPRINT.md`](BLUEPRINT.md)。
 
 ---

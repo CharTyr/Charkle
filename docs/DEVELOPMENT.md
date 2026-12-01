@@ -55,9 +55,22 @@ node scripts/test-figma-plugin.cjs
 2. 分别为 **`CharkleMobile`** 与 **`CharkleShareExtension`** 两个 Target 配置 **Signing & Capabilities → Team**；部署到个人真机时，按需调整 Bundle Identifier 前缀与共享 App Group（默认 `group.com.charkle.mobile`）。
 3. 选择 iPhone / iPad 模拟器或真机，按 `⌘R` 运行。
 
-### 相关核心测试
+### 新增源文件
+`ios/CharkleMobile.xcodeproj` 不自动收录新文件：新建 `.swift` 后要在 `project.pbxproj` 的 `PBXBuildFile`、`PBXFileReference`、所属分组和 `CharkleMobile` 的 Sources 构建阶段四处登记；路径含 `+` 时要加引号。详见 [iOS 工程契约 §1](../.trellis/spec/ios/index.md)。
+
+### 构建与测试
 ```bash
-# 验证移动端 OAuth / 同步 / 共享核心逻辑
+# iCloud 冲突副本检查（仓库位于 iCloud 目录时）
+git ls-files --others --exclude-standard | grep ' 2\.'
+
+# 共享核心与 iOS 源码契约（含版本号一致性、设计规范扫描）
+swift build --build-tests -Xswiftc -warnings-as-errors && swift test --skip-build
+
+# 模拟器构建（无需签名）
+xcodebuild -project ios/CharkleMobile.xcodeproj -scheme CharkleMobile \
+  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+
+# 只跑移动端 OAuth / 同步相关
 swift test --filter MobileOAuthTests
 swift test --filter MultiBackendAndICloudTests
 ```
