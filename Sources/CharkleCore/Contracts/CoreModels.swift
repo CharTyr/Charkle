@@ -2297,7 +2297,7 @@ public struct SmartFolderRule: Codable, Hashable, Sendable {
 
         if !mediaKinds.isEmpty {
             hasCondition = true
-            let passed = mediaKinds.contains(asset.mediaKind)
+            let passed = asset.matchesMediaKindFilter(mediaKinds)
             if matchMode == .all {
                 if !passed { return false }
             } else if passed {
@@ -2651,6 +2651,7 @@ public struct FilterCriteria: Codable, Hashable, Sendable {
                 guard candidate.folderID == folderID else { return false }
             }
         }
+        if !kinds.isEmpty && !candidate.matchesMediaKindFilter(kinds) { return false }
         if onlyUntagged && candidate.tags.contains(where: { !$0.isEmpty }) {
             return false
         }
@@ -2662,6 +2663,19 @@ public struct FilterCriteria: Codable, Hashable, Sendable {
 }
 
 public extension AssetRecord {
+    /// Matches the video bookmark conditions used by the library's SQL media-kind filter.
+    var isVideoBookmark: Bool {
+        guard mediaKind == .webBookmark else { return false }
+        let post = richMetadata?.socialPost
+        let platform = post?.platform.rawValue.lowercased()
+        return post?.hasVideo == true || platform == "youtube" || platform == "bilibili"
+            || richMetadata?.webPage?.hasVideo == true
+    }
+
+    func matchesMediaKindFilter<C: Collection>(_ kinds: C) -> Bool where C.Element == MediaKind {
+        kinds.contains(mediaKind) || (kinds.contains(.video) && isVideoBookmark)
+    }
+
     /// Collapses non-trashed assets sharing `richMetadata.versionStack.groupID` into a single representative,
     /// substituting `cachedPrimaryByGroupID[gid]` ONLY when compatible with `criteria` (falling back to
     /// `AssetVersionStackMetadata.resolvePrimaryAsset(in: inListGroupMembers)` otherwise).

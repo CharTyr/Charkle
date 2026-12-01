@@ -671,10 +671,11 @@ public nonisolated enum VideoDownloadProber {
     ) async -> VideoDownloadProbeResult {
         var bvid = asset.richMetadata?.socialPost?.videoID
         var cid = asset.richMetadata?.socialPost?.videoCID
+        var part: Int?
         if let url = URL(string: watchURLStr),
-           case .bilibili(let parsedBV, _, _, _, _) = VideoPlatformURLParser.parse(url),
-           bvid == nil {
-            bvid = parsedBV
+           case .bilibili(let parsedBV, _, _, let parsedPage, _) = VideoPlatformURLParser.parse(url) {
+            part = parsedPage
+            if bvid == nil { bvid = parsedBV }
         }
 
         let cookieHeader = authStore.cookieHeader(for: .bilibili, host: "api.bilibili.com")
@@ -690,9 +691,9 @@ public nonisolated enum VideoDownloadProber {
             if let cookieHeader { req.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
             if let (data, _) = try? await probeSession.data(for: req),
                let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let dataObj = root["data"] as? [String: Any],
-               let resolvedCID = dataObj["cid"] as? Int64 {
-                cid = resolvedCID
+               let dataObj = root["data"] as? [String: Any] {
+                // `?p=N` must resolve that part's CID from `pages`; never fall back to part 1's top-level cid.
+                cid = VideoPlatformResolver.bilibiliCID(in: dataObj, part: part)
             }
         }
 
@@ -977,10 +978,7 @@ public nonisolated enum VideoDownloadProber {
         guard isAllowedVideoStreamContentType(http.value(forHTTPHeaderField: "Content-Type")) else {
             throw VideoPlatformDownloadError.downloadFailed("远端返回了非视频内容（可能是防盗链或错误页），已中止保存。")
         }
-        if FileManager.default.fileExists(atPath: dest.path) {
-            try FileManager.default.removeItem(at: dest)
-        }
-        try FileManager.default.moveItem(at: tmpURL, to: dest)
+        try DriveFiles.installDownloadedFile(tmpURL, at: dest)
     }
 
     #if os(macOS)

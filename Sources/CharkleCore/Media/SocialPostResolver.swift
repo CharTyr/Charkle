@@ -189,6 +189,7 @@ public nonisolated struct ResolvedSocialPost: Equatable, Sendable {
     public let primaryMediaKind: XPostMedia.Kind?
     public let primaryThumbnailURL: URL?
     public let extractedTags: [String]
+    var isMinimalVideoFallback = false
 
     public init(
         metadata: SocialPostMetadata,

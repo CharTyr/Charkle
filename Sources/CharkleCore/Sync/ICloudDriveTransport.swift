@@ -276,20 +276,9 @@ public final actor ICloudDriveTransport: DriveTransport {
     ) async throws -> RemoteDriveFile {
         let destination = try uploadPath(name: name, parentID: parentID, existingFileID: existingFileID)
         try coordinateWrite(at: destination) { target in
-            let fm = FileManager.default
             let temp = target.deletingLastPathComponent().appending(path: ".charkle-icloud-\(UUID().uuidString)")
             try DriveFiles.writeRawBytes(data, to: temp, removeOnFailure: true)
-            defer { try? fm.removeItem(at: temp) }
-            if fm.fileExists(atPath: target.path) {
-                do {
-                    _ = try fm.replaceItemAt(target, withItemAt: temp, options: .usingNewMetadataOnly)
-                } catch {
-                    try? fm.removeItem(at: target)
-                    try fm.moveItem(at: temp, to: target)
-                }
-            } else {
-                try fm.moveItem(at: temp, to: target)
-            }
+            try DriveFiles.installStagedFile(temp, at: target, removeStaging: true)
         }
         return try metadata(destination, parentID: parentID)
     }
@@ -303,20 +292,9 @@ public final actor ICloudDriveTransport: DriveTransport {
     ) async throws -> RemoteDriveFile {
         let destination = try uploadPath(name: name, parentID: parentID, existingFileID: existingFileID)
         try coordinateWrite(at: destination) { target in
-            let fm = FileManager.default
             let temp = target.deletingLastPathComponent().appending(path: ".charkle-icloud-\(UUID().uuidString)")
             try DriveFiles.writeStream(from: localURL, to: temp, removeOnFailure: true)
-            defer { try? fm.removeItem(at: temp) }
-            if fm.fileExists(atPath: target.path) {
-                do {
-                    _ = try fm.replaceItemAt(target, withItemAt: temp, options: .usingNewMetadataOnly)
-                } catch {
-                    try? fm.removeItem(at: target)
-                    try fm.moveItem(at: temp, to: target)
-                }
-            } else {
-                try fm.moveItem(at: temp, to: target)
-            }
+            try DriveFiles.installStagedFile(temp, at: target, removeStaging: true)
         }
         return try metadata(destination, parentID: parentID)
     }
@@ -346,10 +324,7 @@ public final actor ICloudDriveTransport: DriveTransport {
                 error: &coordError
             ) { src, dst in
                 do {
-                    if FileManager.default.fileExists(atPath: dst.path) {
-                        try FileManager.default.removeItem(at: dst)
-                    }
-                    try FileManager.default.moveItem(at: src, to: dst)
+                    try DriveFiles.installStagedFile(src, at: dst)
                 } catch {
                     opError = error
                 }
@@ -483,7 +458,7 @@ public final actor ICloudDriveTransport: DriveTransport {
         results.reserveCapacity(items.count)
         for item in items {
             let rawName = item.lastPathComponent
-            if rawName == ".DS_Store" || rawName.hasPrefix(".charkle-icloud-") || rawName.hasPrefix("._") {
+            if rawName == ".DS_Store" || DriveFiles.isReplacementArtifact(rawName) || rawName.hasPrefix("._") {
                 continue
             }
             // Allow `.charkle` metadata folder and `.name.icloud` evicted stubs; skip other hidden dotfiles

@@ -37,7 +37,7 @@ public actor PlaceholderCharkleEngine: CharkleEngineProtocol {
                 guard let fid = asset.folderID, allowedFolderIDs.contains(fid) else { return false }
             }
             if criteria.onlyUntagged && !asset.tags.isEmpty { return false }
-            if !criteria.kinds.isEmpty && !criteria.kinds.contains(asset.mediaKind) { return false }
+            if !criteria.kinds.isEmpty && !asset.matchesMediaKindFilter(criteria.kinds) { return false }
             if let shape = criteria.shape, asset.aspectShape != shape { return false }
             if criteria.minRating > 0 && asset.rating < criteria.minRating { return false }
             if criteria.onlyPinnedOffline && !asset.pinnedOffline { return false }

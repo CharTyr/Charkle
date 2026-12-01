@@ -668,9 +668,8 @@ public nonisolated enum XPostResolver {
         let ext = resolvedExtension(for: finalURL, mimeType: http.mimeType, kind: kind, headerBytes: headerBytes)
         let safeBase = sanitizedBaseName(baseName)
         let destination = directory.appending(path: "\(safeBase).\(ext)")
-        try? FileManager.default.removeItem(at: destination)
         do {
-            try FileManager.default.moveItem(at: tempURL, to: destination)
+            try DriveFiles.installDownloadedFile(tempURL, at: destination)
             return destination
         } catch {
             return nil

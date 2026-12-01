@@ -121,6 +121,7 @@ public struct ReleaseLocalVideoReport: Codable, Hashable, Sendable {
     public var freedBytes: Int64
     public var skippedPinnedCount: Int
     public var skippedUnsupportedCount: Int
+    public var skippedPlayingCount: Int
     public var cacheStats: CacheStats
 
     public var releasedCount: Int { releasedAssetIDs.count }
@@ -130,14 +131,26 @@ public struct ReleaseLocalVideoReport: Codable, Hashable, Sendable {
         freedBytes: Int64 = 0,
         skippedPinnedCount: Int = 0,
         skippedUnsupportedCount: Int = 0,
-        cacheStats: CacheStats = CacheStats()
+        cacheStats: CacheStats = CacheStats(),
+        skippedPlayingCount: Int = 0
     ) {
         self.releasedAssetIDs = releasedAssetIDs
         self.freedBytes = freedBytes
         self.skippedPinnedCount = skippedPinnedCount
         self.skippedUnsupportedCount = skippedUnsupportedCount
+        self.skippedPlayingCount = skippedPlayingCount
         self.cacheStats = cacheStats
     }
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        releasedAssetIDs = try values.decode([UUID].self, forKey: .releasedAssetIDs)
+        freedBytes = try values.decode(Int64.self, forKey: .freedBytes)
+        skippedPinnedCount = try values.decode(Int.self, forKey: .skippedPinnedCount)
+        skippedUnsupportedCount = try values.decode(Int.self, forKey: .skippedUnsupportedCount)
+        skippedPlayingCount = try values.decodeIfPresent(Int.self, forKey: .skippedPlayingCount) ?? 0
+        cacheStats = try values.decode(CacheStats.self, forKey: .cacheStats)
+    }
+
 }
 
 public enum QuickLookPreviewMode: String, CaseIterable, Codable, Sendable, Identifiable {

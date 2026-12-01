@@ -19,6 +19,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     let oauth: GoogleOAuthClient
     let driveSession: URLSession
     let injectedTransport: (any DriveTransport)?
+    private let playbackLeases = PlaybackLeases()
     private var syncTask: Task<SyncReport, Error>?
     private var syncTaskIsBackground = false
     private var autoSyncTask: Task<Void, Never>?
@@ -438,6 +439,18 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     }
 
     public func refreshRichAsset(id: UUID) async throws -> AssetRecord {
+        try await refreshRichAsset(
+            id: id,
+            resolveSocial: { await SocialPostResolver.resolve($0) },
+            fetchWeb: { await WebBookmark.fetch($0, allowWebViewSnapshot: true) }
+        )
+    }
+
+    func refreshRichAsset(
+        id: UUID,
+        resolveSocial: (SocialPostReference) async -> ResolvedSocialPost?,
+        fetchWeb: (URL) async -> WebBookmark
+    ) async throws -> AssetRecord {
         guard var current = try await database.asset(id: id) else {
             throw DriveTransportError.fileNotFound(id.uuidString)
         }
@@ -480,7 +493,10 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         }
 
         if let socialRef = SocialPostURLParser.parse(url),
-           let resolved = await SocialPostResolver.resolve(socialRef) {
+           let resolved = await resolveSocial(socialRef) {
+            if resolved.isMinimalVideoFallback {
+                throw VideoPlatformDownloadError.metadataUnavailable("暂时无法刷新视频书签，请稍后重试。")
+            }
             let stagingDir = media.staging.appending(path: "social-refresh-\(UUID().uuidString)", directoryHint: .isDirectory)
             try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: stagingDir) }
@@ -516,7 +532,9 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 throw DriveTransportError.fileNotFound(id.uuidString)
             }
             var meta = resolved.metadata
-            meta.mediaFetchFailed = mediaFailed
+            let isPlatformVideo = meta.platform.isVideoPlatform
+            meta.mediaFetchFailed = meta.mediaFetchFailed || mediaFailed
+                || (isPlatformVideo && resolved.primaryThumbnailURL != nil && embeddedPoster == nil)
             var installedVideoInfo: (fileName: String, mimeType: String, bytes: Int64, sha256: String)?
             if let file = downloadedFile {
                 let ext = file.pathExtension.lowercased()
@@ -534,9 +552,11 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                     }
                 }
             }
-            let card = MediaArtwork.socialPostCard(meta, embeddedMedia: embeddedPoster, authorAvatar: authorAvatar)
+            let card = isPlatformVideo && embeddedPoster == nil
+                ? nil
+                : MediaArtwork.socialPostCard(meta, embeddedMedia: embeddedPoster, authorAvatar: authorAvatar)
             if let card {
-                try? media.writeCustomPoster(card, for: &current)
+                try media.writeCustomPoster(card, for: &current)
             }
             let refreshedWidth = current.pixelWidth
             let refreshedHeight = current.pixelHeight
@@ -549,9 +569,13 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                     throw DriveTransportError.fileNotFound(id.uuidString)
                 }
                 var rich = latest.richMetadata ?? AssetRichMetadata()
-                rich.socialPost = finalMeta
+                rich.socialPost = isPlatformVideo
+                    ? Self.mergeVideoBookmarkMetadata(finalMeta, over: rich.socialPost)
+                    : finalMeta
                 latest.richMetadata = rich
-                latest.title = resolved.shortTitle
+                if !isPlatformVideo || finalMeta.articleTitle?.isEmpty == false {
+                    latest.title = resolved.shortTitle
+                }
                 latest.mediaKind = .webBookmark
                 if !finalMeta.bodyText.isEmpty {
                     latest.ocrText = finalMeta.bodyText
@@ -573,24 +597,17 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         }
 
         if current.mediaKind == .webBookmark, WebBookmark.isWebURL(url) {
-            let bookmark = await WebBookmark.fetch(url, allowWebViewSnapshot: true)
+            let bookmark = await fetchWeb(url)
+            guard !bookmark.metadataFetchFailed else {
+                throw LibraryDatabaseError("暂时无法刷新网页书签，请稍后重试。")
+            }
             guard (try await database.asset(id: id)) != nil else {
                 throw DriveTransportError.fileNotFound(id.uuidString)
             }
             let domain = WebURLParser.cleanDomain(for: url) ?? url.host() ?? current.sourceDomain ?? "web.link"
-            let resolvedTitle = bookmark.title.flatMap { $0.isEmpty ? nil : $0 } ?? current.title
-            let resolvedDesc = bookmark.description.flatMap { $0.isEmpty ? nil : $0 } ?? current.notes
-            let poster = bookmark.poster ?? MediaArtwork.webPageCard(
-                title: resolvedTitle,
-                domain: domain,
-                siteName: bookmark.siteName,
-                description: resolvedDesc,
-                urlString: url.absoluteString,
-                themeColorHex: bookmark.themeColorHex,
-                favicon: bookmark.favicon
-            )
+            let poster = bookmark.poster
             if let poster {
-                try? media.writeCustomPoster(poster, for: &current)
+                try media.writeCustomPoster(poster, for: &current)
             }
             let refreshedWidth = current.pixelWidth
             let refreshedHeight = current.pixelHeight
@@ -601,7 +618,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                     throw DriveTransportError.fileNotFound(id.uuidString)
                 }
                 latest.sourceDomain = domain
-                if let fetchedTitle = bookmark.title, !fetchedTitle.isEmpty {
+                if let fetchedTitle = bookmark.verifiedTitle {
                     latest.title = fetchedTitle
                 }
                 if let desc = bookmark.description, !desc.isEmpty {
@@ -617,6 +634,34 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         }
 
         return current
+    }
+
+    private static func mergeVideoBookmarkMetadata(
+        _ fetched: SocialPostMetadata, over existing: SocialPostMetadata?
+    ) -> SocialPostMetadata {
+        guard let existing, existing.platform == fetched.platform else { return fetched }
+        var merged = fetched
+        if merged.authorName.isEmpty { merged.authorName = existing.authorName }
+        if merged.authorHandle.isEmpty { merged.authorHandle = existing.authorHandle }
+        if merged.bodyText.isEmpty { merged.bodyText = existing.bodyText }
+        merged.authorAvatarURL = merged.authorAvatarURL ?? existing.authorAvatarURL
+        merged.publishedAtText = merged.publishedAtText ?? existing.publishedAtText
+        merged.articleTitle = merged.articleTitle ?? existing.articleTitle
+        merged.replyCount = merged.replyCount ?? existing.replyCount
+        merged.repostCount = merged.repostCount ?? existing.repostCount
+        merged.likeCount = merged.likeCount ?? existing.likeCount
+        merged.viewCount = merged.viewCount ?? existing.viewCount
+        merged.videoDurationSeconds = merged.videoDurationSeconds ?? existing.videoDurationSeconds
+        merged.videoSummary = merged.videoSummary ?? existing.videoSummary
+        merged.videoID = merged.videoID ?? existing.videoID
+        merged.videoCID = merged.videoCID ?? existing.videoCID
+        if merged.videoOutline.isEmpty { merged.videoOutline = existing.videoOutline }
+        if merged.mediaURLs.isEmpty { merged.mediaURLs = existing.mediaURLs }
+        if merged.mediaThumbnailURLs.isEmpty { merged.mediaThumbnailURLs = existing.mediaThumbnailURLs }
+        if !existing.attachments.isEmpty, !merged.attachments.contains(where: { $0.thumbnailURL != nil }) {
+            merged.attachments = existing.attachments
+        }
+        return merged
     }
 
     /// Automatically migrates previously imported Xiaohongshu social-bookmark assets whose covers
@@ -2016,7 +2061,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         }
 
         var meta = resolved.metadata
-        meta.mediaFetchFailed = mediaFailed
+        meta.mediaFetchFailed = meta.mediaFetchFailed || mediaFailed
 
         // Always store a social post as ONE cohesive structured social-post asset (`.webBookmark`) combining
         // author + full text + media attachments — NEVER flatten it into an `.image` asset.
@@ -3191,6 +3236,14 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         throw DriveTransportError.fileNotFound(assetID.uuidString)
     }
 
+    public func beginPlaybackLease(for assetID: UUID) async -> UUID {
+        playbackLeases.begin(for: assetID)
+    }
+
+    public func endPlaybackLease(_ token: UUID) async {
+        playbackLeases.end(token)
+    }
+
     public func cacheStats() async -> CacheStats {
         (try? await media.cache(in: database, evict: false, keeping: [], canEvictCloudOriginals: false))
             ?? CacheStats(thumbnailBytes: media.thumbnailBytes())
@@ -3235,7 +3288,13 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
 
     private func evict(keeping: Set<UUID>) async throws -> CacheStats {
         let allowed = await canEvictCloudOriginals()
-        return try await media.cache(in: database, evict: true, keeping: keeping, canEvictCloudOriginals: allowed)
+        return try await media.cache(
+            in: database,
+            evict: true,
+            keeping: keeping.union(playbackLeases.assetIDs),
+            canEvictCloudOriginals: allowed,
+            playbackLeases: playbackLeases
+        )
     }
 
     private func evictBestEffort(keeping: Set<UUID>, context: String) async {
@@ -3515,23 +3574,36 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         var freedBytes: Int64 = 0
         var skippedPinned = 0
         var skippedUnsupported = 0
+        var skippedPlaying = 0
+
+        enum ReleaseOutcome: Sendable {
+            case released(Int64)
+            case pinned
+            case unsupported
+            case playing
+        }
 
         for id in uniqueIDs {
-            let outcome = try await database.transaction { [media] store -> (bytes: Int64?, pinned: Bool) in
+            let outcome = try await database.transaction { [media, playbackLeases] store -> ReleaseOutcome in
                 guard let asset = try store.asset(id: id),
-                      asset.mediaKind == .webBookmark, asset.hasAttachedVideoFile else { return (nil, false) }
-                if !forcePinned, try store.isProtectedAsset(id) { return (nil, true) }
-                let bytes = try media.revertBookmarkVideoOriginalToStub(for: asset) { _ = try store.saveAssetLocally($0) }
-                return (bytes, false)
+                      asset.mediaKind == .webBookmark, asset.hasAttachedVideoFile else { return .unsupported }
+                return try playbackLeases.withUnleasedAsset(id) {
+                    if !forcePinned, try store.isProtectedAsset(id) { return .pinned }
+                    let bytes = try media.revertBookmarkVideoOriginalToStub(for: asset) { _ = try store.saveAssetLocally($0) }
+                    return .released(bytes)
+                } ?? .playing
             }
-            if let bytes = outcome.bytes {
+            switch outcome {
+            case .released(let bytes):
                 releasedIDs.append(id)
                 freedBytes += bytes
                 invalidateDedupFingerprint(for: id)
-            } else if outcome.pinned {
+            case .pinned:
                 skippedPinned += 1
-            } else {
+            case .unsupported:
                 skippedUnsupported += 1
+            case .playing:
+                skippedPlaying += 1
             }
         }
 
@@ -3541,7 +3613,8 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             freedBytes: freedBytes,
             skippedPinnedCount: skippedPinned,
             skippedUnsupportedCount: skippedUnsupported,
-            cacheStats: stats
+            cacheStats: stats,
+            skippedPlayingCount: skippedPlaying
         )
     }
 
