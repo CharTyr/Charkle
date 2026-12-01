@@ -15,8 +15,9 @@ use charkle_platform_win::drag_out::{
 use charkle_platform_win::ocr::{probe_ocr_diagnostics, OcrDiagnostics};
 use charkle_platform_win::shelf_win::{
     apply_shelf_no_activate_style, default_compact_capsule_rect_for_edge,
-    reposition_shelf_to_cursor_monitor_for_edge, set_shelf_allow_activate_state_only,
-    set_shelf_hit_rect as win_set_shelf_hit_rect, ShelfDockEdge,
+    default_drop_only_capsule_rect_for_edge, reposition_shelf_to_cursor_monitor_for_edge,
+    set_shelf_allow_activate_state_only, set_shelf_hit_rect as win_set_shelf_hit_rect,
+    ShelfDockEdge, ShelfPresentationMode,
 };
 use charkle_platform_win::windowing::ClientRect;
 use tauri::{AppHandle, Emitter, State};
@@ -430,6 +431,8 @@ pub async fn save_shelf_settings(
 ) -> IpcResult<ShelfSettings> {
     let edge = ShelfDockEdge::from_str_lossy(&settings.dock_edge);
     settings.dock_edge = edge.as_str().to_string();
+    let presentation_mode = ShelfPresentationMode::from_str_lossy(&settings.presentation_mode);
+    settings.presentation_mode = presentation_mode.as_str().to_string();
 
     state
         .shelf_enabled
@@ -451,15 +454,18 @@ pub async fn save_shelf_settings(
     } else if edge_changed {
         let raw = state.shelf_hwnd.load(Ordering::SeqCst);
         let is_expanded = state.shelf_expanded.load(Ordering::SeqCst);
+        let prefer_slim = presentation_mode == ShelfPresentationMode::AlwaysDropOnlyUntilExpanded;
         if raw != 0 {
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
             let _ = app.run_on_main_thread(move || {
                 if let Ok(placement) = reposition_shelf_to_cursor_monitor_for_edge(raw, edge) {
                     if is_expanded {
-                        win_set_shelf_hit_rect(
-                            raw,
-                            Some(default_compact_capsule_rect_for_edge(placement, edge)),
-                        );
+                        let initial_rect = if prefer_slim {
+                            default_drop_only_capsule_rect_for_edge(placement, edge)
+                        } else {
+                            default_compact_capsule_rect_for_edge(placement, edge)
+                        };
+                        win_set_shelf_hit_rect(raw, Some(initial_rect));
                     }
                 }
                 let _ = tx.send(());

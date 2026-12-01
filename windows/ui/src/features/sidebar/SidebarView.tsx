@@ -28,6 +28,7 @@ import {
 } from '@fluentui/react-icons';
 import { getTransport } from '../../api/transport';
 import {
+  Button,
   CharkleBrandMark,
   CharkleFolderIcon,
   CharkleIcon,
@@ -36,6 +37,7 @@ import {
   LayoutGroup,
   MenuItem,
   MenuSeparator,
+  ModalShell,
   Popconfirm,
   Popover,
   Tooltip,
@@ -58,6 +60,7 @@ import type { SidebarDestination, SmartFolderRecord } from '../../types/domain';
 import { useDndStore } from '../dnd/dndStore';
 import { registerPointerDragHandlers } from '../dnd/PointerDragContext';
 import { runMaterialPackageImport } from '../import/materialPackageImport';
+import { CollapsedFolderPeekFlyout } from './CollapsedFolderPeekFlyout';
 import { FolderTree } from './FolderTree';
 import { SmartFolderEditorModal } from './SmartFolderEditorModal';
 import { useSidebarSectionReorder } from './useSidebarSectionReorder';
@@ -100,7 +103,6 @@ const NavRow: React.FC<{
   active: boolean;
   instantIndicator?: boolean;
   badge?: number | string | null;
-  highlightBadge?: boolean;
   isActiveMoodboard?: boolean;
   isPinnedOffline?: boolean;
   dotColorHex?: string | null;
@@ -114,7 +116,6 @@ const NavRow: React.FC<{
   active,
   instantIndicator = false,
   badge,
-  highlightBadge = false,
   isActiveMoodboard = false,
   isPinnedOffline = false,
   dotColorHex = null,
@@ -147,23 +148,18 @@ const NavRow: React.FC<{
       />
     )}
     {isActiveMoodboard && (
-      <span
-        title="当前活跃情绪板（悬浮窗直投目标）"
-        className="w-1.5 h-1.5 rounded-full bg-[var(--success)] shrink-0"
-      />
+      <Tooltip content="当前活跃情绪板" side="right">
+        <span
+          aria-label="当前活跃情绪板"
+          className="w-1.5 h-1.5 rounded-full bg-[var(--success)] shrink-0"
+        />
+      </Tooltip>
     )}
     {isPinnedOffline && (
       <Pin12Regular className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
     )}
     {badge != null && badge !== 0 && (
-      <span
-        className={[
-          'text-[11px] px-1.5 py-0.5 rounded-full leading-none charkle-tabular shrink-0',
-          highlightBadge
-            ? 'bg-[var(--accent)] text-[var(--accent-text)] font-semibold'
-            : 'text-[var(--text-tertiary)]',
-        ].join(' ')}
-      >
+      <span className="text-[11px] px-1.5 py-0.5 leading-none charkle-tabular shrink-0 text-[var(--text-tertiary)]">
         {badge}
       </span>
     )}
@@ -176,6 +172,26 @@ export const SidebarView: React.FC = () => {
   const sidebarCollapsed = useCoordinatorStore((s) => s.sidebarCollapsed);
   const toggleSidebarCollapsed = useCoordinatorStore((s) => s.toggleSidebarCollapsed);
   const sidebarSectionOrder = useCoordinatorStore((s) => s.sidebarSectionOrder);
+  const sidebarExpandedFolderIds = useCoordinatorStore((s) => s.sidebarExpandedFolderIds);
+  const hasSeededSidebarExpandedFolders = useCoordinatorStore(
+    (s) => s.hasSeededSidebarExpandedFolders,
+  );
+  const toggleSidebarExpandedFolder = useCoordinatorStore(
+    (s) => s.toggleSidebarExpandedFolder,
+  );
+  const seedSidebarExpandedFolders = useCoordinatorStore(
+    (s) => s.seedSidebarExpandedFolders,
+  );
+  const hasWorkspaceOverlayOpen = useCoordinatorStore(
+    (s) =>
+      Boolean(s.quickLookAssetId) ||
+      s.jumpOpen ||
+      s.captureOpen ||
+      s.settingsOpen ||
+      s.onboardingOpen ||
+      s.moodboardGeneratorOpen ||
+      s.dedupOpen,
+  );
   const setSidebarSectionOrder = useCoordinatorStore((s) => s.setSidebarSectionOrder);
   const moveSidebarSection = useCoordinatorStore((s) => s.moveSidebarSection);
   const moveSidebarSectionToTop = useCoordinatorStore((s) => s.moveSidebarSectionToTop);
@@ -188,6 +204,7 @@ export const SidebarView: React.FC = () => {
   const openDeduplication = useCoordinatorStore((s) => s.openDeduplication);
   const activeMoodboardId = useCoordinatorStore((s) => s.activeMoodboardId);
   const setActiveMoodboardId = useCoordinatorStore((s) => s.setActiveMoodboardId);
+  const clearSelection = useCoordinatorStore((s) => s.clearSelection);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
 
   const allAssets = useLibraryStore((s) => s.allAssets);
@@ -206,6 +223,7 @@ export const SidebarView: React.FC = () => {
   const moveFolder = useLibraryStore((s) => s.moveFolder);
   const updateFolderAppearance = useLibraryStore((s) => s.updateFolderAppearance);
   const deleteFolder = useLibraryStore((s) => s.deleteFolder);
+  const permanentlyDeleteAssets = useLibraryStore((s) => s.permanentlyDeleteAssets);
   const saveSmartFolder = useLibraryStore((s) => s.saveSmartFolder);
   const deleteSmartFolder = useLibraryStore((s) => s.deleteSmartFolder);
 
@@ -214,6 +232,7 @@ export const SidebarView: React.FC = () => {
   const setBoardPinnedOffline = useMoodboardStore((s) => s.setBoardPinnedOffline);
   const deleteBoard = useMoodboardStore((s) => s.deleteBoard);
 
+  const pointerDrag = useDndStore((s) => s.pointerDrag);
   const pointerTarget = useDndStore((s) => s.pointerTarget);
   const osFileDrop = useDndStore((s) => s.osFileDrop);
 
@@ -228,6 +247,8 @@ export const SidebarView: React.FC = () => {
     point: { x: number; y: number };
   } | null>(null);
   const [inboxContextPoint, setInboxContextPoint] = useState<{ x: number; y: number } | null>(null);
+  const [trashContextPoint, setTrashContextPoint] = useState<{ x: number; y: number } | null>(null);
+  const [emptyTrashIds, setEmptyTrashIds] = useState<string[] | null>(null);
   const [tagsExpanded, setTagsExpanded] = useState(true);
   const [allTagsOpen, setAllTagsOpen] = useState(false);
   const [allTagsQuery, setAllTagsQuery] = useState('');
@@ -245,11 +266,123 @@ export const SidebarView: React.FC = () => {
 
   const sectionScrollRef = useRef<HTMLDivElement | null>(null);
   const sectionListRef = useRef<HTMLDivElement | null>(null);
+  const collapsedAsideRef = useRef<HTMLElement | null>(null);
+  const collapsedFoldersRef = useRef<HTMLDivElement | null>(null);
   const folderSortBtnRef = useRef<HTMLButtonElement | null>(null);
   const smartDeleteAnchorRef = useRef<HTMLButtonElement | null>(null);
   const allTagsBtnRef = useRef<HTMLButtonElement | null>(null);
   const collapsedTagsBtnRef = useRef<HTMLButtonElement | null>(null);
   const rootCreateSettledRef = useRef(false);
+
+  const [folderPeekOpen, setFolderPeekOpen] = useState(false);
+  const [hoveredPeekFolderId, setHoveredPeekFolderId] = useState<string | null>(null);
+  const [folderPeekAnchorRect, setFolderPeekAnchorRect] = useState<{
+    right: number;
+    top: number;
+    bottom: number;
+  } | null>(null);
+  const hoveringCollapsedFolderRailRef = useRef(false);
+  const hoveringCollapsedFolderPeekRef = useRef(false);
+  const folderPeekDismissTimerRef = useRef<number | null>(null);
+
+  const expandedFolderIdSet = useMemo(
+    () => new Set(sidebarExpandedFolderIds),
+    [sidebarExpandedFolderIds],
+  );
+
+  // Seed initial folder expansion even when launching directly into collapsed rail mode
+  useEffect(() => {
+    if (hasSeededSidebarExpandedFolders || folders.length === 0) return;
+    const parents = folders
+      .map((f) => f.parentID)
+      .filter((id): id is string => Boolean(id));
+    seedSidebarExpandedFolders(parents);
+  }, [folders, hasSeededSidebarExpandedFolders, seedSidebarExpandedFolders]);
+
+  const cancelFolderPeekDismiss = () => {
+    if (folderPeekDismissTimerRef.current !== null) {
+      window.clearTimeout(folderPeekDismissTimerRef.current);
+      folderPeekDismissTimerRef.current = null;
+    }
+  };
+
+  const dismissFolderPeekImmediately = () => {
+    cancelFolderPeekDismiss();
+    hoveringCollapsedFolderRailRef.current = false;
+    hoveringCollapsedFolderPeekRef.current = false;
+    setFolderPeekOpen(false);
+    setHoveredPeekFolderId(null);
+  };
+
+  const scheduleFolderPeekDismissIfNeeded = () => {
+    cancelFolderPeekDismiss();
+    folderPeekDismissTimerRef.current = window.setTimeout(() => {
+      folderPeekDismissTimerRef.current = null;
+      if (!hoveringCollapsedFolderRailRef.current && !hoveringCollapsedFolderPeekRef.current) {
+        setFolderPeekOpen(false);
+        setHoveredPeekFolderId(null);
+      }
+    }, 140);
+  };
+
+  const openCollapsedFolderPeek = (folderId: string | null) => {
+    if (
+      !sidebarCollapsed ||
+      folders.length === 0 ||
+      hasWorkspaceOverlayOpen ||
+      pointerDrag !== null ||
+      osFileDrop.active ||
+      allTagsOpen
+    ) {
+      return;
+    }
+    cancelFolderPeekDismiss();
+    hoveringCollapsedFolderRailRef.current = true;
+    if (folderId) {
+      setHoveredPeekFolderId(folderId);
+    }
+    const asideRect = collapsedAsideRef.current?.getBoundingClientRect();
+    const sectionRect = collapsedFoldersRef.current?.getBoundingClientRect();
+    if (asideRect || sectionRect) {
+      setFolderPeekAnchorRect({
+        right: asideRect ? asideRect.right : (sectionRect?.right ?? 76),
+        top: sectionRect ? sectionRect.top : 220,
+        bottom: sectionRect ? sectionRect.bottom : 420,
+      });
+    } else {
+      setFolderPeekAnchorRect({ right: 76, top: 220, bottom: 420 });
+    }
+    setFolderPeekOpen(true);
+  };
+
+  useEffect(() => {
+    if (
+      !sidebarCollapsed ||
+      hasWorkspaceOverlayOpen ||
+      pointerDrag !== null ||
+      osFileDrop.active ||
+      allTagsOpen ||
+      folders.length === 0
+    ) {
+      dismissFolderPeekImmediately();
+    }
+  }, [
+    sidebarCollapsed,
+    hasWorkspaceOverlayOpen,
+    pointerDrag,
+    osFileDrop.active,
+    allTagsOpen,
+    folders.length,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (folderPeekDismissTimerRef.current !== null) {
+        window.clearTimeout(folderPeekDismissTimerRef.current);
+        folderPeekDismissTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const animationsDisabled = surfaceState?.animationsEnabled === false;
 
@@ -580,16 +713,13 @@ export const SidebarView: React.FC = () => {
               <Tooltip content={inboxCount > 0 ? `收件箱 (${inboxCount})` : '收件箱'} side="right">
                 <button
                   type="button"
-                  aria-label="收件箱"
+                  aria-label={inboxCount > 0 ? `收件箱 (${inboxCount})` : '收件箱'}
                   data-drop-inbox="true"
                   onClick={() => setDestination({ type: 'inbox' })}
                   className={railBtnClass(isInboxActive, isDropOverInbox)}
                 >
                   {isInboxActive && <SidebarSelectionIndicator />}
                   <CharkleIcon name="inbox" style="duotone" size={18} isActive={isInboxActive} />
-                  {inboxCount > 0 && (
-                    <span className="absolute top-1.5 right-1.5 w-[6px] h-[6px] rounded-full bg-[var(--accent)]" />
-                  )}
                 </button>
               </Tooltip>
 
@@ -628,6 +758,11 @@ export const SidebarView: React.FC = () => {
                   aria-label={trashCount > 0 ? `回收站 (${trashCount})` : '回收站'}
                   data-drop-trash="true"
                   onClick={() => setDestination({ type: 'trash' })}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setTrashContextPoint({ x: e.clientX, y: e.clientY });
+                  }}
                   className={railBtnClass(isTrashActive, isDropOverTrash)}
                 >
                   {isTrashActive && <SidebarSelectionIndicator />}
@@ -718,7 +853,13 @@ export const SidebarView: React.FC = () => {
         case 'folders':
           return (
             <div
+              ref={collapsedFoldersRef}
               data-collapsed-section-id="folders"
+              onMouseEnter={() => openCollapsedFolderPeek(null)}
+              onMouseLeave={() => {
+                hoveringCollapsedFolderRailRef.current = false;
+                scheduleFolderPeekDismissIfNeeded();
+              }}
               className="flex flex-col items-center gap-1 w-full"
             >
               {topFolders.map((folder) => {
@@ -729,28 +870,27 @@ export const SidebarView: React.FC = () => {
                     osFileDrop.target?.kind === 'folder' &&
                     osFileDrop.target.id === folder.id);
                 return (
-                  <Tooltip
+                  <button
                     key={folder.id}
-                    content={`${folder.name} (${folder.assetCount})`}
-                    side="right"
+                    type="button"
+                    aria-label={folder.name}
+                    data-drop-folder-id={folder.id}
+                    data-drop-label={folder.name}
+                    onMouseEnter={() => openCollapsedFolderPeek(folder.id)}
+                    onClick={() => {
+                      dismissFolderPeekImmediately();
+                      setDestination({ type: 'folder', id: folder.id });
+                    }}
+                    className={railBtnClass(active, dropHi)}
                   >
-                    <button
-                      type="button"
-                      aria-label={folder.name}
-                      data-drop-folder-id={folder.id}
-                      data-drop-label={folder.name}
-                      onClick={() => setDestination({ type: 'folder', id: folder.id })}
-                      className={railBtnClass(active, dropHi)}
-                    >
-                      {active && <SidebarSelectionIndicator />}
-                      <CharkleFolderIcon
-                        colorHex={folder.colorHex}
-                        customSymbol={folder.customSymbol}
-                        size={18}
-                        isActive={active}
-                      />
-                    </button>
-                  </Tooltip>
+                    {active && <SidebarSelectionIndicator />}
+                    <CharkleFolderIcon
+                      colorHex={folder.colorHex}
+                      customSymbol={folder.customSymbol}
+                      size={18}
+                      isActive={active}
+                    />
+                  </button>
                 );
               })}
             </div>
@@ -787,6 +927,7 @@ export const SidebarView: React.FC = () => {
     return (
       <LayoutGroup id="win-sidebar">
         <aside
+          ref={collapsedAsideRef}
           aria-label="主导航侧边栏"
           data-collapsed="true"
           data-backdrop={surfaceState?.backdrop ?? 'solidFallback'}
@@ -849,6 +990,102 @@ export const SidebarView: React.FC = () => {
           >
             {renderAllTagsPopoverContent()}
           </Popover>
+
+          <CollapsedFolderPeekFlyout
+            open={folderPeekOpen}
+            anchorRect={folderPeekAnchorRect}
+            folders={folders}
+            allAssets={allAssets}
+            activeFolderId={destination.type === 'folder' ? destination.id : null}
+            hoveredFolderId={hoveredPeekFolderId}
+            expandedFolderIds={expandedFolderIdSet}
+            animationsDisabled={animationsDisabled}
+            onHoverFolderChange={setHoveredPeekFolderId}
+            onMouseEnter={() => {
+              cancelFolderPeekDismiss();
+              hoveringCollapsedFolderPeekRef.current = true;
+            }}
+            onMouseLeave={() => {
+              hoveringCollapsedFolderPeekRef.current = false;
+              scheduleFolderPeekDismissIfNeeded();
+            }}
+            onToggleExpand={toggleSidebarExpandedFolder}
+            onSelectFolder={(folderId) => {
+              dismissFolderPeekImmediately();
+              setDestination({ type: 'folder', id: folderId });
+            }}
+            onExpandSidebar={() => {
+              dismissFolderPeekImmediately();
+              toggleSidebarCollapsed();
+            }}
+          />
+
+          <ContextMenu
+            open={trashContextPoint !== null}
+            onOpenChange={(open) => {
+              if (!open) setTrashContextPoint(null);
+            }}
+            anchorPoint={trashContextPoint}
+            className="w-[184px]"
+          >
+            <div data-testid="sidebar-trash-context-menu">
+              <MenuItem
+                icon={<CharkleIcon name="trash" style="duotone" size={15} />}
+                onSelect={() => {
+                  setTrashContextPoint(null);
+                  setDestination({ type: 'trash' });
+                }}
+              >
+                打开回收站
+              </MenuItem>
+              <MenuSeparator />
+              <MenuItem
+                tone="danger"
+                disabled={trashCount === 0}
+                icon={<Delete16Regular className="w-4 h-4" />}
+                onSelect={() => {
+                  setTrashContextPoint(null);
+                  const trashedIds = allAssets.filter((a) => a.isTrashed).map((a) => a.id);
+                  if (trashedIds.length > 0) setEmptyTrashIds(trashedIds);
+                }}
+              >
+                清空回收站…
+              </MenuItem>
+            </div>
+          </ContextMenu>
+
+          <ModalShell
+            open={emptyTrashIds !== null}
+            onClose={() => setEmptyTrashIds(null)}
+            closeOnBackdrop={false}
+            zIndexBase={180}
+            title={`清空回收站（共 ${emptyTrashIds?.length ?? 0} 项）？`}
+            width="sm"
+            footer={
+              <>
+                <Button variant="standard" onClick={() => setEmptyTrashIds(null)}>
+                  取消
+                </Button>
+                <Button
+                  variant="danger"
+                  onClick={async () => {
+                    const ids = emptyTrashIds ?? [];
+                    clearSelection();
+                    setEmptyTrashIds(null);
+                    if (ids.length > 0) {
+                      await permanentlyDeleteAssets(ids, destination);
+                    }
+                  }}
+                >
+                  彻底删除
+                </Button>
+              </>
+            }
+          >
+            <p className="text-[13px] text-[var(--text-secondary)] leading-relaxed charkle-prose">
+              彻底删除后将无法从回收站恢复。
+            </p>
+          </ModalShell>
 
         </aside>
       </LayoutGroup>
@@ -918,11 +1155,6 @@ export const SidebarView: React.FC = () => {
           })
         }
         onContextMenu={(e) => openSectionHeaderContextMenu(e, sectionId)}
-        title={
-          sectionId === 'tags'
-            ? '单击折叠或展开，长按或拖动可调整分类顺序，右键可快速排序'
-            : '长按或拖动可调整分类顺序，右键可快速排序'
-        }
         className={[
           'group/sec-hdr win-sidebar-section-header relative flex items-center justify-between gap-1 min-h-[28px] px-2 py-0.5 rounded-[var(--win-radius-control)] select-none touch-none',
           isAnyDragging
@@ -964,46 +1196,49 @@ export const SidebarView: React.FC = () => {
               isDraggingSelf,
               isAnyDragging,
               actions: (
-                <DropdownMenu
-                  side="bottom"
-                  align="end"
-                  trigger={
-                    <button
-                      type="button"
-                      aria-label="素材库工具"
-                      title="素材库工具"
-                      data-testid="sidebar-library-more-btn"
-                      className="charkle-pressable h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
+                <Tooltip content="素材库工具" side="right">
+                  <span className="inline-flex shrink-0">
+                    <DropdownMenu
+                      side="bottom"
+                      align="end"
+                      trigger={
+                        <button
+                          type="button"
+                          aria-label="素材库工具"
+                          data-testid="sidebar-library-more-btn"
+                          className="charkle-pressable h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
+                        >
+                          <MoreHorizontal16Regular className="w-3.5 h-3.5" />
+                        </button>
+                      }
                     >
-                      <MoreHorizontal16Regular className="w-3.5 h-3.5" />
-                    </button>
-                  }
-                >
-                  <MenuItem
-                    icon={<DocumentCopy16Regular className="w-4 h-4" />}
-                    shortcut="Ctrl+Shift+D"
-                    data-testid="sidebar-smart-dedup-btn"
-                    onSelect={() => openDeduplication({ type: 'allActive' })}
-                  >
-                    智能去重
-                  </MenuItem>
-                  <MenuItem
-                    icon={<FolderOpen16Regular className="w-4 h-4" />}
-                    shortcut="Ctrl+Shift+I"
-                    onSelect={() => void runMaterialPackageImport('files')}
-                  >
-                    导入外部素材包…
-                  </MenuItem>
-                  <MenuItem
-                    icon={<CharkleIcon name="smart-folder" style="duotone" size={16} />}
-                    onSelect={() => {
-                      setEditingSmartFolder(null);
-                      setSmartModalOpen(true);
-                    }}
-                  >
-                    新建智能文件夹…
-                  </MenuItem>
-                </DropdownMenu>
+                      <MenuItem
+                        icon={<DocumentCopy16Regular className="w-4 h-4" />}
+                        shortcut="Ctrl+Shift+D"
+                        data-testid="sidebar-smart-dedup-btn"
+                        onSelect={() => openDeduplication({ type: 'allActive' })}
+                      >
+                        智能去重
+                      </MenuItem>
+                      <MenuItem
+                        icon={<FolderOpen16Regular className="w-4 h-4" />}
+                        shortcut="Ctrl+Shift+I"
+                        onSelect={() => void runMaterialPackageImport('files')}
+                      >
+                        导入外部素材包…
+                      </MenuItem>
+                      <MenuItem
+                        icon={<CharkleIcon name="smart-folder" style="duotone" size={16} />}
+                        onSelect={() => {
+                          setEditingSmartFolder(null);
+                          setSmartModalOpen(true);
+                        }}
+                      >
+                        新建智能文件夹…
+                      </MenuItem>
+                    </DropdownMenu>
+                  </span>
+                </Tooltip>
               ),
             })}
             <nav aria-label="素材库导航" className="flex flex-col gap-0.5">
@@ -1018,8 +1253,7 @@ export const SidebarView: React.FC = () => {
               <NavRow
                 iconName="inbox"
                 label="收件箱"
-                badge={inboxCount}
-                highlightBadge={inboxCount > 0}
+                badge={inboxCount || null}
                 dropHighlight={isDropOverInbox}
                 dataAttrs={{ 'data-drop-inbox': 'true' }}
                 active={isDestEqual(destination, { type: 'inbox' })}
@@ -1056,6 +1290,11 @@ export const SidebarView: React.FC = () => {
                 active={isDestEqual(destination, { type: 'trash' })}
                 instantIndicator={isAnyDragging}
                 onClick={() => setDestination({ type: 'trash' })}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setTrashContextPoint({ x: e.clientX, y: e.clientY });
+                }}
               />
             </nav>
           </>
@@ -1531,95 +1770,98 @@ export const SidebarView: React.FC = () => {
               </button>
             </Tooltip>
 
-            <DropdownMenu
-              side="bottom"
-              align="end"
-              trigger={
-                <button
-                  type="button"
-                  data-testid="sidebar-capture-menu-trigger"
-                  aria-label="更多导入与新建选项"
-                  title="展开完整导入与新建菜单"
-                  className="charkle-pressable w-7 border-l border-[var(--win-stroke-divider)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-control-fill-hover)] cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)]"
+            <Tooltip content="更多导入与新建选项" side="bottom">
+              <span className="inline-flex shrink-0">
+                <DropdownMenu
+                  side="bottom"
+                  align="end"
+                  trigger={
+                    <button
+                      type="button"
+                      data-testid="sidebar-capture-menu-trigger"
+                      aria-label="更多导入与新建选项"
+                      className="charkle-pressable w-7 border-l border-[var(--win-stroke-divider)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-control-fill-hover)] cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)]"
+                    >
+                      <ChevronDown12Regular className="w-3 h-3" />
+                    </button>
+                  }
                 >
-                  <ChevronDown12Regular className="w-3 h-3" />
-                </button>
-              }
-            >
-              <MenuItem
-                icon={<FolderArrowUp16Regular className="w-4 h-4" />}
-                onSelect={() => {
-                  const targetFolderId =
-                    destination.type === 'folder' ? destination.id : null;
-                  void getTransport()
-                    .pickFilesDialog()
-                    .then((paths) => {
-                      if (paths.length > 0) {
-                        void ingestFiles(paths, targetFolderId, destination);
-                      }
-                    })
-                    .catch((err) => {
-                      pushToast({
-                        message: `导入本地文件失败：${err instanceof Error ? err.message : String(err)}`,
-                        tone: 'error',
-                      });
-                    });
-                }}
-              >
-                导入本地文件…
-              </MenuItem>
-              <MenuItem
-                icon={<FolderOpen16Regular className="w-4 h-4" />}
-                shortcut="Ctrl+Shift+I"
-                data-testid="sidebar-import-package-btn"
-                onSelect={() => void runMaterialPackageImport('files')}
-              >
-                导入外部素材包…
-              </MenuItem>
-              <MenuItem
-                icon={<Screenshot16Regular className="w-4 h-4" />}
-                shortcut="Alt+Shift+A"
-                onSelect={() => {
-                  const targetFolderId =
-                    destination.type === 'folder' ? destination.id : null;
-                  const targetBoardId =
-                    destination.type === 'moodboard' ? destination.id : null;
-                  void getTransport()
-                    .startRegionCapture(targetFolderId, targetBoardId)
-                    .catch((err) => {
-                      pushToast({
-                        message:
-                          err instanceof Error && err.message ? err.message : '无法启动区域截图',
-                        tone: 'error',
-                      });
-                    });
-                }}
-              >
-                区域截图采集
-              </MenuItem>
-              <MenuSeparator />
-              <MenuItem
-                icon={<FolderAdd16Regular className="w-4 h-4" />}
-                onSelect={startCreateRootFolder}
-              >
-                新建文件夹
-              </MenuItem>
-              <MenuItem
-                icon={<CharkleIcon name="smart-folder" style="duotone" size={16} />}
-                onSelect={() => {
-                  setEditingSmartFolder(null);
-                  setSmartModalOpen(true);
-                }}
-              >
-                新建智能文件夹…
-              </MenuItem>
-              <MenuItem
-                icon={<CharkleIcon name="moodboard" style="duotone" size={16} />}
-                onSelect={() => openMoodboardGenerator('prompt')}
-              >
-                快速生成情绪板…
-              </MenuItem>
-            </DropdownMenu>
+                  <MenuItem
+                    icon={<FolderArrowUp16Regular className="w-4 h-4" />}
+                    onSelect={() => {
+                      const targetFolderId =
+                        destination.type === 'folder' ? destination.id : null;
+                      void getTransport()
+                        .pickFilesDialog()
+                        .then((paths) => {
+                          if (paths.length > 0) {
+                            void ingestFiles(paths, targetFolderId, destination);
+                          }
+                        })
+                        .catch((err) => {
+                          pushToast({
+                            message: `导入本地文件失败：${err instanceof Error ? err.message : String(err)}`,
+                            tone: 'error',
+                          });
+                        });
+                    }}
+                  >
+                    导入本地文件…
+                  </MenuItem>
+                  <MenuItem
+                    icon={<FolderOpen16Regular className="w-4 h-4" />}
+                    shortcut="Ctrl+Shift+I"
+                    data-testid="sidebar-import-package-btn"
+                    onSelect={() => void runMaterialPackageImport('files')}
+                  >
+                    导入外部素材包…
+                  </MenuItem>
+                  <MenuItem
+                    icon={<Screenshot16Regular className="w-4 h-4" />}
+                    shortcut="Alt+Shift+A"
+                    onSelect={() => {
+                      const targetFolderId =
+                        destination.type === 'folder' ? destination.id : null;
+                      const targetBoardId =
+                        destination.type === 'moodboard' ? destination.id : null;
+                      void getTransport()
+                        .startRegionCapture(targetFolderId, targetBoardId)
+                        .catch((err) => {
+                          pushToast({
+                            message:
+                              err instanceof Error && err.message ? err.message : '无法启动区域截图',
+                            tone: 'error',
+                          });
+                        });
+                    }}
+                  >
+                    区域截图采集
+                  </MenuItem>
+                  <MenuSeparator />
+                  <MenuItem
+                    icon={<FolderAdd16Regular className="w-4 h-4" />}
+                    onSelect={startCreateRootFolder}
+                  >
+                    新建文件夹
+                  </MenuItem>
+                  <MenuItem
+                    icon={<CharkleIcon name="smart-folder" style="duotone" size={16} />}
+                    onSelect={() => {
+                      setEditingSmartFolder(null);
+                      setSmartModalOpen(true);
+                    }}
+                  >
+                    新建智能文件夹…
+                  </MenuItem>
+                  <MenuItem
+                    icon={<CharkleIcon name="moodboard" style="duotone" size={16} />}
+                    onSelect={() => openMoodboardGenerator('prompt')}
+                  >
+                    快速生成情绪板…
+                  </MenuItem>
+                </DropdownMenu>
+              </span>
+            </Tooltip>
           </div>
         </div>
 
@@ -1973,6 +2215,74 @@ export const SidebarView: React.FC = () => {
           availableTags={tagCounts}
           onSave={(folder) => saveSmartFolder(folder, destination)}
         />
+
+        {/* Sidebar Trash Row Context Menu */}
+        <ContextMenu
+          open={trashContextPoint !== null}
+          onOpenChange={(open) => {
+            if (!open) setTrashContextPoint(null);
+          }}
+          anchorPoint={trashContextPoint}
+          className="w-[184px]"
+        >
+          <div data-testid="sidebar-trash-context-menu">
+            <MenuItem
+              icon={<CharkleIcon name="trash" style="duotone" size={15} />}
+              onSelect={() => {
+                setTrashContextPoint(null);
+                setDestination({ type: 'trash' });
+              }}
+            >
+              打开回收站
+            </MenuItem>
+            <MenuSeparator />
+            <MenuItem
+              tone="danger"
+              disabled={trashCount === 0}
+              icon={<Delete16Regular className="w-4 h-4" />}
+              onSelect={() => {
+                setTrashContextPoint(null);
+                const trashedIds = allAssets.filter((a) => a.isTrashed).map((a) => a.id);
+                if (trashedIds.length > 0) setEmptyTrashIds(trashedIds);
+              }}
+            >
+              清空回收站…
+            </MenuItem>
+          </div>
+        </ContextMenu>
+
+        <ModalShell
+          open={emptyTrashIds !== null}
+          onClose={() => setEmptyTrashIds(null)}
+          closeOnBackdrop={false}
+          zIndexBase={180}
+          title={`清空回收站（共 ${emptyTrashIds?.length ?? 0} 项）？`}
+          width="sm"
+          footer={
+            <>
+              <Button variant="standard" onClick={() => setEmptyTrashIds(null)}>
+                取消
+              </Button>
+              <Button
+                variant="danger"
+                onClick={async () => {
+                  const ids = emptyTrashIds ?? [];
+                  clearSelection();
+                  setEmptyTrashIds(null);
+                  if (ids.length > 0) {
+                    await permanentlyDeleteAssets(ids, destination);
+                  }
+                }}
+              >
+                彻底删除
+              </Button>
+            </>
+          }
+        >
+          <p className="text-[13px] text-[var(--text-secondary)] leading-relaxed charkle-prose">
+            彻底删除后将无法从回收站恢复。
+          </p>
+        </ModalShell>
 
         <Popconfirm
           open={deletingSmartId !== null}

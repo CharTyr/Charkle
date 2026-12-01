@@ -18,6 +18,7 @@ import {
   SpeakerMute16Regular,
 } from '@fluentui/react-icons';
 import { getTransport, isTauriRuntime } from '../../api/transport';
+import { Tooltip } from '../../design-system';
 import {
   formatVideoTimestamp,
   inferVideoContainerFromNameOrUrl,
@@ -1783,16 +1784,16 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
                     Math.min(100 - leftPct, ((clip.endSeconds - clip.startSeconds) / duration) * 100),
                   );
                   return (
-                    <span
-                      key={clip.id}
-                      style={{
-                        left: `${leftPct}%`,
-                        width: `${widthPct}%`,
-                        backgroundColor: clip.colorHex || '#F59E0B',
-                      }}
-                      title={clip.title || clip.note || '片段标记'}
-                      className="absolute inset-y-0 opacity-85"
-                    />
+                    <Tooltip key={clip.id} content={clip.title || clip.note || '片段标记'} side="top">
+                      <span
+                        style={{
+                          left: `${leftPct}%`,
+                          width: `${widthPct}%`,
+                          backgroundColor: clip.colorHex || '#F59E0B',
+                        }}
+                        className="absolute inset-y-0 opacity-85"
+                      />
+                    </Tooltip>
                   );
                 })}
               {/* Played Fill */}
@@ -1818,40 +1819,43 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
           <div className="flex items-center justify-between gap-2 text-white">
             {/* Left Cluster: Play/Pause, Frame Step, Volume, Timecode */}
             <div className="flex items-center gap-1 min-w-0">
-              <button
-                type="button"
-                data-testid="charkle-player-play-toggle"
-                aria-label={isPlaying ? '暂停' : '播放'}
-                title={isPlaying ? '暂停 (Space / K)' : '播放 (Space / K)'}
-                onClick={togglePlay}
-                className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] hover:bg-white/15 inline-flex items-center justify-center text-white cursor-pointer"
-              >
-                {isPlaying ? (
-                  <Pause16Filled className="w-4 h-4" />
-                ) : (
-                  <Play16Filled className="w-4 h-4 translate-x-[0.5px]" />
-                )}
-              </button>
+              <Tooltip content={isPlaying ? '暂停' : '播放'} shortcut="Space / K" side="top">
+                <button
+                  type="button"
+                  data-testid="charkle-player-play-toggle"
+                  aria-label={isPlaying ? '暂停' : '播放'}
+                  onClick={togglePlay}
+                  className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] hover:bg-white/15 inline-flex items-center justify-center text-white cursor-pointer"
+                >
+                  {isPlaying ? (
+                    <Pause16Filled className="w-4 h-4" />
+                  ) : (
+                    <Play16Filled className="w-4 h-4 translate-x-[0.5px]" />
+                  )}
+                </button>
+              </Tooltip>
 
               {/* Frame-by-frame step buttons for design/motion inspection */}
-              <button
-                type="button"
-                aria-label="上一帧"
-                title="上一帧 (,)"
-                onClick={() => stepFrame(-1)}
-                className="charkle-pressable hidden sm:inline-flex h-7 w-6 rounded-[var(--win-radius-control)] hover:bg-white/15 items-center justify-center text-white/80 hover:text-white cursor-pointer"
-              >
-                <Previous16Regular className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                aria-label="下一帧"
-                title="下一帧 (.)"
-                onClick={() => stepFrame(1)}
-                className="charkle-pressable hidden sm:inline-flex h-7 w-6 rounded-[var(--win-radius-control)] hover:bg-white/15 items-center justify-center text-white/80 hover:text-white cursor-pointer"
-              >
-                <Next16Regular className="w-3.5 h-3.5" />
-              </button>
+              <Tooltip content="上一帧" shortcut="," side="top">
+                <button
+                  type="button"
+                  aria-label="上一帧"
+                  onClick={() => stepFrame(-1)}
+                  className="charkle-pressable hidden sm:inline-flex h-7 w-6 rounded-[var(--win-radius-control)] hover:bg-white/15 items-center justify-center text-white/80 hover:text-white cursor-pointer"
+                >
+                  <Previous16Regular className="w-3.5 h-3.5" />
+                </button>
+              </Tooltip>
+              <Tooltip content="下一帧" shortcut="." side="top">
+                <button
+                  type="button"
+                  aria-label="下一帧"
+                  onClick={() => stepFrame(1)}
+                  className="charkle-pressable hidden sm:inline-flex h-7 w-6 rounded-[var(--win-radius-control)] hover:bg-white/15 items-center justify-center text-white/80 hover:text-white cursor-pointer"
+                >
+                  <Next16Regular className="w-3.5 h-3.5" />
+                </button>
+              </Tooltip>
 
               {/* Volume Mute + Compact Slider */}
               <div
@@ -1859,22 +1863,23 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
                 onMouseEnter={() => setVolumeHover(true)}
                 onMouseLeave={() => setVolumeHover(false)}
               >
-                <button
-                  type="button"
-                  data-testid="charkle-player-mute-toggle"
-                  aria-label={muted || volume === 0 ? '取消静音' : '静音'}
-                  title="静音 (M)"
-                  onClick={toggleMute}
-                  className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] hover:bg-white/15 inline-flex items-center justify-center text-white/90 hover:text-white cursor-pointer"
-                >
-                  {muted || volume === 0 ? (
-                    <SpeakerMute16Regular className="w-4 h-4" />
-                  ) : volume < 0.5 ? (
-                    <Speaker116Regular className="w-4 h-4" />
-                  ) : (
-                    <Speaker216Regular className="w-4 h-4" />
-                  )}
-                </button>
+                <Tooltip content={muted || volume === 0 ? '取消静音' : '静音'} shortcut="M" side="top">
+                  <button
+                    type="button"
+                    data-testid="charkle-player-mute-toggle"
+                    aria-label={muted || volume === 0 ? '取消静音' : '静音'}
+                    onClick={toggleMute}
+                    className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] hover:bg-white/15 inline-flex items-center justify-center text-white/90 hover:text-white cursor-pointer"
+                  >
+                    {muted || volume === 0 ? (
+                      <SpeakerMute16Regular className="w-4 h-4" />
+                    ) : volume < 0.5 ? (
+                      <Speaker116Regular className="w-4 h-4" />
+                    ) : (
+                      <Speaker216Regular className="w-4 h-4" />
+                    )}
+                  </button>
+                </Tooltip>
                 <div
                   className={[
                     'overflow-hidden flex items-center transition-[width,opacity] duration-[120ms]',
@@ -1909,79 +1914,90 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
             <div className="flex items-center gap-1 shrink-0">
               {/* Quality Pill / Selector */}
               {qualityTriggerLabel && (
-                <button
-                  type="button"
-                  data-testid="charkle-player-quality-btn"
-                  disabled={!hasInteractiveQualityMenu}
-                  title={hasInteractiveQualityMenu ? '切换视频清晰度' : `当前清晰度 ${qualityTriggerLabel}`}
-                  onClick={() => {
-                    if (!hasInteractiveQualityMenu) return;
-                    setSpeedMenuOpen(false);
-                    setQualityMenuOpen((v) => !v);
-                  }}
-                  className={[
-                    'charkle-pressable h-7 px-2 rounded-[var(--win-radius-control)] inline-flex items-center gap-1 text-[11.5px] font-semibold whitespace-nowrap transition-colors duration-[83ms]',
+                <Tooltip
+                  content={
                     hasInteractiveQualityMenu
-                      ? qualityMenuOpen
-                        ? 'bg-white/22 text-white cursor-pointer'
-                        : 'bg-white/10 hover:bg-white/18 text-white cursor-pointer'
-                      : 'bg-white/8 text-white/80 cursor-default',
-                  ].join(' ')}
+                      ? '切换视频清晰度'
+                      : `当前清晰度 ${qualityTriggerLabel}`
+                  }
+                  side="top"
                 >
-                  <span>{qualityTriggerLabel}</span>
-                  {lockedQualities.length > 0 && !account?.signedIn && (
-                    <LockClosed16Regular className="w-3 h-3 text-amber-300/90" />
-                  )}
-                </button>
+                  <button
+                    type="button"
+                    data-testid="charkle-player-quality-btn"
+                    disabled={!hasInteractiveQualityMenu}
+                    onClick={() => {
+                      if (!hasInteractiveQualityMenu) return;
+                      setSpeedMenuOpen(false);
+                      setQualityMenuOpen((v) => !v);
+                    }}
+                    className={[
+                      'charkle-pressable h-7 px-2 rounded-[var(--win-radius-control)] inline-flex items-center gap-1 text-[11.5px] font-semibold whitespace-nowrap transition-colors duration-[83ms]',
+                      hasInteractiveQualityMenu
+                        ? qualityMenuOpen
+                          ? 'bg-white/22 text-white cursor-pointer'
+                          : 'bg-white/10 hover:bg-white/18 text-white cursor-pointer'
+                        : 'bg-white/8 text-white/80 cursor-default',
+                    ].join(' ')}
+                  >
+                    <span>{qualityTriggerLabel}</span>
+                    {lockedQualities.length > 0 && !account?.signedIn && (
+                      <LockClosed16Regular className="w-3 h-3 text-amber-300/90" />
+                    )}
+                  </button>
+                </Tooltip>
               )}
 
               {/* Playback Speed Selector */}
-              <button
-                type="button"
-                data-testid="charkle-player-speed-btn"
-                title="播放倍速"
-                onClick={() => {
-                  setQualityMenuOpen(false);
-                  setSpeedMenuOpen((v) => !v);
-                }}
-                className={[
-                  'charkle-pressable h-7 px-2 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[11.5px] font-semibold charkle-mono transition-colors duration-[83ms] cursor-pointer',
-                  speedMenuOpen || playbackRate !== 1
-                    ? 'bg-white/18 text-white'
-                    : 'hover:bg-white/15 text-white/85 hover:text-white',
-                ].join(' ')}
-              >
-                {formatRateLabel(playbackRate)}
-              </button>
+              <Tooltip content="播放倍速" side="top">
+                <button
+                  type="button"
+                  data-testid="charkle-player-speed-btn"
+                  onClick={() => {
+                    setQualityMenuOpen(false);
+                    setSpeedMenuOpen((v) => !v);
+                  }}
+                  className={[
+                    'charkle-pressable h-7 px-2 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[11.5px] font-semibold charkle-mono transition-colors duration-[83ms] cursor-pointer',
+                    speedMenuOpen || playbackRate !== 1
+                      ? 'bg-white/18 text-white'
+                      : 'hover:bg-white/15 text-white/85 hover:text-white',
+                  ].join(' ')}
+                >
+                  {formatRateLabel(playbackRate)}
+                </button>
+              </Tooltip>
 
               {/* Picture-in-Picture */}
               {supportsPiP && (
-                <button
-                  type="button"
-                  aria-label="画中画"
-                  title="画中画"
-                  onClick={() => void togglePiP()}
-                  className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] hover:bg-white/15 inline-flex items-center justify-center text-white/85 hover:text-white cursor-pointer"
-                >
-                  <PictureInPictureEnter16Regular className="w-4 h-4" />
-                </button>
+                <Tooltip content="画中画" side="top">
+                  <button
+                    type="button"
+                    aria-label="画中画"
+                    onClick={() => void togglePiP()}
+                    className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] hover:bg-white/15 inline-flex items-center justify-center text-white/85 hover:text-white cursor-pointer"
+                  >
+                    <PictureInPictureEnter16Regular className="w-4 h-4" />
+                  </button>
+                </Tooltip>
               )}
 
               {/* Fullscreen */}
-              <button
-                type="button"
-                data-testid="charkle-player-fullscreen-btn"
-                aria-label={isFullscreen ? '退出全屏' : '全屏播放'}
-                title={isFullscreen ? '退出全屏 (F)' : '全屏播放 (F)'}
-                onClick={() => void toggleFullscreen()}
-                className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] hover:bg-white/15 inline-flex items-center justify-center text-white/90 hover:text-white cursor-pointer"
-              >
-                {isFullscreen ? (
-                  <FullScreenMinimize16Regular className="w-4 h-4" />
-                ) : (
-                  <FullScreenMaximize16Regular className="w-4 h-4" />
-                )}
-              </button>
+              <Tooltip content={isFullscreen ? '退出全屏' : '全屏播放'} shortcut="F" side="top">
+                <button
+                  type="button"
+                  data-testid="charkle-player-fullscreen-btn"
+                  aria-label={isFullscreen ? '退出全屏' : '全屏播放'}
+                  onClick={() => void toggleFullscreen()}
+                  className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] hover:bg-white/15 inline-flex items-center justify-center text-white/90 hover:text-white cursor-pointer"
+                >
+                  {isFullscreen ? (
+                    <FullScreenMinimize16Regular className="w-4 h-4" />
+                  ) : (
+                    <FullScreenMaximize16Regular className="w-4 h-4" />
+                  )}
+                </button>
+              </Tooltip>
             </div>
           </div>
         </div>

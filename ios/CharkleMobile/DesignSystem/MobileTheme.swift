@@ -881,6 +881,18 @@ enum MobileFormatters {
     static func relativeDate(_ date: Date) -> String {
         relativeDateFormatter.localizedString(for: date, relativeTo: Date())
     }
+
+    /// `m:ss` / `h:mm:ss`, matching the macOS inspector.
+    static func duration(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        let total = Int(seconds.rounded())
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let secs = total % 60
+        return hours > 0
+            ? String(format: "%d:%02d:%02d", hours, minutes, secs)
+            : String(format: "%d:%02d", minutes, secs)
+    }
 }
 
 /// Shared waterfall masonry geometry aligned 1:1 with desktop `MasonryLayoutEngine`.

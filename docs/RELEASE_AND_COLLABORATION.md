@@ -23,6 +23,9 @@ Charkle 采用 **「同版本号、共享 GitHub Release、各端非破坏性追
 
 ### iOS / iPadOS
 1. `ios/CharkleMobile.xcodeproj/project.pbxproj`（`CharkleMobile` 与 `CharkleShareExtension` 的 Debug / Release 四处 `MARKETING_VERSION` 与 `CURRENT_PROJECT_VERSION`）
+2. `ios/CharkleMobile/Info.plist` 与 `ios/CharkleShareExtension/Info.plist`（`CFBundleShortVersionString`、`CFBundleVersion`）
+3. `ios/CharkleMobile/Views/MobileSettingsView.swift`（关于区版本与 Build 号回退值）
+4. `ios/README.md` 标题版本、`docs/PLATFORM_MATRIX.md` 与 `docs/ARCHITECTURE.md` 的 iOS 基线
 
 ### Windows
 1. `windows/Cargo.toml`（`[workspace.package].version`）

@@ -6,9 +6,11 @@ import {
   ArrowSort16Regular,
   ChevronDown12Regular,
   Dismiss16Regular,
+  Grid16Regular,
   Star16Filled,
   Star16Regular,
   Subtract16Regular,
+  TextBulletList16Regular,
 } from '@fluentui/react-icons';
 import { useMotionValue, type MotionValue } from 'motion/react';
 import {
@@ -137,6 +139,8 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
   const destination = useCoordinatorStore((s) => s.destination);
   const layoutMode = useCoordinatorStore((s) => s.layoutMode);
   const setLayoutMode = useCoordinatorStore((s) => s.setLayoutMode);
+  const compactListColumns = useCoordinatorStore((s) => s.compactListColumns);
+  const setCompactListColumns = useCoordinatorStore((s) => s.setCompactListColumns);
   const cardScale = useCoordinatorStore((s) => s.cardScale);
   const setCardScale = useCoordinatorStore((s) => s.setCardScale);
   const customCardFrameCount = useCoordinatorStore(
@@ -260,37 +264,50 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
   const layoutModes: ReadonlyArray<{
     mode: GalleryLayoutMode;
     icon: string;
-    title: string;
+    tooltip: string;
+    shortcut: string;
     ariaLabel: string;
   }> = [
     {
       mode: 'verticalMasonry',
       icon: 'masonry-vertical',
-      title: '纵向瀑布流 (Ctrl+1)',
+      tooltip: '纵向瀑布流',
+      shortcut: 'Ctrl+1',
       ariaLabel: '纵向瀑布流',
     },
     {
       mode: 'horizontalJustified',
       icon: 'masonry-horizontal',
-      title: '横向等高瀑布流 (Ctrl+2)',
+      tooltip: '横向等高瀑布流',
+      shortcut: 'Ctrl+2',
       ariaLabel: '横向等高瀑布流',
     },
     {
       mode: 'galleryFilmstrip',
       icon: 'gallery-filmstrip',
-      title: '画廊视图（底部胶片挑图）(Ctrl+3)',
+      tooltip: '画廊视图',
+      shortcut: 'Ctrl+3',
       ariaLabel: '画廊视图',
     },
     {
       mode: 'ringGallery',
       icon: 'gallery-ring',
-      title: '环形画廊（3D 弧形浏览）(Ctrl+4)',
+      tooltip: '环形画廊',
+      shortcut: 'Ctrl+4',
       ariaLabel: '环形画廊',
+    },
+    {
+      mode: 'compactList',
+      icon: 'gallery-compact',
+      tooltip: '紧凑索引',
+      shortcut: 'Ctrl+5',
+      ariaLabel: '紧凑索引',
     },
   ];
 
   // Progressive responsive widths so 251px ultra-narrow -> 800px -> 2560px wide never overflows or clips
-  const supportsDensity = layoutMode !== 'galleryFilmstrip' && layoutMode !== 'ringGallery';
+  const supportsDensity =
+    layoutMode === 'verticalMasonry' || layoutMode === 'horizontalJustified';
   const activeLayoutMeta =
     layoutModes.find((item) => item.mode === layoutMode) ?? layoutModes[0];
   const showHeading = effectiveWidth <= 0 || effectiveWidth >= 420;
@@ -423,8 +440,8 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
               </div>
             )}
 
-            {/* 3. Consolidated "视图 ▾" Popover (4-Mode Layout Switcher + Card Density Slider) */}
-            <Tooltip content="切换布局模式与卡片密度" shortcut="Ctrl+1~4">
+            {/* 3. Consolidated "视图 ▾" Popover (5-Mode Layout Switcher + Density / Compact Columns) */}
+            <Tooltip content="切换布局模式与卡片密度" shortcut="Ctrl+1~5">
               <Button
                 ref={viewBtnRef}
                 variant="standard"
@@ -457,7 +474,7 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
         onOpenChange={setViewMenuOpen}
         anchorEl={viewBtnRef.current}
         placement="bottom-end"
-        className="w-[252px] p-3"
+        className="w-[272px] p-3"
       >
         <div className="flex flex-col gap-3">
           <div className="flex flex-col gap-1.5">
@@ -475,11 +492,13 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
               size="xs"
               ariaLabel="画廊布局模式"
               layoutId="win-gallery-layout-mode"
-              className="w-full grid grid-cols-4 h-8"
+              className="w-full grid grid-cols-5 h-8"
               options={layoutModes.map((item) => ({
                 value: item.mode,
                 label: '',
-                title: item.title,
+                tooltip: item.tooltip,
+                shortcut: item.shortcut,
+                ariaLabel: item.ariaLabel,
                 icon: (
                   <>
                     <CharkleIcon
@@ -494,6 +513,42 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
               }))}
             />
           </div>
+
+          {layoutMode === 'compactList' && (
+            <>
+              <div className="h-px bg-[var(--win-stroke-divider)]" />
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                    索引排布
+                  </span>
+                  <span className="text-[11px] text-[var(--text-tertiary)]">
+                    {compactListColumns === 1 ? '单列列表' : '双列卡片'}
+                  </span>
+                </div>
+                <SegmentedControl<'1' | '2'>
+                  value={String(compactListColumns) as '1' | '2'}
+                  onChange={(val) => setCompactListColumns(val === '1' ? 1 : 2)}
+                  size="xs"
+                  ariaLabel="紧凑索引排布列数"
+                  layoutId="win-view-popover-compact-cols"
+                  className="w-full grid grid-cols-2 h-8"
+                  options={[
+                    {
+                      value: '1',
+                      label: '单列列表',
+                      icon: <TextBulletList16Regular className="w-3.5 h-3.5" />,
+                    },
+                    {
+                      value: '2',
+                      label: '双列卡片',
+                      icon: <Grid16Regular className="w-3.5 h-3.5" />,
+                    },
+                  ]}
+                />
+              </div>
+            </>
+          )}
 
           {supportsDensity && (
             <>
@@ -545,18 +600,21 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
           )}
 
           <div className="h-px bg-[var(--win-stroke-divider)]" />
-          <button
-            type="button"
-            data-testid="view-reset-all-card-sizes"
-            disabled={customCardFrameCount === 0}
-            onClick={handleResetAllCustomCardSizes}
-            title={
+          <Tooltip
+            content={
               customCardFrameCount > 0
-                ? `将已自定义大小的 ${customCardFrameCount} 张卡片全部恢复为默认大小`
+                ? `将已自定义大小的 ${customCardFrameCount} 张卡片恢复为默认大小`
                 : '当前没有自定义大小的卡片'
             }
-            className="charkle-pressable w-full min-h-[32px] px-2 py-1.5 rounded-[var(--win-radius-control)] flex items-center justify-between gap-2 text-left text-[12.5px] leading-[18px] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+            side="left"
           >
+            <button
+              type="button"
+              data-testid="view-reset-all-card-sizes"
+              disabled={customCardFrameCount === 0}
+              onClick={handleResetAllCustomCardSizes}
+              className="charkle-pressable w-full min-h-[32px] px-2 py-1.5 rounded-[var(--win-radius-control)] flex items-center justify-between gap-2 text-left text-[12.5px] leading-[18px] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+            >
             <span className="inline-flex items-center gap-2 min-w-0">
               <ArrowReset20Regular className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
               <span className="truncate">恢复所有卡片自定义大小</span>
@@ -570,6 +628,7 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
               </span>
             )}
           </button>
+          </Tooltip>
         </div>
       </Popover>
 
@@ -668,63 +727,65 @@ export const TopFilterCapsule: React.FC<TopFilterCapsuleProps> = ({
                 {FILTER_PRESET_COLORS.map((hex) => {
                   const selected = criteria.selectedColorHex?.toUpperCase() === hex.toUpperCase();
                   return (
-                    <button
-                      key={hex}
-                      type="button"
-                      aria-label={`按颜色 ${hex} 筛选`}
-                      title={`按主色调筛选 ${hex}`}
-                      onClick={() =>
-                        void setCriteria(
-                          { selectedColorHex: selected ? null : hex },
-                          destination,
-                        )
-                      }
-                      className={[
-                        'charkle-pressable h-[18px] w-[18px] rounded-full border border-black/18 dark:border-white/20 cursor-pointer',
-                        selected ? 'ring-2 ring-offset-1 ring-[var(--accent)]' : '',
-                      ].join(' ')}
-                      style={{ backgroundColor: hex }}
-                    />
+                    <Tooltip key={hex} content={`按主色调筛选 ${hex}`} side="bottom">
+                      <button
+                        type="button"
+                        aria-label={`按颜色 ${hex} 筛选`}
+                        onClick={() =>
+                          void setCriteria(
+                            { selectedColorHex: selected ? null : hex },
+                            destination,
+                          )
+                        }
+                        className={[
+                          'charkle-pressable h-[18px] w-[18px] rounded-full border border-black/18 dark:border-white/20 cursor-pointer',
+                          selected ? 'ring-2 ring-offset-1 ring-[var(--accent)]' : '',
+                        ].join(' ')}
+                        style={{ backgroundColor: hex }}
+                      />
+                    </Tooltip>
                   );
                 })}
 
-                <label
-                  title="自定义颜色筛选"
-                  className="relative h-[19px] w-[19px] rounded-full overflow-hidden border border-[var(--border-strong)] cursor-pointer ml-0.5 inline-flex items-center justify-center"
-                  style={{
-                    background:
-                      'conic-gradient(#EF4444, #F59E0B, #10B981, #3B82F6, #EC4899, #EF4444)',
-                  }}
-                >
-                  <input
-                    type="color"
-                    aria-label="自定义筛选颜色"
-                    value={criteria.selectedColorHex ?? '#3D5A80'}
-                    onChange={(e) =>
-                      void setCriteria(
-                        { selectedColorHex: e.target.value.toUpperCase() },
-                        destination,
-                      )
-                    }
-                    className="opacity-0 absolute inset-0 cursor-pointer"
-                  />
-                </label>
+                <Tooltip content="自定义颜色筛选" side="bottom">
+                  <label
+                    className="relative h-[19px] w-[19px] rounded-full overflow-hidden border border-[var(--border-strong)] cursor-pointer ml-0.5 inline-flex items-center justify-center"
+                    style={{
+                      background:
+                        'conic-gradient(#EF4444, #F59E0B, #10B981, #3B82F6, #EC4899, #EF4444)',
+                    }}
+                  >
+                    <input
+                      type="color"
+                      aria-label="自定义筛选颜色"
+                      value={criteria.selectedColorHex ?? '#3D5A80'}
+                      onChange={(e) =>
+                        void setCriteria(
+                          { selectedColorHex: e.target.value.toUpperCase() },
+                          destination,
+                        )
+                      }
+                      className="opacity-0 absolute inset-0 cursor-pointer"
+                    />
+                  </label>
+                </Tooltip>
 
                 {criteria.selectedColorHex && (
                   <div className="flex items-center gap-1.5 ml-1">
                     <span className="text-[11px] text-[var(--text-secondary)]">精确</span>
-                    <CharkleSlider
-                      min={10}
-                      max={55}
-                      step={1}
-                      value={criteria.colorTolerance}
-                      onChange={(val) => void setCriteria({ colorTolerance: val }, destination)}
-                      ariaLabel="色彩匹配范围"
-                      title="调节颜色匹配范围：越靠左越接近所选颜色，越靠右包含更多相近色调"
-                      variant="standard"
-                      size="sm"
-                      className="w-[82px]"
-                    />
+                    <Tooltip content="色彩匹配容差" side="bottom">
+                      <CharkleSlider
+                        min={10}
+                        max={55}
+                        step={1}
+                        value={criteria.colorTolerance}
+                        onChange={(val) => void setCriteria({ colorTolerance: val }, destination)}
+                        ariaLabel="色彩匹配范围"
+                        variant="standard"
+                        size="sm"
+                        className="w-[82px]"
+                      />
+                    </Tooltip>
                     <span className="text-[11px] text-[var(--text-secondary)]">宽松</span>
                     <span className="px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] text-[10.5px] font-medium">
                       {toleranceLabel(criteria.colorTolerance)}

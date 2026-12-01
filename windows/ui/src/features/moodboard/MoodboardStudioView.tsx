@@ -55,8 +55,14 @@ import { getTransport } from '../../api/transport';
 import {
   Button,
   CharkleSlider,
+  ContextMenu,
+  MenuItem,
+  MenuLabel,
+  MenuSeparator,
+  MenuSub,
   Popover,
   SegmentedControl,
+  Tooltip,
   isSystemMotionReduced,
   useResolvedIsDark,
 } from '../../design-system';
@@ -2153,6 +2159,84 @@ export const MoodboardStudioView: React.FC = () => {
     setSwappingNodeId,
   ]);
 
+  const orderedRenderNodes = useMemo(
+    () =>
+      [...safeNodes].sort((a, b) => {
+        const ag = 'groupFrame' in a.kind ? 0 : 1;
+        const bg = 'groupFrame' in b.kind ? 0 : 1;
+        if (ag !== bg) return ag - bg;
+        if (a.zIndex !== b.zIndex) return a.zIndex - b.zIndex;
+        return a.editorialOrder - b.editorialOrder;
+      }),
+    [safeNodes],
+  );
+
+  const editorialOrderIndexMap = useMemo(
+    () => new Map<string, number>((editorialSolved?.orderedNodeIds ?? []).map((id, idx) => [id, idx])),
+    [editorialSolved],
+  );
+
+  // Freeform world camera CSS transform & architectural dot grid math
+  const worldTx = stageSize.width * 0.5 - camera.center.x * camera.zoom;
+  const worldTy = stageSize.height * 0.5 - camera.center.y * camera.zoom;
+
+  const dotGridStyle = useMemo<React.CSSProperties>(() => {
+    const z = camera.zoom;
+    let worldStep = 28;
+    while (worldStep * z < 16) worldStep *= 2;
+    while (worldStep * z > 56) worldStep *= 0.5;
+    const step = Math.max(16, Math.min(64, Math.round(worldStep * z * 2) / 2));
+    const dotRadius = Math.max(0.8, Math.min(1.5, z));
+    const alpha = z < 0.35 ? 0.055 : 0.11;
+    const dotColor = isDark ? `rgba(255,255,255,${alpha})` : `rgba(0,0,0,${alpha})`;
+    const phaseX = positiveMod(worldTx, step);
+    const phaseY = positiveMod(worldTy, step);
+    return {
+      backgroundImage: `radial-gradient(circle, ${dotColor} ${dotRadius}px, transparent ${dotRadius + 0.35}px)`,
+      backgroundSize: `${step}px ${step}px`,
+      backgroundPosition: `${phaseX - step * 0.5}px ${phaseY - step * 0.5}px`,
+    };
+  }, [camera.zoom, isDark, worldTx, worldTy]);
+
+  const visibleConnectors = useMemo(
+    () =>
+      safeConnectors.filter((c) => !liveEraser || !liveEraser.connectorIds.has(c.id)),
+    [safeConnectors, liveEraser],
+  );
+
+  const visibleInkStrokes = useMemo(
+    () =>
+      safeInkStrokes.filter((s) => !liveEraser || !liveEraser.strokeIds.has(s.id)),
+    [safeInkStrokes, liveEraser],
+  );
+
+  const screenHandleNodes = useMemo(() => {
+    if (
+      isEditorial ||
+      tool === 'ink' ||
+      tool === 'eraser' ||
+      tool === 'hand' ||
+      spacePressed ||
+      livePan ||
+      cameraAnimated
+    ) {
+      return [];
+    }
+    if (tool === 'connector') return orderedRenderNodes;
+    if (selectedNodeIds.length === 0 && !hoveredNodeId) return [];
+    const selSet = new Set(selectedNodeIds);
+    return orderedRenderNodes.filter((n) => selSet.has(n.id) || n.id === hoveredNodeId);
+  }, [
+    isEditorial,
+    tool,
+    spacePressed,
+    livePan,
+    cameraAnimated,
+    orderedRenderNodes,
+    selectedNodeIds,
+    hoveredNodeId,
+  ]);
+
   if (!activeBoard) return null;
 
   const currentExportOptions = (overrideFormat?: BoardImageFormat): MoodboardExportOptions => ({
@@ -2422,86 +2506,8 @@ export const MoodboardStudioView: React.FC = () => {
       ? pointerTarget.orderIndex
       : null;
 
-  const orderedRenderNodes = useMemo(
-    () =>
-      [...safeNodes].sort((a, b) => {
-        const ag = 'groupFrame' in a.kind ? 0 : 1;
-        const bg = 'groupFrame' in b.kind ? 0 : 1;
-        if (ag !== bg) return ag - bg;
-        if (a.zIndex !== b.zIndex) return a.zIndex - b.zIndex;
-        return a.editorialOrder - b.editorialOrder;
-      }),
-    [safeNodes],
-  );
-
-  const editorialOrderIndexMap = useMemo(
-    () => new Map<string, number>((editorialSolved?.orderedNodeIds ?? []).map((id, idx) => [id, idx])),
-    [editorialSolved],
-  );
-
-  // Freeform world camera CSS transform & architectural dot grid math
-  const worldTx = stageSize.width * 0.5 - camera.center.x * camera.zoom;
-  const worldTy = stageSize.height * 0.5 - camera.center.y * camera.zoom;
-
-  const dotGridStyle = useMemo<React.CSSProperties>(() => {
-    const z = camera.zoom;
-    let worldStep = 28;
-    while (worldStep * z < 16) worldStep *= 2;
-    while (worldStep * z > 56) worldStep *= 0.5;
-    const step = Math.max(16, Math.min(64, Math.round(worldStep * z * 2) / 2));
-    const dotRadius = Math.max(0.8, Math.min(1.5, z));
-    const alpha = z < 0.35 ? 0.055 : 0.11;
-    const dotColor = isDark ? `rgba(255,255,255,${alpha})` : `rgba(0,0,0,${alpha})`;
-    const phaseX = positiveMod(worldTx, step);
-    const phaseY = positiveMod(worldTy, step);
-    return {
-      backgroundImage: `radial-gradient(circle, ${dotColor} ${dotRadius}px, transparent ${dotRadius + 0.35}px)`,
-      backgroundSize: `${step}px ${step}px`,
-      backgroundPosition: `${phaseX - step * 0.5}px ${phaseY - step * 0.5}px`,
-    };
-  }, [camera.zoom, isDark, worldTx, worldTy]);
-
   const allowNodeHitTesting =
     isEditorial || (tool !== 'ink' && tool !== 'eraser' && tool !== 'hand' && !spacePressed);
-
-  const visibleConnectors = useMemo(
-    () =>
-      safeConnectors.filter((c) => !liveEraser || !liveEraser.connectorIds.has(c.id)),
-    [safeConnectors, liveEraser],
-  );
-
-  const visibleInkStrokes = useMemo(
-    () =>
-      safeInkStrokes.filter((s) => !liveEraser || !liveEraser.strokeIds.has(s.id)),
-    [safeInkStrokes, liveEraser],
-  );
-
-  const screenHandleNodes = useMemo(() => {
-    if (
-      isEditorial ||
-      tool === 'ink' ||
-      tool === 'eraser' ||
-      tool === 'hand' ||
-      spacePressed ||
-      livePan ||
-      cameraAnimated
-    ) {
-      return [];
-    }
-    if (tool === 'connector') return orderedRenderNodes;
-    if (selectedNodeIds.length === 0 && !hoveredNodeId) return [];
-    const selSet = new Set(selectedNodeIds);
-    return orderedRenderNodes.filter((n) => selSet.has(n.id) || n.id === hoveredNodeId);
-  }, [
-    isEditorial,
-    tool,
-    spacePressed,
-    livePan,
-    cameraAnimated,
-    orderedRenderNodes,
-    selectedNodeIds,
-    hoveredNodeId,
-  ]);
 
   const startResizeHandle = (
     e: React.PointerEvent,
@@ -2603,17 +2609,18 @@ export const MoodboardStudioView: React.FC = () => {
       {/* Top Studio Header Bar */}
       <header className="charkle-mica-chrome shrink-0 h-[48px] px-3.5 border-b border-[var(--win-stroke-divider)] flex items-center justify-between gap-2 select-none overflow-hidden">
         <div className="flex items-center gap-1.5 min-w-0 flex-1">
-          <Button
-            variant="subtle"
-            size="xs"
-            aria-label="返回情绪板列表"
-            title="返回情绪板列表"
-            className="shrink-0 whitespace-nowrap"
-            onClick={() => setDestination({ type: 'moodboardsHome' })}
-          >
-            <ArrowLeft16Regular className="w-3.5 h-3.5" />
-            {!dockLayout.compactHeader && <span>情绪板</span>}
-          </Button>
+          <Tooltip content="返回情绪板列表" side="bottom">
+            <Button
+              variant="subtle"
+              size="xs"
+              aria-label="返回情绪板列表"
+              className="shrink-0 whitespace-nowrap"
+              onClick={() => setDestination({ type: 'moodboardsHome' })}
+            >
+              <ArrowLeft16Regular className="w-3.5 h-3.5" />
+              {!dockLayout.compactHeader && <span>情绪板</span>}
+            </Button>
+          </Tooltip>
           <input
             type="text"
             value={titleDraft}
@@ -2662,65 +2669,70 @@ export const MoodboardStudioView: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
-          <Button
-            variant="subtle"
-            size="icon"
-            disabled={historyPast.length === 0}
-            onClick={undo}
-            aria-label="撤销"
-            title="撤销 (Ctrl+Z)"
-            className="shrink-0"
-          >
-            <ArrowUndo16Regular className="w-3.5 h-3.5" />
-          </Button>
-          <Button
-            variant="subtle"
-            size="icon"
-            disabled={historyFuture.length === 0}
-            onClick={redo}
-            aria-label="重做"
-            title="重做 (Ctrl+Shift+Z)"
-            className="shrink-0"
-          >
-            <ArrowRedo16Regular className="w-3.5 h-3.5" />
-          </Button>
+          <Tooltip content="撤销" shortcut="Ctrl+Z" side="bottom">
+            <Button
+              variant="subtle"
+              size="icon"
+              disabled={historyPast.length === 0}
+              onClick={undo}
+              aria-label="撤销"
+              className="shrink-0"
+            >
+              <ArrowUndo16Regular className="w-3.5 h-3.5" />
+            </Button>
+          </Tooltip>
+          <Tooltip content="重做" shortcut="Ctrl+Shift+Z" side="bottom">
+            <Button
+              variant="subtle"
+              size="icon"
+              disabled={historyFuture.length === 0}
+              onClick={redo}
+              aria-label="重做"
+              className="shrink-0"
+            >
+              <ArrowRedo16Regular className="w-3.5 h-3.5" />
+            </Button>
+          </Tooltip>
 
-          <Button
-            variant="standard"
-            size="xs"
-            aria-label="智能策展"
-            onClick={() => setGenOpen(true)}
-            title="打开 AI 情绪板策展工作台"
-            className="shrink-0 whitespace-nowrap"
-          >
-            <Sparkle16Regular className="w-3.5 h-3.5" />
-            {!dockLayout.compactHeader && <span>智能策展</span>}
-          </Button>
+          <Tooltip content="打开 AI 情绪板策展工作台" side="bottom">
+            <Button
+              variant="standard"
+              size="xs"
+              aria-label="智能策展"
+              onClick={() => setGenOpen(true)}
+              className="shrink-0 whitespace-nowrap"
+            >
+              <Sparkle16Regular className="w-3.5 h-3.5" />
+              {!dockLayout.compactHeader && <span>智能策展</span>}
+            </Button>
+          </Tooltip>
 
-          <Button
-            ref={exportBtnRef}
-            variant="accent"
-            size="xs"
-            aria-label="导出"
-            title="导出情绪板"
-            onClick={() => setExportOpen((v) => !v)}
-            className="shrink-0 whitespace-nowrap"
-          >
-            <ArrowDownload16Regular className="w-3.5 h-3.5" />
-            {dockLayout.showExportLabel && <span>导出</span>}
-          </Button>
+          <Tooltip content="导出情绪板" side="bottom">
+            <Button
+              ref={exportBtnRef}
+              variant="accent"
+              size="xs"
+              aria-label="导出"
+              onClick={() => setExportOpen((v) => !v)}
+              className="shrink-0 whitespace-nowrap"
+            >
+              <ArrowDownload16Regular className="w-3.5 h-3.5" />
+              {dockLayout.showExportLabel && <span>导出</span>}
+            </Button>
+          </Tooltip>
 
-          <Button
-            variant="subtle"
-            size="icon"
-            active={inspectorOpen}
-            onClick={toggleInspector}
-            aria-label="切换右侧检查器"
-            title="显示 / 隐藏右侧检查器 (Ctrl+I)"
-            className="shrink-0"
-          >
-            <PanelRight16Regular className="w-4 h-4" />
-          </Button>
+          <Tooltip content="显示 / 隐藏右侧检查器" shortcut="Ctrl+I" side="bottom">
+            <Button
+              variant="subtle"
+              size="icon"
+              active={inspectorOpen}
+              onClick={toggleInspector}
+              aria-label="切换右侧检查器"
+              className="shrink-0"
+            >
+              <PanelRight16Regular className="w-4 h-4" />
+            </Button>
+          </Tooltip>
         </div>
       </header>
 
@@ -3139,20 +3151,22 @@ export const MoodboardStudioView: React.FC = () => {
                               className="bg-transparent text-[12px] font-semibold outline-none flex-1 min-w-0"
                             />
                           ) : (
-                            <span
-                              onDoubleClick={(e) => {
-                                if (node.isLocked) return;
-                                e.stopPropagation();
-                                setSelectedNodeIds([node.id]);
-                                setEditingNoteId(null);
-                                setEditingGroupId(node.id);
-                              }}
-                              style={{ color: theme.accent }}
-                              className="text-[12px] font-semibold truncate flex-1 min-w-0 select-none"
-                              title="双击重命名分组"
-                            >
-                              {gData.title || '分组名称'}
-                            </span>
+                            <Tooltip content="双击重命名分组" side="top">
+                              <span
+                                data-testid="group-frame-title"
+                                onDoubleClick={(e) => {
+                                  if (node.isLocked) return;
+                                  e.stopPropagation();
+                                  setSelectedNodeIds([node.id]);
+                                  setEditingNoteId(null);
+                                  setEditingGroupId(node.id);
+                                }}
+                                style={{ color: theme.accent }}
+                                className="text-[12px] font-semibold truncate flex-1 min-w-0 select-none"
+                              >
+                                {gData.title || '分组名称'}
+                              </span>
+                            </Tooltip>
                           )}
                           <div
                             className={[
@@ -3161,44 +3175,46 @@ export const MoodboardStudioView: React.FC = () => {
                             ].join(' ')}
                           >
                             {enclosedCount > 0 && (
-                              <button
-                                type="button"
-                                onMouseDown={(e) => e.stopPropagation()}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  reflowGroupFrameNow(node.id);
-                                }}
-                                style={{ color: theme.accent }}
-                                className="charkle-pressable px-1.5 py-0.5 rounded-full bg-current/12 text-[10px] font-semibold cursor-pointer"
-                                title="按当前框尺寸实时缩放并重排框内所有素材"
-                              >
-                                自适应排布
-                              </button>
-                            )}
-                            <div className="flex items-center gap-1">
-                              {(Object.keys(GROUP_TINT_PALETTE) as GroupTint[]).map((tKey) => (
+                              <Tooltip content="按当前框尺寸实时缩放并重排框内所有素材" side="top">
                                 <button
-                                  key={tKey}
                                   type="button"
-                                  title={GROUP_TINT_PALETTE[tKey].label}
                                   onMouseDown={(e) => e.stopPropagation()}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    mutateActiveBoard((doc) => ({
-                                      ...doc,
-                                      nodes: doc.nodes.map((n) =>
-                                        n.id === node.id && 'groupFrame' in n.kind
-                                          ? { ...n, kind: { groupFrame: { ...n.kind.groupFrame, tint: tKey } } }
-                                          : n,
-                                      ),
-                                    }));
+                                    reflowGroupFrameNow(node.id);
                                   }}
-                                  style={{ backgroundColor: GROUP_TINT_PALETTE[tKey].accent }}
-                                  className={[
-                                    'h-2.5 w-2.5 rounded-full cursor-pointer',
-                                    gData.tint === tKey ? 'ring-1 ring-white' : '',
-                                  ].join(' ')}
-                                />
+                                  style={{ color: theme.accent }}
+                                  className="charkle-pressable px-1.5 py-0.5 rounded-full bg-current/12 text-[10px] font-semibold cursor-pointer"
+                                >
+                                  自适应排布
+                                </button>
+                              </Tooltip>
+                            )}
+                            <div className="flex items-center gap-1">
+                              {(Object.keys(GROUP_TINT_PALETTE) as GroupTint[]).map((tKey) => (
+                                <Tooltip key={tKey} content={GROUP_TINT_PALETTE[tKey].label} side="top">
+                                  <button
+                                    type="button"
+                                    aria-label={GROUP_TINT_PALETTE[tKey].label}
+                                    onMouseDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      mutateActiveBoard((doc) => ({
+                                        ...doc,
+                                        nodes: doc.nodes.map((n) =>
+                                          n.id === node.id && 'groupFrame' in n.kind
+                                            ? { ...n, kind: { groupFrame: { ...n.kind.groupFrame, tint: tKey } } }
+                                            : n,
+                                        ),
+                                      }));
+                                    }}
+                                    style={{ backgroundColor: GROUP_TINT_PALETTE[tKey].accent }}
+                                    className={[
+                                      'h-2.5 w-2.5 rounded-full cursor-pointer',
+                                      gData.tint === tKey ? 'ring-1 ring-white' : '',
+                                    ].join(' ')}
+                                  />
+                                </Tooltip>
                               ))}
                             </div>
                           </div>
@@ -3281,65 +3297,67 @@ export const MoodboardStudioView: React.FC = () => {
                         >
                           <div className="flex items-center justify-between gap-1">
                             {!isMissingAsset && (refKind.weight >= 2 || isEditorial) && (
+                              <Tooltip content="切换 2× 跨列主图权重" side="top">
+                                <button
+                                  type="button"
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    mutateActiveBoard((doc) => ({
+                                      ...doc,
+                                      nodes: doc.nodes.map((n) =>
+                                        n.id === node.id && 'assetRef' in n.kind
+                                          ? {
+                                              ...n,
+                                              kind: {
+                                                assetRef: {
+                                                  ...n.kind.assetRef,
+                                                  weight: n.kind.assetRef.weight >= 2 ? 1 : 2,
+                                                },
+                                              },
+                                            }
+                                          : n,
+                                      ),
+                                    }));
+                                  }}
+                                  className={[
+                                    'pointer-events-auto charkle-pressable px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer',
+                                    refKind.weight >= 2
+                                      ? 'bg-[var(--accent)] text-[var(--accent-text)]'
+                                      : 'bg-black/60 text-white',
+                                  ].join(' ')}
+                                >
+                                  {refKind.weight >= 2 ? (
+                                    <Star16Filled className="w-2.5 h-2.5" />
+                                  ) : (
+                                    <Star16Regular className="w-2.5 h-2.5" />
+                                  )}
+                                  <span>{refKind.weight >= 2 ? '主图 2×' : '设为主图'}</span>
+                                </button>
+                              </Tooltip>
+                            )}
+                            <span className="flex-1" />
+                            <Tooltip content="打开右侧候选池原地替换这张图" side="top">
                               <button
                                 type="button"
                                 onMouseDown={(e) => e.stopPropagation()}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  mutateActiveBoard((doc) => ({
-                                    ...doc,
-                                    nodes: doc.nodes.map((n) =>
-                                      n.id === node.id && 'assetRef' in n.kind
-                                        ? {
-                                            ...n,
-                                            kind: {
-                                              assetRef: {
-                                                ...n.kind.assetRef,
-                                                weight: n.kind.assetRef.weight >= 2 ? 1 : 2,
-                                              },
-                                            },
-                                          }
-                                        : n,
-                                    ),
-                                  }));
+                                  const next = swappingNodeId === node.id ? null : node.id;
+                                  setSwappingNodeId(next);
+                                  if (next) setInspectorOpen(true);
                                 }}
                                 className={[
                                   'pointer-events-auto charkle-pressable px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer',
-                                  refKind.weight >= 2
+                                  isSwapTarget
                                     ? 'bg-[var(--accent)] text-[var(--accent-text)]'
                                     : 'bg-black/60 text-white',
                                 ].join(' ')}
-                                title="切换 2× 跨列主图权重"
                               >
-                                {refKind.weight >= 2 ? (
-                                  <Star16Filled className="w-2.5 h-2.5" />
-                                ) : (
-                                  <Star16Regular className="w-2.5 h-2.5" />
-                                )}
-                                <span>{refKind.weight >= 2 ? '主图 2×' : '设为主图'}</span>
+                                <ArrowSwap16Regular className="w-2.5 h-2.5" />
+                                <span>换一张</span>
                               </button>
-                            )}
-                            <span className="flex-1" />
-                            <button
-                              type="button"
-                              onMouseDown={(e) => e.stopPropagation()}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                const next = swappingNodeId === node.id ? null : node.id;
-                                setSwappingNodeId(next);
-                                if (next) setInspectorOpen(true);
-                              }}
-                              className={[
-                                'pointer-events-auto charkle-pressable px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer',
-                                isSwapTarget
-                                  ? 'bg-[var(--accent)] text-[var(--accent-text)]'
-                                  : 'bg-black/60 text-white',
-                              ].join(' ')}
-                              title="打开右侧候选池原地替换这张图"
-                            >
-                              <ArrowSwap16Regular className="w-2.5 h-2.5" />
-                              <span>换一张</span>
-                            </button>
+                            </Tooltip>
                           </div>
 
                           <div className="flex items-center justify-between gap-1">
@@ -3350,25 +3368,26 @@ export const MoodboardStudioView: React.FC = () => {
                                 </span>
                               )}
                               {hasCrop && (
-                                <button
-                                  type="button"
-                                  onMouseDown={(e) => e.stopPropagation()}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    mutateActiveBoard((doc) => ({
-                                      ...doc,
-                                      nodes: doc.nodes.map((n) =>
-                                        n.id === node.id && 'assetRef' in n.kind
-                                          ? { ...n, kind: { assetRef: { ...n.kind.assetRef, crop: null } } }
-                                          : n,
-                                      ),
-                                    }));
-                                  }}
-                                  className="pointer-events-auto charkle-pressable px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-black/60 text-white text-[9.5px] font-semibold cursor-pointer"
-                                  title="点击还原完整画面"
-                                >
-                                  局部取景 · 还原
-                                </button>
+                                <Tooltip content="点击还原完整画面" side="top">
+                                  <button
+                                    type="button"
+                                    onMouseDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      mutateActiveBoard((doc) => ({
+                                        ...doc,
+                                        nodes: doc.nodes.map((n) =>
+                                          n.id === node.id && 'assetRef' in n.kind
+                                            ? { ...n, kind: { assetRef: { ...n.kind.assetRef, crop: null } } }
+                                            : n,
+                                        ),
+                                      }));
+                                    }}
+                                    className="pointer-events-auto charkle-pressable px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-black/60 text-white text-[9.5px] font-semibold cursor-pointer"
+                                  >
+                                    局部取景 · 还原
+                                  </button>
+                                </Tooltip>
                               )}
                               {isPlainWebBookmarkAsset(asset) && asset.sourceDomain && !hasCrop && (
                                 <span className="px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-black/55 text-white text-[9.5px] font-medium truncate max-w-[140px]">
@@ -3378,26 +3397,28 @@ export const MoodboardStudioView: React.FC = () => {
                             </div>
 
                             {!isMissingAsset && (
-                              <button
-                                type="button"
-                                onMouseDown={(e) => e.stopPropagation()}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  openBoardAsset(refKind.assetID, null);
-                                }}
-                                className="pointer-events-auto charkle-pressable h-5.5 w-5.5 rounded-[var(--win-radius-control)] bg-black/55 text-white inline-flex items-center justify-center cursor-pointer"
-                                title={
-                                  isPlainWebBookmarkAsset(asset)
-                                    ? '在默认浏览器中打开 (Space)'
-                                    : '快速预览 (Space)'
-                                }
+                              <Tooltip
+                                content={isPlainWebBookmarkAsset(asset) ? '在默认浏览器中打开' : '快速预览'}
+                                shortcut="Space"
+                                side="top"
                               >
-                                {isPlainWebBookmarkAsset(asset) ? (
-                                  <Open16Regular className="w-3 h-3" />
-                                ) : (
-                                  <Eye16Regular className="w-3 h-3" />
-                                )}
-                              </button>
+                                <button
+                                  type="button"
+                                  aria-label={isPlainWebBookmarkAsset(asset) ? '在默认浏览器中打开' : '快速预览'}
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openBoardAsset(refKind.assetID, null);
+                                  }}
+                                  className="pointer-events-auto charkle-pressable h-5.5 w-5.5 rounded-[var(--win-radius-control)] bg-black/55 text-white inline-flex items-center justify-center cursor-pointer"
+                                >
+                                  {isPlainWebBookmarkAsset(asset) ? (
+                                    <Open16Regular className="w-3 h-3" />
+                                  ) : (
+                                    <Eye16Regular className="w-3 h-3" />
+                                  )}
+                                </button>
+                              </Tooltip>
                             )}
                           </div>
                         </div>
@@ -3493,28 +3514,29 @@ export const MoodboardStudioView: React.FC = () => {
                             ].join(' ')}
                           >
                             {(Object.keys(NOTE_STYLE_PALETTE) as NoteStyle[]).map((sKey) => (
-                              <button
-                                key={sKey}
-                                type="button"
-                                title={NOTE_STYLE_PALETTE[sKey].label}
-                                onMouseDown={(e) => e.stopPropagation()}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  mutateActiveBoard((doc) => ({
-                                    ...doc,
-                                    nodes: doc.nodes.map((n) =>
-                                      n.id === node.id && 'note' in n.kind
-                                        ? { ...n, kind: { note: { ...n.kind.note, style: sKey } } }
-                                        : n,
-                                    ),
-                                  }));
-                                }}
-                                style={{ backgroundColor: NOTE_STYLE_PALETTE[sKey].bg }}
-                                className={[
-                                  'h-2.5 w-2.5 rounded-full border border-black/25 cursor-pointer',
-                                  noteData.style === sKey ? 'ring-1.5 ring-[var(--accent)]' : '',
-                                ].join(' ')}
-                              />
+                              <Tooltip key={sKey} content={NOTE_STYLE_PALETTE[sKey].label} side="top">
+                                <button
+                                  type="button"
+                                  aria-label={NOTE_STYLE_PALETTE[sKey].label}
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    mutateActiveBoard((doc) => ({
+                                      ...doc,
+                                      nodes: doc.nodes.map((n) =>
+                                        n.id === node.id && 'note' in n.kind
+                                          ? { ...n, kind: { note: { ...n.kind.note, style: sKey } } }
+                                          : n,
+                                      ),
+                                    }));
+                                  }}
+                                  style={{ backgroundColor: NOTE_STYLE_PALETTE[sKey].bg }}
+                                  className={[
+                                    'h-2.5 w-2.5 rounded-full border border-black/25 cursor-pointer',
+                                    noteData.style === sKey ? 'ring-1.5 ring-[var(--accent)]' : '',
+                                  ].join(' ')}
+                                />
+                              </Tooltip>
                             ))}
                           </div>
                         </div>
@@ -3584,34 +3606,38 @@ export const MoodboardStudioView: React.FC = () => {
                           const hex = sw.hex.toUpperCase();
                           const light = isLightHex(hex);
                           return (
-                            <div
+                            <Tooltip
                               key={hex}
-                              role="button"
-                              tabIndex={-1}
-                              data-swatch-hex={hex}
-                              onClick={() => {
-                                if (
-                                  tool !== 'select' ||
-                                  Date.now() - lastNodeDragEndedAtRef.current <= 220 ||
-                                  wasRecentPointerDrag()
-                                ) {
-                                  return;
-                                }
-                                handleCopyColorHex(hex);
-                              }}
-                              style={{ backgroundColor: hex }}
-                              className="flex-1 flex items-end justify-start p-2 cursor-pointer select-none"
-                              title={`单击复制 ${hex}，拖拽可移动色卡条，右键更多操作`}
+                              content={`单击复制 ${hex}，拖拽可移动色卡条，右键更多操作`}
+                              side="top"
                             >
-                              <span
-                                style={{
-                                  color: light ? 'rgba(0,0,0,0.76)' : 'rgba(255,255,255,0.88)',
+                              <div
+                                role="button"
+                                tabIndex={-1}
+                                data-swatch-hex={hex}
+                                onClick={() => {
+                                  if (
+                                    tool !== 'select' ||
+                                    Date.now() - lastNodeDragEndedAtRef.current <= 220 ||
+                                    wasRecentPointerDrag()
+                                  ) {
+                                    return;
+                                  }
+                                  handleCopyColorHex(hex);
                                 }}
-                                className="text-[10px] font-semibold charkle-mono select-none"
+                                style={{ backgroundColor: hex }}
+                                className="flex-1 flex items-end justify-start p-2 cursor-pointer select-none"
                               >
-                                {hex}
-                              </span>
-                            </div>
+                                <span
+                                  style={{
+                                    color: light ? 'rgba(0,0,0,0.76)' : 'rgba(255,255,255,0.88)',
+                                  }}
+                                  className="text-[10px] font-semibold charkle-mono select-none"
+                                >
+                                  {hex}
+                                </span>
+                              </div>
+                            </Tooltip>
                           );
                         })}
                       </div>
@@ -3799,23 +3825,23 @@ export const MoodboardStudioView: React.FC = () => {
                   >
                     {/* Connector Edge Ports (shown on hover, selection, or connector tool) */}
                     {ports.map((port) => (
-                      <div
-                        key={port.anchor}
-                        role="button"
-                        aria-label={`连线端口 ${port.anchor}`}
-                        title="拖拽连线至其他卡片"
-                        onPointerDown={(e) => startPortDrag(e, node, port.anchor, port.worldPt)}
-                        style={{
-                          position: 'absolute',
-                          left: port.offsetX - 9,
-                          top: port.offsetY - 9,
-                          width: 18,
-                          height: 18,
-                        }}
-                        className="pointer-events-auto flex items-center justify-center cursor-crosshair"
-                      >
-                        <span className="h-2.5 w-2.5 rounded-full bg-[var(--accent)] border-[1.5px] border-white shadow-xs" />
-                      </div>
+                      <Tooltip key={port.anchor} content="拖拽连线至其他卡片" side="top">
+                        <div
+                          role="button"
+                          aria-label={`连线端口 ${port.anchor}`}
+                          onPointerDown={(e) => startPortDrag(e, node, port.anchor, port.worldPt)}
+                          style={{
+                            position: 'absolute',
+                            left: port.offsetX - 9,
+                            top: port.offsetY - 9,
+                            width: 18,
+                            height: 18,
+                          }}
+                          className="pointer-events-auto flex items-center justify-center cursor-crosshair"
+                        >
+                          <span className="h-2.5 w-2.5 rounded-full bg-[var(--accent)] border-[1.5px] border-white shadow-xs" />
+                        </div>
+                      </Tooltip>
                     ))}
 
                     {/* 4-Corner Resize Handles + GroupFrame Side-Edge Pills + Rotation Handle */}
@@ -3826,28 +3852,32 @@ export const MoodboardStudioView: React.FC = () => {
                           ([-1, 1] as const).map((side) => {
                             const isActiveEdge = isResizingThis && liveResize?.sideEdge === side;
                             return (
-                              <div
+                              <Tooltip
                                 key={side}
-                                role="presentation"
-                                data-testid={`group-side-handle-${side < 0 ? 'left' : 'right'}`}
-                                title="左右拖拽实时缩放并自动重排框内素材"
-                                onPointerDown={(e) => startResizeHandle(e, node, null, side)}
-                                style={{
-                                  position: 'absolute',
-                                  left: side * screenW * 0.5 - 12,
-                                  top: -26,
-                                  width: 24,
-                                  height: 52,
-                                }}
-                                className="pointer-events-auto flex items-center justify-center cursor-ew-resize"
+                                content="左右拖拽实时缩放并自动重排框内素材"
+                                side="top"
                               >
-                                <span
-                                  className={[
-                                    'w-[5px] h-[34px] rounded-full border-[1.5px] border-[var(--accent)] shadow-sm',
-                                    isActiveEdge ? 'bg-[var(--accent)]' : 'bg-white',
-                                  ].join(' ')}
-                                />
-                              </div>
+                                <div
+                                  role="presentation"
+                                  data-testid={`group-side-handle-${side < 0 ? 'left' : 'right'}`}
+                                  onPointerDown={(e) => startResizeHandle(e, node, null, side)}
+                                  style={{
+                                    position: 'absolute',
+                                    left: side * screenW * 0.5 - 12,
+                                    top: -26,
+                                    width: 24,
+                                    height: 52,
+                                  }}
+                                  className="pointer-events-auto flex items-center justify-center cursor-ew-resize"
+                                >
+                                  <span
+                                    className={[
+                                      'w-[5px] h-[34px] rounded-full border-[1.5px] border-[var(--accent)] shadow-sm',
+                                      isActiveEdge ? 'bg-[var(--accent)]' : 'bg-white',
+                                    ].join(' ')}
+                                  />
+                                </div>
+                              </Tooltip>
                             );
                           })}
 
@@ -3858,44 +3888,48 @@ export const MoodboardStudioView: React.FC = () => {
                             liveResize?.sideEdge === 0 &&
                             liveResize?.corner === corner.id;
                           return (
-                            <div
+                            <Tooltip
                               key={corner.id}
-                              role="presentation"
-                              data-testid={`resize-handle-${corner.id}`}
-                              title={
+                              content={
                                 'assetRef' in node.kind
                                   ? '拖拽调整尺寸（按住 Shift 自由拉伸）'
                                   : '拖拽自由调整尺寸（按住 Shift 锁定比例）'
                               }
-                              onPointerDown={(e) => startResizeHandle(e, node, corner.id, 0)}
-                              style={{
-                                position: 'absolute',
-                                left: corner.signX * screenW * 0.5 - 12,
-                                top: corner.signY * screenH * 0.5 - 12,
-                                width: 24,
-                                height: 24,
-                                cursor: corner.cursor,
-                              }}
-                              className="pointer-events-auto flex items-center justify-center"
+                              side="top"
                             >
-                              <span
-                                className={[
-                                  'rounded-full border-2 border-[var(--accent)] shadow-xs',
-                                  isActiveCorner
-                                    ? 'h-3 w-3 bg-[var(--accent)]'
-                                    : 'h-2.5 w-2.5 bg-white',
-                                ].join(' ')}
-                              />
-                              {isActiveCorner && liveResize && (
+                              <div
+                                role="presentation"
+                                data-testid={`resize-handle-${corner.id}`}
+                                onPointerDown={(e) => startResizeHandle(e, node, corner.id, 0)}
+                                style={{
+                                  position: 'absolute',
+                                  left: corner.signX * screenW * 0.5 - 12,
+                                  top: corner.signY * screenH * 0.5 - 12,
+                                  width: 24,
+                                  height: 24,
+                                  cursor: corner.cursor,
+                                }}
+                                className="pointer-events-auto flex items-center justify-center"
+                              >
                                 <span
-                                  style={{ transform: `rotate(${-rot}deg)` }}
-                                  className="pointer-events-none absolute top-6 whitespace-nowrap px-1.5 py-0.5 rounded-full bg-black/78 text-white text-[10px] font-semibold charkle-mono charkle-tabular"
-                                >
-                                  {Math.round(liveResize.liveRect.width)} ×{' '}
-                                  {Math.round(liveResize.liveRect.height)}
-                                </span>
-                              )}
-                            </div>
+                                  className={[
+                                    'rounded-full border-2 border-[var(--accent)] shadow-xs',
+                                    isActiveCorner
+                                      ? 'h-3 w-3 bg-[var(--accent)]'
+                                      : 'h-2.5 w-2.5 bg-white',
+                                  ].join(' ')}
+                                />
+                                {isActiveCorner && liveResize && (
+                                  <span
+                                    style={{ transform: `rotate(${-rot}deg)` }}
+                                    className="pointer-events-none absolute top-6 whitespace-nowrap px-1.5 py-0.5 rounded-full bg-black/78 text-white text-[10px] font-semibold charkle-mono charkle-tabular"
+                                  >
+                                    {Math.round(liveResize.liveRect.width)} ×{' '}
+                                    {Math.round(liveResize.liveRect.height)}
+                                  </span>
+                                )}
+                              </div>
+                            </Tooltip>
                           );
                         })}
 
@@ -3910,33 +3944,37 @@ export const MoodboardStudioView: React.FC = () => {
                           }}
                           className="flex flex-col items-center"
                         >
-                          <div
-                            role="button"
-                            data-testid="rotation-handle"
-                            aria-label="自由旋转节点"
-                            title="拖拽自由旋转（按住 Shift 以 15° 吸附，双击归零）"
-                            onPointerDown={(e) => startRotationHandle(e, node, screenCenter)}
-                            onDoubleClick={(e) => {
-                              e.stopPropagation();
-                              resetNodesRotation([node.id]);
-                            }}
-                            className={[
-                              'pointer-events-auto charkle-pressable relative h-[22px] w-[22px] rounded-full border-[1.5px] border-[var(--accent)] shadow-sm flex items-center justify-center cursor-grab active:cursor-grabbing',
-                              isRotatingThis
-                                ? 'bg-[var(--accent)] text-[var(--accent-text)]'
-                                : 'bg-[var(--bg-elevated)] text-[var(--accent)]',
-                            ].join(' ')}
+                          <Tooltip
+                            content="拖拽自由旋转（按住 Shift 以 15° 吸附，双击归零）"
+                            side="top"
                           >
-                            <ArrowRotateClockwise16Regular className="w-3 h-3" />
-                            {isRotatingThis && (
-                              <span
-                                style={{ transform: `rotate(${-rot}deg)` }}
-                                className="pointer-events-none absolute -top-7 whitespace-nowrap px-2 py-0.5 rounded-full bg-black/78 text-white text-[10.5px] font-semibold charkle-mono charkle-tabular"
-                              >
-                                {Math.round(rot)}°
-                              </span>
-                            )}
-                          </div>
+                            <div
+                              role="button"
+                              data-testid="rotation-handle"
+                              aria-label="自由旋转节点"
+                              onPointerDown={(e) => startRotationHandle(e, node, screenCenter)}
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                resetNodesRotation([node.id]);
+                              }}
+                              className={[
+                                'pointer-events-auto charkle-pressable relative h-[22px] w-[22px] rounded-full border-[1.5px] border-[var(--accent)] shadow-sm flex items-center justify-center cursor-grab active:cursor-grabbing',
+                                isRotatingThis
+                                  ? 'bg-[var(--accent)] text-[var(--accent-text)]'
+                                  : 'bg-[var(--bg-elevated)] text-[var(--accent)]',
+                              ].join(' ')}
+                            >
+                              <ArrowRotateClockwise16Regular className="w-3 h-3" />
+                              {isRotatingThis && (
+                                <span
+                                  style={{ transform: `rotate(${-rot}deg)` }}
+                                  className="pointer-events-none absolute -top-7 whitespace-nowrap px-2 py-0.5 rounded-full bg-black/78 text-white text-[10.5px] font-semibold charkle-mono charkle-tabular"
+                                >
+                                  {Math.round(rot)}°
+                                </span>
+                              )}
+                            </div>
+                          </Tooltip>
                           <div className="w-[1.5px] h-[14px] bg-[var(--accent)]/75 pointer-events-none" />
                         </div>
                       </>
@@ -3961,39 +3999,39 @@ export const MoodboardStudioView: React.FC = () => {
                 if (!hasLabel && !isSel && tool !== 'connector') return null;
 
                 return (
-                  <button
-                    key={conn.id}
-                    type="button"
-                    data-stage-floating-ui="true"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSelectedConnectorId(conn.id);
-                      const rect = stageRef.current?.getBoundingClientRect();
-                      setEditingConnector({
-                        id: conn.id,
-                        x: (rect?.left ?? 0) + midScreen.x,
-                        y: (rect?.top ?? 0) + midScreen.y,
-                        draft: conn.label ?? '',
-                      });
-                    }}
-                    style={{
-                      position: 'absolute',
-                      left: midScreen.x,
-                      top: midScreen.y,
-                      transform: 'translate(-50%, -50%)',
-                    }}
-                    className={
-                      hasLabel
-                        ? [
-                            'pointer-events-auto px-2 py-0.5 rounded-full bg-[var(--bg-elevated)] text-[11px] font-medium text-[var(--text-primary)] border shadow-xs cursor-pointer',
-                            isSel ? 'border-[var(--accent)]' : 'border-[var(--border-hairline)]',
-                          ].join(' ')
-                        : 'pointer-events-auto h-4 w-4 rounded-full bg-[var(--bg-elevated)] border border-[var(--accent)]/60 text-[var(--text-secondary)] inline-flex items-center justify-center cursor-pointer'
-                    }
-                    title="点击编辑连线标签"
-                  >
-                    {hasLabel ? conn.label : <Tag16Regular className="w-2.5 h-2.5" />}
-                  </button>
+                  <Tooltip key={conn.id} content="点击编辑连线标签" side="top">
+                    <button
+                      type="button"
+                      data-stage-floating-ui="true"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedConnectorId(conn.id);
+                        const rect = stageRef.current?.getBoundingClientRect();
+                        setEditingConnector({
+                          id: conn.id,
+                          x: (rect?.left ?? 0) + midScreen.x,
+                          y: (rect?.top ?? 0) + midScreen.y,
+                          draft: conn.label ?? '',
+                        });
+                      }}
+                      style={{
+                        position: 'absolute',
+                        left: midScreen.x,
+                        top: midScreen.y,
+                        transform: 'translate(-50%, -50%)',
+                      }}
+                      className={
+                        hasLabel
+                          ? [
+                              'pointer-events-auto px-2 py-0.5 rounded-full bg-[var(--bg-elevated)] text-[11px] font-medium text-[var(--text-primary)] border shadow-xs cursor-pointer',
+                              isSel ? 'border-[var(--accent)]' : 'border-[var(--border-hairline)]',
+                            ].join(' ')
+                          : 'pointer-events-auto h-4 w-4 rounded-full bg-[var(--bg-elevated)] border border-[var(--accent)]/60 text-[var(--text-secondary)] inline-flex items-center justify-center cursor-pointer'
+                      }
+                    >
+                      {hasLabel ? conn.label : <Tag16Regular className="w-2.5 h-2.5" />}
+                    </button>
+                  </Tooltip>
                 );
               })}
             </div>
@@ -4035,28 +4073,32 @@ export const MoodboardStudioView: React.FC = () => {
                   const light = isLightHex(hex);
                   const isCopied = copiedPaletteHex === hex;
                   return (
-                    <button
+                    <Tooltip
                       key={hex}
-                      type="button"
-                      onClick={() => handleCopyColorHex(hex)}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        handleSearchColorHex(hex);
-                      }}
-                      title={`点击复制 ${hex}，右键以此色检索素材库`}
-                      className="charkle-pressable win-control-elevation inline-flex items-center gap-1.5 px-2 py-1 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] shrink-0 cursor-pointer"
+                      content={`点击复制 ${hex}，右键以此色检索素材库`}
+                      side="bottom"
                     >
-                      <span
-                        style={{
-                          backgroundColor: hex,
-                          borderColor: light ? 'rgba(0,0,0,0.14)' : 'rgba(255,255,255,0.22)',
+                      <button
+                        type="button"
+                        onClick={() => handleCopyColorHex(hex)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          handleSearchColorHex(hex);
                         }}
-                        className="h-3.5 w-3.5 rounded-[3px] border shrink-0"
-                      />
-                      <span className="text-[10.5px] font-medium charkle-mono text-[var(--text-primary)]/85">
-                        {isCopied ? '已复制' : hex}
-                      </span>
-                    </button>
+                        className="charkle-pressable win-control-elevation inline-flex items-center gap-1.5 px-2 py-1 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] shrink-0 cursor-pointer"
+                      >
+                        <span
+                          style={{
+                            backgroundColor: hex,
+                            borderColor: light ? 'rgba(0,0,0,0.14)' : 'rgba(255,255,255,0.22)',
+                          }}
+                          className="h-3.5 w-3.5 rounded-[3px] border shrink-0"
+                        />
+                        <span className="text-[10.5px] font-medium charkle-mono text-[var(--text-primary)]/85">
+                          {isCopied ? '已复制' : hex}
+                        </span>
+                      </button>
+                    </Tooltip>
                   );
                 })}
               </div>
@@ -4068,17 +4110,18 @@ export const MoodboardStudioView: React.FC = () => {
             const penOptionsContent = (
               <div className="flex items-center gap-1 shrink-0">
                 {CALM_INK_SWATCHES.map((sw) => (
-                  <button
-                    key={sw.hex}
-                    type="button"
-                    title={sw.name}
-                    onClick={() => setInkColor(sw.hex)}
-                    style={{ backgroundColor: sw.hex }}
-                    className={[
-                      'h-3.5 w-3.5 rounded-full border border-white/45 cursor-pointer shrink-0',
-                      inkColor === sw.hex ? 'ring-2 ring-[var(--accent)]' : '',
-                    ].join(' ')}
-                  />
+                  <Tooltip key={sw.hex} content={sw.name} side="top">
+                    <button
+                      type="button"
+                      aria-label={sw.name}
+                      onClick={() => setInkColor(sw.hex)}
+                      style={{ backgroundColor: sw.hex }}
+                      className={[
+                        'h-3.5 w-3.5 rounded-full border border-white/45 cursor-pointer shrink-0',
+                        inkColor === sw.hex ? 'ring-2 ring-[var(--accent)]' : '',
+                      ].join(' ')}
+                    />
+                  </Tooltip>
                 ))}
                 <div className="ml-1 flex items-center gap-0.5 bg-[var(--bg-subtle)] rounded-[var(--win-radius-control)] p-0.5 shrink-0">
                   {[
@@ -4151,94 +4194,99 @@ export const MoodboardStudioView: React.FC = () => {
                   dockLayout.compactButtons ? 'px-1.5 py-1 gap-0.5' : 'px-2 py-1.5 gap-1',
                 ].join(' ')}
               >
-                <button
-                  type="button"
-                  onClick={() => setTool('select')}
-                  title="选择 (V)"
-                  aria-label="选择工具"
-                  className={[
-                    'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
-                    toolBtnSize,
-                    tool === 'select'
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                      : 'text-[var(--text-primary)]/85 hover:bg-[var(--win-subtle-hover)]',
-                  ].join(' ')}
-                >
-                  <Cursor16Regular style={toolIconStyle} />
-                </button>
+                <Tooltip content="选择" shortcut="V" side="top">
+                  <button
+                    type="button"
+                    onClick={() => setTool('select')}
+                    aria-label="选择工具"
+                    className={[
+                      'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
+                      toolBtnSize,
+                      tool === 'select'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'text-[var(--text-primary)]/85 hover:bg-[var(--win-subtle-hover)]',
+                    ].join(' ')}
+                  >
+                    <Cursor16Regular style={toolIconStyle} />
+                  </button>
+                </Tooltip>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (isEditorial) switchBoardMode('freeform', stageSize.width, assetsById);
-                    setTool('hand');
-                  }}
-                  title="抓手 (H · 空格+拖拽)"
-                  aria-label="平移工具"
-                  className={[
-                    'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
-                    toolBtnSize,
-                    tool === 'hand'
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                      : 'text-[var(--text-primary)]/85 hover:bg-[var(--win-subtle-hover)]',
-                  ].join(' ')}
-                >
-                  <HandLeft16Regular style={toolIconStyle} />
-                </button>
+                <Tooltip content="抓手（空格+拖拽）" shortcut="H" side="top">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isEditorial) switchBoardMode('freeform', stageSize.width, assetsById);
+                      setTool('hand');
+                    }}
+                    aria-label="平移工具"
+                    className={[
+                      'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
+                      toolBtnSize,
+                      tool === 'hand'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'text-[var(--text-primary)]/85 hover:bg-[var(--win-subtle-hover)]',
+                    ].join(' ')}
+                  >
+                    <HandLeft16Regular style={toolIconStyle} />
+                  </button>
+                </Tooltip>
 
-                <button
-                  type="button"
-                  onClick={() => setTool(tool === 'connector' ? 'select' : 'connector')}
-                  title="连线 (C)"
-                  aria-label="连线工具"
-                  className={[
-                    'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
-                    toolBtnSize,
-                    tool === 'connector'
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                      : 'text-[var(--text-primary)]/85 hover:bg-[var(--win-subtle-hover)]',
-                  ].join(' ')}
-                >
-                  <ArrowUpRight16Regular style={toolIconStyle} />
-                </button>
+                <Tooltip content="连线" shortcut="C" side="top">
+                  <button
+                    type="button"
+                    onClick={() => setTool(tool === 'connector' ? 'select' : 'connector')}
+                    aria-label="连线工具"
+                    className={[
+                      'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
+                      toolBtnSize,
+                      tool === 'connector'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'text-[var(--text-primary)]/85 hover:bg-[var(--win-subtle-hover)]',
+                    ].join(' ')}
+                  >
+                    <ArrowUpRight16Regular style={toolIconStyle} />
+                  </button>
+                </Tooltip>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (isEditorial) switchBoardMode('freeform', stageSize.width, assetsById);
-                    setTool(tool === 'ink' ? 'select' : 'ink');
-                  }}
-                  title="手绘 (P)"
-                  aria-label="画笔工具"
-                  className={[
-                    'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
-                    toolBtnSize,
-                    tool === 'ink'
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                      : 'text-[var(--text-primary)]/85 hover:bg-[var(--win-subtle-hover)]',
-                  ].join(' ')}
-                >
-                  <Pen16Regular style={toolIconStyle} />
-                </button>
+                <Tooltip content="手绘" shortcut="P" side="top">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isEditorial) switchBoardMode('freeform', stageSize.width, assetsById);
+                      setTool(tool === 'ink' ? 'select' : 'ink');
+                    }}
+                    aria-label="画笔工具"
+                    className={[
+                      'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
+                      toolBtnSize,
+                      tool === 'ink'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'text-[var(--text-primary)]/85 hover:bg-[var(--win-subtle-hover)]',
+                    ].join(' ')}
+                  >
+                    <Pen16Regular style={toolIconStyle} />
+                  </button>
+                </Tooltip>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (isEditorial) switchBoardMode('freeform', stageSize.width, assetsById);
-                    setTool(tool === 'eraser' ? 'select' : 'eraser');
-                  }}
-                  title="橡皮 (E · 擦除连线与手绘)"
-                  aria-label="橡皮工具"
-                  className={[
-                    'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
-                    toolBtnSize,
-                    tool === 'eraser'
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                      : 'text-[var(--text-primary)]/85 hover:bg-[var(--win-subtle-hover)]',
-                  ].join(' ')}
-                >
-                  <Eraser20Regular style={toolIconStyle} />
-                </button>
+                <Tooltip content="橡皮（擦除连线与手绘）" shortcut="E" side="top">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isEditorial) switchBoardMode('freeform', stageSize.width, assetsById);
+                      setTool(tool === 'eraser' ? 'select' : 'eraser');
+                    }}
+                    aria-label="橡皮工具"
+                    className={[
+                      'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
+                      toolBtnSize,
+                      tool === 'eraser'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'text-[var(--text-primary)]/85 hover:bg-[var(--win-subtle-hover)]',
+                    ].join(' ')}
+                  >
+                    <Eraser20Regular style={toolIconStyle} />
+                  </button>
+                </Tooltip>
 
                 {/* Inline contextual options strictly on >= 960px wide canvas */}
                 {dockLayout.inlineToolOptions && tool === 'ink' && (
@@ -4257,61 +4305,65 @@ export const MoodboardStudioView: React.FC = () => {
                 <div className="h-4.5 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
 
                 {/* Insert Nodes + Tidy */}
-                <button
-                  type="button"
-                  onClick={() => addNoteNode('warm', getSpawnWorldCenter())}
-                  title="添加便签卡片"
-                  aria-label="添加便签"
-                  className={[
-                    'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center gap-1 text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer shrink-0 whitespace-nowrap',
-                    insertBtnSize,
-                  ].join(' ')}
-                >
-                  <Note16Regular style={insertIconStyle} />
-                  {dockLayout.showInsertLabels && <span>便签</span>}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => addGroupFrameNode('sand', getSpawnWorldCenter())}
-                  title="添加区域分组框"
-                  aria-label="添加分组框"
-                  className={[
-                    'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center gap-1 text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer shrink-0 whitespace-nowrap',
-                    insertBtnSize,
-                  ].join(' ')}
-                >
-                  <SquareHint16Regular style={insertIconStyle} />
-                  {dockLayout.showInsertLabels && <span>分组</span>}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => addPaletteStripNode(getSpawnWorldCenter())}
-                  title="添加全板色卡条"
-                  aria-label="添加色卡条"
-                  className={[
-                    'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center gap-1 text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer shrink-0 whitespace-nowrap',
-                    insertBtnSize,
-                  ].join(' ')}
-                >
-                  <Color16Regular style={insertIconStyle} />
-                  {dockLayout.showInsertLabels && <span>色卡</span>}
-                </button>
-
-                {!isEditorial && (
+                <Tooltip content="添加便签卡片" side="top">
                   <button
                     type="button"
-                    onClick={() => tidyActiveBoard(assetsById)}
-                    title="重新整齐排版"
-                    aria-label="整理对齐"
+                    onClick={() => addNoteNode('warm', getSpawnWorldCenter())}
+                    aria-label="添加便签"
                     className={[
-                      'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-primary)]/85 hover:bg-[var(--win-subtle-hover)] cursor-pointer shrink-0',
-                      toolBtnSize,
+                      'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center gap-1 text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer shrink-0 whitespace-nowrap',
+                      insertBtnSize,
                     ].join(' ')}
                   >
-                    <Wand16Regular style={insertIconStyle} />
+                    <Note16Regular style={insertIconStyle} />
+                    {dockLayout.showInsertLabels && <span>便签</span>}
                   </button>
+                </Tooltip>
+
+                <Tooltip content="添加区域分组框" side="top">
+                  <button
+                    type="button"
+                    onClick={() => addGroupFrameNode('sand', getSpawnWorldCenter())}
+                    aria-label="添加分组框"
+                    className={[
+                      'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center gap-1 text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer shrink-0 whitespace-nowrap',
+                      insertBtnSize,
+                    ].join(' ')}
+                  >
+                    <SquareHint16Regular style={insertIconStyle} />
+                    {dockLayout.showInsertLabels && <span>分组</span>}
+                  </button>
+                </Tooltip>
+
+                <Tooltip content="添加全板色卡条" side="top">
+                  <button
+                    type="button"
+                    onClick={() => addPaletteStripNode(getSpawnWorldCenter())}
+                    aria-label="添加色卡条"
+                    className={[
+                      'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center gap-1 text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer shrink-0 whitespace-nowrap',
+                      insertBtnSize,
+                    ].join(' ')}
+                  >
+                    <Color16Regular style={insertIconStyle} />
+                    {dockLayout.showInsertLabels && <span>色卡</span>}
+                  </button>
+                </Tooltip>
+
+                {!isEditorial && (
+                  <Tooltip content="重新整齐排版" side="top">
+                    <button
+                      type="button"
+                      onClick={() => tidyActiveBoard(assetsById)}
+                      aria-label="整理对齐"
+                      className={[
+                        'charkle-pressable rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-primary)]/85 hover:bg-[var(--win-subtle-hover)] cursor-pointer shrink-0',
+                        toolBtnSize,
+                      ].join(' ')}
+                    >
+                      <Wand16Regular style={insertIconStyle} />
+                    </button>
+                  </Tooltip>
                 )}
               </div>
             );
@@ -4328,58 +4380,62 @@ export const MoodboardStudioView: React.FC = () => {
                   zoomCompact ? 'px-1.5 py-0.5 gap-0' : 'px-2 py-1 gap-0.5',
                 ].join(' ')}
               >
-                <button
-                  type="button"
-                  aria-label="缩小画布"
-                  title="缩小画布"
-                  onClick={() =>
-                    applyZoomAtScreenPoint(0.82, stageSize.width * 0.5, stageSize.height * 0.5, true)
-                  }
-                  className={[
-                    'charkle-pressable rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer',
-                    zoomBtnSize,
-                  ].join(' ')}
-                >
-                  <Subtract16Regular className={zoomIconClass} />
-                </button>
-                <button
-                  type="button"
-                  title="重置为 100%"
-                  onClick={() => triggerSmoothCameraUpdate((prev) => ({ ...prev, zoom: 1 }))}
-                  className={[
-                    'charkle-pressable px-1 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] font-semibold charkle-mono charkle-tabular text-[var(--text-primary)] cursor-pointer',
-                    zoomCompact ? 'min-w-[36px] h-5.5 text-[10.5px]' : 'min-w-[42px] h-6 text-[11px]',
-                  ].join(' ')}
-                >
-                  {Math.round(camera.zoom * 100)}%
-                </button>
-                <button
-                  type="button"
-                  aria-label="放大画布"
-                  title="放大画布"
-                  onClick={() =>
-                    applyZoomAtScreenPoint(1.22, stageSize.width * 0.5, stageSize.height * 0.5, true)
-                  }
-                  className={[
-                    'charkle-pressable rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer',
-                    zoomBtnSize,
-                  ].join(' ')}
-                >
-                  <Add16Regular className={zoomIconClass} />
-                </button>
+                <Tooltip content="缩小画布" side="top">
+                  <button
+                    type="button"
+                    aria-label="缩小画布"
+                    onClick={() =>
+                      applyZoomAtScreenPoint(0.82, stageSize.width * 0.5, stageSize.height * 0.5, true)
+                    }
+                    className={[
+                      'charkle-pressable rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer',
+                      zoomBtnSize,
+                    ].join(' ')}
+                  >
+                    <Subtract16Regular className={zoomIconClass} />
+                  </button>
+                </Tooltip>
+                <Tooltip content="重置为 100%" side="top">
+                  <button
+                    type="button"
+                    onClick={() => triggerSmoothCameraUpdate((prev) => ({ ...prev, zoom: 1 }))}
+                    className={[
+                      'charkle-pressable px-1 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] font-semibold charkle-mono charkle-tabular text-[var(--text-primary)] cursor-pointer',
+                      zoomCompact ? 'min-w-[36px] h-5.5 text-[10.5px]' : 'min-w-[42px] h-6 text-[11px]',
+                    ].join(' ')}
+                  >
+                    {Math.round(camera.zoom * 100)}%
+                  </button>
+                </Tooltip>
+                <Tooltip content="放大画布" side="top">
+                  <button
+                    type="button"
+                    aria-label="放大画布"
+                    onClick={() =>
+                      applyZoomAtScreenPoint(1.22, stageSize.width * 0.5, stageSize.height * 0.5, true)
+                    }
+                    className={[
+                      'charkle-pressable rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer',
+                      zoomBtnSize,
+                    ].join(' ')}
+                  >
+                    <Add16Regular className={zoomIconClass} />
+                  </button>
+                </Tooltip>
                 <div className="h-3.5 w-px bg-[var(--win-stroke-divider)] mx-1" />
-                <button
-                  type="button"
-                  aria-label="适应画布"
-                  title="适应画布 (Fit Board)"
-                  onClick={fitBoardToScreen}
-                  className={[
-                    'charkle-pressable rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer',
-                    zoomBtnSize,
-                  ].join(' ')}
-                >
-                  <FullScreenMaximize16Regular className={zoomIconClass} />
-                </button>
+                <Tooltip content="适应画布" side="top">
+                  <button
+                    type="button"
+                    aria-label="适应画布"
+                    onClick={fitBoardToScreen}
+                    className={[
+                      'charkle-pressable rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer',
+                      zoomBtnSize,
+                    ].join(' ')}
+                  >
+                    <FullScreenMaximize16Regular className={zoomIconClass} />
+                  </button>
+                </Tooltip>
               </div>
             ) : null;
 
@@ -4425,70 +4481,75 @@ export const MoodboardStudioView: React.FC = () => {
 
                       {targetIds.length > 0 && (
                         <>
-                          <button
-                            type="button"
-                            title="逆时针 90° (Shift+R)"
-                            aria-label="逆时针旋转 90°"
-                            onClick={() => rotateNodes(targetIds, -90)}
-                            className="charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
-                          >
-                            <ArrowRotateCounterclockwise16Regular className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            title="顺时针 90° (R)"
-                            aria-label="顺时针旋转 90°"
-                            onClick={() => rotateNodes(targetIds, 90)}
-                            className="charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
-                          >
-                            <ArrowRotateClockwise16Regular className="w-3.5 h-3.5" />
-                          </button>
-                          {anyRotated && (
+                          <Tooltip content="逆时针 90°" shortcut="Shift+R" side="top">
                             <button
                               type="button"
-                              title="点击重置旋转角度至 0°"
-                              onClick={() => resetNodesRotation(targetIds)}
-                              className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center gap-1 text-[11px] font-semibold charkle-mono charkle-tabular cursor-pointer shrink-0"
+                              aria-label="逆时针旋转 90°"
+                              onClick={() => rotateNodes(targetIds, -90)}
+                              className="charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
                             >
-                              <span>
-                                {selectedUnlockedNodes.length === 1
-                                  ? `${Math.round(singleAngle)}°`
-                                  : '重置角度'}
-                              </span>
-                              <ArrowUndo16Regular className="w-3 h-3" />
+                              <ArrowRotateCounterclockwise16Regular className="w-3.5 h-3.5" />
                             </button>
+                          </Tooltip>
+                          <Tooltip content="顺时针 90°" shortcut="R" side="top">
+                            <button
+                              type="button"
+                              aria-label="顺时针旋转 90°"
+                              onClick={() => rotateNodes(targetIds, 90)}
+                              className="charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                            >
+                              <ArrowRotateClockwise16Regular className="w-3.5 h-3.5" />
+                            </button>
+                          </Tooltip>
+                          {anyRotated && (
+                            <Tooltip content="点击重置旋转角度至 0°" side="top">
+                              <button
+                                type="button"
+                                onClick={() => resetNodesRotation(targetIds)}
+                                className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center gap-1 text-[11px] font-semibold charkle-mono charkle-tabular cursor-pointer shrink-0"
+                              >
+                                <span>
+                                  {selectedUnlockedNodes.length === 1
+                                    ? `${Math.round(singleAngle)}°`
+                                    : '重置角度'}
+                                </span>
+                                <ArrowUndo16Regular className="w-3 h-3" />
+                              </button>
+                            </Tooltip>
                           )}
 
                           <div className="h-4 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
 
-                          <button
-                            type="button"
-                            title="水平翻转 (Shift+H)"
-                            aria-label="水平翻转"
-                            onClick={() => flipNodes(targetIds, true)}
-                            className={[
-                              'charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
-                              anyFlippedH
-                                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                                : 'hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)]',
-                            ].join(' ')}
-                          >
-                            <FlipHorizontal16Regular className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            title="上下翻转 (Shift+V)"
-                            aria-label="上下翻转"
-                            onClick={() => flipNodes(targetIds, false)}
-                            className={[
-                              'charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
-                              anyFlippedV
-                                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                                : 'hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)]',
-                            ].join(' ')}
-                          >
-                            <FlipVertical16Regular className="w-3.5 h-3.5" />
-                          </button>
+                          <Tooltip content="水平翻转" shortcut="Shift+H" side="top">
+                            <button
+                              type="button"
+                              aria-label="水平翻转"
+                              onClick={() => flipNodes(targetIds, true)}
+                              className={[
+                                'charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
+                                anyFlippedH
+                                  ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                                  : 'hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)]',
+                              ].join(' ')}
+                            >
+                              <FlipHorizontal16Regular className="w-3.5 h-3.5" />
+                            </button>
+                          </Tooltip>
+                          <Tooltip content="上下翻转" shortcut="Shift+V" side="top">
+                            <button
+                              type="button"
+                              aria-label="上下翻转"
+                              onClick={() => flipNodes(targetIds, false)}
+                              className={[
+                                'charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
+                                anyFlippedV
+                                  ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                                  : 'hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)]',
+                              ].join(' ')}
+                            >
+                              <FlipVertical16Regular className="w-3.5 h-3.5" />
+                            </button>
+                          </Tooltip>
                         </>
                       )}
 
@@ -4497,31 +4558,33 @@ export const MoodboardStudioView: React.FC = () => {
                           {targetIds.length > 0 && (
                             <div className="h-4 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
                           )}
-                          <button
-                            ref={cropBtnRef}
-                            type="button"
-                            onClick={() => setCropOpen((v) => !v)}
-                            title="非破坏性局部裁切"
-                            className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
-                          >
-                            <Crop16Regular className="w-3.5 h-3.5" />
-                            <span>裁切</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void revealAssetInLibrary(
-                                'assetRef' in selectedSingleNode.kind
-                                  ? selectedSingleNode.kind.assetRef.assetID
-                                  : '',
-                              )
-                            }
-                            title="在素材库中定位此素材"
-                            className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
-                          >
-                            <CompassNorthwest16Regular className="w-3.5 h-3.5" />
-                            <span>定位</span>
-                          </button>
+                          <Tooltip content="非破坏性局部裁切" side="top">
+                            <button
+                              ref={cropBtnRef}
+                              type="button"
+                              onClick={() => setCropOpen((v) => !v)}
+                              className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+                            >
+                              <Crop16Regular className="w-3.5 h-3.5" />
+                              <span>裁切</span>
+                            </button>
+                          </Tooltip>
+                          <Tooltip content="在素材库中定位此素材" side="top">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void revealAssetInLibrary(
+                                  'assetRef' in selectedSingleNode.kind
+                                    ? selectedSingleNode.kind.assetRef.assetID
+                                    : '',
+                                )
+                              }
+                              className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+                            >
+                              <CompassNorthwest16Regular className="w-3.5 h-3.5" />
+                              <span>定位</span>
+                            </button>
+                          </Tooltip>
                         </>
                       )}
 
@@ -4529,9 +4592,8 @@ export const MoodboardStudioView: React.FC = () => {
                         (selectedSingleNode && 'assetRef' in selectedSingleNode.kind)) && (
                         <div className="h-4 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
                       )}
-                      <button
-                        type="button"
-                        title={
+                      <Tooltip
+                        content={
                           allSelectedLocked
                             ? allSelectedIds.length > 1
                               ? `解锁已选 ${allSelectedIds.length} 项位置`
@@ -4540,44 +4602,54 @@ export const MoodboardStudioView: React.FC = () => {
                               ? `锁定已选 ${allSelectedIds.length} 项位置`
                               : '锁定位置'
                         }
-                        aria-label={allSelectedLocked ? '解锁位置' : '锁定位置'}
-                        onClick={() => {
-                          const idSet = new Set(allSelectedIds);
-                          mutateActiveBoard(
-                            (doc) => ({
-                              ...doc,
-                              nodes: doc.nodes.map((n) =>
-                                idSet.has(n.id) ? { ...n, isLocked: !allSelectedLocked } : n,
-                              ),
-                            }),
-                            { recordUndo: true, immediateSave: true },
-                          );
-                        }}
-                        className="charkle-pressable h-6.5 w-6.5 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                        side="top"
                       >
-                        {allSelectedLocked ? (
-                          <LockOpen16Regular className="w-3.5 h-3.5" />
-                        ) : (
-                          <LockClosed16Regular className="w-3.5 h-3.5" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        title={
+                        <button
+                          type="button"
+                          aria-label={allSelectedLocked ? '解锁位置' : '锁定位置'}
+                          onClick={() => {
+                            const idSet = new Set(allSelectedIds);
+                            mutateActiveBoard(
+                              (doc) => ({
+                                ...doc,
+                                nodes: doc.nodes.map((n) =>
+                                  idSet.has(n.id) ? { ...n, isLocked: !allSelectedLocked } : n,
+                                ),
+                              }),
+                              { recordUndo: true, immediateSave: true },
+                            );
+                          }}
+                          className="charkle-pressable h-6.5 w-6.5 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                        >
+                          {allSelectedLocked ? (
+                            <LockOpen16Regular className="w-3.5 h-3.5" />
+                          ) : (
+                            <LockClosed16Regular className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </Tooltip>
+                      <Tooltip
+                        content={
                           allSelectedIds.length > 1
-                            ? `从画布移除已选 ${allSelectedIds.length} 项 (Delete)`
-                            : '从画布移除 (Delete)'
+                            ? `从画布移除已选 ${allSelectedIds.length} 项`
+                            : '从画布移除'
                         }
-                        aria-label="删除选中节点"
-                        onClick={() => removeBoardNodesWithFeedback(allSelectedIds)}
-                        className={[
-                          'charkle-pressable h-6.5 rounded-[var(--win-radius-control)] hover:bg-[var(--danger-soft)] text-[var(--danger)] inline-flex items-center justify-center gap-1 cursor-pointer shrink-0 whitespace-nowrap',
-                          allSelectedIds.length > 1 ? 'px-2 text-[11px] font-medium' : 'w-6.5',
-                        ].join(' ')}
+                        shortcut="Delete"
+                        side="top"
                       >
-                        <Delete16Regular className="w-3.5 h-3.5" />
-                        {allSelectedIds.length > 1 && <span>移除 ({allSelectedIds.length})</span>}
-                      </button>
+                        <button
+                          type="button"
+                          aria-label="删除选中节点"
+                          onClick={() => removeBoardNodesWithFeedback(allSelectedIds)}
+                          className={[
+                            'charkle-pressable h-6.5 rounded-[var(--win-radius-control)] hover:bg-[var(--danger-soft)] text-[var(--danger)] inline-flex items-center justify-center gap-1 cursor-pointer shrink-0 whitespace-nowrap',
+                            allSelectedIds.length > 1 ? 'px-2 text-[11px] font-medium' : 'w-6.5',
+                          ].join(' ')}
+                        >
+                          <Delete16Regular className="w-3.5 h-3.5" />
+                          {allSelectedIds.length > 1 && <span>移除 ({allSelectedIds.length})</span>}
+                        </button>
+                      </Tooltip>
                     </div>
                   );
                 })()}
@@ -4679,8 +4751,8 @@ export const MoodboardStudioView: React.FC = () => {
         </div>
       </div>
 
-      {/* Node Right-Click Context Menu (Portaled via Popover: viewport-clamped, auto-flipping, isolated from stageRef mousedown) */}
-      <Popover
+      {/* Node Right-Click Context Menu (Concise Fluent 2 ContextMenu + MenuSub) */}
+      <ContextMenu
         open={contextMenu !== null && contextMenu.kind === 'node'}
         onOpenChange={(open) => {
           if (!open) setContextMenu(null);
@@ -4690,7 +4762,7 @@ export const MoodboardStudioView: React.FC = () => {
             ? { x: contextMenu.x, y: contextMenu.y }
             : null
         }
-        className="w-[228px] p-1.5 max-h-[calc(100vh-20px)] overflow-y-auto charkle-scroll"
+        className="w-[228px]"
       >
         {contextMenu && contextMenu.kind === 'node' && (() => {
           const targetNode = safeNodes.find((n) => n.id === contextMenu.nodeId);
@@ -4739,19 +4811,16 @@ export const MoodboardStudioView: React.FC = () => {
             assetRef?.crop && assetRef.crop.width * assetRef.crop.height < 0.99,
           );
           const closeMenu = () => setContextMenu(null);
+          const hasMoreAssetOps = Boolean(assetRef);
 
           return (
-            <div
-              data-board-context-menu="true"
-              data-testid="moodboard-node-context-menu"
-              className="flex flex-col gap-0.5 text-[12px] text-[var(--text-primary)]"
-            >
+            <div data-board-context-menu="true" data-testid="moodboard-node-context-menu">
               {isMulti && (
                 <>
-                  <div className="px-2.5 py-1 text-[11px] font-semibold text-[var(--text-secondary)] charkle-tabular">
+                  <MenuLabel className="charkle-tabular">
                     已选 {ctxTargetIds.length} 项画布元素
-                  </div>
-                  <div className="my-0.5 h-px bg-[var(--border-hairline)]" />
+                  </MenuLabel>
+                  <MenuSeparator />
                 </>
               )}
 
@@ -4759,37 +4828,35 @@ export const MoodboardStudioView: React.FC = () => {
                 <>
                   {ctxSwatchHex && (
                     <>
-                      <button
-                        type="button"
-                        onClick={() => {
+                      <MenuItem
+                        icon={
+                          <span
+                            style={{ backgroundColor: ctxSwatchHex }}
+                            className="h-3 w-3 rounded-[3px] border border-black/15 shrink-0"
+                          />
+                        }
+                        onSelect={() => {
                           closeMenu();
                           handleCopyColorHex(ctxSwatchHex);
                         }}
-                        className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--bg-subtle)] cursor-pointer text-left"
                       >
-                        <span
-                          style={{ backgroundColor: ctxSwatchHex }}
-                          className="h-3 w-3 rounded-[3px] border border-black/15 shrink-0"
-                        />
-                        <span className="truncate">复制色值 {ctxSwatchHex}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
+                        复制色值 {ctxSwatchHex}
+                      </MenuItem>
+                      <MenuItem
+                        icon={<Search16Regular className="w-4 h-4" />}
+                        onSelect={() => {
                           closeMenu();
                           handleSearchColorHex(ctxSwatchHex);
                         }}
-                        className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
                       >
-                        <Search16Regular className="w-3.5 h-3.5" />
-                        <span>以此色筛选素材库</span>
-                      </button>
-                      <div className="my-0.5 h-px bg-[var(--win-stroke-divider)]" />
+                        以此色筛选素材库
+                      </MenuItem>
+                      <MenuSeparator />
                     </>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => {
+                  <MenuItem
+                    icon={<ArrowSync16Regular className="w-4 h-4" />}
+                    onSelect={() => {
                       closeMenu();
                       const nextSync = !paletteStripNode.autoSyncWithBoard;
                       mutateActiveBoard(
@@ -4816,35 +4883,29 @@ export const MoodboardStudioView: React.FC = () => {
                         { recordUndo: true, immediateSave: true },
                       );
                     }}
-                    className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
                   >
-                    <ArrowSync16Regular className="w-3.5 h-3.5" />
-                    <span>
-                      {paletteStripNode.autoSyncWithBoard
-                        ? '关闭自动同步板内色板'
-                        : '开启自动同步板内色板'}
-                    </span>
-                  </button>
-                  <div className="my-0.5 h-px bg-[var(--win-stroke-divider)]" />
+                    {paletteStripNode.autoSyncWithBoard
+                      ? '关闭自动同步板内色板'
+                      : '开启自动同步板内色板'}
+                  </MenuItem>
+                  <MenuSeparator />
                 </>
               )}
 
               {noteNode && !targetNode.isLocked && (
                 <>
-                  <button
-                    type="button"
-                    onClick={() => {
+                  <MenuItem
+                    icon={<Edit16Regular className="w-4 h-4" />}
+                    onSelect={() => {
                       closeMenu();
                       setSelectedNodeIds([targetNode.id]);
                       setEditingGroupId(null);
                       setEditingNoteId(targetNode.id);
                     }}
-                    className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
                   >
-                    <Edit16Regular className="w-3.5 h-3.5" />
-                    <span>编辑便签</span>
-                  </button>
-                  <div className="my-0.5 h-px bg-[var(--win-stroke-divider)]" />
+                    编辑便签
+                  </MenuItem>
+                  <MenuSeparator />
                 </>
               )}
 
@@ -4852,66 +4913,207 @@ export const MoodboardStudioView: React.FC = () => {
                 <>
                   {!ctxAssetMissing && (
                     <>
-                      <button
-                        type="button"
-                        onClick={() => {
+                      <MenuItem
+                        icon={
+                          ctxPlainBookmark ? (
+                            <Open16Regular className="w-4 h-4" />
+                          ) : (
+                            <Eye16Regular className="w-4 h-4" />
+                          )
+                        }
+                        shortcut="Space"
+                        onSelect={() => {
                           closeMenu();
                           openBoardAsset(assetRef.assetID, null);
                         }}
-                        className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
                       >
-                        {ctxPlainBookmark ? (
-                          <Open16Regular className="w-3.5 h-3.5" />
-                        ) : (
-                          <Eye16Regular className="w-3.5 h-3.5" />
-                        )}
-                        <span>{ctxPlainBookmark ? '在默认浏览器中打开' : '快速预览 (Space)'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
+                        {ctxPlainBookmark ? '在默认浏览器中打开' : '快速预览'}
+                      </MenuItem>
+                      <MenuItem
+                        icon={<CompassNorthwest16Regular className="w-4 h-4" />}
+                        onSelect={() => {
                           closeMenu();
                           void revealAssetInLibrary(assetRef.assetID);
                         }}
-                        className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] cursor-pointer text-left font-medium"
                       >
-                        <CompassNorthwest16Regular className="w-3.5 h-3.5" />
-                        <span>在素材库中定位</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          closeMenu();
-                          void transport.revealInExplorer(assetRef.assetID).catch((err) => {
-                            pushToast({
-                              message: err instanceof Error ? err.message : '无法定位本地文件',
-                              tone: 'error',
-                            });
-                          });
-                        }}
-                        className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
-                      >
-                        <FolderOpen16Regular className="w-3.5 h-3.5" />
-                        <span>在资源管理器中显示</span>
-                      </button>
+                        在素材库中定位
+                      </MenuItem>
                     </>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => {
+                  <MenuItem
+                    icon={<ArrowSwap16Regular className="w-4 h-4" />}
+                    onSelect={() => {
                       closeMenu();
                       setSwappingNodeId(targetNode.id);
                       setInspectorOpen(true);
                     }}
-                    className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
                   >
-                    <ArrowSwap16Regular className="w-3.5 h-3.5" />
-                    <span>从候选池换一张…</span>
-                  </button>
+                    从候选池换一张…
+                  </MenuItem>
+                  <MenuSeparator />
+                </>
+              )}
+
+              {ctxAssetIds.length > 0 && (
+                <MenuItem
+                  icon={<Copy16Regular className="w-4 h-4" />}
+                  shortcut="Ctrl+C"
+                  onSelect={() => {
+                    closeMenu();
+                    void handleCopyAssets(ctxAssetIds);
+                  }}
+                >
+                  拷贝{countSuffix}
+                </MenuItem>
+              )}
+              {(assetRef || isMulti) && (
+                <>
+                  <MenuItem
+                    icon={<Cut16Regular className="w-4 h-4" />}
+                    shortcut="Ctrl+X"
+                    onSelect={() => {
+                      closeMenu();
+                      void handleCutNodes(ctxTargetIds);
+                    }}
+                  >
+                    剪切{countSuffix}
+                  </MenuItem>
+                  <MenuSeparator />
+                </>
+              )}
+
+              {isGroup && (
+                <>
+                  {!targetNode.isLocked && (
+                    <MenuItem
+                      icon={<Edit16Regular className="w-4 h-4" />}
+                      onSelect={() => {
+                        closeMenu();
+                        setSelectedNodeIds([targetNode.id]);
+                        setEditingNoteId(null);
+                        setEditingGroupId(targetNode.id);
+                      }}
+                    >
+                      重命名分组
+                    </MenuItem>
+                  )}
+                  <MenuItem
+                    icon={<Grid16Regular className="w-4 h-4" />}
+                    onSelect={() => {
+                      closeMenu();
+                      reflowGroupFrameNow(targetNode.id);
+                    }}
+                  >
+                    自适应缩放排布框内素材
+                  </MenuItem>
+                  <MenuSeparator />
+                </>
+              )}
+
+              {ctxUnlockedIds.length > 0 && (
+                <MenuSub
+                  icon={<ArrowRotateClockwise16Regular className="w-4 h-4" />}
+                  label={`变换${countSuffix}`}
+                  popupClassName="min-w-[200px]"
+                >
+                  <MenuItem
+                    icon={<ArrowRotateClockwise16Regular className="w-4 h-4" />}
+                    shortcut="R"
+                    onSelect={() => {
+                      closeMenu();
+                      rotateNodes(ctxUnlockedIds, 90);
+                    }}
+                  >
+                    顺时针旋转 90°
+                  </MenuItem>
+                  <MenuItem
+                    icon={<ArrowRotateCounterclockwise16Regular className="w-4 h-4" />}
+                    shortcut="Shift+R"
+                    onSelect={() => {
+                      closeMenu();
+                      rotateNodes(ctxUnlockedIds, -90);
+                    }}
+                  >
+                    逆时针旋转 90°
+                  </MenuItem>
+                  {anyRotated && (
+                    <MenuItem
+                      icon={<ArrowUndo16Regular className="w-4 h-4" />}
+                      onSelect={() => {
+                        closeMenu();
+                        resetNodesRotation(ctxUnlockedIds);
+                      }}
+                    >
+                      重置旋转角度 (0°)
+                    </MenuItem>
+                  )}
+                  <MenuSeparator />
+                  <MenuItem
+                    icon={<FlipHorizontal16Regular className="w-4 h-4" />}
+                    shortcut="Shift+H"
+                    onSelect={() => {
+                      closeMenu();
+                      flipNodes(ctxUnlockedIds, true);
+                    }}
+                  >
+                    {!isMulti && targetNode.flipHorizontal ? '取消水平翻转' : '水平翻转'}
+                  </MenuItem>
+                  <MenuItem
+                    icon={<FlipVertical16Regular className="w-4 h-4" />}
+                    shortcut="Shift+V"
+                    onSelect={() => {
+                      closeMenu();
+                      flipNodes(ctxUnlockedIds, false);
+                    }}
+                  >
+                    {!isMulti && targetNode.flipVertical ? '取消上下翻转' : '上下翻转'}
+                  </MenuItem>
+                </MenuSub>
+              )}
+
+              {hasMoreAssetOps && assetRef && (
+                <MenuSub
+                  icon={<Star16Regular className="w-4 h-4" />}
+                  label="更多画布操作"
+                  popupClassName="min-w-[208px]"
+                >
+                  <MenuItem
+                    icon={
+                      assetRef.weight >= 2 ? (
+                        <Star16Filled className="w-4 h-4 text-[#E5B243]" />
+                      ) : (
+                        <Star16Regular className="w-4 h-4" />
+                      )
+                    }
+                    onSelect={() => {
+                      closeMenu();
+                      mutateActiveBoard(
+                        (doc) => ({
+                          ...doc,
+                          nodes: doc.nodes.map((n) =>
+                            n.id === targetNode.id && 'assetRef' in n.kind
+                              ? {
+                                  ...n,
+                                  kind: {
+                                    assetRef: {
+                                      ...n.kind.assetRef,
+                                      weight: n.kind.assetRef.weight >= 2 ? 1 : 2,
+                                    },
+                                  },
+                                }
+                              : n,
+                          ),
+                        }),
+                        { recordUndo: true, immediateSave: true },
+                      );
+                    }}
+                  >
+                    {assetRef.weight >= 2 ? '取消主图 2× 权重' : '设为主图 2× 权重'}
+                  </MenuItem>
                   {hasCrop && (
-                    <button
-                      type="button"
-                      onClick={() => {
+                    <MenuItem
+                      icon={<Crop16Regular className="w-4 h-4" />}
+                      onSelect={() => {
                         closeMenu();
                         mutateActiveBoard(
                           (doc) => ({
@@ -4925,188 +5127,41 @@ export const MoodboardStudioView: React.FC = () => {
                           { recordUndo: true, immediateSave: true },
                         );
                       }}
-                      className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
                     >
-                      <Crop16Regular className="w-3.5 h-3.5" />
-                      <span>还原完整画面</span>
-                    </button>
+                      还原完整画面
+                    </MenuItem>
                   )}
-                  <div className="my-0.5 h-px bg-[var(--win-stroke-divider)]" />
-                </>
-              )}
-
-              {ctxAssetIds.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    closeMenu();
-                    void handleCopyAssets(ctxAssetIds);
-                  }}
-                  className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
-                >
-                  <Copy16Regular className="w-3.5 h-3.5" />
-                  <span>拷贝{countSuffix}</span>
-                </button>
-              )}
-              {(assetRef || isMulti) && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      closeMenu();
-                      void handleCutNodes(ctxTargetIds);
-                    }}
-                    className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
-                  >
-                    <Cut16Regular className="w-3.5 h-3.5" />
-                    <span>剪切{countSuffix}</span>
-                  </button>
-                  <div className="my-0.5 h-px bg-[var(--win-stroke-divider)]" />
-                </>
-              )}
-
-              {isGroup && (
-                <>
-                  {!targetNode.isLocked && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        closeMenu();
-                        setSelectedNodeIds([targetNode.id]);
-                        setEditingNoteId(null);
-                        setEditingGroupId(targetNode.id);
-                      }}
-                      className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
-                    >
-                      <Edit16Regular className="w-3.5 h-3.5" />
-                      <span>重命名分组</span>
-                    </button>
+                  {!ctxAssetMissing && (
+                    <>
+                      <MenuSeparator />
+                      <MenuItem
+                        icon={<FolderOpen16Regular className="w-4 h-4" />}
+                        onSelect={() => {
+                          closeMenu();
+                          void transport.revealInExplorer(assetRef.assetID).catch((err) => {
+                            pushToast({
+                              message: err instanceof Error ? err.message : '无法定位本地文件',
+                              tone: 'error',
+                            });
+                          });
+                        }}
+                      >
+                        在资源管理器中显示
+                      </MenuItem>
+                    </>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      closeMenu();
-                      reflowGroupFrameNow(targetNode.id);
-                    }}
-                    className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
-                  >
-                    <Grid16Regular className="w-3.5 h-3.5" />
-                    <span>自适应缩放排布框内素材</span>
-                  </button>
-                  <div className="my-0.5 h-px bg-[var(--win-stroke-divider)]" />
-                </>
+                </MenuSub>
               )}
 
-              {ctxUnlockedIds.length > 0 && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      closeMenu();
-                      rotateNodes(ctxUnlockedIds, 90);
-                    }}
-                    className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
-                  >
-                    <ArrowRotateClockwise16Regular className="w-3.5 h-3.5" />
-                    <span>顺时针旋转 90° (R){countSuffix}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      closeMenu();
-                      rotateNodes(ctxUnlockedIds, -90);
-                    }}
-                    className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
-                  >
-                    <ArrowRotateCounterclockwise16Regular className="w-3.5 h-3.5" />
-                    <span>逆时针旋转 90° (Shift+R){countSuffix}</span>
-                  </button>
-                  {anyRotated && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        closeMenu();
-                        resetNodesRotation(ctxUnlockedIds);
-                      }}
-                      className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
-                    >
-                      <ArrowUndo16Regular className="w-3.5 h-3.5" />
-                      <span>重置旋转角度 (0°){countSuffix}</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      closeMenu();
-                      flipNodes(ctxUnlockedIds, true);
-                    }}
-                    className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
-                  >
-                    <FlipHorizontal16Regular className="w-3.5 h-3.5" />
-                    <span>
-                      {!isMulti && targetNode.flipHorizontal
-                        ? '取消水平翻转'
-                        : `水平翻转 (Shift+H)${countSuffix}`}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      closeMenu();
-                      flipNodes(ctxUnlockedIds, false);
-                    }}
-                    className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
-                  >
-                    <FlipVertical16Regular className="w-3.5 h-3.5" />
-                    <span>
-                      {!isMulti && targetNode.flipVertical
-                        ? '取消上下翻转'
-                        : `上下翻转 (Shift+V)${countSuffix}`}
-                    </span>
-                  </button>
-                  <div className="my-0.5 h-px bg-[var(--win-stroke-divider)]" />
-                </>
-              )}
-
-              {assetRef && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    closeMenu();
-                    mutateActiveBoard(
-                      (doc) => ({
-                        ...doc,
-                        nodes: doc.nodes.map((n) =>
-                          n.id === targetNode.id && 'assetRef' in n.kind
-                            ? {
-                                ...n,
-                                kind: {
-                                  assetRef: {
-                                    ...n.kind.assetRef,
-                                    weight: n.kind.assetRef.weight >= 2 ? 1 : 2,
-                                  },
-                                },
-                              }
-                            : n,
-                        ),
-                      }),
-                      { recordUndo: true, immediateSave: true },
-                    );
-                  }}
-                  className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
-                >
-                  {assetRef.weight >= 2 ? (
-                    <Star16Filled className="w-3.5 h-3.5 text-[#E5B243]" />
+              <MenuItem
+                icon={
+                  allLocked ? (
+                    <LockOpen16Regular className="w-4 h-4" />
                   ) : (
-                    <Star16Regular className="w-3.5 h-3.5" />
-                  )}
-                  <span>{assetRef.weight >= 2 ? '取消主图 2× 权重' : '设为主图 2× 权重'}</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => {
+                    <LockClosed16Regular className="w-4 h-4" />
+                  )
+                }
+                onSelect={() => {
                   closeMenu();
                   const idSet = new Set(ctxTargetIds);
                   mutateActiveBoard(
@@ -5119,34 +5174,28 @@ export const MoodboardStudioView: React.FC = () => {
                     { recordUndo: true, immediateSave: true },
                   );
                 }}
-                className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
               >
-                {allLocked ? (
-                  <LockOpen16Regular className="w-3.5 h-3.5" />
-                ) : (
-                  <LockClosed16Regular className="w-3.5 h-3.5" />
-                )}
-                <span>{allLocked ? `解锁位置${countSuffix}` : `锁定位置${countSuffix}`}</span>
-              </button>
-              <div className="my-0.5 h-px bg-[var(--win-stroke-divider)]" />
-              <button
-                type="button"
-                onClick={() => {
+                {allLocked ? `解锁位置${countSuffix}` : `锁定位置${countSuffix}`}
+              </MenuItem>
+              <MenuSeparator />
+              <MenuItem
+                tone="danger"
+                icon={<Delete16Regular className="w-4 h-4" />}
+                shortcut="Delete"
+                onSelect={() => {
                   closeMenu();
                   removeBoardNodesWithFeedback(ctxTargetIds);
                 }}
-                className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--danger-soft)] text-[var(--danger)] cursor-pointer text-left"
               >
-                <Delete16Regular className="w-3.5 h-3.5" />
-                <span>从情绪板移除{countSuffix}</span>
-              </button>
+                从情绪板移除{countSuffix}
+              </MenuItem>
             </div>
           );
         })()}
-      </Popover>
+      </ContextMenu>
 
-      {/* Canvas Right-Click Context Menu (Portaled via Popover) */}
-      <Popover
+      {/* Canvas Right-Click Context Menu (Fluent 2 ContextMenu) */}
+      <ContextMenu
         open={contextMenu !== null && contextMenu.kind === 'canvas'}
         onOpenChange={(open) => {
           if (!open) setContextMenu(null);
@@ -5156,66 +5205,55 @@ export const MoodboardStudioView: React.FC = () => {
             ? { x: contextMenu.x, y: contextMenu.y }
             : null
         }
-        className="w-[200px] p-1.5 max-h-[calc(100vh-20px)] overflow-y-auto charkle-scroll"
+        className="w-[204px]"
       >
         {contextMenu && contextMenu.kind === 'canvas' && (
-          <div
-            data-board-context-menu="true"
-            data-testid="moodboard-canvas-context-menu"
-            className="flex flex-col gap-0.5 text-[12px] text-[var(--text-primary)]"
-          >
-            <button
-              type="button"
-              onClick={() => {
+          <div data-board-context-menu="true" data-testid="moodboard-canvas-context-menu">
+            <MenuItem
+              icon={<Clipboard16Regular className="w-4 h-4" />}
+              shortcut="Ctrl+V"
+              onSelect={() => {
                 const pt = contextMenu.worldPt;
                 setContextMenu(null);
                 handlePasteIntoBoard(pt);
               }}
-              className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
             >
-              <Clipboard16Regular className="w-3.5 h-3.5" />
-              <span>粘贴到情绪板</span>
-            </button>
-            <div className="my-0.5 h-px bg-[var(--win-stroke-divider)]" />
-            <button
-              type="button"
-              onClick={() => {
+              粘贴到情绪板
+            </MenuItem>
+            <MenuSeparator />
+            <MenuItem
+              icon={<Note16Regular className="w-4 h-4" />}
+              onSelect={() => {
                 const pt = contextMenu.worldPt;
                 setContextMenu(null);
                 addNoteNode('warm', pt);
               }}
-              className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
             >
-              <Note16Regular className="w-3.5 h-3.5" />
-              <span>添加灵感便签</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
+              添加灵感便签
+            </MenuItem>
+            <MenuItem
+              icon={<SquareHint16Regular className="w-4 h-4" />}
+              onSelect={() => {
                 const pt = contextMenu.worldPt;
                 setContextMenu(null);
                 addGroupFrameNode('sand', pt);
               }}
-              className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
             >
-              <SquareHint16Regular className="w-3.5 h-3.5" />
-              <span>添加区域分组框</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
+              添加区域分组框
+            </MenuItem>
+            <MenuItem
+              icon={<Color16Regular className="w-4 h-4" />}
+              onSelect={() => {
                 const pt = contextMenu.worldPt;
                 setContextMenu(null);
                 addPaletteStripNode(pt);
               }}
-              className="w-full h-7.5 px-2.5 rounded-[var(--radius-popover-inner)] flex items-center gap-2 hover:bg-[var(--win-subtle-hover)] cursor-pointer text-left"
             >
-              <Color16Regular className="w-3.5 h-3.5" />
-              <span>添加全板色卡条</span>
-            </button>
+              添加全板色卡条
+            </MenuItem>
           </div>
         )}
-      </Popover>
+      </ContextMenu>
 
       {/* Connector Label Editor Popover */}
       <Popover

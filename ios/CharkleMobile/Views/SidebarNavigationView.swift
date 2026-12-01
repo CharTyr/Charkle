@@ -27,8 +27,14 @@ struct SidebarNavigationView: View {
     @State private var isMoodboardsExpanded: Bool = true
     @State private var isTagsExpanded: Bool = true
     @State private var folderToDelete: FolderRecord? = nil
+    @State private var isSidebarOrderSheetPresented = false
+    @State private var sidebarDropTarget: SidebarSectionID? = nil
+    /// Set when a group header drag starts in this sidebar; drops of foreign text never match it.
+    @State private var draggingSidebarSection: SidebarSectionID? = nil
 
     private let collapsedRootLimit = 8
+    /// Group drags carry this prefix so they can never be mistaken for files, links or asset drags.
+    static let sectionDragPrefix = "charkle-sidebar-section:"
 
     private var trimmedFilter: String {
         quickFilter.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -137,27 +143,37 @@ struct SidebarNavigationView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                // 1. Compact Quick Scope Grid (Replaces 6 tall vertical boilerplate rows)
-                if !isFiltering {
-                    quickScopesPanel
-                }
-
-                // 2. Collapsible Hierarchical Folders Tree (Front and center!)
-                foldersPanel
-
-                // 3. Collapsible Smart Folders
-                if !filteredSmartFolders.isEmpty {
-                    smartFoldersPanel
-                }
-
-                // 4. Compact Horizontal Tag Cloud (Replaces 12 tall vertical tag rows!)
-                if !filteredTags.isEmpty {
-                    tagsPanel
-                }
-
-                // 5. Collapsible Moodboards (Compact horizontal strip in iPhone sheet, clean list on iPad)
-                if !filteredBoards.isEmpty || !isFiltering {
-                    moodboardsPanel
+                if isCompactSheet {
+                    // iPhone drawer: dense quick-scope grid first, other groups in the saved relative order.
+                    if !isFiltering {
+                        quickScopesPanel
+                    }
+                    ForEach(visibleSidebarSections.filter { $0 != .library && $0 != .exploration }) { section in
+                        sidebarGroup(section)
+                    }
+                } else {
+                    // iPad sidebar: all six groups follow the saved order; headers reorder by menu or drag.
+                    ForEach(visibleSidebarSections) { section in
+                        sidebarGroup(section)
+                            .overlay(alignment: .top) {
+                                if sidebarDropTarget == section {
+                                    Capsule()
+                                        .fill(MobileTheme.accent(for: colorScheme))
+                                        .frame(height: 3)
+                                        .offset(y: -8)
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                            .dropDestination(for: String.self) { items, _ in
+                                handleSectionDrop(items, onto: section)
+                            } isTargeted: { targeted in
+                                if targeted && draggingSidebarSection != nil {
+                                    sidebarDropTarget = section
+                                } else if sidebarDropTarget == section {
+                                    sidebarDropTarget = nil
+                                }
+                            }
+                    }
                 }
 
                 if isFiltering
@@ -196,6 +212,10 @@ struct SidebarNavigationView: View {
         }
         .onChange(of: store.scope) { _, _ in
             expandAncestorsOfActiveScope()
+        }
+        .sheet(isPresented: $isSidebarOrderSheetPresented) {
+            sidebarOrderSheet
+                .presentationDetents([.medium, .large])
         }
         .confirmationDialog(
             "删除文件夹「\(folderToDelete?.name ?? "")」？",
@@ -240,7 +260,8 @@ struct SidebarNavigationView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.leading, 12)
+            .padding(.trailing, !isCompactSheet && quickFilter.isEmpty ? 40 : 12)
             .frame(height: 36)
             .background(
                 MobileTheme.surfaceElevated(for: colorScheme),
@@ -250,6 +271,27 @@ struct SidebarNavigationView: View {
                 Capsule()
                     .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth)
             )
+            .overlay(alignment: .trailing) {
+                if !isCompactSheet && quickFilter.isEmpty {
+                    Button {
+                        MobileHaptics.light()
+                        isSidebarOrderSheetPresented = true
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(
+                                store.isSidebarOrderCustomized
+                                    ? MobileTheme.accent(for: colorScheme)
+                                    : MobileTheme.tertiaryInk(for: colorScheme)
+                            )
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 4)
+                    .accessibilityLabel("调整侧栏分组顺序")
+                }
+            }
             .padding(.horizontal, isCompactSheet ? 14 : 12)
             .padding(.top, 8)
             .padding(.bottom, 10)
@@ -318,6 +360,182 @@ struct SidebarNavigationView: View {
                 }
             }
         } else {
+            libraryGroupPad
+        }
+    }
+
+    // MARK: - Ordered Sidebar Groups (SidebarSectionID parity with macOS)
+
+    private func isSidebarSectionVisible(_ section: SidebarSectionID) -> Bool {
+        switch section {
+        case .library, .exploration:
+            return !isFiltering
+        case .folders:
+            return true
+        case .smartFolders:
+            return !filteredSmartFolders.isEmpty
+        case .tags:
+            return !filteredTags.isEmpty
+        case .moodboards:
+            return !filteredBoards.isEmpty || !isFiltering
+        }
+    }
+
+    private var visibleSidebarSections: [SidebarSectionID] {
+        store.sidebarSectionOrder.filter(isSidebarSectionVisible)
+    }
+
+    @ViewBuilder
+    private func sidebarGroup(_ section: SidebarSectionID) -> some View {
+        switch section {
+        case .library:
+            if !isCompactSheet {
+                libraryGroupPad
+            }
+        case .exploration:
+            if !isCompactSheet {
+                explorationGroupPad
+            }
+        case .folders:
+            foldersPanel
+        case .smartFolders:
+            smartFoldersPanel
+        case .tags:
+            tagsPanel
+        case .moodboards:
+            moodboardsPanel
+        }
+    }
+
+    private func handleSectionDrop(_ items: [String], onto target: SidebarSectionID) -> Bool {
+        sidebarDropTarget = nil
+        let expected = draggingSidebarSection
+        draggingSidebarSection = nil
+        guard let payload = items.first, payload.hasPrefix(Self.sectionDragPrefix),
+              let dragged = SidebarSectionID(rawValue: String(payload.dropFirst(Self.sectionDragPrefix.count))),
+              dragged == expected,
+              dragged != target else {
+            return false
+        }
+        MobileHaptics.light()
+        withAnimation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion)) {
+            store.moveSidebarSection(dragged, toTarget: target)
+        }
+        return true
+    }
+
+    @ViewBuilder
+    private func sidebarSectionMenu(_ section: SidebarSectionID) -> some View {
+        let visible = visibleSidebarSections
+        let index = visible.firstIndex(of: section)
+        Button("上移", systemImage: "arrow.up") {
+            store.stepSidebarSection(section, delta: -1, visibleSections: visible)
+        }
+        .disabled(index.map { $0 == 0 } ?? true)
+        Button("下移", systemImage: "arrow.down") {
+            store.stepSidebarSection(section, delta: 1, visibleSections: visible)
+        }
+        .disabled(index.map { $0 == visible.count - 1 } ?? true)
+        Button("移至顶部", systemImage: "arrow.up.to.line") {
+            store.moveSidebarSectionToTop(section)
+        }
+        Button("移至底部", systemImage: "arrow.down.to.line") {
+            store.moveSidebarSectionToBottom(section)
+        }
+        Divider()
+        Button("调整分组顺序…", systemImage: "arrow.up.arrow.down") {
+            isSidebarOrderSheetPresented = true
+        }
+        if store.isSidebarOrderCustomized {
+            Button("恢复默认侧栏顺序", systemImage: "arrow.counterclockwise") {
+                store.resetSidebarSectionOrder()
+            }
+        }
+    }
+
+    /// iPad group header: reorder menu on long press / right click and drag to move the whole group.
+    private func reorderableHeader<Content: View>(_ section: SidebarSectionID, @ViewBuilder content: () -> Content) -> some View {
+        content()
+            .contentShape(Rectangle())
+            .contextMenu { sidebarSectionMenu(section) }
+            .onDrag {
+                draggingSidebarSection = section
+                return NSItemProvider(object: (Self.sectionDragPrefix + section.rawValue) as NSString)
+            } preview: {
+                Text(section.mobileSidebarTitle)
+                    .font(.system(size: 13, weight: .semibold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(MobileTheme.surfaceElevated(for: colorScheme), in: Capsule())
+            }
+    }
+
+    private func groupTitleHeader(_ section: SidebarSectionID) -> some View {
+        reorderableHeader(section) {
+            HStack(spacing: 6) {
+                Text(section.mobileSidebarTitle)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 4)
+            .frame(minHeight: 26)
+        }
+    }
+
+    private var explorationGroupPad: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            groupTitleHeader(.exploration)
+            sidebarNavigationRow(
+                scope: .pinterest,
+                title: "Pinterest 空间",
+                icon: "sparkles",
+                tint: MobileTheme.SmartCategoryInk.trash,
+                badge: store.pinterestController.trayCount > 0 ? store.pinterestController.trayCount : nil
+            )
+        }
+    }
+
+    private var sidebarOrderSheet: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(store.sidebarSectionOrder) { section in
+                        Label(section.mobileSidebarTitle, systemImage: section.mobileSidebarSymbol)
+                    }
+                    .onMove { source, destination in
+                        var next = store.sidebarSectionOrder
+                        next.move(fromOffsets: source, toOffset: destination)
+                        MobileHaptics.light()
+                        store.setSidebarSectionOrder(next)
+                    }
+                } footer: {
+                    Text("拖动调整侧栏分组顺序，只保存在这台设备上。")
+                }
+                if store.isSidebarOrderCustomized {
+                    Section {
+                        Button("恢复默认顺序") {
+                            MobileHaptics.light()
+                            store.resetSidebarSectionOrder()
+                        }
+                    }
+                }
+            }
+            .environment(\.editMode, .constant(.active))
+            .navigationTitle("侧栏分组顺序")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { isSidebarOrderSheetPresented = false }
+                }
+            }
+        }
+    }
+
+    private var libraryGroupPad: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            groupTitleHeader(.library)
             // Native Apple Photos iPadOS single-column sidebar rhythm: zero wrapping, zero squished pills
             VStack(alignment: .leading, spacing: 10) {
                 VStack(spacing: 2) {
@@ -352,13 +570,6 @@ struct SidebarNavigationView: View {
                 }
 
                 VStack(spacing: 2) {
-                    sidebarNavigationRow(
-                        scope: .pinterest,
-                        title: "Pinterest 空间",
-                        icon: "sparkles",
-                        tint: MobileTheme.SmartCategoryInk.trash,
-                        badge: store.pinterestController.trayCount > 0 ? store.pinterestController.trayCount : nil
-                    )
                     sidebarNavigationRow(
                         scope: .trash,
                         title: "回收站",
@@ -541,6 +752,7 @@ struct SidebarNavigationView: View {
     private var foldersPanel: some View {
         VStack(alignment: .leading, spacing: 6) {
             sectionHeader(
+                section: .folders,
                 title: "文件夹",
                 count: store.folders.count,
                 isExpanded: $isFoldersSectionExpanded
@@ -753,6 +965,7 @@ struct SidebarNavigationView: View {
     private var smartFoldersPanel: some View {
         VStack(alignment: .leading, spacing: 6) {
             sectionHeader(
+                section: .smartFolders,
                 title: "智能文件夹",
                 count: filteredSmartFolders.count,
                 isExpanded: $isSmartFoldersExpanded
@@ -815,6 +1028,7 @@ struct SidebarNavigationView: View {
     private var tagsPanel: some View {
         VStack(alignment: .leading, spacing: 6) {
             sectionHeader(
+                section: .tags,
                 title: "热门标签",
                 count: filteredTags.count,
                 isExpanded: $isTagsExpanded
@@ -877,6 +1091,7 @@ struct SidebarNavigationView: View {
     private var moodboardsPanel: some View {
         VStack(alignment: .leading, spacing: 6) {
             sectionHeader(
+                section: .moodboards,
                 title: "情绪板",
                 count: filteredBoards.count,
                 isExpanded: $isMoodboardsExpanded
@@ -1079,11 +1294,28 @@ struct SidebarNavigationView: View {
 
     // MARK: - Reusable Collapsible Section Header
 
+    @ViewBuilder
     private func sectionHeader<Trailing: View>(
+        section: SidebarSectionID,
         title: String,
         count: Int,
         isExpanded: Binding<Bool>,
         @ViewBuilder trailing: () -> Trailing = { EmptyView() }
+    ) -> some View {
+        if isCompactSheet {
+            sectionHeaderRow(title: title, count: count, isExpanded: isExpanded, trailing: trailing)
+        } else {
+            reorderableHeader(section) {
+                sectionHeaderRow(title: title, count: count, isExpanded: isExpanded, trailing: trailing)
+            }
+        }
+    }
+
+    private func sectionHeaderRow<Trailing: View>(
+        title: String,
+        count: Int,
+        isExpanded: Binding<Bool>,
+        @ViewBuilder trailing: () -> Trailing
     ) -> some View {
         HStack(spacing: 6) {
             Button {
@@ -1167,5 +1399,22 @@ struct SidebarNavigationView: View {
             return store.syncConfig.activeStorageLocationSummary
         }
         return "同步、缓存与通用设置"
+    }
+}
+
+extension SidebarSectionID {
+    var mobileSidebarTitle: String {
+        defaultTitle
+    }
+
+    var mobileSidebarSymbol: String {
+        switch self {
+        case .library: "square.grid.2x2"
+        case .exploration: "sparkles"
+        case .moodboards: "rectangle.3.group"
+        case .smartFolders: "gearshape.2"
+        case .folders: "folder"
+        case .tags: "tag"
+        }
     }
 }

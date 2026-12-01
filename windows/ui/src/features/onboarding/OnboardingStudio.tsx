@@ -19,6 +19,7 @@ import {
   CharkleIcon,
   CustomSelect,
   SegmentedControl,
+  Tooltip,
   isSystemMotionReduced,
   type ThemeMode,
 } from '../../design-system';
@@ -124,6 +125,8 @@ function layoutModeLabel(mode: GalleryLayoutMode): string {
       return '画廊视图';
     case 'ringGallery':
       return '环形画廊';
+    case 'compactList':
+      return '紧凑索引';
   }
 }
 
@@ -844,15 +847,16 @@ export const OnboardingStudio: React.FC = () => {
 
           <div className="w-[112px] flex justify-end shrink-0">
             {step !== 5 && (
-              <button
-                type="button"
-                onClick={skipEntireOnboarding}
-                title="直接跳过全部引导 (Esc)，随时可在「设置 → 通用」重新查看"
-                className="px-2.5 py-[5px] rounded-[var(--win-radius-control)] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] inline-flex items-center gap-1 cursor-pointer transition-colors duration-150 motion-reduce:transition-none"
-              >
-                <span>跳过引导</span>
-                <Dismiss16Regular className="w-3 h-3" />
-              </button>
+              <Tooltip content="随时可在「设置 → 通用」重新查看" shortcut="Esc" side="bottom">
+                <button
+                  type="button"
+                  onClick={skipEntireOnboarding}
+                  className="px-2.5 py-[5px] rounded-[var(--win-radius-control)] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] inline-flex items-center gap-1 cursor-pointer transition-colors duration-150 motion-reduce:transition-none"
+                >
+                  <span>跳过引导</span>
+                  <Dismiss16Regular className="w-3 h-3" />
+                </button>
+              </Tooltip>
             )}
           </div>
         </header>
@@ -1763,6 +1767,12 @@ export const OnboardingStudio: React.FC = () => {
                             sub: '立体弧形环，沉浸漫游',
                             iconName: 'gallery-ring',
                           },
+                          {
+                            mode: 'compactList' as GalleryLayoutMode,
+                            title: '紧凑索引',
+                            sub: '清单列表，高效浏览文档与版本',
+                            iconName: 'gallery-compact',
+                          },
                         ] as const
                       ).map((opt) => {
                         const selected = layoutMode === opt.mode;
@@ -1956,13 +1966,14 @@ export const OnboardingStudio: React.FC = () => {
 
             {step >= 1 && step <= 4 && (
               <>
-                <SettingsButton
-                  variant="standard"
-                  title="保持当前默认设置，稍后再在「设置」中按需配置"
-                  onClick={() => goNext(true)}
-                >
-                  跳过此步
-                </SettingsButton>
+                <Tooltip content="保持默认设置，稍后可在设置中配置" side="top">
+                  <SettingsButton
+                    variant="standard"
+                    onClick={() => goNext(true)}
+                  >
+                    跳过此步
+                  </SettingsButton>
+                </Tooltip>
                 <Button variant="accent" size="md" onClick={() => goNext(false)}>
                   <span>{step === 4 ? '查看配置摘要' : '下一步'}</span>
                   <ArrowRight16Regular className="w-3.5 h-3.5" />

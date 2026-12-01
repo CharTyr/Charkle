@@ -1,63 +1,51 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowDownload16Regular,
-  ArrowSwap16Regular,
-  ArrowUndo16Regular,
   ArrowUpRight16Regular,
-  Board16Regular,
-  BranchFork16Regular,
   Chat16Regular,
   Checkmark16Regular,
-  ChevronRight16Regular,
-  Cloud16Regular,
   Code16Regular,
-  Color16Regular,
-  Copy16Regular,
   Cube16Regular,
-  Delete16Regular,
   DocumentText16Regular,
-  Eye16Regular,
-  FolderArrowRight16Regular,
-  FolderOpen16Regular,
   History16Regular,
   Image20Regular,
-  Open16Regular,
   Play16Filled,
   SoundWaveCircle16Regular,
-  Sparkle16Regular,
   SpeakerOff16Regular,
   Star16Filled,
 } from '@fluentui/react-icons';
 import { getTransport, isTauriRuntime } from '../../api/transport';
 import {
   Button,
+  HOVER_TIMINGS,
   ModalShell,
-  Popover,
-  copyTextToClipboard,
+  Tooltip,
   formatDuration,
+  galleryHoverPreviewCoordinator,
   getGitHubLanguageColor,
   isLightHex,
+  isSystemMotionReduced,
+  type HoverDeactivateReason,
 } from '../../design-system';
 import {
   getEffectiveSocialAttachments,
   isPlainWebBookmark as isPlainWebBookmarkAsset,
-  moveAssetsToFolderWithUndo,
   useCoordinatorStore,
   useLibraryStore,
-  useMoodboardStore,
 } from '../../stores';
 import {
-  areMediaKindsStackCompatible,
   formatSocialDisplayHandle,
   hasLocalVideoOriginal,
   newerThanPrimaryCount,
-  resolvePrimaryVersionAsset,
   resolveSocialMediaUrl,
   type AssetRecord,
 } from '../../types/domain';
 import { useDndStore } from '../dnd/dndStore';
 import { beginPointerDrag, wasRecentPointerDrag } from '../dnd/PointerDragContext';
-import { FolderMoveMenu } from '../sidebar/FolderMoveMenu';
+import {
+  GalleryAssetContextMenu as AssetCardContextMenu,
+  type AssetCardContextMenuProps,
+} from './GalleryAssetContextMenu';
 import {
   extractDocumentPreviewSummary,
   getCachedDocumentExcerpt,
@@ -66,6 +54,8 @@ import {
   loadDocumentExcerpt,
   resolveDocumentFormatVisual,
 } from './documentCardPreview';
+
+export { AssetCardContextMenu, type AssetCardContextMenuProps };
 
 export interface AssetCardProps {
   asset: AssetRecord;
@@ -141,18 +131,33 @@ function fallbackWaveformPeaks(seedStr: string): number[] {
 
 const HoverVideoPreview: React.FC<{
   src: string;
-  ready: boolean;
+  show: boolean;
+  exiting: boolean;
   onReady: () => void;
   onError: () => void;
-}> = ({ src, ready, onReady, onError }) => {
+}> = ({ src, show, exiting, onReady, onError }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  useEffect(() => {
+    if (exiting && videoRef.current) {
+      try {
+        videoRef.current.pause();
+      } catch {
+        // Ignore jsdom unimplemented pause
+      }
+    }
+  }, [exiting]);
+
   useEffect(() => {
     return () => {
       const v = videoRef.current;
       if (v) {
-        v.pause();
-        v.removeAttribute('src');
-        v.load();
+        try {
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+        } catch {
+          // Ignore jsdom unimplemented media teardown
+        }
       }
     };
   }, []);
@@ -169,590 +174,10 @@ const HoverVideoPreview: React.FC<{
       onCanPlay={onReady}
       onError={onError}
       className={[
-        'absolute inset-0 w-full h-full object-cover transition-opacity duration-150',
-        ready ? 'opacity-100' : 'opacity-0',
+        'absolute inset-0 w-full h-full object-cover transition-opacity ease-[var(--win-ease-out)]',
+        show ? 'opacity-100 duration-[250ms]' : 'opacity-0 duration-[140ms]',
       ].join(' ')}
     />
-  );
-};
-
-interface AssetCardContextMenuProps {
-  asset: AssetRecord;
-  menuState: { x: number; y: number; targetIds: string[] };
-  isPlainWebBookmark: boolean;
-  primaryHex: string | null;
-  onClose: () => void;
-  onOpenQuickLook: () => void;
-  onRequestPermDelete: (ids: string[]) => void;
-}
-
-const AssetCardContextMenu: React.FC<AssetCardContextMenuProps> = ({
-  asset,
-  menuState,
-  isPlainWebBookmark,
-  primaryHex,
-  onClose,
-  onOpenQuickLook,
-  onRequestPermDelete,
-}) => {
-  const [moveSubOpen, setMoveSubOpen] = useState(false);
-  const [boardSubOpen, setBoardSubOpen] = useState(false);
-
-  const destination = useCoordinatorStore((s) => s.destination);
-  const setSelection = useCoordinatorStore((s) => s.setSelection);
-  const clearSelection = useCoordinatorStore((s) => s.clearSelection);
-  const openQuickLookInDiff = useCoordinatorStore((s) => s.openQuickLookInDiff);
-  const activeMoodboardId = useCoordinatorStore((s) => s.activeMoodboardId);
-  const setMoodboardGeneratorOpen = useCoordinatorStore((s) => s.setMoodboardGeneratorOpen);
-  const assetCardFrameOverrides = useCoordinatorStore((s) => s.assetCardFrameOverrides);
-  const resetAssetCardFrameOverride = useCoordinatorStore((s) => s.resetAssetCardFrameOverride);
-  const pushToast = useCoordinatorStore((s) => s.pushToast);
-
-  const folders = useLibraryStore((s) => s.folders);
-  const updateAssets = useLibraryStore((s) => s.updateAssets);
-  const releaseBookmarkLocalVideos = useLibraryStore((s) => s.releaseBookmarkLocalVideos);
-  const createVersionStack = useLibraryStore((s) => s.createVersionStack);
-  const unstackVersion = useLibraryStore((s) => s.unstackVersion);
-  const boards = useMoodboardStore((s) => s.boards);
-  const addAssetsToBoard = useMoodboardStore((s) => s.addAssetsToBoard);
-
-  const transport = getTransport();
-  const menuTargetIds = menuState.targetIds;
-  const menuCountSuffix = menuTargetIds.length > 1 ? ` (${menuTargetIds.length} 项)` : '';
-  const customFramedTargetIds = menuTargetIds.filter((id) => Boolean(assetCardFrameOverrides[id]));
-  const versionMenuContext = (() => {
-    const lib = useLibraryStore.getState();
-    const byId = new Map<string, AssetRecord>();
-    for (const item of lib.assets) byId.set(item.id, item);
-    for (const item of lib.allAssets) {
-      if (!byId.has(item.id)) byId.set(item.id, item);
-    }
-    byId.set(asset.id, asset);
-
-    const targets = menuTargetIds
-      .map((id) => byId.get(id))
-      .filter((item): item is AssetRecord => Boolean(item));
-    const canMergeStack =
-      targets.length >= 2 &&
-      targets.every(
-        (item) =>
-          !item.isTrashed && areMediaKindsStackCompatible(targets[0]!.mediaKind, item.mediaKind),
-      );
-
-    const gid = asset.richMetadata?.versionStack?.groupID;
-    const stackSiblings = gid ? (lib.versionStacksByGroupId[gid] ?? []) : [];
-    const hasSingleCardStack = menuTargetIds.length === 1 && stackSiblings.length >= 2;
-    return { canMergeStack, hasSingleCardStack, stackSiblings };
-  })();
-  const releasableVideoIds = (() => {
-    if (menuTargetIds.length === 1 && menuTargetIds[0] === asset.id) {
-      return !asset.isTrashed && asset.mediaKind === 'webBookmark' && hasLocalVideoOriginal(asset)
-        ? [asset.id]
-        : [];
-    }
-    const lib = useLibraryStore.getState();
-    const byId = new Map<string, AssetRecord>();
-    for (const item of lib.assets) byId.set(item.id, item);
-    for (const item of lib.allAssets) {
-      if (!byId.has(item.id)) byId.set(item.id, item);
-    }
-    byId.set(asset.id, asset);
-    return menuTargetIds.filter((id) => {
-      const item = byId.get(id);
-      return Boolean(item && !item.isTrashed && item.mediaKind === 'webBookmark' && hasLocalVideoOriginal(item));
-    });
-  })();
-
-  const pruneSelectionIds = (removedIds: readonly string[]) => {
-    const removedSet = new Set(removedIds);
-    const remaining = useCoordinatorStore
-      .getState()
-      .selectedAssetIds.filter((id) => !removedSet.has(id));
-    if (remaining.length === 0) {
-      clearSelection();
-    } else {
-      setSelection(remaining, remaining[0]);
-    }
-  };
-
-  return (
-    <Popover
-      open
-      onOpenChange={(open) => {
-        if (!open) {
-          setMoveSubOpen(false);
-          setBoardSubOpen(false);
-          onClose();
-        }
-      }}
-      anchorPoint={{ x: menuState.x, y: menuState.y }}
-      className="w-[244px] p-1"
-    >
-      <div className="flex flex-col gap-0.5 text-[13px] leading-[18px]">
-        <button
-          type="button"
-          onClick={() => {
-            onClose();
-            onOpenQuickLook();
-          }}
-          className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-        >
-          <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
-            {isPlainWebBookmark && asset.sourceURL ? (
-              <Open16Regular className="w-4 h-4" />
-            ) : (
-              <Eye16Regular className="w-4 h-4" />
-            )}
-          </span>
-          <span className="flex-1 min-w-0 truncate">
-            {isPlainWebBookmark && asset.sourceURL ? '在默认浏览器中打开' : '快速预览'}
-          </span>
-          <kbd className="ml-auto pl-3 text-[11px] leading-[14px] text-[var(--text-tertiary)] charkle-mono shrink-0">
-            Space
-          </kbd>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            onClose();
-            void transport.revealInExplorer(asset.id);
-          }}
-          className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-        >
-          <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
-            <FolderOpen16Regular className="w-4 h-4" />
-          </span>
-          <span className="flex-1 min-w-0 truncate">在资源管理器中显示</span>
-        </button>
-
-        {asset.sourceURL && !isPlainWebBookmark && (
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              if (asset.sourceURL) void transport.openExternalUrl(asset.sourceURL);
-            }}
-            className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-          >
-            <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
-              <Open16Regular className="w-4 h-4" />
-            </span>
-            <span className="flex-1 min-w-0 truncate">打开来源网页</span>
-          </button>
-        )}
-
-        {asset.isTrashed || destination.type === 'trash' ? (
-          <>
-            <div className="my-1 mx-2 h-px bg-[var(--win-stroke-divider)]" />
-            <button
-              type="button"
-              onClick={() => {
-                const ids = [...menuTargetIds];
-                onClose();
-                pruneSelectionIds(ids);
-                void updateAssets({ assetIDs: ids, isTrashed: false }, destination).then(() =>
-                  pushToast({
-                    message: `已将 ${ids.length} 项放回原处`,
-                    tone: 'success',
-                  }),
-                );
-              }}
-              className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-            >
-              <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
-                <ArrowUndo16Regular className="w-4 h-4" />
-              </span>
-              <span className="flex-1 min-w-0 truncate">放回原处{menuCountSuffix}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const ids = [...menuTargetIds];
-                onClose();
-                onRequestPermDelete(ids);
-              }}
-              className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--danger)] hover:bg-[var(--danger-soft)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-            >
-              <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--danger)]">
-                <Delete16Regular className="w-4 h-4" />
-              </span>
-              <span className="flex-1 min-w-0 truncate">彻底删除…{menuCountSuffix}</span>
-            </button>
-          </>
-        ) : (
-          <>
-            <div className="my-1 mx-2 h-px bg-[var(--win-stroke-divider)]" />
-            <button
-              type="button"
-              onClick={() => {
-                const ids = [...menuTargetIds];
-                onClose();
-                void transport
-                  .copyAssetsToClipboard(ids)
-                  .then((n) =>
-                    pushToast({ message: `已拷贝 ${n} 项素材到剪贴板`, tone: 'success' }),
-                  )
-                  .catch((err) =>
-                    pushToast({
-                      message: err instanceof Error ? err.message : '拷贝素材失败',
-                      tone: 'error',
-                    }),
-                  );
-              }}
-              className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-            >
-              <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
-                <Copy16Regular className="w-4 h-4" />
-              </span>
-              <span className="flex-1 min-w-0 truncate">拷贝{menuCountSuffix}</span>
-              <kbd className="ml-auto pl-3 text-[11px] leading-[14px] text-[var(--text-tertiary)] charkle-mono shrink-0">
-                Ctrl+C
-              </kbd>
-            </button>
-
-            <div className="my-1 mx-2 h-px bg-[var(--win-stroke-divider)]" />
-
-            {/* Moodboard action */}
-            {boards.length > 0 ? (
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (boards.length === 1) {
-                      const ids = [...menuTargetIds];
-                      onClose();
-                      void addAssetsToBoard(boards[0].id, ids);
-                    } else {
-                      setBoardSubOpen((v) => !v);
-                    }
-                  }}
-                  className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-                >
-                  <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
-                    <Board16Regular className="w-4 h-4" />
-                  </span>
-                  <span className="flex-1 min-w-0 truncate">加入情绪板{menuCountSuffix}</span>
-                  {boards.length > 1 && (
-                    <ChevronRight16Regular className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
-                  )}
-                </button>
-                {boardSubOpen && boards.length > 1 && (
-                  <div className="mt-1 pl-2 border-t border-[var(--win-stroke-divider)] pt-1 flex flex-col gap-0.5 max-h-[160px] overflow-y-auto charkle-scroll">
-                    {boards.map((board) => (
-                      <button
-                        key={board.id}
-                        type="button"
-                        onClick={() => {
-                          const ids = [...menuTargetIds];
-                          onClose();
-                          setBoardSubOpen(false);
-                          void addAssetsToBoard(board.id, ids);
-                        }}
-                        className="w-full min-h-[30px] flex items-center justify-between gap-2 px-2 py-1 text-left text-[12.5px] rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-                      >
-                        <span className="truncate">{board.title}</span>
-                        {board.id === activeMoodboardId && (
-                          <span className="text-[10.5px] text-[var(--accent)] shrink-0">活跃</span>
-                        )}
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        setBoardSubOpen(false);
-                        setMoodboardGeneratorOpen(true);
-                      }}
-                      className="w-full min-h-[30px] flex items-center gap-1.5 px-2 py-1 text-left text-[12.5px] rounded-[var(--win-radius-control)] text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer"
-                    >
-                      <Sparkle16Regular className="w-3.5 h-3.5 shrink-0" />
-                      <span>快速生成新情绪板…</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  setMoodboardGeneratorOpen(true);
-                }}
-                className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-              >
-                <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--accent)]">
-                  <Sparkle16Regular className="w-4 h-4" />
-                </span>
-                <span className="flex-1 min-w-0 truncate">快速生成情绪板…</span>
-              </button>
-            )}
-
-            {/* Hierarchical folder move submenu */}
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setMoveSubOpen((v) => !v)}
-                className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-              >
-                <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
-                  <FolderArrowRight16Regular className="w-4 h-4" />
-                </span>
-                <span className="flex-1 min-w-0 truncate">移动到文件夹{menuCountSuffix}</span>
-                <ChevronRight16Regular className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
-              </button>
-              {moveSubOpen && (
-                <div className="mt-1 pl-1 border-t border-[var(--win-stroke-divider)] pt-1">
-                  <FolderMoveMenu
-                    folders={folders}
-                    currentFolderId={
-                      menuTargetIds.length === 1 ? (asset.folderID ?? null) : undefined
-                    }
-                    onSelectFolder={(folderId) => {
-                      const ids = [...menuTargetIds];
-                      onClose();
-                      setMoveSubOpen(false);
-                      const folderName = folderId
-                        ? folders.find((f) => f.id === folderId)?.name ?? '文件夹'
-                        : '收件箱';
-                      void moveAssetsToFolderWithUndo(ids, folderId, folderName, destination);
-                    }}
-                  />
-                </div>
-              )}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                const ids = [...menuTargetIds];
-                onClose();
-                const nextPinned = !asset.pinnedOffline;
-                void updateAssets(
-                  { assetIDs: ids, pinnedOffline: nextPinned },
-                  destination,
-                ).then(() =>
-                  pushToast({
-                    message: nextPinned
-                      ? ids.length > 1
-                        ? `已将 ${ids.length} 项设为始终保留在本地`
-                        : '已设为始终保留在本地'
-                      : ids.length > 1
-                        ? `已取消 ${ids.length} 项的始终保留`
-                        : '已取消始终保留，将按需管理空间',
-                    tone: 'info',
-                  }),
-                );
-              }}
-              className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-            >
-              <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
-                {asset.pinnedOffline ? (
-                  <Cloud16Regular className="w-4 h-4" />
-                ) : (
-                  <ArrowDownload16Regular className="w-4 h-4" />
-                )}
-              </span>
-              <span className="flex-1 min-w-0 truncate">
-                {asset.pinnedOffline
-                  ? `取消始终保留在本地${menuCountSuffix}`
-                  : `始终保留在本地${menuCountSuffix}`}
-              </span>
-            </button>
-
-            {releasableVideoIds.length > 0 && (
-              <button
-                type="button"
-                data-testid="asset-card-release-local-video"
-                onClick={() => {
-                  const ids = [...releasableVideoIds];
-                  onClose();
-                  void releaseBookmarkLocalVideos(ids, destination, { allowPinned: true });
-                }}
-                className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-              >
-                <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
-                  <Cloud16Regular className="w-4 h-4" />
-                </span>
-                <span className="flex-1 min-w-0 truncate">
-                  释放本地视频空间
-                  {releasableVideoIds.length > 1 ? ` (${releasableVideoIds.length} 项)` : ''}
-                </span>
-              </button>
-            )}
-
-            {customFramedTargetIds.length > 0 && (
-              <button
-                type="button"
-                data-testid="asset-card-reset-frame-size"
-                onClick={() => {
-                  const ids = [...customFramedTargetIds];
-                  onClose();
-                  for (const id of ids) {
-                    resetAssetCardFrameOverride(id);
-                  }
-                  pushToast({
-                    message:
-                      ids.length > 1
-                        ? `已恢复 ${ids.length} 项的默认卡片大小`
-                        : '已恢复默认卡片大小',
-                    tone: 'info',
-                  });
-                }}
-                className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-              >
-                <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
-                  <ArrowUndo16Regular className="w-4 h-4" />
-                </span>
-                <span className="flex-1 min-w-0 truncate">
-                  恢复默认卡片大小
-                  {customFramedTargetIds.length > 1 ? ` (${customFramedTargetIds.length} 项)` : ''}
-                </span>
-              </button>
-            )}
-
-            {primaryHex && (
-              <button
-                type="button"
-                onClick={() => {
-                  const hexUpper = primaryHex.toUpperCase();
-                  onClose();
-                  void copyTextToClipboard(hexUpper)
-                    .then(() => {
-                      pushToast({
-                        message: `已复制色值 ${hexUpper}`,
-                        tone: 'info',
-                      });
-                    })
-                    .catch(() => {
-                      pushToast({
-                        message: '复制色值失败',
-                        tone: 'error',
-                      });
-                    });
-                }}
-                className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-              >
-                <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
-                  <Color16Regular className="w-4 h-4" />
-                </span>
-                <span className="flex-1 min-w-0 truncate">
-                  复制主色 {primaryHex.toUpperCase()}
-                </span>
-              </button>
-            )}
-
-            {versionMenuContext.canMergeStack && (
-              <button
-                type="button"
-                data-testid="asset-card-merge-version-stack"
-                onClick={() => {
-                  const ids = [...menuTargetIds];
-                  onClose();
-                  void createVersionStack({ assetIds: ids, destination })
-                    .then((stack) => {
-                      const primary = resolvePrimaryVersionAsset(stack) ?? stack[stack.length - 1];
-                      if (primary) {
-                        setSelection([primary.id], primary.id);
-                      }
-                      pushToast({
-                        message: `已合并为历史版本组（共 ${stack.length} 版）`,
-                        tone: 'success',
-                      });
-                    })
-                    .catch((err) =>
-                      pushToast({
-                        message: err instanceof Error ? err.message : '合并历史版本失败',
-                        tone: 'error',
-                      }),
-                    );
-                }}
-                className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-              >
-                <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--accent)]">
-                  <History16Regular className="w-4 h-4" />
-                </span>
-                <span className="flex-1 min-w-0 truncate">合并为历史版本{menuCountSuffix}</span>
-              </button>
-            )}
-
-            {versionMenuContext.hasSingleCardStack && (
-              <>
-                <button
-                  type="button"
-                  data-testid="asset-card-compare-versions"
-                  onClick={() => {
-                    const sibs = versionMenuContext.stackSiblings;
-                    const base = sibs[sibs.length - 2] ?? sibs[0];
-                    const target = sibs[sibs.length - 1] ?? asset;
-                    onClose();
-                    openQuickLookInDiff({
-                      assetId: target.id,
-                      baseAssetId: base?.id ?? null,
-                      targetAssetId: target.id,
-                      mode: 'diff',
-                    });
-                  }}
-                  className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-                >
-                  <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--accent)]">
-                    <ArrowSwap16Regular className="w-4 h-4" />
-                  </span>
-                  <span className="flex-1 min-w-0 truncate">
-                    对比历史版本 ({versionMenuContext.stackSiblings.length} 版)
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="asset-card-unstack-version"
-                  onClick={() => {
-                    const id = asset.id;
-                    onClose();
-                    void unstackVersion(id, destination)
-                      .then(() =>
-                        pushToast({ message: '已拆分为独立素材', tone: 'info' }),
-                      )
-                      .catch((err) =>
-                        pushToast({
-                          message: err instanceof Error ? err.message : '拆分版本失败',
-                          tone: 'error',
-                        }),
-                      );
-                  }}
-                  className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-                >
-                  <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
-                    <BranchFork16Regular className="w-4 h-4" />
-                  </span>
-                  <span className="flex-1 min-w-0 truncate">拆分为独立素材</span>
-                </button>
-              </>
-            )}
-
-            <div className="my-1 mx-2 h-px bg-[var(--win-stroke-divider)]" />
-
-            <button
-              type="button"
-              onClick={() => {
-                const ids = [...menuTargetIds];
-                onClose();
-                pruneSelectionIds(ids);
-                void updateAssets({ assetIDs: ids, isTrashed: true }, destination, {
-                  undoMessage: `已移至回收站 (${ids.length} 项)`,
-                  undoPatch: { assetIDs: ids, isTrashed: false },
-                });
-              }}
-              className="w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left rounded-[var(--win-radius-control)] text-[var(--danger)] hover:bg-[var(--danger-soft)] transition-colors duration-[83ms] ease-[var(--win-ease-out)] cursor-pointer"
-            >
-              <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--danger)]">
-                <Delete16Regular className="w-4 h-4" />
-              </span>
-              <span className="flex-1 min-w-0 truncate">移至回收站{menuCountSuffix}</span>
-            </button>
-          </>
-        )}
-      </div>
-    </Popover>
   );
 };
 
@@ -835,10 +260,10 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
   cardRefCallback,
 }) => {
   const cardRef = useRef<HTMLDivElement | null>(null);
-  const hoverDwellTimerRef = useRef<number | null>(null);
+  const previewExitTimerRef = useRef<number | null>(null);
+  const pointerEnteredRef = useRef(false);
 
-  const [hovered, setHovered] = useState(false);
-  const [hoverDwellReady, setHoverDwellReady] = useState(false);
+  const [previewPhase, setPreviewPhase] = useState<'idle' | 'active' | 'exiting'>('idle');
   const [hoverMediaReady, setHoverMediaReady] = useState(false);
   const [hoverPreviewFailed, setHoverPreviewFailed] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
@@ -883,21 +308,47 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
     setHoverMediaReady(false);
   }, [asset.id, asset.updatedAt, effectiveThumbRev]);
 
+  const clearExitTimer = () => {
+    if (previewExitTimerRef.current !== null) {
+      window.clearTimeout(previewExitTimerRef.current);
+      previewExitTimerRef.current = null;
+    }
+  };
+
   useEffect(() => {
     return () => {
-      if (hoverDwellTimerRef.current !== null) {
-        window.clearTimeout(hoverDwellTimerRef.current);
-      }
+      clearExitTimer();
+      galleryHoverPreviewCoordinator.leave(asset.id);
     };
-  }, []);
+  }, [asset.id]);
 
-  const clearHoverDwell = () => {
-    if (hoverDwellTimerRef.current !== null) {
-      window.clearTimeout(hoverDwellTimerRef.current);
-      hoverDwellTimerRef.current = null;
+  const activateHoverPreview = () => {
+    clearExitTimer();
+    setPreviewPhase('active');
+  };
+
+  const deactivateHoverPreview = (reason: HoverDeactivateReason) => {
+    clearExitTimer();
+    if (reason === 'instant') {
+      setPreviewPhase('idle');
+      setHoverMediaReady(false);
+      return;
     }
-    setHoverDwellReady(false);
+    setPreviewPhase('exiting');
+    previewExitTimerRef.current = window.setTimeout(() => {
+      previewExitTimerRef.current = null;
+      setPreviewPhase('idle');
+      setHoverMediaReady(false);
+    }, HOVER_TIMINGS.previewFadeOutMs);
+  };
+
+  const cancelHoverPreviewNow = (
+    reason: 'press' | 'drag' | 'scroll' | 'quicklook' | 'contextmenu',
+  ) => {
+    clearExitTimer();
+    setPreviewPhase('idle');
     setHoverMediaReady(false);
+    galleryHoverPreviewCoordinator.cancelAll(reason);
   };
 
   const setMergedRef = (el: HTMLDivElement | null) => {
@@ -972,7 +423,8 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
     (asset.mediaKind === 'video' || asset.mediaKind === 'animatedImage' || hasBoundLocalVideo);
 
   const canHoverLivePreview =
-    hovered && hoverDwellReady && !hoverPreviewFailed && supportsHoverPlayback;
+    previewPhase !== 'idle' && !hoverPreviewFailed && supportsHoverPlayback;
+  const showHoverOverlay = previewPhase === 'active' && hoverMediaReady;
 
   const cachedOriginalUrl = canHoverLivePreview
     ? transport.originalUrl(asset.id, { cachedOnly: true })
@@ -1022,7 +474,7 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
     : null;
 
   const handleOpenQuickLook = () => {
-    clearHoverDwell();
+    cancelHoverPreviewNow('quicklook');
     if (isPlainWebBookmark && asset.sourceURL) {
       void transport
         .openExternalUrl(asset.sourceURL)
@@ -1237,7 +689,7 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
         data-asset-hex={cardBackdropHex}
         data-asset-colors={paletteHexes || undefined}
         onPointerDown={(e) => {
-          clearHoverDwell();
+          cancelHoverPreviewNow('press');
           if ((e.target as HTMLElement).closest('button')) return;
           beginPointerDrag(e, {
             kind: 'assets',
@@ -1247,23 +699,47 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
             sourceIndex: reorderIndex,
           });
         }}
-        onMouseEnter={() => {
-          setHovered(true);
+        onPointerEnter={(e) => {
+          pointerEnteredRef.current = true;
+          if (e.pointerType === 'touch') return;
+          setHoverPreviewFailed(false);
+          if (supportsHoverPlayback && !isSystemMotionReduced()) {
+            galleryHoverPreviewCoordinator.enter(
+              asset.id,
+              e.clientX,
+              e.clientY,
+              activateHoverPreview,
+              deactivateHoverPreview,
+            );
+          }
+        }}
+        onPointerMove={(e) => {
+          if (e.pointerType === 'touch') return;
+          if (supportsHoverPlayback && !isSystemMotionReduced()) {
+            galleryHoverPreviewCoordinator.move(asset.id, e.clientX, e.clientY);
+          }
+        }}
+        onPointerLeave={(e) => {
+          pointerEnteredRef.current = false;
+          if (e.pointerType === 'touch') return;
+          galleryHoverPreviewCoordinator.leave(asset.id);
+        }}
+        onMouseEnter={(e) => {
           setHoverPreviewFailed(false);
           onHoverChange?.(asset.id, true);
-          if (supportsHoverPlayback) {
-            if (hoverDwellTimerRef.current !== null) {
-              window.clearTimeout(hoverDwellTimerRef.current);
-            }
-            hoverDwellTimerRef.current = window.setTimeout(() => {
-              hoverDwellTimerRef.current = null;
-              setHoverDwellReady(true);
-            }, 140);
+          if (!pointerEnteredRef.current && supportsHoverPlayback && !isSystemMotionReduced()) {
+            galleryHoverPreviewCoordinator.enter(
+              asset.id,
+              e.clientX,
+              e.clientY,
+              activateHoverPreview,
+              deactivateHoverPreview,
+            );
           }
         }}
         onMouseLeave={() => {
-          setHovered(false);
-          clearHoverDwell();
+          pointerEnteredRef.current = false;
+          galleryHoverPreviewCoordinator.leave(asset.id);
           onHoverChange?.(asset.id, false);
         }}
         onClick={(e) => {
@@ -1282,7 +758,7 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          clearHoverDwell();
+          cancelHoverPreviewNow('contextmenu');
           const latestSel = useCoordinatorStore.getState().selectedAssetIds;
           let snapshotIds: string[];
           if (latestSel.includes(asset.id) && latestSel.length > 1) {
@@ -1704,18 +1180,19 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
               className="block w-full h-full object-cover charkle-media-zoom"
             />
 
-            {/* Strictly cached-only muted hover live preview (140ms dwell debounce + zero black-frame flash) */}
+            {/* Strictly cached-only muted hover live preview (500ms cold / 60ms warm + velocity gate) */}
             {canHoverLivePreview &&
               cachedOriginalUrl &&
               (asset.mediaKind === 'video' || hasBoundLocalVideo) && (
               <>
                 <HoverVideoPreview
                   src={cachedOriginalUrl}
-                  ready={hoverMediaReady}
+                  show={showHoverOverlay}
+                  exiting={previewPhase === 'exiting'}
                   onReady={() => setHoverMediaReady(true)}
                   onError={() => setHoverPreviewFailed(true)}
                 />
-                {hoverMediaReady && width >= 92 && height >= 64 && (
+                {showHoverOverlay && width >= 92 && height >= 64 && (
                   <span
                     aria-hidden="true"
                     className="pointer-events-none absolute top-1.5 right-1.5 z-10 h-5 w-5 rounded-full bg-black/55 text-white/90 inline-flex items-center justify-center"
@@ -1733,8 +1210,8 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
                 onLoad={() => setHoverMediaReady(true)}
                 onError={() => setHoverPreviewFailed(true)}
                 className={[
-                  'absolute inset-0 w-full h-full object-cover transition-opacity duration-150',
-                  hoverMediaReady ? 'opacity-100' : 'opacity-0',
+                  'absolute inset-0 w-full h-full object-cover transition-opacity ease-[var(--win-ease-out)]',
+                  showHoverOverlay ? 'opacity-100 duration-[250ms]' : 'opacity-0 duration-[140ms]',
                 ].join(' ')}
               />
             )}
@@ -1799,54 +1276,63 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
               asset.mediaKind === 'webBookmark' &&
               Boolean(social?.hasVideo || asset.richMetadata?.webPage?.hasVideo);
             const badgeTooltip = hasBoundLocalVideo
-              ? `${mediaBadge ?? '视频'} · 已缓存本地视频（${asset.pinnedOffline ? '始终保留离线' : '按需缓存'}）`
+              ? `${mediaBadge ?? '视频'}，已缓存本地视频（${asset.pinnedOffline ? '始终保留离线' : '按需缓存'}）`
               : isOnlineBookmarkVideo
-                ? `${mediaBadge ?? '视频'} · 仅在线书签（未下载本地视频）`
+                ? `${mediaBadge ?? '视频'}，仅在线书签`
                 : asset.pinnedOffline
-                  ? `${mediaBadge ? `${mediaBadge} · ` : ''}已始终保留在本地`
+                  ? `${mediaBadge ? `${mediaBadge}，` : ''}已始终保留在本地`
                   : undefined;
 
             if (mediaBadge) {
+              const badgeEl = (
+                <span
+                  data-testid={
+                    hasBoundLocalVideo
+                      ? 'asset-card-local-video-badge'
+                      : 'asset-card-media-badge'
+                  }
+                  aria-label={badgeTooltip}
+                  className={[
+                    'pointer-events-auto h-5 px-1.5 rounded-[var(--win-radius-control)] text-[10px] font-semibold charkle-tabular inline-flex items-center gap-1',
+                    isXiaohongshu
+                      ? 'bg-[#FF2442] text-white shadow-[0_1px_4px_rgba(255,36,66,0.35)]'
+                      : isDouyin
+                        ? 'bg-[#161823]/92 text-white border border-white/15 shadow-[0_1px_4px_rgba(0,0,0,0.32)]'
+                        : 'bg-black/58 text-white/95 charkle-mono',
+                  ].join(' ')}
+                >
+                  {hasBoundLocalVideo ? (
+                    <span
+                      aria-hidden="true"
+                      className={[
+                        'w-1.5 h-1.5 rounded-full shrink-0',
+                        asset.pinnedOffline ? 'bg-[#34D399]' : 'bg-[#60A5FA]',
+                      ].join(' ')}
+                    />
+                  ) : isOnlineBookmarkVideo ? (
+                    <span
+                      aria-hidden="true"
+                      className="w-1.5 h-1.5 rounded-full border border-white/60 shrink-0"
+                    />
+                  ) : asset.pinnedOffline ? (
+                    <span
+                      aria-hidden="true"
+                      className="w-1.5 h-1.5 rounded-full bg-[#34D399] shrink-0"
+                    />
+                  ) : null}
+                  {asset.mediaKind === 'model3D' && <Cube16Regular className="w-2.5 h-2.5" />}
+                  <span>{mediaBadge}</span>
+                </span>
+              );
               return (
                 <div className="pointer-events-none absolute top-1.5 right-1.5 flex items-center">
-                  <span
-                    data-testid={
-                      hasBoundLocalVideo
-                        ? 'asset-card-local-video-badge'
-                        : 'asset-card-media-badge'
-                    }
-                    title={badgeTooltip}
-                    className={[
-                      'pointer-events-auto h-5 px-1.5 rounded-[var(--win-radius-control)] text-[10px] font-semibold charkle-tabular inline-flex items-center gap-1',
-                      isXiaohongshu
-                        ? 'bg-[#FF2442] text-white shadow-[0_1px_4px_rgba(255,36,66,0.35)]'
-                        : isDouyin
-                          ? 'bg-[#161823]/92 text-white border border-white/15 shadow-[0_1px_4px_rgba(0,0,0,0.32)]'
-                          : 'bg-black/58 text-white/95 charkle-mono',
-                    ].join(' ')}
-                  >
-                    {hasBoundLocalVideo ? (
-                      <span
-                        aria-hidden="true"
-                        className={[
-                          'w-1.5 h-1.5 rounded-full shrink-0',
-                          asset.pinnedOffline ? 'bg-[#34D399]' : 'bg-[#60A5FA]',
-                        ].join(' ')}
-                      />
-                    ) : isOnlineBookmarkVideo ? (
-                      <span
-                        aria-hidden="true"
-                        className="w-1.5 h-1.5 rounded-full border border-white/60 shrink-0"
-                      />
-                    ) : asset.pinnedOffline ? (
-                      <span
-                        aria-hidden="true"
-                        className="w-1.5 h-1.5 rounded-full bg-[#34D399] shrink-0"
-                      />
-                    ) : null}
-                    {asset.mediaKind === 'model3D' && <Cube16Regular className="w-2.5 h-2.5" />}
-                    <span>{mediaBadge}</span>
-                  </span>
+                  {badgeTooltip ? (
+                    <Tooltip content={badgeTooltip} side="top">
+                      {badgeEl}
+                    </Tooltip>
+                  ) : (
+                    badgeEl
+                  )}
                 </div>
               );
             }
@@ -1854,12 +1340,14 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
             if (asset.pinnedOffline) {
               return (
                 <div className="pointer-events-none absolute top-1.5 right-1.5 flex items-center">
-                  <span
-                    title="已始终保留在本地"
-                    className="pointer-events-auto h-[18px] w-[18px] rounded-[var(--win-radius-control)] bg-black/52 border border-white/20 text-white/92 inline-flex items-center justify-center"
-                  >
-                    <ArrowDownload16Regular className="w-3 h-3" />
-                  </span>
+                  <Tooltip content="已始终保留在本地" side="top">
+                    <span
+                      aria-label="已始终保留在本地"
+                      className="pointer-events-auto h-[18px] w-[18px] rounded-[var(--win-radius-control)] bg-black/52 border border-white/20 text-white/92 inline-flex items-center justify-center"
+                    >
+                      <ArrowDownload16Regular className="w-3 h-3" />
+                    </span>
+                  </Tooltip>
                 </div>
               );
             }
@@ -1870,21 +1358,25 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
         {/* Compact version stack badge (shown only when 2+ versions exist in this stack) */}
         {versionStackCount >= 2 && (
           <div className="pointer-events-none absolute bottom-1.5 left-1.5 z-10 flex items-center">
-            <span
-              data-testid="asset-card-version-badge"
-              title={`共 ${versionStackCount} 个历史版本${
+            <Tooltip
+              content={`共 ${versionStackCount} 个历史版本${
                 versionStackNewerCount > 0
-                  ? ` · 主版本之后另有 ${versionStackNewerCount} 个更新版本`
+                  ? `，主版本之后另有 ${versionStackNewerCount} 个更新版本`
                   : ''
               }`}
-              className="pointer-events-auto h-5 px-1.5 rounded-[var(--win-radius-control)] bg-black/62 border border-white/15 text-white/95 text-[10px] font-semibold charkle-mono charkle-tabular inline-flex items-center gap-1"
+              side="top"
             >
-              <History16Regular className="w-2.5 h-2.5 shrink-0" />
-              <span>v{asset.richMetadata?.versionStack?.versionNumber ?? versionStackCount}</span>
-              {versionStackNewerCount > 0 && (
-                <span className="text-amber-300">+{versionStackNewerCount}</span>
-              )}
-            </span>
+              <span
+                data-testid="asset-card-version-badge"
+                className="pointer-events-auto h-5 px-1.5 rounded-[var(--win-radius-control)] bg-black/62 border border-white/15 text-white/95 text-[10px] font-semibold charkle-mono charkle-tabular inline-flex items-center gap-1"
+              >
+                <History16Regular className="w-2.5 h-2.5 shrink-0" />
+                <span>v{asset.richMetadata?.versionStack?.versionNumber ?? versionStackCount}</span>
+                {versionStackNewerCount > 0 && (
+                  <span className="text-amber-300">+{versionStackNewerCount}</span>
+                )}
+              </span>
+            </Tooltip>
           </div>
         )}
 

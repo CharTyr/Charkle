@@ -177,10 +177,37 @@ struct MobileButtonStyle: ButtonStyle {
 
 /// Precision hairline-divided inspector section rendered directly on `MobileTheme.inspectorBackground`
 /// without redundant card-in-card shells, matching macOS `CharkleInspectorSection`.
+/// iPad inspector reorder actions shown on a section header's context menu (long press / right click).
+struct MobileInspectorSectionMenuActions {
+    var canMoveUp: Bool
+    var canMoveDown: Bool
+    var isCollapsed: Bool
+    var isCustomized: Bool
+    var onMoveUp: () -> Void
+    var onMoveDown: () -> Void
+    var onMoveToTop: () -> Void
+    var onMoveToBottom: () -> Void
+    var onToggleCollapse: () -> Void
+    var onHide: () -> Void
+    var onReset: () -> Void
+}
+
+private struct MobileInspectorSectionMenuKey: EnvironmentKey {
+    static let defaultValue: MobileInspectorSectionMenuActions? = nil
+}
+
+extension EnvironmentValues {
+    var mobileInspectorSectionMenu: MobileInspectorSectionMenuActions? {
+        get { self[MobileInspectorSectionMenuKey.self] }
+        set { self[MobileInspectorSectionMenuKey.self] = newValue }
+    }
+}
+
 struct MobileInspectorSection<HeaderTrailing: View, Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.mobileInspectorSectionMenu) private var sectionMenu
 
     let title: String
     let showsTopDivider: Bool
@@ -257,6 +284,29 @@ struct MobileInspectorSection<HeaderTrailing: View, Content: View>: View {
                     }
 
                     headerTrailing
+                }
+                .contextMenu {
+                    if let sectionMenu {
+                        Button("上移", systemImage: "arrow.up", action: sectionMenu.onMoveUp)
+                            .disabled(!sectionMenu.canMoveUp)
+                        Button("下移", systemImage: "arrow.down", action: sectionMenu.onMoveDown)
+                            .disabled(!sectionMenu.canMoveDown)
+                        Button("移至顶部", systemImage: "arrow.up.to.line", action: sectionMenu.onMoveToTop)
+                            .disabled(!sectionMenu.canMoveUp)
+                        Button("移至底部", systemImage: "arrow.down.to.line", action: sectionMenu.onMoveToBottom)
+                            .disabled(!sectionMenu.canMoveDown)
+                        Divider()
+                        Button(
+                            sectionMenu.isCollapsed ? "展开此板块" : "折叠此板块",
+                            systemImage: sectionMenu.isCollapsed ? "chevron.down" : "chevron.up",
+                            action: sectionMenu.onToggleCollapse
+                        )
+                        Button("隐藏此板块", systemImage: "eye.slash", action: sectionMenu.onHide)
+                        if sectionMenu.isCustomized {
+                            Divider()
+                            Button("恢复默认设置", systemImage: "arrow.counterclockwise", action: sectionMenu.onReset)
+                        }
+                    }
                 }
 
                 if effectivelyExpanded {
@@ -342,10 +392,31 @@ struct MobileInspectorSpecRow: View {
     let label: String
     let value: String
     var isTechnicalValue: Bool = false
+    var lineLimit: Int? = nil
+    /// When set, tapping the row copies this value (e.g. raw `1920×1080`) and calls `onCopy`.
+    var copyValue: String? = nil
+    var onCopy: ((String) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        if let copyValue {
+            Button {
+                UIPasteboard.general.string = copyValue
+                MobileHaptics.light()
+                onCopy?(copyValue)
+            } label: {
+                row(showsCopyGlyph: true)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("轻点复制")
+        } else {
+            row(showsCopyGlyph: false)
+        }
+    }
+
+    private func row(showsCopyGlyph: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text(label)
                 .font(MobileTheme.text(.caption))
@@ -360,7 +431,15 @@ struct MobileInspectorSpecRow: View {
                 )
                 .foregroundStyle(.primary)
                 .multilineTextAlignment(.trailing)
+                .lineLimit(lineLimit)
+                .fixedSize(horizontal: false, vertical: lineLimit != nil)
                 .textSelection(.enabled)
+            if showsCopyGlyph {
+                Image(systemName: "doc.on.doc")
+                    .font(MobileTheme.text(.caption))
+                    .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
+                    .accessibilityHidden(true)
+            }
         }
     }
 }

@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreGraphics
 import CryptoKit
 import Foundation
@@ -76,6 +77,44 @@ struct VideoStudioClipsAuthCacheTests {
     }
 
     // MARK: - AC-1: Wire Contract, Validation, FTS5/Pinyin, Smart Folder, Dedup Merge & Bounded ClipThumbnails
+
+    @Test("Editing an existing clip preserves its identity and removes its local keyframe")
+    func clipEditPreservesIdentityAndRemovesThumbnail() async throws {
+        let root = try makeTempDir(prefix: "charkle-clip-edit")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = try BackendFixture.makeEngine(root)
+        let video = try makeFakeMP4File(in: root)
+        let imported = try await engine.ingest([.fileURL(video)], targetFolderID: nil, targetBoardID: nil)
+        let asset = try #require(imported.first)
+
+        let created = try await engine.upsertVideoClipAnnotation(
+            assetID: asset.id,
+            input: VideoClipAnnotationInput(startSeconds: 1, endSeconds: 3, title: "原始片段"),
+            thumbnailData: makeTestJPEGData(width: 160, height: 90)
+        )
+        let original = try #require(created.videoClipAnnotations.first)
+        let clipID = try #require(UUID(uuidString: original.id))
+        let thumbnail = try #require(await engine.clipThumbnailURL(assetID: asset.id, clipID: clipID))
+        #expect(FileManager.default.fileExists(atPath: thumbnail.path))
+
+        let edited = try await engine.upsertVideoClipAnnotation(
+            assetID: asset.id,
+            input: VideoClipAnnotationInput(
+                id: original.id, startSeconds: 2, endSeconds: 5, title: "编辑片段", removeThumbnail: true
+            )
+        )
+        #expect(edited.videoClipAnnotations.count == 1)
+        let updated = try #require(edited.videoClipAnnotations.first)
+        #expect(updated.id == original.id)
+        #expect(updated.createdAt == original.createdAt)
+        #expect(updated.updatedAt > original.updatedAt)
+        #expect(updated.startSeconds == 2 && updated.endSeconds == 5)
+        #expect(updated.title == "编辑片段")
+        #expect(!updated.hasThumbnail)
+        #expect(await engine.clipThumbnailURL(assetID: asset.id, clipID: clipID) == nil)
+        #expect(!FileManager.default.fileExists(atPath: thumbnail.path))
+        #expect(try await engine.fetchAsset(id: asset.id)?.videoClipAnnotations == [updated])
+    }
 
     @Test("AssetRichMetadata preserves 8-byte CoW stride, omits empty videoClipAnnotations on wire, and canonicalizes round-trip JSON")
     func wireContractAndCoWStride() throws {
@@ -719,6 +758,328 @@ struct VideoStudioClipsAuthCacheTests {
     }
     #endif
 
+    @Test("iOS native quality compatibility checks the container, codecs, stream and tool requirements")
+    func nativeIOSQualityCompatibility() {
+        let compatible = VideoQualityOption(id: "native", label: "720p", height: 720)
+        for container in ["mp4", "MOV", "m4v", ""] {
+            var option = compatible
+            option.container = container
+            option.codec = "H.264"
+            #expect(option.isNativelyDownloadableAndPlayableOnIOS)
+        }
+        #expect(compatible.isNativelyDownloadableAndPlayableOnIOS)
+        for codec in ["VP8", "vp08.00", "VP9", "vp09.00", "AV1", "av01.0.04M.08"] {
+            var option = compatible
+            option.codec = codec
+            #expect(!option.isNativelyDownloadableAndPlayableOnIOS)
+        }
+        let incompatible: [WritableKeyPath<VideoQualityOption, Bool>] = [\.requiresYtDlp, \.requiresFFmpeg]
+        for flag in incompatible {
+            var option = compatible
+            option[keyPath: flag] = true
+            #expect(!option.isNativelyDownloadableAndPlayableOnIOS)
+        }
+        var option = compatible
+        option.container = "webm"
+        #expect(!option.isNativelyDownloadableAndPlayableOnIOS)
+        option = compatible
+        option.isAudioVideoMuxed = false
+        #expect(!option.isNativelyDownloadableAndPlayableOnIOS)
+        option = compatible
+        option.directVideoURL = "https://cdn.example/video.M3U8?token=fixture"
+        #expect(!option.isNativelyDownloadableAndPlayableOnIOS)
+    }
+
+    @Test("Bilibili progressive probing lists delivered qualities and limits cookies to Bilibili hosts")
+    func bilibiliProgressiveGuestAndSignedIn() async throws {
+        let bvid = "BV1xx411c7mD"
+        let cookieFixture = "SESSDATA=fixture"
+        let partCID = try #require(VideoPlatformResolver.bilibiliCID(
+            in: ["cid": 111, "pages": [["page": 2, "cid": 222]]], part: 2
+        ))
+
+        for signedIn in [false, true] {
+            let options = await VideoDownloadProber.probeBilibiliProgressiveOptions(
+                bvid: bvid, cid: partCID, isSignedIn: signedIn,
+                wbiKeys: (imgKey: String(repeating: "a", count: 32), subKey: String(repeating: "b", count: 32)),
+                cookieHeader: { host in host == "api.bilibili.com" && signedIn ? cookieFixture : nil }
+            ) { request in
+                let url = try #require(request.url)
+                #expect(url.host() == "api.bilibili.com")
+                #expect(url.path == "/x/player/wbi/playurl")
+                let correctCookie = request.value(forHTTPHeaderField: "Cookie") == (signedIn ? cookieFixture : nil)
+                #expect(correctCookie)
+                #expect(!request.httpShouldHandleCookies)
+                let query = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+                #expect(query.first { $0.name == "fnval" }?.value == "1")
+                #expect(query.first { $0.name == "cid" }?.value == "222")
+                #expect(query.first { $0.name == "w_rid" }?.value != nil)
+                let qn = try #require(query.first { $0.name == "qn" }?.value.flatMap { Int($0) })
+                if !signedIn { #expect(qn != 80) }
+                // The response advertises 16 but actually sends 32. Keep only exactly delivered choices.
+                let deliveredQN = qn == 16 ? 32 : qn
+                return Data("""
+                    {"code":0,"data":{"quality":\(deliveredQN),"accept_quality":[80,64,32,16],"format":"mp4",
+                    "video_codecid":7,"durl":[{"url":"https://cdn.example/\(deliveredQN).mp4","size":4242}]}}
+                    """.utf8)
+            }
+            #expect(options.map(\.bilibiliQN) == [80, 64, 32])
+            #expect(options.allSatisfy { $0.isNativelyDownloadableAndPlayableOnIOS })
+            #expect(options.first?.requiresLogin == !signedIn)
+            #expect(options.first?.directVideoURL == (signedIn ? "https://cdn.example/80.mp4" : nil))
+            #expect(options.dropFirst().allSatisfy { $0.directVideoURL != nil && $0.estimatedBytes == 4242 })
+        }
+
+        for raw in ["https://cdn.example/playurl", "https://bilibili.com.example/playurl", "http://api.bilibili.com/playurl"] {
+            let url = try #require(URL(string: raw))
+            let request = VideoDownloadProber.bilibiliProgressiveRequest(url: url, bvid: bvid) { _ in
+                Issue.record("Must not read the cookie header for this URL")
+                return cookieFixture
+            }
+            let hasCookie = request.value(forHTTPHeaderField: "Cookie") != nil
+            #expect(!hasCookie)
+        }
+
+        let multipart = Data("""
+            {"code":0,"data":{"quality":64,"format":"mp4","durl":[
+            {"url":"https://cdn.example/1.mp4"},{"url":"https://cdn.example/2.mp4"}]}}
+            """.utf8)
+        #expect(VideoDownloadProber.buildBilibiliProgressiveOption(playurlResponse: multipart, requestedQN: 64) == nil)
+    }
+
+    @Test("Bilibili progressive resolution refreshes the CID when the part or video changes")
+    func nativeBilibiliProgressivePartResolution() async throws {
+        let bvid = "BV1xx411c7mD"
+        let otherBVID = "BV0123456789"
+        let storedWatchURL = "https://www.bilibili.com/video/\(bvid)?p=2"
+        let session = nativeVideoFixtureSession()
+        defer { session.invalidateAndCancel() }
+        let cases: [(String, String, Int64)] = [
+            (storedWatchURL, bvid, 999),
+            ("https://www.bilibili.com/video/\(bvid)?p=1", bvid, 111),
+            ("https://www.bilibili.com/video/\(bvid)", bvid, 111),
+            ("https://www.bilibili.com/video/\(otherBVID)?p=1", otherBVID, 333),
+            ("https://b23.tv/fixture?p=1", bvid, 111),
+            ("https://b23.tv/fixture", bvid, 999)
+        ]
+        for (watchURL, expectedBVID, expectedCID) in cases {
+            let resolved = try #require(await VideoPlatformResolver.resolveBilibiliProgressiveIDs(
+                bvid: bvid, cid: 999, storedWatchURL: storedWatchURL, watchURL: watchURL,
+                session: session, validateURL: VideoNetworkSafety.isAllowedPublicURL
+            ))
+            #expect(resolved.bvid == expectedBVID)
+            #expect(resolved.cid == expectedCID)
+        }
+        let blocked = await VideoPlatformResolver.resolveBilibiliProgressiveIDs(
+            bvid: bvid, cid: 999, storedWatchURL: storedWatchURL, watchURL: "https://b23.tv/fixture",
+            session: session, validateURL: { $0.host() != "b23.tv" }
+        )
+        #expect(blocked == nil)
+    }
+
+    @Test("Native media requests attach stored credentials only to matching HTTPS URLs")
+    func nativeVideoCookieURLScope() throws {
+        let cookies = [
+            VideoCookieEntry(domain: "www.douyin.com", includeSubdomains: false, path: "/media",
+                             name: "secure_fixture", value: "synthetic-value"),
+            VideoCookieEntry(domain: ".douyin.com", path: "/media", secure: false,
+                             name: "regular_fixture", value: "synthetic-value"),
+            VideoCookieEntry(domain: "third-party.example", name: "unrelated_fixture", value: "synthetic-value")
+        ]
+        let cases: [(String, Bool, Set<String>)] = [
+            ("https://www.douyin.com/media/video", true, ["secure_fixture", "regular_fixture"]),
+            ("https://v.douyin.com/media/video", true, ["regular_fixture"]),
+            ("https://www.douyin.com/media-other/video", true, []),
+            ("http://www.douyin.com/media/video", false, []),
+            ("https://www.douyin.com.third-party.example/media/video", false, []),
+            ("https://third-party.example/media/video", false, [])
+        ]
+        for (raw, shouldReadVault, expectedNames) in cases {
+            let url = try #require(URL(string: raw))
+            var didReadVault = false
+            let request = VideoDownloadProber.nativeVideoRequest(url: url, platform: .douyin, referer: "") { platform, url in
+                VideoAuthVaultStore.cookieHeader(for: platform, requestURL: url) {
+                    didReadVault = true
+                    return cookies
+                }
+            }
+            let names = request.value(forHTTPHeaderField: "Cookie")?.split(separator: ";").compactMap {
+                $0.split(separator: "=", maxSplits: 1).first?.trimmingCharacters(in: .whitespaces)
+            } ?? []
+            #expect(!request.httpShouldHandleCookies)
+            #expect(didReadVault == shouldReadVault)
+            #expect(Set(names) == expectedNames)
+        }
+    }
+
+    @Test("Native direct-link probing skips 404s and redirected pages before selecting an extensionless MP4")
+    func nativeDirectLinkProbeChecksResponseAndSignature() async throws {
+        let baseURL = "https://cdn.example"
+        let candidates = ["/dead.mp4", "/redirect.mp4", "/disguised.mp4", "/play", "/later.mp4"].map { baseURL + $0 }
+        var checkedPaths: [String] = []
+        let option = await VideoDownloadProber.probeNativeWebCandidates(
+            candidates, platform: .douyin, referer: DouyinURLParser.referer,
+            validateURL: VideoNetworkSafety.isAllowedPublicURL
+        ) { request in
+            let url = try #require(request.url)
+            checkedPaths.append(url.path)
+            #expect(request.httpMethod == "GET")
+            #expect(request.value(forHTTPHeaderField: "Range") == "bytes=0-63")
+            let mp4Prefix = Data([0, 0, 0, 20]) + Data("ftypmp42".utf8) + Data([0, 0, 0, 0]) + Data("isom".utf8)
+            let responseURL = url.path == "/redirect.mp4" ? url.deletingLastPathComponent().appending(path: "login") : url
+            let (status, mime, prefix): (Int, String, Data) = switch url.path {
+            case "/dead.mp4": (404, "video/mp4", mp4Prefix)
+            case "/redirect.mp4": (200, "text/html", Data("<html>Login required</html>".utf8))
+            case "/disguised.mp4": (200, "video/mp4", Data("<html>Access denied</html>".utf8))
+            default: (206, "application/octet-stream", mp4Prefix)
+            }
+            let response = HTTPURLResponse(url: responseURL, statusCode: status, httpVersion: nil, headerFields: [
+                "Content-Type": mime, "Content-Range": "bytes 0-19/1000"
+            ])
+            return (prefix, response)
+        }
+        #expect(checkedPaths == ["/dead.mp4", "/redirect.mp4", "/disguised.mp4", "/play"])
+        #expect(option?.container == "mp4")
+        #expect(option?.estimatedBytes == 1000)
+        #expect(option?.directVideoURL == baseURL + "/play")
+    }
+
+    @Test("Native download rejects empty, incomplete and non-video responses before installing")
+    func nativeDownloadRejectsInvalidFiles() async throws {
+        let root = try makeTempDir(prefix: "charkle-native-download")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = try #require(URL(string: "https://8.8.8.8/video"))
+        let destination = root.appending(path: "offline.mp4")
+        let temporary = root.appending(path: "session.tmp")
+        let html = Data("<html>Access denied</html>".utf8)
+        let cases: [(Int, [String: String], Data, String)] = [
+            (204, [:], Data(), "视频为空或下载不完整"),
+            (200, ["Content-Type": "video/mp4", "Content-Length": "1000"], html, "视频为空或下载不完整"),
+            (200, ["Content-Type": "application/octet-stream"], html, "无法播放或没有视频轨道"),
+            (206, ["Content-Type": "video/mp4", "Content-Range": "bytes 0-24/1000"], html, "部分视频内容"),
+            (403, [:], Data(), "视频链接可能已过期"),
+            (410, [:], Data(), "视频链接可能已过期")
+        ]
+        for (status, headers, body, message) in cases {
+            try body.write(to: temporary)
+            let response = try #require(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers))
+            do {
+                try await VideoDownloadProber.downloadNativeFile(URLRequest(url: url), to: destination) { _ in
+                    (temporary, response)
+                }
+                Issue.record("Expected native download validation to fail for HTTP \(status)")
+            } catch let error as VideoPlatformDownloadError {
+                #expect(error.localizedDescription.contains(message), "HTTP \(status): \(error.localizedDescription)")
+            }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+        }
+    }
+
+    @Test("Native download installs a playable MP4 and preserves cancellation on transfer errors")
+    func nativeDownloadAcceptsPlayableFile() async throws {
+        let root = try makeTempDir(prefix: "charkle-native-playable")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = try #require(URL(string: "https://8.8.8.8/video"))
+        let request = URLRequest(url: url)
+        let destination = root.appending(path: "offline.mp4")
+        await #expect(throws: CancellationError.self) {
+            try await VideoDownloadProber.downloadNativeFile(request, to: destination) { _ in
+                throw URLError(.cancelled, userInfo: [NSURLErrorFailingURLErrorKey: url])
+            }
+        }
+        do {
+            try await VideoDownloadProber.downloadNativeFile(request, to: destination) { _ in
+                throw URLError(.timedOut, userInfo: [NSURLErrorFailingURLErrorKey: url])
+            }
+            Issue.record("Expected timeout to be reported as a download failure")
+        } catch let error as VideoPlatformDownloadError {
+            #expect(error.localizedDescription.contains("请检查网络连接后重试"))
+            #expect(!error.localizedDescription.contains(url.absoluteString))
+        }
+
+        let source = root.appending(path: "fixture.mp4")
+        let writer = try AVAssetWriter(outputURL: source, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 32, AVVideoHeightKey: 32
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: 32, kCVPixelBufferHeightKey as String: 32
+        ])
+        try #require(writer.canAdd(input))
+        writer.add(input)
+        try #require(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        let pool = try #require(adaptor.pixelBufferPool)
+        var buffer: CVPixelBuffer?
+        try #require(CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer) == kCVReturnSuccess)
+        try #require(input.isReadyForMoreMediaData)
+        try #require(adaptor.append(try #require(buffer), withPresentationTime: .zero))
+        input.markAsFinished()
+        writer.endSession(atSourceTime: CMTime(value: 1, timescale: 24))
+        await writer.finishWriting()
+        try #require(writer.status == .completed)
+
+        let data = try Data(contentsOf: source)
+        let temporary = root.appending(path: "session.tmp")
+        try FileManager.default.moveItem(at: source, to: temporary)
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: [
+            "Content-Type": "video/mp4", "Content-Length": "\(data.count)"
+        ]))
+        try await VideoDownloadProber.downloadNativeFile(request, to: destination) { _ in (temporary, response) }
+        #expect(try Data(contentsOf: destination) == data)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path) == ["offline.mp4"])
+    }
+
+    @Test("Native YouTube probing skips cipher-only clients and keeps the issuing client's user agent")
+    func nativeYouTubeProbeUsesMatchingUserAgent() async throws {
+        let session = nativeVideoFixtureSession()
+        defer { session.invalidateAndCancel() }
+        let options = await VideoPlatformResolver.fetchNativeYouTubeQualityOptions(videoID: "fixture1234", session: session)
+        let option = try #require(options.first)
+        #expect(options.map(\.height) == [360])
+        let directURL = try #require(option.directVideoURL.flatMap { URL(string: $0) })
+        let userAgent = try #require(option.directVideoUserAgent)
+        #expect(userAgent.contains("com.google.android.youtube"))
+        let request = VideoDownloadProber.nativeVideoRequest(
+            url: directURL, platform: .youtube, referer: "", userAgent: userAgent, cookieHeader: { _, _ in nil }
+        )
+        #expect(request.value(forHTTPHeaderField: "User-Agent") == userAgent)
+    }
+
+    private func nativeVideoFixtureSession() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [NativeVideoFixtureHTTP.self]
+        return URLSession(configuration: configuration)
+    }
+
+    @Test("YouTube native probing keeps only real progressive MP4 options")
+    func youtubeNativeProgressiveOptionsOnly() {
+        let playable: [String: Any] = [
+            "height": 720, "mimeType": "video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"",
+            "url": "https://cdn.example/playback"
+        ]
+        let unsupported: [[String: Any]] = [
+            ["height": 720, "fps": 240, "mimeType": "video/mp4; codecs=\"av01.0.04M.08\"", "url": "https://cdn.example/av1.mp4"],
+            ["height": 480, "mimeType": "video/webm", "url": "https://cdn.example/video.webm"],
+            ["height": 360, "mimeType": "video/mp4", "signatureCipher": "fixture"],
+            ["height": 240, "mimeType": "video/mp4", "url": "https://cdn.example/stream.m3u8"]
+        ]
+        let adaptive = [["height": 1080, "mimeType": "video/mp4", "url": "https://cdn.example/adaptive.mp4"]] as [[String: Any]]
+        let options = VideoDownloadProber.buildYouTubeInnerTubeQualityOptions(
+            playerResponse: ["streamingData": ["formats": unsupported + [playable], "adaptiveFormats": adaptive]],
+            nativeOnly: true
+        )
+        #expect(options.map(\.height) == [720])
+        #expect(options.first?.directVideoURL == "https://cdn.example/playback")
+        #expect(options.first?.isNativelyDownloadableAndPlayableOnIOS == true)
+        #expect(VideoDownloadProber.buildYouTubeInnerTubeQualityOptions(
+            playerResponse: ["streamingData": ["formats": unsupported, "adaptiveFormats": adaptive]],
+            nativeOnly: true
+        ).isEmpty)
+        #expect(VideoDownloadProber.buildYouTubeInnerTubeQualityOptions(playerResponse: [:], nativeOnly: true).isEmpty)
+    }
+
     @Test("YouTube keeps 4320p and requires yt-dlp for a progressive entry without a direct URL")
     func youtubeQualityWithoutDirectURL() {
         let sample: [String: Any] = ["streamingData": [
@@ -889,5 +1250,52 @@ struct VideoStudioClipsAuthCacheTests {
         #expect(xmlAsset.isPlainTextDocument)
         #expect(tsvAsset.isPlainTextDocument)
         #expect(MediaPipeline.mimeType(fileName: "deck.ppsx") == "application/vnd.openxmlformats-officedocument.presentationml.slideshow")
+    }
+}
+
+private final class NativeVideoFixtureHTTP: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url, let host = url.host() else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        var responseURL = url
+        let body: String
+        switch (host, url.path) {
+        case ("b23.tv", "/fixture"):
+            if let expanded = URL(string: "https://www.bilibili.com/video/BV1xx411c7mD?p=2") {
+                responseURL = expanded
+            }
+            body = "{}"
+        case ("api.bilibili.com", "/x/web-interface/view"):
+            let bvid = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first { $0.name == "bvid" }?.value ?? ""
+            let cid = bvid == "BV1xx411c7mD" ? 111 : 333
+            body = """
+                {"code":0,"data":{"bvid":"\(bvid)","cid":\(cid),"pages":[{"page":1,"cid":\(cid)},{"page":2,"cid":222}]}}
+                """
+        case ("www.youtube.com", "/youtubei/v1/player"):
+            let userAgent = request.value(forHTTPHeaderField: "User-Agent") ?? ""
+            let link = userAgent.contains("com.google.android.youtube")
+                ? #""url":"https://cdn.example/playback""# : #""signatureCipher":"fixture""#
+            body = """
+                {"streamingData":{"formats":[{"height":360,"mimeType":"video/mp4",\(link)}]}}
+                """
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        guard let response = HTTPURLResponse(url: responseURL, statusCode: 200, httpVersion: nil,
+                                             headerFields: ["Content-Type": "application/json"]) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
     }
 }

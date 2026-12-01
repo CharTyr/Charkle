@@ -2,6 +2,7 @@ import React, { useMemo, useRef } from 'react';
 import { Menu as BaseMenu } from '@base-ui/react/menu';
 import { ContextMenu as BaseContextMenu } from '@base-ui/react/context-menu';
 import { Checkmark16Regular, ChevronRight16Regular } from '@fluentui/react-icons';
+import { HOVER_TIMINGS } from './hoverIntent';
 
 function createVirtualAnchor(point: { x: number; y: number }) {
   const { x, y } = point;
@@ -256,7 +257,6 @@ export interface MenuItemProps {
   disabled?: boolean;
   closeOnClick?: boolean;
   label?: string;
-  title?: string;
   'aria-label'?: string;
   'data-testid'?: string;
   onSelect?: () => void;
@@ -276,7 +276,6 @@ export const MenuItem = React.forwardRef<HTMLElement, MenuItemProps>(
       disabled = false,
       closeOnClick = true,
       label,
-      title,
       'aria-label': ariaLabel,
       'data-testid': dataTestId,
       onSelect,
@@ -293,7 +292,6 @@ export const MenuItem = React.forwardRef<HTMLElement, MenuItemProps>(
         disabled={disabled}
         closeOnClick={closeOnClick}
         label={label}
-        title={title}
         aria-label={ariaLabel}
         data-testid={dataTestId}
         onClick={(e) => {
@@ -327,7 +325,10 @@ export const MenuItem = React.forwardRef<HTMLElement, MenuItemProps>(
         )}
         <span className="flex-1 min-w-0 truncate">{children}</span>
         {shortcut && (
-          <span className="ml-auto pl-4 text-[11px] leading-[14px] text-[var(--text-tertiary)] charkle-mono shrink-0">
+          <span
+            aria-hidden="true"
+            className="ml-auto pl-4 text-[11px] leading-[14px] text-[var(--text-tertiary)] charkle-mono shrink-0"
+          >
             {shortcut}
           </span>
         )}
@@ -384,6 +385,8 @@ export const MenuSub: React.FC<MenuSubProps> = ({
   <BaseMenu.SubmenuRoot>
     <BaseMenu.SubmenuTrigger
       disabled={disabled}
+      delay={HOVER_TIMINGS.submenuSlowRestMs}
+      closeDelay={HOVER_TIMINGS.hoverCardCloseGraceMs}
       className={[
         'w-full min-h-[32px] px-2.5 py-1.5 flex items-center gap-2.5 text-left text-[13px] leading-[18px]',
         'text-[var(--text-primary)] rounded-[var(--win-radius-control)] cursor-pointer outline-none select-none',
@@ -415,7 +418,7 @@ export const MenuSub: React.FC<MenuSubProps> = ({
       >
         <BaseMenu.Popup
           data-charkle-popover-open="true"
-          className={`${MENU_POPUP_CLASS} ${popupClassName}`}
+          className={`win-submenu-popup ${MENU_POPUP_CLASS} ${popupClassName}`}
           {...stopSurfacePropagation}
         >
           {children}

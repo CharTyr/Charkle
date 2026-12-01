@@ -7,7 +7,7 @@ import {
   VideoOff24Regular,
 } from '@fluentui/react-icons';
 import { getTransport, isTauriRuntime } from '../../api/transport';
-import { isAllowedVideoEmbedUrl } from '../../design-system';
+import { Tooltip, isAllowedVideoEmbedUrl } from '../../design-system';
 import { useCoordinatorStore } from '../../stores';
 import {
   loadPreferredStreamQuality,
@@ -236,17 +236,18 @@ export const QuickLookBoundLocalVideoView: React.FC<QuickLookBoundLocalVideoView
       onPlaybackMetadataChange={handlePlaybackMetadataChange}
       topRightActions={
         onSetCoverFrame ? (
-          <button
-            type="button"
-            data-testid="bound-video-set-cover-btn"
-            disabled={capturing}
-            title="截取当前播放画面作为此素材封面"
-            onClick={() => void handleCapture()}
-            className="win-acrylic-dark charkle-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold text-white hover:brightness-110 disabled:opacity-60 cursor-pointer"
-          >
-            <Camera16Regular className="w-3.5 h-3.5" />
-            <span>{capturing ? '截取中…' : '设当前帧为封面'}</span>
-          </button>
+          <Tooltip content="截取当前播放画面设为封面" side="bottom">
+            <button
+              type="button"
+              data-testid="bound-video-set-cover-btn"
+              disabled={capturing}
+              onClick={() => void handleCapture()}
+              className="win-acrylic-dark charkle-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold text-white hover:brightness-110 disabled:opacity-60 cursor-pointer"
+            >
+              <Camera16Regular className="w-3.5 h-3.5" />
+              <span>{capturing ? '截取中…' : '设当前帧为封面'}</span>
+            </button>
+          </Tooltip>
         ) : undefined
       }
     />
@@ -779,17 +780,18 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
     (canToggleModes || Boolean(onSetCoverFrame)) ? (
       <>
         {onSetCoverFrame && (
-          <button
-            type="button"
-            data-testid="streaming-set-cover-btn"
-            disabled={isCapturingCover}
-            title="截取当前播放画面作为此素材封面"
-            onClick={() => void handleCaptureCover()}
-            className="win-acrylic-dark charkle-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold text-white hover:brightness-110 disabled:opacity-60 cursor-pointer"
-          >
-            <Camera16Regular className="w-3.5 h-3.5" />
-            <span>{isCapturingCover ? '截取中…' : '设当前帧为封面'}</span>
-          </button>
+          <Tooltip content="截取当前播放画面设为封面" side="bottom">
+            <button
+              type="button"
+              data-testid="streaming-set-cover-btn"
+              disabled={isCapturingCover}
+              onClick={() => void handleCaptureCover()}
+              className="win-acrylic-dark charkle-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold text-white hover:brightness-110 disabled:opacity-60 cursor-pointer"
+            >
+              <Camera16Regular className="w-3.5 h-3.5" />
+              <span>{isCapturingCover ? '截取中…' : '设当前帧为封面'}</span>
+            </button>
+          </Tooltip>
         )}
         {canToggleModes && (
           <button

@@ -213,6 +213,22 @@ final class MobileThumbnailCache {
         revision &+= 1
     }
 
+    /// A transparent original that just became local may still be shown from a flattened JPEG thumbnail
+    /// held in RAM; drop those tiers so the next request goes through the engine's lazy alpha upgrade.
+    private func dropFlattenedThumbnailsIfAlphaUpgradePending(assetID: UUID) {
+        guard engine.needsLazyAlphaThumbnailUpgrade(for: assetID) else { return }
+        // A bumped generation makes any in-flight JPEG decode for this asset discard its result.
+        assetGenerations[assetID, default: 0] &+= 1
+        for tier in [ThumbnailTier.grid520, .preview1400] {
+            let key = cacheKey(assetID: assetID, tier: tier)
+            if let entry = inFlight.removeValue(forKey: key as String) {
+                entry.task.cancel()
+            }
+            memoryCache.removeObject(forKey: key)
+        }
+        revision &+= 1
+    }
+
     /// Opportunistically warms RAM cache for upcoming gallery cards or adjacent preview pages
     /// off the main thread, cancelling stale prefetches from previous scroll buckets immediately.
     func prefetch(assetIDs: [UUID], tier: ThumbnailTier) {
@@ -363,6 +379,7 @@ final class MobileThumbnailCache {
            (assetGenerations[asset.id] ?? 0) == expectedAsset {
             let cost = Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4)
             originalCache.setObject(decoded, forKey: cacheID, cost: max(1, cost))
+            dropFlattenedThumbnailsIfAlphaUpgradePending(assetID: asset.id)
             return decoded
         }
         guard !Task.isCancelled else { return nil }
@@ -430,7 +447,10 @@ final class MobileThumbnailCache {
         }
 
         let localURL: URL?
-        if let fastURL = engine.cachedThumbnailURL(for: assetID, tier: tier) {
+        // Legacy transparent images still have only a JPEG thumbnail; skip the fast hit so the engine can
+        // lazily build the alpha-preserving PNG sidecar (macOS ThumbnailImageLoader parity).
+        if !engine.needsLazyAlphaThumbnailUpgrade(for: assetID),
+           let fastURL = engine.cachedThumbnailURL(for: assetID, tier: tier) {
             localURL = fastURL
         } else {
             holding = false

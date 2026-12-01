@@ -107,4 +107,34 @@ struct VideoSpecInspectorTests {
         #expect(store.contains("guard !Task.isCancelled else { return }"))
         #expect(store.contains("videoMetadataHydrationAttemptedKeys.insert(attemptKey)"))
     }
+
+    @Test("iOS inspector renders 视频规格 like macOS, labels bookmark covers and hydrates specs on demand")
+    func iosVideoSpecsSectionContract() throws {
+        func read(_ path: String) throws -> String {
+            try String(contentsOf: Self.repoRoot.appendingPathComponent(path), encoding: .utf8)
+        }
+        let detail = try read("ios/CharkleMobile/Views/AssetDetailView.swift")
+        let layout = try read("ios/CharkleMobile/Stores/MobileAppStore+InspectorLayout.swift")
+        let controls = try read("ios/CharkleMobile/DesignSystem/MobileControls.swift")
+
+        #expect(detail.contains("private func videoSpecsSection(showsTopDivider: Bool)"))
+        #expect(detail.contains("VideoSpecFormatter.hasDisplayableSpecs(asset.richMetadata?.videoMetadata) || isOnlineOnlyVideoBookmark"))
+        #expect(detail.contains("asset.isVideoBookmark && !asset.hasAttachedVideoFile"))
+        #expect(detail.contains("Label(\"未下载\", systemImage: \"icloud\")"))
+        #expect(detail.contains("原片未下载，下载后可查看编码、码率等完整规格。"))
+        for label in ["画质", "视频分辨率", "视频格式", "视频编码", "视频码率", "总码率", "帧率", "音频", "色彩空间"] {
+            #expect(detail.contains("label: \"\(label)\""), "missing 视频规格 row \(label)")
+        }
+        #expect(detail.contains("label: asset.isVideoBookmark ? \"封面尺寸\" : \"尺寸\""))
+        #expect(detail.contains("copyValue: pixelCopyValue"))
+        #expect(controls.contains("var copyValue: String? = nil"))
+
+        // On-demand hydration: keyed on id + contentHash, probe survives paging, selection task re-keys.
+        #expect(layout.contains("func hydrateVideoMetadataIfNeeded(for assetID: UUID) async"))
+        #expect(layout.contains("let attemptKey = \"\\(assetID.uuidString)|\\(asset.contentHash)\""))
+        #expect(layout.contains("if let running = videoMetadataHydrationTasks[assetID] {"))
+        #expect(layout.contains("engine.fetchAsset(id: assetID)"))
+        #expect(detail.contains("await store.hydrateVideoMetadataIfNeeded(for: currentAssetID)"))
+        #expect(detail.contains("|\\(currentAsset.contentHash)|\\(currentAsset.isLocalOriginalCached)"))
+    }
 }

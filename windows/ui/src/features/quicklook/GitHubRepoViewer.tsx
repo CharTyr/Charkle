@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowSync16Regular, Open16Regular } from '@fluentui/react-icons';
 import {
   Button,
+  Tooltip,
   getGitHubLanguageColor,
   openSafeExternalUrl,
   sanitizeMarkdownHtml,
@@ -98,29 +99,30 @@ export const GitHubRepoViewer: React.FC<GitHubRepoViewerProps> = ({
 
           <span className="flex-1" />
 
-          <Button
-            variant="standard"
-            size="icon"
-            disabled={refreshing}
-            aria-label="重新同步仓库星标与 README"
-            title="重新同步仓库星标与 README"
-            onClick={async () => {
-              setRefreshing(true);
-              try {
-                await refreshRichAsset(asset.id);
-              } catch (err) {
-                pushToast({
-                  message: `刷新失败：${err instanceof Error ? err.message : String(err)}`,
-                  tone: 'error',
-                });
-              } finally {
-                setRefreshing(false);
-              }
-            }}
-            className="h-7 w-7 shrink-0"
-          >
-            <ArrowSync16Regular className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin motion-reduce:animate-none' : ''}`} />
-          </Button>
+          <Tooltip content="重新同步仓库星标与 README" side="bottom">
+            <Button
+              variant="standard"
+              size="icon"
+              disabled={refreshing}
+              aria-label="重新同步仓库星标与 README"
+              onClick={async () => {
+                setRefreshing(true);
+                try {
+                  await refreshRichAsset(asset.id);
+                } catch (err) {
+                  pushToast({
+                    message: `刷新失败：${err instanceof Error ? err.message : String(err)}`,
+                    tone: 'error',
+                  });
+                } finally {
+                  setRefreshing(false);
+                }
+              }}
+              className="h-7 w-7 shrink-0"
+            >
+              <ArrowSync16Regular className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin motion-reduce:animate-none' : ''}`} />
+            </Button>
+          </Tooltip>
 
           <Button
             variant="standard"

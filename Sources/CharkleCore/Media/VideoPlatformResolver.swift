@@ -356,11 +356,12 @@ private actor BilibiliWBICache {
     private var cachedSubKey: String?
     private var fetchedAt: Date = .distantPast
 
-    func keys(session: URLSession, userAgent: String) async -> (imgKey: String, subKey: String)? {
+    func keys(session: URLSession, userAgent: String, validateFirstHop: Bool = false) async -> (imgKey: String, subKey: String)? {
         if let img = cachedImgKey, let sub = cachedSubKey, Date().timeIntervalSince(fetchedAt) < 1800 {
             return (img, sub)
         }
-        guard let url = URL(string: "https://api.bilibili.com/x/web-interface/nav") else { return nil }
+        guard let url = URL(string: "https://api.bilibili.com/x/web-interface/nav"),
+              !validateFirstHop || VideoNetworkSafety.validatePublicURL(url) else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 8)
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
@@ -408,6 +409,13 @@ public nonisolated enum VideoPlatformResolver {
         cfg.timeoutIntervalForResource = 16
         cfg.httpMaximumConnectionsPerHost = 6
         return URLSession(configuration: cfg)
+    }()
+
+    private static let nativeAPISession: URLSession = {
+        let cfg = apiSession.configuration
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        return URLSession(configuration: cfg, delegate: SafeVideoRedirectDelegate.shared, delegateQueue: nil)
     }()
 
     private static let downloadSession: URLSession = {
@@ -599,7 +607,8 @@ public nonisolated enum VideoPlatformResolver {
     }
 
     private static func fetchBilibiliViewInfo(
-        bvid: String?, aid: Int64?, page: Int?, session: URLSession = apiSession
+        bvid: String?, aid: Int64?, page: Int?, session: URLSession = apiSession,
+        validateURL: ((URL) -> Bool)? = nil
     ) async -> BilibiliViewInfo? {
         var comps = URLComponents(string: "https://api.bilibili.com/x/web-interface/view")
         if let bvid, !bvid.isEmpty {
@@ -609,7 +618,7 @@ public nonisolated enum VideoPlatformResolver {
         } else {
             return nil
         }
-        guard let url = comps?.url else { return nil }
+        guard let url = comps?.url, validateURL?(url) != false else { return nil }
 
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
@@ -739,6 +748,49 @@ public nonisolated enum VideoPlatformResolver {
             int64Value(info["cid"])
         }
         return cid.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    static func resolveBilibiliProgressiveIDs(
+        bvid storedBVID: String?, cid storedCID: Int64?, storedWatchURL: String?, watchURL: String,
+        session: URLSession = nativeAPISession,
+        validateURL: @escaping (URL) -> Bool = VideoNetworkSafety.validatePublicURL
+    ) async -> (bvid: String, cid: Int64)? {
+        guard let url = URL(string: watchURL),
+              case .bilibili(let parsedBV, let parsedAID, let shortURL, let parsedPart, _) = VideoPlatformURLParser.parse(url) else {
+            return nil
+        }
+        var bvid = parsedBV
+        var aid = parsedAID
+        var part = parsedPart ?? 1
+        if let shortURL {
+            guard validateURL(shortURL),
+                  let expanded = await expandShortRedirect(shortURL, session: session),
+                  case .bilibili(let expandedBV, let expandedAID, nil, let expandedPart, _) = VideoPlatformURLParser.parse(expanded) else {
+                return nil
+            }
+            bvid = expandedBV
+            aid = expandedAID
+            // The shared parser represents both explicit P1 and an omitted part as nil.
+            let requestedPart = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first { $0.name.lowercased() == "p" }?.value.flatMap(Int.init)
+            part = requestedPart.flatMap { $0 > 0 ? $0 : nil } ?? expandedPart ?? 1
+        }
+
+        if let bvid, bvid == storedBVID, let cid = storedCID, cid > 0,
+           let storedURL = storedWatchURL.flatMap(URL.init(string:)),
+           case .bilibili(let cachedBVID, _, nil, let cachedPart, _) = VideoPlatformURLParser.parse(storedURL),
+           cachedBVID == bvid, (cachedPart ?? 1) == part {
+            return (bvid, cid)
+        }
+        guard let info = await fetchBilibiliViewInfo(
+            bvid: bvid, aid: aid, page: part, session: session, validateURL: validateURL
+        ), VideoPlatformURLParser.extractBVID(from: info.bvid) == info.bvid,
+           bvid == nil || bvid == info.bvid, info.cid > 0 else { return nil }
+        return (info.bvid, info.cid)
+    }
+
+    static func bilibiliWBIKeys() async -> (imgKey: String, subKey: String)? {
+        await BilibiliWBICache.shared.keys(session: nativeAPISession, userAgent: browserUA, validateFirstHop: true)
     }
 
     private static func cleanBilibiliHTMLTitle(_ raw: String?) -> String? {
@@ -1012,6 +1064,20 @@ public nonisolated enum VideoPlatformResolver {
             }
         }
         return nil
+    }
+
+    static func fetchNativeYouTubeQualityOptions(
+        videoID: String, session: URLSession = nativeAPISession
+    ) async -> [VideoQualityOption] {
+        for profile in [YouTubeClientProfile.ios, .android, .tvEmbedded] {
+            if Task.isCancelled { break }
+            guard let payload = await fetchYouTubePlayerResponse(videoID: videoID, client: profile, session: session) else { continue }
+            let options = VideoDownloadProber.buildYouTubeInnerTubeQualityOptions(
+                playerResponse: payload, nativeOnly: true, userAgent: profile.userAgent
+            )
+            if !options.isEmpty { return options }
+        }
+        return []
     }
 
     private static func fetchYouTubePlayerResponse(

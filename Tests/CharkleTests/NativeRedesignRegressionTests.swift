@@ -580,7 +580,7 @@ struct NativeRedesignRegressionTests {
         #expect(macQL.contains("设当前帧为封面"))
 
         #expect(iosStore.contains("func updateAssetCoverImage"))
-        #expect(iosDetail.contains("MobileVideoFrameCaptureBridge"))
+        #expect(iosDetail.contains("MobileVideoPlaybackBridge"))
         #expect(iosDetail.contains("MobileLocalVideoStageView"))
         #expect(iosDetail.contains("takeSnapshot(configuration:"))
         #expect(iosDetail.contains("thumbnails.revision"))

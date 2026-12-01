@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/frontend/index.md", "reason": "SwiftUI/UIKit conventions shared by macOS and iOS views"}
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "Observable store ownership; views react to store results"}
+{"file": ".trellis/spec/frontend/component-guidelines.md", "reason": "Design-system primitives, typography and copy hygiene"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "/.charkle/ wire contract must not change; shared Core semantics"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "Playback lease and safe replace rules (§2-3)"}
+{"file": ".trellis/spec/macos/native-design-system.md", "reason": "Quick Look cinema mode and rule-baseline override semantics"}
+{"file": ".trellis/tasks/12-01-ios-video-playback-reliability/research/ios-video-playback-reliability.md", "reason": "Task research: current iOS state, macOS reference, insertion points"}

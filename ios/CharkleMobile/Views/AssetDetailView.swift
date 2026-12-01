@@ -103,12 +103,99 @@ struct AssetDetailView: View {
     private var isCurrentAssetZoomed: Bool {
         isMediaStageZoomed || isDocumentInteractionBlockingPaging
     }
+
+    /// Compare is live only while the current stack still has two comparable versions; a split or
+    /// deleted version drops it everywhere at once (rendering, paging lock, Esc, navigation).
+    private var isVisualComparing: Bool {
+        visualComparePair != nil
+            && MobileVisualVersionCompareView.supportsVisualCompare(
+                currentAsset,
+                siblingCount: store.stackMembers(for: currentAsset).count
+            )
+    }
+
+    /// Paging stays locked while comparing versions so a drag on the curtain never flips the page.
+    private var isPagingLocked: Bool {
+        isCurrentAssetZoomed || isVisualComparing || clipStudio.isScrubbing
+    }
+
+    private var currentClipCount: Int {
+        currentAsset.videoClipAnnotations.count
+    }
+
+    /// The iPad workbench sits under the stage (never in cinema or compare, never over the video).
+    private var showsInlineClipStudio: Bool {
+        !isCompactLayout && currentAsset.supportsVideoClipStudio && !isVisualComparing && !isCinemaMode
+            && (clipStudioPreference ?? (currentClipCount > 0 || clipStudio.isEditing))
+    }
+
+    /// Opens the workbench: inline on iPad, as a half-height sheet on iPhone.
+    private func revealClipStudio() {
+        if isCompactLayout {
+            isClipStudioSheetPresented = true
+        } else {
+            withAnimation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion)) {
+                clipStudioPreference = true
+            }
+        }
+    }
+
+    private func handleInspectorClipAction(_ action: MobileInspectorClipAction) {
+        switch action {
+        case .play(let clip):
+            if isCompactLayout { isCompactInspectorPresented = false }
+            clipStudio.play(clip, bridge: playbackBridge)
+        case .toggleLoop(let clip):
+            if isCompactLayout { isCompactInspectorPresented = false }
+            clipStudio.toggleLoop(clip, bridge: playbackBridge)
+        case .edit(let clip):
+            clipStudio.beginEditing(clip)
+            presentClipStudioAfterInspector()
+        case .create:
+            clipStudio.beginNewClip(at: playbackBridge.currentTimeSeconds, duration: playbackBridge.durationSeconds)
+            presentClipStudioAfterInspector()
+        }
+    }
+
+    private func presentClipStudioAfterInspector() {
+        guard isCompactLayout, isCompactInspectorPresented else {
+            revealClipStudio()
+            return
+        }
+        isCompactInspectorPresented = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            isClipStudioSheetPresented = true
+        }
+    }
     @State private var documentStageMode: MobileDocumentStageMode
     @State private var externalDiffTrigger: MobileDiffLaunchRequest? = nil
     @State private var isMergeStackSheetPresented: Bool = false
     @State private var isMoveFolderSheetPresented: Bool = false
     @State private var preferLongStripFitWidth: Bool = true
     @State private var isInspectorTextFocused: Bool = false
+    /// Playback control for the active page's player (clip tools, frame capture, range playback).
+    @State private var playbackBridge = MobileVideoPlaybackBridge()
+    /// The page's playback lease: swapped on every page change, released when the detail closes.
+    @State private var playbackLeaseToken: UUID?
+    @State private var playbackLeaseAssetID: UUID?
+    /// Bumped on every lease request and when the detail closes; a lease that returns for an older
+    /// generation (or after the detail closed) is handed straight back.
+    @State private var playbackLeaseGeneration = 0
+    @State private var isDetailOnScreen = false
+    /// Set while this page releases its own local video so the stage unmounts the player first.
+    @State private var releasingPlaybackAssetID: UUID?
+    /// Session-only manual preview mode; kept across pages only while the format rule agrees.
+    @State private var quickLookModeOverride: QuickLookPreviewMode?
+    @State private var quickLookOverrideBaseline: QuickLookPreviewMode?
+    /// Non-document version compare (并排 / 卷帘), kept apart from the document diff mode.
+    @State private var visualComparePair: MobileVisualComparePair?
+    /// Clip studio state shared by the inline iPad workbench, the iPhone sheet, the inspector and I / O / L.
+    @State private var clipStudio = MobileClipStudioModel()
+    /// iPad inline workbench: `nil` follows the default (open when the video has clips).
+    @State private var clipStudioPreference: Bool?
+    @State private var isClipStudioSheetPresented = false
+    /// Bookmark whose video is being downloaded through the quality picker.
+    @State private var videoDownloadAsset: AssetRecord?
 
     init(
         store: MobileAppStore,
@@ -144,7 +231,23 @@ struct AssetDetailView: View {
         _selectedInspectorTab = State(initialValue: initialInspectorTab)
         _isInspectorVisible = State(initialValue: true)
         _isCompactInspectorPresented = State(initialValue: openInspectorImmediately)
-        _documentStageMode = State(initialValue: initialDocumentMode)
+        // Gallery「对比版本差异」on a non-document stack opens the visual compare, never the text diff.
+        if initialDocumentMode == .diff, initialAsset.mediaKind != .document {
+            let siblings = store.stackMembers(for: initialAsset)
+            let pair = initialDiffComparePair
+                ?? (siblings.count >= 2 ? (siblings[siblings.count - 2].id, siblings[siblings.count - 1].id) : nil)
+            _documentStageMode = State(initialValue: .read)
+            _visualComparePair = State(initialValue: pair.map {
+                MobileVisualComparePair(
+                    groupID: initialAsset.richMetadata?.versionStack?.groupID,
+                    baseID: $0.baseID,
+                    targetID: $0.targetID,
+                    launchID: UUID()
+                )
+            })
+        } else {
+            _documentStageMode = State(initialValue: initialDocumentMode)
+        }
     }
 
     private var orderedAssets: [AssetRecord] {
@@ -179,6 +282,32 @@ struct AssetDetailView: View {
         return Double(currentAsset.pixelHeight) / Double(currentAsset.pixelWidth) >= 2.2
     }
 
+    private var isCompactLayout: Bool {
+        horizontalSizeClass != .regular
+    }
+
+    private var ruleQuickLookMode: QuickLookPreviewMode {
+        store.quickLookMode(for: currentAsset)
+    }
+
+    private var isCinemaMode: Bool {
+        (quickLookModeOverride ?? ruleQuickLookMode) == .cinema
+    }
+
+    /// iPhone cinema hides the bars entirely; iPad cinema keeps the top bar until it is collapsed.
+    private var showsChrome: Bool {
+        isChromeVisible && !(isCompactLayout && isCinemaMode)
+    }
+
+    private var showsInspectorPane: Bool {
+        horizontalSizeClass == .regular && isInspectorVisible && isChromeVisible && !isCinemaMode
+    }
+
+    /// Players and web cards swallow taps, so an escape hatch must stay on screen whenever the bars are hidden.
+    private var needsFloatingEscape: Bool {
+        !showsChrome && (isCinemaMode || !supportsVisualTransform) && !isVisualComparing
+    }
+
     private var supportsVisualTransform: Bool {
         !currentAsset.isGitHubRepo
             && !currentAsset.isSocialPost
@@ -189,11 +318,12 @@ struct AssetDetailView: View {
 
     var body: some View {
         ZStack {
-            (isChromeVisible ? MobileTheme.galleryGround(for: colorScheme) : Color.black)
+            (showsChrome && !isCinemaMode ? MobileTheme.galleryGround(for: colorScheme) : Color.black)
                 .ignoresSafeArea()
-                .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: isChromeVisible)
+                .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: showsChrome)
+                .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: isCinemaMode)
 
-            if isChromeVisible {
+            if showsChrome && !isCinemaMode {
                 MobileTheme.ambientTint(from: currentAsset.dominantColors.first?.hex, scheme: colorScheme)
                     .ignoresSafeArea()
             }
@@ -201,7 +331,7 @@ struct AssetDetailView: View {
             HStack(spacing: 0) {
                 // Unobstructed iOS Photos-style vertical stack: top bar -> pure media stage -> filmstrip -> bottom 3-part bar
                 VStack(spacing: 0) {
-                    if isChromeVisible {
+                    if showsChrome {
                         topBar
                             .transition(.opacity.combined(with: .move(edge: .top)))
                     }
@@ -210,7 +340,27 @@ struct AssetDetailView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
 
-                    if isChromeVisible {
+                    if showsInlineClipStudio {
+                        MobileVideoClipStudioView(
+                            store: store,
+                            asset: currentAsset,
+                            model: clipStudio,
+                            bridge: playbackBridge,
+                            layout: .inline,
+                            onClose: {
+                                withAnimation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion)) {
+                                    clipStudio.cancelEditing()
+                                    clipStudioPreference = false
+                                }
+                            }
+                        )
+                        .frame(maxWidth: 760)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 8)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    }
+
+                    if showsChrome && !isCinemaMode {
                         VStack(spacing: 8) {
                             if let drawer = activeUtilityDrawer {
                                 utilitySubBar(for: drawer)
@@ -218,7 +368,7 @@ struct AssetDetailView: View {
                                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                             }
 
-                            if orderedAssets.count > 1 {
+                            if orderedAssets.count > 1 && !isVisualComparing {
                                 AssetFilmstripScrubber(
                                     assets: orderedAssets,
                                     selectedID: $currentAssetID,
@@ -234,12 +384,13 @@ struct AssetDetailView: View {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
                 }
-                .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: isChromeVisible)
+                .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: showsChrome)
+                .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: isCinemaMode)
                 .animation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion), value: activeUtilityDrawer)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // iPad side-by-side 320pt Inspector
-                if horizontalSizeClass == .regular && isInspectorVisible && isChromeVisible {
+                // iPad side-by-side 320pt Inspector (collapsed in cinema mode)
+                if showsInspectorPane {
                     Divider()
                     DetailInspectorPanel(
                         store: store,
@@ -257,18 +408,52 @@ struct AssetDetailView: View {
                         },
                         onFilterByColor: onFilterByColor,
                         onFilterByTag: onFilterByTag,
-                        onDismissDetail: { dismiss() }
+                        onDismissDetail: { dismiss() },
+                        onReleaseLocalVideo: releaseCurrentVideoFromDetail,
+                        clipStudio: clipStudio,
+                        onClipAction: handleInspectorClipAction,
+                        onRequestVideoDownload: { videoDownloadAsset = currentAsset }
                     )
                     .frame(width: 320)
                     .background(MobileTheme.inspectorBackground(for: colorScheme))
                     .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
+            .animation(MobileMotion.accessible(MobileMotion.drawerEase, reduced: reduceMotion), value: showsInspectorPane)
+        }
+        .overlay(alignment: .top) {
+            if needsFloatingEscape {
+                floatingEscapeBar
+                    .transition(.opacity)
+            }
         }
         .background(keyboardShortcutsBridge)
-        .statusBarHidden(!isChromeVisible)
+        .statusBarHidden(!showsChrome)
         .interactiveDismissDisabled(isCurrentAssetZoomed)
         .background(ZoomDismissCoordinatorBridge(isZoomedOrZooming: isCurrentAssetZoomed))
+        .sheet(isPresented: $isClipStudioSheetPresented, onDismiss: {
+            if !clipStudio.isSaving { clipStudio.cancelEditing() }
+        }) {
+            ScrollView {
+                MobileVideoClipStudioView(
+                    store: store,
+                    asset: currentAsset,
+                    model: clipStudio,
+                    bridge: playbackBridge,
+                    layout: .sheet,
+                    onClose: { isClipStudioSheetPresented = false }
+                )
+            }
+            .scrollDismissesKeyboard(.interactively)
+            // The video stays visible and playable above the half-height sheet while editing.
+            .presentationDetents([.fraction(0.5), .large])
+            .presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.5)))
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $videoDownloadAsset) { target in
+            MobileVideoDownloadSheet(store: store, asset: target)
+                .presentationDetents([.medium, .large])
+        }
         .sheet(isPresented: $isMergeStackSheetPresented) {
             NavigationStack {
                 MergeIntoVersionStackSheet(
@@ -334,6 +519,19 @@ struct AssetDetailView: View {
                     onDismissDetail: {
                         isCompactInspectorPresented = false
                         dismiss()
+                    },
+                    onReleaseLocalVideo: {
+                        isCompactInspectorPresented = false
+                        releaseCurrentVideoFromDetail()
+                    },
+                    clipStudio: clipStudio,
+                    onClipAction: handleInspectorClipAction,
+                    onRequestVideoDownload: {
+                        isCompactInspectorPresented = false
+                        let target = currentAsset
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            videoDownloadAsset = target
+                        }
                     }
                 )
                 .navigationTitle("素材信息")
@@ -361,8 +559,12 @@ struct AssetDetailView: View {
         ) {
             Button("永久删除", role: .destructive) {
                 let id = currentAsset.id
-                dismiss()
-                Task { await store.permanentlyDelete(ids: [id]) }
+                Task {
+                    // Close the detail only once the asset is really gone.
+                    if await store.permanentlyDelete(ids: [id]) {
+                        dismiss()
+                    }
+                }
             }
             Button("取消", role: .cancel) {}
         } message: {
@@ -390,13 +592,39 @@ struct AssetDetailView: View {
             let nextGroup = store.liveAsset(id: nextID)?.richMetadata?.versionStack?.groupID
             if prevGroup == nil || prevGroup != nextGroup {
                 documentStageMode = .read
+                visualComparePair = nil
             }
             preferLongStripFitWidth = true
+            playbackBridge.cancelPendingCommands()
+            clipStudio.reset(for: nextID, bridge: playbackBridge)
+            // A manual cinema / standard choice carries over only while the next format's rule agrees.
+            if let baseline = quickLookOverrideBaseline, ruleQuickLookMode != baseline {
+                quickLookModeOverride = nil
+                quickLookOverrideBaseline = nil
+            }
             onCurrentAssetChanged(nextID)
             prefetchAdjacentPreviews(around: nextID)
         }
+        .onChange(of: isVisualComparing) { _, comparing in
+            if !comparing {
+                visualComparePair = nil
+            }
+        }
         .onAppear {
             prefetchAdjacentPreviews(around: currentAssetID)
+            clipStudio.reset(for: currentAssetID, bridge: playbackBridge)
+            isDetailOnScreen = true
+            if playbackLeaseToken == nil {
+                let id = currentAssetID
+                Task { await swapPlaybackLease(for: id) }
+            }
+        }
+        .onDisappear {
+            isDetailOnScreen = false
+            endPlaybackLeaseOnExit()
+        }
+        .task(id: currentAssetID) {
+            await swapPlaybackLease(for: currentAssetID)
         }
         .task(id: currentAssetID) {
             // Defer disk/SQLite metadata hydration & similar queries slightly so rapid
@@ -407,9 +635,16 @@ struct AssetDetailView: View {
                 localHydratedAssets[hydrated.id] = hydrated
                 store.applyHydratedAsset(hydrated)
             }
+
             if selectedInspectorTab == .similar {
                 await store.loadSimilarAssets(for: currentAssetID)
             }
+        }
+        .task(id: "\(currentAssetID.uuidString)|\(currentAsset.contentHash)|\(currentAsset.isLocalOriginalCached)") {
+            // Re-runs when the original changes or becomes local; the probe itself outlives paging.
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled else { return }
+            await store.hydrateVideoMetadataIfNeeded(for: currentAssetID)
         }
         .onChange(of: selectedInspectorTab) { _, next in
             if next == .similar {
@@ -452,6 +687,36 @@ struct AssetDetailView: View {
             .charkleFloatingCapsule()
 
             Spacer(minLength: 4)
+
+            if isCinemaMode && !isCompactLayout {
+                Button {
+                    MobileHaptics.light()
+                    withAnimation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion)) {
+                        isChromeVisible = false
+                        activeUtilityDrawer = nil
+                    }
+                } label: {
+                    Image(systemName: "eye.slash")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 40, height: 40)
+                        .charkleFloatingCapsule()
+                }
+                .buttonStyle(MobileTactileButtonStyle())
+                .accessibilityLabel("收起控制栏")
+            }
+
+            Button {
+                toggleCinemaMode()
+            } label: {
+                Image(systemName: isCinemaMode ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(isCinemaMode ? MobileTheme.accent(for: colorScheme) : .primary)
+                    .frame(width: 40, height: 40)
+                    .charkleFloatingCapsule()
+            }
+            .buttonStyle(MobileTactileButtonStyle())
+            .accessibilityLabel(isCinemaMode ? "退出影院模式" : "影院模式")
 
             Menu {
                 Menu("加入情绪板", systemImage: "rectangle.3.group") {
@@ -563,22 +828,22 @@ struct AssetDetailView: View {
                 Button("AI 重新打标", systemImage: "sparkles") {
                     Task { await store.retagAssets([currentAsset.id]) }
                 }
+                .disabled(store.isEnrichingTags)
 
                 if let post = currentAsset.richMetadata?.socialPost, (!post.effectiveAttachments.isEmpty || post.isZeroDownloadVideoBookmark) {
                     let attachments = post.effectiveAttachments
                     Divider()
-                    Button {
-                        let target = currentAsset
-                        Task { _ = await store.extractAllMediaFromSocialPost(postAsset: target) }
-                    } label: {
-                        Label(
-                            post.isZeroDownloadVideoBookmark
-                                ? "保存视频为独立素材"
-                                : "全部提取为独立素材（\(attachments.count) 项）",
-                            systemImage: post.isZeroDownloadVideoBookmark ? "film.stack" : "square.and.arrow.down.on.square"
-                        )
+                    if post.isZeroDownloadVideoBookmark {
+                        bookmarkVideoMenuEntries
+                    } else {
+                        Button {
+                            let target = currentAsset
+                            Task { _ = await store.extractAllMediaFromSocialPost(postAsset: target) }
+                        } label: {
+                            Label("全部提取为独立素材（\(attachments.count) 项）", systemImage: "square.and.arrow.down.on.square")
+                        }
+                        .disabled(store.isExtractingSocialMedia)
                     }
-                    .disabled(store.isExtractingSocialMedia)
 
                     if !post.isZeroDownloadVideoBookmark && attachments.count > 1 {
                         Menu("逐项提取帖子媒体", systemImage: "photo.on.rectangle") {
@@ -604,16 +869,20 @@ struct AssetDetailView: View {
                     }
                 } else if let web = currentAsset.richMetadata?.webPage, !web.attachments.isEmpty {
                     Divider()
-                    Button {
-                        let target = currentAsset
-                        Task { _ = await store.extractAllMediaFromLinkAsset(target) }
-                    } label: {
-                        Label(
-                            web.hasVideo ? "保存网页视频为独立素材" : "提取网页媒体为独立素材（\(web.attachments.count) 项）",
-                            systemImage: web.hasVideo ? "film.stack" : "square.and.arrow.down.on.square"
-                        )
+                    if web.hasVideo {
+                        bookmarkVideoMenuEntries
+                    } else {
+                        Button {
+                            let target = currentAsset
+                            Task { _ = await store.extractAllMediaFromLinkAsset(target) }
+                        } label: {
+                            Label("提取网页媒体为独立素材（\(web.attachments.count) 项）", systemImage: "square.and.arrow.down.on.square")
+                        }
+                        .disabled(store.isExtractingSocialMedia)
                     }
-                    .disabled(store.isExtractingSocialMedia)
+                } else if currentAsset.isReleasableBookmarkVideo {
+                    Divider()
+                    bookmarkVideoMenuEntries
                 }
 
                 if let externalURL = currentAsset.externalWebURL {
@@ -632,6 +901,151 @@ struct AssetDetailView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
+    }
+
+    /// Top-bar menu entries for the current bookmark's in-place video.
+    @ViewBuilder
+    private var bookmarkVideoMenuEntries: some View {
+        if currentAsset.isReleasableBookmarkVideo {
+            Button("释放本地视频缓存", systemImage: "icloud.and.arrow.up") {
+                releaseCurrentVideoFromDetail()
+            }
+            .disabled(store.isManagingVideoCache || releasingPlaybackAssetID != nil)
+        } else if !currentAsset.hasPlayableBoundVideo {
+            Button("下载视频到本地…", systemImage: "arrow.down.circle") {
+                videoDownloadAsset = currentAsset
+            }
+        }
+    }
+
+    // MARK: - Cinema Mode Escape Hatch (Always Reachable While Bars Are Hidden)
+
+    private var floatingEscapeBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.backward")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(.black.opacity(0.55), in: Circle())
+                    .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+            }
+            .buttonStyle(MobileTactileButtonStyle())
+            .accessibilityLabel("返回素材库")
+
+            Spacer(minLength: 4)
+
+            if !isChromeVisible {
+                Button {
+                    MobileHaptics.light()
+                    withAnimation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion)) {
+                        isChromeVisible = true
+                    }
+                } label: {
+                    Image(systemName: "eye")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        .background(.black.opacity(0.55), in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+                }
+                .buttonStyle(MobileTactileButtonStyle())
+                .accessibilityLabel("显示控制栏")
+            }
+
+            if isCinemaMode {
+                Button {
+                    toggleCinemaMode()
+                } label: {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        .background(.black.opacity(0.55), in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+                }
+                .buttonStyle(MobileTactileButtonStyle())
+                .accessibilityLabel("退出影院模式")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+    }
+
+    private func toggleCinemaMode() {
+        MobileHaptics.light()
+        let next: QuickLookPreviewMode = isCinemaMode ? .fillLeft : .cinema
+        withAnimation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion)) {
+            quickLookModeOverride = next
+            quickLookOverrideBaseline = ruleQuickLookMode
+            if next == .fillLeft {
+                isChromeVisible = true
+            }
+            activeUtilityDrawer = nil
+        }
+    }
+
+    // MARK: - Playback Lease & In-Page Release
+
+    /// Hands back the previous page's lease, then protects the new page's original (videos, audio and
+    /// bookmarks, before any cloud pull). A lease that comes back after the user already paged away is
+    /// returned immediately so fast swiping never leaks one.
+    private func swapPlaybackLease(for assetID: UUID) async {
+        playbackLeaseGeneration += 1
+        let generation = playbackLeaseGeneration
+        if let old = playbackLeaseToken {
+            playbackLeaseToken = nil
+            playbackLeaseAssetID = nil
+            await store.endPlaybackLease(old)
+        }
+        guard isDetailOnScreen else { return }
+        let target = store.liveAsset(id: assetID) ?? (assetID == currentAssetID ? currentAsset : nil)
+        guard let target, [.video, .audio, .webBookmark].contains(target.mediaKind) else { return }
+        let token = await store.beginPlaybackLease(for: assetID)
+        guard !Task.isCancelled,
+              isDetailOnScreen,
+              generation == playbackLeaseGeneration,
+              currentAssetID == assetID,
+              playbackLeaseToken == nil else {
+            await store.endPlaybackLease(token)
+            return
+        }
+        playbackLeaseToken = token
+        playbackLeaseAssetID = assetID
+    }
+
+    private func endPlaybackLeaseOnExit() {
+        // Invalidate any request still in flight so a late lease is returned, not kept.
+        playbackLeaseGeneration += 1
+        guard let token = playbackLeaseToken else { return }
+        playbackLeaseToken = nil
+        playbackLeaseAssetID = nil
+        Task { await store.endPlaybackLease(token) }
+    }
+
+    /// Releasing the video on screen: stop it and hand back this page's own lease first, otherwise Core
+    /// would report it as「正在播放」. Other entry points (settings, batch, automatic) keep the protection.
+    private func releaseCurrentVideoFromDetail() {
+        let id = currentAsset.id
+        guard releasingPlaybackAssetID == nil else { return }
+        playbackBridge.pause()
+        releasingPlaybackAssetID = id
+        Task {
+            // Give the stage a beat to unmount its player before the file goes away.
+            try? await Task.sleep(for: .milliseconds(120))
+            if let token = playbackLeaseToken, playbackLeaseAssetID == id {
+                playbackLeaseToken = nil
+                playbackLeaseAssetID = nil
+                await store.endPlaybackLease(token)
+            }
+            await store.releaseBookmarkLocalVideos(assetIDs: [id], forcePinned: true)
+            releasingPlaybackAssetID = nil
+            if isDetailOnScreen, currentAssetID == id, playbackLeaseToken == nil {
+                await swapPlaybackLease(for: id)
+            }
+        }
     }
 
     // MARK: - iOS Photos-Style 3-Part Bottom Bar (Share Circle · Center Pill · Trash Circle)
@@ -746,6 +1160,37 @@ struct AssetDetailView: View {
                     .accessibilityLabel("旋转与翻转")
                 }
 
+                if currentAsset.supportsVideoClipStudio {
+                    Button {
+                        MobileHaptics.light()
+                        if isCompactLayout {
+                            isClipStudioSheetPresented = true
+                        } else {
+                            withAnimation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion)) {
+                                clipStudioPreference = !showsInlineClipStudio
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "film.stack")
+                                .font(.system(size: 16, weight: .medium))
+                            if currentClipCount > 0 {
+                                Text("\(currentClipCount)")
+                                    .font(.system(size: 12, weight: .bold).monospacedDigit())
+                            }
+                        }
+                        .foregroundStyle(showsInlineClipStudio ? MobileTheme.accent(for: colorScheme) : .primary)
+                        .frame(minWidth: 44, minHeight: 38)
+                        .padding(.horizontal, currentClipCount > 0 ? 4 : 0)
+                        .background(
+                            showsInlineClipStudio ? MobileTheme.accentSoft(for: colorScheme) : .clear,
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(MobileTactileButtonStyle())
+                    .accessibilityLabel("片段（\(currentClipCount)）")
+                }
+
                 if isCurrentAssetLongStrip {
                     Button {
                         MobileHaptics.light()
@@ -794,9 +1239,8 @@ struct AssetDetailView: View {
             } else {
                 Button {
                     let id = currentAsset.id
-                    dismiss()
                     Task {
-                        await store.patchAssets(
+                        let outcome = await store.patchAssets(
                             AssetBatchPatch(assetIDs: [id], isTrashed: true),
                             successToast: "已移入回收站",
                             actionTitle: "撤销",
@@ -809,6 +1253,9 @@ struct AssetDetailView: View {
                                 }
                             }
                         )
+                        if outcome != nil {
+                            dismiss()
+                        }
                     }
                 } label: {
                     Image(systemName: "trash")
@@ -1030,13 +1477,25 @@ struct AssetDetailView: View {
                             }
                         },
                         onSingleTap: {
+                            if isCompactLayout {
+                                // iPhone: a tap on the image flips between standard and cinema (black, bars hidden).
+                                toggleCinemaMode()
+                                return
+                            }
                             withAnimation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion)) {
                                 isChromeVisible.toggle()
                                 if !isChromeVisible {
                                     activeUtilityDrawer = nil
                                 }
                             }
-                        }
+                        },
+                        playbackBridge: playbackBridge,
+                        visualComparePair: isActive && isVisualComparing ? visualComparePair : nil,
+                        onExitVisualCompare: { visualComparePair = nil },
+                        isCinema: isActive && isCinemaMode,
+                        isPlaybackSuspended: releasingPlaybackAssetID == asset.id,
+                        onReleaseLocalVideo: releaseCurrentVideoFromDetail,
+                        onRequestVideoDownload: { videoDownloadAsset = liveAsset }
                     )
                     .containerRelativeFrame([.horizontal, .vertical])
                     .id(asset.id)
@@ -1045,7 +1504,7 @@ struct AssetDetailView: View {
             .scrollTargetLayout()
         }
         .scrollTargetBehavior(.paging)
-        .scrollDisabled(isCurrentAssetZoomed)
+        .scrollDisabled(isPagingLocked)
         .scrollPosition(id: $pagedAssetID)
     }
 
@@ -1054,22 +1513,51 @@ struct AssetDetailView: View {
             Button("") {
                 if isInspectorTextFocused {
                     MobileKeyboard.dismiss()
+                } else if isVisualComparing {
+                    visualComparePair = nil
                 } else {
                     dismiss()
                 }
             }
             .keyboardShortcut(.escape, modifiers: [])
 
-            if !isInspectorTextFocused && !isCompactInspectorPresented && !isMoveFolderSheetPresented {
+            if !isInspectorTextFocused && !isCompactInspectorPresented && !isMoveFolderSheetPresented
+                && !clipStudio.isTextInputFocused && !isClipStudioSheetPresented {
                 Button("") { dismiss() }
                     .keyboardShortcut(.space, modifiers: [])
-                Button("") { stepCurrentAsset(by: -1) }
-                    .keyboardShortcut(.leftArrow, modifiers: [])
-                Button("") { stepCurrentAsset(by: 1) }
-                    .keyboardShortcut(.rightArrow, modifiers: [])
+                if !isVisualComparing {
+                    Button("") { stepCurrentAsset(by: -1) }
+                        .keyboardShortcut(.leftArrow, modifiers: [])
+                    Button("") { stepCurrentAsset(by: 1) }
+                        .keyboardShortcut(.rightArrow, modifiers: [])
+                }
+                Button("") { toggleCinemaMode() }
+                    .keyboardShortcut("c", modifiers: [])
+                if currentAsset.supportsVideoClipStudio {
+                    Button("") {
+                        revealClipStudio()
+                        clipStudio.markStart(bridge: playbackBridge)
+                    }
+                    .keyboardShortcut("i", modifiers: [])
+                    Button("") {
+                        revealClipStudio()
+                        clipStudio.markEnd(bridge: playbackBridge)
+                    }
+                    .keyboardShortcut("o", modifiers: [])
+                    Button("") {
+                        clipStudio.toggleLoopForShortcut(
+                            clips: VideoClipAnnotation.sortedCanonical(currentAsset.videoClipAnnotations),
+                            bridge: playbackBridge
+                        )
+                    }
+                    .keyboardShortcut("l", modifiers: [])
+                }
             }
             Button("") {
-                if horizontalSizeClass == .regular {
+                if isCinemaMode && horizontalSizeClass == .regular {
+                    toggleCinemaMode()
+                    isInspectorVisible = true
+                } else if horizontalSizeClass == .regular {
                     withAnimation(MobileMotion.accessible(MobileMotion.drawerEase, reduced: reduceMotion)) {
                         isInspectorVisible.toggle()
                     }
@@ -1159,6 +1647,17 @@ struct AssetDetailView: View {
     }
 
     private func openDiffPair(baseID: UUID, targetID: UUID) {
+        let siblings = store.stackMembers(for: currentAsset)
+        if MobileVisualVersionCompareView.supportsVisualCompare(currentAsset, siblingCount: siblings.count) {
+            activeUtilityDrawer = nil
+            visualComparePair = MobileVisualComparePair(
+                groupID: currentAsset.richMetadata?.versionStack?.groupID,
+                baseID: baseID,
+                targetID: targetID,
+                launchID: UUID()
+            )
+            return
+        }
         documentStageMode = .diff
         externalDiffTrigger = MobileDiffLaunchRequest(baseAssetID: baseID, targetAssetID: targetID)
     }
@@ -1251,6 +1750,7 @@ private struct FilmstripThumbCell: View {
                     Image(uiImage: displayImage)
                         .resizable()
                         .scaledToFill()
+                        .mobileAlphaBackdrop(MobileAlphaTransparencyStage.shouldUseAlphaBackdrop(for: asset, uiImage: displayImage))
                 }
             }
             .clipped()
@@ -1280,10 +1780,41 @@ private struct AssetStageContentView: View {
     let onRequestVisualDiff: (UUID, UUID) -> Void
     let onZoomInteractionChanged: (Bool) -> Void
     let onSingleTap: () -> Void
+    let playbackBridge: MobileVideoPlaybackBridge
+    var visualComparePair: MobileVisualComparePair? = nil
+    var onExitVisualCompare: () -> Void = {}
+    var isCinema: Bool = false
+    /// The detail page is releasing this asset's local video: unmount the player so the file is free.
+    var isPlaybackSuspended: Bool = false
+    var onReleaseLocalVideo: () -> Void = {}
+    /// Opens the quality picker (download back onto this bookmark).
+    var onRequestVideoDownload: () -> Void = {}
+
+    private enum LocalVideoState: Equatable {
+        case idle
+        case resolvingCloud
+        case ready(URL)
+        case failed(String)
+    }
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var image: UIImage?
-    @State private var localOriginalURL: URL?
+    @State private var localVideoState: LocalVideoState = .idle
+    @State private var localResolveAttempt = 0
+    /// `contentHash` for which the user chose「改用在线播放」; a re-bind or release resets it.
+    @State private var onlinePlaybackContentHash: String?
+
+    private var prefersOnlinePlayback: Bool {
+        onlinePlaybackContentHash == asset.contentHash
+    }
+
+    private var usesBoundLocalVideo: Bool {
+        asset.hasPlayableBoundVideo && !prefersOnlinePlayback
+    }
+
+    private var localVideoTaskKey: String {
+        "\(asset.id.uuidString)-\(isActivePage)-\(asset.contentHash)-\(asset.hasLocalVideoOriginal)-\(asset.hasPlayableBoundVideo)-\(localResolveAttempt)"
+    }
 
     private var resolvedStageImage: UIImage? {
         image ?? store.thumbnails.bestCachedPreviewImage(for: asset.id)
@@ -1309,42 +1840,81 @@ private struct AssetStageContentView: View {
 
     var body: some View {
         let displayImage = resolvedStageImage
-        Group {
-            if asset.mediaKind == .video, let localOriginalURL, isActivePage {
-                MobileLocalVideoStageView(
-                    assetID: asset.id,
-                    videoURL: localOriginalURL,
-                    isActivePage: isActivePage,
-                    onSetCoverFrame: { jpegData, ts in
-                        _ = await store.updateAssetCoverImage(
-                            assetID: asset.id,
-                            imageData: jpegData,
-                            timestampSeconds: ts
-                        )
-                    },
-                    onCaptureFailed: {
-                        MobileHaptics.warning()
-                        store.showToast("当前视频画面尚未就绪，请播放或定位画面后再试", tone: .warning)
-                    }
-                )
-                .padding(12)
-            } else if asset.mediaKind == .video {
-                ZStack {
-                    if let displayImage {
-                        Image(uiImage: displayImage)
-                            .resizable()
-                            .scaledToFit()
-                            .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
-                            .padding(12)
-                    } else {
-                        ProgressView("正在加载视频…")
-                            .font(.system(size: 13))
-                            .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
-                    }
-                }
+        let siblings = store.stackMembers(for: asset)
+        let showsVersionBar = isActivePage && visualComparePair == nil
+            && MobileVisualVersionCompareView.supportsVisualCompare(asset, siblingCount: siblings.count)
+        VStack(spacing: 0) {
+            // Players and cards get the bar above them (never over video controls); images keep it floating.
+            if showsVersionBar && !usesZoomableImageStage {
+                visualVersionStackBar(siblings: siblings)
+                    .padding(.top, 6)
+                    .padding(.horizontal, 14)
+            }
+            stageBody(displayImage: displayImage)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if asset.mediaKind == .document
-                        || (isActivePage && documentMode == .diff && store.stackMembers(for: asset).count >= 2) {
+        }
+        .onChange(of: isActivePage && visualComparePair != nil) { _, comparing in
+            onBlockPagingChanged(comparing)
+        }
+        .task(id: "\(asset.id.uuidString)-\(store.thumbnails.revision)") {
+            // Fast path: load lightweight preview1400 (or grid520 fallback) for immediate display
+            if let cachedOrig = store.thumbnails.cachedOriginalImage(for: asset.id) {
+                image = cachedOrig
+            } else if let preview = await store.thumbnails.loadImage(for: asset.id, tier: .preview1400) {
+                image = preview
+            } else if let grid = await store.thumbnails.loadImage(for: asset.id, tier: .grid520) {
+                image = grid
+            }
+        }
+        .task(id: "\(asset.id.uuidString)-active-\(isActivePage)-\(store.thumbnails.revision)") {
+            guard isActivePage else { return }
+            if asset.mediaKind == .image || asset.mediaKind == .designFile {
+                if let cachedOrig = store.thumbnails.cachedOriginalImage(for: asset.id) {
+                    image = cachedOrig
+                    return
+                }
+                // Wait briefly for horizontal swipe momentum to settle before decoding 2600px original
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled else { return }
+                if let orig = await store.thumbnails.loadOriginalImage(for: asset) {
+                    image = orig
+                }
+            }
+        }
+        .task(id: localVideoTaskKey) {
+            await resolveLocalVideo()
+        }
+    }
+
+    /// The pinch-zoom image stage (images, design files, animations, 3D covers, plain links).
+    private var usesZoomableImageStage: Bool {
+        guard asset.mediaKind != .video, asset.mediaKind != .document, !asset.hasPlayableBoundVideo,
+              asset.richMetadata?.socialPost == nil, asset.richMetadata?.githubRepo == nil else { return false }
+        if let web = asset.richMetadata?.webPage, web.hasRichSummary || !web.attachments.isEmpty {
+            return false
+        }
+        return true
+    }
+
+    /// Visual version compare is routed first so video / bookmark stacks are never captured by their
+    /// own player branch; documents keep their dedicated reader and diff.
+    @ViewBuilder
+    private func stageBody(displayImage: UIImage?) -> some View {
+        Group {
+            if isActivePage, let pair = visualComparePair, store.stackMembers(for: asset).count >= 2 {
+                MobileVisualVersionCompareView(
+                    store: store,
+                    siblings: store.stackMembers(for: asset),
+                    initialBaseID: pair.baseID,
+                    initialTargetID: pair.targetID,
+                    onExitCompare: onExitVisualCompare
+                )
+                .id(pair.launchID)
+            } else if asset.mediaKind == .video {
+                localVideoSurface(coverImage: displayImage, embedded: false, onPlayOnline: nil)
+                    .padding(isCinema ? 0 : 12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if asset.mediaKind == .document {
                 if isActivePage {
                     MobileDocumentStageView(
                         store: store,
@@ -1376,6 +1946,16 @@ private struct AssetStageContentView: View {
                 socialPostStage(post, coverImage: displayImage)
             } else if let web = asset.richMetadata?.webPage, web.hasRichSummary || !web.attachments.isEmpty {
                 webPageStage(web, coverImage: displayImage)
+            } else if asset.hasPlayableBoundVideo {
+                // A plain link bookmark with a bound video (often downloaded on another device).
+                localVideoSurface(
+                    coverImage: displayImage,
+                    embedded: false,
+                    onPlayOnline: asset.externalWebURL.map { url in { UIApplication.shared.open(url) } },
+                    onlineActionTitle: "在原站打开"
+                )
+                    .padding(isCinema ? 0 : 12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let repo = asset.richMetadata?.githubRepo {
                 githubRepoStage(repo, coverImage: displayImage)
             } else {
@@ -1387,6 +1967,9 @@ private struct AssetStageContentView: View {
                                 transform: transform,
                                 isActivePage: isActivePage,
                                 fitWidthMode: shouldUseLongStripFitWidth,
+                                alphaBackdropColor: MobileAlphaTransparencyStage.shouldUseAlphaBackdrop(for: asset, uiImage: displayImage)
+                                    ? MobileAlphaTransparencyStage.uiPatternColor(isDark: colorScheme == .dark)
+                                    : nil,
                                 onZoomInteractionChanged: onZoomInteractionChanged,
                                 onSingleTap: onSingleTap
                             )
@@ -1399,7 +1982,8 @@ private struct AssetStageContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     let siblings = store.stackMembers(for: asset)
-                    if isActivePage && siblings.count >= 2 {
+                    if isActivePage && visualComparePair == nil
+                        && MobileVisualVersionCompareView.supportsVisualCompare(asset, siblingCount: siblings.count) {
                         visualVersionStackBar(siblings: siblings)
                             .padding(.top, 6)
                             .padding(.horizontal, 14)
@@ -1407,34 +1991,169 @@ private struct AssetStageContentView: View {
                 }
             }
         }
-        .task(id: "\(asset.id.uuidString)-\(store.thumbnails.revision)") {
-            // Fast path: load lightweight preview1400 (or grid520 fallback) for immediate display
-            if let cachedOrig = store.thumbnails.cachedOriginalImage(for: asset.id) {
-                image = cachedOrig
-            } else if let preview = await store.thumbnails.loadImage(for: asset.id, tier: .preview1400) {
-                image = preview
-            } else if let grid = await store.thumbnails.loadImage(for: asset.id, tier: .grid520) {
-                image = grid
+    }
+
+    // MARK: Local-First Video (Local Originals & Bound Bookmark Videos)
+
+    /// Local copy first (synchronous, zero network, works offline); otherwise pull the original from the
+    /// cloud backend, surfacing progress and a retry instead of a silent black stage.
+    private func resolveLocalVideo() async {
+        guard asset.mediaKind == .video || asset.hasPlayableBoundVideo else {
+            localVideoState = .idle
+            return
+        }
+        if let cached = store.cachedOriginalURL(for: asset) {
+            localVideoState = .ready(cached)
+            return
+        }
+        guard isActivePage, !prefersOnlinePlayback else { return }
+        localVideoState = .resolvingCloud
+        do {
+            let url = try await store.resolveOriginalURL(for: asset)
+            guard !Task.isCancelled else { return }
+            localVideoState = .ready(url)
+        } catch {
+            guard !Task.isCancelled else { return }
+            localVideoState = .failed(error.localizedDescription)
+        }
+    }
+
+    @ViewBuilder
+    private func localVideoSurface(
+        coverImage: UIImage?,
+        embedded: Bool,
+        onPlayOnline: (() -> Void)?,
+        onlineActionTitle: String = "改用在线播放"
+    ) -> some View {
+        switch localVideoState {
+        case .ready(let url) where isActivePage && !isPlaybackSuspended:
+            MobileLocalVideoStageView(
+                assetID: asset.id,
+                videoURL: url,
+                isActivePage: isActivePage,
+                autoPlay: store.autoPlayVideo,
+                bridge: playbackBridge,
+                leaseProvider: MobilePlaybackLeaseProvider(store: store, assetID: asset.id),
+                embedsCoverButton: embedded,
+                onPlayOnline: onPlayOnline,
+                onlineActionTitle: onlineActionTitle,
+                onSetCoverFrame: { jpegData, ts in
+                    _ = await store.updateAssetCoverImage(
+                        assetID: asset.id,
+                        imageData: jpegData,
+                        timestampSeconds: ts
+                    )
+                },
+                onCaptureFailed: {
+                    MobileHaptics.warning()
+                    store.showToast("当前视频画面尚未就绪，请播放或定位画面后再试", tone: .warning)
+                }
+            )
+            .id("\(asset.id.uuidString):local:\(url.path)")
+        case .failed(let message) where isActivePage:
+            videoCoverSurface(coverImage, embedded: embedded)
+                .overlay {
+                    MobilePlaybackFailureOverlay(
+                        title: "原视频拉取失败",
+                        message: message,
+                        onPrimary: { localResolveAttempt += 1 },
+                        secondaryTitle: onPlayOnline == nil ? nil : onlineActionTitle,
+                        onSecondary: onPlayOnline
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
+                }
+        case .resolvingCloud where isActivePage:
+            videoCoverSurface(coverImage, embedded: embedded)
+                .overlay {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                        Text("正在从云端拉取原视频…")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.black.opacity(0.68), in: Capsule(style: .continuous))
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+                }
+        default:
+            videoCoverSurface(coverImage, embedded: embedded)
+                .overlay {
+                    if isActivePage && coverImage == nil && !isPlaybackSuspended {
+                        ProgressView("正在加载视频…")
+                            .font(.system(size: 13))
+                            .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                    }
+                }
+        }
+    }
+
+    private func videoCoverSurface(_ coverImage: UIImage?, embedded: Bool) -> some View {
+        ZStack {
+            embedded ? Color.black : Color.clear
+            if let coverImage {
+                Image(uiImage: coverImage)
+                    .resizable()
+                    .scaledToFit()
             }
         }
-        .task(id: "\(asset.id.uuidString)-active-\(isActivePage)-\(store.thumbnails.revision)") {
-            guard isActivePage else { return }
-            if asset.mediaKind == .image || asset.mediaKind == .designFile {
-                if let cachedOrig = store.thumbnails.cachedOriginalImage(for: asset.id) {
-                    image = cachedOrig
-                    return
+        .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Bookmark video status on the post / web card: download (temporary or kept offline) when it is not
+    /// on this device, otherwise its storage state, size and「释放」.
+    @ViewBuilder
+    private func bookmarkVideoActions(canDownload: Bool) -> some View {
+        if asset.isReleasableBookmarkVideo {
+            HStack(spacing: 8) {
+                Label(
+                    asset.pinnedOffline ? "本地视频（离线保留）" : "本地视频（临时缓存）",
+                    systemImage: "checkmark.circle.fill"
+                )
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(MobileTheme.positive(for: colorScheme))
+                if asset.fileSizeBytes > 0 {
+                    Text(MobileFormatters.byteCount(asset.fileSizeBytes))
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                 }
-                // Wait briefly for horizontal swipe momentum to settle before decoding 2600px original
-                try? await Task.sleep(for: .milliseconds(180))
-                guard !Task.isCancelled else { return }
-                if let orig = await store.thumbnails.loadOriginalImage(for: asset) {
-                    image = orig
+                Button {
+                    MobileHaptics.light()
+                    onReleaseLocalVideo()
+                } label: {
+                    Label("释放", systemImage: "icloud.and.arrow.up")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(MobileTheme.surfaceSubtle(for: colorScheme), in: Capsule())
                 }
-            } else if asset.mediaKind == .video {
-                if localOriginalURL == nil {
-                    localOriginalURL = try? await store.engine.originalURL(for: asset.id)
-                }
+                .buttonStyle(MobileTactileButtonStyle())
+                .disabled(store.isManagingVideoCache)
             }
+        } else if asset.hasPlayableBoundVideo {
+            Label("原视频在云端，播放时自动拉取", systemImage: "icloud")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+        } else if canDownload {
+            Button {
+                MobileHaptics.light()
+                onRequestVideoDownload()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.circle")
+                    Text("下载到本地…")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(MobileTheme.accentButtonFill(for: colorScheme), in: Capsule())
+            }
+            .buttonStyle(MobileTactileButtonStyle())
         }
     }
 
@@ -1507,7 +2226,27 @@ private struct AssetStageContentView: View {
         let canExtractPrimary = !attachments.isEmpty || post.isZeroDownloadVideoBookmark
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if hasInlineStreamVideo {
+                if usesBoundLocalVideo {
+                    let contentHash = asset.contentHash
+                    let localPlayer = localVideoSurface(
+                        coverImage: coverImage,
+                        embedded: true,
+                        onPlayOnline: hasInlineStreamVideo ? { onlinePlaybackContentHash = contentHash } : nil
+                    )
+                    Group {
+                        if post.platform == .douyin {
+                            localPlayer
+                                .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                                .frame(maxWidth: isCinema ? CGFloat.infinity : 460, maxHeight: isCinema ? CGFloat.infinity : 520)
+                        } else {
+                            localPlayer
+                                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                                .frame(maxWidth: isCinema ? CGFloat.infinity : 680)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
+                    .frame(maxWidth: .infinity)
+                } else if hasInlineStreamVideo {
                     let playerView = MobileStreamingVideoPlayerView(
                         playbackKey: "\(asset.id.uuidString):\(post.originalURL)",
                         coverImage: coverImage,
@@ -1515,6 +2254,8 @@ private struct AssetStageContentView: View {
                         watchURL: URL(string: post.originalURL),
                         openActionLabel: post.platform.openActionLabel,
                         isActivePage: isActivePage,
+                        autoPlay: store.autoPlayVideo,
+                        bridge: playbackBridge,
                         onSetCoverFrame: { jpegData, ts in
                             _ = await store.updateAssetCoverImage(
                                 assetID: asset.id,
@@ -1534,11 +2275,11 @@ private struct AssetStageContentView: View {
                         if post.platform == .douyin {
                             playerView
                                 .aspectRatio(3.0 / 4.0, contentMode: .fit)
-                                .frame(maxWidth: 460, maxHeight: 520)
+                                .frame(maxWidth: isCinema ? CGFloat.infinity : 460, maxHeight: isCinema ? CGFloat.infinity : 520)
                         } else {
                             playerView
                                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                                .frame(maxWidth: 680)
+                                .frame(maxWidth: isCinema ? CGFloat.infinity : 680)
                         }
                     }
                     .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
@@ -1629,7 +2370,9 @@ private struct AssetStageContentView: View {
                     }
 
                     HStack(spacing: 10) {
-                        if canExtractPrimary {
+                        if post.isZeroDownloadVideoBookmark || asset.hasPlayableBoundVideo {
+                            bookmarkVideoActions(canDownload: post.isZeroDownloadVideoBookmark)
+                        } else if canExtractPrimary {
                             Button {
                                 MobileHaptics.light()
                                 let target = asset
@@ -1641,14 +2384,12 @@ private struct AssetStageContentView: View {
                                             .controlSize(.mini)
                                             .tint(.white)
                                     } else {
-                                        Image(systemName: post.isZeroDownloadVideoBookmark ? "film.stack" : "square.and.arrow.down.on.square")
+                                        Image(systemName: "square.and.arrow.down.on.square")
                                     }
                                     Text(
                                         store.isExtractingSocialMedia
-                                            ? (post.isZeroDownloadVideoBookmark ? "正在保存视频…" : "正在提取…")
-                                            : (post.isZeroDownloadVideoBookmark
-                                                ? "保存视频为独立素材"
-                                                : "全部提取为独立素材（\(attachments.count)）")
+                                            ? "正在提取…"
+                                            : "全部提取为独立素材（\(attachments.count)）"
                                     )
                                     .font(.system(size: 13, weight: .semibold))
                                 }
@@ -1849,7 +2590,18 @@ private struct AssetStageContentView: View {
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if hasStreamableVideo {
+                if usesBoundLocalVideo {
+                    let contentHash = asset.contentHash
+                    localVideoSurface(
+                        coverImage: coverImage,
+                        embedded: true,
+                        onPlayOnline: hasStreamableVideo ? { onlinePlaybackContentHash = contentHash } : nil
+                    )
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .frame(maxWidth: isCinema ? CGFloat.infinity : 680)
+                    .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
+                    .frame(maxWidth: .infinity)
+                } else if hasStreamableVideo {
                     MobileStreamingVideoPlayerView(
                         playbackKey: "web:\(asset.id.uuidString):\(web.canonicalURL)",
                         coverImage: coverImage,
@@ -1857,6 +2609,8 @@ private struct AssetStageContentView: View {
                         watchURL: externalURL,
                         openActionLabel: "在浏览器打开",
                         isActivePage: isActivePage,
+                        autoPlay: store.autoPlayVideo,
+                        bridge: playbackBridge,
                         onSetCoverFrame: { jpegData, ts in
                             _ = await store.updateAssetCoverImage(
                                 assetID: asset.id,
@@ -1876,7 +2630,7 @@ private struct AssetStageContentView: View {
                         }
                     )
                     .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                    .frame(maxWidth: 680)
+                    .frame(maxWidth: isCinema ? CGFloat.infinity : 680)
                     .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
                     .frame(maxWidth: .infinity)
                 } else if let coverImage {
@@ -1919,7 +2673,9 @@ private struct AssetStageContentView: View {
                     }
 
                     HStack(spacing: 10) {
-                        if !attachments.isEmpty {
+                        if web.hasVideo || asset.hasPlayableBoundVideo {
+                            bookmarkVideoActions(canDownload: QuickLookFormatKey.classify(asset) == .videoBookmark)
+                        } else if !attachments.isEmpty {
                             Button {
                                 MobileHaptics.light()
                                 let target = asset
@@ -1929,12 +2685,12 @@ private struct AssetStageContentView: View {
                                     if store.isExtractingSocialMedia {
                                         ProgressView().controlSize(.mini).tint(.white)
                                     } else {
-                                        Image(systemName: web.hasVideo ? "film.stack" : "square.and.arrow.down.on.square")
+                                        Image(systemName: "square.and.arrow.down.on.square")
                                     }
                                     Text(
                                         store.isExtractingSocialMedia
                                             ? "正在提取…"
-                                            : (web.hasVideo ? "保存网页视频为独立素材" : "提取网页媒体（\(attachments.count)）")
+                                            : "提取网页媒体（\(attachments.count)）"
                                     )
                                     .font(.system(size: 13, weight: .semibold))
                                 }
@@ -1990,7 +2746,7 @@ private struct AssetStageContentView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("第 \(idx + 1) 项  \(attachment.kind.localizedLabel)")
                                         .font(.system(size: 13.5, weight: .semibold))
-                                    Text(attachment.kind == .video ? "按需保存为独立视频素材" : "提取为独立图片素材")
+                                    Text(attachment.kind == .video ? "下载后绑定到当前书签" : "提取为独立图片素材")
                                         .font(.system(size: 12))
                                         .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                 }
@@ -2008,7 +2764,7 @@ private struct AssetStageContentView: View {
                                         )
                                     }
                                 } label: {
-                                    Text("转为独立素材")
+                                    Text(attachment.kind == .video ? "下载" : "转为独立素材")
                                         .font(.system(size: 12, weight: .semibold))
                                         .foregroundStyle(MobileTheme.accent(for: colorScheme))
                                         .padding(.horizontal, 10)
@@ -2085,91 +2841,274 @@ private struct AssetStageContentView: View {
 
 // MARK: - Zero-Download Streaming & Local Video Players (iOS Preview + Frame-to-Cover Capture)
 
-@MainActor
-private final class MobileVideoFrameCaptureBridge {
-    var captureCurrentFrame: (@MainActor () async -> (jpegData: Data, timestampSeconds: Double?)?)?
-}
+/// What the shared player loads: a local / downloaded original, or a direct remote stream with headers.
+struct MobileVideoSource: Equatable {
+    let url: URL
+    var httpHeaders: [String: String] = [:]
+    var overrideMIMEType: String? = nil
 
-private struct MobileLocalVideoStageView: View {
-    let assetID: UUID
-    let videoURL: URL
-    let isActivePage: Bool
-    let onSetCoverFrame: @MainActor (Data, Double?) async -> Void
-    var onCaptureFailed: (() -> Void)? = nil
+    init(localURL: URL) {
+        self.url = localURL
+    }
 
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var captureBridge = MobileVideoFrameCaptureBridge()
-    @State private var isCapturingCover = false
-
-    var body: some View {
-        VStack(spacing: 10) {
-            MobileDirectStreamPlayerController(
-                stream: VideoStreamPlaybackPlan.DirectStream(url: videoURL),
-                isActive: isActivePage,
-                captureBridge: captureBridge,
-                onPlaybackFailed: {}
-            )
-            .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            HStack {
-                Spacer()
-                Button {
-                    guard !isCapturingCover else { return }
-                    MobileHaptics.light()
-                    isCapturingCover = true
-                    Task { @MainActor in
-                        defer { isCapturingCover = false }
-                        if let captured = await captureBridge.captureCurrentFrame?() {
-                            await onSetCoverFrame(captured.jpegData, captured.timestampSeconds)
-                        } else {
-                            onCaptureFailed?()
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        if isCapturingCover {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "camera.viewfinder")
-                                .font(.system(size: 13, weight: .semibold))
-                        }
-                        Text("设当前帧为封面")
-                            .font(.system(size: 13, weight: .semibold))
-                    }
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(MobileTheme.surfaceElevated(for: colorScheme), in: Capsule())
-                    .overlay(Capsule().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth))
-                }
-                .buttonStyle(MobileTactileButtonStyle())
-                .disabled(isCapturingCover)
-                Spacer()
-            }
-        }
+    init(stream: VideoStreamPlaybackPlan.DirectStream) {
+        self.url = stream.url
+        self.httpHeaders = stream.httpHeaders
+        self.overrideMIMEType = stream.overrideMIMEType
     }
 }
 
-private struct MobileStreamingVideoPlayerView: View {
+/// Lets a player hold its own playback lease (Picture in Picture) independent of the detail page's lease.
+struct MobilePlaybackLeaseProvider {
+    let assetID: UUID
+    let begin: @MainActor (UUID) async -> UUID
+    let end: @MainActor (UUID) async -> Void
+
+    @MainActor
+    init(store: MobileAppStore, assetID: UUID) {
+        self.assetID = assetID
+        self.begin = { [weak store] id in await store?.beginPlaybackLease(for: id) ?? UUID() }
+        self.end = { [weak store] token in await store?.endPlaybackLease(token) }
+    }
+}
+
+/// Dark overlay with a reason and recovery actions, shared by the local, stream and web players.
+struct MobilePlaybackFailureOverlay: View {
+    let title: String
+    let message: String?
+    var primaryTitle: String = "重试"
+    var primarySymbol: String = "arrow.clockwise"
+    let onPrimary: () -> Void
+    var secondaryTitle: String? = nil
+    var secondarySymbol: String = "play.rectangle"
+    var onSecondary: (() -> Void)? = nil
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.72)
+            VStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                if let message, !message.isEmpty {
+                    Text(message)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                        .frame(maxWidth: 360)
+                }
+                HStack(spacing: 8) {
+                    Button(action: onPrimary) {
+                        Label(primaryTitle, systemImage: primarySymbol)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.white, in: Capsule())
+                    }
+                    .buttonStyle(MobileTactileButtonStyle())
+                    if let secondaryTitle, let onSecondary {
+                        Button(action: onSecondary) {
+                            Label(secondaryTitle, systemImage: secondarySymbol)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(.white.opacity(0.16), in: Capsule())
+                                .overlay(Capsule().strokeBorder(.white.opacity(0.28), lineWidth: 0.75))
+                        }
+                        .buttonStyle(MobileTactileButtonStyle())
+                    }
+                }
+                .padding(.top, 4)
+            }
+            .padding(20)
+        }
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Black capsule overlay button that captures the current frame as the cover.
+private struct MobileCoverFrameCaptureButton: View {
+    let bridge: MobileVideoPlaybackBridge
+    let onSetCoverFrame: @MainActor (Data, Double?) async -> Void
+    var onCaptureFailed: (() -> Void)? = nil
+    var style: Style = .overlay
+
+    enum Style {
+        case overlay
+        case standalone
+    }
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isCapturingCover = false
+
+    var body: some View {
+        switch style {
+        case .overlay:
+            captureButton.buttonStyle(.plain)
+        case .standalone:
+            captureButton.buttonStyle(MobileTactileButtonStyle())
+        }
+    }
+
+    private var captureButton: some View {
+        Button {
+            guard !isCapturingCover else { return }
+            MobileHaptics.light()
+            isCapturingCover = true
+            Task { @MainActor in
+                defer { isCapturingCover = false }
+                if let captured = await bridge.captureCurrentFrame() {
+                    await onSetCoverFrame(captured.jpegData, captured.timestampSeconds)
+                } else {
+                    onCaptureFailed?()
+                }
+            }
+        } label: {
+            switch style {
+            case .overlay:
+                HStack(spacing: 4) {
+                    if isCapturingCover {
+                        ProgressView().controlSize(.mini).tint(.white)
+                    } else {
+                        Image(systemName: "camera.viewfinder")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    Text("设当前帧为封面")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.black.opacity(0.62), in: Capsule(style: .continuous))
+                .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+            case .standalone:
+                HStack(spacing: 6) {
+                    if isCapturingCover {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "camera.viewfinder")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    Text("设当前帧为封面")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(MobileTheme.surfaceElevated(for: colorScheme), in: Capsule())
+                .overlay(Capsule().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth))
+            }
+        }
+        .disabled(isCapturingCover || !bridge.hasRegisteredPlayer)
+    }
+}
+
+/// Local / downloaded original player with in-place recovery (macOS parity): transient failures retry
+/// automatically (350 ms / 850 ms) from the last position; unsupported media or exhausted retries show
+/// a「重试」overlay (plus「改用在线播放」for a bookmark that also has an online source).
+struct MobileLocalVideoStageView: View {
+    let assetID: UUID
+    let videoURL: URL
+    let isActivePage: Bool
+    var autoPlay: Bool = false
+    let bridge: MobileVideoPlaybackBridge
+    var leaseProvider: MobilePlaybackLeaseProvider? = nil
+    /// Embedded in a post / web card: the cover button floats over the player instead of below it.
+    var embedsCoverButton: Bool = false
+    var onPlayOnline: (() -> Void)? = nil
+    var onlineActionTitle: String = "改用在线播放"
+    let onSetCoverFrame: @MainActor (Data, Double?) async -> Void
+    var onCaptureFailed: (() -> Void)? = nil
+
+    @State private var failureMessage: String?
+    @State private var manualRetryToken = 0
+
+    var body: some View {
+        VStack(spacing: 10) {
+            MobileVideoPlayerController(
+                source: MobileVideoSource(localURL: videoURL),
+                isActive: isActivePage,
+                autoPlay: autoPlay,
+                bridge: bridge,
+                manualRetryToken: manualRetryToken,
+                leaseProvider: leaseProvider,
+                onUnrecoverableFailure: { message in failureMessage = message },
+                onRecovered: { failureMessage = nil }
+            )
+            .overlay {
+                if let failureMessage {
+                    MobilePlaybackFailureOverlay(
+                        title: "视频暂时无法播放",
+                        message: failureMessage,
+                        onPrimary: {
+                            self.failureMessage = nil
+                            manualRetryToken += 1
+                        },
+                        secondaryTitle: onPlayOnline == nil ? nil : onlineActionTitle,
+                        onSecondary: onPlayOnline
+                    )
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if embedsCoverButton && failureMessage == nil && isActivePage {
+                    MobileCoverFrameCaptureButton(
+                        bridge: bridge,
+                        onSetCoverFrame: onSetCoverFrame,
+                        onCaptureFailed: onCaptureFailed
+                    )
+                    .padding(10)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if !embedsCoverButton {
+                HStack {
+                    Spacer()
+                    MobileCoverFrameCaptureButton(
+                        bridge: bridge,
+                        onSetCoverFrame: onSetCoverFrame,
+                        onCaptureFailed: onCaptureFailed,
+                        style: .standalone
+                    )
+                    Spacer()
+                }
+            }
+        }
+        .onChange(of: videoURL) { _, _ in failureMessage = nil }
+    }
+}
+
+struct MobileStreamingVideoPlayerView: View {
     let playbackKey: String
     let coverImage: UIImage?
     let durationText: String?
     let watchURL: URL?
     let openActionLabel: String
     let isActivePage: Bool
+    var autoPlay: Bool = false
+    let bridge: MobileVideoPlaybackBridge
     var onSetCoverFrame: (@MainActor (_ jpegData: Data, _ timestampSeconds: Double?) async -> Void)? = nil
     var onCaptureFailed: (() -> Void)? = nil
     let resolvePlan: () async -> VideoStreamPlaybackPlan
 
     @State private var plan: VideoStreamPlaybackPlan?
     @State private var resolvedPlaybackKey: String?
+    @State private var resolvedAttempt: Int = 0
+    @State private var resolveAttempt: Int = 0
     @State private var isResolving: Bool = true
     @State private var directStreamIndex: Int = 0
     @State private var useEmbedMode: Bool = false
     @State private var allDirectStreamsFailed: Bool = false
-    @State private var captureBridge = MobileVideoFrameCaptureBridge()
-    @State private var isCapturingCover: Bool = false
+    @State private var embedReloadToken: Int = 0
+    @State private var embedFailureMessage: String?
 
     private var activeDirectStream: VideoStreamPlaybackPlan.DirectStream? {
         guard isActivePage,
@@ -2188,9 +3127,17 @@ private struct MobileStreamingVideoPlayerView: View {
         return !plan.directStreams.isEmpty && !allDirectStreamsFailed && plan.embedPlayer != nil
     }
 
+    private var showsEmbedPlayer: Bool {
+        plan?.embedPlayer != nil && (useEmbedMode || allDirectStreamsFailed || (plan?.directStreams.isEmpty == true))
+    }
+
     private var isPlayerMounted: Bool {
-        activeDirectStream != nil
-            || (plan?.embedPlayer != nil && (useEmbedMode || allDirectStreamsFailed || (plan?.directStreams.isEmpty == true)))
+        activeDirectStream != nil || showsEmbedPlayer
+    }
+
+    /// Every direct candidate failed and there is no web player to fall back to.
+    private var isStreamingExhausted: Bool {
+        allDirectStreamsFailed && plan?.embedPlayer == nil
     }
 
     var body: some View {
@@ -2200,18 +3147,40 @@ private struct MobileStreamingVideoPlayerView: View {
             if !isActivePage {
                 coverSurface
             } else if let stream = activeDirectStream {
-                MobileDirectStreamPlayerController(
-                    stream: stream,
+                MobileVideoPlayerController(
+                    source: MobileVideoSource(stream: stream),
                     isActive: isActivePage,
-                    captureBridge: captureBridge,
-                    onPlaybackFailed: handleDirectStreamFailure
+                    autoPlay: autoPlay,
+                    bridge: bridge,
+                    automaticRetryLimit: 1,
+                    retriesOnlyAfterReady: true,
+                    onUnrecoverableFailure: { _ in handleDirectStreamFailure(failedURL: stream.url) }
                 )
-            } else if let embed = plan?.embedPlayer, (useEmbedMode || allDirectStreamsFailed || (plan?.directStreams.isEmpty == true)) {
+                .id(stream.url)
+            } else if let embed = plan?.embedPlayer, showsEmbedPlayer {
                 MobileEmbedStreamWebView(
                     embed: embed,
                     isActive: isActivePage,
-                    captureBridge: captureBridge
+                    autoPlay: autoPlay,
+                    bridge: bridge,
+                    reloadToken: embedReloadToken,
+                    onLoadFailed: { message in embedFailureMessage = message }
                 )
+                .overlay {
+                    if let embedFailureMessage {
+                        MobilePlaybackFailureOverlay(
+                            title: "网页播放器加载失败",
+                            message: embedFailureMessage,
+                            onPrimary: {
+                                self.embedFailureMessage = nil
+                                embedReloadToken += 1
+                            },
+                            secondaryTitle: watchURL == nil ? nil : openActionLabel,
+                            secondarySymbol: "arrow.up.right.square",
+                            onSecondary: watchURL.map { url in { UIApplication.shared.open(url) } }
+                        )
+                    }
+                }
             } else {
                 coverSurface
             }
@@ -2232,71 +3201,31 @@ private struct MobileStreamingVideoPlayerView: View {
                         .background(.black.opacity(0.68), in: Capsule(style: .continuous))
                         .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
                     }
-            } else if isActivePage && plan?.hasPlayableSource == false {
+            } else if isActivePage && (plan?.hasPlayableSource == false || isStreamingExhausted) {
                 coverSurface
                     .overlay {
-                        VStack(spacing: 10) {
-                            Image(systemName: "play.slash")
-                                .font(.system(size: 22, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.85))
-                            Text("暂无法直接流式播放此视频")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.92))
-                            if let watchURL {
-                                Button {
-                                    UIApplication.shared.open(watchURL)
-                                } label: {
-                                    Label(openActionLabel, systemImage: "arrow.up.right.square")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
-                                        .background(Color.accentColor, in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(16)
-                        .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        MobilePlaybackFailureOverlay(
+                            title: isStreamingExhausted ? "视频连接已失效" : "暂无法直接流式播放此视频",
+                            message: isStreamingExhausted ? "播放地址可能已过期，点「重试」重新获取" : nil,
+                            onPrimary: { resolveAttempt += 1 },
+                            secondaryTitle: watchURL == nil ? nil : openActionLabel,
+                            secondarySymbol: "arrow.up.right.square",
+                            onSecondary: watchURL.map { url in { UIApplication.shared.open(url) } }
+                        )
                     }
             }
 
-            if isActivePage && !isResolving && isPlayerMounted && (canToggleModes || onSetCoverFrame != nil) {
+            if isActivePage && !isResolving && isPlayerMounted && embedFailureMessage == nil
+                && (canToggleModes || onSetCoverFrame != nil) {
                 VStack {
                     HStack(spacing: 6) {
                         Spacer()
                         if let onSetCoverFrame {
-                            Button {
-                                guard !isCapturingCover else { return }
-                                MobileHaptics.light()
-                                isCapturingCover = true
-                                Task { @MainActor in
-                                    defer { isCapturingCover = false }
-                                    if let captured = await captureBridge.captureCurrentFrame?() {
-                                        await onSetCoverFrame(captured.jpegData, captured.timestampSeconds)
-                                    } else {
-                                        onCaptureFailed?()
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    if isCapturingCover {
-                                        ProgressView().controlSize(.mini).tint(.white)
-                                    } else {
-                                        Image(systemName: "camera.viewfinder")
-                                            .font(.system(size: 11, weight: .semibold))
-                                    }
-                                    Text("设当前帧为封面")
-                                        .font(.system(size: 12, weight: .semibold))
-                                }
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(.black.opacity(0.62), in: Capsule(style: .continuous))
-                                .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isCapturingCover)
+                            MobileCoverFrameCaptureButton(
+                                bridge: bridge,
+                                onSetCoverFrame: onSetCoverFrame,
+                                onCaptureFailed: onCaptureFailed
+                            )
                         }
                         if canToggleModes {
                             Button {
@@ -2322,12 +3251,12 @@ private struct MobileStreamingVideoPlayerView: View {
                 }
             }
         }
-        .task(id: "\(playbackKey):\(isActivePage)") {
+        .task(id: "\(playbackKey):\(isActivePage):\(resolveAttempt)") {
             guard isActivePage else {
                 isResolving = false
                 return
             }
-            if plan != nil && resolvedPlaybackKey == playbackKey {
+            if plan != nil && resolvedPlaybackKey == playbackKey && resolvedAttempt == resolveAttempt {
                 isResolving = false
                 return
             }
@@ -2337,6 +3266,7 @@ private struct MobileStreamingVideoPlayerView: View {
             directStreamIndex = 0
             useEmbedMode = false
             allDirectStreamsFailed = false
+            embedFailureMessage = nil
 
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled else { return }
@@ -2346,6 +3276,7 @@ private struct MobileStreamingVideoPlayerView: View {
 
             plan = resolved
             resolvedPlaybackKey = playbackKey
+            resolvedAttempt = resolveAttempt
             if resolved.directStreams.isEmpty && resolved.embedPlayer != nil {
                 useEmbedMode = true
             }
@@ -2384,7 +3315,9 @@ private struct MobileStreamingVideoPlayerView: View {
         }
     }
 
-    private func handleDirectStreamFailure() {
+    private func handleDirectStreamFailure(failedURL: URL) {
+        // Ignore a late report from a candidate that is no longer the one on screen.
+        guard activeDirectStream?.url == failedURL else { return }
         let count = plan?.directStreams.count ?? 0
         if directStreamIndex + 1 < count {
             directStreamIndex += 1
@@ -2397,104 +3330,379 @@ private struct MobileStreamingVideoPlayerView: View {
     }
 }
 
-private struct MobileDirectStreamPlayerController: UIViewControllerRepresentable {
-    let stream: VideoStreamPlaybackPlan.DirectStream
-    let isActive: Bool
-    let captureBridge: MobileVideoFrameCaptureBridge
-    let onPlaybackFailed: @MainActor () -> Void
+/// Keeps a player alive while Picture in Picture continues after its page or the detail view closed.
+@MainActor
+private enum MobilePictureInPictureKeeper {
+    private static var retained: [ObjectIdentifier: (coordinator: AnyObject, controller: AVPlayerViewController)] = [:]
+
+    static func retain(_ coordinator: AnyObject, controller: AVPlayerViewController) {
+        retained[ObjectIdentifier(coordinator)] = (coordinator, controller)
+    }
+
+    static func release(_ coordinator: AnyObject) {
+        retained.removeValue(forKey: ObjectIdentifier(coordinator))
+    }
+}
+
+/// One `AVPlayerViewController` for local originals and direct streams. A single `AVPlayer` is reused and
+/// items are rebuilt with `replaceCurrentItem` so recovery never tears down Picture in Picture. Playback
+/// starts only when `autoPlay` is on; the audio session is activated only while actually playing.
+struct MobileVideoPlayerController: UIViewControllerRepresentable {
+    let source: MobileVideoSource
+    var isActive: Bool = true
+    var autoPlay: Bool = false
+    var bridge: MobileVideoPlaybackBridge? = nil
+    var manualRetryToken: Int = 0
+    /// Automatic in-place rebuilds before reporting failure (local originals: 2, a single direct stream: 1).
+    var automaticRetryLimit: Int = VideoPlaybackRecovery.automaticRetryDelays.count
+    /// Only retry automatically after the item played once (a stream dropping mid-way), not on first load.
+    var retriesOnlyAfterReady: Bool = false
+    var leaseProvider: MobilePlaybackLeaseProvider? = nil
+    var onUnrecoverableFailure: @MainActor (String) -> Void = { _ in }
+    var onRecovered: @MainActor () -> Void = {}
 
     @MainActor
-    final class Coordinator {
-        var currentStream: VideoStreamPlaybackPlan.DirectStream?
-        var isActive: Bool = false
-        var loadTask: Task<Void, Never>?
-        var statusObservation: NSKeyValueObservation?
-        var videoOutput: AVPlayerItemVideoOutput?
-        weak var captureBridge: MobileVideoFrameCaptureBridge?
-        var onPlaybackFailed: (@MainActor () -> Void)?
-        var didReportFailure = false
+    final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
+        let ownerID = UUID()
+        var source: MobileVideoSource?
+        var isActive = false
+        var autoPlay = false
+        weak var bridge: MobileVideoPlaybackBridge?
+        weak var controller: AVPlayerViewController?
+        var onUnrecoverableFailure: (@MainActor (String) -> Void)?
+        var onRecovered: (@MainActor () -> Void)?
+        var lastManualRetryToken = 0
+        var automaticRetryLimit = VideoPlaybackRecovery.automaticRetryDelays.count
+        var retriesOnlyAfterReady = false
+        var leaseProvider: MobilePlaybackLeaseProvider?
 
-        func attach(
-            stream: VideoStreamPlaybackPlan.DirectStream,
-            to controller: AVPlayerViewController,
-            isActive: Bool,
-            captureBridge: MobileVideoFrameCaptureBridge,
-            onPlaybackFailed: @escaping @MainActor () -> Void
-        ) {
+        private var statusObservation: NSKeyValueObservation?
+        private var playIntentObservation: NSKeyValueObservation?
+        private var failedToEndObserver: NSObjectProtocol?
+        private var timeObserverToken: Any?
+        private weak var timeObserverPlayer: AVPlayer?
+        private var retryTask: Task<Void, Never>?
+        private var automaticRetryCount = 0
+        private var lastKnownTime: CMTime = .zero
+        private var wasPlaying = false
+        private var pendingResume: (time: CMTime, play: Bool)?
+        private var isShowingFailure = false
+        private var itemHasBeenReady = false
+        private var needsRecoveryOnActivate = false
+        /// The item whose failure was already handled (retry scheduled or reported); `.failed` status and
+        /// `failedToPlayToEndTime` can both fire for one item and must count once.
+        private var handledFailureItemID: ObjectIdentifier?
+        private(set) var isPictureInPictureActive = false
+        private var isDetachedForPictureInPicture = false
+        private var pipLeaseToken: UUID?
+        private var pipLeaseTask: Task<Void, Never>?
+
+        func attach(source: MobileVideoSource, to controller: AVPlayerViewController) {
             teardown(controller)
-            currentStream = stream
-            self.isActive = isActive
-            self.captureBridge = captureBridge
-            self.onPlaybackFailed = onPlaybackFailed
-            didReportFailure = false
+            self.source = source
+            self.controller = controller
+            let audio = MobileAudioSessionCoordinator.shared
+            audio.prepareForPlayback()
+            audio.registerPauseHandler(ownerID: ownerID) { [weak self] in
+                self?.controller?.player?.pause()
+            }
 
-            loadTask = Task { @MainActor [weak controller, weak self] in
-                guard !Task.isCancelled, let controller, let self else { return }
-                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-                try? AVAudioSession.sharedInstance().setActive(true)
+            let player = AVPlayer()
+            player.automaticallyWaitsToMinimizeStalling = true
+            controller.player = player
+            installItem(for: source, in: player)
+            installTimeObserver(on: player)
+            installPlayIntentObserver(on: player)
+            if autoPlay && isActive {
+                player.play()
+            }
+        }
 
-                var assetOptions: [String: Any] = [:]
-                if !stream.httpHeaders.isEmpty {
-                    assetOptions["AVURLAssetHTTPHeaderFieldsKey"] = stream.httpHeaders
+        func setActive(_ active: Bool) {
+            let wasActive = isActive
+            isActive = active
+            guard let player = controller?.player else { return }
+            if !active {
+                player.pause()
+                if retryTask != nil {
+                    retryTask?.cancel()
+                    retryTask = nil
+                    needsRecoveryOnActivate = true
                 }
-                if let overrideMIME = stream.overrideMIMEType, !overrideMIME.isEmpty {
-                    assetOptions[AVURLAssetOverrideMIMETypeKey] = overrideMIME
-                }
-                let asset = AVURLAsset(url: stream.url, options: assetOptions.isEmpty ? nil : assetOptions)
-                let playable = (try? await asset.load(.isPlayable)) ?? false
-                guard !Task.isCancelled else { return }
-                guard playable else {
-                    self.reportFailureOnce()
-                    return
-                }
+            } else if !wasActive, needsRecoveryOnActivate {
+                needsRecoveryOnActivate = false
+                rebuildItem(resumeAt: lastKnownTime, play: false)
+            }
+        }
 
-                let item = AVPlayerItem(asset: asset)
+        /// Manual「重试」: always rebuilds the item and resumes from the last known position.
+        func retryManually() {
+            retryTask?.cancel()
+            retryTask = nil
+            automaticRetryCount = 0
+            rebuildItem(resumeAt: lastKnownTime, play: isActive)
+        }
+
+        private func installItem(for source: MobileVideoSource, in player: AVPlayer) {
+            statusObservation?.invalidate()
+            if let failedToEndObserver {
+                NotificationCenter.default.removeObserver(failedToEndObserver)
+                self.failedToEndObserver = nil
+            }
+
+            var assetOptions: [String: Any] = [:]
+            if !source.httpHeaders.isEmpty {
+                assetOptions["AVURLAssetHTTPHeaderFieldsKey"] = source.httpHeaders
+            }
+            if let overrideMIME = source.overrideMIMEType, !overrideMIME.isEmpty {
+                assetOptions[AVURLAssetOverrideMIMETypeKey] = overrideMIME
+            }
+            let asset = AVURLAsset(url: source.url, options: assetOptions.isEmpty ? nil : assetOptions)
+            let item = AVPlayerItem(asset: asset)
+            if !source.url.isFileURL {
                 item.preferredForwardBufferDuration = 12
-                let output = VideoFrameCapture.makeVideoOutput()
-                item.add(output)
-                self.videoOutput = output
+            }
+            let output = VideoFrameCapture.makeVideoOutput()
+            item.add(output)
+            itemHasBeenReady = false
 
-                self.statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
-                    if observedItem.status == .failed {
-                        Task { @MainActor [weak self] in
-                            self?.reportFailureOnce()
-                        }
-                    }
+            let itemID = ObjectIdentifier(item)
+            statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+                let status = observedItem.status
+                Task { @MainActor [weak self] in
+                    // Ignore late callbacks from an item that has since been replaced by a retry.
+                    guard let self, let current = self.controller?.player?.currentItem,
+                          ObjectIdentifier(current) == itemID else { return }
+                    self.handleItemStatus(status)
                 }
-                let player = AVPlayer(playerItem: item)
-                player.automaticallyWaitsToMinimizeStalling = true
-                controller.player = player
-                self.captureBridge?.captureCurrentFrame = { [weak player, weak output] in
-                    guard let player,
-                          let result = await VideoFrameCapture.captureCurrentFrameJPEG(from: player, videoOutput: output) else {
-                        return nil
-                    }
-                    return (result.jpegData, result.timestampSeconds)
+            }
+            failedToEndObserver = NotificationCenter.default.addObserver(
+                forName: AVPlayerItem.failedToPlayToEndTimeNotification,
+                object: item,
+                queue: .main
+            ) { [weak self] note in
+                let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+                let message = error?.localizedDescription
+                let retryable = VideoPlaybackRecovery.isRetryable(error)
+                MainActor.assumeIsolated {
+                    guard let self, let current = self.controller?.player?.currentItem,
+                          ObjectIdentifier(current) == itemID else { return }
+                    self.handleFailure(message: message, retryable: retryable, itemID: itemID)
                 }
-                if self.isActive {
-                    player.play()
+            }
+
+            player.replaceCurrentItem(with: item)
+            bridge?.registerPlayer(player, ownerID: ownerID, videoOutput: output)
+        }
+
+        private func installTimeObserver(on player: AVPlayer) {
+            let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+            timeObserverPlayer = player
+            timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+                MainActor.assumeIsolated {
+                    guard let self, let player = self.controller?.player,
+                          player.currentItem?.status == .readyToPlay else { return }
+                    if time.isValid, time.seconds.isFinite, time.seconds > 0 {
+                        self.lastKnownTime = time
+                    }
+                    if player.timeControlStatus == .playing {
+                        self.automaticRetryCount = 0
+                    }
                 }
             }
         }
 
-        private func reportFailureOnce() {
-            guard !didReportFailure else { return }
-            didReportFailure = true
-            onPlaybackFailed?()
+        /// Tracks real play / pause transitions: drives the audio session and remembers the user's intent,
+        /// ignoring the implicit rate drop AVFoundation applies when the item itself fails.
+        private func installPlayIntentObserver(on player: AVPlayer) {
+            let playerID = ObjectIdentifier(player)
+            playIntentObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observedPlayer, _ in
+                let status = observedPlayer.timeControlStatus
+                Task { @MainActor [weak self] in
+                    // A callback queued before teardown / a source change must not re-claim audio.
+                    guard let self, let current = self.controller?.player,
+                          ObjectIdentifier(current) == playerID,
+                          current.timeControlStatus == status else { return }
+                    let audio = MobileAudioSessionCoordinator.shared
+                    if status == .playing {
+                        audio.playerDidStartPlaying(ownerID: self.ownerID)
+                    } else if status == .paused {
+                        audio.playerDidStop(ownerID: self.ownerID)
+                    }
+                    guard let item = self.controller?.player?.currentItem,
+                          item.status != .failed, item.error == nil, self.retryTask == nil,
+                          self.pendingResume == nil else { return }
+                    self.wasPlaying = status != .paused
+                }
+            }
+        }
+
+        private func handleItemStatus(_ status: AVPlayerItem.Status) {
+            guard let player = controller?.player else { return }
+            switch status {
+            case .failed:
+                let error = player.currentItem?.error as NSError?
+                handleFailure(
+                    message: error?.localizedDescription,
+                    retryable: VideoPlaybackRecovery.isRetryable(error),
+                    itemID: player.currentItem.map(ObjectIdentifier.init)
+                )
+            case .readyToPlay:
+                itemHasBeenReady = true
+                if isShowingFailure {
+                    isShowingFailure = false
+                    onRecovered?()
+                }
+                if let resume = pendingResume {
+                    pendingResume = nil
+                    let itemID = player.currentItem.map(ObjectIdentifier.init)
+                    player.seek(to: resume.time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                        Task { @MainActor [weak self] in
+                            guard finished, resume.play, let self, self.isActive,
+                                  let player = self.controller?.player,
+                                  player.currentItem.map(ObjectIdentifier.init) == itemID else { return }
+                            player.play()
+                        }
+                    }
+                }
+            default:
+                break
+            }
+        }
+
+        private func handleFailure(message: String?, retryable: Bool, itemID: ObjectIdentifier?) {
+            guard retryTask == nil, controller?.player != nil else { return }
+            if let itemID {
+                guard handledFailureItemID != itemID else { return }
+                handledFailureItemID = itemID
+            }
+            let resumePlaying = wasPlaying && isActive
+            let limit = min(automaticRetryLimit, VideoPlaybackRecovery.automaticRetryDelays.count)
+            let mayRetry = retryable
+                && isActive
+                && automaticRetryCount < limit
+                && (!retriesOnlyAfterReady || itemHasBeenReady)
+            if mayRetry {
+                let delay = VideoPlaybackRecovery.automaticRetryDelays[automaticRetryCount]
+                automaticRetryCount += 1
+                let resumeTime = lastKnownTime
+                retryTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: delay)
+                    guard let self, !Task.isCancelled else { return }
+                    self.retryTask = nil
+                    self.rebuildItem(resumeAt: resumeTime, play: resumePlaying)
+                }
+                return
+            }
+            isShowingFailure = true
+            onUnrecoverableFailure?(message ?? "无法读取该视频文件")
+        }
+
+        private func rebuildItem(resumeAt time: CMTime, play: Bool) {
+            guard let source, let player = controller?.player else { return }
+            // `installItem` re-registers the same owner with the new output so clip loops survive a retry.
+            pendingResume = (time, play)
+            installItem(for: source, in: player)
+        }
+
+        // MARK: Picture in Picture
+
+        func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
+            isPictureInPictureActive = true
+            guard pipLeaseToken == nil, pipLeaseTask == nil, let lease = leaseProvider else { return }
+            pipLeaseTask = Task { @MainActor [weak self] in
+                let token = await lease.begin(lease.assetID)
+                guard let self else {
+                    await lease.end(token)
+                    return
+                }
+                self.pipLeaseTask = nil
+                if self.isPictureInPictureActive && self.pipLeaseToken == nil {
+                    self.pipLeaseToken = token
+                } else {
+                    await lease.end(token)
+                }
+            }
+        }
+
+        func playerViewControllerDidStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
+            finishPictureInPicture(playerViewController)
+        }
+
+        func playerViewController(
+            _ playerViewController: AVPlayerViewController,
+            failedToStartPictureInPictureWithError error: Error
+        ) {
+            finishPictureInPicture(playerViewController)
+        }
+
+        /// Shared by stop and failed start: return the PiP lease and free a player kept alive for PiP.
+        private func finishPictureInPicture(_ playerViewController: AVPlayerViewController) {
+            isPictureInPictureActive = false
+            releasePictureInPictureLease()
+            if isDetachedForPictureInPicture {
+                isDetachedForPictureInPicture = false
+                teardown(playerViewController)
+                MobilePictureInPictureKeeper.release(self)
+            }
+        }
+
+        func playerViewController(
+            _ playerViewController: AVPlayerViewController,
+            restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+        ) {
+            completionHandler(!isDetachedForPictureInPicture)
+        }
+
+        /// The page went away while PiP keeps playing: stay alive (with the PiP lease) until PiP stops.
+        func detachKeepingPictureInPicture(_ controller: AVPlayerViewController) {
+            isDetachedForPictureInPicture = true
+            bridge?.unregister(ownerID: ownerID)
+            bridge = nil
+            onUnrecoverableFailure = nil
+            onRecovered = nil
+            MobilePictureInPictureKeeper.retain(self, controller: controller)
+        }
+
+        private func releasePictureInPictureLease() {
+            pipLeaseTask?.cancel()
+            pipLeaseTask = nil
+            guard let token = pipLeaseToken, let lease = leaseProvider else { return }
+            pipLeaseToken = nil
+            Task { @MainActor in await lease.end(token) }
         }
 
         func teardown(_ controller: AVPlayerViewController) {
-            isActive = false
-            loadTask?.cancel()
-            loadTask = nil
+            retryTask?.cancel()
+            retryTask = nil
             statusObservation?.invalidate()
             statusObservation = nil
-            captureBridge?.captureCurrentFrame = nil
-            videoOutput = nil
+            playIntentObservation?.invalidate()
+            playIntentObservation = nil
+            if let failedToEndObserver {
+                NotificationCenter.default.removeObserver(failedToEndObserver)
+                self.failedToEndObserver = nil
+            }
+            if let timeObserverToken {
+                timeObserverPlayer?.removeTimeObserver(timeObserverToken)
+                self.timeObserverToken = nil
+            }
+            timeObserverPlayer = nil
+            bridge?.unregister(ownerID: ownerID)
+            MobileAudioSessionCoordinator.shared.unregister(ownerID: ownerID)
+            releasePictureInPictureLease()
             controller.player?.pause()
             controller.player?.replaceCurrentItem(with: nil)
             controller.player = nil
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            source = nil
+            automaticRetryCount = 0
+            lastKnownTime = .zero
+            wasPlaying = false
+            pendingResume = nil
+            isShowingFailure = false
+            itemHasBeenReady = false
+            needsRecoveryOnActivate = false
+            handledFailureItemID = nil
         }
     }
 
@@ -2508,49 +3716,87 @@ private struct MobileDirectStreamPlayerController: UIViewControllerRepresentable
         vc.entersFullScreenWhenPlaybackBegins = false
         vc.allowsPictureInPicturePlayback = true
         vc.view.backgroundColor = .black
-        context.coordinator.attach(
-            stream: stream,
-            to: vc,
-            isActive: isActive,
-            captureBridge: captureBridge,
-            onPlaybackFailed: onPlaybackFailed
-        )
+        let coordinator = context.coordinator
+        vc.delegate = coordinator
+        sync(coordinator)
+        coordinator.lastManualRetryToken = manualRetryToken
+        coordinator.attach(source: source, to: vc)
         return vc
     }
 
     func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
-        context.coordinator.isActive = isActive
-        context.coordinator.captureBridge = captureBridge
-        context.coordinator.onPlaybackFailed = onPlaybackFailed
-        if context.coordinator.currentStream != stream {
-            context.coordinator.attach(
-                stream: stream,
-                to: uiViewController,
-                isActive: isActive,
-                captureBridge: captureBridge,
-                onPlaybackFailed: onPlaybackFailed
-            )
+        let coordinator = context.coordinator
+        sync(coordinator)
+        if coordinator.source != source {
+            coordinator.lastManualRetryToken = manualRetryToken
+            coordinator.attach(source: source, to: uiViewController)
             return
         }
-        if !isActive {
-            uiViewController.player?.pause()
+        coordinator.setActive(isActive)
+        if coordinator.lastManualRetryToken != manualRetryToken {
+            coordinator.lastManualRetryToken = manualRetryToken
+            coordinator.retryManually()
         }
     }
 
     static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: Coordinator) {
+        if coordinator.isPictureInPictureActive {
+            coordinator.detachKeepingPictureInPicture(uiViewController)
+            return
+        }
         coordinator.teardown(uiViewController)
+    }
+
+    private func sync(_ coordinator: Coordinator) {
+        coordinator.autoPlay = autoPlay
+        coordinator.bridge = bridge
+        coordinator.onUnrecoverableFailure = onUnrecoverableFailure
+        coordinator.onRecovered = onRecovered
+        coordinator.automaticRetryLimit = automaticRetryLimit
+        coordinator.retriesOnlyAfterReady = retriesOnlyAfterReady
+        coordinator.leaseProvider = leaseProvider
+        if coordinator.source == nil {
+            coordinator.isActive = isActive
+        }
     }
 }
 
-private struct MobileEmbedStreamWebView: UIViewRepresentable {
+/// Platform web player fallback. Honors the auto-play preference (no autoplay and user-initiated media
+/// by default), reports load failures / web content process termination so the stage can offer「重试」.
+struct MobileEmbedStreamWebView: UIViewRepresentable {
     let embed: VideoStreamPlaybackPlan.EmbedPlayer
     let isActive: Bool
-    let captureBridge: MobileVideoFrameCaptureBridge
+    var autoPlay: Bool = false
+    let bridge: MobileVideoPlaybackBridge
+    var reloadToken: Int = 0
+    var onLoadFailed: @MainActor (String) -> Void = { _ in }
 
     @MainActor
-    final class Coordinator {
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        let ownerID = UUID()
         var loadedEmbed: VideoStreamPlaybackPlan.EmbedPlayer?
-        weak var captureBridge: MobileVideoFrameCaptureBridge?
+        var loadedAutoPlay = false
+        var loadedReloadToken = 0
+        weak var bridge: MobileVideoPlaybackBridge?
+        var onLoadFailed: (@MainActor (String) -> Void)?
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            report(error)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            report(error)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            onLoadFailed?("网页播放器已被系统回收，点「重试」重新加载")
+        }
+
+        private func report(_ error: Error) {
+            let nsError = error as NSError
+            guard !(nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled) else { return }
+            onLoadFailed?(nsError.localizedDescription)
+        }
     }
 
     func makeCoordinator() -> Coordinator {
@@ -2561,7 +3807,7 @@ private struct MobileEmbedStreamWebView: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
-        config.mediaTypesRequiringUserActionForPlayback = []
+        config.mediaTypesRequiringUserActionForPlayback = autoPlay ? [] : .all
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.isOpaque = false
         webView.backgroundColor = .black
@@ -2570,19 +3816,29 @@ private struct MobileEmbedStreamWebView: UIViewRepresentable {
         if let ua = embed.userAgent {
             webView.customUserAgent = ua
         }
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
-        context.coordinator.captureBridge = captureBridge
-        registerSnapshotBridge(for: webView)
-        loadEmbed(embed, into: webView, coordinator: context.coordinator)
+        MobileAudioSessionCoordinator.shared.prepareForPlayback()
+        let coordinator = context.coordinator
+        MobileAudioSessionCoordinator.shared.webPlayerDidMount(ownerID: coordinator.ownerID)
+        webView.navigationDelegate = coordinator
+        coordinator.onLoadFailed = onLoadFailed
+        coordinator.bridge = bridge
+        coordinator.loadedReloadToken = reloadToken
+        registerSnapshotBridge(for: webView, coordinator: coordinator)
+        loadEmbed(embed, into: webView, coordinator: coordinator)
         return webView
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
-        context.coordinator.captureBridge = captureBridge
-        registerSnapshotBridge(for: uiView)
-        if context.coordinator.loadedEmbed != embed {
-            loadEmbed(embed, into: uiView, coordinator: context.coordinator)
+        let coordinator = context.coordinator
+        coordinator.onLoadFailed = onLoadFailed
+        if coordinator.bridge !== bridge {
+            coordinator.bridge?.unregister(ownerID: coordinator.ownerID)
+            coordinator.bridge = bridge
+            registerSnapshotBridge(for: uiView, coordinator: coordinator)
+        }
+        if coordinator.loadedEmbed != embed || coordinator.loadedReloadToken != reloadToken {
+            coordinator.loadedReloadToken = reloadToken
+            loadEmbed(embed, into: uiView, coordinator: coordinator)
         }
         if !isActive {
             uiView.pauseAllMediaPlayback(completionHandler: nil)
@@ -2591,17 +3847,19 @@ private struct MobileEmbedStreamWebView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
-        coordinator.captureBridge?.captureCurrentFrame = nil
+        coordinator.bridge?.unregister(ownerID: coordinator.ownerID)
+        coordinator.onLoadFailed = nil
+        uiView.navigationDelegate = nil
         uiView.pauseAllMediaPlayback(completionHandler: nil)
         uiView.closeAllMediaPresentations(completionHandler: nil)
         uiView.stopLoading()
         uiView.loadHTMLString("<html></html>", baseURL: nil)
         coordinator.loadedEmbed = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        MobileAudioSessionCoordinator.shared.webPlayerDidTearDown(ownerID: coordinator.ownerID)
     }
 
-    private func registerSnapshotBridge(for webView: WKWebView) {
-        captureBridge.captureCurrentFrame = { [weak webView] in
+    private func registerSnapshotBridge(for webView: WKWebView, coordinator: Coordinator) {
+        bridge.register(ownerID: coordinator.ownerID) { [weak webView] in
             guard let webView else { return nil }
             let config = WKSnapshotConfiguration()
             config.afterScreenUpdates = false
@@ -2620,7 +3878,8 @@ private struct MobileEmbedStreamWebView: UIViewRepresentable {
         coordinator: Coordinator
     ) {
         coordinator.loadedEmbed = embed
-        let (html, baseURL) = VideoPlatformResolver.embedHTML(for: embed)
+        coordinator.loadedAutoPlay = autoPlay
+        let (html, baseURL) = VideoPlatformResolver.embedHTML(for: embed, autoPlay: autoPlay)
         webView.loadHTMLString(html, baseURL: baseURL)
     }
 }
@@ -2636,6 +3895,8 @@ private struct ZoomableImageView: UIViewRepresentable {
     let transform: PreviewTransformState
     let isActivePage: Bool
     var fitWidthMode: Bool = false
+    /// Checkerboard painted on the image view itself, so it covers only the image pixels and follows zoom / rotation.
+    var alphaBackdropColor: UIColor? = nil
     let onZoomInteractionChanged: (Bool) -> Void
     let onSingleTap: () -> Void
 
@@ -2677,6 +3938,7 @@ private struct ZoomableImageView: UIViewRepresentable {
 
         context.coordinator.scrollView = scrollView
         scrollView.configure(image: image, transform: transform, fitWidthMode: fitWidthMode)
+        scrollView.setAlphaBackdropColor(alphaBackdropColor)
         scrollView.syncPanEnabledForCurrentZoom()
         return scrollView
     }
@@ -2685,6 +3947,7 @@ private struct ZoomableImageView: UIViewRepresentable {
         context.coordinator.onZoomInteractionChanged = onZoomInteractionChanged
         context.coordinator.onSingleTap = onSingleTap
         scrollView.configure(image: image, transform: transform, fitWidthMode: fitWidthMode)
+        scrollView.setAlphaBackdropColor(alphaBackdropColor)
         scrollView.attachPinchPriorityToModalTransitionIfNeeded()
 
         if !isActivePage && scrollView.zoomScale > 1.01 {
@@ -2838,6 +4101,13 @@ private final class ZoomablePhotoScrollView: UIScrollView {
             }
         } else {
             centerContent()
+        }
+    }
+
+    func setAlphaBackdropColor(_ color: UIColor?) {
+        let next = color ?? .clear
+        if imageView.backgroundColor != next {
+            imageView.backgroundColor = next
         }
     }
 
@@ -3116,8 +4386,13 @@ private struct DetailInspectorPanel: View {
     let onFilterByColor: (String) -> Void
     let onFilterByTag: (String) -> Void
     let onDismissDetail: () -> Void
+    var onReleaseLocalVideo: (() -> Void)? = nil
+    var clipStudio: MobileClipStudioModel? = nil
+    var onClipAction: ((MobileInspectorClipAction) -> Void)? = nil
+    var onRequestVideoDownload: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.mobileAccentSource) private var accentSource
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @FocusState private var focusedField: FocusField?
@@ -3126,16 +4401,24 @@ private struct DetailInspectorPanel: View {
     @State private var loadedAssetID: UUID? = nil
     @State private var loadedTitleBaseline: String = ""
     @State private var loadedNotesBaseline: String = ""
+    @State private var isSavingNotes = false
     @State private var newTagText: String = ""
     @State private var isTagAutocompleteFocused: Bool = false
     @State private var isInspectorFolderPickerPresented: Bool = false
-    @State private var isClipComposerExpanded: Bool = false
-    @State private var clipStartDraft: String = "0:00"
-    @State private var clipEndDraft: String = "0:05"
-    @State private var clipTitleDraft: String = ""
-    @State private var clipNoteDraft: String = ""
-    @State private var clipColorHex: String = MobileTheme.clipMarkerPalette[0]
     @State private var isInspectorCustomizePresented: Bool = false
+    /// Loaded preview with the asset and thumbnail revision it belongs to; never shown for another asset.
+    @State private var inspectorPreviewImage: (assetID: UUID, revision: Int, image: UIImage)?
+    @State private var inspectorCustomizeEditMode: EditMode = .inactive
+    /// Live drag translation; `@GestureState` resets itself if the drag is cancelled.
+    @GestureState private var inspectorPreviewDragTranslation: CGFloat?
+    @State private var inspectorPreviewDragStartHeight: CGFloat?
+
+    private var liveInspectorPreviewHeight: CGFloat? {
+        guard let translation = inspectorPreviewDragTranslation, let start = inspectorPreviewDragStartHeight else {
+            return nil
+        }
+        return MobileAppStore.clampedInspectorPreviewHeight(start + translation)
+    }
 
     private static let customizableSections: [InspectorInfoSection] = [
         .previewIdentity,
@@ -3166,15 +4449,60 @@ private struct DetailInspectorPanel: View {
         MobileTheme.accent(for: colorScheme, source: accentSource)
     }
 
+    /// Storage state of a bookmark's bound video, with release (via the detail page so its own player
+    /// and lease step aside first) or in-place download.
+    @ViewBuilder
+    private var inspectorBookmarkVideoControls: some View {
+        if asset.isReleasableBookmarkVideo {
+            HStack(spacing: 8) {
+                Label(
+                    asset.pinnedOffline ? "本地视频（离线保留）" : "本地视频（临时缓存）",
+                    systemImage: "checkmark.circle.fill"
+                )
+                .font(MobileTheme.text(.body, weight: .medium))
+                .foregroundStyle(MobileTheme.positive(for: colorScheme))
+                Spacer(minLength: 4)
+                if asset.fileSizeBytes > 0 {
+                    Text(MobileFormatters.byteCount(asset.fileSizeBytes))
+                        .font(MobileTheme.text(.caption).monospacedDigit())
+                        .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                }
+            }
+            Button {
+                MobileHaptics.light()
+                if let onReleaseLocalVideo {
+                    onReleaseLocalVideo()
+                } else {
+                    let id = asset.id
+                    Task { await store.releaseBookmarkLocalVideos(assetIDs: [id], forcePinned: true) }
+                }
+            } label: {
+                Label("释放本地缓存，还原为在线书签", systemImage: "icloud.and.arrow.up")
+            }
+            .buttonStyle(MobileButtonStyle(.standard, size: .sm, fullWidth: true))
+            .disabled(store.isManagingVideoCache)
+        } else if asset.hasPlayableBoundVideo {
+            Label("原视频在云端，播放时自动拉取", systemImage: "icloud")
+                .font(MobileTheme.text(.body))
+                .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+        } else {
+            Button {
+                MobileHaptics.light()
+                if let onRequestVideoDownload {
+                    onRequestVideoDownload()
+                } else {
+                    let target = asset
+                    Task { await store.downloadBookmarkVideoInPlace(target, storagePolicy: .temporaryCache) }
+                }
+            } label: {
+                Label("下载到本地…", systemImage: "arrow.down.circle")
+            }
+            .buttonStyle(MobileButtonStyle(.accent, size: .sm, fullWidth: true))
+        }
+    }
+
     private var supportsVideoClips: Bool {
-        if asset.mediaKind == .video || asset.hasAttachedVideoFile { return true }
-        if let post = asset.richMetadata?.socialPost, post.isZeroDownloadVideoBookmark || post.hasVideo {
-            return true
-        }
-        if let web = asset.richMetadata?.webPage, web.hasVideo {
-            return true
-        }
-        return !asset.videoClipAnnotations.isEmpty
+        asset.supportsVideoClipStudio
     }
 
     var body: some View {
@@ -3259,7 +4587,6 @@ private struct DetailInspectorPanel: View {
         .onChange(of: asset.id) { _, _ in
             flushPendingDrafts()
             syncDrafts()
-            isClipComposerExpanded = false
         }
         .onChange(of: asset.title) { _, newValue in
             if loadedAssetID == asset.id && titleDraft == loadedTitleBaseline {
@@ -3306,13 +4633,13 @@ private struct DetailInspectorPanel: View {
     }
 
     private var inspectorCustomizationSheet: some View {
-        let hasCollapsedVisible = Self.customizableSections.contains {
+        let hasCollapsedVisible = customizableSections.contains {
             !store.isInspectorSectionHidden($0) && store.isInspectorSectionCollapsed($0)
         }
         return NavigationStack {
             List {
                 Section {
-                    ForEach(Self.customizableSections) { section in
+                    ForEach(customizableSections) { section in
                         let isHidden = store.isInspectorSectionHidden(section)
                         let isCollapsed = store.isInspectorSectionCollapsed(section)
                         HStack(spacing: 12) {
@@ -3362,10 +4689,16 @@ private struct DetailInspectorPanel: View {
                         }
                         .padding(.vertical, 2)
                     }
+                    .onMove { source, destination in
+                        MobileHaptics.light()
+                        store.moveInspectorSections(customizableSections, fromOffsets: source, toOffset: destination)
+                    }
                 } header: {
-                    Text("显示与折叠状态")
+                    Text("顺序、显示与折叠")
                 } footer: {
-                    Text("详细信息默认折叠以减少视觉干扰，也可在检查器中直接轻点各板块标题展开或收起。")
+                    Text(horizontalSizeClass == .regular
+                         ? "点「排序」后拖动调整板块顺序；也可长按检查器里的板块标题上移、下移或隐藏。详细信息默认折叠。"
+                         : "点「排序」后拖动调整板块顺序。详细信息默认折叠，也可在检查器中轻点板块标题展开或收起。")
                 }
 
                 Section {
@@ -3384,11 +4717,20 @@ private struct DetailInspectorPanel: View {
                     }
                 }
             }
+            .environment(\.editMode, $inspectorCustomizeEditMode)
             .navigationTitle("自定义检查器板块")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(inspectorCustomizeEditMode.isEditing ? "结束排序" : "排序") {
+                        withAnimation {
+                            inspectorCustomizeEditMode = inspectorCustomizeEditMode.isEditing ? .inactive : .active
+                        }
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") {
+                        inspectorCustomizeEditMode = .inactive
                         isInspectorCustomizePresented = false
                     }
                 }
@@ -3396,21 +4738,99 @@ private struct DetailInspectorPanel: View {
         }
     }
 
+    /// Sections the iOS inspector can render (no quick-actions or GitHub cards here).
+    private static let supportedSections: Set<InspectorInfoSection> = [
+        .previewIdentity, .colorsAndTags, .notesAndOCR, .aiGeneration,
+        .photoExif, .videoSpecs, .mediaSpecs, .socialMediaExtract
+    ]
+
+    /// Online-only video bookmark: nothing bound or downloaded, playback streams from the site.
+    private var isOnlineOnlyVideoBookmark: Bool {
+        asset.isVideoBookmark && !asset.hasAttachedVideoFile
+    }
+
+    /// `视频规格` appears for any asset with displayable `videoMetadata`, and for online-only video
+    /// bookmarks (to say the original is not downloaded); never as an empty section.
+    private var showsVideoSpecs: Bool {
+        VideoSpecFormatter.hasDisplayableSpecs(asset.richMetadata?.videoMetadata) || isOnlineOnlyVideoBookmark
+    }
+
+    private var socialSectionApplies: Bool {
+        if asset.mediaKind == .webBookmark,
+           asset.hasPlayableBoundVideo || asset.richMetadata?.socialPost?.isZeroDownloadVideoBookmark == true
+            || asset.richMetadata?.webPage?.attachments.contains(where: { $0.kind == .video }) == true {
+            return true
+        }
+        return asset.richMetadata?.socialPost.map { !$0.effectiveAttachments.isEmpty } ?? false
+    }
+
+    private func sectionHasContent(_ section: InspectorInfoSection) -> Bool {
+        switch section {
+        case .previewIdentity, .colorsAndTags, .notesAndOCR, .mediaSpecs:
+            return true
+        case .aiGeneration:
+            return asset.richMetadata?.aiGeneration?.isEmpty == false
+        case .photoExif:
+            return asset.richMetadata?.photoExif?.hasMeaningfulCameraExif == true
+        case .videoSpecs:
+            return showsVideoSpecs
+        case .socialMediaExtract:
+            return socialSectionApplies
+        case .quickActions, .githubRepo:
+            return false
+        }
+    }
+
+    /// Sections in the saved order, minus hidden ones and conditional ones without data for this asset.
+    private var orderedVisibleSections: [InspectorInfoSection] {
+        store.inspectorInfoSectionOrder.filter {
+            Self.supportedSections.contains($0) && !store.isInspectorSectionHidden($0) && sectionHasContent($0)
+        }
+    }
+
+    private var customizableSections: [InspectorInfoSection] {
+        store.inspectorInfoSectionOrder.filter { Self.supportedSections.contains($0) }
+    }
+
+    private func sectionMenuActions(
+        for section: InspectorInfoSection,
+        visibleSections: [InspectorInfoSection]
+    ) -> MobileInspectorSectionMenuActions? {
+        guard horizontalSizeClass == .regular else { return nil }
+        let index = visibleSections.firstIndex(of: section)
+        return MobileInspectorSectionMenuActions(
+            canMoveUp: index.map { $0 > 0 } ?? false,
+            canMoveDown: index.map { $0 < visibleSections.count - 1 } ?? false,
+            isCollapsed: store.isInspectorSectionCollapsed(section),
+            isCustomized: store.isInspectorLayoutCustomized,
+            onMoveUp: { store.stepInspectorSection(section, delta: -1, visibleSections: visibleSections) },
+            onMoveDown: { store.stepInspectorSection(section, delta: 1, visibleSections: visibleSections) },
+            onMoveToTop: { store.moveInspectorSectionToTop(section) },
+            onMoveToBottom: { store.moveInspectorSectionToBottom(section) },
+            onToggleCollapse: { store.toggleInspectorSectionCollapsed(section) },
+            onHide: {
+                store.setInspectorSectionHidden(section, hidden: true)
+                store.showToast(
+                    "已隐藏「\(section.defaultTitle)」板块",
+                    tone: .info,
+                    actionTitle: "撤销",
+                    onAction: { store.setInspectorSectionHidden(section, hidden: false) }
+                )
+            },
+            onReset: {
+                store.resetInspectorCustomization()
+                store.showToast("已恢复检查器默认设置", tone: .info)
+            }
+        )
+    }
+
     private var infoTabContent: some View {
         let strokeWidth = MobileTheme.resolvedHairlineWidth(reduceTransparency: reduceTransparency)
-        let showsBasic = !store.isInspectorSectionHidden(.previewIdentity)
-        let showsSocial = !store.isInspectorSectionHidden(.socialMediaExtract)
-            && (asset.richMetadata?.socialPost.map { !$0.effectiveAttachments.isEmpty || $0.isZeroDownloadVideoBookmark } ?? false)
-        let showsColorsAndTags = !store.isInspectorSectionHidden(.colorsAndTags)
-        let showsNotes = !store.isInspectorSectionHidden(.notesAndOCR)
-        let showsAI = !store.isInspectorSectionHidden(.aiGeneration) && (asset.richMetadata?.aiGeneration?.isEmpty == false)
-        let showsExif = !store.isInspectorSectionHidden(.photoExif) && (asset.richMetadata?.photoExif?.hasMeaningfulCameraExif == true)
-        let showsDetails = !store.isInspectorSectionHidden(.mediaSpecs)
-        let hasAnyVisibleSection = showsBasic || showsSocial || showsColorsAndTags || showsNotes || showsAI || showsExif || showsDetails || supportsVideoClips
+        let visibleSections = orderedVisibleSections
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                if !hasAnyVisibleSection {
+                if visibleSections.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "eye.slash")
                             .font(.system(size: 22, weight: .medium))
@@ -3432,511 +4852,9 @@ private struct DetailInspectorPanel: View {
                     .padding(.horizontal, 16)
                 }
 
-                if showsBasic {
-                MobileInspectorSection(
-                    "基本信息",
-                    showsTopDivider: false,
-                    isExpanded: sectionExpandedBinding(for: .previewIdentity)
-                ) {
-                    TextField("标题", text: $titleDraft)
-                        .focused($focusedField, equals: .title)
-                        .font(MobileTheme.text(.body, weight: .semibold))
-                        .onSubmit { saveTitle() }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 9)
-                        .background(
-                            MobileTheme.inspectorFieldSurface(for: colorScheme),
-                            in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: strokeWidth)
-                        )
-
-                    HStack {
-                        Text("评分")
-                            .font(MobileTheme.text(.body))
-                            .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
-                        Spacer()
-                        HStack(spacing: 4) {
-                            ForEach(1...5, id: \.self) { star in
-                                Button {
-                                    let next = asset.rating == star ? 0 : star
-                                    Task {
-                                        await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], rating: next))
-                                    }
-                                } label: {
-                                    Image(systemName: star <= asset.rating ? "star.fill" : "star")
-                                        .font(.system(size: 16))
-                                        .foregroundStyle(
-                                            star <= asset.rating
-                                                ? MobileTheme.starGold
-                                                : MobileTheme.tertiaryInk(for: colorScheme)
-                                        )
-                                        .frame(width: 26, height: 26)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    HStack {
-                        Text("文件夹")
-                            .font(MobileTheme.text(.body))
-                            .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
-                        Spacer()
-                        Menu {
-                            Button {
-                                Task {
-                                    await store.patchAssets(
-                                        AssetBatchPatch(assetIDs: [asset.id], folderAssignment: .inbox),
-                                        successToast: "已移回收件箱"
-                                    )
-                                }
-                            } label: {
-                                Label(
-                                    asset.folderID == nil ? "收件箱  ✓" : "收件箱",
-                                    systemImage: "tray"
-                                )
-                            }
-                            if !store.folderTree.isEmpty {
-                                Divider()
-                                HierarchicalFolderMenuContent(
-                                    nodes: store.folderTree,
-                                    currentFolderID: asset.folderID
-                                ) { folderID, folderName in
-                                    Task {
-                                        await store.patchAssets(
-                                            AssetBatchPatch(assetIDs: [asset.id], folderAssignment: .folder(folderID)),
-                                            successToast: "已归档到「\(folderName)」"
-                                        )
-                                    }
-                                }
-                                Divider()
-                                Button {
-                                    isInspectorFolderPickerPresented = true
-                                } label: {
-                                    Label("按层级浏览并搜索…", systemImage: "list.bullet.indent")
-                                }
-                            }
-                        } label: {
-                            MobileMenuTriggerLabel(title: folderName)
-                        }
-                    }
-                    .sheet(isPresented: $isInspectorFolderPickerPresented) {
-                        NavigationStack {
-                            HierarchicalFolderPickerSheet(
-                                title: "选择文件夹",
-                                folderTree: store.folderTree,
-                                currentFolderID: asset.folderID,
-                                onPick: { folderID, pickedName in
-                                    let id = asset.id
-                                    isInspectorFolderPickerPresented = false
-                                    Task {
-                                        await store.patchAssets(
-                                            AssetBatchPatch(
-                                                assetIDs: [id],
-                                                folderAssignment: folderID.map { .folder($0) } ?? .inbox
-                                            ),
-                                            successToast: folderID == nil ? "已移回收件箱" : "已归档到「\(pickedName)」"
-                                        )
-                                    }
-                                }
-                            )
-                        }
-                        .presentationDetents([.medium, .large])
-                    }
-
-                    Toggle("离线置顶原图", isOn: Binding(
-                        get: { asset.pinnedOffline },
-                        set: { next in
-                            Task {
-                                await store.patchAssets(
-                                    AssetBatchPatch(assetIDs: [asset.id], pinnedOffline: next),
-                                    successToast: next ? "已置顶离线原图" : "已取消离线置顶"
-                                )
-                            }
-                        }
-                    ))
-                    .font(MobileTheme.text(.body))
-                    .tint(activeAccent)
-                }
-                }
-
-                InspectorVersionStackCard(
-                    store: store,
-                    asset: asset,
-                    onSelectVersion: { member in
-                        onSelectAsset(member.id)
-                    },
-                    onOpenDiff: { baseID, targetID in
-                        onOpenDiffPair(baseID, targetID)
-                    },
-                    onRequestMergeSheet: onRequestMergeSheet
-                )
-
-                if supportsVideoClips {
-                    videoClipAnnotationsSection
-                }
-
-                if showsSocial, let post = asset.richMetadata?.socialPost, (!post.effectiveAttachments.isEmpty || post.isZeroDownloadVideoBookmark) {
-                    let attachments = post.effectiveAttachments
-                    MobileInspectorSection(
-                        post.isZeroDownloadVideoBookmark ? "视频保存" : "帖子媒体（\(attachments.count) 项）",
-                        isExpanded: sectionExpandedBinding(for: .socialMediaExtract)
-                    ) {
-                        Button {
-                            MobileHaptics.light()
-                            let target = asset
-                            Task { _ = await store.extractAllMediaFromSocialPost(postAsset: target) }
-                        } label: {
-                            HStack(spacing: 6) {
-                                if store.isExtractingSocialMedia {
-                                    ProgressView().controlSize(.mini).tint(.white)
-                                } else {
-                                    Image(systemName: post.isZeroDownloadVideoBookmark ? "film.stack" : "square.and.arrow.down.on.square")
-                                }
-                                Text(
-                                    store.isExtractingSocialMedia
-                                        ? (post.isZeroDownloadVideoBookmark ? "正在保存视频…" : "正在提取…")
-                                        : (post.isZeroDownloadVideoBookmark
-                                            ? "保存视频为独立素材"
-                                            : "全部提取为独立素材（\(attachments.count) 项）")
-                                )
-                            }
-                        }
-                        .buttonStyle(MobileButtonStyle(.accent, size: .sm, fullWidth: true))
-                        .disabled(store.isExtractingSocialMedia)
-
-                        if !post.isZeroDownloadVideoBookmark {
-                            ForEach(Array(attachments.enumerated()), id: \.offset) { idx, attachment in
-                                Button {
-                                    MobileHaptics.light()
-                                    let target = asset
-                                    Task {
-                                        _ = await store.extractMediaFromSocialPost(
-                                            postAsset: target,
-                                            attachment: attachment,
-                                            index: idx
-                                        )
-                                    }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: attachment.kind == .photo ? "photo" : "film")
-                                            .font(MobileTheme.text(.caption, weight: .medium))
-                                            .foregroundStyle(activeAccent)
-                                        Text("提取第 \(idx + 1) 个\(attachment.kind.localizedLabel)")
-                                            .font(MobileTheme.text(.body, weight: .medium))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        Spacer()
-                                        Image(systemName: "square.and.arrow.down")
-                                            .font(MobileTheme.text(.caption, weight: .semibold))
-                                            .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
-                                    }
-                                    .padding(.vertical, 4)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(store.isExtractingSocialMedia)
-                            }
-                        }
-                    }
-                }
-
-                if showsColorsAndTags, !asset.dominantColors.isEmpty {
-                    MobileInspectorSection(
-                        "主色板",
-                        isExpanded: sectionExpandedBinding(for: .colorsAndTags)
-                    ) {
-                        HStack(spacing: 8) {
-                            ForEach(asset.dominantColors.prefix(6), id: \.hex) { swatch in
-                                VStack(spacing: 4) {
-                                    RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                                        .fill(Color(charkleHex: swatch.hex))
-                                        .frame(height: 36)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                                                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: strokeWidth)
-                                        )
-                                        .onTapGesture {
-                                            UIPasteboard.general.string = swatch.hex
-                                            MobileHaptics.light()
-                                            store.showToast("已复制色值 \(swatch.hex)", tone: .info)
-                                        }
-                                        .contextMenu {
-                                            Button("复制色值 \(swatch.hex)", systemImage: "doc.on.doc") {
-                                                UIPasteboard.general.string = swatch.hex
-                                            }
-                                            Button("按此颜色筛图", systemImage: "paintpalette") {
-                                                onFilterByColor(swatch.hex)
-                                            }
-                                        }
-                                    Text(swatch.hex.replacingOccurrences(of: "#", with: ""))
-                                        .font(MobileTheme.text(.caption, design: .monospaced))
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.75)
-                                        .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if showsColorsAndTags {
-                MobileInspectorSection(
-                    "标签",
-                    isExpanded: sectionExpandedBinding(for: .colorsAndTags),
-                    headerTrailing: {
-                        if asset.tags.count >= 2 {
-                            Button {
-                                copyTagText(
-                                    asset.tags.joined(separator: ", "),
-                                    toast: "已复制全部 \(asset.tags.count) 个标签"
-                                )
-                            } label: {
-                                Label("复制全部", systemImage: "doc.on.doc")
-                                    .font(MobileTheme.text(.caption, weight: .medium))
-                                    .foregroundStyle(activeAccent)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                ) {
-                    if !asset.tags.isEmpty {
-                        FlowTagGrid(tags: asset.tags) { tag in
-                            HStack(spacing: 4) {
-                                Button("#\(tag)") {
-                                    copyTagText(tag, toast: "已复制标签「\(tag)」")
-                                }
-                                .font(MobileTheme.text(.caption, weight: .medium))
-                                .buttonStyle(.plain)
-                                .accessibilityHint("轻点复制标签文字")
-                                Button {
-                                    Task {
-                                        await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], removeTags: [tag]))
-                                    }
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(MobileTheme.text(.caption, weight: .semibold))
-                                        .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("移除标签 \(tag)")
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(MobileTheme.inspectorFieldSurface(for: colorScheme), in: Capsule())
-                            .contextMenu {
-                                Button {
-                                    copyTagText(tag, toast: "已复制标签「\(tag)」")
-                                } label: {
-                                    Label("复制标签文字", systemImage: "doc.on.doc")
-                                }
-                                Button {
-                                    copyTagText("#\(tag)", toast: "已复制标签「#\(tag)」")
-                                } label: {
-                                    Label("复制 #\(tag)", systemImage: "number")
-                                }
-                                Button {
-                                    onFilterByTag(tag)
-                                } label: {
-                                    Label("按此标签筛选", systemImage: "line.3.horizontal.decrease.circle")
-                                }
-                                Divider()
-                                Button(role: .destructive) {
-                                    Task {
-                                        await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], removeTags: [tag]))
-                                    }
-                                } label: {
-                                    Label("移除标签", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-
-                    if !asset.suggestedTags.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text("推荐标签")
-                                    .font(MobileTheme.text(.caption, weight: .medium))
-                                    .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
-                                Spacer()
-                                Button("全部采纳") {
-                                    Task {
-                                        await store.patchAssets(
-                                            AssetBatchPatch(assetIDs: [asset.id], acceptSuggestedTags: true),
-                                            successToast: "已采纳推荐标签"
-                                        )
-                                    }
-                                }
-                                .font(MobileTheme.text(.caption, weight: .semibold))
-                                .foregroundStyle(activeAccent)
-                            }
-                            FlowTagGrid(tags: asset.suggestedTags) { tag in
-                                Button {
-                                    Task {
-                                        await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], addTags: [tag]))
-                                    }
-                                } label: {
-                                    Text("+ \(tag)")
-                                        .font(MobileTheme.text(.caption, weight: .medium))
-                                        .foregroundStyle(activeAccent)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(MobileTheme.accentSoft(for: colorScheme, source: accentSource), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    MobileTagAutocompleteField(
-                        placeholder: "添加标签…",
-                        text: $newTagText,
-                        libraryTags: store.tagCounts,
-                        recentTagNames: store.recentManualTagNames,
-                        tagUsageFrequency: store.tagUsageFrequency,
-                        suggestedAssetTags: asset.suggestedTags,
-                        excludedTags: asset.tags,
-                        isInputFocused: $isTagAutocompleteFocused,
-                        onCommitTags: { committed in
-                            Task {
-                                await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], addTags: committed))
-                            }
-                        }
-                    )
-                }
-                }
-
-                if showsNotes {
-                MobileInspectorSection(
-                    "备注与识别文本",
-                    isExpanded: sectionExpandedBinding(for: .notesAndOCR)
-                ) {
-                    TextField("写下说明或用途备注…", text: $notesDraft, axis: .vertical)
-                        .focused($focusedField, equals: .notes)
-                        .lineLimit(3...6)
-                        .font(MobileTheme.text(.body))
-                        .padding(10)
-                        .background(
-                            MobileTheme.inspectorFieldSurface(for: colorScheme),
-                            in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: strokeWidth)
-                        )
-
-                    if notesDraft != asset.notes {
-                        Button("保存备注") {
-                            let targetID = asset.id
-                            let draft = notesDraft
-                            loadedNotesBaseline = draft
-                            Task {
-                                await store.patchAssets(
-                                    AssetBatchPatch(assetIDs: [targetID], notes: draft),
-                                    successToast: "备注已保存"
-                                )
-                            }
-                        }
-                        .buttonStyle(MobileButtonStyle(.accent, size: .xs))
-                    }
-
-                    if let ocr = asset.ocrText, !ocr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("画面识别文字")
-                                .font(MobileTheme.text(.caption, weight: .semibold))
-                                .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
-                            Text(ocr)
-                                .font(MobileTheme.text(.caption))
-                                .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
-                                .textSelection(.enabled)
-                        }
-                    }
-                }
-                }
-
-                if showsAI, let ai = asset.richMetadata?.aiGeneration, !ai.isEmpty {
-                    MobileInspectorSection(
-                        "AI 生图参数",
-                        isExpanded: sectionExpandedBinding(for: .aiGeneration)
-                    ) {
-                        if let prompt = ai.prompt, !prompt.isEmpty {
-                            Text(prompt)
-                                .font(MobileTheme.text(.caption))
-                                .textSelection(.enabled)
-                            Button("复制提示词") {
-                                UIPasteboard.general.string = prompt
-                                store.showToast("已复制提示词", tone: .info)
-                            }
-                            .buttonStyle(MobileButtonStyle(.standard, size: .xs))
-                        }
-                        if let model = ai.modelName { MobileInspectorSpecRow(label: "模型", value: model) }
-                        if let sampler = ai.sampler { MobileInspectorSpecRow(label: "采样器", value: sampler) }
-                        if let steps = ai.steps { MobileInspectorSpecRow(label: "步数", value: "\(steps)") }
-                        if let seed = ai.seed { MobileInspectorSpecRow(label: "种子", value: seed, isTechnicalValue: true) }
-                    }
-                }
-
-                if showsExif, let exif = asset.richMetadata?.photoExif, exif.hasMeaningfulCameraExif {
-                    MobileInspectorSection(
-                        "拍摄参数",
-                        isExpanded: sectionExpandedBinding(for: .photoExif)
-                    ) {
-                        if let camera = exif.cameraDisplayName { MobileInspectorSpecRow(label: "相机", value: camera) }
-                        if let lens = exif.lensModel { MobileInspectorSpecRow(label: "镜头", value: lens) }
-                        if let exposure = exif.exposureSummary { MobileInspectorSpecRow(label: "曝光", value: exposure) }
-                    }
-                }
-
-                if showsDetails {
-                MobileInspectorSection(
-                    "详细信息",
-                    isExpanded: sectionExpandedBinding(for: .mediaSpecs)
-                ) {
-                    MobileInspectorSpecRow(label: "文件名", value: asset.fileName)
-                    if let doc = asset.richMetadata?.document {
-                        MobileInspectorSpecRow(label: "文档格式", value: doc.parsedFormatFamily.badgeLabel)
-                        if doc.pageCount > 0 {
-                            MobileInspectorSpecRow(label: "页数", value: "\(doc.pageCount) 页")
-                        }
-                        if doc.wordCount > 0 {
-                            MobileInspectorSpecRow(label: "字数", value: "\(doc.wordCount) 字")
-                        }
-                        if !doc.sheetNames.isEmpty {
-                            MobileInspectorSpecRow(label: "工作表", value: doc.sheetNames.joined(separator: "、"))
-                        }
-                        if doc.hasNativeRevisions {
-                            MobileInspectorSpecRow(label: "修订痕迹", value: "包含原生修订 / 批注")
-                        }
-                        if doc.parsedFormatFamily == .pdf && !doc.hasTextLayer {
-                            MobileInspectorSpecRow(label: "文本层", value: "扫描件（支持本地 OCR）")
-                        }
-                    }
-                    if asset.pixelWidth > 0 && asset.pixelHeight > 0 {
-                        MobileInspectorSpecRow(label: "尺寸", value: "\(asset.pixelWidth) × \(asset.pixelHeight)")
-                    }
-                    if asset.fileSizeBytes > 0 {
-                        MobileInspectorSpecRow(label: "大小", value: MobileFormatters.byteCount(asset.fileSizeBytes))
-                    }
-                    if let domain = asset.sourceDomain, !domain.isEmpty {
-                        MobileInspectorSpecRow(label: "来源", value: domain)
-                    }
-                    HStack(spacing: 8) {
-                        Button("重提视觉特征") {
-                            Task { await store.analyzeLocally(assetID: asset.id) }
-                        }
-                        .buttonStyle(MobileButtonStyle(.standard, size: .xs))
-
-                        if asset.sourceURL != nil {
-                            Button("刷新来源") {
-                                Task { await store.refreshRichMetadata(assetID: asset.id) }
-                            }
-                            .buttonStyle(MobileButtonStyle(.standard, size: .xs))
-                        }
-                    }
-                }
+                ForEach(Array(visibleSections.enumerated()), id: \.element) { index, section in
+                    inspectorSection(section, showsTopDivider: index > 0, strokeWidth: strokeWidth)
+                        .environment(\.mobileInspectorSectionMenu, sectionMenuActions(for: section, visibleSections: visibleSections))
                 }
 
                 VStack(spacing: 0) {
@@ -3948,13 +4866,14 @@ private struct DetailInspectorPanel: View {
                         let targetID = asset.id
                         let wasTrashed = asset.isTrashed
                         Task {
+                            let outcome: AssetPatchOutcome?
                             if wasTrashed {
-                                await store.patchAssets(
+                                outcome = await store.patchAssets(
                                     AssetBatchPatch(assetIDs: [targetID], isTrashed: false),
                                     successToast: "已恢复素材"
                                 )
                             } else {
-                                await store.patchAssets(
+                                outcome = await store.patchAssets(
                                     AssetBatchPatch(assetIDs: [targetID], isTrashed: true),
                                     successToast: "已移入回收站",
                                     actionTitle: "撤销",
@@ -3968,7 +4887,9 @@ private struct DetailInspectorPanel: View {
                                     }
                                 )
                             }
-                            onDismissDetail()
+                            if outcome != nil {
+                                onDismissDetail()
+                            }
                         }
                     } label: {
                         Label(
@@ -3986,204 +4907,935 @@ private struct DetailInspectorPanel: View {
         .charkleDismissKeyboardOnScroll()
     }
 
+    /// Version stack follows the overview section and clip annotations follow notes (macOS parity).
     @ViewBuilder
-    private var videoClipAnnotationsSection: some View {
-        let clips = asset.videoClipAnnotations
-        let strokeWidth = MobileTheme.resolvedHairlineWidth(reduceTransparency: reduceTransparency)
+    private func inspectorSection(_ section: InspectorInfoSection, showsTopDivider: Bool, strokeWidth: CGFloat) -> some View {
+        switch section {
+        case .previewIdentity:
+            VStack(alignment: .leading, spacing: 0) {
+                previewIdentitySection(showsTopDivider: showsTopDivider, strokeWidth: strokeWidth)
+                InspectorVersionStackCard(
+                    store: store,
+                    asset: asset,
+                    onSelectVersion: { member in
+                        onSelectAsset(member.id)
+                    },
+                    onOpenDiff: { baseID, targetID in
+                        onOpenDiffPair(baseID, targetID)
+                    },
+                    onRequestMergeSheet: onRequestMergeSheet
+                )
+                .environment(\.mobileInspectorSectionMenu, nil)
+            }
+        case .colorsAndTags:
+            colorsAndTagsSection(showsTopDivider: showsTopDivider, strokeWidth: strokeWidth)
+        case .notesAndOCR:
+            VStack(alignment: .leading, spacing: 0) {
+                notesSection(showsTopDivider: showsTopDivider, strokeWidth: strokeWidth)
+                if supportsVideoClips {
+                    videoClipAnnotationsSection
+                        .environment(\.mobileInspectorSectionMenu, nil)
+                }
+            }
+        case .aiGeneration:
+            aiGenerationSection(showsTopDivider: showsTopDivider)
+        case .photoExif:
+            photoExifSection(showsTopDivider: showsTopDivider)
+        case .videoSpecs:
+            videoSpecsSection(showsTopDivider: showsTopDivider)
+        case .mediaSpecs:
+            mediaSpecsSection(showsTopDivider: showsTopDivider)
+        case .socialMediaExtract:
+            socialMediaSection(showsTopDivider: showsTopDivider)
+        case .quickActions, .githubRepo:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func previewIdentitySection(showsTopDivider: Bool, strokeWidth: CGFloat) -> some View {
+        MobileInspectorSection(
+            "基本信息",
+            showsTopDivider: showsTopDivider,
+            isExpanded: sectionExpandedBinding(for: .previewIdentity)
+        ) {
+            if horizontalSizeClass == .regular {
+                resizableInspectorPreview
+            }
+            TextField("标题", text: $titleDraft)
+                .focused($focusedField, equals: .title)
+                .font(MobileTheme.text(.body, weight: .semibold))
+                .onSubmit { saveTitle() }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 9)
+                .background(
+                    MobileTheme.inspectorFieldSurface(for: colorScheme),
+                    in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
+                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: strokeWidth)
+                )
+
+            HStack {
+                Text("评分")
+                    .font(MobileTheme.text(.body))
+                    .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                Spacer()
+                HStack(spacing: 4) {
+                    ForEach(1...5, id: \.self) { star in
+                        Button {
+                            let next = asset.rating == star ? 0 : star
+                            Task {
+                                await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], rating: next))
+                            }
+                        } label: {
+                            Image(systemName: star <= asset.rating ? "star.fill" : "star")
+                                .font(.system(size: 16))
+                                .foregroundStyle(
+                                    star <= asset.rating
+                                        ? MobileTheme.starGold
+                                        : MobileTheme.tertiaryInk(for: colorScheme)
+                                )
+                                .frame(width: 26, height: 26)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            HStack {
+                Text("文件夹")
+                    .font(MobileTheme.text(.body))
+                    .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                Spacer()
+                Menu {
+                    Button {
+                        Task {
+                            await store.patchAssets(
+                                AssetBatchPatch(assetIDs: [asset.id], folderAssignment: .inbox),
+                                successToast: "已移回收件箱"
+                            )
+                        }
+                    } label: {
+                        Label(
+                            asset.folderID == nil ? "收件箱  ✓" : "收件箱",
+                            systemImage: "tray"
+                        )
+                    }
+                    if !store.folderTree.isEmpty {
+                        Divider()
+                        HierarchicalFolderMenuContent(
+                            nodes: store.folderTree,
+                            currentFolderID: asset.folderID
+                        ) { folderID, folderName in
+                            Task {
+                                await store.patchAssets(
+                                    AssetBatchPatch(assetIDs: [asset.id], folderAssignment: .folder(folderID)),
+                                    successToast: "已归档到「\(folderName)」"
+                                )
+                            }
+                        }
+                        Divider()
+                        Button {
+                            isInspectorFolderPickerPresented = true
+                        } label: {
+                            Label("按层级浏览并搜索…", systemImage: "list.bullet.indent")
+                        }
+                    }
+                } label: {
+                    MobileMenuTriggerLabel(title: folderName)
+                }
+            }
+            .sheet(isPresented: $isInspectorFolderPickerPresented) {
+                NavigationStack {
+                    HierarchicalFolderPickerSheet(
+                        title: "选择文件夹",
+                        folderTree: store.folderTree,
+                        currentFolderID: asset.folderID,
+                        onPick: { folderID, pickedName in
+                            let id = asset.id
+                            isInspectorFolderPickerPresented = false
+                            Task {
+                                await store.patchAssets(
+                                    AssetBatchPatch(
+                                        assetIDs: [id],
+                                        folderAssignment: folderID.map { .folder($0) } ?? .inbox
+                                    ),
+                                    successToast: folderID == nil ? "已移回收件箱" : "已归档到「\(pickedName)」"
+                                )
+                            }
+                        }
+                    )
+                }
+                .presentationDetents([.medium, .large])
+            }
+
+            Toggle(asset.isReleasableBookmarkVideo ? "离线保留原视频" : "离线置顶原图", isOn: Binding(
+                get: { asset.pinnedOffline },
+                set: { next in
+                    if asset.isReleasableBookmarkVideo {
+                        let id = asset.id
+                        Task { await store.setDownloadedVideoPinnedOffline(assetID: id, pinned: next) }
+                        return
+                    }
+                    Task {
+                        await store.patchAssets(
+                            AssetBatchPatch(assetIDs: [asset.id], pinnedOffline: next),
+                            successToast: next ? "已置顶离线原图" : "已取消离线置顶"
+                        )
+                    }
+                }
+            ))
+            .font(MobileTheme.text(.body))
+            .tint(activeAccent)
+        }
+    }
+
+    @ViewBuilder
+    private func colorsAndTagsSection(showsTopDivider: Bool, strokeWidth: CGFloat) -> some View {
+        if !asset.dominantColors.isEmpty {
+            MobileInspectorSection(
+                "主色板",
+                showsTopDivider: showsTopDivider,
+                isExpanded: sectionExpandedBinding(for: .colorsAndTags)
+            ) {
+                HStack(spacing: 8) {
+                    ForEach(asset.dominantColors.prefix(6), id: \.hex) { swatch in
+                        VStack(spacing: 4) {
+                            RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
+                                .fill(Color(charkleHex: swatch.hex))
+                                .frame(height: 36)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
+                                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: strokeWidth)
+                                )
+                                .onTapGesture {
+                                    UIPasteboard.general.string = swatch.hex
+                                    MobileHaptics.light()
+                                    store.showToast("已复制色值 \(swatch.hex)", tone: .info)
+                                }
+                                .contextMenu {
+                                    Button("复制色值 \(swatch.hex)", systemImage: "doc.on.doc") {
+                                        UIPasteboard.general.string = swatch.hex
+                                    }
+                                    Button("按此颜色筛图", systemImage: "paintpalette") {
+                                        onFilterByColor(swatch.hex)
+                                    }
+                                }
+                            Text(swatch.hex.replacingOccurrences(of: "#", with: ""))
+                                .font(MobileTheme.text(.caption, design: .monospaced))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
+                        }
+                    }
+                }
+            }
+        }
 
         MobileInspectorSection(
-            clips.isEmpty ? "视频片段标注" : "视频片段标注（\(clips.count)）",
+            "标签",
+            showsTopDivider: asset.dominantColors.isEmpty ? showsTopDivider : true,
+            isExpanded: sectionExpandedBinding(for: .colorsAndTags),
             headerTrailing: {
-                Button {
-                    MobileHaptics.light()
-                    isClipComposerExpanded.toggle()
-                } label: {
-                    Label(isClipComposerExpanded ? "收起" : "添加片段", systemImage: isClipComposerExpanded ? "chevron.up" : "plus")
-                        .font(MobileTheme.text(.caption, weight: .semibold))
-                        .foregroundStyle(activeAccent)
+                if asset.tags.count >= 2 {
+                    Button {
+                        copyTagText(
+                            asset.tags.joined(separator: ", "),
+                            toast: "已复制全部 \(asset.tags.count) 个标签"
+                        )
+                    } label: {
+                        Label("复制全部", systemImage: "doc.on.doc")
+                            .font(MobileTheme.text(.caption, weight: .medium))
+                            .foregroundStyle(activeAccent)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
         ) {
-            if isClipComposerExpanded {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        TextField("开始（如 0:12）", text: $clipStartDraft)
-                            .font(MobileTheme.text(.caption, design: .monospaced))
-                            .keyboardType(.numbersAndPunctuation)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 7)
-                            .background(
-                                MobileTheme.inspectorFieldSurface(for: colorScheme),
-                                in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: strokeWidth)
-                            )
-
-                        Text("—")
-                            .font(MobileTheme.text(.caption))
-                            .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
-
-                        TextField("结束（如 0:24）", text: $clipEndDraft)
-                            .font(MobileTheme.text(.caption, design: .monospaced))
-                            .keyboardType(.numbersAndPunctuation)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 7)
-                            .background(
-                                MobileTheme.inspectorFieldSurface(for: colorScheme),
-                                in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: strokeWidth)
-                            )
-                    }
-
-                    TextField("片段标题（可选）", text: $clipTitleDraft)
-                        .font(MobileTheme.text(.body))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(
-                            MobileTheme.inspectorFieldSurface(for: colorScheme),
-                            in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                        )
-
-                    TextField("片段说明或镜头笔记…", text: $clipNoteDraft, axis: .vertical)
-                        .lineLimit(2...4)
-                        .font(MobileTheme.text(.body))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(
-                            MobileTheme.inspectorFieldSurface(for: colorScheme),
-                            in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                        )
-
-                    HStack(spacing: 8) {
-                        HStack(spacing: 6) {
-                            ForEach(MobileTheme.clipMarkerPalette, id: \.self) { hex in
-                                let selected = clipColorHex == hex
-                                Button {
-                                    clipColorHex = hex
-                                    MobileHaptics.selection()
-                                } label: {
-                                    Circle()
-                                        .fill(Color(charkleHex: hex))
-                                        .frame(width: 18, height: 18)
-                                        .overlay(
-                                            Circle()
-                                                .strokeBorder(
-                                                    selected ? Color.primary : Color.clear,
-                                                    lineWidth: selected ? 2 : 0
-                                                )
-                                                .padding(-2)
-                                        )
-                                }
-                                .buttonStyle(.plain)
+            if !asset.tags.isEmpty {
+                FlowTagGrid(tags: asset.tags) { tag in
+                    HStack(spacing: 4) {
+                        Button("#\(tag)") {
+                            copyTagText(tag, toast: "已复制标签「\(tag)」")
+                        }
+                        .font(MobileTheme.text(.caption, weight: .medium))
+                        .buttonStyle(.plain)
+                        .accessibilityHint("轻点复制标签文字")
+                        Button {
+                            Task {
+                                await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], removeTags: [tag]))
                             }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(MobileTheme.text(.caption, weight: .semibold))
+                                .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
                         }
-
-                        Spacer()
-
-                        Button("保存片段") {
-                            saveClipDraft()
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("移除标签 \(tag)")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(MobileTheme.inspectorFieldSurface(for: colorScheme), in: Capsule())
+                    .contextMenu {
+                        Button {
+                            copyTagText(tag, toast: "已复制标签「\(tag)」")
+                        } label: {
+                            Label("复制标签文字", systemImage: "doc.on.doc")
                         }
-                        .buttonStyle(MobileButtonStyle(.accent, size: .xs))
-                        .disabled(
-                            clipTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                && clipNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        )
+                        Button {
+                            copyTagText("#\(tag)", toast: "已复制标签「#\(tag)」")
+                        } label: {
+                            Label("复制 #\(tag)", systemImage: "number")
+                        }
+                        Button {
+                            onFilterByTag(tag)
+                        } label: {
+                            Label("按此标签筛选", systemImage: "line.3.horizontal.decrease.circle")
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            Task {
+                                await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], removeTags: [tag]))
+                            }
+                        } label: {
+                            Label("移除标签", systemImage: "trash")
+                        }
                     }
                 }
             }
 
-            if clips.isEmpty && !isClipComposerExpanded {
-                Text("暂无片段标注")
-                    .font(MobileTheme.text(.caption))
-                    .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(clips) { clip in
-                        HStack(alignment: .top, spacing: 8) {
-                            Circle()
-                                .fill(clip.colorHex.map { Color(charkleHex: $0) } ?? activeAccent)
-                                .frame(width: 8, height: 8)
-                                .padding(.top, 5)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text("\(formatClipTime(clip.startSeconds)) – \(formatClipTime(clip.endSeconds))")
-                                        .font(MobileTheme.text(.caption, weight: .semibold).monospacedDigit())
-                                        .foregroundStyle(activeAccent)
-                                    if let title = clip.title, !title.isEmpty {
-                                        Text(title)
-                                            .font(MobileTheme.text(.body, weight: .semibold))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                    }
-                                }
-                                if !clip.note.isEmpty {
-                                    Text(clip.note)
-                                        .font(MobileTheme.text(.caption))
-                                        .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
-                                }
-                            }
-
-                            Spacer(minLength: 4)
-
-                            if let clipUUID = UUID(uuidString: clip.id) {
-                                Button {
-                                    Task {
-                                        await store.deleteVideoClipAnnotation(assetID: asset.id, clipID: clipUUID)
-                                    }
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(MobileTheme.text(.caption))
-                                        .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
-                                        .frame(width: 26, height: 26)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("删除片段标注")
+            if !asset.suggestedTags.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("推荐标签")
+                            .font(MobileTheme.text(.caption, weight: .medium))
+                            .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                        Spacer()
+                        Button("全部采纳") {
+                            Task {
+                                await store.patchAssets(
+                                    AssetBatchPatch(assetIDs: [asset.id], acceptSuggestedTags: true),
+                                    successToast: "已采纳推荐标签"
+                                )
                             }
                         }
-                        .padding(10)
-                        .background(
-                            MobileTheme.inspectorFieldSurface(for: colorScheme),
-                            in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
+                        .font(MobileTheme.text(.caption, weight: .semibold))
+                        .foregroundStyle(activeAccent)
+                    }
+                    FlowTagGrid(tags: asset.suggestedTags) { tag in
+                        Button {
+                            Task {
+                                await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], addTags: [tag]))
+                            }
+                        } label: {
+                            Text("+ \(tag)")
+                                .font(MobileTheme.text(.caption, weight: .medium))
+                                .foregroundStyle(activeAccent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(MobileTheme.accentSoft(for: colorScheme, source: accentSource), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if !asset.isTrashed {
+                inspectorAITaggingControl
+            }
+
+            MobileTagAutocompleteField(
+                placeholder: "添加标签…",
+                text: $newTagText,
+                libraryTags: store.tagCounts,
+                recentTagNames: store.recentManualTagNames,
+                tagUsageFrequency: store.tagUsageFrequency,
+                suggestedAssetTags: asset.suggestedTags,
+                excludedTags: asset.tags,
+                isInputFocused: $isTagAutocompleteFocused,
+                onCommitTags: { committed in
+                    Task {
+                        await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], addTags: committed))
+                    }
+                }
+            )
+        }
+    }
+
+    /// AI 闭集打标 for this asset; while a batch runs it shows the engine, progress and「停止」.
+    @ViewBuilder
+    private var inspectorAITaggingControl: some View {
+        if store.isEnrichingTags {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("\(store.enrichEngineLabel) \(store.enrichCompletedCount)/\(store.enrichTotalCount)")
+                    .font(MobileTheme.text(.caption, weight: .medium).monospacedDigit())
+                    .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button("停止") {
+                    MobileHaptics.light()
+                    store.cancelRetagging()
+                }
+                .font(MobileTheme.text(.caption, weight: .semibold))
+                .foregroundStyle(MobileTheme.destructive(for: colorScheme))
+            }
+        } else {
+            Button {
+                MobileHaptics.light()
+                let id = asset.id
+                Task { await store.retagAssets([id]) }
+            } label: {
+                Label("AI 闭集打标", systemImage: "sparkles")
+            }
+            .buttonStyle(MobileButtonStyle(.standard, size: .xs, fullWidth: true))
+        }
+    }
+
+    @ViewBuilder
+    private func notesSection(showsTopDivider: Bool, strokeWidth: CGFloat) -> some View {
+        MobileInspectorSection(
+            "备注与识别文本",
+            showsTopDivider: showsTopDivider,
+            isExpanded: sectionExpandedBinding(for: .notesAndOCR)
+        ) {
+            TextField("写下说明或用途备注…", text: $notesDraft, axis: .vertical)
+                .focused($focusedField, equals: .notes)
+                .lineLimit(3...6)
+                .font(MobileTheme.text(.body))
+                .padding(10)
+                .background(
+                    MobileTheme.inspectorFieldSurface(for: colorScheme),
+                    in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
+                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: strokeWidth)
+                )
+
+            if notesDraft != asset.notes {
+                Button(isSavingNotes ? "保存中…" : "保存备注") {
+                    guard !isSavingNotes else { return }
+                    isSavingNotes = true
+                    let targetID = asset.id
+                    let draft = notesDraft
+                    Task {
+                        defer { isSavingNotes = false }
+                        // Move the baseline only after the save, so a failure keeps「保存备注」available.
+                        let outcome = await store.patchAssets(
+                            AssetBatchPatch(assetIDs: [targetID], notes: draft),
+                            successToast: "备注已保存"
                         )
+                        if outcome != nil, loadedAssetID == targetID {
+                            loadedNotesBaseline = draft
+                        }
+                    }
+                }
+                .buttonStyle(MobileButtonStyle(.accent, size: .xs))
+                .disabled(isSavingNotes)
+            }
+
+            if let ocr = asset.ocrText, !ocr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("画面识别文字")
+                        .font(MobileTheme.text(.caption, weight: .semibold))
+                        .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                    Text(ocr)
+                        .font(MobileTheme.text(.caption))
+                        .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                        .textSelection(.enabled)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func aiGenerationSection(showsTopDivider: Bool) -> some View {
+        if let ai = asset.richMetadata?.aiGeneration, !ai.isEmpty {
+            MobileInspectorSection(
+                "AI 生图参数",
+                showsTopDivider: showsTopDivider,
+                isExpanded: sectionExpandedBinding(for: .aiGeneration)
+            ) {
+                if let prompt = ai.prompt, !prompt.isEmpty {
+                    Text(prompt)
+                        .font(MobileTheme.text(.caption))
+                        .textSelection(.enabled)
+                    Button("复制提示词") {
+                        UIPasteboard.general.string = prompt
+                        store.showToast("已复制提示词", tone: .info)
+                    }
+                    .buttonStyle(MobileButtonStyle(.standard, size: .xs))
+                }
+                if let model = ai.modelName { MobileInspectorSpecRow(label: "模型", value: model) }
+                if let sampler = ai.sampler { MobileInspectorSpecRow(label: "采样器", value: sampler) }
+                if let steps = ai.steps { MobileInspectorSpecRow(label: "步数", value: "\(steps)") }
+                if let seed = ai.seed { MobileInspectorSpecRow(label: "种子", value: seed, isTechnicalValue: true) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func photoExifSection(showsTopDivider: Bool) -> some View {
+        if let exif = asset.richMetadata?.photoExif, exif.hasMeaningfulCameraExif {
+            MobileInspectorSection(
+                "拍摄参数",
+                showsTopDivider: showsTopDivider,
+                isExpanded: sectionExpandedBinding(for: .photoExif)
+            ) {
+                if let camera = exif.cameraDisplayName { MobileInspectorSpecRow(label: "相机", value: camera) }
+                if let lens = exif.lensModel { MobileInspectorSpecRow(label: "镜头", value: lens) }
+                if let exposure = exif.exposureSummary { MobileInspectorSpecRow(label: "曝光", value: exposure) }
+            }
+        }
+    }
+
+    /// 视频规格 (macOS v1.6.0 parity): rows, wording and order match the desktop inspector.
+    @ViewBuilder
+    private func videoSpecsSection(showsTopDivider: Bool) -> some View {
+        let meta = asset.richMetadata?.videoMetadata.flatMap { VideoSpecFormatter.hasDisplayableSpecs($0) ? $0 : nil }
+        let isOnlineOnly = isOnlineOnlyVideoBookmark
+        let duration = meta?.durationSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+            ?? asset.durationSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let primaryBitrate = VideoSpecFormatter.bitrate(meta?.videoBitrateBps)
+            ?? VideoSpecFormatter.bitrate(meta?.overallBitrateBps)
+        let overallBitrate = VideoSpecFormatter.showsSeparateOverallBitrate(meta)
+            ? VideoSpecFormatter.bitrate(meta?.overallBitrateBps)
+            : nil
+        let pixelCopyValue: String? = {
+            guard let width = meta?.width, let height = meta?.height, width > 0, height > 0 else { return nil }
+            return "\(width)×\(height)"
+        }()
+
+        MobileInspectorSection(
+            "视频规格",
+            showsTopDivider: showsTopDivider,
+            isExpanded: sectionExpandedBinding(for: .videoSpecs),
+            headerTrailing: {
+                if isOnlineOnly {
+                    Label("未下载", systemImage: "icloud")
+                        .font(MobileTheme.text(.caption))
+                        .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .accessibilityLabel("原片未下载，在线播放")
+                }
+            }
+        ) {
+            if let quality = VideoSpecFormatter.text(meta?.qualityLabel) {
+                MobileInspectorSpecRow(label: "画质", value: quality)
+            }
+            if let resolution = VideoSpecFormatter.resolution(meta) {
+                MobileInspectorSpecRow(
+                    label: "视频分辨率",
+                    value: resolution,
+                    copyValue: pixelCopyValue,
+                    onCopy: { copied in store.showToast("已复制视频分辨率 \(copied)", tone: .info) }
+                )
+            }
+            if let container = VideoSpecFormatter.text(meta?.containerFormat) {
+                MobileInspectorSpecRow(label: "视频格式", value: container)
+            }
+            if let codec = VideoSpecFormatter.videoCodecSummary(meta) {
+                MobileInspectorSpecRow(label: "视频编码", value: codec)
+            }
+            if let primaryBitrate {
+                MobileInspectorSpecRow(label: "视频码率", value: primaryBitrate)
+            }
+            if let overallBitrate {
+                MobileInspectorSpecRow(label: "总码率", value: overallBitrate)
+            }
+            if let frameRate = VideoSpecFormatter.frameRate(meta?.frameRate) {
+                MobileInspectorSpecRow(label: "帧率", value: frameRate)
+            }
+            if let audio = VideoSpecFormatter.audioSummary(meta) {
+                MobileInspectorSpecRow(label: "音频", value: audio, lineLimit: 2)
+            }
+            if let colorSpace = VideoSpecFormatter.text(meta?.colorSpace) {
+                MobileInspectorSpecRow(label: "色彩空间", value: colorSpace)
+            }
+            if isOnlineOnly, let size = meta?.fileSizeBytes, size > 0 {
+                MobileInspectorSpecRow(label: "大小", value: "\(MobileFormatters.byteCount(size))（在线流）")
+            }
+            if let duration {
+                MobileInspectorSpecRow(label: "时长", value: MobileFormatters.duration(duration))
+            }
+            if isOnlineOnly && meta == nil {
+                Text("原片未下载，下载后可查看编码、码率等完整规格。")
+                    .font(MobileTheme.text(.caption))
+                    .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    // MARK: iPad Resizable Inspector Preview
+
+    private var resolvedInspectorPreviewImage: UIImage? {
+        if let loaded = inspectorPreviewImage,
+           loaded.assetID == asset.id,
+           loaded.revision == store.thumbnails.revision {
+            return loaded.image
+        }
+        return store.thumbnails.cachedImage(for: asset.id, tier: .preview1400)
+            ?? store.thumbnails.cachedImage(for: asset.id, tier: .grid520)
+    }
+
+    /// Preview at the top of the overview section on iPad: drag the grip to set 104–440 pt (HUD while
+    /// dragging, saved on release), double-tap the grip or use the menu to return to the natural height.
+    private var resizableInspectorPreview: some View {
+        let image = resolvedInspectorPreviewImage
+        let naturalHeight: CGFloat = {
+            guard let image, image.size.width > 0 else { return 180 }
+            return min(220, max(MobileAppStore.minInspectorPreviewHeight, 288 * image.size.height / image.size.width))
+        }()
+        let height = liveInspectorPreviewHeight ?? store.inspectorPreviewHeight ?? naturalHeight
+
+        return VStack(spacing: 0) {
+            ZStack {
+                MobileTheme.surfaceSubtle(for: colorScheme)
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .mobileAlphaBackdrop(MobileAlphaTransparencyStage.shouldUseAlphaBackdrop(for: asset, uiImage: image))
+                } else {
+                    Image(systemName: MobileTheme.mediaKindSymbol(for: asset.mediaKind))
+                        .font(.system(size: 22, weight: .light))
+                        .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous))
+            .overlay(alignment: .bottom) {
+                if let live = liveInspectorPreviewHeight {
+                    Text("\(Int(live)) pt")
+                        .font(MobileTheme.text(.caption, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.black.opacity(0.62), in: Capsule())
+                        .padding(.bottom, 8)
+                }
+            }
+            .contextMenu {
+                if store.inspectorPreviewHeight != nil {
+                    Button("恢复默认预览高度", systemImage: "arrow.counterclockwise") {
+                        store.resetInspectorPreviewHeight()
+                    }
+                }
+            }
+
+            Capsule()
+                .fill(MobileTheme.tertiaryInk(for: colorScheme).opacity(0.6))
+                .frame(width: 36, height: 4)
+                .frame(maxWidth: .infinity)
+                .frame(height: 20)
+                .contentShape(Rectangle())
+                .highPriorityGesture(
+                    // Global space: the grip moves as the preview grows, so local translation would drift.
+                    DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                        .updating($inspectorPreviewDragTranslation) { value, state, _ in
+                            state = value.translation.height
+                        }
+                        .onChanged { _ in
+                            if inspectorPreviewDragStartHeight == nil {
+                                inspectorPreviewDragStartHeight = height
+                                MobileHaptics.light()
+                            }
+                        }
+                        .onEnded { value in
+                            let start = inspectorPreviewDragStartHeight ?? height
+                            store.setInspectorPreviewHeight(start + value.translation.height)
+                            inspectorPreviewDragStartHeight = nil
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    MobileHaptics.light()
+                    store.resetInspectorPreviewHeight()
+                }
+                .accessibilityElement()
+                .accessibilityLabel("预览高度")
+                .accessibilityValue("\(Int(height)) pt")
+                .accessibilityAdjustableAction { direction in
+                    let step: CGFloat = direction == .increment ? 24 : -24
+                    store.setInspectorPreviewHeight(height + step)
+                }
+        }
+        .task(id: "\(asset.id.uuidString)-\(store.thumbnails.revision)") {
+            let assetID = asset.id
+            let revision = store.thumbnails.revision
+            let loaded = await store.thumbnails.loadImage(for: assetID, tier: .preview1400)
+            guard !Task.isCancelled, let loaded, asset.id == assetID else { return }
+            inspectorPreviewImage = (assetID, revision, loaded)
+        }
+        .onDisappear {
+            inspectorPreviewDragStartHeight = nil
+        }
+    }
+
+    @ViewBuilder
+    private func mediaSpecsSection(showsTopDivider: Bool) -> some View {
+        MobileInspectorSection(
+            "详细信息",
+            showsTopDivider: showsTopDivider,
+            isExpanded: sectionExpandedBinding(for: .mediaSpecs)
+        ) {
+            MobileInspectorSpecRow(label: "文件名", value: asset.fileName)
+            if let doc = asset.richMetadata?.document {
+                MobileInspectorSpecRow(label: "文档格式", value: doc.parsedFormatFamily.badgeLabel)
+                if doc.pageCount > 0 {
+                    MobileInspectorSpecRow(label: "页数", value: "\(doc.pageCount) 页")
+                }
+                if doc.wordCount > 0 {
+                    MobileInspectorSpecRow(label: "字数", value: "\(doc.wordCount) 字")
+                }
+                if !doc.sheetNames.isEmpty {
+                    MobileInspectorSpecRow(label: "工作表", value: doc.sheetNames.joined(separator: "、"))
+                }
+                if doc.hasNativeRevisions {
+                    MobileInspectorSpecRow(label: "修订痕迹", value: "包含原生修订 / 批注")
+                }
+                if doc.parsedFormatFamily == .pdf && !doc.hasTextLayer {
+                    MobileInspectorSpecRow(label: "文本层", value: "扫描件（支持本地 OCR）")
+                }
+            }
+            if asset.mediaKind != .document && asset.pixelWidth > 0 && asset.pixelHeight > 0 {
+                MobileInspectorSpecRow(
+                    label: asset.isVideoBookmark ? "封面尺寸" : "尺寸",
+                    value: "\(asset.pixelWidth) × \(asset.pixelHeight)",
+                    copyValue: "\(asset.pixelWidth)×\(asset.pixelHeight)",
+                    onCopy: { copied in store.showToast("已复制尺寸 \(copied)", tone: .info) }
+                )
+            }
+            if asset.fileSizeBytes > 0 {
+                MobileInspectorSpecRow(label: "大小", value: MobileFormatters.byteCount(asset.fileSizeBytes))
+            }
+            if let duration = asset.durationSeconds, duration.isFinite, duration > 0 {
+                MobileInspectorSpecRow(label: "时长", value: MobileFormatters.duration(duration))
+            }
+            if let domain = asset.sourceDomain, !domain.isEmpty {
+                MobileInspectorSpecRow(label: "来源", value: domain)
+            }
+            HStack(spacing: 8) {
+                Button("重提视觉特征") {
+                    Task { await store.analyzeLocally(assetID: asset.id) }
+                }
+                .buttonStyle(MobileButtonStyle(.standard, size: .xs))
+
+                if asset.sourceURL != nil {
+                    Button("刷新来源") {
+                        Task { await store.refreshRichMetadata(assetID: asset.id) }
+                    }
+                    .buttonStyle(MobileButtonStyle(.standard, size: .xs))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func socialMediaSection(showsTopDivider: Bool) -> some View {
+        if asset.mediaKind == .webBookmark,
+           asset.hasPlayableBoundVideo || asset.richMetadata?.socialPost?.isZeroDownloadVideoBookmark == true
+            || asset.richMetadata?.webPage?.attachments.contains(where: { $0.kind == .video }) == true {
+            MobileInspectorSection(
+                "本地视频",
+                showsTopDivider: showsTopDivider,
+                isExpanded: sectionExpandedBinding(for: .socialMediaExtract)
+            ) {
+                inspectorBookmarkVideoControls
+            }
+        } else if let post = asset.richMetadata?.socialPost, !post.effectiveAttachments.isEmpty {
+            let attachments = post.effectiveAttachments
+            MobileInspectorSection(
+                "帖子媒体（\(attachments.count) 项）",
+                showsTopDivider: showsTopDivider,
+                isExpanded: sectionExpandedBinding(for: .socialMediaExtract)
+            ) {
+                Button {
+                    MobileHaptics.light()
+                    let target = asset
+                    Task { _ = await store.extractAllMediaFromSocialPost(postAsset: target) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if store.isExtractingSocialMedia {
+                            ProgressView().controlSize(.mini).tint(.white)
+                        } else {
+                            Image(systemName: "square.and.arrow.down.on.square")
+                        }
+                        Text(
+                            store.isExtractingSocialMedia
+                                ? "正在提取…"
+                                : "全部提取为独立素材（\(attachments.count) 项）"
+                        )
+                    }
+                }
+                .buttonStyle(MobileButtonStyle(.accent, size: .sm, fullWidth: true))
+                .disabled(store.isExtractingSocialMedia)
+
+                if !post.isZeroDownloadVideoBookmark {
+                    ForEach(Array(attachments.enumerated()), id: \.offset) { idx, attachment in
+                        Button {
+                            MobileHaptics.light()
+                            let target = asset
+                            Task {
+                                _ = await store.extractMediaFromSocialPost(
+                                    postAsset: target,
+                                    attachment: attachment,
+                                    index: idx
+                                )
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: attachment.kind == .photo ? "photo" : "film")
+                                    .font(MobileTheme.text(.caption, weight: .medium))
+                                    .foregroundStyle(activeAccent)
+                                Text("提取第 \(idx + 1) 个\(attachment.kind.localizedLabel)")
+                                    .font(MobileTheme.text(.body, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Image(systemName: "square.and.arrow.down")
+                                    .font(MobileTheme.text(.caption, weight: .semibold))
+                                    .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                            }
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.isExtractingSocialMedia)
                     }
                 }
             }
         }
     }
 
-    private func saveClipDraft() {
-        guard let start = VideoClipAnnotation.parseTimestamp(clipStartDraft),
-              let end = VideoClipAnnotation.parseTimestamp(clipEndDraft),
-              end >= start else {
-            MobileHaptics.error()
-            store.showToast("请填写有效的起止时间（如 0:12 至 0:24）", tone: .warning)
-            return
-        }
-        let title = clipTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let note = clipNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let input = VideoClipAnnotationInput(
-            id: nil,
-            startSeconds: start,
-            endSeconds: end,
-            title: title.isEmpty ? nil : title,
-            note: note,
-            colorHex: clipColorHex
-        )
-        let targetID = asset.id
-        Task {
-            if await store.upsertVideoClipAnnotation(assetID: targetID, input: input) != nil {
-                clipTitleDraft = ""
-                clipNoteDraft = ""
-                isClipComposerExpanded = false
+    /// Clip list linked to the studio: tap plays the range, loop / edit / delete per row, keyframes shown
+    /// when this device has them. Editing happens in the workbench (inline on iPad, sheet on iPhone).
+    @ViewBuilder
+    private var videoClipAnnotationsSection: some View {
+        let clips = VideoClipAnnotation.sortedCanonical(asset.videoClipAnnotations)
+
+        MobileInspectorSection(
+            clips.isEmpty ? "视频片段标注" : "视频片段标注（\(clips.count)）",
+            headerTrailing: {
+                if onClipAction != nil {
+                    Button {
+                        MobileHaptics.light()
+                        onClipAction?(.create)
+                    } label: {
+                        Label("添加片段", systemImage: "plus")
+                            .font(MobileTheme.text(.caption, weight: .semibold))
+                            .foregroundStyle(activeAccent)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        ) {
+            if clips.isEmpty {
+                Text("暂无片段标注，可在片段工作台播放到想要的位置后标记")
+                    .font(MobileTheme.text(.caption))
+                    .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(clips) { clip in
+                        inspectorClipRow(clip)
+                    }
+                }
             }
         }
+        .task(id: "\(asset.id.uuidString)-\(asset.videoClipAnnotations.count)") {
+            clipStudio?.loadThumbnails(for: asset, store: store)
+        }
+    }
+
+    private func inspectorClipRow(_ clip: VideoClipAnnotation) -> some View {
+        let tint = clip.colorHex.map { Color(charkleHex: $0) } ?? activeAccent
+        let isLooping = clipStudio?.loopingClipID == clip.id
+        return HStack(alignment: .center, spacing: 8) {
+            ZStack {
+                MobileTheme.inspectorFieldSurface(for: colorScheme)
+                if let thumbnail = clipStudio?.thumbnails[clip.id] {
+                    Image(uiImage: thumbnail)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Circle()
+                        .fill(tint)
+                        .frame(width: 8, height: 8)
+                }
+            }
+            .frame(width: 56, height: 36)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(formatClipTime(clip.startSeconds)) – \(formatClipTime(clip.endSeconds))")
+                    .font(MobileTheme.text(.caption, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(tint)
+                if let title = clip.title, !title.isEmpty {
+                    Text(title)
+                        .font(MobileTheme.text(.body, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                if !clip.note.isEmpty {
+                    Text(clip.note)
+                        .font(MobileTheme.text(.caption))
+                        .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                        .lineLimit(2)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if onClipAction != nil {
+                Button {
+                    onClipAction?(.toggleLoop(clip))
+                } label: {
+                    Image(systemName: "repeat")
+                        .font(MobileTheme.text(.caption, weight: .semibold))
+                        .foregroundStyle(isLooping ? .white : MobileTheme.secondaryInk(for: colorScheme))
+                        .frame(width: 28, height: 26)
+                        .background(isLooping ? tint : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isLooping ? "停止循环" : "循环播放片段")
+            }
+
+            Menu {
+                if onClipAction != nil {
+                    Button("编辑片段", systemImage: "pencil") {
+                        onClipAction?(.edit(clip))
+                    }
+                }
+                if let clipUUID = UUID(uuidString: clip.id) {
+                    Button("删除片段", systemImage: "trash", role: .destructive) {
+                        let assetID = asset.id
+                        Task { await store.deleteVideoClipAnnotation(assetID: assetID, clipID: clipUUID) }
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(MobileTheme.text(.caption, weight: .semibold))
+                    .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
+                    .frame(width: 28, height: 26)
+            }
+            .accessibilityLabel("片段操作")
+        }
+        .padding(8)
+        .background(
+            MobileTheme.inspectorFieldSurface(for: colorScheme),
+            in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onClipAction?(.play(clip))
+        }
+        .accessibilityAddTraits(.isButton)
     }
 
     private func formatClipTime(_ seconds: Double) -> String {
@@ -4423,4 +6075,12 @@ private struct MobileSocialRemoteImageView: View {
         }
         return data
     }
+}
+
+/// Inspector clip row actions handled by the detail page (it owns the player bridge and the studio).
+enum MobileInspectorClipAction {
+    case play(VideoClipAnnotation)
+    case toggleLoop(VideoClipAnnotation)
+    case edit(VideoClipAnnotation)
+    case create
 }

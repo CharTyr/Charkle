@@ -1,4 +1,4 @@
-# Charkle for iPadOS & iOS (`v1.5.1`)
+# Charkle for iPadOS & iOS (`v1.6.0`)
 
 Universal native SwiftUI + UIKit client for **iPadOS 18+** and **iOS 18+**, directly sharing [`Sources/CharkleCore`](../Sources/CharkleCore) and the lossless `/.charkle/` multi-backend bidirectional sync protocol with Charkle for macOS, Windows, Android, and Web.
 
@@ -18,6 +18,11 @@ Universal native SwiftUI + UIKit client for **iPadOS 18+** and **iOS 18+**, dire
   - 全文 + 中文拼音 + 离线 OCR 检索、10 枚 `DESIGN.md` 标定色板 + 色轮 + 容差筛选、格式/比例/评分排序、Apple Vision 本机相似素材搜索。
   - **文档版本历史与差异工作室**：支持 `历史版本` 堆叠（含收件箱原子性）、真排版 Office/PDF 阅读、纸感多模态差异对比、高风险数字/日期雷达与 Scheme B 双向合并。
   - 原生 `UIScrollView` 缩放协同预览、长图全宽滚动、EXIF / AI 绘图提示词查看、**抖音 900×1440 竖卡与未知平台无损容错**、视频书签零下载内联流式播放与本地/流式视频「设当前帧为封面」。
+  - **视频工作台（`v1.6.0`）**：书签已绑定的本地视频优先播放（离线可用）、播放租约防止播放中被缓存清理、失败重试与重新解析、默认暂停；触屏影院模式与 8 类格式预览规则；片段标注编辑与区间/循环播放；平台官方登录（凭据只存本机钥匙串）与画质选择下载。
+  - **检查器与对比**：「视频规格」板块与视频书签封面尺寸、iPad 检查器板块重排与预览调高、侧栏分组重排、暗色安全的透明图棋盘底，以及非文档版本的左右并排 / 卷帘对比。
+- **Library Organization**：
+  - 移动、加入情绪板、合并与设主版按真实结果回执；「视频」筛选包含视频书签版本；「自定义」排序支持长按拖拽重排（边缘自动滚动，可撤销）。
+  - **AI 闭集自动打标**：「设置 → AI 与自动打标」配置 TypeSafe（密钥只存本机钥匙串），检查器单张与多选批量打标，全局进度与随时停止。
 - **Moodboard Studio & Pinterest Spatial Explorer**：
   - 完整情绪板工作室（读写 `/.charkle/boards/<UUID>.json`，自由画布与自动排版切换、便签/分组/色卡/连线/手绘笔迹、导出高清 PNG / `.charkleboard` / PureRef `.pur`）。
   - **Pinterest 无限 2D 空间浏览器**（双指锚定连续缩放、托盘、WebView 登录桥接与按 Board 批量建文件夹导入）。

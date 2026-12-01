@@ -4,6 +4,8 @@ export * from './CharkleIcon';
 export * from './CustomSelect';
 export * from './EmptyStateVignettes';
 export * from './ErrorBoundary';
+export * from './HoverCard';
+export * from './hoverIntent';
 export * from './Menu';
 export * from './ModalShell';
 export * from './MotionPrimitives';

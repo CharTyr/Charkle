@@ -143,8 +143,11 @@ import {
   type QuickJumpMatch,
   type ReleaseLocalVideoReport,
   type RebuildIndexResultDto,
+  normalizeShelfPresentationMode,
   type ScoredAsset,
   type ShelfDockEdge,
+  type ShelfExpandTrigger,
+  type ShelfPresentationMode,
   type ShelfSettings,
   type ShelfTargetMode,
   type SmartFolderRecord,
@@ -216,6 +219,8 @@ export interface CharkleEventHandlers {
     defaultTargetMode?: ShelfTargetMode;
     minimalMode?: boolean;
     dockEdge?: ShelfDockEdge;
+    presentationMode?: ShelfPresentationMode;
+    trigger?: ShelfExpandTrigger;
   }) => void;
   onShelfSettings?: (settings: ShelfSettings) => void;
   onShelfDragHover?: (payload: { active: boolean; count: number }) => void;
@@ -1710,6 +1715,8 @@ export class TauriTransport implements CharkleTransport {
           defaultTargetMode?: ShelfTargetMode;
           minimalMode?: boolean;
           dockEdge?: ShelfDockEdge;
+          presentationMode?: ShelfPresentationMode;
+          trigger?: ShelfExpandTrigger;
         }>('shelf:state', (e) => {
           if (!disposed) handlers.onShelfState?.(e.payload);
         }),
@@ -4753,7 +4760,7 @@ export class InMemoryMockTransport implements CharkleTransport {
 
   async getSystemDiagnostics(): Promise<SystemDiagnosticsDto> {
     return {
-      appVersion: '1.5.1',
+      appVersion: '1.6.0',
       schemaVersion: 2,
       dataDir: '%LOCALAPPDATA%\\Charkle',
       databasePath: '%LOCALAPPDATA%\\Charkle\\Library.sqlite3',
@@ -4845,6 +4852,7 @@ export class InMemoryMockTransport implements CharkleTransport {
     defaultTargetMode: 'inbox',
     minimalMode: false,
     dockEdge: 'top',
+    presentationMode: 'alwaysShowRecent',
   };
 
   async openAssetInMainWindow(): Promise<void> {}
@@ -4868,6 +4876,9 @@ export class InMemoryMockTransport implements CharkleTransport {
     this.mockShelfSettings = {
       ...settings,
       dockEdge: settings.dockEdge ?? this.mockShelfSettings.dockEdge ?? 'top',
+      presentationMode: normalizeShelfPresentationMode(
+        settings.presentationMode ?? this.mockShelfSettings.presentationMode,
+      ),
     };
     return { ...this.mockShelfSettings };
   }
@@ -4881,7 +4892,7 @@ export class InMemoryMockTransport implements CharkleTransport {
 
   // Native GitHub Releases Updater mock state
   private mockUpdatePrefs: UpdatePreferencesDto = {
-    currentVersion: '1.5.1',
+    currentVersion: '1.6.0',
     autoCheckUpdates: true,
     lastUpdateCheckAtMs: null,
     skippedVersion: null,

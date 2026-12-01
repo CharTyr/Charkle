@@ -10,6 +10,7 @@ import {
   FOLDER_PRESET_COLORS,
   Popover,
   SF_SYMBOL_TO_LUCIDE,
+  Tooltip,
 } from '../../design-system';
 
 interface SymbolGroup {
@@ -181,55 +182,57 @@ export const FolderCustomizationPopover: React.FC<FolderCustomizationPopoverProp
 
         {/* Color Dot Strip + Reset + Custom Color Picker */}
         <div className="px-3.5 pb-3 flex items-center justify-center gap-1.5">
-          <button
-            type="button"
-            title="恢复默认颜色"
-            aria-label="恢复默认颜色"
-            onClick={() => onApply(null, customSymbol)}
-            className={[
-              'charkle-pressable w-[22px] h-[22px] rounded-full bg-[var(--bg-subtle)] inline-flex items-center justify-center text-[var(--text-secondary)] cursor-pointer',
-              'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]',
-              !colorHex ? 'ring-2 ring-[var(--accent)]' : 'border border-[var(--win-stroke-control)]',
-            ].join(' ')}
-          >
-            <Prohibited12Regular className="w-3 h-3" />
-          </button>
+          <Tooltip content="恢复默认颜色" side="top">
+            <button
+              type="button"
+              aria-label="恢复默认颜色"
+              onClick={() => onApply(null, customSymbol)}
+              className={[
+                'charkle-pressable w-[22px] h-[22px] rounded-full bg-[var(--bg-subtle)] inline-flex items-center justify-center text-[var(--text-secondary)] cursor-pointer',
+                'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]',
+                !colorHex ? 'ring-2 ring-[var(--accent)]' : 'border border-[var(--win-stroke-control)]',
+              ].join(' ')}
+            >
+              <Prohibited12Regular className="w-3 h-3" />
+            </button>
+          </Tooltip>
 
           {FOLDER_PRESET_COLORS.map((preset) => {
             const active = colorHex?.toUpperCase() === preset.hex.toUpperCase();
             return (
-              <button
-                key={preset.hex}
-                type="button"
-                title={preset.name}
-                aria-label={preset.name}
-                onClick={() => onApply(preset.hex, customSymbol)}
-                className={[
-                  'charkle-pressable w-[22px] h-[22px] rounded-full cursor-pointer border border-black/10',
-                  'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]',
-                  active ? 'ring-2 ring-offset-1 ring-[var(--accent)]' : '',
-                ].join(' ')}
-                style={{ backgroundColor: preset.hex }}
-              />
+              <Tooltip key={preset.hex} content={preset.name} side="top">
+                <button
+                  type="button"
+                  aria-label={preset.name}
+                  onClick={() => onApply(preset.hex, customSymbol)}
+                  className={[
+                    'charkle-pressable w-[22px] h-[22px] rounded-full cursor-pointer border border-black/10',
+                    'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]',
+                    active ? 'ring-2 ring-offset-1 ring-[var(--accent)]' : '',
+                  ].join(' ')}
+                  style={{ backgroundColor: preset.hex }}
+                />
+              </Tooltip>
             );
           })}
 
-          <label
-            title="自定义任意颜色"
-            className="charkle-pressable relative w-[22px] h-[22px] rounded-full overflow-hidden border border-[var(--border-strong)] cursor-pointer shrink-0"
-            style={{
-              background:
-                'conic-gradient(from 0deg, #ff453a, #ff9f0a, #ffd60a, #30d158, #0a84ff, #bf5af2, #ff453a)',
-            }}
-          >
-            <input
-              type="color"
-              aria-label="自定义任意颜色"
-              value={colorHex ?? '#2A60E0'}
-              onChange={(e) => onApply(e.target.value.toUpperCase(), customSymbol)}
-              className="opacity-0 absolute inset-0 w-full h-full cursor-pointer"
-            />
-          </label>
+          <Tooltip content="自定义任意颜色" side="top">
+            <label
+              className="charkle-pressable relative w-[22px] h-[22px] rounded-full overflow-hidden border border-[var(--border-strong)] cursor-pointer shrink-0"
+              style={{
+                background:
+                  'conic-gradient(from 0deg, #ff453a, #ff9f0a, #ffd60a, #30d158, #0a84ff, #bf5af2, #ff453a)',
+              }}
+            >
+              <input
+                type="color"
+                aria-label="自定义任意颜色"
+                value={colorHex ?? '#2A60E0'}
+                onChange={(e) => onApply(e.target.value.toUpperCase(), customSymbol)}
+                className="opacity-0 absolute inset-0 w-full h-full cursor-pointer"
+              />
+            </label>
+          </Tooltip>
         </div>
 
         <div className="h-px bg-[var(--win-stroke-divider)]" />

@@ -41,6 +41,20 @@
 		A10000120000000000000001 /* CharkleShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B20000020000000000000001 /* CharkleShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A20000010000000000000001 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000200000000000000001 /* ShareViewController.swift */; };
 		A20000020000000000000001 /* MobileLibraryContainer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000020000000000000001 /* MobileLibraryContainer.swift */; };
+		A10000250000000000000001 /* MobileAppStore+VideoPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000250000000000000001 /* MobileAppStore+VideoPlayback.swift */; };
+		A10000260000000000000001 /* MobileVideoPlaybackBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000260000000000000001 /* MobileVideoPlaybackBridge.swift */; };
+		A10000270000000000000001 /* MobileAudioSessionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000270000000000000001 /* MobileAudioSessionCoordinator.swift */; };
+		A10000280000000000000001 /* MobileAlphaBackdrop.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000280000000000000001 /* MobileAlphaBackdrop.swift */; };
+		A10000290000000000000001 /* MobileAppStore+InspectorLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000290000000000000001 /* MobileAppStore+InspectorLayout.swift */; };
+		A100002A0000000000000001 /* MobileVisualVersionCompareView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100002A0000000000000001 /* MobileVisualVersionCompareView.swift */; };
+		A100002B0000000000000001 /* MobileAppStore+VideoStudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100002B0000000000000001 /* MobileAppStore+VideoStudio.swift */; };
+		A100002C0000000000000001 /* MobileVideoPlatformLoginSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100002C0000000000000001 /* MobileVideoPlatformLoginSheet.swift */; };
+		A100002D0000000000000001 /* MobileVideoClipStudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100002D0000000000000001 /* MobileVideoClipStudioView.swift */; };
+		A100002E0000000000000001 /* MobileVideoDownloadSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100002E0000000000000001 /* MobileVideoDownloadSheet.swift */; };
+		A100002F0000000000000001 /* MobileAppStore+CustomOrder.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100002F0000000000000001 /* MobileAppStore+CustomOrder.swift */; };
+		A10000300000000000000001 /* MobileGalleryReorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000300000000000000001 /* MobileGalleryReorder.swift */; };
+		A10000310000000000000001 /* MobileAppStore+AITagging.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000310000000000000001 /* MobileAppStore+AITagging.swift */; };
+		A10000320000000000000001 /* MobileAITaggingSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000320000000000000001 /* MobileAITaggingSettingsView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -105,6 +119,20 @@
 		B10000220000000000000001 /* CharkleShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CharkleShareExtension.entitlements; sourceTree = "<group>"; };
 		B20000010000000000000001 /* CharkleMobile.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CharkleMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B20000020000000000000001 /* CharkleShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = CharkleShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		B10000250000000000000001 /* MobileAppStore+VideoPlayback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileAppStore+VideoPlayback.swift"; sourceTree = "<group>"; };
+		B10000260000000000000001 /* MobileVideoPlaybackBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileVideoPlaybackBridge.swift; sourceTree = "<group>"; };
+		B10000270000000000000001 /* MobileAudioSessionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileAudioSessionCoordinator.swift; sourceTree = "<group>"; };
+		B10000280000000000000001 /* MobileAlphaBackdrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileAlphaBackdrop.swift; sourceTree = "<group>"; };
+		B10000290000000000000001 /* MobileAppStore+InspectorLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileAppStore+InspectorLayout.swift"; sourceTree = "<group>"; };
+		B100002A0000000000000001 /* MobileVisualVersionCompareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileVisualVersionCompareView.swift; sourceTree = "<group>"; };
+		B100002B0000000000000001 /* MobileAppStore+VideoStudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileAppStore+VideoStudio.swift"; sourceTree = "<group>"; };
+		B100002C0000000000000001 /* MobileVideoPlatformLoginSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileVideoPlatformLoginSheet.swift; sourceTree = "<group>"; };
+		B100002D0000000000000001 /* MobileVideoClipStudioView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileVideoClipStudioView.swift; sourceTree = "<group>"; };
+		B100002E0000000000000001 /* MobileVideoDownloadSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileVideoDownloadSheet.swift; sourceTree = "<group>"; };
+		B100002F0000000000000001 /* MobileAppStore+CustomOrder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileAppStore+CustomOrder.swift"; sourceTree = "<group>"; };
+		B10000300000000000000001 /* MobileGalleryReorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileGalleryReorder.swift; sourceTree = "<group>"; };
+		B10000310000000000000001 /* MobileAppStore+AITagging.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileAppStore+AITagging.swift"; sourceTree = "<group>"; };
+		B10000320000000000000001 /* MobileAITaggingSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileAITaggingSettingsView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -162,6 +190,7 @@
 		G10000030000000000000001 /* DesignSystem */ = {
 			isa = PBXGroup;
 			children = (
+				B10000280000000000000001 /* MobileAlphaBackdrop.swift */,
 				B10000040000000000000001 /* MobileTheme.swift */,
 				B10000230000000000000001 /* MobileControls.swift */,
 				B10000240000000000000001 /* MobileTagAutocompleteField.swift */,
@@ -173,6 +202,12 @@
 		G10000040000000000000001 /* Stores */ = {
 			isa = PBXGroup;
 			children = (
+				B10000310000000000000001 /* MobileAppStore+AITagging.swift */,
+				B100002F0000000000000001 /* MobileAppStore+CustomOrder.swift */,
+				B100002B0000000000000001 /* MobileAppStore+VideoStudio.swift */,
+				B10000290000000000000001 /* MobileAppStore+InspectorLayout.swift */,
+				B10000270000000000000001 /* MobileAudioSessionCoordinator.swift */,
+				B10000250000000000000001 /* MobileAppStore+VideoPlayback.swift */,
 				B10000060000000000000001 /* MobileThumbnailCache.swift */,
 				B10000070000000000000001 /* MobileAppStore.swift */,
 			);
@@ -182,6 +217,13 @@
 		G10000050000000000000001 /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				B10000320000000000000001 /* MobileAITaggingSettingsView.swift */,
+				B10000300000000000000001 /* MobileGalleryReorder.swift */,
+				B100002E0000000000000001 /* MobileVideoDownloadSheet.swift */,
+				B100002D0000000000000001 /* MobileVideoClipStudioView.swift */,
+				B100002C0000000000000001 /* MobileVideoPlatformLoginSheet.swift */,
+				B100002A0000000000000001 /* MobileVisualVersionCompareView.swift */,
+				B10000260000000000000001 /* MobileVideoPlaybackBridge.swift */,
 				B10000080000000000000001 /* RootShellView.swift */,
 				B10000090000000000000001 /* SidebarNavigationView.swift */,
 				B100000A0000000000000001 /* MasonryGalleryView.swift */,
@@ -340,6 +382,20 @@
 				A10000050000000000000001 /* MobileEmptyStateView.swift in Sources */,
 				A10000060000000000000001 /* MobileThumbnailCache.swift in Sources */,
 				A10000070000000000000001 /* MobileAppStore.swift in Sources */,
+				A10000320000000000000001 /* MobileAITaggingSettingsView.swift in Sources */,
+				A10000310000000000000001 /* MobileAppStore+AITagging.swift in Sources */,
+				A10000300000000000000001 /* MobileGalleryReorder.swift in Sources */,
+				A100002F0000000000000001 /* MobileAppStore+CustomOrder.swift in Sources */,
+				A100002E0000000000000001 /* MobileVideoDownloadSheet.swift in Sources */,
+				A100002D0000000000000001 /* MobileVideoClipStudioView.swift in Sources */,
+				A100002C0000000000000001 /* MobileVideoPlatformLoginSheet.swift in Sources */,
+				A100002B0000000000000001 /* MobileAppStore+VideoStudio.swift in Sources */,
+				A100002A0000000000000001 /* MobileVisualVersionCompareView.swift in Sources */,
+				A10000290000000000000001 /* MobileAppStore+InspectorLayout.swift in Sources */,
+				A10000280000000000000001 /* MobileAlphaBackdrop.swift in Sources */,
+				A10000270000000000000001 /* MobileAudioSessionCoordinator.swift in Sources */,
+				A10000260000000000000001 /* MobileVideoPlaybackBridge.swift in Sources */,
+				A10000250000000000000001 /* MobileAppStore+VideoPlayback.swift in Sources */,
 				A10000080000000000000001 /* RootShellView.swift in Sources */,
 				A10000090000000000000001 /* SidebarNavigationView.swift in Sources */,
 				A100000A0000000000000001 /* MasonryGalleryView.swift in Sources */,
@@ -433,7 +489,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = CharkleMobile/CharkleMobile.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = CharkleMobile/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
@@ -441,7 +497,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.5.1;
+				MARKETING_VERSION = 1.6.0;
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-enable-upcoming-feature",
@@ -467,7 +523,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = CharkleMobile/CharkleMobile.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = CharkleMobile/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
@@ -475,7 +531,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.5.1;
+				MARKETING_VERSION = 1.6.0;
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-enable-upcoming-feature",
@@ -500,7 +556,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = CharkleShareExtension/CharkleShareExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = CharkleShareExtension/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
@@ -509,7 +565,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.5.1;
+				MARKETING_VERSION = 1.6.0;
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-enable-upcoming-feature",
@@ -535,7 +591,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = CharkleShareExtension/CharkleShareExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = CharkleShareExtension/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
@@ -544,7 +600,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.5.1;
+				MARKETING_VERSION = 1.6.0;
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-enable-upcoming-feature",

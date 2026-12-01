@@ -203,13 +203,12 @@ export const PaneResizeDivider: React.FC<PaneResizeDividerProps> = ({
         role="separator"
         tabIndex={0}
         aria-orientation="vertical"
-        aria-label={label}
+        aria-label={`${label}（双击重置为 ${defaultWidth}px）`}
         aria-valuemin={minWidth}
         aria-valuemax={maxWidth}
         aria-valuenow={Math.round(currentWidth)}
         data-testid={testId}
         data-dragging={dragging ? 'true' : 'false'}
-        title={`${label}（双击重置为 ${defaultWidth}px）`}
         onPointerEnter={() => setHovered(true)}
         onPointerLeave={() => setHovered(false)}
         onPointerDown={handlePointerDown}

@@ -297,7 +297,7 @@ describe('Round 7 — Moodboard Removal, Multi-Select Portal Isolation & Liquid 
       expect(container.contains(menu)).toBe(false);
       expect(document.body.contains(menu)).toBe(true);
 
-      const removeBtn = screen.getByRole('button', { name: '从情绪板移除' });
+      const removeBtn = screen.getByRole('menuitem', { name: '从情绪板移除' });
 
       // REAL mouseDown must NOT unmount the menu prematurely before click fires
       fireEvent.mouseDown(removeBtn, { button: 0, bubbles: true });
@@ -363,7 +363,7 @@ describe('Round 7 — Moodboard Removal, Multi-Select Portal Isolation & Liquid 
       expect(node2).not.toBeNull();
       fireEvent.contextMenu(node2!, { clientX: 340, clientY: 200 });
 
-      const removeBtn = await screen.findByRole('button', { name: '从情绪板移除 (2 项)' });
+      const removeBtn = await screen.findByRole('menuitem', { name: '从情绪板移除 (2 项)' });
       fireEvent.mouseDown(removeBtn, { button: 0, bubbles: true });
       expect(screen.getByTestId('moodboard-node-context-menu')).toBeInTheDocument();
       fireEvent.mouseUp(removeBtn, { button: 0, bubbles: true });
@@ -471,7 +471,7 @@ describe('Round 7 — Moodboard Removal, Multi-Select Portal Isolation & Liquid 
         expect(cardB).not.toBeNull();
         fireEvent.contextMenu(cardB!, { clientX: 240, clientY: 180 });
 
-        const trashBtn = await screen.findByRole('button', { name: '移至回收站 (3 项)' });
+        const trashBtn = await screen.findByRole('menuitem', { name: '移至回收站 (3 项)' });
 
         // REAL mouseDown inside portal must NOT clear selection or start a marquee on scrollRef
         fireEvent.mouseDown(trashBtn, { button: 0, bubbles: true });
@@ -534,7 +534,7 @@ describe('Round 7 — Moodboard Removal, Multi-Select Portal Isolation & Liquid 
       expect(cardB).not.toBeNull();
       fireEvent.contextMenu(cardB!, { clientX: 200, clientY: 160 });
 
-      const permDeleteMenuBtn = await screen.findByRole('button', {
+      const permDeleteMenuBtn = await screen.findByRole('menuitem', {
         name: /彻底删除.*\(3 项\)/,
       });
       realPointerClick(permDeleteMenuBtn);
@@ -626,7 +626,7 @@ describe('Round 7 — Moodboard Removal, Multi-Select Portal Isolation & Liquid 
       expect(thumbB).not.toBeNull();
 
       fireEvent.contextMenu(thumbB!, { clientX: 280, clientY: 500 });
-      const trashBtn = await screen.findByRole('button', { name: '移至回收站 (3 项)' });
+      const trashBtn = await screen.findByRole('menuitem', { name: '移至回收站 (3 项)' });
       realPointerClick(trashBtn);
 
       await waitFor(() => {
@@ -673,7 +673,7 @@ describe('Round 7 — Moodboard Removal, Multi-Select Portal Isolation & Liquid 
       });
 
       fireEvent.contextMenu(ringCard!, { clientX: 320, clientY: 260 });
-      const trashBtn = await screen.findByRole('button', { name: '移至回收站 (3 项)' });
+      const trashBtn = await screen.findByRole('menuitem', { name: '移至回收站 (3 项)' });
       realPointerClick(trashBtn);
 
       await waitFor(() => {
@@ -717,7 +717,7 @@ describe('Round 7 — Moodboard Removal, Multi-Select Portal Isolation & Liquid 
       });
 
       fireEvent.contextMenu(trashRingCard!, { clientX: 320, clientY: 260 });
-      const permMenuBtn = await screen.findByRole('button', {
+      const permMenuBtn = await screen.findByRole('menuitem', {
         name: /彻底删除.*\(3 项\)/,
       });
       realPointerClick(permMenuBtn);

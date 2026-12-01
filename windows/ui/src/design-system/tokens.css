@@ -521,8 +521,10 @@ textarea {
     box-shadow var(--win-duration-faster) var(--win-ease-out);
 }
 
-.win-input-elevation:hover:not(:focus-within):not(:focus) {
-  background-color: var(--win-control-fill-hover);
+@media (hover: hover) {
+  .win-input-elevation:hover:not(:focus-within):not(:focus) {
+    background-color: var(--win-control-fill-hover);
+  }
 }
 
 .win-input-elevation:focus-within,
@@ -543,9 +545,11 @@ textarea {
     border-color var(--win-duration-faster) var(--win-ease-out);
 }
 
-.win-workspace-search:hover:not(:focus-within) {
-  background-color: var(--win-workspace-search-hover);
-  border-color: var(--win-stroke-flyout);
+@media (hover: hover) {
+  .win-workspace-search:hover:not(:focus-within) {
+    background-color: var(--win-workspace-search-hover);
+    border-color: var(--win-stroke-flyout);
+  }
 }
 
 .win-workspace-search:focus-within {
@@ -809,8 +813,10 @@ textarea {
   height: 18px;
 }
 
-.win-switch:hover:not([data-disabled]):not([data-checked]) {
-  background-color: var(--win-subtle-hover);
+@media (hover: hover) {
+  .win-switch:hover:not([data-disabled]):not([data-checked]) {
+    background-color: var(--win-subtle-hover);
+  }
 }
 
 .win-switch[data-checked] {
@@ -818,9 +824,11 @@ textarea {
   border-color: var(--accent);
 }
 
-.win-switch[data-checked]:hover:not([data-disabled]) {
-  background-color: var(--accent-hover);
-  border-color: var(--accent-hover);
+@media (hover: hover) {
+  .win-switch[data-checked]:hover:not([data-disabled]) {
+    background-color: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
 }
 
 .win-switch[data-disabled] {
@@ -847,14 +855,16 @@ textarea {
   height: 10px;
 }
 
-.win-switch:hover:not([data-disabled]) .win-switch-thumb {
-  width: 14px;
-  height: 14px;
-}
+@media (hover: hover) {
+  .win-switch:hover:not([data-disabled]) .win-switch-thumb {
+    width: 14px;
+    height: 14px;
+  }
 
-.win-switch[data-size="sm"]:hover:not([data-disabled]) .win-switch-thumb {
-  width: 12px;
-  height: 12px;
+  .win-switch[data-size="sm"]:hover:not([data-disabled]) .win-switch-thumb {
+    width: 12px;
+    height: 12px;
+  }
 }
 
 .win-switch[data-checked] .win-switch-thumb {
@@ -866,12 +876,14 @@ textarea {
   transform: translateX(16px);
 }
 
-.win-switch[data-checked]:hover:not([data-disabled]) .win-switch-thumb {
-  transform: translateX(18px);
-}
+@media (hover: hover) {
+  .win-switch[data-checked]:hover:not([data-disabled]) .win-switch-thumb {
+    transform: translateX(18px);
+  }
 
-.win-switch[data-size="sm"][data-checked]:hover:not([data-disabled]) .win-switch-thumb {
-  transform: translateX(14px);
+  .win-switch[data-size="sm"][data-checked]:hover:not([data-disabled]) .win-switch-thumb {
+    transform: translateX(14px);
+  }
 }
 
 .win-switch:active:not([data-disabled]) .win-switch-thumb {
@@ -1050,23 +1062,95 @@ textarea {
   transition-duration: var(--win-duration-exit);
 }
 
+/* Tier 1 Label Tooltip: 140ms fade-in / 60ms fade-out pure opacity, 0ms instant neighbor swap */
 .win-tooltip-popup {
   opacity: 1;
-  transform: scale(1);
-  transform-origin: var(--transform-origin, bottom center);
-  transition:
-    opacity var(--win-duration-fast) var(--win-ease-out),
-    transform var(--win-duration-fast) var(--win-ease-out);
+  transform: none;
+  transition: opacity 140ms var(--win-ease-out);
 }
 
 .win-tooltip-popup[data-starting-style],
 .win-tooltip-popup[data-ending-style] {
   opacity: 0;
-  transform: scale(0.96);
 }
 
 .win-tooltip-popup[data-ending-style] {
-  transition-duration: 100ms;
+  transition-duration: 60ms;
+}
+
+/* Base UI stamps data-instant when switching between sibling triggers inside Provider's 400ms warm window */
+.win-tooltip-popup[data-instant] {
+  transition-duration: 0ms;
+}
+
+/* Tier 2 Hover Card: 200ms fade + 4px drop in / 120ms fade out + full-width invisible pointer bridge */
+.win-hovercard-popup {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 200ms var(--win-ease-out),
+    transform 200ms var(--win-ease-out);
+}
+
+.win-hovercard-popup[data-starting-style] {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
+.win-hovercard-popup[data-ending-style] {
+  opacity: 0;
+  transform: translateY(-2px);
+  transition-duration: 120ms;
+}
+
+.win-hovercard-popup::before {
+  content: "";
+  position: absolute;
+  pointer-events: auto;
+}
+
+.win-hovercard-popup[data-side="bottom"]::before {
+  left: 0;
+  right: 0;
+  top: calc(-1 * var(--win-hovercard-offset, 8px));
+  height: var(--win-hovercard-offset, 8px);
+}
+
+.win-hovercard-popup[data-side="top"]::before {
+  left: 0;
+  right: 0;
+  bottom: calc(-1 * var(--win-hovercard-offset, 8px));
+  height: var(--win-hovercard-offset, 8px);
+}
+
+.win-hovercard-popup[data-side="right"]::before {
+  top: 0;
+  bottom: 0;
+  left: calc(-1 * var(--win-hovercard-offset, 8px));
+  width: var(--win-hovercard-offset, 8px);
+}
+
+.win-hovercard-popup[data-side="left"]::before {
+  top: 0;
+  bottom: 0;
+  right: calc(-1 * var(--win-hovercard-offset, 8px));
+  width: var(--win-hovercard-offset, 8px);
+}
+
+/* Cascading Submenu invisible hover corridor bridge across sideOffset gap */
+.win-submenu-popup::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -6px;
+  width: 6px;
+  pointer-events: auto;
+}
+
+.win-submenu-popup[data-side="left"]::before {
+  left: auto;
+  right: -6px;
 }
 
 /* Base UI Collapsible Panel height + opacity reveal */
@@ -1646,6 +1730,9 @@ textarea {
   .win-tooltip-popup,
   .win-tooltip-popup[data-starting-style],
   .win-tooltip-popup[data-ending-style],
+  .win-hovercard-popup,
+  .win-hovercard-popup[data-starting-style],
+  .win-hovercard-popup[data-ending-style],
   .charkle-quicklook-stage,
   .charkle-quicklook-stage[data-closing="true"],
   .charkle-reveal-top,
@@ -1801,6 +1888,9 @@ textarea {
 :root[data-animations="disabled"] .win-tooltip-popup,
 :root[data-animations="disabled"] .win-tooltip-popup[data-starting-style],
 :root[data-animations="disabled"] .win-tooltip-popup[data-ending-style],
+:root[data-animations="disabled"] .win-hovercard-popup,
+:root[data-animations="disabled"] .win-hovercard-popup[data-starting-style],
+:root[data-animations="disabled"] .win-hovercard-popup[data-ending-style],
 :root[data-animations="disabled"] .charkle-quicklook-stage,
 :root[data-animations="disabled"] .charkle-quicklook-stage[data-closing="true"],
 :root[data-animations="disabled"] .charkle-reveal-top,
@@ -1903,10 +1993,12 @@ textarea {
   background-clip: padding-box;
 }
 
-.charkle-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(128, 132, 142, 0.45);
-  border: 2px solid transparent;
-  background-clip: padding-box;
+@media (hover: hover) {
+  .charkle-scroll::-webkit-scrollbar-thumb:hover {
+    background: rgba(128, 132, 142, 0.45);
+    border: 2px solid transparent;
+    background-clip: padding-box;
+  }
 }
 
 /* =========================================================================

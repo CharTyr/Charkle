@@ -7,7 +7,7 @@ import {
   LockClosed12Regular,
 } from '@fluentui/react-icons';
 import { isTauriRuntime } from '../../api/transport';
-import { Button, CustomSelect, type SelectOption } from '../../design-system';
+import { Button, CustomSelect, Tooltip, type SelectOption } from '../../design-system';
 import { useLibraryStore } from '../../stores/libraryStore';
 import { usePinterestStore } from '../../stores/pinterestStore';
 import {
@@ -258,10 +258,11 @@ export const PinterestBoardImportModal: React.FC = () => {
                           {board.name}
                         </span>
                         {board.isSecret && (
-                          <LockClosed12Regular
-                            className="w-3 h-3 text-[var(--text-tertiary)] shrink-0"
-                            title="私密画板"
-                          />
+                          <Tooltip content="私密画板" side="top">
+                            <span aria-label="私密画板" className="inline-flex shrink-0">
+                              <LockClosed12Regular className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
+                            </span>
+                          </Tooltip>
                         )}
                       </div>
                       <div className="text-[11.5px] text-[var(--text-tertiary)] charkle-tabular">

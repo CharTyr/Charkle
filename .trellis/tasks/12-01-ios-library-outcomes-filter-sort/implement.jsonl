@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/frontend/index.md", "reason": "SwiftUI/UIKit conventions shared by macOS and iOS views"}
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "Observable store ownership; views react to store results"}
+{"file": ".trellis/spec/frontend/component-guidelines.md", "reason": "Design-system primitives, typography and copy hygiene"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "/.charkle/ wire contract must not change; shared Core semantics"}
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "Filter/sort SQL semantics mirrored in memory"}
+{"file": ".trellis/tasks/12-01-ios-library-outcomes-filter-sort/research/ios-library-outcomes-filter-sort.md", "reason": "Task research: current iOS state, macOS reference, insertion points"}

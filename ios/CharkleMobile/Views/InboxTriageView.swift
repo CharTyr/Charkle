@@ -21,6 +21,8 @@ struct InboxTriageView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var mode: Mode = .triage
     @State private var currentIndex: Int = 0
+    /// Set while a filing write is in flight so repeated taps or swipes cannot file the same asset twice.
+    @State private var isFilingAsset = false
     @State private var previewImage: UIImage?
     @State private var suggestion: FolderSuggestion?
     @State private var stackCandidate: VersionStackCandidate?
@@ -74,7 +76,8 @@ struct InboxTriageView: View {
                     if mode == .grid {
                         MasonryGalleryView(
                             store: store,
-                            assetsOverride: store.inboxAssets,
+                            // Grid follows the current filters and sort; triage keeps the full inbox.
+                            assetsOverride: store.filteredInboxAssets,
                             isCompact: horizontalSizeClass != .regular,
                             showPhotosFloatingHeader: false,
                             zoomNamespace: zoomNamespace,
@@ -250,14 +253,14 @@ struct InboxTriageView: View {
                 // Version Stack candidate 1-tap join CTA (for WeChat / Share Extension files landing in Inbox)
                 if let stackCandidate {
                     Button {
-                        MobileHaptics.success()
                         let targetAssetOrGroup = stackCandidate.existingStackExists
                             ? stackCandidate.targetGroupID
                             : stackCandidate.targetAssetID
                         let editor = stackCandidate.suggestedEditorName
                         let itemID = asset.id
                         Task {
-                            await store.joinVersionStack(
+                            // Success feedback and index changes only after the join really happened.
+                            let joined = await store.joinVersionStack(
                                 assetID: itemID,
                                 targetAssetOrGroupID: targetAssetOrGroup,
                                 editorName: editor,
@@ -265,7 +268,9 @@ struct InboxTriageView: View {
                                 pinAsPrimary: false,
                                 adoptTargetFolder: true
                             )
-                            currentIndex = min(currentIndex, max(0, store.inboxAssets.count - 1))
+                            if joined {
+                                currentIndex = min(currentIndex, max(0, store.inboxAssets.count - 1))
+                            }
                         }
                     } label: {
                         HStack(spacing: 10) {
@@ -330,6 +335,7 @@ struct InboxTriageView: View {
                         )
                     }
                     .buttonStyle(MobileTactileButtonStyle())
+                    .disabled(isFilingAsset)
                 }
 
                 // 1-tap root folders + hierarchical picker for nested subfolders
@@ -389,6 +395,7 @@ struct InboxTriageView: View {
                                     )
                                 }
                                 .buttonStyle(MobileTactileButtonStyle())
+                                .disabled(isFilingAsset)
                             }
                         }
                     }
@@ -415,9 +422,8 @@ struct InboxTriageView: View {
                 HStack(spacing: 12) {
                     Button(role: .destructive) {
                         let targetID = asset.id
-                        MobileHaptics.light()
                         Task {
-                            await store.patchAssets(
+                            let outcome = await store.patchAssets(
                                 AssetBatchPatch(assetIDs: [targetID], isTrashed: true),
                                 successToast: "已移入回收站",
                                 actionTitle: "撤销",
@@ -430,7 +436,9 @@ struct InboxTriageView: View {
                                     }
                                 }
                             )
-                            currentIndex = min(currentIndex, max(0, store.inboxAssets.count - 1))
+                            if outcome != nil {
+                                currentIndex = min(currentIndex, max(0, store.inboxAssets.count - 1))
+                            }
                         }
                     } label: {
                         Label("移至回收站", systemImage: "trash")
@@ -463,10 +471,12 @@ struct InboxTriageView: View {
     }
 
     private func fileAsset(_ asset: AssetRecord, to folderID: UUID, folderName: String) {
-        MobileHaptics.success()
+        guard !isFilingAsset else { return }
+        isFilingAsset = true
         let targetID = asset.id
         Task {
-            await store.patchAssets(
+            defer { isFilingAsset = false }
+            let outcome = await store.patchAssets(
                 AssetBatchPatch(assetIDs: [targetID], folderAssignment: .folder(folderID)),
                 successToast: "已归档到「\(folderName)」",
                 actionTitle: "撤销",
@@ -479,7 +489,9 @@ struct InboxTriageView: View {
                     }
                 }
             )
-            currentIndex = min(currentIndex, max(0, store.inboxAssets.count - 1))
+            if outcome != nil {
+                currentIndex = min(currentIndex, max(0, store.inboxAssets.count - 1))
+            }
         }
     }
 

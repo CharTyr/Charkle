@@ -1,20 +1,21 @@
-import React from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { Tooltip as BaseTooltip } from '@base-ui/react/tooltip';
+import { HOVER_TIMINGS } from './hoverIntent';
 
 export interface TooltipProviderProps {
-  /** Initial hover delay in ms (Win11 default: 500ms). */
+  /** Initial hover delay in ms (Win11 / macOS standard: 500ms). */
   delay?: number;
-  /** Delay before closing after pointer leaves in ms. */
+  /** Delay before closing after pointer leaves in ms (0ms immediate). */
   closeDelay?: number;
-  /** Window in ms during which adjacent tooltips open instantaneously (0ms). */
+  /** Window in ms during which adjacent tooltips open instantaneously (400ms). */
   timeout?: number;
   children: React.ReactNode;
 }
 
 export const TooltipProvider: React.FC<TooltipProviderProps> = ({
-  delay = 500,
-  closeDelay = 0,
-  timeout = 400,
+  delay = HOVER_TIMINGS.tooltipOpenMs,
+  closeDelay = HOVER_TIMINGS.tooltipCloseMs,
+  timeout = HOVER_TIMINGS.tooltipWarmWindowMs,
   children,
 }) => (
   <BaseTooltip.Provider delay={delay} closeDelay={closeDelay} timeout={timeout}>
@@ -35,10 +36,11 @@ export interface TooltipProps {
 }
 
 /**
- * Fluent 2 Desktop Tooltip built on `@base-ui/react/tooltip`:
- * - 4px control radius, elevated opaque surface, 1px flyout border
- * - Optional keyboard shortcut badge
- * - Grouped instant switching via `TooltipProvider`
+ * Tier-1 Fluent 2 Desktop Label Tooltip built on `@base-ui/react/tooltip`:
+ * - Single timer authority via `TooltipProvider` (`500ms` open / `0ms` close / `400ms` warm swap)
+ * - Press hides immediately and suppresses re-opening until pointer leaves
+ * - Guards coarse touch inputs so taps never leave sticky tooltips
+ * - Pure opacity 140ms fade-in / 60ms fade-out / 0ms instant neighbor switch (`[data-instant]`)
  */
 export const Tooltip: React.FC<TooltipProps> = ({
   content,
@@ -51,13 +53,69 @@ export const Tooltip: React.FC<TooltipProps> = ({
   className = '',
   children,
 }) => {
+  const [open, setOpen] = useState(false);
+  const suppressedUntilLeaveRef = useRef(false);
+  const lastPointerTypeRef = useRef<string>('mouse');
+
+  const handleOpenChange = useCallback(
+    (next: boolean, details?: { reason?: string }) => {
+      if (!next) {
+        if (details?.reason === 'trigger-press') {
+          suppressedUntilLeaveRef.current = true;
+        }
+        setOpen(false);
+        return;
+      }
+      if (disabled) return;
+      if (details?.reason === 'trigger-hover') {
+        if (lastPointerTypeRef.current === 'touch') return;
+        if (suppressedUntilLeaveRef.current) return;
+      }
+      setOpen(true);
+    },
+    [disabled],
+  );
+
   if (disabled || content === null || content === undefined || content === '') {
     return children;
   }
 
+  type TriggerElementProps = {
+    onPointerEnter?: React.PointerEventHandler<HTMLElement>;
+    onPointerDown?: React.PointerEventHandler<HTMLElement>;
+    onPointerLeave?: React.PointerEventHandler<HTMLElement>;
+    onBlur?: React.FocusEventHandler<HTMLElement>;
+  };
+
+  const childProps = (children.props ?? {}) as TriggerElementProps;
+  const triggerElement = React.cloneElement(children as React.ReactElement<TriggerElementProps>, {
+    onPointerEnter: (e: React.PointerEvent<HTMLElement>) => {
+      lastPointerTypeRef.current = e.pointerType || 'mouse';
+      childProps.onPointerEnter?.(e);
+    },
+    onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
+      lastPointerTypeRef.current = e.pointerType || 'mouse';
+      suppressedUntilLeaveRef.current = true;
+      setOpen(false);
+      childProps.onPointerDown?.(e);
+    },
+    onPointerLeave: (e: React.PointerEvent<HTMLElement>) => {
+      suppressedUntilLeaveRef.current = false;
+      childProps.onPointerLeave?.(e);
+    },
+    onBlur: (e: React.FocusEvent<HTMLElement>) => {
+      suppressedUntilLeaveRef.current = false;
+      childProps.onBlur?.(e);
+    },
+  });
+
   return (
-    <BaseTooltip.Root>
-      <BaseTooltip.Trigger delay={delay} render={children} />
+    <BaseTooltip.Root
+      open={open}
+      onOpenChange={handleOpenChange}
+      disableHoverablePopup
+    >
+      <BaseTooltip.Trigger delay={delay} render={triggerElement} />
       <BaseTooltip.Portal>
         <BaseTooltip.Positioner
           side={side}

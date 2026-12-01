@@ -1,0 +1,3 @@
+{"file": "docs/RELEASE_AND_COLLABORATION.md", "reason": "Version locations and non-destructive shared release protocol"}
+{"file": ".agents/skills/charkle-macos-ship/SKILL.md", "reason": "Verification, purity audit and release runbook"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "Cross-child shared Core constraints"}

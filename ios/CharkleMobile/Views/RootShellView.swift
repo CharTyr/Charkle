@@ -99,17 +99,26 @@ struct RootShellView: View {
                     .padding(.horizontal, MobileTheme.Space.md)
                     .padding(
                         .bottom,
-                        (horizontalSizeClass == .regular ? 24 : (showsCompactBottomBar ? 82 : 24))
+                        floatingBaseBottomPadding
                             + (store.toast != nil ? 58 : 0)
+                            + (store.isEnrichingTags ? 50 : 0)
                     )
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .zIndex(95)
             }
 
-            if let toast = store.toast {
-                toastBanner(toast)
+            if store.isEnrichingTags {
+                ShellRetagProgressCapsule(store: store)
                     .padding(.horizontal, MobileTheme.Space.lg)
-                    .padding(.bottom, horizontalSizeClass == .regular ? 24 : (showsCompactBottomBar ? 82 : 24))
+                    .padding(.bottom, floatingBaseBottomPadding + (store.toast != nil ? 58 : 0))
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(97)
+            }
+
+            if let toast = store.toast {
+                ShellToastBanner(store: store, toast: toast)
+                    .padding(.horizontal, MobileTheme.Space.lg)
+                    .padding(.bottom, floatingBaseBottomPadding)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .zIndex(100)
             }
@@ -118,6 +127,15 @@ struct RootShellView: View {
             MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion),
             value: store.pendingStackPrompts.first?.id
         )
+        .animation(
+            MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion),
+            value: store.isEnrichingTags
+        )
+        .onChange(of: store.requestedSettingsRoute) { _, route in
+            guard let route else { return }
+            store.requestedSettingsRoute = nil
+            openSettings(at: route)
+        }
         .sheet(isPresented: $isCapturePresented) {
             CaptureSheetView(store: store)
                 .presentationDetents([.medium, .large])
@@ -637,15 +655,48 @@ struct RootShellView: View {
     // MARK: - Navigation & Search Scope Routing
 
     private func openIPadSettings(jumpToSync: Bool) {
-        settingsSheetPath = jumpToSync ? [.sync] : []
+        openIPadSettings(path: jumpToSync ? [.sync] : [])
+    }
+
+    private func openIPadSettings(path: [MobileSettingsRoute]) {
+        settingsSheetPath = path
         isSettingsSheetPresented = true
     }
 
     private func openCompactSettings(jumpToSync: Bool) {
+        openCompactSettings(path: jumpToSync ? [.sync] : [])
+    }
+
+    private func openCompactSettings(path: [MobileSettingsRoute]) {
         visitedCompactTabs.insert(.settings)
         isBottomSearchExpanded = false
-        settingsPath = jumpToSync ? [.sync] : []
+        settingsPath = path
         compactTab = .settings
+    }
+
+    /// Deep link from a toast action (e.g. 「去设置」 when AI tagging is not configured): closes the preview
+    /// first so the settings page is not hidden behind the full-screen cover.
+    private func openSettings(at route: MobileSettingsRoute) {
+        let open = {
+            if horizontalSizeClass == .regular {
+                openIPadSettings(path: [route])
+            } else {
+                openCompactSettings(path: [route])
+            }
+        }
+        guard detailPresentation != nil else {
+            open()
+            return
+        }
+        detailPresentation = nil
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(450))
+            open()
+        }
+    }
+
+    private var floatingBaseBottomPadding: CGFloat {
+        horizontalSizeClass == .regular ? 24 : (showsCompactBottomBar ? 82 : 24)
     }
 
     private func applySearchScopeMode(_ mode: MobileSearchScopeMode) {
@@ -753,8 +804,7 @@ struct RootShellView: View {
         diffComparePair: (baseID: UUID, targetID: UUID)? = nil
     ) {
         Task { await store.engine.markAssetOpened(id: asset.id) }
-        let hasRichWebPreview = asset.hasExtractableLinkMedia || (asset.richMetadata?.webPage?.hasRichSummary == true)
-        if !openInspector, documentMode == .read, asset.isExternalWebLink, !hasRichWebPreview, let url = asset.externalWebURL {
+        if !openInspector, documentMode == .read, asset.mobileOpensExternallyOnTap, let url = asset.externalWebURL {
             UIApplication.shared.open(url)
             return
         }
@@ -794,10 +844,19 @@ struct RootShellView: View {
             diffComparePair: (baseID: baseID, targetID: targetID)
         )
     }
+}
 
-    // MARK: - Toast Overlay
+// MARK: - Shared Feedback Overlays
 
-    private func toastBanner(_ toast: MobileToast) -> some View {
+/// The store's toast. Rendered by the shell and again inside the full-screen preview, which would otherwise
+/// cover it (and its action, e.g.「撤销」or「去设置」).
+private struct ShellToastBanner: View {
+    @Bindable var store: MobileAppStore
+    let toast: MobileToast
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
         let iconName: String
         let iconColor: Color
         switch toast.tone {
@@ -840,6 +899,63 @@ struct RootShellView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .charkleFloatingCapsule(interactive: toast.actionTitle != nil)
+    }
+}
+
+/// Batch AI tagging progress with「停止」, visible from every page and inside the full-screen preview.
+private struct ShellRetagProgressCapsule: View {
+    @Bindable var store: MobileAppStore
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HStack(spacing: MobileTheme.Space.sm) {
+            ProgressView()
+                .controlSize(.small)
+            Text("\(store.enrichEngineLabel) \(store.enrichCompletedCount)/\(store.enrichTotalCount)")
+                .font(.system(size: 13.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Button("停止") {
+                MobileHaptics.light()
+                store.cancelRetagging()
+            }
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(MobileTheme.destructive(for: colorScheme))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(MobileTheme.destructive(for: colorScheme).opacity(0.12), in: Capsule())
+            .buttonStyle(.plain)
+            .accessibilityLabel("停止 AI 打标")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .charkleFloatingCapsule(interactive: true)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Toast and AI progress for the full-screen preview, below its top bar so the bottom controls stay free.
+private struct DetailFeedbackOverlay: View {
+    @Bindable var store: MobileAppStore
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(spacing: MobileTheme.Space.sm) {
+            if let toast = store.toast {
+                ShellToastBanner(store: store, toast: toast)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            if store.isEnrichingTags {
+                ShellRetagProgressCapsule(store: store)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .padding(.horizontal, MobileTheme.Space.lg)
+        .padding(.top, 60)
+        .animation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion), value: store.toast?.id)
+        .animation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion), value: store.isEnrichingTags)
     }
 }
 
@@ -922,6 +1038,9 @@ private struct DetailCoverTransitionHost: View {
                 in: zoomNamespace
             )
         )
+        .overlay(alignment: .top) {
+            DetailFeedbackOverlay(store: store)
+        }
     }
 }
 
