@@ -64,9 +64,15 @@ final class MobileVideoPlaybackBridge {
         }
     }
 
+    /// Drops a seek queued for a player that never registered (called when the detail page changes).
+    func cancelPendingCommands() {
+        pendingSeek = nil
+    }
+
     func unregister(ownerID: UUID) {
         guard self.ownerID == ownerID else { return }
         detachPlayerObserver()
+        pendingSeek = nil
         self.ownerID = nil
         handler = nil
         currentTimeSeconds = 0
@@ -87,9 +93,12 @@ final class MobileVideoPlaybackBridge {
             return
         }
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        let playerID = ObjectIdentifier(player)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor [weak self] in
-                guard let self, let player = self.observedPlayer else { return }
+                // Apply only to the player that asked: paging away mid-seek must not start the next video.
+                guard finished, let self, let player = self.observedPlayer,
+                      ObjectIdentifier(player) == playerID else { return }
                 self.currentTimeSeconds = clamped
                 if let autoPlay {
                     if autoPlay {

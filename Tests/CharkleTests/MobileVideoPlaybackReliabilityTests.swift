@@ -166,7 +166,11 @@ struct MobileVideoPlaybackReliabilityTests {
         let detail = try readSource("ios/CharkleMobile/Views/AssetDetailView.swift")
         #expect(detail.contains("private func swapPlaybackLease(for assetID: UUID) async"))
         #expect(detail.contains("await store.beginPlaybackLease(for: assetID)"))
-        #expect(detail.contains("guard !Task.isCancelled, currentAssetID == assetID, playbackLeaseToken == nil else {"))
+        #expect(detail.contains("generation == playbackLeaseGeneration,"))
+        #expect(detail.contains("isDetailOnScreen,"))
+        // Closing the detail invalidates in-flight requests so a late lease is returned, not kept.
+        let exit = slice(detail, from: "private func endPlaybackLeaseOnExit()", to: "private func releaseCurrentVideoFromDetail()")
+        #expect(exit.contains("playbackLeaseGeneration += 1"))
         #expect(detail.contains("endPlaybackLeaseOnExit()"))
         #expect(detail.contains("[.video, .audio, .webBookmark].contains(target.mediaKind)"))
 
@@ -180,6 +184,7 @@ struct MobileVideoPlaybackReliabilityTests {
         #expect(detail.contains("func playerViewControllerWillStartPictureInPicture"))
         #expect(detail.contains("func playerViewControllerDidStopPictureInPicture"))
         #expect(detail.contains("MobilePictureInPictureKeeper"))
+        #expect(detail.contains("failedToStartPictureInPictureWithError"))
     }
 
     @Test("Players recover in place like macOS, default to paused and only claim audio while playing")
@@ -210,6 +215,12 @@ struct MobileVideoPlaybackReliabilityTests {
         #expect(audio.contains("func playerDidStartPlaying(ownerID: UUID)"))
         #expect(audio.contains(".notifyOthersOnDeactivation"))
         #expect(audio.contains(".oldDeviceUnavailable"))
+        #expect(audio.contains("func webPlayerDidMount(ownerID: UUID)"))
+        #expect(detail.contains("ObjectIdentifier(current) == playerID"))
+        #expect(detail.contains("guard handledFailureItemID != itemID else { return }"))
+        #expect(detail.contains("guard activeDirectStream?.url == failedURL else { return }"))
+        #expect(bridge.contains("guard finished, let self, let player = self.observedPlayer"))
+        #expect(bridge.contains("func cancelPendingCommands()"))
         #expect(!infoPlist.contains("UIBackgroundModes"))
 
         for api in ["func seek(to seconds: Double, autoPlay: Bool? = nil)", "func togglePlayPause()",

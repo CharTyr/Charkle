@@ -114,6 +114,10 @@ struct AssetDetailView: View {
     /// The page's playback lease: swapped on every page change, released when the detail closes.
     @State private var playbackLeaseToken: UUID?
     @State private var playbackLeaseAssetID: UUID?
+    /// Bumped on every lease request and when the detail closes; a lease that returns for an older
+    /// generation (or after the detail closed) is handed straight back.
+    @State private var playbackLeaseGeneration = 0
+    @State private var isDetailOnScreen = false
     /// Set while this page releases its own local video so the stage unmounts the player first.
     @State private var releasingPlaybackAssetID: UUID?
     /// Session-only manual preview mode; kept across pages only while the format rule agrees.
@@ -442,6 +446,7 @@ struct AssetDetailView: View {
                 documentStageMode = .read
             }
             preferLongStripFitWidth = true
+            playbackBridge.cancelPendingCommands()
             // A manual cinema / standard choice carries over only while the next format's rule agrees.
             if let baseline = quickLookOverrideBaseline, ruleQuickLookMode != baseline {
                 quickLookModeOverride = nil
@@ -452,12 +457,14 @@ struct AssetDetailView: View {
         }
         .onAppear {
             prefetchAdjacentPreviews(around: currentAssetID)
+            isDetailOnScreen = true
             if playbackLeaseToken == nil {
                 let id = currentAssetID
                 Task { await swapPlaybackLease(for: id) }
             }
         }
         .onDisappear {
+            isDetailOnScreen = false
             endPlaybackLeaseOnExit()
         }
         .task(id: currentAssetID) {
@@ -829,15 +836,22 @@ struct AssetDetailView: View {
     /// bookmarks, before any cloud pull). A lease that comes back after the user already paged away is
     /// returned immediately so fast swiping never leaks one.
     private func swapPlaybackLease(for assetID: UUID) async {
+        playbackLeaseGeneration += 1
+        let generation = playbackLeaseGeneration
         if let old = playbackLeaseToken {
             playbackLeaseToken = nil
             playbackLeaseAssetID = nil
             await store.endPlaybackLease(old)
         }
+        guard isDetailOnScreen else { return }
         let target = store.liveAsset(id: assetID) ?? (assetID == currentAssetID ? currentAsset : nil)
         guard let target, [.video, .audio, .webBookmark].contains(target.mediaKind) else { return }
         let token = await store.beginPlaybackLease(for: assetID)
-        guard !Task.isCancelled, currentAssetID == assetID, playbackLeaseToken == nil else {
+        guard !Task.isCancelled,
+              isDetailOnScreen,
+              generation == playbackLeaseGeneration,
+              currentAssetID == assetID,
+              playbackLeaseToken == nil else {
             await store.endPlaybackLease(token)
             return
         }
@@ -846,6 +860,8 @@ struct AssetDetailView: View {
     }
 
     private func endPlaybackLeaseOnExit() {
+        // Invalidate any request still in flight so a late lease is returned, not kept.
+        playbackLeaseGeneration += 1
         guard let token = playbackLeaseToken else { return }
         playbackLeaseToken = nil
         playbackLeaseAssetID = nil
@@ -869,7 +885,7 @@ struct AssetDetailView: View {
             }
             await store.releaseBookmarkLocalVideos(assetIDs: [id], forcePinned: true)
             releasingPlaybackAssetID = nil
-            if currentAssetID == id, playbackLeaseToken == nil {
+            if isDetailOnScreen, currentAssetID == id, playbackLeaseToken == nil {
                 await swapPlaybackLease(for: id)
             }
         }
@@ -1632,7 +1648,12 @@ private struct AssetStageContentView: View {
                 webPageStage(web, coverImage: displayImage)
             } else if asset.hasPlayableBoundVideo {
                 // A plain link bookmark with a bound video (often downloaded on another device).
-                localVideoSurface(coverImage: displayImage, embedded: false, onPlayOnline: nil)
+                localVideoSurface(
+                    coverImage: displayImage,
+                    embedded: false,
+                    onPlayOnline: asset.externalWebURL.map { url in { UIApplication.shared.open(url) } },
+                    onlineActionTitle: "在原站打开"
+                )
                     .padding(isCinema ? 0 : 12)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let repo = asset.richMetadata?.githubRepo {
@@ -1725,7 +1746,12 @@ private struct AssetStageContentView: View {
     }
 
     @ViewBuilder
-    private func localVideoSurface(coverImage: UIImage?, embedded: Bool, onPlayOnline: (() -> Void)?) -> some View {
+    private func localVideoSurface(
+        coverImage: UIImage?,
+        embedded: Bool,
+        onPlayOnline: (() -> Void)?,
+        onlineActionTitle: String = "改用在线播放"
+    ) -> some View {
         switch localVideoState {
         case .ready(let url) where isActivePage && !isPlaybackSuspended:
             MobileLocalVideoStageView(
@@ -1737,6 +1763,7 @@ private struct AssetStageContentView: View {
                 leaseProvider: MobilePlaybackLeaseProvider(store: store, assetID: asset.id),
                 embedsCoverButton: embedded,
                 onPlayOnline: onPlayOnline,
+                onlineActionTitle: onlineActionTitle,
                 onSetCoverFrame: { jpegData, ts in
                     _ = await store.updateAssetCoverImage(
                         assetID: asset.id,
@@ -1757,7 +1784,7 @@ private struct AssetStageContentView: View {
                         title: "原视频拉取失败",
                         message: message,
                         onPrimary: { localResolveAttempt += 1 },
-                        secondaryTitle: onPlayOnline == nil ? nil : "改用在线播放",
+                        secondaryTitle: onPlayOnline == nil ? nil : onlineActionTitle,
                         onSecondary: onPlayOnline
                     )
                     .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
@@ -2741,6 +2768,7 @@ struct MobileLocalVideoStageView: View {
     /// Embedded in a post / web card: the cover button floats over the player instead of below it.
     var embedsCoverButton: Bool = false
     var onPlayOnline: (() -> Void)? = nil
+    var onlineActionTitle: String = "改用在线播放"
     let onSetCoverFrame: @MainActor (Data, Double?) async -> Void
     var onCaptureFailed: (() -> Void)? = nil
 
@@ -2768,7 +2796,7 @@ struct MobileLocalVideoStageView: View {
                             self.failureMessage = nil
                             manualRetryToken += 1
                         },
-                        secondaryTitle: onPlayOnline == nil ? nil : "改用在线播放",
+                        secondaryTitle: onPlayOnline == nil ? nil : onlineActionTitle,
                         onSecondary: onPlayOnline
                     )
                 }
@@ -2871,7 +2899,7 @@ struct MobileStreamingVideoPlayerView: View {
                     bridge: bridge,
                     automaticRetryLimit: 1,
                     retriesOnlyAfterReady: true,
-                    onUnrecoverableFailure: { _ in handleDirectStreamFailure() }
+                    onUnrecoverableFailure: { _ in handleDirectStreamFailure(failedURL: stream.url) }
                 )
                 .id(stream.url)
             } else if let embed = plan?.embedPlayer, showsEmbedPlayer {
@@ -3032,7 +3060,9 @@ struct MobileStreamingVideoPlayerView: View {
         }
     }
 
-    private func handleDirectStreamFailure() {
+    private func handleDirectStreamFailure(failedURL: URL) {
+        // Ignore a late report from a candidate that is no longer the one on screen.
+        guard activeDirectStream?.url == failedURL else { return }
         let count = plan?.directStreams.count ?? 0
         if directStreamIndex + 1 < count {
             directStreamIndex += 1
@@ -3104,6 +3134,9 @@ struct MobileVideoPlayerController: UIViewControllerRepresentable {
         private var isShowingFailure = false
         private var itemHasBeenReady = false
         private var needsRecoveryOnActivate = false
+        /// The item whose failure was already handled (retry scheduled or reported); `.failed` status and
+        /// `failedToPlayToEndTime` can both fire for one item and must count once.
+        private var handledFailureItemID: ObjectIdentifier?
         private(set) var isPictureInPictureActive = false
         private var isDetachedForPictureInPicture = false
         private var pipLeaseToken: UUID?
@@ -3199,7 +3232,7 @@ struct MobileVideoPlayerController: UIViewControllerRepresentable {
                 MainActor.assumeIsolated {
                     guard let self, let current = self.controller?.player?.currentItem,
                           ObjectIdentifier(current) == itemID else { return }
-                    self.handleFailure(message: message, retryable: retryable)
+                    self.handleFailure(message: message, retryable: retryable, itemID: itemID)
                 }
             }
 
@@ -3227,10 +3260,14 @@ struct MobileVideoPlayerController: UIViewControllerRepresentable {
         /// Tracks real play / pause transitions: drives the audio session and remembers the user's intent,
         /// ignoring the implicit rate drop AVFoundation applies when the item itself fails.
         private func installPlayIntentObserver(on player: AVPlayer) {
+            let playerID = ObjectIdentifier(player)
             playIntentObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observedPlayer, _ in
                 let status = observedPlayer.timeControlStatus
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    // A callback queued before teardown / a source change must not re-claim audio.
+                    guard let self, let current = self.controller?.player,
+                          ObjectIdentifier(current) == playerID,
+                          current.timeControlStatus == status else { return }
                     let audio = MobileAudioSessionCoordinator.shared
                     if status == .playing {
                         audio.playerDidStartPlaying(ownerID: self.ownerID)
@@ -3250,7 +3287,11 @@ struct MobileVideoPlayerController: UIViewControllerRepresentable {
             switch status {
             case .failed:
                 let error = player.currentItem?.error as NSError?
-                handleFailure(message: error?.localizedDescription, retryable: VideoPlaybackRecovery.isRetryable(error))
+                handleFailure(
+                    message: error?.localizedDescription,
+                    retryable: VideoPlaybackRecovery.isRetryable(error),
+                    itemID: player.currentItem.map(ObjectIdentifier.init)
+                )
             case .readyToPlay:
                 itemHasBeenReady = true
                 if isShowingFailure {
@@ -3274,8 +3315,12 @@ struct MobileVideoPlayerController: UIViewControllerRepresentable {
             }
         }
 
-        private func handleFailure(message: String?, retryable: Bool) {
+        private func handleFailure(message: String?, retryable: Bool, itemID: ObjectIdentifier?) {
             guard retryTask == nil, controller?.player != nil else { return }
+            if let itemID {
+                guard handledFailureItemID != itemID else { return }
+                handledFailureItemID = itemID
+            }
             let resumePlaying = wasPlaying && isActive
             let limit = min(automaticRetryLimit, VideoPlaybackRecovery.automaticRetryDelays.count)
             let mayRetry = retryable
@@ -3326,6 +3371,18 @@ struct MobileVideoPlayerController: UIViewControllerRepresentable {
         }
 
         func playerViewControllerDidStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
+            finishPictureInPicture(playerViewController)
+        }
+
+        func playerViewController(
+            _ playerViewController: AVPlayerViewController,
+            failedToStartPictureInPictureWithError error: Error
+        ) {
+            finishPictureInPicture(playerViewController)
+        }
+
+        /// Shared by stop and failed start: return the PiP lease and free a player kept alive for PiP.
+        private func finishPictureInPicture(_ playerViewController: AVPlayerViewController) {
             isPictureInPictureActive = false
             releasePictureInPictureLease()
             if isDetachedForPictureInPicture {
@@ -3390,6 +3447,7 @@ struct MobileVideoPlayerController: UIViewControllerRepresentable {
             isShowingFailure = false
             itemHasBeenReady = false
             needsRecoveryOnActivate = false
+            handledFailureItemID = nil
         }
     }
 
@@ -3505,6 +3563,7 @@ struct MobileEmbedStreamWebView: UIViewRepresentable {
         }
         MobileAudioSessionCoordinator.shared.prepareForPlayback()
         let coordinator = context.coordinator
+        MobileAudioSessionCoordinator.shared.webPlayerDidMount(ownerID: coordinator.ownerID)
         webView.navigationDelegate = coordinator
         coordinator.onLoadFailed = onLoadFailed
         coordinator.bridge = bridge
@@ -3541,7 +3600,7 @@ struct MobileEmbedStreamWebView: UIViewRepresentable {
         uiView.stopLoading()
         uiView.loadHTMLString("<html></html>", baseURL: nil)
         coordinator.loadedEmbed = nil
-        MobileAudioSessionCoordinator.shared.webPlayerDidTearDown()
+        MobileAudioSessionCoordinator.shared.webPlayerDidTearDown(ownerID: coordinator.ownerID)
     }
 
     private func registerSnapshotBridge(for webView: WKWebView, coordinator: Coordinator) {

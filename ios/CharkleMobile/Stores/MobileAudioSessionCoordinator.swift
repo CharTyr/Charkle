@@ -12,6 +12,7 @@ final class MobileAudioSessionCoordinator {
     static let shared = MobileAudioSessionCoordinator()
 
     private var playingOwners: Set<UUID> = []
+    private var webPlayerOwners: Set<UUID> = []
     private var pauseHandlers: [UUID: @MainActor () -> Void] = [:]
     private var isSessionActive = false
     private var didConfigureCategory = false
@@ -82,12 +83,17 @@ final class MobileAudioSessionCoordinator {
         scheduleDeactivationIfIdle()
     }
 
-    /// Web players manage their own audio inside WebKit; once one tears down, hand the session back to
-    /// other apps if no native player is still playing.
-    func webPlayerDidTearDown() {
-        guard playingOwners.isEmpty else { return }
-        isSessionActive = true
-        scheduleDeactivationIfIdle()
+    /// Web players play inside WebKit where play / pause is not observable, so a mounted web player
+    /// holds the session (without activating it) until it tears down.
+    func webPlayerDidMount(ownerID: UUID) {
+        webPlayerOwners.insert(ownerID)
+        deactivateTask?.cancel()
+        deactivateTask = nil
+    }
+
+    func webPlayerDidTearDown(ownerID: UUID) {
+        guard webPlayerOwners.remove(ownerID) != nil else { return }
+        scheduleDeactivationIfIdle(force: true)
     }
 
     private func pauseAll() {
@@ -96,14 +102,20 @@ final class MobileAudioSessionCoordinator {
         }
     }
 
-    private func scheduleDeactivationIfIdle() {
-        guard playingOwners.isEmpty, isSessionActive else { return }
+    /// `force` hands the session back even if we never activated it ourselves (WebKit may have).
+    private func scheduleDeactivationIfIdle(force: Bool = false) {
+        guard playingOwners.isEmpty, webPlayerOwners.isEmpty, isSessionActive || force else { return }
         deactivateTask?.cancel()
         deactivateTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(600))
-            guard let self, !Task.isCancelled, self.playingOwners.isEmpty, self.isSessionActive else { return }
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            self.isSessionActive = false
+            guard let self, !Task.isCancelled,
+                  self.playingOwners.isEmpty, self.webPlayerOwners.isEmpty else { return }
+            do {
+                try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                self.isSessionActive = false
+            } catch {
+                // Still in use (for example WebKit media winding down); keep our state and try on the next stop.
+            }
             self.deactivateTask = nil
         }
     }
