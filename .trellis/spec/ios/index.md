@@ -225,3 +225,12 @@ xcodebuild -project ios/CharkleMobile.xcodeproj -scheme CharkleMobile -configura
 ```
 
 iOS 源码契约测试：`MobileVideoPlaybackReliabilityTests`、`VideoSpecInspectorTests`、`SidebarAndInspectorCustomizationTests`、`VisualCompareAndCustomReorderTests`、`VideoStudioClipsAuthCacheTests`、`MobileLibraryOutcomesFilterSortTests`、`MobileJevClosedSetTaggingSourceTests`、`MobileVersionConsistencyTests`、`MobileUIParityRegressionTests`。
+
+---
+
+## 9. 原文件打开与本地导入
+
+- 「文件」选择器和 iPad 拖放（含历史版本目标）统一走 [`MobileAppStore.requestLocalImport`](../../../ios/CharkleMobile/Stores/MobileAppStore.swift#L2752)。[`MobileLocalImportRequest`](../../../ios/CharkleMobile/Stores/MobileAppStore.swift#L76) 在接收 URL 时开启可取得的安全范围访问，经过复制／移动确认与异步入库，保留到 `moveImportedFiles` 完成后再释放。取消时释放请求。暂存文件可用于入库，移动核验及回收使用原始 URL。
+- [`moveImportedFiles`](../../../ios/CharkleMobile/Stores/MobileAppStore.swift#L2868) 以实际创建记录核验来源，再通过 Core 送入「最近删除」。提供方拒绝回收、撤销权限，或拖放只交付受保护的临时副本时，保留来源并计入 `无法移到「最近删除」`；与入库内容不一致单独计数。详见 [本地导入规范](../../../docs/ORIGINALS_AND_IMPORT_SYNC_SPEC.md#52-可移动来源与完成条件)。
+- [`AssetDetailView.openOriginalInOtherApp`](../../../ios/CharkleMobile/Views/AssetDetailView.swift#L1712) 解析当前详情版本的可读原文件 URL，必要时按需下载。解析返回时确认详情仍显示同一项，再通过 `OriginalOpenInMenu` 持有 `UIDocumentInteractionController`，调用 `presentOpenInMenu` 并在菜单结束时清理。
+- 新增 Swift 文件遵循 [§1.1 的工程登记约定](#11-新源文件必须显式登记到-projectpbxproj)。
