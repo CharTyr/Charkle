@@ -10,7 +10,7 @@ Universal native SwiftUI + UIKit client for **iPadOS 18+** and **iOS 18+**, dire
 
 - **Universal Adaptive Shell & Pure Neutral Studio Palette**：
   - **iPad**：`NavigationSplitView` 侧栏（素材库、收件箱、最近、未标记、回收站、多级折叠文件夹、智能文件夹、标签云、同步状态）+ 全出血可回缩顶栏 + 多列纯图瀑布流 / **紧凑索引视图（`compactList`）** + 320pt 停靠检查器 + 外接键盘快捷键（`⌘N`、`⌘R`、`⇧⌘V`）。
-  - **iPhone**：原生 Liquid Glass 变形悬浮底栏（`LiquidGlassMorphingTabBar`）与横向手势切换 + 上滑目录抽屉 + 沉浸全屏预览与层级目录选择器（`HierarchicalFolderPicker`）。
+  - **iPhone**：原生 Liquid Glass 变形悬浮底栏（`LiquidGlassMorphingTabBar`，支持横向滑动切页、下滑连续收缩为左右角落双圆钮、上滑/点击恢复、单步提交/平滑收起键盘，以及默认全库搜图与返回原目录还原）+ 上滑目录抽屉 + 沉浸全屏预览与层级目录选择器（`HierarchicalFolderPicker`）。
 - **Multi-Source Capture & Share Extension**：
   - 系统分享扩展 **`CharkleShareExtension`**：从小红书、抖音、X、Safari、相册与文件 App 一键保存到收件箱或任意同步文件夹。
   - 应用内采集：相册多选（图/视频）、相机速拍、文件导入、一键剪贴板、小红书/抖音/X/YouTube/B站/通用网页链接解析与批量提取。
