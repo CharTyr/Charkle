@@ -120,10 +120,15 @@ extension MobileAppStore {
         let attemptKey = "\(assetID.uuidString)|\(asset.contentHash)"
         guard !videoMetadataHydrationAttemptedKeys.contains(attemptKey) else { return }
         if let running = videoMetadataHydrationTasks[assetID] {
-            await running.value
+            await running.task.value
+            // The original changed while another probe ran: evaluate the live record once more.
+            if running.contentHash != asset.contentHash {
+                await hydrateVideoMetadataIfNeeded(for: assetID)
+            }
             return
         }
         let engine = self.engine
+        let probedHash = asset.contentHash
         let probe = Task { @MainActor [weak self] in
             let fetched = try? await engine.fetchAsset(id: assetID)
             guard let self else { return }
@@ -131,12 +136,20 @@ extension MobileAppStore {
             self.videoMetadataHydrationAttemptedKeys.insert(attemptKey)
             guard let updated = fetched,
                   updated.richMetadata?.videoMetadata?.isEmpty == false,
-                  self.liveAsset(id: assetID) != nil else {
+                  let live = self.liveAsset(id: assetID),
+                  live.contentHash == probedHash,
+                  updated.contentHash == probedHash else {
                 return
             }
             self.applyHydratedAsset(updated)
         }
-        videoMetadataHydrationTasks[assetID] = probe
+        videoMetadataHydrationTasks[assetID] = MobileVideoMetadataProbe(contentHash: probedHash, task: probe)
         await probe.value
     }
+}
+
+/// An in-flight video spec probe and the original it is probing.
+struct MobileVideoMetadataProbe {
+    let contentHash: String
+    let task: Task<Void, Never>
 }

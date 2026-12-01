@@ -345,7 +345,9 @@ struct VisualCompareAndCustomReorderTests {
         #expect(!detail.contains("documentMode == .diff && store.stackMembers(for: asset).count >= 2"))
 
         // Esc leaves compare before closing the detail; paging is locked while comparing.
-        #expect(detail.contains("} else if visualComparePair != nil {\n                    visualComparePair = nil"))
+        #expect(detail.contains("} else if isVisualComparing {\n                    visualComparePair = nil"))
+        #expect(detail.contains("if orderedAssets.count > 1 && !isVisualComparing {"))
+        #expect(detail.contains(".id(pair.launchID)"))
         #expect(detail.contains(".scrollDisabled(isPagingLocked)"))
         #expect(detail.contains("MobileVisualVersionCompareView.supportsVisualCompare(currentAsset, siblingCount: siblings.count)"))
     }

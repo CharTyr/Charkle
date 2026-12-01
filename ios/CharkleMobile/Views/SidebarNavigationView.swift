@@ -29,6 +29,8 @@ struct SidebarNavigationView: View {
     @State private var folderToDelete: FolderRecord? = nil
     @State private var isSidebarOrderSheetPresented = false
     @State private var sidebarDropTarget: SidebarSectionID? = nil
+    /// Set when a group header drag starts in this sidebar; drops of foreign text never match it.
+    @State private var draggingSidebarSection: SidebarSectionID? = nil
 
     private let collapsedRootLimit = 8
     /// Group drags carry this prefix so they can never be mistaken for files, links or asset drags.
@@ -165,7 +167,7 @@ struct SidebarNavigationView: View {
                             .dropDestination(for: String.self) { items, _ in
                                 handleSectionDrop(items, onto: section)
                             } isTargeted: { targeted in
-                                if targeted {
+                                if targeted && draggingSidebarSection != nil {
                                     sidebarDropTarget = section
                                 } else if sidebarDropTarget == section {
                                     sidebarDropTarget = nil
@@ -407,8 +409,11 @@ struct SidebarNavigationView: View {
 
     private func handleSectionDrop(_ items: [String], onto target: SidebarSectionID) -> Bool {
         sidebarDropTarget = nil
+        let expected = draggingSidebarSection
+        draggingSidebarSection = nil
         guard let payload = items.first, payload.hasPrefix(Self.sectionDragPrefix),
               let dragged = SidebarSectionID(rawValue: String(payload.dropFirst(Self.sectionDragPrefix.count))),
+              dragged == expected,
               dragged != target else {
             return false
         }
@@ -453,7 +458,10 @@ struct SidebarNavigationView: View {
         content()
             .contentShape(Rectangle())
             .contextMenu { sidebarSectionMenu(section) }
-            .draggable(Self.sectionDragPrefix + section.rawValue) {
+            .onDrag {
+                draggingSidebarSection = section
+                return NSItemProvider(object: (Self.sectionDragPrefix + section.rawValue) as NSString)
+            } preview: {
                 Text(section.mobileSidebarTitle)
                     .font(.system(size: 13, weight: .semibold))
                     .padding(.horizontal, 12)

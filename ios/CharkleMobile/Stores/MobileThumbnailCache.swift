@@ -217,17 +217,16 @@ final class MobileThumbnailCache {
     /// held in RAM; drop those tiers so the next request goes through the engine's lazy alpha upgrade.
     private func dropFlattenedThumbnailsIfAlphaUpgradePending(assetID: UUID) {
         guard engine.needsLazyAlphaThumbnailUpgrade(for: assetID) else { return }
-        var removed = false
+        // A bumped generation makes any in-flight JPEG decode for this asset discard its result.
+        assetGenerations[assetID, default: 0] &+= 1
         for tier in [ThumbnailTier.grid520, .preview1400] {
             let key = cacheKey(assetID: assetID, tier: tier)
-            if memoryCache.object(forKey: key) != nil {
-                memoryCache.removeObject(forKey: key)
-                removed = true
+            if let entry = inFlight.removeValue(forKey: key as String) {
+                entry.task.cancel()
             }
+            memoryCache.removeObject(forKey: key)
         }
-        if removed {
-            revision &+= 1
-        }
+        revision &+= 1
     }
 
     /// Opportunistically warms RAM cache for upcoming gallery cards or adjacent preview pages

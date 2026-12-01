@@ -104,9 +104,19 @@ struct AssetDetailView: View {
         isMediaStageZoomed || isDocumentInteractionBlockingPaging
     }
 
+    /// Compare is live only while the current stack still has two comparable versions; a split or
+    /// deleted version drops it everywhere at once (rendering, paging lock, Esc, navigation).
+    private var isVisualComparing: Bool {
+        visualComparePair != nil
+            && MobileVisualVersionCompareView.supportsVisualCompare(
+                currentAsset,
+                siblingCount: store.stackMembers(for: currentAsset).count
+            )
+    }
+
     /// Paging stays locked while comparing versions so a drag on the curtain never flips the page.
     private var isPagingLocked: Bool {
-        isCurrentAssetZoomed || visualComparePair != nil
+        isCurrentAssetZoomed || isVisualComparing
     }
     @State private var documentStageMode: MobileDocumentStageMode
     @State private var externalDiffTrigger: MobileDiffLaunchRequest? = nil
@@ -175,7 +185,8 @@ struct AssetDetailView: View {
                 MobileVisualComparePair(
                     groupID: initialAsset.richMetadata?.versionStack?.groupID,
                     baseID: $0.baseID,
-                    targetID: $0.targetID
+                    targetID: $0.targetID,
+                    launchID: UUID()
                 )
             })
         } else {
@@ -238,7 +249,7 @@ struct AssetDetailView: View {
 
     /// Players and web cards swallow taps, so an escape hatch must stay on screen whenever the bars are hidden.
     private var needsFloatingEscape: Bool {
-        !showsChrome && (isCinemaMode || !supportsVisualTransform)
+        !showsChrome && (isCinemaMode || !supportsVisualTransform) && !isVisualComparing
     }
 
     private var supportsVisualTransform: Bool {
@@ -281,7 +292,7 @@ struct AssetDetailView: View {
                                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                             }
 
-                            if orderedAssets.count > 1 {
+                            if orderedAssets.count > 1 && !isVisualComparing {
                                 AssetFilmstripScrubber(
                                     assets: orderedAssets,
                                     selectedID: $currentAssetID,
@@ -477,6 +488,11 @@ struct AssetDetailView: View {
             }
             onCurrentAssetChanged(nextID)
             prefetchAdjacentPreviews(around: nextID)
+        }
+        .onChange(of: isVisualComparing) { _, comparing in
+            if !comparing {
+                visualComparePair = nil
+            }
         }
         .onAppear {
             prefetchAdjacentPreviews(around: currentAssetID)
@@ -1330,7 +1346,7 @@ struct AssetDetailView: View {
                             }
                         },
                         playbackBridge: playbackBridge,
-                        visualComparePair: isActive ? visualComparePair : nil,
+                        visualComparePair: isActive && isVisualComparing ? visualComparePair : nil,
                         onExitVisualCompare: { visualComparePair = nil },
                         isCinema: isActive && isCinemaMode,
                         isPlaybackSuspended: releasingPlaybackAssetID == asset.id,
@@ -1352,7 +1368,7 @@ struct AssetDetailView: View {
             Button("") {
                 if isInspectorTextFocused {
                     MobileKeyboard.dismiss()
-                } else if visualComparePair != nil {
+                } else if isVisualComparing {
                     visualComparePair = nil
                 } else {
                     dismiss()
@@ -1363,10 +1379,12 @@ struct AssetDetailView: View {
             if !isInspectorTextFocused && !isCompactInspectorPresented && !isMoveFolderSheetPresented {
                 Button("") { dismiss() }
                     .keyboardShortcut(.space, modifiers: [])
-                Button("") { stepCurrentAsset(by: -1) }
-                    .keyboardShortcut(.leftArrow, modifiers: [])
-                Button("") { stepCurrentAsset(by: 1) }
-                    .keyboardShortcut(.rightArrow, modifiers: [])
+                if !isVisualComparing {
+                    Button("") { stepCurrentAsset(by: -1) }
+                        .keyboardShortcut(.leftArrow, modifiers: [])
+                    Button("") { stepCurrentAsset(by: 1) }
+                        .keyboardShortcut(.rightArrow, modifiers: [])
+                }
                 Button("") { toggleCinemaMode() }
                     .keyboardShortcut("c", modifiers: [])
             }
@@ -1470,7 +1488,8 @@ struct AssetDetailView: View {
             visualComparePair = MobileVisualComparePair(
                 groupID: currentAsset.richMetadata?.versionStack?.groupID,
                 baseID: baseID,
-                targetID: targetID
+                targetID: targetID,
+                launchID: UUID()
             )
             return
         }
@@ -1723,6 +1742,7 @@ private struct AssetStageContentView: View {
                     initialTargetID: pair.targetID,
                     onExitCompare: onExitVisualCompare
                 )
+                .id(pair.launchID)
             } else if asset.mediaKind == .video {
                 localVideoSurface(coverImage: displayImage, embedded: false, onPlayOnline: nil)
                     .padding(isCinema ? 0 : 12)

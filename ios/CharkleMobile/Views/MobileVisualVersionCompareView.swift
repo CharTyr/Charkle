@@ -7,6 +7,8 @@ struct MobileVisualComparePair: Equatable {
     let groupID: UUID?
     var baseID: UUID
     var targetID: UUID
+    /// New for every「对比差异」request so the compare view always starts from the requested pair.
+    var launchID = UUID()
 }
 
 /// Side-by-side and curtain comparison for image, design, animated, video, 3D and bookmark version stacks
@@ -121,17 +123,19 @@ struct MobileVisualVersionCompareView: View {
         return formatter
     }()
 
+    /// Originals only for images and design files; videos, bookmarks, 3D and posts use their cover.
+    private func wantsOriginal(_ asset: AssetRecord) -> Bool {
+        !asset.isGitHubRepo && !asset.isSocialPost && (asset.mediaKind == .image || asset.mediaKind == .designFile)
+    }
+
     private func cachedBestImage(for asset: AssetRecord) -> UIImage? {
-        store.thumbnails.cachedOriginalImage(for: asset.id)
+        (wantsOriginal(asset) ? store.thumbnails.cachedOriginalImage(for: asset.id) : nil)
             ?? store.thumbnails.cachedImage(for: asset.id, tier: .preview1400)
             ?? store.thumbnails.cachedImage(for: asset.id, tier: .grid520)
     }
 
-    /// Originals only for images and design files; videos, bookmarks, 3D and posts use their cover.
     private func loadBestImage(for asset: AssetRecord) async -> UIImage? {
-        let wantsOriginal = !asset.isGitHubRepo && !asset.isSocialPost
-            && (asset.mediaKind == .image || asset.mediaKind == .designFile)
-        if wantsOriginal, let full = await store.thumbnails.loadOriginalImage(for: asset) {
+        if wantsOriginal(asset), let full = await store.thumbnails.loadOriginalImage(for: asset) {
             return full
         }
         if let preview = await store.thumbnails.loadImage(for: asset.id, tier: .preview1400) {
