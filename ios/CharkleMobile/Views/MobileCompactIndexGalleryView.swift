@@ -912,8 +912,8 @@ private struct CompactItemCellView: View {
             onOpenAsset(primaryAsset)
         } label: {
             Label(
-                primaryAsset.isExternalWebLink ? "在浏览器中打开" : "快速预览",
-                systemImage: primaryAsset.isExternalWebLink ? "safari" : "eye"
+                primaryAsset.mobileOpensExternallyOnTap ? "在浏览器中打开" : "快速预览",
+                systemImage: primaryAsset.mobileOpensExternallyOnTap ? "safari" : "eye"
             )
         }
 
@@ -1108,6 +1108,8 @@ private struct CompactItemCellView: View {
                 } label: {
                     Label("AI 重新打标", systemImage: "sparkles")
                 }
+
+                MobileBookmarkVideoCacheMenuItems(store: store, asset: primaryAsset)
 
                 Button {
                     let next = !primaryAsset.pinnedOffline

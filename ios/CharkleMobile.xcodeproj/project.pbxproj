@@ -41,6 +41,9 @@
 		A10000120000000000000001 /* CharkleShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B20000020000000000000001 /* CharkleShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A20000010000000000000001 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000200000000000000001 /* ShareViewController.swift */; };
 		A20000020000000000000001 /* MobileLibraryContainer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000020000000000000001 /* MobileLibraryContainer.swift */; };
+		A10000250000000000000001 /* MobileAppStore+VideoPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000250000000000000001 /* MobileAppStore+VideoPlayback.swift */; };
+		A10000260000000000000001 /* MobileVideoPlaybackBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000260000000000000001 /* MobileVideoPlaybackBridge.swift */; };
+		A10000270000000000000001 /* MobileAudioSessionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000270000000000000001 /* MobileAudioSessionCoordinator.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -105,6 +108,9 @@
 		B10000220000000000000001 /* CharkleShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CharkleShareExtension.entitlements; sourceTree = "<group>"; };
 		B20000010000000000000001 /* CharkleMobile.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CharkleMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B20000020000000000000001 /* CharkleShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = CharkleShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		B10000250000000000000001 /* MobileAppStore+VideoPlayback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileAppStore+VideoPlayback.swift"; sourceTree = "<group>"; };
+		B10000260000000000000001 /* MobileVideoPlaybackBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileVideoPlaybackBridge.swift; sourceTree = "<group>"; };
+		B10000270000000000000001 /* MobileAudioSessionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileAudioSessionCoordinator.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -173,6 +179,8 @@
 		G10000040000000000000001 /* Stores */ = {
 			isa = PBXGroup;
 			children = (
+				B10000270000000000000001 /* MobileAudioSessionCoordinator.swift */,
+				B10000250000000000000001 /* MobileAppStore+VideoPlayback.swift */,
 				B10000060000000000000001 /* MobileThumbnailCache.swift */,
 				B10000070000000000000001 /* MobileAppStore.swift */,
 			);
@@ -182,6 +190,7 @@
 		G10000050000000000000001 /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				B10000260000000000000001 /* MobileVideoPlaybackBridge.swift */,
 				B10000080000000000000001 /* RootShellView.swift */,
 				B10000090000000000000001 /* SidebarNavigationView.swift */,
 				B100000A0000000000000001 /* MasonryGalleryView.swift */,
@@ -340,6 +349,9 @@
 				A10000050000000000000001 /* MobileEmptyStateView.swift in Sources */,
 				A10000060000000000000001 /* MobileThumbnailCache.swift in Sources */,
 				A10000070000000000000001 /* MobileAppStore.swift in Sources */,
+				A10000270000000000000001 /* MobileAudioSessionCoordinator.swift in Sources */,
+				A10000260000000000000001 /* MobileVideoPlaybackBridge.swift in Sources */,
+				A10000250000000000000001 /* MobileAppStore+VideoPlayback.swift in Sources */,
 				A10000080000000000000001 /* RootShellView.swift in Sources */,
 				A10000090000000000000001 /* SidebarNavigationView.swift in Sources */,
 				A100000A0000000000000001 /* MasonryGalleryView.swift in Sources */,

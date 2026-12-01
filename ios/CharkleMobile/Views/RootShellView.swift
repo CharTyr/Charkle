@@ -753,8 +753,7 @@ struct RootShellView: View {
         diffComparePair: (baseID: UUID, targetID: UUID)? = nil
     ) {
         Task { await store.engine.markAssetOpened(id: asset.id) }
-        let hasRichWebPreview = asset.hasExtractableLinkMedia || (asset.richMetadata?.webPage?.hasRichSummary == true)
-        if !openInspector, documentMode == .read, asset.isExternalWebLink, !hasRichWebPreview, let url = asset.externalWebURL {
+        if !openInspector, documentMode == .read, asset.mobileOpensExternallyOnTap, let url = asset.externalWebURL {
             UIApplication.shared.open(url)
             return
         }

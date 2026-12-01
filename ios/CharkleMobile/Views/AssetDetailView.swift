@@ -109,6 +109,16 @@ struct AssetDetailView: View {
     @State private var isMoveFolderSheetPresented: Bool = false
     @State private var preferLongStripFitWidth: Bool = true
     @State private var isInspectorTextFocused: Bool = false
+    /// Playback control for the active page's player (clip tools, frame capture, range playback).
+    @State private var playbackBridge = MobileVideoPlaybackBridge()
+    /// The page's playback lease: swapped on every page change, released when the detail closes.
+    @State private var playbackLeaseToken: UUID?
+    @State private var playbackLeaseAssetID: UUID?
+    /// Set while this page releases its own local video so the stage unmounts the player first.
+    @State private var releasingPlaybackAssetID: UUID?
+    /// Session-only manual preview mode; kept across pages only while the format rule agrees.
+    @State private var quickLookModeOverride: QuickLookPreviewMode?
+    @State private var quickLookOverrideBaseline: QuickLookPreviewMode?
 
     init(
         store: MobileAppStore,
@@ -179,6 +189,32 @@ struct AssetDetailView: View {
         return Double(currentAsset.pixelHeight) / Double(currentAsset.pixelWidth) >= 2.2
     }
 
+    private var isCompactLayout: Bool {
+        horizontalSizeClass != .regular
+    }
+
+    private var ruleQuickLookMode: QuickLookPreviewMode {
+        store.quickLookMode(for: currentAsset)
+    }
+
+    private var isCinemaMode: Bool {
+        (quickLookModeOverride ?? ruleQuickLookMode) == .cinema
+    }
+
+    /// iPhone cinema hides the bars entirely; iPad cinema keeps the top bar until it is collapsed.
+    private var showsChrome: Bool {
+        isChromeVisible && !(isCompactLayout && isCinemaMode)
+    }
+
+    private var showsInspectorPane: Bool {
+        horizontalSizeClass == .regular && isInspectorVisible && isChromeVisible && !isCinemaMode
+    }
+
+    /// Players and web cards swallow taps, so an escape hatch must stay on screen whenever the bars are hidden.
+    private var needsFloatingEscape: Bool {
+        !showsChrome && (isCinemaMode || !supportsVisualTransform)
+    }
+
     private var supportsVisualTransform: Bool {
         !currentAsset.isGitHubRepo
             && !currentAsset.isSocialPost
@@ -189,11 +225,12 @@ struct AssetDetailView: View {
 
     var body: some View {
         ZStack {
-            (isChromeVisible ? MobileTheme.galleryGround(for: colorScheme) : Color.black)
+            (showsChrome && !isCinemaMode ? MobileTheme.galleryGround(for: colorScheme) : Color.black)
                 .ignoresSafeArea()
-                .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: isChromeVisible)
+                .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: showsChrome)
+                .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: isCinemaMode)
 
-            if isChromeVisible {
+            if showsChrome && !isCinemaMode {
                 MobileTheme.ambientTint(from: currentAsset.dominantColors.first?.hex, scheme: colorScheme)
                     .ignoresSafeArea()
             }
@@ -201,7 +238,7 @@ struct AssetDetailView: View {
             HStack(spacing: 0) {
                 // Unobstructed iOS Photos-style vertical stack: top bar -> pure media stage -> filmstrip -> bottom 3-part bar
                 VStack(spacing: 0) {
-                    if isChromeVisible {
+                    if showsChrome {
                         topBar
                             .transition(.opacity.combined(with: .move(edge: .top)))
                     }
@@ -210,7 +247,7 @@ struct AssetDetailView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
 
-                    if isChromeVisible {
+                    if showsChrome && !isCinemaMode {
                         VStack(spacing: 8) {
                             if let drawer = activeUtilityDrawer {
                                 utilitySubBar(for: drawer)
@@ -234,12 +271,13 @@ struct AssetDetailView: View {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
                 }
-                .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: isChromeVisible)
+                .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: showsChrome)
+                .animation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion), value: isCinemaMode)
                 .animation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion), value: activeUtilityDrawer)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // iPad side-by-side 320pt Inspector
-                if horizontalSizeClass == .regular && isInspectorVisible && isChromeVisible {
+                // iPad side-by-side 320pt Inspector (collapsed in cinema mode)
+                if showsInspectorPane {
                     Divider()
                     DetailInspectorPanel(
                         store: store,
@@ -257,16 +295,24 @@ struct AssetDetailView: View {
                         },
                         onFilterByColor: onFilterByColor,
                         onFilterByTag: onFilterByTag,
-                        onDismissDetail: { dismiss() }
+                        onDismissDetail: { dismiss() },
+                        onReleaseLocalVideo: releaseCurrentVideoFromDetail
                     )
                     .frame(width: 320)
                     .background(MobileTheme.inspectorBackground(for: colorScheme))
                     .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
+            .animation(MobileMotion.accessible(MobileMotion.drawerEase, reduced: reduceMotion), value: showsInspectorPane)
+        }
+        .overlay(alignment: .top) {
+            if needsFloatingEscape {
+                floatingEscapeBar
+                    .transition(.opacity)
+            }
         }
         .background(keyboardShortcutsBridge)
-        .statusBarHidden(!isChromeVisible)
+        .statusBarHidden(!showsChrome)
         .interactiveDismissDisabled(isCurrentAssetZoomed)
         .background(ZoomDismissCoordinatorBridge(isZoomedOrZooming: isCurrentAssetZoomed))
         .sheet(isPresented: $isMergeStackSheetPresented) {
@@ -334,6 +380,10 @@ struct AssetDetailView: View {
                     onDismissDetail: {
                         isCompactInspectorPresented = false
                         dismiss()
+                    },
+                    onReleaseLocalVideo: {
+                        isCompactInspectorPresented = false
+                        releaseCurrentVideoFromDetail()
                     }
                 )
                 .navigationTitle("素材信息")
@@ -392,11 +442,26 @@ struct AssetDetailView: View {
                 documentStageMode = .read
             }
             preferLongStripFitWidth = true
+            // A manual cinema / standard choice carries over only while the next format's rule agrees.
+            if let baseline = quickLookOverrideBaseline, ruleQuickLookMode != baseline {
+                quickLookModeOverride = nil
+                quickLookOverrideBaseline = nil
+            }
             onCurrentAssetChanged(nextID)
             prefetchAdjacentPreviews(around: nextID)
         }
         .onAppear {
             prefetchAdjacentPreviews(around: currentAssetID)
+            if playbackLeaseToken == nil {
+                let id = currentAssetID
+                Task { await swapPlaybackLease(for: id) }
+            }
+        }
+        .onDisappear {
+            endPlaybackLeaseOnExit()
+        }
+        .task(id: currentAssetID) {
+            await swapPlaybackLease(for: currentAssetID)
         }
         .task(id: currentAssetID) {
             // Defer disk/SQLite metadata hydration & similar queries slightly so rapid
@@ -452,6 +517,36 @@ struct AssetDetailView: View {
             .charkleFloatingCapsule()
 
             Spacer(minLength: 4)
+
+            if isCinemaMode && !isCompactLayout {
+                Button {
+                    MobileHaptics.light()
+                    withAnimation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion)) {
+                        isChromeVisible = false
+                        activeUtilityDrawer = nil
+                    }
+                } label: {
+                    Image(systemName: "eye.slash")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 40, height: 40)
+                        .charkleFloatingCapsule()
+                }
+                .buttonStyle(MobileTactileButtonStyle())
+                .accessibilityLabel("收起控制栏")
+            }
+
+            Button {
+                toggleCinemaMode()
+            } label: {
+                Image(systemName: isCinemaMode ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(isCinemaMode ? MobileTheme.accent(for: colorScheme) : .primary)
+                    .frame(width: 40, height: 40)
+                    .charkleFloatingCapsule()
+            }
+            .buttonStyle(MobileTactileButtonStyle())
+            .accessibilityLabel(isCinemaMode ? "退出影院模式" : "影院模式")
 
             Menu {
                 Menu("加入情绪板", systemImage: "rectangle.3.group") {
@@ -567,18 +662,17 @@ struct AssetDetailView: View {
                 if let post = currentAsset.richMetadata?.socialPost, (!post.effectiveAttachments.isEmpty || post.isZeroDownloadVideoBookmark) {
                     let attachments = post.effectiveAttachments
                     Divider()
-                    Button {
-                        let target = currentAsset
-                        Task { _ = await store.extractAllMediaFromSocialPost(postAsset: target) }
-                    } label: {
-                        Label(
-                            post.isZeroDownloadVideoBookmark
-                                ? "保存视频为独立素材"
-                                : "全部提取为独立素材（\(attachments.count) 项）",
-                            systemImage: post.isZeroDownloadVideoBookmark ? "film.stack" : "square.and.arrow.down.on.square"
-                        )
+                    if post.isZeroDownloadVideoBookmark {
+                        bookmarkVideoMenuEntries
+                    } else {
+                        Button {
+                            let target = currentAsset
+                            Task { _ = await store.extractAllMediaFromSocialPost(postAsset: target) }
+                        } label: {
+                            Label("全部提取为独立素材（\(attachments.count) 项）", systemImage: "square.and.arrow.down.on.square")
+                        }
+                        .disabled(store.isExtractingSocialMedia)
                     }
-                    .disabled(store.isExtractingSocialMedia)
 
                     if !post.isZeroDownloadVideoBookmark && attachments.count > 1 {
                         Menu("逐项提取帖子媒体", systemImage: "photo.on.rectangle") {
@@ -604,16 +698,20 @@ struct AssetDetailView: View {
                     }
                 } else if let web = currentAsset.richMetadata?.webPage, !web.attachments.isEmpty {
                     Divider()
-                    Button {
-                        let target = currentAsset
-                        Task { _ = await store.extractAllMediaFromLinkAsset(target) }
-                    } label: {
-                        Label(
-                            web.hasVideo ? "保存网页视频为独立素材" : "提取网页媒体为独立素材（\(web.attachments.count) 项）",
-                            systemImage: web.hasVideo ? "film.stack" : "square.and.arrow.down.on.square"
-                        )
+                    if web.hasVideo {
+                        bookmarkVideoMenuEntries
+                    } else {
+                        Button {
+                            let target = currentAsset
+                            Task { _ = await store.extractAllMediaFromLinkAsset(target) }
+                        } label: {
+                            Label("提取网页媒体为独立素材（\(web.attachments.count) 项）", systemImage: "square.and.arrow.down.on.square")
+                        }
+                        .disabled(store.isExtractingSocialMedia)
                     }
-                    .disabled(store.isExtractingSocialMedia)
+                } else if currentAsset.isReleasableBookmarkVideo {
+                    Divider()
+                    bookmarkVideoMenuEntries
                 }
 
                 if let externalURL = currentAsset.externalWebURL {
@@ -632,6 +730,149 @@ struct AssetDetailView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
+    }
+
+    /// Top-bar menu entries for the current bookmark's in-place video.
+    @ViewBuilder
+    private var bookmarkVideoMenuEntries: some View {
+        if currentAsset.isReleasableBookmarkVideo {
+            Button("释放本地视频缓存", systemImage: "icloud.and.arrow.up") {
+                releaseCurrentVideoFromDetail()
+            }
+            .disabled(store.isManagingVideoCache || releasingPlaybackAssetID != nil)
+        } else if !currentAsset.hasPlayableBoundVideo {
+            Button("下载视频到本地", systemImage: "arrow.down.circle") {
+                let target = currentAsset
+                Task { await store.downloadBookmarkVideoInPlace(target, storagePolicy: .temporaryCache) }
+            }
+            .disabled(store.isExtractingSocialMedia)
+            Button("下载并离线保留", systemImage: "pin") {
+                let target = currentAsset
+                Task { await store.downloadBookmarkVideoInPlace(target, storagePolicy: .pinOffline) }
+            }
+            .disabled(store.isExtractingSocialMedia)
+        }
+    }
+
+    // MARK: - Cinema Mode Escape Hatch (Always Reachable While Bars Are Hidden)
+
+    private var floatingEscapeBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.backward")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(.black.opacity(0.55), in: Circle())
+                    .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+            }
+            .buttonStyle(MobileTactileButtonStyle())
+            .accessibilityLabel("返回素材库")
+
+            Spacer(minLength: 4)
+
+            if !isChromeVisible {
+                Button {
+                    MobileHaptics.light()
+                    withAnimation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion)) {
+                        isChromeVisible = true
+                    }
+                } label: {
+                    Image(systemName: "eye")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        .background(.black.opacity(0.55), in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+                }
+                .buttonStyle(MobileTactileButtonStyle())
+                .accessibilityLabel("显示控制栏")
+            }
+
+            if isCinemaMode {
+                Button {
+                    toggleCinemaMode()
+                } label: {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        .background(.black.opacity(0.55), in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+                }
+                .buttonStyle(MobileTactileButtonStyle())
+                .accessibilityLabel("退出影院模式")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+    }
+
+    private func toggleCinemaMode() {
+        MobileHaptics.light()
+        let next: QuickLookPreviewMode = isCinemaMode ? .fillLeft : .cinema
+        withAnimation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion)) {
+            quickLookModeOverride = next
+            quickLookOverrideBaseline = ruleQuickLookMode
+            if next == .fillLeft {
+                isChromeVisible = true
+            }
+            activeUtilityDrawer = nil
+        }
+    }
+
+    // MARK: - Playback Lease & In-Page Release
+
+    /// Hands back the previous page's lease, then protects the new page's original (videos, audio and
+    /// bookmarks, before any cloud pull). A lease that comes back after the user already paged away is
+    /// returned immediately so fast swiping never leaks one.
+    private func swapPlaybackLease(for assetID: UUID) async {
+        if let old = playbackLeaseToken {
+            playbackLeaseToken = nil
+            playbackLeaseAssetID = nil
+            await store.endPlaybackLease(old)
+        }
+        let target = store.liveAsset(id: assetID) ?? (assetID == currentAssetID ? currentAsset : nil)
+        guard let target, [.video, .audio, .webBookmark].contains(target.mediaKind) else { return }
+        let token = await store.beginPlaybackLease(for: assetID)
+        guard !Task.isCancelled, currentAssetID == assetID, playbackLeaseToken == nil else {
+            await store.endPlaybackLease(token)
+            return
+        }
+        playbackLeaseToken = token
+        playbackLeaseAssetID = assetID
+    }
+
+    private func endPlaybackLeaseOnExit() {
+        guard let token = playbackLeaseToken else { return }
+        playbackLeaseToken = nil
+        playbackLeaseAssetID = nil
+        Task { await store.endPlaybackLease(token) }
+    }
+
+    /// Releasing the video on screen: stop it and hand back this page's own lease first, otherwise Core
+    /// would report it as「正在播放」. Other entry points (settings, batch, automatic) keep the protection.
+    private func releaseCurrentVideoFromDetail() {
+        let id = currentAsset.id
+        guard releasingPlaybackAssetID == nil else { return }
+        playbackBridge.pause()
+        releasingPlaybackAssetID = id
+        Task {
+            // Give the stage a beat to unmount its player before the file goes away.
+            try? await Task.sleep(for: .milliseconds(120))
+            if let token = playbackLeaseToken, playbackLeaseAssetID == id {
+                playbackLeaseToken = nil
+                playbackLeaseAssetID = nil
+                await store.endPlaybackLease(token)
+            }
+            await store.releaseBookmarkLocalVideos(assetIDs: [id], forcePinned: true)
+            releasingPlaybackAssetID = nil
+            if currentAssetID == id, playbackLeaseToken == nil {
+                await swapPlaybackLease(for: id)
+            }
+        }
     }
 
     // MARK: - iOS Photos-Style 3-Part Bottom Bar (Share Circle · Center Pill · Trash Circle)
@@ -1030,13 +1271,22 @@ struct AssetDetailView: View {
                             }
                         },
                         onSingleTap: {
+                            if isCompactLayout {
+                                // iPhone: a tap on the image flips between standard and cinema (black, bars hidden).
+                                toggleCinemaMode()
+                                return
+                            }
                             withAnimation(MobileMotion.accessible(MobileMotion.enterSm, reduced: reduceMotion)) {
                                 isChromeVisible.toggle()
                                 if !isChromeVisible {
                                     activeUtilityDrawer = nil
                                 }
                             }
-                        }
+                        },
+                        playbackBridge: playbackBridge,
+                        isCinema: isActive && isCinemaMode,
+                        isPlaybackSuspended: releasingPlaybackAssetID == asset.id,
+                        onReleaseLocalVideo: releaseCurrentVideoFromDetail
                     )
                     .containerRelativeFrame([.horizontal, .vertical])
                     .id(asset.id)
@@ -1067,9 +1317,14 @@ struct AssetDetailView: View {
                     .keyboardShortcut(.leftArrow, modifiers: [])
                 Button("") { stepCurrentAsset(by: 1) }
                     .keyboardShortcut(.rightArrow, modifiers: [])
+                Button("") { toggleCinemaMode() }
+                    .keyboardShortcut("c", modifiers: [])
             }
             Button("") {
-                if horizontalSizeClass == .regular {
+                if isCinemaMode && horizontalSizeClass == .regular {
+                    toggleCinemaMode()
+                    isInspectorVisible = true
+                } else if horizontalSizeClass == .regular {
                     withAnimation(MobileMotion.accessible(MobileMotion.drawerEase, reduced: reduceMotion)) {
                         isInspectorVisible.toggle()
                     }
@@ -1280,10 +1535,37 @@ private struct AssetStageContentView: View {
     let onRequestVisualDiff: (UUID, UUID) -> Void
     let onZoomInteractionChanged: (Bool) -> Void
     let onSingleTap: () -> Void
+    let playbackBridge: MobileVideoPlaybackBridge
+    var isCinema: Bool = false
+    /// The detail page is releasing this asset's local video: unmount the player so the file is free.
+    var isPlaybackSuspended: Bool = false
+    var onReleaseLocalVideo: () -> Void = {}
+
+    private enum LocalVideoState: Equatable {
+        case idle
+        case resolvingCloud
+        case ready(URL)
+        case failed(String)
+    }
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var image: UIImage?
-    @State private var localOriginalURL: URL?
+    @State private var localVideoState: LocalVideoState = .idle
+    @State private var localResolveAttempt = 0
+    /// `contentHash` for which the user chose「改用在线播放」; a re-bind or release resets it.
+    @State private var onlinePlaybackContentHash: String?
+
+    private var prefersOnlinePlayback: Bool {
+        onlinePlaybackContentHash == asset.contentHash
+    }
+
+    private var usesBoundLocalVideo: Bool {
+        asset.hasPlayableBoundVideo && !prefersOnlinePlayback
+    }
+
+    private var localVideoTaskKey: String {
+        "\(asset.id.uuidString)-\(isActivePage)-\(asset.contentHash)-\(asset.hasLocalVideoOriginal)-\(asset.hasPlayableBoundVideo)-\(localResolveAttempt)"
+    }
 
     private var resolvedStageImage: UIImage? {
         image ?? store.thumbnails.bestCachedPreviewImage(for: asset.id)
@@ -1310,39 +1592,10 @@ private struct AssetStageContentView: View {
     var body: some View {
         let displayImage = resolvedStageImage
         Group {
-            if asset.mediaKind == .video, let localOriginalURL, isActivePage {
-                MobileLocalVideoStageView(
-                    assetID: asset.id,
-                    videoURL: localOriginalURL,
-                    isActivePage: isActivePage,
-                    onSetCoverFrame: { jpegData, ts in
-                        _ = await store.updateAssetCoverImage(
-                            assetID: asset.id,
-                            imageData: jpegData,
-                            timestampSeconds: ts
-                        )
-                    },
-                    onCaptureFailed: {
-                        MobileHaptics.warning()
-                        store.showToast("当前视频画面尚未就绪，请播放或定位画面后再试", tone: .warning)
-                    }
-                )
-                .padding(12)
-            } else if asset.mediaKind == .video {
-                ZStack {
-                    if let displayImage {
-                        Image(uiImage: displayImage)
-                            .resizable()
-                            .scaledToFit()
-                            .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
-                            .padding(12)
-                    } else {
-                        ProgressView("正在加载视频…")
-                            .font(.system(size: 13))
-                            .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if asset.mediaKind == .video {
+                localVideoSurface(coverImage: displayImage, embedded: false, onPlayOnline: nil)
+                    .padding(isCinema ? 0 : 12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if asset.mediaKind == .document
                         || (isActivePage && documentMode == .diff && store.stackMembers(for: asset).count >= 2) {
                 if isActivePage {
@@ -1376,6 +1629,11 @@ private struct AssetStageContentView: View {
                 socialPostStage(post, coverImage: displayImage)
             } else if let web = asset.richMetadata?.webPage, web.hasRichSummary || !web.attachments.isEmpty {
                 webPageStage(web, coverImage: displayImage)
+            } else if asset.hasPlayableBoundVideo {
+                // A plain link bookmark with a bound video (often downloaded on another device).
+                localVideoSurface(coverImage: displayImage, embedded: false, onPlayOnline: nil)
+                    .padding(isCinema ? 0 : 12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let repo = asset.richMetadata?.githubRepo {
                 githubRepoStage(repo, coverImage: displayImage)
             } else {
@@ -1430,11 +1688,186 @@ private struct AssetStageContentView: View {
                 if let orig = await store.thumbnails.loadOriginalImage(for: asset) {
                     image = orig
                 }
-            } else if asset.mediaKind == .video {
-                if localOriginalURL == nil {
-                    localOriginalURL = try? await store.engine.originalURL(for: asset.id)
-                }
             }
+        }
+        .task(id: localVideoTaskKey) {
+            await resolveLocalVideo()
+        }
+    }
+
+    // MARK: Local-First Video (Local Originals & Bound Bookmark Videos)
+
+    /// Local copy first (synchronous, zero network, works offline); otherwise pull the original from the
+    /// cloud backend, surfacing progress and a retry instead of a silent black stage.
+    private func resolveLocalVideo() async {
+        guard asset.mediaKind == .video || asset.hasPlayableBoundVideo else {
+            localVideoState = .idle
+            return
+        }
+        if let cached = store.cachedOriginalURL(for: asset) {
+            localVideoState = .ready(cached)
+            return
+        }
+        guard isActivePage, !prefersOnlinePlayback else { return }
+        localVideoState = .resolvingCloud
+        do {
+            let url = try await store.resolveOriginalURL(for: asset)
+            guard !Task.isCancelled else { return }
+            localVideoState = .ready(url)
+        } catch {
+            guard !Task.isCancelled else { return }
+            localVideoState = .failed(error.localizedDescription)
+        }
+    }
+
+    @ViewBuilder
+    private func localVideoSurface(coverImage: UIImage?, embedded: Bool, onPlayOnline: (() -> Void)?) -> some View {
+        switch localVideoState {
+        case .ready(let url) where isActivePage && !isPlaybackSuspended:
+            MobileLocalVideoStageView(
+                assetID: asset.id,
+                videoURL: url,
+                isActivePage: isActivePage,
+                autoPlay: store.autoPlayVideo,
+                bridge: playbackBridge,
+                leaseProvider: MobilePlaybackLeaseProvider(store: store, assetID: asset.id),
+                embedsCoverButton: embedded,
+                onPlayOnline: onPlayOnline,
+                onSetCoverFrame: { jpegData, ts in
+                    _ = await store.updateAssetCoverImage(
+                        assetID: asset.id,
+                        imageData: jpegData,
+                        timestampSeconds: ts
+                    )
+                },
+                onCaptureFailed: {
+                    MobileHaptics.warning()
+                    store.showToast("当前视频画面尚未就绪，请播放或定位画面后再试", tone: .warning)
+                }
+            )
+            .id("\(asset.id.uuidString):local:\(url.path)")
+        case .failed(let message) where isActivePage:
+            videoCoverSurface(coverImage, embedded: embedded)
+                .overlay {
+                    MobilePlaybackFailureOverlay(
+                        title: "原视频拉取失败",
+                        message: message,
+                        onPrimary: { localResolveAttempt += 1 },
+                        secondaryTitle: onPlayOnline == nil ? nil : "改用在线播放",
+                        onSecondary: onPlayOnline
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
+                }
+        case .resolvingCloud where isActivePage:
+            videoCoverSurface(coverImage, embedded: embedded)
+                .overlay {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                        Text("正在从云端拉取原视频…")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.black.opacity(0.68), in: Capsule(style: .continuous))
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+                }
+        default:
+            videoCoverSurface(coverImage, embedded: embedded)
+                .overlay {
+                    if isActivePage && coverImage == nil && !isPlaybackSuspended {
+                        ProgressView("正在加载视频…")
+                            .font(.system(size: 13))
+                            .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                    }
+                }
+        }
+    }
+
+    private func videoCoverSurface(_ coverImage: UIImage?, embedded: Bool) -> some View {
+        ZStack {
+            embedded ? Color.black : Color.clear
+            if let coverImage {
+                Image(uiImage: coverImage)
+                    .resizable()
+                    .scaledToFit()
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func downloadBookmarkVideo(_ policy: VideoBookmarkStoragePolicy) {
+        MobileHaptics.light()
+        let target = asset
+        Task { await store.downloadBookmarkVideoInPlace(target, storagePolicy: policy) }
+    }
+
+    /// Bookmark video status on the post / web card: download (temporary or kept offline) when it is not
+    /// on this device, otherwise its storage state, size and「释放」.
+    @ViewBuilder
+    private func bookmarkVideoActions(canDownload: Bool) -> some View {
+        if asset.isReleasableBookmarkVideo {
+            HStack(spacing: 8) {
+                Label(
+                    asset.pinnedOffline ? "本地视频（离线保留）" : "本地视频（临时缓存）",
+                    systemImage: "checkmark.circle.fill"
+                )
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(MobileTheme.positive(for: colorScheme))
+                if asset.fileSizeBytes > 0 {
+                    Text(MobileFormatters.byteCount(asset.fileSizeBytes))
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                }
+                Button {
+                    MobileHaptics.light()
+                    onReleaseLocalVideo()
+                } label: {
+                    Label("释放", systemImage: "icloud.and.arrow.up")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(MobileTheme.surfaceSubtle(for: colorScheme), in: Capsule())
+                }
+                .buttonStyle(MobileTactileButtonStyle())
+                .disabled(store.isManagingVideoCache)
+            }
+        } else if asset.hasPlayableBoundVideo {
+            Label("原视频在云端，播放时自动拉取", systemImage: "icloud")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+        } else if canDownload {
+            Menu {
+                Button("下载到本地（临时缓存）", systemImage: "arrow.down.circle") {
+                    downloadBookmarkVideo(.temporaryCache)
+                }
+                Button("下载并离线保留", systemImage: "pin") {
+                    downloadBookmarkVideo(.pinOffline)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if store.isExtractingSocialMedia {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: "arrow.down.circle")
+                    }
+                    Text(store.isExtractingSocialMedia ? "正在下载视频…" : "下载到本地")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(MobileTheme.accentButtonFill(for: colorScheme), in: Capsule())
+            } primaryAction: {
+                downloadBookmarkVideo(.temporaryCache)
+            }
+            .disabled(store.isExtractingSocialMedia)
         }
     }
 
@@ -1507,7 +1940,27 @@ private struct AssetStageContentView: View {
         let canExtractPrimary = !attachments.isEmpty || post.isZeroDownloadVideoBookmark
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if hasInlineStreamVideo {
+                if usesBoundLocalVideo {
+                    let contentHash = asset.contentHash
+                    let localPlayer = localVideoSurface(
+                        coverImage: coverImage,
+                        embedded: true,
+                        onPlayOnline: hasInlineStreamVideo ? { onlinePlaybackContentHash = contentHash } : nil
+                    )
+                    Group {
+                        if post.platform == .douyin {
+                            localPlayer
+                                .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                                .frame(maxWidth: isCinema ? CGFloat.infinity : 460, maxHeight: isCinema ? CGFloat.infinity : 520)
+                        } else {
+                            localPlayer
+                                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                                .frame(maxWidth: isCinema ? CGFloat.infinity : 680)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
+                    .frame(maxWidth: .infinity)
+                } else if hasInlineStreamVideo {
                     let playerView = MobileStreamingVideoPlayerView(
                         playbackKey: "\(asset.id.uuidString):\(post.originalURL)",
                         coverImage: coverImage,
@@ -1515,6 +1968,8 @@ private struct AssetStageContentView: View {
                         watchURL: URL(string: post.originalURL),
                         openActionLabel: post.platform.openActionLabel,
                         isActivePage: isActivePage,
+                        autoPlay: store.autoPlayVideo,
+                        bridge: playbackBridge,
                         onSetCoverFrame: { jpegData, ts in
                             _ = await store.updateAssetCoverImage(
                                 assetID: asset.id,
@@ -1534,11 +1989,11 @@ private struct AssetStageContentView: View {
                         if post.platform == .douyin {
                             playerView
                                 .aspectRatio(3.0 / 4.0, contentMode: .fit)
-                                .frame(maxWidth: 460, maxHeight: 520)
+                                .frame(maxWidth: isCinema ? CGFloat.infinity : 460, maxHeight: isCinema ? CGFloat.infinity : 520)
                         } else {
                             playerView
                                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                                .frame(maxWidth: 680)
+                                .frame(maxWidth: isCinema ? CGFloat.infinity : 680)
                         }
                     }
                     .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
@@ -1629,7 +2084,9 @@ private struct AssetStageContentView: View {
                     }
 
                     HStack(spacing: 10) {
-                        if canExtractPrimary {
+                        if post.isZeroDownloadVideoBookmark || asset.hasPlayableBoundVideo {
+                            bookmarkVideoActions(canDownload: post.isZeroDownloadVideoBookmark)
+                        } else if canExtractPrimary {
                             Button {
                                 MobileHaptics.light()
                                 let target = asset
@@ -1641,14 +2098,12 @@ private struct AssetStageContentView: View {
                                             .controlSize(.mini)
                                             .tint(.white)
                                     } else {
-                                        Image(systemName: post.isZeroDownloadVideoBookmark ? "film.stack" : "square.and.arrow.down.on.square")
+                                        Image(systemName: "square.and.arrow.down.on.square")
                                     }
                                     Text(
                                         store.isExtractingSocialMedia
-                                            ? (post.isZeroDownloadVideoBookmark ? "正在保存视频…" : "正在提取…")
-                                            : (post.isZeroDownloadVideoBookmark
-                                                ? "保存视频为独立素材"
-                                                : "全部提取为独立素材（\(attachments.count)）")
+                                            ? "正在提取…"
+                                            : "全部提取为独立素材（\(attachments.count)）"
                                     )
                                     .font(.system(size: 13, weight: .semibold))
                                 }
@@ -1849,7 +2304,18 @@ private struct AssetStageContentView: View {
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if hasStreamableVideo {
+                if usesBoundLocalVideo {
+                    let contentHash = asset.contentHash
+                    localVideoSurface(
+                        coverImage: coverImage,
+                        embedded: true,
+                        onPlayOnline: hasStreamableVideo ? { onlinePlaybackContentHash = contentHash } : nil
+                    )
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .frame(maxWidth: isCinema ? CGFloat.infinity : 680)
+                    .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
+                    .frame(maxWidth: .infinity)
+                } else if hasStreamableVideo {
                     MobileStreamingVideoPlayerView(
                         playbackKey: "web:\(asset.id.uuidString):\(web.canonicalURL)",
                         coverImage: coverImage,
@@ -1857,6 +2323,8 @@ private struct AssetStageContentView: View {
                         watchURL: externalURL,
                         openActionLabel: "在浏览器打开",
                         isActivePage: isActivePage,
+                        autoPlay: store.autoPlayVideo,
+                        bridge: playbackBridge,
                         onSetCoverFrame: { jpegData, ts in
                             _ = await store.updateAssetCoverImage(
                                 assetID: asset.id,
@@ -1876,7 +2344,7 @@ private struct AssetStageContentView: View {
                         }
                     )
                     .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                    .frame(maxWidth: 680)
+                    .frame(maxWidth: isCinema ? CGFloat.infinity : 680)
                     .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
                     .frame(maxWidth: .infinity)
                 } else if let coverImage {
@@ -1919,7 +2387,9 @@ private struct AssetStageContentView: View {
                     }
 
                     HStack(spacing: 10) {
-                        if !attachments.isEmpty {
+                        if web.hasVideo || asset.hasPlayableBoundVideo {
+                            bookmarkVideoActions(canDownload: attachments.contains(where: { $0.kind == .video }))
+                        } else if !attachments.isEmpty {
                             Button {
                                 MobileHaptics.light()
                                 let target = asset
@@ -1929,12 +2399,12 @@ private struct AssetStageContentView: View {
                                     if store.isExtractingSocialMedia {
                                         ProgressView().controlSize(.mini).tint(.white)
                                     } else {
-                                        Image(systemName: web.hasVideo ? "film.stack" : "square.and.arrow.down.on.square")
+                                        Image(systemName: "square.and.arrow.down.on.square")
                                     }
                                     Text(
                                         store.isExtractingSocialMedia
                                             ? "正在提取…"
-                                            : (web.hasVideo ? "保存网页视频为独立素材" : "提取网页媒体（\(attachments.count)）")
+                                            : "提取网页媒体（\(attachments.count)）"
                                     )
                                     .font(.system(size: 13, weight: .semibold))
                                 }
@@ -1990,7 +2460,7 @@ private struct AssetStageContentView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("第 \(idx + 1) 项  \(attachment.kind.localizedLabel)")
                                         .font(.system(size: 13.5, weight: .semibold))
-                                    Text(attachment.kind == .video ? "按需保存为独立视频素材" : "提取为独立图片素材")
+                                    Text(attachment.kind == .video ? "下载后绑定到当前书签" : "提取为独立图片素材")
                                         .font(.system(size: 12))
                                         .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                                 }
@@ -2008,7 +2478,7 @@ private struct AssetStageContentView: View {
                                         )
                                     }
                                 } label: {
-                                    Text("转为独立素材")
+                                    Text(attachment.kind == .video ? "下载" : "转为独立素材")
                                         .font(.system(size: 12, weight: .semibold))
                                         .foregroundStyle(MobileTheme.accent(for: colorScheme))
                                         .padding(.horizontal, 10)
@@ -2085,91 +2555,273 @@ private struct AssetStageContentView: View {
 
 // MARK: - Zero-Download Streaming & Local Video Players (iOS Preview + Frame-to-Cover Capture)
 
-@MainActor
-private final class MobileVideoFrameCaptureBridge {
-    var captureCurrentFrame: (@MainActor () async -> (jpegData: Data, timestampSeconds: Double?)?)?
-}
+/// What the shared player loads: a local / downloaded original, or a direct remote stream with headers.
+struct MobileVideoSource: Equatable {
+    let url: URL
+    var httpHeaders: [String: String] = [:]
+    var overrideMIMEType: String? = nil
 
-private struct MobileLocalVideoStageView: View {
-    let assetID: UUID
-    let videoURL: URL
-    let isActivePage: Bool
-    let onSetCoverFrame: @MainActor (Data, Double?) async -> Void
-    var onCaptureFailed: (() -> Void)? = nil
+    init(localURL: URL) {
+        self.url = localURL
+    }
 
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var captureBridge = MobileVideoFrameCaptureBridge()
-    @State private var isCapturingCover = false
-
-    var body: some View {
-        VStack(spacing: 10) {
-            MobileDirectStreamPlayerController(
-                stream: VideoStreamPlaybackPlan.DirectStream(url: videoURL),
-                isActive: isActivePage,
-                captureBridge: captureBridge,
-                onPlaybackFailed: {}
-            )
-            .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            HStack {
-                Spacer()
-                Button {
-                    guard !isCapturingCover else { return }
-                    MobileHaptics.light()
-                    isCapturingCover = true
-                    Task { @MainActor in
-                        defer { isCapturingCover = false }
-                        if let captured = await captureBridge.captureCurrentFrame?() {
-                            await onSetCoverFrame(captured.jpegData, captured.timestampSeconds)
-                        } else {
-                            onCaptureFailed?()
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        if isCapturingCover {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "camera.viewfinder")
-                                .font(.system(size: 13, weight: .semibold))
-                        }
-                        Text("设当前帧为封面")
-                            .font(.system(size: 13, weight: .semibold))
-                    }
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(MobileTheme.surfaceElevated(for: colorScheme), in: Capsule())
-                    .overlay(Capsule().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth))
-                }
-                .buttonStyle(MobileTactileButtonStyle())
-                .disabled(isCapturingCover)
-                Spacer()
-            }
-        }
+    init(stream: VideoStreamPlaybackPlan.DirectStream) {
+        self.url = stream.url
+        self.httpHeaders = stream.httpHeaders
+        self.overrideMIMEType = stream.overrideMIMEType
     }
 }
 
-private struct MobileStreamingVideoPlayerView: View {
+/// Lets a player hold its own playback lease (Picture in Picture) independent of the detail page's lease.
+struct MobilePlaybackLeaseProvider {
+    let assetID: UUID
+    let begin: @MainActor (UUID) async -> UUID
+    let end: @MainActor (UUID) async -> Void
+
+    @MainActor
+    init(store: MobileAppStore, assetID: UUID) {
+        self.assetID = assetID
+        self.begin = { [weak store] id in await store?.beginPlaybackLease(for: id) ?? UUID() }
+        self.end = { [weak store] token in await store?.endPlaybackLease(token) }
+    }
+}
+
+/// Dark overlay with a reason and recovery actions, shared by the local, stream and web players.
+struct MobilePlaybackFailureOverlay: View {
+    let title: String
+    let message: String?
+    var primaryTitle: String = "重试"
+    var primarySymbol: String = "arrow.clockwise"
+    let onPrimary: () -> Void
+    var secondaryTitle: String? = nil
+    var secondarySymbol: String = "play.rectangle"
+    var onSecondary: (() -> Void)? = nil
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.72)
+            VStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                if let message, !message.isEmpty {
+                    Text(message)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                        .frame(maxWidth: 360)
+                }
+                HStack(spacing: 8) {
+                    Button(action: onPrimary) {
+                        Label(primaryTitle, systemImage: primarySymbol)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.white, in: Capsule())
+                    }
+                    .buttonStyle(MobileTactileButtonStyle())
+                    if let secondaryTitle, let onSecondary {
+                        Button(action: onSecondary) {
+                            Label(secondaryTitle, systemImage: secondarySymbol)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(.white.opacity(0.16), in: Capsule())
+                                .overlay(Capsule().strokeBorder(.white.opacity(0.28), lineWidth: 0.75))
+                        }
+                        .buttonStyle(MobileTactileButtonStyle())
+                    }
+                }
+                .padding(.top, 4)
+            }
+            .padding(20)
+        }
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Black capsule overlay button that captures the current frame as the cover.
+private struct MobileCoverFrameCaptureButton: View {
+    let bridge: MobileVideoPlaybackBridge
+    let onSetCoverFrame: @MainActor (Data, Double?) async -> Void
+    var onCaptureFailed: (() -> Void)? = nil
+    var style: Style = .overlay
+
+    enum Style {
+        case overlay
+        case standalone
+    }
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isCapturingCover = false
+
+    var body: some View {
+        switch style {
+        case .overlay:
+            captureButton.buttonStyle(.plain)
+        case .standalone:
+            captureButton.buttonStyle(MobileTactileButtonStyle())
+        }
+    }
+
+    private var captureButton: some View {
+        Button {
+            guard !isCapturingCover else { return }
+            MobileHaptics.light()
+            isCapturingCover = true
+            Task { @MainActor in
+                defer { isCapturingCover = false }
+                if let captured = await bridge.captureCurrentFrame() {
+                    await onSetCoverFrame(captured.jpegData, captured.timestampSeconds)
+                } else {
+                    onCaptureFailed?()
+                }
+            }
+        } label: {
+            switch style {
+            case .overlay:
+                HStack(spacing: 4) {
+                    if isCapturingCover {
+                        ProgressView().controlSize(.mini).tint(.white)
+                    } else {
+                        Image(systemName: "camera.viewfinder")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    Text("设当前帧为封面")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.black.opacity(0.62), in: Capsule(style: .continuous))
+                .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+            case .standalone:
+                HStack(spacing: 6) {
+                    if isCapturingCover {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "camera.viewfinder")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    Text("设当前帧为封面")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(MobileTheme.surfaceElevated(for: colorScheme), in: Capsule())
+                .overlay(Capsule().strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: MobileTheme.hairlineWidth))
+            }
+        }
+        .disabled(isCapturingCover || !bridge.hasRegisteredPlayer)
+    }
+}
+
+/// Local / downloaded original player with in-place recovery (macOS parity): transient failures retry
+/// automatically (350 ms / 850 ms) from the last position; unsupported media or exhausted retries show
+/// a「重试」overlay (plus「改用在线播放」for a bookmark that also has an online source).
+struct MobileLocalVideoStageView: View {
+    let assetID: UUID
+    let videoURL: URL
+    let isActivePage: Bool
+    var autoPlay: Bool = false
+    let bridge: MobileVideoPlaybackBridge
+    var leaseProvider: MobilePlaybackLeaseProvider? = nil
+    /// Embedded in a post / web card: the cover button floats over the player instead of below it.
+    var embedsCoverButton: Bool = false
+    var onPlayOnline: (() -> Void)? = nil
+    let onSetCoverFrame: @MainActor (Data, Double?) async -> Void
+    var onCaptureFailed: (() -> Void)? = nil
+
+    @State private var failureMessage: String?
+    @State private var manualRetryToken = 0
+
+    var body: some View {
+        VStack(spacing: 10) {
+            MobileVideoPlayerController(
+                source: MobileVideoSource(localURL: videoURL),
+                isActive: isActivePage,
+                autoPlay: autoPlay,
+                bridge: bridge,
+                manualRetryToken: manualRetryToken,
+                leaseProvider: leaseProvider,
+                onUnrecoverableFailure: { message in failureMessage = message },
+                onRecovered: { failureMessage = nil }
+            )
+            .overlay {
+                if let failureMessage {
+                    MobilePlaybackFailureOverlay(
+                        title: "视频暂时无法播放",
+                        message: failureMessage,
+                        onPrimary: {
+                            self.failureMessage = nil
+                            manualRetryToken += 1
+                        },
+                        secondaryTitle: onPlayOnline == nil ? nil : "改用在线播放",
+                        onSecondary: onPlayOnline
+                    )
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if embedsCoverButton && failureMessage == nil && isActivePage {
+                    MobileCoverFrameCaptureButton(
+                        bridge: bridge,
+                        onSetCoverFrame: onSetCoverFrame,
+                        onCaptureFailed: onCaptureFailed
+                    )
+                    .padding(10)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if !embedsCoverButton {
+                HStack {
+                    Spacer()
+                    MobileCoverFrameCaptureButton(
+                        bridge: bridge,
+                        onSetCoverFrame: onSetCoverFrame,
+                        onCaptureFailed: onCaptureFailed,
+                        style: .standalone
+                    )
+                    Spacer()
+                }
+            }
+        }
+        .onChange(of: videoURL) { _, _ in failureMessage = nil }
+    }
+}
+
+struct MobileStreamingVideoPlayerView: View {
     let playbackKey: String
     let coverImage: UIImage?
     let durationText: String?
     let watchURL: URL?
     let openActionLabel: String
     let isActivePage: Bool
+    var autoPlay: Bool = false
+    let bridge: MobileVideoPlaybackBridge
     var onSetCoverFrame: (@MainActor (_ jpegData: Data, _ timestampSeconds: Double?) async -> Void)? = nil
     var onCaptureFailed: (() -> Void)? = nil
     let resolvePlan: () async -> VideoStreamPlaybackPlan
 
     @State private var plan: VideoStreamPlaybackPlan?
     @State private var resolvedPlaybackKey: String?
+    @State private var resolvedAttempt: Int = 0
+    @State private var resolveAttempt: Int = 0
     @State private var isResolving: Bool = true
     @State private var directStreamIndex: Int = 0
     @State private var useEmbedMode: Bool = false
     @State private var allDirectStreamsFailed: Bool = false
-    @State private var captureBridge = MobileVideoFrameCaptureBridge()
-    @State private var isCapturingCover: Bool = false
+    @State private var embedReloadToken: Int = 0
+    @State private var embedFailureMessage: String?
 
     private var activeDirectStream: VideoStreamPlaybackPlan.DirectStream? {
         guard isActivePage,
@@ -2188,9 +2840,17 @@ private struct MobileStreamingVideoPlayerView: View {
         return !plan.directStreams.isEmpty && !allDirectStreamsFailed && plan.embedPlayer != nil
     }
 
+    private var showsEmbedPlayer: Bool {
+        plan?.embedPlayer != nil && (useEmbedMode || allDirectStreamsFailed || (plan?.directStreams.isEmpty == true))
+    }
+
     private var isPlayerMounted: Bool {
-        activeDirectStream != nil
-            || (plan?.embedPlayer != nil && (useEmbedMode || allDirectStreamsFailed || (plan?.directStreams.isEmpty == true)))
+        activeDirectStream != nil || showsEmbedPlayer
+    }
+
+    /// Every direct candidate failed and there is no web player to fall back to.
+    private var isStreamingExhausted: Bool {
+        allDirectStreamsFailed && plan?.embedPlayer == nil
     }
 
     var body: some View {
@@ -2200,18 +2860,40 @@ private struct MobileStreamingVideoPlayerView: View {
             if !isActivePage {
                 coverSurface
             } else if let stream = activeDirectStream {
-                MobileDirectStreamPlayerController(
-                    stream: stream,
+                MobileVideoPlayerController(
+                    source: MobileVideoSource(stream: stream),
                     isActive: isActivePage,
-                    captureBridge: captureBridge,
-                    onPlaybackFailed: handleDirectStreamFailure
+                    autoPlay: autoPlay,
+                    bridge: bridge,
+                    automaticRetryLimit: 1,
+                    retriesOnlyAfterReady: true,
+                    onUnrecoverableFailure: { _ in handleDirectStreamFailure() }
                 )
-            } else if let embed = plan?.embedPlayer, (useEmbedMode || allDirectStreamsFailed || (plan?.directStreams.isEmpty == true)) {
+                .id(stream.url)
+            } else if let embed = plan?.embedPlayer, showsEmbedPlayer {
                 MobileEmbedStreamWebView(
                     embed: embed,
                     isActive: isActivePage,
-                    captureBridge: captureBridge
+                    autoPlay: autoPlay,
+                    bridge: bridge,
+                    reloadToken: embedReloadToken,
+                    onLoadFailed: { message in embedFailureMessage = message }
                 )
+                .overlay {
+                    if let embedFailureMessage {
+                        MobilePlaybackFailureOverlay(
+                            title: "网页播放器加载失败",
+                            message: embedFailureMessage,
+                            onPrimary: {
+                                self.embedFailureMessage = nil
+                                embedReloadToken += 1
+                            },
+                            secondaryTitle: watchURL == nil ? nil : openActionLabel,
+                            secondarySymbol: "arrow.up.right.square",
+                            onSecondary: watchURL.map { url in { UIApplication.shared.open(url) } }
+                        )
+                    }
+                }
             } else {
                 coverSurface
             }
@@ -2232,71 +2914,31 @@ private struct MobileStreamingVideoPlayerView: View {
                         .background(.black.opacity(0.68), in: Capsule(style: .continuous))
                         .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
                     }
-            } else if isActivePage && plan?.hasPlayableSource == false {
+            } else if isActivePage && (plan?.hasPlayableSource == false || isStreamingExhausted) {
                 coverSurface
                     .overlay {
-                        VStack(spacing: 10) {
-                            Image(systemName: "play.slash")
-                                .font(.system(size: 22, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.85))
-                            Text("暂无法直接流式播放此视频")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.92))
-                            if let watchURL {
-                                Button {
-                                    UIApplication.shared.open(watchURL)
-                                } label: {
-                                    Label(openActionLabel, systemImage: "arrow.up.right.square")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
-                                        .background(Color.accentColor, in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(16)
-                        .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        MobilePlaybackFailureOverlay(
+                            title: isStreamingExhausted ? "视频连接已失效" : "暂无法直接流式播放此视频",
+                            message: isStreamingExhausted ? "播放地址可能已过期，点「重试」重新获取" : nil,
+                            onPrimary: { resolveAttempt += 1 },
+                            secondaryTitle: watchURL == nil ? nil : openActionLabel,
+                            secondarySymbol: "arrow.up.right.square",
+                            onSecondary: watchURL.map { url in { UIApplication.shared.open(url) } }
+                        )
                     }
             }
 
-            if isActivePage && !isResolving && isPlayerMounted && (canToggleModes || onSetCoverFrame != nil) {
+            if isActivePage && !isResolving && isPlayerMounted && embedFailureMessage == nil
+                && (canToggleModes || onSetCoverFrame != nil) {
                 VStack {
                     HStack(spacing: 6) {
                         Spacer()
                         if let onSetCoverFrame {
-                            Button {
-                                guard !isCapturingCover else { return }
-                                MobileHaptics.light()
-                                isCapturingCover = true
-                                Task { @MainActor in
-                                    defer { isCapturingCover = false }
-                                    if let captured = await captureBridge.captureCurrentFrame?() {
-                                        await onSetCoverFrame(captured.jpegData, captured.timestampSeconds)
-                                    } else {
-                                        onCaptureFailed?()
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    if isCapturingCover {
-                                        ProgressView().controlSize(.mini).tint(.white)
-                                    } else {
-                                        Image(systemName: "camera.viewfinder")
-                                            .font(.system(size: 11, weight: .semibold))
-                                    }
-                                    Text("设当前帧为封面")
-                                        .font(.system(size: 12, weight: .semibold))
-                                }
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(.black.opacity(0.62), in: Capsule(style: .continuous))
-                                .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isCapturingCover)
+                            MobileCoverFrameCaptureButton(
+                                bridge: bridge,
+                                onSetCoverFrame: onSetCoverFrame,
+                                onCaptureFailed: onCaptureFailed
+                            )
                         }
                         if canToggleModes {
                             Button {
@@ -2322,12 +2964,12 @@ private struct MobileStreamingVideoPlayerView: View {
                 }
             }
         }
-        .task(id: "\(playbackKey):\(isActivePage)") {
+        .task(id: "\(playbackKey):\(isActivePage):\(resolveAttempt)") {
             guard isActivePage else {
                 isResolving = false
                 return
             }
-            if plan != nil && resolvedPlaybackKey == playbackKey {
+            if plan != nil && resolvedPlaybackKey == playbackKey && resolvedAttempt == resolveAttempt {
                 isResolving = false
                 return
             }
@@ -2337,6 +2979,7 @@ private struct MobileStreamingVideoPlayerView: View {
             directStreamIndex = 0
             useEmbedMode = false
             allDirectStreamsFailed = false
+            embedFailureMessage = nil
 
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled else { return }
@@ -2346,6 +2989,7 @@ private struct MobileStreamingVideoPlayerView: View {
 
             plan = resolved
             resolvedPlaybackKey = playbackKey
+            resolvedAttempt = resolveAttempt
             if resolved.directStreams.isEmpty && resolved.embedPlayer != nil {
                 useEmbedMode = true
             }
@@ -2397,104 +3041,351 @@ private struct MobileStreamingVideoPlayerView: View {
     }
 }
 
-private struct MobileDirectStreamPlayerController: UIViewControllerRepresentable {
-    let stream: VideoStreamPlaybackPlan.DirectStream
-    let isActive: Bool
-    let captureBridge: MobileVideoFrameCaptureBridge
-    let onPlaybackFailed: @MainActor () -> Void
+/// Keeps a player alive while Picture in Picture continues after its page or the detail view closed.
+@MainActor
+private enum MobilePictureInPictureKeeper {
+    private static var retained: [ObjectIdentifier: (coordinator: AnyObject, controller: AVPlayerViewController)] = [:]
+
+    static func retain(_ coordinator: AnyObject, controller: AVPlayerViewController) {
+        retained[ObjectIdentifier(coordinator)] = (coordinator, controller)
+    }
+
+    static func release(_ coordinator: AnyObject) {
+        retained.removeValue(forKey: ObjectIdentifier(coordinator))
+    }
+}
+
+/// One `AVPlayerViewController` for local originals and direct streams. A single `AVPlayer` is reused and
+/// items are rebuilt with `replaceCurrentItem` so recovery never tears down Picture in Picture. Playback
+/// starts only when `autoPlay` is on; the audio session is activated only while actually playing.
+struct MobileVideoPlayerController: UIViewControllerRepresentable {
+    let source: MobileVideoSource
+    var isActive: Bool = true
+    var autoPlay: Bool = false
+    var bridge: MobileVideoPlaybackBridge? = nil
+    var manualRetryToken: Int = 0
+    /// Automatic in-place rebuilds before reporting failure (local originals: 2, a single direct stream: 1).
+    var automaticRetryLimit: Int = VideoPlaybackRecovery.automaticRetryDelays.count
+    /// Only retry automatically after the item played once (a stream dropping mid-way), not on first load.
+    var retriesOnlyAfterReady: Bool = false
+    var leaseProvider: MobilePlaybackLeaseProvider? = nil
+    var onUnrecoverableFailure: @MainActor (String) -> Void = { _ in }
+    var onRecovered: @MainActor () -> Void = {}
 
     @MainActor
-    final class Coordinator {
-        var currentStream: VideoStreamPlaybackPlan.DirectStream?
-        var isActive: Bool = false
-        var loadTask: Task<Void, Never>?
-        var statusObservation: NSKeyValueObservation?
-        var videoOutput: AVPlayerItemVideoOutput?
-        weak var captureBridge: MobileVideoFrameCaptureBridge?
-        var onPlaybackFailed: (@MainActor () -> Void)?
-        var didReportFailure = false
+    final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
+        let ownerID = UUID()
+        var source: MobileVideoSource?
+        var isActive = false
+        var autoPlay = false
+        weak var bridge: MobileVideoPlaybackBridge?
+        weak var controller: AVPlayerViewController?
+        var onUnrecoverableFailure: (@MainActor (String) -> Void)?
+        var onRecovered: (@MainActor () -> Void)?
+        var lastManualRetryToken = 0
+        var automaticRetryLimit = VideoPlaybackRecovery.automaticRetryDelays.count
+        var retriesOnlyAfterReady = false
+        var leaseProvider: MobilePlaybackLeaseProvider?
 
-        func attach(
-            stream: VideoStreamPlaybackPlan.DirectStream,
-            to controller: AVPlayerViewController,
-            isActive: Bool,
-            captureBridge: MobileVideoFrameCaptureBridge,
-            onPlaybackFailed: @escaping @MainActor () -> Void
-        ) {
+        private var statusObservation: NSKeyValueObservation?
+        private var playIntentObservation: NSKeyValueObservation?
+        private var failedToEndObserver: NSObjectProtocol?
+        private var timeObserverToken: Any?
+        private weak var timeObserverPlayer: AVPlayer?
+        private var retryTask: Task<Void, Never>?
+        private var automaticRetryCount = 0
+        private var lastKnownTime: CMTime = .zero
+        private var wasPlaying = false
+        private var pendingResume: (time: CMTime, play: Bool)?
+        private var isShowingFailure = false
+        private var itemHasBeenReady = false
+        private var needsRecoveryOnActivate = false
+        private(set) var isPictureInPictureActive = false
+        private var isDetachedForPictureInPicture = false
+        private var pipLeaseToken: UUID?
+        private var pipLeaseTask: Task<Void, Never>?
+
+        func attach(source: MobileVideoSource, to controller: AVPlayerViewController) {
             teardown(controller)
-            currentStream = stream
-            self.isActive = isActive
-            self.captureBridge = captureBridge
-            self.onPlaybackFailed = onPlaybackFailed
-            didReportFailure = false
+            self.source = source
+            self.controller = controller
+            let audio = MobileAudioSessionCoordinator.shared
+            audio.prepareForPlayback()
+            audio.registerPauseHandler(ownerID: ownerID) { [weak self] in
+                self?.controller?.player?.pause()
+            }
 
-            loadTask = Task { @MainActor [weak controller, weak self] in
-                guard !Task.isCancelled, let controller, let self else { return }
-                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-                try? AVAudioSession.sharedInstance().setActive(true)
+            let player = AVPlayer()
+            player.automaticallyWaitsToMinimizeStalling = true
+            controller.player = player
+            installItem(for: source, in: player)
+            installTimeObserver(on: player)
+            installPlayIntentObserver(on: player)
+            if autoPlay && isActive {
+                player.play()
+            }
+        }
 
-                var assetOptions: [String: Any] = [:]
-                if !stream.httpHeaders.isEmpty {
-                    assetOptions["AVURLAssetHTTPHeaderFieldsKey"] = stream.httpHeaders
+        func setActive(_ active: Bool) {
+            let wasActive = isActive
+            isActive = active
+            guard let player = controller?.player else { return }
+            if !active {
+                player.pause()
+                if retryTask != nil {
+                    retryTask?.cancel()
+                    retryTask = nil
+                    needsRecoveryOnActivate = true
                 }
-                if let overrideMIME = stream.overrideMIMEType, !overrideMIME.isEmpty {
-                    assetOptions[AVURLAssetOverrideMIMETypeKey] = overrideMIME
-                }
-                let asset = AVURLAsset(url: stream.url, options: assetOptions.isEmpty ? nil : assetOptions)
-                let playable = (try? await asset.load(.isPlayable)) ?? false
-                guard !Task.isCancelled else { return }
-                guard playable else {
-                    self.reportFailureOnce()
-                    return
-                }
+            } else if !wasActive, needsRecoveryOnActivate {
+                needsRecoveryOnActivate = false
+                rebuildItem(resumeAt: lastKnownTime, play: false)
+            }
+        }
 
-                let item = AVPlayerItem(asset: asset)
+        /// Manual「重试」: always rebuilds the item and resumes from the last known position.
+        func retryManually() {
+            retryTask?.cancel()
+            retryTask = nil
+            automaticRetryCount = 0
+            rebuildItem(resumeAt: lastKnownTime, play: isActive)
+        }
+
+        private func installItem(for source: MobileVideoSource, in player: AVPlayer) {
+            statusObservation?.invalidate()
+            if let failedToEndObserver {
+                NotificationCenter.default.removeObserver(failedToEndObserver)
+                self.failedToEndObserver = nil
+            }
+
+            var assetOptions: [String: Any] = [:]
+            if !source.httpHeaders.isEmpty {
+                assetOptions["AVURLAssetHTTPHeaderFieldsKey"] = source.httpHeaders
+            }
+            if let overrideMIME = source.overrideMIMEType, !overrideMIME.isEmpty {
+                assetOptions[AVURLAssetOverrideMIMETypeKey] = overrideMIME
+            }
+            let asset = AVURLAsset(url: source.url, options: assetOptions.isEmpty ? nil : assetOptions)
+            let item = AVPlayerItem(asset: asset)
+            if !source.url.isFileURL {
                 item.preferredForwardBufferDuration = 12
-                let output = VideoFrameCapture.makeVideoOutput()
-                item.add(output)
-                self.videoOutput = output
+            }
+            let output = VideoFrameCapture.makeVideoOutput()
+            item.add(output)
+            itemHasBeenReady = false
 
-                self.statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
-                    if observedItem.status == .failed {
-                        Task { @MainActor [weak self] in
-                            self?.reportFailureOnce()
-                        }
-                    }
+            let itemID = ObjectIdentifier(item)
+            statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+                let status = observedItem.status
+                Task { @MainActor [weak self] in
+                    // Ignore late callbacks from an item that has since been replaced by a retry.
+                    guard let self, let current = self.controller?.player?.currentItem,
+                          ObjectIdentifier(current) == itemID else { return }
+                    self.handleItemStatus(status)
                 }
-                let player = AVPlayer(playerItem: item)
-                player.automaticallyWaitsToMinimizeStalling = true
-                controller.player = player
-                self.captureBridge?.captureCurrentFrame = { [weak player, weak output] in
-                    guard let player,
-                          let result = await VideoFrameCapture.captureCurrentFrameJPEG(from: player, videoOutput: output) else {
-                        return nil
-                    }
-                    return (result.jpegData, result.timestampSeconds)
+            }
+            failedToEndObserver = NotificationCenter.default.addObserver(
+                forName: AVPlayerItem.failedToPlayToEndTimeNotification,
+                object: item,
+                queue: .main
+            ) { [weak self] note in
+                let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+                let message = error?.localizedDescription
+                let retryable = VideoPlaybackRecovery.isRetryable(error)
+                MainActor.assumeIsolated {
+                    guard let self, let current = self.controller?.player?.currentItem,
+                          ObjectIdentifier(current) == itemID else { return }
+                    self.handleFailure(message: message, retryable: retryable)
                 }
-                if self.isActive {
-                    player.play()
+            }
+
+            player.replaceCurrentItem(with: item)
+            bridge?.registerPlayer(player, ownerID: ownerID, videoOutput: output)
+        }
+
+        private func installTimeObserver(on player: AVPlayer) {
+            let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+            timeObserverPlayer = player
+            timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+                MainActor.assumeIsolated {
+                    guard let self, let player = self.controller?.player,
+                          player.currentItem?.status == .readyToPlay else { return }
+                    if time.isValid, time.seconds.isFinite, time.seconds > 0 {
+                        self.lastKnownTime = time
+                    }
+                    if player.timeControlStatus == .playing {
+                        self.automaticRetryCount = 0
+                    }
                 }
             }
         }
 
-        private func reportFailureOnce() {
-            guard !didReportFailure else { return }
-            didReportFailure = true
-            onPlaybackFailed?()
+        /// Tracks real play / pause transitions: drives the audio session and remembers the user's intent,
+        /// ignoring the implicit rate drop AVFoundation applies when the item itself fails.
+        private func installPlayIntentObserver(on player: AVPlayer) {
+            playIntentObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observedPlayer, _ in
+                let status = observedPlayer.timeControlStatus
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let audio = MobileAudioSessionCoordinator.shared
+                    if status == .playing {
+                        audio.playerDidStartPlaying(ownerID: self.ownerID)
+                    } else if status == .paused {
+                        audio.playerDidStop(ownerID: self.ownerID)
+                    }
+                    guard let item = self.controller?.player?.currentItem,
+                          item.status != .failed, item.error == nil, self.retryTask == nil,
+                          self.pendingResume == nil else { return }
+                    self.wasPlaying = status != .paused
+                }
+            }
+        }
+
+        private func handleItemStatus(_ status: AVPlayerItem.Status) {
+            guard let player = controller?.player else { return }
+            switch status {
+            case .failed:
+                let error = player.currentItem?.error as NSError?
+                handleFailure(message: error?.localizedDescription, retryable: VideoPlaybackRecovery.isRetryable(error))
+            case .readyToPlay:
+                itemHasBeenReady = true
+                if isShowingFailure {
+                    isShowingFailure = false
+                    onRecovered?()
+                }
+                if let resume = pendingResume {
+                    pendingResume = nil
+                    let itemID = player.currentItem.map(ObjectIdentifier.init)
+                    player.seek(to: resume.time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                        Task { @MainActor [weak self] in
+                            guard finished, resume.play, let self, self.isActive,
+                                  let player = self.controller?.player,
+                                  player.currentItem.map(ObjectIdentifier.init) == itemID else { return }
+                            player.play()
+                        }
+                    }
+                }
+            default:
+                break
+            }
+        }
+
+        private func handleFailure(message: String?, retryable: Bool) {
+            guard retryTask == nil, controller?.player != nil else { return }
+            let resumePlaying = wasPlaying && isActive
+            let limit = min(automaticRetryLimit, VideoPlaybackRecovery.automaticRetryDelays.count)
+            let mayRetry = retryable
+                && isActive
+                && automaticRetryCount < limit
+                && (!retriesOnlyAfterReady || itemHasBeenReady)
+            if mayRetry {
+                let delay = VideoPlaybackRecovery.automaticRetryDelays[automaticRetryCount]
+                automaticRetryCount += 1
+                let resumeTime = lastKnownTime
+                retryTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: delay)
+                    guard let self, !Task.isCancelled else { return }
+                    self.retryTask = nil
+                    self.rebuildItem(resumeAt: resumeTime, play: resumePlaying)
+                }
+                return
+            }
+            isShowingFailure = true
+            onUnrecoverableFailure?(message ?? "无法读取该视频文件")
+        }
+
+        private func rebuildItem(resumeAt time: CMTime, play: Bool) {
+            guard let source, let player = controller?.player else { return }
+            // `installItem` re-registers the same owner with the new output so clip loops survive a retry.
+            pendingResume = (time, play)
+            installItem(for: source, in: player)
+        }
+
+        // MARK: Picture in Picture
+
+        func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
+            isPictureInPictureActive = true
+            guard pipLeaseToken == nil, pipLeaseTask == nil, let lease = leaseProvider else { return }
+            pipLeaseTask = Task { @MainActor [weak self] in
+                let token = await lease.begin(lease.assetID)
+                guard let self else {
+                    await lease.end(token)
+                    return
+                }
+                self.pipLeaseTask = nil
+                if self.isPictureInPictureActive && self.pipLeaseToken == nil {
+                    self.pipLeaseToken = token
+                } else {
+                    await lease.end(token)
+                }
+            }
+        }
+
+        func playerViewControllerDidStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
+            isPictureInPictureActive = false
+            releasePictureInPictureLease()
+            if isDetachedForPictureInPicture {
+                isDetachedForPictureInPicture = false
+                teardown(playerViewController)
+                MobilePictureInPictureKeeper.release(self)
+            }
+        }
+
+        func playerViewController(
+            _ playerViewController: AVPlayerViewController,
+            restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+        ) {
+            completionHandler(!isDetachedForPictureInPicture)
+        }
+
+        /// The page went away while PiP keeps playing: stay alive (with the PiP lease) until PiP stops.
+        func detachKeepingPictureInPicture(_ controller: AVPlayerViewController) {
+            isDetachedForPictureInPicture = true
+            bridge?.unregister(ownerID: ownerID)
+            bridge = nil
+            onUnrecoverableFailure = nil
+            onRecovered = nil
+            MobilePictureInPictureKeeper.retain(self, controller: controller)
+        }
+
+        private func releasePictureInPictureLease() {
+            pipLeaseTask?.cancel()
+            pipLeaseTask = nil
+            guard let token = pipLeaseToken, let lease = leaseProvider else { return }
+            pipLeaseToken = nil
+            Task { @MainActor in await lease.end(token) }
         }
 
         func teardown(_ controller: AVPlayerViewController) {
-            isActive = false
-            loadTask?.cancel()
-            loadTask = nil
+            retryTask?.cancel()
+            retryTask = nil
             statusObservation?.invalidate()
             statusObservation = nil
-            captureBridge?.captureCurrentFrame = nil
-            videoOutput = nil
+            playIntentObservation?.invalidate()
+            playIntentObservation = nil
+            if let failedToEndObserver {
+                NotificationCenter.default.removeObserver(failedToEndObserver)
+                self.failedToEndObserver = nil
+            }
+            if let timeObserverToken {
+                timeObserverPlayer?.removeTimeObserver(timeObserverToken)
+                self.timeObserverToken = nil
+            }
+            timeObserverPlayer = nil
+            bridge?.unregister(ownerID: ownerID)
+            MobileAudioSessionCoordinator.shared.unregister(ownerID: ownerID)
+            releasePictureInPictureLease()
             controller.player?.pause()
             controller.player?.replaceCurrentItem(with: nil)
             controller.player = nil
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            source = nil
+            automaticRetryCount = 0
+            lastKnownTime = .zero
+            wasPlaying = false
+            pendingResume = nil
+            isShowingFailure = false
+            itemHasBeenReady = false
+            needsRecoveryOnActivate = false
         }
     }
 
@@ -2508,49 +3399,87 @@ private struct MobileDirectStreamPlayerController: UIViewControllerRepresentable
         vc.entersFullScreenWhenPlaybackBegins = false
         vc.allowsPictureInPicturePlayback = true
         vc.view.backgroundColor = .black
-        context.coordinator.attach(
-            stream: stream,
-            to: vc,
-            isActive: isActive,
-            captureBridge: captureBridge,
-            onPlaybackFailed: onPlaybackFailed
-        )
+        let coordinator = context.coordinator
+        vc.delegate = coordinator
+        sync(coordinator)
+        coordinator.lastManualRetryToken = manualRetryToken
+        coordinator.attach(source: source, to: vc)
         return vc
     }
 
     func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
-        context.coordinator.isActive = isActive
-        context.coordinator.captureBridge = captureBridge
-        context.coordinator.onPlaybackFailed = onPlaybackFailed
-        if context.coordinator.currentStream != stream {
-            context.coordinator.attach(
-                stream: stream,
-                to: uiViewController,
-                isActive: isActive,
-                captureBridge: captureBridge,
-                onPlaybackFailed: onPlaybackFailed
-            )
+        let coordinator = context.coordinator
+        sync(coordinator)
+        if coordinator.source != source {
+            coordinator.lastManualRetryToken = manualRetryToken
+            coordinator.attach(source: source, to: uiViewController)
             return
         }
-        if !isActive {
-            uiViewController.player?.pause()
+        coordinator.setActive(isActive)
+        if coordinator.lastManualRetryToken != manualRetryToken {
+            coordinator.lastManualRetryToken = manualRetryToken
+            coordinator.retryManually()
         }
     }
 
     static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: Coordinator) {
+        if coordinator.isPictureInPictureActive {
+            coordinator.detachKeepingPictureInPicture(uiViewController)
+            return
+        }
         coordinator.teardown(uiViewController)
+    }
+
+    private func sync(_ coordinator: Coordinator) {
+        coordinator.autoPlay = autoPlay
+        coordinator.bridge = bridge
+        coordinator.onUnrecoverableFailure = onUnrecoverableFailure
+        coordinator.onRecovered = onRecovered
+        coordinator.automaticRetryLimit = automaticRetryLimit
+        coordinator.retriesOnlyAfterReady = retriesOnlyAfterReady
+        coordinator.leaseProvider = leaseProvider
+        if coordinator.source == nil {
+            coordinator.isActive = isActive
+        }
     }
 }
 
-private struct MobileEmbedStreamWebView: UIViewRepresentable {
+/// Platform web player fallback. Honors the auto-play preference (no autoplay and user-initiated media
+/// by default), reports load failures / web content process termination so the stage can offer「重试」.
+struct MobileEmbedStreamWebView: UIViewRepresentable {
     let embed: VideoStreamPlaybackPlan.EmbedPlayer
     let isActive: Bool
-    let captureBridge: MobileVideoFrameCaptureBridge
+    var autoPlay: Bool = false
+    let bridge: MobileVideoPlaybackBridge
+    var reloadToken: Int = 0
+    var onLoadFailed: @MainActor (String) -> Void = { _ in }
 
     @MainActor
-    final class Coordinator {
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        let ownerID = UUID()
         var loadedEmbed: VideoStreamPlaybackPlan.EmbedPlayer?
-        weak var captureBridge: MobileVideoFrameCaptureBridge?
+        var loadedAutoPlay = false
+        var loadedReloadToken = 0
+        weak var bridge: MobileVideoPlaybackBridge?
+        var onLoadFailed: (@MainActor (String) -> Void)?
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            report(error)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            report(error)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            onLoadFailed?("网页播放器已被系统回收，点「重试」重新加载")
+        }
+
+        private func report(_ error: Error) {
+            let nsError = error as NSError
+            guard !(nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled) else { return }
+            onLoadFailed?(nsError.localizedDescription)
+        }
     }
 
     func makeCoordinator() -> Coordinator {
@@ -2561,7 +3490,7 @@ private struct MobileEmbedStreamWebView: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
-        config.mediaTypesRequiringUserActionForPlayback = []
+        config.mediaTypesRequiringUserActionForPlayback = autoPlay ? [] : .all
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.isOpaque = false
         webView.backgroundColor = .black
@@ -2570,19 +3499,28 @@ private struct MobileEmbedStreamWebView: UIViewRepresentable {
         if let ua = embed.userAgent {
             webView.customUserAgent = ua
         }
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
-        context.coordinator.captureBridge = captureBridge
-        registerSnapshotBridge(for: webView)
-        loadEmbed(embed, into: webView, coordinator: context.coordinator)
+        MobileAudioSessionCoordinator.shared.prepareForPlayback()
+        let coordinator = context.coordinator
+        webView.navigationDelegate = coordinator
+        coordinator.onLoadFailed = onLoadFailed
+        coordinator.bridge = bridge
+        coordinator.loadedReloadToken = reloadToken
+        registerSnapshotBridge(for: webView, coordinator: coordinator)
+        loadEmbed(embed, into: webView, coordinator: coordinator)
         return webView
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
-        context.coordinator.captureBridge = captureBridge
-        registerSnapshotBridge(for: uiView)
-        if context.coordinator.loadedEmbed != embed {
-            loadEmbed(embed, into: uiView, coordinator: context.coordinator)
+        let coordinator = context.coordinator
+        coordinator.onLoadFailed = onLoadFailed
+        if coordinator.bridge !== bridge {
+            coordinator.bridge?.unregister(ownerID: coordinator.ownerID)
+            coordinator.bridge = bridge
+            registerSnapshotBridge(for: uiView, coordinator: coordinator)
+        }
+        if coordinator.loadedEmbed != embed || coordinator.loadedReloadToken != reloadToken {
+            coordinator.loadedReloadToken = reloadToken
+            loadEmbed(embed, into: uiView, coordinator: coordinator)
         }
         if !isActive {
             uiView.pauseAllMediaPlayback(completionHandler: nil)
@@ -2591,17 +3529,19 @@ private struct MobileEmbedStreamWebView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
-        coordinator.captureBridge?.captureCurrentFrame = nil
+        coordinator.bridge?.unregister(ownerID: coordinator.ownerID)
+        coordinator.onLoadFailed = nil
+        uiView.navigationDelegate = nil
         uiView.pauseAllMediaPlayback(completionHandler: nil)
         uiView.closeAllMediaPresentations(completionHandler: nil)
         uiView.stopLoading()
         uiView.loadHTMLString("<html></html>", baseURL: nil)
         coordinator.loadedEmbed = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        MobileAudioSessionCoordinator.shared.webPlayerDidTearDown()
     }
 
-    private func registerSnapshotBridge(for webView: WKWebView) {
-        captureBridge.captureCurrentFrame = { [weak webView] in
+    private func registerSnapshotBridge(for webView: WKWebView, coordinator: Coordinator) {
+        bridge.register(ownerID: coordinator.ownerID) { [weak webView] in
             guard let webView else { return nil }
             let config = WKSnapshotConfiguration()
             config.afterScreenUpdates = false
@@ -2620,7 +3560,8 @@ private struct MobileEmbedStreamWebView: UIViewRepresentable {
         coordinator: Coordinator
     ) {
         coordinator.loadedEmbed = embed
-        let (html, baseURL) = VideoPlatformResolver.embedHTML(for: embed)
+        coordinator.loadedAutoPlay = autoPlay
+        let (html, baseURL) = VideoPlatformResolver.embedHTML(for: embed, autoPlay: autoPlay)
         webView.loadHTMLString(html, baseURL: baseURL)
     }
 }
@@ -3116,6 +4057,7 @@ private struct DetailInspectorPanel: View {
     let onFilterByColor: (String) -> Void
     let onFilterByTag: (String) -> Void
     let onDismissDetail: () -> Void
+    var onReleaseLocalVideo: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.mobileAccentSource) private var accentSource
@@ -3164,6 +4106,72 @@ private struct DetailInspectorPanel: View {
 
     private var activeAccent: Color {
         MobileTheme.accent(for: colorScheme, source: accentSource)
+    }
+
+    /// Storage state of a bookmark's bound video, with release (via the detail page so its own player
+    /// and lease step aside first) or in-place download.
+    @ViewBuilder
+    private var inspectorBookmarkVideoControls: some View {
+        if asset.isReleasableBookmarkVideo {
+            HStack(spacing: 8) {
+                Label(
+                    asset.pinnedOffline ? "本地视频（离线保留）" : "本地视频（临时缓存）",
+                    systemImage: "checkmark.circle.fill"
+                )
+                .font(MobileTheme.text(.body, weight: .medium))
+                .foregroundStyle(MobileTheme.positive(for: colorScheme))
+                Spacer(minLength: 4)
+                if asset.fileSizeBytes > 0 {
+                    Text(MobileFormatters.byteCount(asset.fileSizeBytes))
+                        .font(MobileTheme.text(.caption).monospacedDigit())
+                        .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                }
+            }
+            Button {
+                MobileHaptics.light()
+                if let onReleaseLocalVideo {
+                    onReleaseLocalVideo()
+                } else {
+                    let id = asset.id
+                    Task { await store.releaseBookmarkLocalVideos(assetIDs: [id], forcePinned: true) }
+                }
+            } label: {
+                Label("释放本地缓存，还原为在线书签", systemImage: "icloud.and.arrow.up")
+            }
+            .buttonStyle(MobileButtonStyle(.standard, size: .sm, fullWidth: true))
+            .disabled(store.isManagingVideoCache)
+        } else if asset.hasPlayableBoundVideo {
+            Label("原视频在云端，播放时自动拉取", systemImage: "icloud")
+                .font(MobileTheme.text(.body))
+                .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+        } else {
+            Button {
+                MobileHaptics.light()
+                let target = asset
+                Task { await store.downloadBookmarkVideoInPlace(target, storagePolicy: .temporaryCache) }
+            } label: {
+                HStack(spacing: 6) {
+                    if store.isExtractingSocialMedia {
+                        ProgressView().controlSize(.mini).tint(.white)
+                    } else {
+                        Image(systemName: "arrow.down.circle")
+                    }
+                    Text(store.isExtractingSocialMedia ? "正在下载视频…" : "下载到本地（临时缓存）")
+                }
+            }
+            .buttonStyle(MobileButtonStyle(.accent, size: .sm, fullWidth: true))
+            .disabled(store.isExtractingSocialMedia)
+
+            Button {
+                MobileHaptics.light()
+                let target = asset
+                Task { await store.downloadBookmarkVideoInPlace(target, storagePolicy: .pinOffline) }
+            } label: {
+                Label("下载并离线保留", systemImage: "pin")
+            }
+            .buttonStyle(MobileButtonStyle(.standard, size: .sm, fullWidth: true))
+            .disabled(store.isExtractingSocialMedia)
+        }
     }
 
     private var supportsVideoClips: Bool {
@@ -3547,9 +4555,14 @@ private struct DetailInspectorPanel: View {
                         .presentationDetents([.medium, .large])
                     }
 
-                    Toggle("离线置顶原图", isOn: Binding(
+                    Toggle(asset.isReleasableBookmarkVideo ? "离线保留原视频" : "离线置顶原图", isOn: Binding(
                         get: { asset.pinnedOffline },
                         set: { next in
+                            if asset.isReleasableBookmarkVideo {
+                                let id = asset.id
+                                Task { await store.setDownloadedVideoPinnedOffline(assetID: id, pinned: next) }
+                                return
+                            }
                             Task {
                                 await store.patchAssets(
                                     AssetBatchPatch(assetIDs: [asset.id], pinnedOffline: next),
@@ -3579,10 +4592,19 @@ private struct DetailInspectorPanel: View {
                     videoClipAnnotationsSection
                 }
 
-                if showsSocial, let post = asset.richMetadata?.socialPost, (!post.effectiveAttachments.isEmpty || post.isZeroDownloadVideoBookmark) {
+                if showsSocial, asset.mediaKind == .webBookmark,
+                   asset.hasPlayableBoundVideo || asset.richMetadata?.socialPost?.isZeroDownloadVideoBookmark == true
+                    || asset.richMetadata?.webPage?.attachments.contains(where: { $0.kind == .video }) == true {
+                    MobileInspectorSection(
+                        "本地视频",
+                        isExpanded: sectionExpandedBinding(for: .socialMediaExtract)
+                    ) {
+                        inspectorBookmarkVideoControls
+                    }
+                } else if showsSocial, let post = asset.richMetadata?.socialPost, !post.effectiveAttachments.isEmpty {
                     let attachments = post.effectiveAttachments
                     MobileInspectorSection(
-                        post.isZeroDownloadVideoBookmark ? "视频保存" : "帖子媒体（\(attachments.count) 项）",
+                        "帖子媒体（\(attachments.count) 项）",
                         isExpanded: sectionExpandedBinding(for: .socialMediaExtract)
                     ) {
                         Button {
@@ -3594,14 +4616,12 @@ private struct DetailInspectorPanel: View {
                                 if store.isExtractingSocialMedia {
                                     ProgressView().controlSize(.mini).tint(.white)
                                 } else {
-                                    Image(systemName: post.isZeroDownloadVideoBookmark ? "film.stack" : "square.and.arrow.down.on.square")
+                                    Image(systemName: "square.and.arrow.down.on.square")
                                 }
                                 Text(
                                     store.isExtractingSocialMedia
-                                        ? (post.isZeroDownloadVideoBookmark ? "正在保存视频…" : "正在提取…")
-                                        : (post.isZeroDownloadVideoBookmark
-                                            ? "保存视频为独立素材"
-                                            : "全部提取为独立素材（\(attachments.count) 项）")
+                                        ? "正在提取…"
+                                        : "全部提取为独立素材（\(attachments.count) 项）"
                                 )
                             }
                         }

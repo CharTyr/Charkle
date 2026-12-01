@@ -2430,6 +2430,20 @@ struct MasonryGalleryView: View {
                     Divider()
                 }
 
+                let releasableVideoIDs = displayedAssets
+                    .filter { store.selectedAssetIDs.contains($0.id) && $0.isReleasableBookmarkVideo }
+                    .map(\.id)
+                if !releasableVideoIDs.isEmpty {
+                    Button {
+                        MobileHaptics.light()
+                        Task { await store.releaseBookmarkLocalVideos(assetIDs: releasableVideoIDs, forcePinned: false) }
+                    } label: {
+                        Label("释放本地视频缓存（\(releasableVideoIDs.count) 项）", systemImage: "icloud.and.arrow.up")
+                    }
+                    .disabled(store.isManagingVideoCache)
+                    Divider()
+                }
+
                 Button {
                     let ids = Array(store.selectedAssetIDs)
                     let title = "Charkle参考(\(ids.count))"
@@ -2742,8 +2756,8 @@ struct GalleryCardView: View {
             onTap()
         } label: {
             Label(
-                asset.isExternalWebLink ? "在浏览器中打开" : "快速预览",
-                systemImage: asset.isExternalWebLink ? "safari" : "eye"
+                asset.mobileOpensExternallyOnTap ? "在浏览器中打开" : "快速预览",
+                systemImage: asset.mobileOpensExternallyOnTap ? "safari" : "eye"
             )
         }
 
@@ -2959,28 +2973,34 @@ struct GalleryCardView: View {
 
                 if let post = asset.richMetadata?.socialPost, (!post.effectiveAttachments.isEmpty || post.isZeroDownloadVideoBookmark) {
                     Divider()
-                    Button {
-                        let target = asset
-                        Task { _ = await store.extractAllMediaFromSocialPost(postAsset: target) }
-                    } label: {
-                        Label(
-                            post.isZeroDownloadVideoBookmark
-                                ? "保存视频为独立素材"
-                                : "提取帖子媒体（\(post.effectiveAttachments.count) 项）",
-                            systemImage: post.isZeroDownloadVideoBookmark ? "film.stack" : "square.and.arrow.down.on.square"
-                        )
+                    if post.isZeroDownloadVideoBookmark {
+                        MobileBookmarkVideoCacheMenuItems(store: store, asset: asset, offersDownload: true)
+                    } else {
+                        Button {
+                            let target = asset
+                            Task { _ = await store.extractAllMediaFromSocialPost(postAsset: target) }
+                        } label: {
+                            Label(
+                                "提取帖子媒体（\(post.effectiveAttachments.count) 项）",
+                                systemImage: "square.and.arrow.down.on.square"
+                            )
+                        }
                     }
                 } else if let web = asset.richMetadata?.webPage, !web.attachments.isEmpty {
                     Divider()
-                    Button {
-                        let target = asset
-                        Task { _ = await store.extractAllMediaFromLinkAsset(target) }
-                    } label: {
-                        Label(
-                            web.hasVideo ? "保存网页视频为独立素材" : "提取网页媒体（\(web.attachments.count) 项）",
-                            systemImage: web.hasVideo ? "film.stack" : "square.and.arrow.down.on.square"
-                        )
+                    if web.hasVideo {
+                        MobileBookmarkVideoCacheMenuItems(store: store, asset: asset, offersDownload: true)
+                    } else {
+                        Button {
+                            let target = asset
+                            Task { _ = await store.extractAllMediaFromLinkAsset(target) }
+                        } label: {
+                            Label("提取网页媒体（\(web.attachments.count) 项）", systemImage: "square.and.arrow.down.on.square")
+                        }
                     }
+                } else if asset.isReleasableBookmarkVideo {
+                    Divider()
+                    MobileBookmarkVideoCacheMenuItems(store: store, asset: asset)
                 }
 
                 Divider()
@@ -3113,6 +3133,37 @@ private struct BatchBoardPickerSheet: View {
             ToolbarItem(placement: .cancellationAction) {
                 Button("取消", action: onDone)
             }
+        }
+    }
+}
+
+// MARK: - Bookmark Video Cache Menu Items (Gallery Long-Press)
+
+/// Long-press menu entries for a bookmark's in-place video: release the local copy when it is on this
+/// device, otherwise (when `offersDownload`) download it back onto the bookmark as a temporary cache.
+struct MobileBookmarkVideoCacheMenuItems: View {
+    @Bindable var store: MobileAppStore
+    let asset: AssetRecord
+    var offersDownload: Bool = false
+
+    var body: some View {
+        if asset.isReleasableBookmarkVideo {
+            Button {
+                let id = asset.id
+                MobileHaptics.light()
+                Task { await store.releaseBookmarkLocalVideos(assetIDs: [id], forcePinned: true) }
+            } label: {
+                Label("释放本地视频缓存", systemImage: "icloud.and.arrow.up")
+            }
+            .disabled(store.isManagingVideoCache)
+        } else if offersDownload && !asset.hasPlayableBoundVideo {
+            Button {
+                let target = asset
+                Task { await store.downloadBookmarkVideoInPlace(target, storagePolicy: .temporaryCache) }
+            } label: {
+                Label("下载视频到本地", systemImage: "arrow.down.circle")
+            }
+            .disabled(store.isExtractingSocialMedia)
         }
     }
 }

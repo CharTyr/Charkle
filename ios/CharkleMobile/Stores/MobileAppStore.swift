@@ -166,6 +166,18 @@ final class MobileAppStore {
     var lastSyncReport: SyncReport?
     var cacheStats: CacheStats = CacheStats()
 
+    // MARK: - Video Playback & Downloaded Video Cache
+    /// Shared Quick Look preferences (global mode, 8 per-format rules, auto-play). Local to this device.
+    var quickLookPreferences: QuickLookPreviewPreferences = QuickLookPreviewPreferences() {
+        didSet {
+            guard quickLookPreferences != oldValue else { return }
+            persistQuickLookPreferences()
+        }
+    }
+    var downloadedVideoCacheItems: [DownloadedVideoCacheItem] = []
+    var isManagingVideoCache: Bool = false
+    static let quickLookPreferencesDefaultsKey = "com.charkle.mobile.quickLookPreviewPreferences"
+
     // MARK: - Capture & UI Feedback
     var isIngesting: Bool = false
     var isExtractingSocialMedia: Bool = false
@@ -226,6 +238,10 @@ final class MobileAppStore {
         }
         if let savedRecentFolders = defaults.stringArray(forKey: Self.recentFoldersDefaultsKey) {
             self.recentFolderIDs = savedRecentFolders.compactMap(UUID.init(uuidString:))
+        }
+        if let data = defaults.data(forKey: Self.quickLookPreferencesDefaultsKey),
+           let decoded = try? JSONDecoder().decode(QuickLookPreviewPreferences.self, from: data) {
+            self.quickLookPreferences = decoded
         }
         registerNotifications()
     }
@@ -1369,7 +1385,7 @@ final class MobileAppStore {
                         showToast(
                             "已收藏\(post.platform.displayName)视频（含封面\(summarySuffix)）",
                             tone: .success,
-                            actionTitle: "保存视频",
+                            actionTitle: "下载视频",
                             onAction: { [weak self] in
                                 guard let self else { return }
                                 Task {
@@ -1484,12 +1500,14 @@ final class MobileAppStore {
 
     /// Extracts a single photo/video/GIF attachment from a saved social post into a standalone library asset,
     /// preserving full originating post provenance (author, handle, body excerpt, platform tag, and source URL).
+    /// Zero-download video bookmarks are bound back onto the bookmark itself (in-place), matching macOS.
     @discardableResult
     func extractMediaFromSocialPost(
         postAsset: AssetRecord,
         attachment: SocialMediaAttachment,
         index: Int,
-        quiet: Bool = false
+        quiet: Bool = false,
+        storagePolicy: VideoBookmarkStoragePolicy = .temporaryCache
     ) async -> AssetRecord? {
         guard let post = postAsset.richMetadata?.socialPost else {
             if !quiet {
@@ -1510,7 +1528,7 @@ final class MobileAppStore {
 
         if !quiet {
             if post.isZeroDownloadVideoBookmark {
-                showToast("正在从\(post.platform.displayName)保存视频原文件…", tone: .info)
+                showToast("正在从\(post.platform.displayName)下载视频到本地…", tone: .info)
             } else {
                 showToast("正在提取第 \(index + 1) 项\(attachment.kind.localizedLabel)…", tone: .info)
             }
@@ -1537,11 +1555,19 @@ final class MobileAppStore {
                     to: tempDir,
                     baseName: post.articleTitle ?? baseName
                 )
-                created = try await engine.ingest(
-                    [.fileURL(videoFile)],
-                    targetFolderID: postAsset.folderID,
-                    targetBoardID: nil
+                let bound = try await bindVideoFileToBookmark(
+                    assetID: postAsset.id,
+                    fileURL: videoFile,
+                    storagePolicy: storagePolicy
                 )
+                if !quiet {
+                    MobileHaptics.success()
+                    showToast(Self.boundVideoToast(for: storagePolicy), tone: .success)
+                    if hasConnectedCloudBackend {
+                        Task { await self.syncNow(quiet: true) }
+                    }
+                }
+                return bound
             } else if attachment.kind == .video || attachment.kind == .gif {
                 guard let mediaURL = URL(string: attachment.url) else { return nil }
                 var localVideoFile: URL?
@@ -1662,12 +1688,16 @@ final class MobileAppStore {
         }
     }
 
+    /// Web bookmark videos are bound back onto the bookmark (in-place); images, GIFs and extra videos
+    /// beyond the first are still extracted as standalone assets.
     @discardableResult
     func extractMediaFromWebPageAsset(
         webAsset: AssetRecord,
         attachment: SocialMediaAttachment,
         index: Int,
-        quiet: Bool = false
+        quiet: Bool = false,
+        bindVideoToBookmark: Bool = true,
+        storagePolicy: VideoBookmarkStoragePolicy = .temporaryCache
     ) async -> AssetRecord? {
         guard let web = webAsset.richMetadata?.webPage else { return nil }
         let startedStandalone = !isExtractingSocialMedia
@@ -1675,7 +1705,7 @@ final class MobileAppStore {
         defer { if startedStandalone { isExtractingSocialMedia = false } }
 
         if !quiet {
-            showToast(attachment.kind == .video ? "正在保存网页视频…" : "正在提取网页图片…", tone: .info)
+            showToast(attachment.kind == .video ? "正在下载网页视频…" : "正在提取网页图片…", tone: .info)
         }
         do {
             let tempDir = FileManager.default.temporaryDirectory
@@ -1693,6 +1723,21 @@ final class MobileAppStore {
                     to: tempDir,
                     baseName: baseName
                 )
+                if bindVideoToBookmark && webAsset.mediaKind == .webBookmark && attachment.kind == .video {
+                    let bound = try await bindVideoFileToBookmark(
+                        assetID: webAsset.id,
+                        fileURL: videoFile,
+                        storagePolicy: storagePolicy
+                    )
+                    if !quiet {
+                        MobileHaptics.success()
+                        showToast(Self.boundVideoToast(for: storagePolicy), tone: .success)
+                        if hasConnectedCloudBackend {
+                            Task { await self.syncNow(quiet: true) }
+                        }
+                    }
+                    return bound
+                }
                 created = try await engine.ingest([.fileURL(videoFile)], targetFolderID: webAsset.folderID, targetBoardID: nil)
             } else {
                 guard let mediaURL = URL(string: attachment.url) else { return nil }
@@ -1779,9 +1824,13 @@ final class MobileAppStore {
     }
 
     @discardableResult
-    func extractAllMediaFromLinkAsset(_ asset: AssetRecord, quiet: Bool = false) async -> [AssetRecord] {
+    func extractAllMediaFromLinkAsset(
+        _ asset: AssetRecord,
+        quiet: Bool = false,
+        videoStoragePolicy: VideoBookmarkStoragePolicy = .temporaryCache
+    ) async -> [AssetRecord] {
         if asset.richMetadata?.socialPost != nil {
-            return await extractAllMediaFromSocialPost(postAsset: asset, quiet: quiet)
+            return await extractAllMediaFromSocialPost(postAsset: asset, quiet: quiet, videoStoragePolicy: videoStoragePolicy)
         }
         guard let web = asset.richMetadata?.webPage, !web.attachments.isEmpty else { return [] }
         let targets: [SocialMediaAttachment] = {
@@ -1795,8 +1844,16 @@ final class MobileAppStore {
             showToast("正在提取 \(targets.count) 项网页媒体…", tone: .info)
         }
         var extracted: [AssetRecord] = []
+        let bindIndex = asset.mediaKind == .webBookmark ? targets.firstIndex(where: { $0.kind == .video }) : nil
         for (idx, att) in targets.enumerated() {
-            if let item = await extractMediaFromWebPageAsset(webAsset: asset, attachment: att, index: idx, quiet: true) {
+            if let item = await extractMediaFromWebPageAsset(
+                webAsset: asset,
+                attachment: att,
+                index: idx,
+                quiet: true,
+                bindVideoToBookmark: idx == bindIndex,
+                storagePolicy: videoStoragePolicy
+            ) {
                 extracted.append(item)
             }
         }
@@ -1804,7 +1861,10 @@ final class MobileAppStore {
             await reloadAll()
             if !extracted.isEmpty {
                 MobileHaptics.success()
-                showToast("已提取 \(extracted.count) 项网页媒体为独立素材", tone: .success)
+                showToast(
+                    Self.extractionSummary(extracted, sourceID: asset.id, noun: "网页媒体", policy: videoStoragePolicy),
+                    tone: .success
+                )
                 if hasConnectedCloudBackend {
                     Task { await self.syncNow(quiet: true) }
                 }
@@ -1831,19 +1891,25 @@ final class MobileAppStore {
         showToast("正在批量提取 \(targets.count) 个链接中的媒体…", tone: .info)
 
         var totalExtracted = 0
+        var boundCount = 0
         var succeededLinks = 0
         for target in targets {
             let items = await extractAllMediaFromLinkAsset(target, quiet: true)
             if !items.isEmpty {
-                totalExtracted += items.count
+                let bound = items.filter { $0.id == target.id }.count
+                boundCount += bound
+                totalExtracted += items.count - bound
                 succeededLinks += 1
             }
         }
 
         await reloadAll()
-        if totalExtracted > 0 {
+        if totalExtracted + boundCount > 0 {
             MobileHaptics.success()
-            showToast("已从 \(succeededLinks) 个链接批量保存 \(totalExtracted) 项独立素材", tone: .success)
+            var parts: [String] = []
+            if boundCount > 0 { parts.append("\(boundCount) 个视频已下载到原书签") }
+            if totalExtracted > 0 { parts.append("\(totalExtracted) 项媒体保存为独立素材") }
+            showToast("已处理 \(succeededLinks) 个链接：" + parts.joined(separator: "，"), tone: .success)
             if hasConnectedCloudBackend {
                 Task { await self.syncNow(quiet: true) }
             }
@@ -1856,7 +1922,11 @@ final class MobileAppStore {
 
     /// Extracts all photo & video attachments from a saved social post into standalone assets.
     @discardableResult
-    func extractAllMediaFromSocialPost(postAsset: AssetRecord, quiet: Bool = false) async -> [AssetRecord] {
+    func extractAllMediaFromSocialPost(
+        postAsset: AssetRecord,
+        quiet: Bool = false,
+        videoStoragePolicy: VideoBookmarkStoragePolicy = .temporaryCache
+    ) async -> [AssetRecord] {
         guard let post = postAsset.richMetadata?.socialPost else { return [] }
         let items: [SocialMediaAttachment] = {
             let existing = post.effectiveAttachments
@@ -1878,7 +1948,7 @@ final class MobileAppStore {
 
         if !quiet {
             if post.isZeroDownloadVideoBookmark {
-                showToast("正在从\(post.platform.displayName)保存视频原文件…", tone: .info)
+                showToast("正在从\(post.platform.displayName)下载视频到本地…", tone: .info)
             } else {
                 showToast("正在提取 \(items.count) 项帖子媒体…", tone: .info)
             }
@@ -1890,7 +1960,8 @@ final class MobileAppStore {
                 postAsset: postAsset,
                 attachment: attachment,
                 index: idx,
-                quiet: true
+                quiet: true,
+                storagePolicy: videoStoragePolicy
             ) {
                 extracted.append(asset)
             }
@@ -1902,8 +1973,8 @@ final class MobileAppStore {
                 MobileHaptics.success()
                 showToast(
                     post.isZeroDownloadVideoBookmark
-                        ? "已保存视频为独立素材"
-                        : "已提取 \(extracted.count) 项帖子媒体为独立素材",
+                        ? Self.boundVideoToast(for: videoStoragePolicy)
+                        : Self.extractionSummary(extracted, sourceID: postAsset.id, noun: "帖子媒体", policy: videoStoragePolicy),
                     tone: .success
                 )
                 if hasConnectedCloudBackend {
@@ -1915,6 +1986,22 @@ final class MobileAppStore {
             }
         }
         return extracted
+    }
+
+    /// Receipt for a batch where the first video may have been bound in place and the rest extracted.
+    static func extractionSummary(
+        _ items: [AssetRecord],
+        sourceID: UUID,
+        noun: String,
+        policy: VideoBookmarkStoragePolicy = .temporaryCache
+    ) -> String {
+        let bound = items.contains(where: { $0.id == sourceID })
+        let standalone = items.count - (bound ? 1 : 0)
+        switch (bound, standalone) {
+        case (true, 0): return boundVideoToast(for: policy)
+        case (true, _): return "视频已下载到原书签，另提取 \(standalone) 项\(noun)为独立素材"
+        default: return "已提取 \(standalone) 项\(noun)为独立素材"
+        }
     }
 
     func seedSampleLibrary() async {
@@ -2982,7 +3069,7 @@ final class MobileAppStore {
         iCloudAvailability = await engine.probeICloudDriveAvailability()
         hasGoogleOAuthClient = await engine.hasGoogleOAuthClientConfig()
         hasWebDAVPassword = await engine.hasWebDAVPassword()
-        cacheStats = await engine.cacheStats()
+        await refreshVideoCacheState()
     }
 
     func refreshSyncStatus() async {
@@ -3250,8 +3337,12 @@ final class MobileAppStore {
 
     func evictCacheNow() async {
         do {
+            let previouslyDownloaded = Set(downloadedVideoCacheItems.map(\.assetID))
             cacheStats = try await engine.evictCacheNow()
             thumbnails.invalidate(assetIDs: [])
+            await refreshVideoCacheState()
+            let stillDownloaded = Set(downloadedVideoCacheItems.map(\.assetID))
+            await rehydrateAssets(Array(previouslyDownloaded.subtracting(stillDownloaded)))
             MobileHaptics.success()
             showToast("已清理可回收缓存（保留已离线置顶原图）", tone: .success)
         } catch {
