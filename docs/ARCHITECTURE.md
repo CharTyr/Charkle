@@ -161,7 +161,7 @@ Charkle/
   - **EXIF & AI 生图提示词**：自动解析相机 EXIF 以及常见 AI 生图元数据（Prompt / Negative Prompt / Model / Seed / Steps / CFG / Sampler）。
   - **9 大社媒与视频平台（`SocialPlatform` + `unknown(String)` 容错）**：`x`、`threads`、`bluesky`、`xiaohongshu`（3:4 垂直卡片）、`pixiv`、`instagram`、`youtube`、`bilibili`、`douyin`（900×1440 竖卡、`v.douyin.com` 短链与 CDN Referer 代理），并对未来新增未知平台 token 无损透传，彻底杜绝同步解码阻塞。
   - **视频工作室（书签原位绑定、片段打点、高画质认证与工具链）**：YouTube / B 站 / 抖音与视频网页书签默认零下载流式播放并支持「设当前帧为封面」；按需下载时原位绑定到原书签 UUID（默认可回收临时缓存，可随时一键释放回在线存根并保留封面/标签/备注/片段标注）；支持非破坏性视频片段标注（`AssetRichMetadata.videoClipAnnotations`）、B 站（最高 `qn=127` 8K）/ YouTube（`yt-dlp -J` + 原生 InnerTube）/ 抖音多源清晰度探测、系统加密库（Keychain / DPAPI）登录与 RAII 覆零临时 Cookie 文件，以及 SHA-256 + Zip-Slip 校验的托管 `yt-dlp` / `FFmpeg` 工具链。
-  - **文档工作室与版本历史（macOS / iOS 已上线，Windows 对齐规格就绪）**：支持原生 OOXML（`.docx`/`.xlsx`/`.pptx`）/ PDF / GB18030 解析、A4 真排版 Office 页面缩略图、通用「历史版本」堆叠（含 `isPinnedPrimary` 防误发保护）、高风险数字/日期差异雷达与 Scheme B ZIP 保真双向合并。
+  - **文档工作室与版本历史（macOS / iOS / Windows 已上线）**：支持原生 OOXML（`.docx`/`.xlsx`/`.pptx`）/ PDF / GB18030 解析、A4 真排版 Office 页面缩略图、通用「历史版本」堆叠（含 `isPinnedPrimary` 防误发保护）、高风险数字/日期差异雷达与 Scheme B ZIP 保真双向合并。
   - **无 AI 全媒体智能去重（`SmartDeduplicator`）**：纯确定性算法覆盖全 8 类媒体（内容哈希 + 感知指纹 + 元数据质量评分），自动保留最高画质版本并无损合并标签、备注、视频片段标注、文件夹与情绪板引用，淘汰副本默认进可恢复回收站。
   - **第三方格式互通**：支持无损导入 `.eaglepack` / `.library` 素材包（`EaglePackImporter`），以及 **PureRef `.pur`** 双向编解码导入/导出（`PureRefCodec`）。
 
@@ -190,7 +190,7 @@ Charkle/
 
 ### 3.4 渲染、画廊、情绪板与 Pinterest 空间浏览
 
-- **5 种桌面画廊视图**：纵向虚拟化瀑布流（锚定精确卡片的 Photos 式丝滑缩放）、横向等高（Justified）、胶片挑图（Filmstrip）、桌面端 3D 环形画廊（macOS Metal `RingGalleryMetalView` / Windows WebGL），以及第 5 视图**紧凑索引视图（`compactList`，macOS / iOS 已合入 `main`，Windows 待对齐）**；Quick Look 支持左侧放大（`fillLeft`）⇄ 影院模式（`cinema`）统一隐藏栏、8 类格式覆盖规则与默认暂停视频播放（`autoPlayVideo = false`）。
+- **5 种桌面画廊视图**：纵向虚拟化瀑布流（锚定精确卡片的 Photos 式丝滑缩放）、横向等高（Justified）、胶片挑图（Filmstrip）、桌面端 3D 环形画廊（macOS Metal `RingGalleryMetalView` / Windows WebGL），以及第 5 视图**紧凑索引视图（`compactList`，macOS / iOS / Windows 已合入 `main`）**；Quick Look 支持左侧放大（`fillLeft`）⇄ 影院模式（`cinema`）统一隐藏栏、8 类格式覆盖规则与默认暂停视频播放（`autoPlayVideo = false`）。
 - **双模情绪板工作室**：单源引用 `assetUUID`（绝不复制原图），支持 **自动排版（均衡/杂志/紧凑）⇄ 自由无限画布** 零跳变切换，内置 5 套便签、分组框、自动色卡带、磁吸连线、手绘墨水笔迹、右键「在素材库中定位」、以及高清 PNG / `.charkleboard`（Figma/FigJam 可编辑图层）/ PureRef `.pur` 导出。
 - **Pinterest 无限 2D 空间浏览器**：120Hz 自由平移与焦点缩放画布、购物车式「托盘」、登录会话桥接、按 Board 一键批量建文件夹导入。
 
