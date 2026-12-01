@@ -136,6 +136,7 @@ struct RootShellView: View {
             store.requestedSettingsRoute = nil
             openSettings(at: route)
         }
+        .mobileLocalImportConfirmation($store.pendingDroppedImport)
         .sheet(isPresented: $isCapturePresented) {
             CaptureSheetView(store: store)
                 .presentationDetents([.medium, .large])
@@ -225,6 +226,7 @@ struct RootShellView: View {
                 }
             )
         }
+        .mobileTitleFileRenameConfirmation(store: store, enabled: detailPresentation == nil)
         .alert("新建文件夹", isPresented: $showNewFolderAlert) {
             TextField("文件夹名称", text: $newFolderName)
             Button("取消", role: .cancel) { newFolderName = "" }
@@ -881,7 +883,7 @@ private struct ShellToastBanner: View {
             Text(toast.message)
                 .font(.system(size: 13.5, weight: .medium))
                 .foregroundStyle(.primary)
-                .lineLimit(2)
+                .lineLimit(toast.lineLimit)
             if let actionTitle = toast.actionTitle, let onAction = toast.onAction {
                 Button(actionTitle) {
                     MobileHaptics.light()

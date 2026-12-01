@@ -400,7 +400,16 @@ struct MobileSettingsView: View {
             }
 
             // 6. Quick Capture Tips
-            Section("采集与快捷使用") {
+            Section {
+                Picker("本地文件导入方式", selection: $store.localImportMode) {
+                    ForEach(LocalImportMode.allCases, id: \.self) { mode in
+                        Text(mode.localizedTitle).tag(mode)
+                    }
+                }
+                Picker("改标题时同时重命名文件", selection: $store.renameFileWithTitle) {
+                    Text("每次询问").tag(MobileAppStore.RenameFileWithTitle.ask)
+                    Text("总是").tag(MobileAppStore.RenameFileWithTitle.always)
+                }
                 VStack(alignment: .leading, spacing: 6) {
                     Label("支持系统「分享面板」随手收藏", systemImage: "square.and.arrow.up.on.square")
                         .font(.system(size: 14, weight: .semibold))
@@ -415,6 +424,10 @@ struct MobileSettingsView: View {
                         Task { await store.seedSampleLibrary() }
                     }
                 }
+            } header: {
+                Text("采集与快捷使用")
+            } footer: {
+                Text("移动：导入成功后，原文件移到「最近删除」")
             }
 
             // 7. About Charkle

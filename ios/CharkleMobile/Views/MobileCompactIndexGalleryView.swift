@@ -338,8 +338,7 @@ struct MobileCompactIndexGalleryView: View {
             }
             .dropDestination(for: URL.self) { urls, _ in
                 guard !urls.isEmpty, reorderDrag == nil else { return false }
-                Task { await store.importDroppedURLs(urls) }
-                return true
+                return store.requestDroppedImport(urls)
             }
         }
     }
@@ -845,10 +844,7 @@ private struct CompactItemCellView: View {
         .dropDestination(for: URL.self) { urls, _ in
             guard !urls.isEmpty, !isReorderMode else { return false }
             let targetKey = stackGroupID ?? primaryAsset.id
-            Task {
-                await store.importDroppedURLs(urls, ontoStackTargetID: targetKey, targetFolderID: primaryAsset.folderID)
-            }
-            return true
+            return store.requestDroppedImport(urls, ontoStackTargetID: targetKey, targetFolderID: primaryAsset.folderID)
         } isTargeted: { targeted in
             isDropTargeted = targeted
         }
