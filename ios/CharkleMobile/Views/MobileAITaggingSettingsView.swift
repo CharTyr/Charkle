@@ -197,8 +197,9 @@ struct MobileAITaggingSettingsView: View {
         .confirmationDialog("清除本机保存的 TypeSafe 密钥？", isPresented: $isConfirmingClearKey, titleVisibility: .visible) {
             Button("清除密钥", role: .destructive) {
                 Task {
-                    await store.clearTypeSafeKey()
-                    connectionStatus = .idle
+                    if await store.clearTypeSafeKey() {
+                        connectionStatus = .idle
+                    }
                 }
             }
             Button("取消", role: .cancel) {}

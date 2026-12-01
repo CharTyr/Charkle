@@ -828,6 +828,7 @@ struct AssetDetailView: View {
                 Button("AI 重新打标", systemImage: "sparkles") {
                     Task { await store.retagAssets([currentAsset.id]) }
                 }
+                .disabled(store.isEnrichingTags)
 
                 if let post = currentAsset.richMetadata?.socialPost, (!post.effectiveAttachments.isEmpty || post.isZeroDownloadVideoBookmark) {
                     let attachments = post.effectiveAttachments

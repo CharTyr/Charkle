@@ -3235,6 +3235,7 @@ struct GalleryCardView: View {
                 } label: {
                     Label("AI 重新打标", systemImage: "sparkles")
                 }
+                .disabled(store.isEnrichingTags)
 
                 Button {
                     let next = !asset.pinnedOffline

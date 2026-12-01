@@ -10,6 +10,25 @@ enum MobileRetagOutcome: Equatable {
     case finished(succeeded: Int, unchanged: Int, failed: Int, total: Int, firstError: String?)
 }
 
+/// Owns one `UIApplication` background task so the expiration handler and the normal finish can both end it
+/// without ending it twice.
+final class RetagBackgroundTaskToken {
+    private var identifier = UIBackgroundTaskIdentifier.invalid
+
+    func begin(onExpiration: @escaping () -> Void) {
+        identifier = UIApplication.shared.beginBackgroundTask(withName: "charkle.retag") { [self] in
+            onExpiration()
+            end()
+        }
+    }
+
+    func end() {
+        guard identifier != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(identifier)
+        identifier = .invalid
+    }
+}
+
 /// TypeSafe Jev closed-set tagging: configuration (API key only in this device's Keychain) and batch
 /// retagging with the same gating, progress and cancellation as macOS `LibraryStore.retagAssetsWithCloudAI`.
 extension MobileAppStore {
@@ -126,33 +145,32 @@ extension MobileAppStore {
         let batchID = UUID()
         activeRetagBatchID = batchID
         let engine = self.engine
+        // Snapshot tags before the run so a response that only re-saves the record (or only adds a
+        // description) is reported as "no new tags" rather than a tagging success.
+        var tagsBefore: [UUID: Set<String>] = [:]
+        for id in targets {
+            if let asset = liveAsset(id: id) {
+                tagsBefore[id] = Set(asset.tags).union(asset.suggestedTags)
+            }
+        }
         let task = Task<MobileRetagOutcome, Never> { @MainActor in
             let total = targets.count
             enrichingAssetIDs = Set(targets)
             enrichCompletedCount = 0
             enrichTotalCount = total
             enrichEngineLabel = engineLabel
-            // Short background time so a batch in flight can finish; on expiry the batch stops and keeps
-            // what was already tagged.
-            var backgroundTaskID = UIBackgroundTaskIdentifier.invalid
-            backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "charkle.retag") {
-                MainActor.assumeIsolated {
-                    if self.activeRetagBatchID == batchID {
-                        self.cancelRetagging()
-                    }
+            // Short background time so a batch in flight can finish; on expiry the batch stops at once
+            // (keeping what was already tagged) and the background task ends inside the handler.
+            let backgroundTask = RetagBackgroundTaskToken()
+            backgroundTask.begin {
+                if self.activeRetagBatchID == batchID {
+                    self.cancelRetagging()
                 }
             }
             defer {
-                if backgroundTaskID != .invalid {
-                    UIApplication.shared.endBackgroundTask(backgroundTaskID)
-                }
+                backgroundTask.end()
                 if activeRetagBatchID == batchID {
-                    enrichingAssetIDs.removeAll()
-                    enrichCompletedCount = 0
-                    enrichTotalCount = 0
-                    enrichEngineLabel = ""
-                    retagTask = nil
-                    activeRetagBatchID = nil
+                    resetRetagProgress()
                 }
             }
 
@@ -186,14 +204,16 @@ extension MobileAppStore {
                     }
                     switch result {
                     case .success(let updated):
-                        if updated.isEmpty {
+                        // Saved changes are applied even after a stop; only the counters belong to the batch.
+                        for item in updated {
+                            applyHydratedAsset(item)
+                        }
+                        let after = updated.first(where: { $0.id == assetID }).map { Set($0.tags).union($0.suggestedTags) }
+                        if let after, after != tagsBefore[assetID] ?? [] {
+                            succeeded += 1
+                        } else {
                             // Nothing new to add is not a failure (all matching tags already present).
                             unchanged += 1
-                        } else {
-                            succeeded += 1
-                            for item in updated {
-                                applyHydratedAsset(item)
-                            }
                         }
                     case .failure(let error):
                         if !(error is CancellationError) {
@@ -211,20 +231,42 @@ extension MobileAppStore {
             if succeeded > 0 && hasConnectedCloudBackend {
                 Task { await self.syncNow(quiet: true) }
             }
-            if Task.isCancelled {
-                return .cancelled(completed: succeeded + unchanged, total: total)
+            let outcome: MobileRetagOutcome = Task.isCancelled
+                ? .cancelled(completed: succeeded + unchanged, total: total)
+                : .finished(succeeded: succeeded, unchanged: unchanged, failed: failed, total: total, firstError: firstError)
+            // Only the batch that is still current reports; a stopped batch already said so in
+            // `cancelRetagging`, and a superseded one is replaced by the newer batch's progress.
+            if activeRetagBatchID == batchID {
+                presentRetagOutcome(outcome)
             }
-            return .finished(succeeded: succeeded, unchanged: unchanged, failed: failed, total: total, firstError: firstError)
+            return outcome
         }
         retagTask = task
         onStarted?()
-        let outcome = await task.value
-        presentRetagOutcome(outcome)
-        return outcome
+        return await task.value
     }
 
+    /// Stops the running batch right away: progress clears and the stop is reported now, even if a request
+    /// is still in flight (its saved result is still applied when it arrives).
     func cancelRetagging() {
+        guard activeRetagBatchID != nil else {
+            retagTask?.cancel()
+            return
+        }
+        let completed = enrichCompletedCount
+        let total = enrichTotalCount
         retagTask?.cancel()
+        resetRetagProgress()
+        presentRetagOutcome(.cancelled(completed: completed, total: total))
+    }
+
+    private func resetRetagProgress() {
+        enrichingAssetIDs.removeAll()
+        enrichCompletedCount = 0
+        enrichTotalCount = 0
+        enrichEngineLabel = ""
+        retagTask = nil
+        activeRetagBatchID = nil
     }
 
     func presentRetagOutcome(_ outcome: MobileRetagOutcome) {

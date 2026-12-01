@@ -972,6 +972,7 @@ struct MobileJevClosedSetTaggingSourceTests {
         #expect(view.contains("if draft.suggestedTagThreshold > next {"))
         #expect(view.contains("Slider(value: value, in: range, step: 0.02)"))
         #expect(view.contains("confirmationDialog(\"清除本机保存的 TypeSafe 密钥？\""))
+        #expect(view.contains("if await store.clearTypeSafeKey() {\n                        connectionStatus = .idle"))
         #expect(tagging.contains("func saveTypeSafeConfig(_ config: TypeSafeExperimentalConfig, apiKey: String?) async -> Bool"))
         #expect(tagging.contains("func clearTypeSafeKey() async"))
         #expect(project.contains("/* MobileAITaggingSettingsView.swift in Sources */"))
@@ -987,6 +988,14 @@ struct MobileJevClosedSetTaggingSourceTests {
         #expect(tagging.contains("isCloudAIProviderEnabled || useJev"))
         #expect(tagging.contains("min(useJev ? 4 : 2, total)"))
         #expect(tagging.contains("beginBackgroundTask(withName: \"charkle.retag\")"))
+        // Expiry ends the background task inside the handler; the normal finish cannot end it twice.
+        #expect(tagging.contains("onExpiration()\n            end()"))
+        #expect(tagging.contains("guard identifier != .invalid else { return }"))
+        // Stop is immediate and only the current batch reports its outcome.
+        #expect(tagging.contains("presentRetagOutcome(.cancelled(completed: completed, total: total))"))
+        #expect(tagging.contains("if activeRetagBatchID == batchID {\n                presentRetagOutcome(outcome)"))
+        // Only real tag changes count as tagged.
+        #expect(tagging.contains("if let after, after != tagsBefore[assetID] ?? [] {"))
         #expect(tagging.contains("func cancelRetagging()"))
         #expect(tagging.contains("func retagAssets(_ ids: [UUID], onStarted: (() -> Void)? = nil) async -> MobileRetagOutcome"))
         #expect(tagging.contains("retagTask = task\n        onStarted?()"))

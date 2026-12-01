@@ -1275,6 +1275,7 @@ private struct CompactItemCellView: View {
                 } label: {
                     Label("AI 重新打标", systemImage: "sparkles")
                 }
+                .disabled(store.isEnrichingTags)
 
                 MobileBookmarkVideoCacheMenuItems(store: store, asset: primaryAsset)
 
