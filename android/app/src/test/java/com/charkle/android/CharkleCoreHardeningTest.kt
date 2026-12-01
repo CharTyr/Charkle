@@ -40,6 +40,7 @@ import com.charkle.android.system.shouldRetrySyncError
 import com.charkle.android.ui.settings.formatDriveQuotaBytes
 import com.charkle.android.ui.settings.resolveGoogleSharedFolderId
 import com.charkle.android.ui.settings.validateGoogleClientId
+import com.charkle.android.ui.shell.countActiveViewAndFilterBadges
 import com.charkle.android.ui.shell.resolveSyncSummary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -464,5 +465,22 @@ class CharkleCoreHardeningTest {
         assertNull(pickWidgetAsset(emptyList(), null))
         assertEquals(a, pickWidgetAsset(listOf(a), "AAAA"))
         assertEquals(b, pickWidgetAsset(listOf(a, b), "aaaa", picker = { it.first() }))
+    }
+
+    @Test
+    fun viewAndFilterBadgeCountIncludesActiveBrowseScopeAndFilters() {
+        val empty = FilterCriteriaDto()
+        assertEquals(0, countActiveViewAndFilterBadges(LibraryScope.AllItems, empty))
+        assertEquals(1, countActiveViewAndFilterBadges(LibraryScope.Recent, empty))
+        assertEquals(1, countActiveViewAndFilterBadges(LibraryScope.Folder("folder-1"), empty))
+        assertEquals(1, countActiveViewAndFilterBadges(LibraryScope.Trash, empty))
+
+        val filtered = FilterCriteriaDto(
+            selectedColorHex = "#2A60E0",
+            kinds = setOf("image"),
+            minRating = 4
+        )
+        assertEquals(3, countActiveViewAndFilterBadges(LibraryScope.AllItems, filtered))
+        assertEquals(4, countActiveViewAndFilterBadges(LibraryScope.Folder("folder-1"), filtered))
     }
 }

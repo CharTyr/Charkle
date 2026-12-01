@@ -149,7 +149,7 @@ class InspirationGlanceWidget : GlanceAppWidget() {
         Box(
             modifier = GlanceModifier
                 .fillMaxSize()
-                .cornerRadius(12.dp)
+                .cornerRadius(20.dp)
                 .background(GlanceTheme.colors.surface)
                 .clickable(actionStartActivity(openIntent))
         ) {

@@ -21,8 +21,16 @@ use charkle_core::db::LibraryDatabase;
 use charkle_core::engine::{EngineEvent, LiveCharkleEngine};
 use charkle_core::error::CoreError;
 use charkle_core::export::MoodboardExportOptions;
-use charkle_core::media::MediaPipeline;
-use charkle_core::models::core::{AssetBatchPatch, AssetRecord, FilterCriteria};
+use charkle_core::media::document::{DocumentTextFormat, DOCUMENT_PREVIEW_BYTES};
+use charkle_core::media::{
+    build_verified_account_status, MediaPipeline, StoredVideoPlatformSession, VideoAuthPlatform,
+    VideoCookieEntry, VideoDownloadPreference, VideoPlatformResolver, VideoPlatformURLParser,
+};
+use charkle_core::models::core::{
+    AssetBatchPatch, AssetRecord, FilterCriteria, MediaKind, SocialMediaAttachmentKind,
+    VideoClipAnnotationInput,
+};
+use charkle_core::models::document::{DocumentMergeDecision, VersionStackMutation};
 use charkle_core::models::media::{CaptureInput, ThumbnailTier};
 use charkle_core::models::moodboard::MoodboardDocument;
 use charkle_core::models::sync::{
@@ -39,7 +47,8 @@ use charkle_core::sync::{
     GoogleOAuthToken,
 };
 use charkle_core::traits::{
-    BasicVolumeMountInspector, NativeOcrProvider, NoopOcrProvider, SecretVault,
+    BasicVolumeMountInspector, NativeOcrProvider, NoopOcrProvider, NoopShellThumbnailProvider,
+    SecretVault, ShellThumbnailProvider,
 };
 use charkle_core::wire::swift_codec::format_swift_uuid;
 
@@ -85,6 +94,13 @@ pub trait AndroidSecretVault: Send + Sync {
 #[uniffi::export(callback_interface)]
 pub trait AndroidOcrBridge: Send + Sync {
     fn recognize_text(&self, image_bytes: Vec<u8>) -> Option<String>;
+}
+
+/// Optional Kotlin-implemented native thumbnail generator (PDF `PdfRenderer`, video frames via
+/// `MediaMetadataRetriever`, and HEIC/HEIF/AVIF decoding via Android `ImageDecoder`).
+#[uniffi::export(callback_interface)]
+pub trait AndroidThumbnailBridge: Send + Sync {
+    fn generate_thumbnail_png(&self, file_path: String, max_side: u32) -> Option<Vec<u8>>;
 }
 
 /// Live push listener receiving `EngineEvent` payloads encoded as camelCase JSON.
@@ -168,6 +184,25 @@ impl NativeOcrProvider for OcrAdapter {
     }
 }
 
+struct ThumbnailBridgeAdapter {
+    inner: Arc<dyn AndroidThumbnailBridge>,
+}
+
+#[async_trait]
+impl ShellThumbnailProvider for ThumbnailBridgeAdapter {
+    async fn generate_thumbnail_png(
+        &self,
+        file_path: &Path,
+        max_side: u32,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let bridge = Arc::clone(&self.inner);
+        let path_str = file_path.to_string_lossy().into_owned();
+        tokio::task::spawn_blocking(move || bridge.generate_thumbnail_png(path_str, max_side))
+            .await
+            .map_err(|e| format!("Thumbnail bridge join error: {e}"))
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SemanticSearchHitDto {
@@ -218,9 +253,10 @@ fn parse_opt_uuid(raw: Option<String>) -> Result<Option<Uuid>, CharkleFfiError> 
     }
 }
 
-fn validate_charkleboard_export_path(
+fn validate_export_path_with_ext(
     raw: &str,
     data_dir: &Path,
+    expected_ext: &str,
 ) -> Result<PathBuf, CharkleFfiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -245,10 +281,10 @@ fn validate_charkleboard_export_path(
     let ext_ok = path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("charkleboard"));
+        .is_some_and(|e| e.eq_ignore_ascii_case(expected_ext));
     if !ext_ok || path.file_stem().and_then(|s| s.to_str()).unwrap_or("").is_empty() {
         return Err(CharkleFfiError::InvalidArgument {
-            detail: "Export destination must end with a valid .charkleboard file name".to_string(),
+            detail: format!("Export destination must end with a valid .{expected_ext} file name"),
         });
     }
     if path.is_dir() {
@@ -273,6 +309,13 @@ fn validate_charkleboard_export_path(
         });
     }
     Ok(path)
+}
+
+fn validate_charkleboard_export_path(
+    raw: &str,
+    data_dir: &Path,
+) -> Result<PathBuf, CharkleFfiError> {
+    validate_export_path_with_ext(raw, data_dir, "charkleboard")
 }
 
 fn derive_reversed_client_scheme(client_id: &str) -> String {
@@ -341,6 +384,17 @@ impl AndroidEngineHandle {
         vault: Box<dyn AndroidSecretVault>,
         ocr: Option<Box<dyn AndroidOcrBridge>>,
     ) -> Result<Arc<Self>, CharkleFfiError> {
+        Self::open_with_bridges(data_dir, vault, ocr, None)
+    }
+
+    /// Opens a persistent Charkle library with optional native OCR & thumbnail bridges (PDF, video, HEIC/AVIF).
+    #[uniffi::constructor]
+    pub fn open_with_bridges(
+        data_dir: String,
+        vault: Box<dyn AndroidSecretVault>,
+        ocr: Option<Box<dyn AndroidOcrBridge>>,
+        thumbnails: Option<Box<dyn AndroidThumbnailBridge>>,
+    ) -> Result<Arc<Self>, CharkleFfiError> {
         let root = PathBuf::from(data_dir.trim());
         if root.as_os_str().is_empty() {
             return Err(CharkleFfiError::InvalidArgument {
@@ -354,7 +408,13 @@ impl AndroidEngineHandle {
         let runtime = shared_runtime()?;
 
         let db = Arc::new(LibraryDatabase::open(&root.join("Library.sqlite3"))?);
-        let media = MediaPipeline::new(&root)?;
+        let thumb_arc: Arc<dyn ShellThumbnailProvider> = match thumbnails {
+            Some(bridge) => Arc::new(ThumbnailBridgeAdapter {
+                inner: Arc::from(bridge),
+            }),
+            None => Arc::new(NoopShellThumbnailProvider),
+        };
+        let media = MediaPipeline::with_shell_thumbnail_provider(&root, thumb_arc)?;
         let vault_arc: Arc<dyn SecretVault> = Arc::new(VaultAdapter {
             inner: Arc::from(vault),
         });
@@ -742,6 +802,34 @@ impl AndroidEngineHandle {
         Ok(serde_json::to_string(&report)?)
     }
 
+    pub fn export_board_pureref_json(
+        &self,
+        board_id: String,
+        destination_path: String,
+    ) -> Result<String, CharkleFfiError> {
+        let safe_dest = validate_export_path_with_ext(&destination_path, &self.data_dir, "pur")?;
+        let doc = self
+            .engine
+            .fetch_board(parse_uuid(&board_id)?)?
+            .ok_or_else(|| CharkleFfiError::Core {
+                detail: format!("Board not found: {board_id}"),
+            })?;
+        let report = self.engine.export_moodboard_to_pure_ref(&doc, &safe_dest)?;
+        Ok(serde_json::to_string(&report)?)
+    }
+
+    pub fn resolve_primary_stack_asset_json(
+        &self,
+        asset_id: String,
+    ) -> Result<Option<String>, CharkleFfiError> {
+        let id = parse_uuid(&asset_id)?;
+        let maybe = self.engine.resolve_primary_stack_asset(id)?;
+        Ok(match maybe {
+            Some(asset) => Some(serde_json::to_string(&asset)?),
+            None => None,
+        })
+    }
+
     // =========================================================================
     // Pinterest Spatial Layout & Library Duplicate Index
     // =========================================================================
@@ -796,10 +884,10 @@ impl AndroidEngineHandle {
                 continue;
             }
             let grid = media
-                .thumbnail_url(id, ThumbnailTier::Grid520)
+                .display_thumbnail_url(id, ThumbnailTier::Grid520)
                 .map(|p| p.to_string_lossy().into_owned());
             let preview = media
-                .thumbnail_url(id, ThumbnailTier::Preview1400)
+                .display_thumbnail_url(id, ThumbnailTier::Preview1400)
                 .map(|p| p.to_string_lossy().into_owned());
             let original = originals_by_id
                 .get(&id)
@@ -826,9 +914,12 @@ impl AndroidEngineHandle {
         } else {
             ThumbnailTier::Grid520
         };
+        let id = parse_uuid(&asset_id)?;
         Ok(self
             .engine
-            .cached_thumbnail_path(parse_uuid(&asset_id)?, tier)
+            .media()
+            .display_thumbnail_url(id, tier)
+            .or_else(|| self.engine.cached_thumbnail_path(id, tier))
             .map(|p| p.to_string_lossy().into_owned()))
     }
 
@@ -856,6 +947,78 @@ impl AndroidEngineHandle {
 
     pub fn evict_cache_now_json(&self) -> Result<String, CharkleFfiError> {
         Ok(serde_json::to_string(&self.engine.evict_cache_now()?)?)
+    }
+
+    pub fn touch_active_original(&self, asset_id: String) -> Result<(), CharkleFfiError> {
+        self.engine.touch_active_original(parse_uuid(&asset_id)?);
+        Ok(())
+    }
+
+    // =========================================================================
+    // Video Cover Frame, Clip Annotations & Local Video Cache Release
+    // =========================================================================
+
+    pub fn update_asset_cover_image_json(
+        &self,
+        asset_id: String,
+        image_bytes: Vec<u8>,
+    ) -> Result<String, CharkleFfiError> {
+        let updated = self
+            .engine
+            .update_asset_cover_image(parse_uuid(&asset_id)?, &image_bytes)?;
+        Ok(serde_json::to_string(&updated)?)
+    }
+
+    pub fn upsert_video_clip_annotation_json(
+        &self,
+        asset_id: String,
+        input_json: String,
+        thumbnail_bytes: Option<Vec<u8>>,
+    ) -> Result<String, CharkleFfiError> {
+        let input: VideoClipAnnotationInput = serde_json::from_str(&input_json)?;
+        let updated = self.engine.upsert_video_clip_annotation(
+            parse_uuid(&asset_id)?,
+            input,
+            thumbnail_bytes.as_deref(),
+        )?;
+        Ok(serde_json::to_string(&updated)?)
+    }
+
+    pub fn delete_video_clip_annotation_json(
+        &self,
+        asset_id: String,
+        clip_id: String,
+    ) -> Result<String, CharkleFfiError> {
+        let updated = self
+            .engine
+            .delete_video_clip_annotation(parse_uuid(&asset_id)?, parse_uuid(&clip_id)?)?;
+        Ok(serde_json::to_string(&updated)?)
+    }
+
+    pub fn cached_clip_thumbnail_path(
+        &self,
+        asset_id: String,
+        clip_id: String,
+    ) -> Result<Option<String>, CharkleFfiError> {
+        Ok(self
+            .engine
+            .cached_clip_thumbnail_path(parse_uuid(&asset_id)?, parse_uuid(&clip_id)?)
+            .map(|p| p.to_string_lossy().into_owned()))
+    }
+
+    pub fn release_bookmark_local_videos_json(
+        &self,
+        asset_ids: Vec<String>,
+        allow_pinned: bool,
+    ) -> Result<String, CharkleFfiError> {
+        let ids: Vec<Uuid> = asset_ids
+            .iter()
+            .map(|s| parse_uuid(s))
+            .collect::<Result<_, _>>()?;
+        let report = self
+            .engine
+            .release_bookmark_local_videos(&ids, allow_pinned)?;
+        Ok(serde_json::to_string(&report)?)
     }
 
     // =========================================================================
@@ -895,17 +1058,90 @@ impl AndroidEngineHandle {
     ) -> Result<String, CharkleFfiError> {
         let folder_id = parse_opt_uuid(target_folder_id)?;
         let board_id = parse_opt_uuid(target_board_id)?;
-        let inputs: Vec<CaptureInput> = paths
+        let path_bufs: Vec<PathBuf> = paths
             .into_iter()
-            .map(|p| CaptureInput::FilePath(PathBuf::from(p)))
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
             .collect();
         let engine = Arc::clone(&self.engine);
         let assets = self
             .runtime
-            .spawn(async move { engine.ingest(inputs, folder_id, board_id).await })
+            .spawn(async move {
+                let report = engine
+                    .ingest_local_paths(path_bufs, folder_id, board_id)
+                    .await?;
+                let mut hydrated = Vec::with_capacity(report.assets.len());
+                for asset in report.assets {
+                    if asset.media_kind == MediaKind::Document {
+                        let _ = engine.read_structured_document(asset.id).await;
+                        if let Ok(Some(fresh)) = engine.fetch_asset(asset.id) {
+                            hydrated.push(fresh);
+                            continue;
+                        }
+                    }
+                    hydrated.push(asset);
+                }
+                Ok::<_, CoreError>(hydrated)
+            })
             .await
             .map_err(|e| CharkleFfiError::Internal {
                 detail: format!("Ingest task failed: {e}"),
+            })??;
+        Ok(serde_json::to_string(&assets)?)
+    }
+
+    pub async fn ingest_text_note_json(
+        &self,
+        text: String,
+        title: Option<String>,
+        target_folder_id: Option<String>,
+    ) -> Result<String, CharkleFfiError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(CharkleFfiError::InvalidArgument {
+                detail: "文本笔记内容不能为空".to_string(),
+            });
+        }
+        let folder_id = parse_opt_uuid(target_folder_id)?;
+        let derived_title = title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| {
+                trimmed
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(|l| l.trim_start_matches('#').trim().chars().take(40).collect())
+                    .filter(|s: &String| !s.is_empty())
+                    .unwrap_or_else(|| "文本笔记".to_string())
+            });
+        let engine = Arc::clone(&self.engine);
+        let input = CaptureInput::TextSnippet {
+            title: derived_title,
+            text,
+            source_url: None,
+        };
+        let assets = self
+            .runtime
+            .spawn(async move {
+                let imported = engine.ingest(vec![input], folder_id, None).await?;
+                let mut hydrated = Vec::with_capacity(imported.len());
+                for asset in imported {
+                    if asset.media_kind == MediaKind::Document {
+                        let _ = engine.read_structured_document(asset.id).await;
+                        if let Ok(Some(fresh)) = engine.fetch_asset(asset.id) {
+                            hydrated.push(fresh);
+                            continue;
+                        }
+                    }
+                    hydrated.push(asset);
+                }
+                Ok::<_, CoreError>(hydrated)
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Text note ingest failed: {e}"),
             })??;
         Ok(serde_json::to_string(&assets)?)
     }
@@ -1726,6 +1962,578 @@ impl AndroidEngineHandle {
             })?;
         Ok(serde_json::to_string(&report)?)
     }
+
+    // =========================================================================
+    // Video Streaming Playback, Download, Rich Metadata Refresh & Platform Auth
+    // =========================================================================
+
+    pub async fn refresh_rich_asset_json(&self, asset_id: String) -> Result<String, CharkleFfiError> {
+        let id = parse_uuid(&asset_id)?;
+        let engine = Arc::clone(&self.engine);
+        let refreshed = self
+            .runtime
+            .spawn(async move { engine.refresh_rich_asset(id).await })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Rich asset refresh task failed: {e}"),
+            })??;
+        Ok(serde_json::to_string(&refreshed)?)
+    }
+
+    pub async fn resolve_video_playback_plan_json(
+        &self,
+        asset_id: String,
+    ) -> Result<String, CharkleFfiError> {
+        let id = parse_uuid(&asset_id)?;
+        let engine = Arc::clone(&self.engine);
+        let plan = self
+            .runtime
+            .spawn(async move { engine.resolve_video_playback_plan(id).await })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Video playback plan task failed: {e}"),
+            })??;
+        Ok(serde_json::to_string(&plan)?)
+    }
+
+    pub async fn probe_video_download_options_json(
+        &self,
+        asset_id: String,
+        attachment_url: Option<String>,
+    ) -> Result<String, CharkleFfiError> {
+        let id = parse_uuid(&asset_id)?;
+        let engine = Arc::clone(&self.engine);
+        let result = self
+            .runtime
+            .spawn(async move {
+                engine
+                    .probe_video_download_options(id, attachment_url.as_deref())
+                    .await
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Video download probe task failed: {e}"),
+            })??;
+        Ok(serde_json::to_string(&result)?)
+    }
+
+    pub async fn extract_link_media_attachment_json(
+        &self,
+        asset_id: String,
+        attachment_url: String,
+        attachment_kind: String,
+        attachment_index: Option<u32>,
+        preference_json: Option<String>,
+    ) -> Result<String, CharkleFfiError> {
+        let id = parse_uuid(&asset_id)?;
+        let kind = parse_attachment_kind(&attachment_kind)?;
+        let preference: Option<VideoDownloadPreference> = match preference_json {
+            Some(ref raw) if !raw.trim().is_empty() => Some(serde_json::from_str(raw)?),
+            _ => None,
+        };
+        let engine = Arc::clone(&self.engine);
+        let updated = self
+            .runtime
+            .spawn(async move {
+                engine
+                    .extract_link_media_attachment_with_options(
+                        id,
+                        attachment_url,
+                        kind,
+                        attachment_index.map(|idx| idx as usize),
+                        preference,
+                    )
+                    .await
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Link media download task failed: {e}"),
+            })??;
+        Ok(serde_json::to_string(&updated)?)
+    }
+
+    /// Downloads separate DASH video and audio tracks into staging so Android's built-in
+    /// `MediaExtractor` + `MediaMuxer` can losslessly remux them into a local `.mp4`.
+    pub async fn download_dash_tracks_for_mux_json(
+        &self,
+        asset_id: String,
+        preference_json: Option<String>,
+    ) -> Result<String, CharkleFfiError> {
+        let id = parse_uuid(&asset_id)?;
+        let preference: Option<VideoDownloadPreference> = match preference_json {
+            Some(ref raw) if !raw.trim().is_empty() => Some(serde_json::from_str(raw)?),
+            _ => None,
+        };
+        let engine = Arc::clone(&self.engine);
+        let payload = self
+            .runtime
+            .spawn(async move {
+                let Some(asset) = engine.fetch_asset(id)? else {
+                    return Err(CoreError::NotFound(format_swift_uuid(&id)));
+                };
+                let post = asset
+                    .rich_metadata
+                    .as_ref()
+                    .and_then(|r| r.social_post.clone())
+                    .or_else(|| {
+                        let raw_url = asset.source_url.as_deref()?;
+                        let parsed = Url::parse(raw_url.trim()).ok()?;
+                        let vref = VideoPlatformURLParser::parse(&parsed)?;
+                        Some(VideoPlatformResolver::build_fallback_post(&vref, Some(&asset.title)).metadata)
+                    })
+                    .ok_or_else(|| {
+                        CoreError::InvalidOperation("当前素材不支持原生 DASH 高清下载。".to_string())
+                    })?;
+
+                let auth_platform = VideoAuthPlatform::from_social_platform(&post.platform);
+                let cookies = if let Some(plat) = auth_platform {
+                    engine
+                        .video_auth_store()
+                        .load_session(plat)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|s| s.cookies)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                let staging_dir = engine.media().staging.clone();
+                let (video_path, audio_path) = VideoPlatformResolver::download_dash_tracks_for_external_mux(
+                    &post,
+                    &staging_dir,
+                    preference.as_ref(),
+                    &cookies,
+                )
+                .await?;
+                Ok::<Value, CoreError>(json!({
+                    "videoPath": video_path.to_string_lossy(),
+                    "audioPath": audio_path.map(|p| p.to_string_lossy().into_owned()),
+                    "stagingDir": staging_dir.to_string_lossy(),
+                }))
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("DASH track download task failed: {e}"),
+            })??;
+        Ok(serde_json::to_string(&payload)?)
+    }
+
+    pub async fn attach_local_video_to_bookmark_json(
+        &self,
+        asset_id: String,
+        video_path: String,
+        fallback_source_url: Option<String>,
+        pin_offline: Option<bool>,
+    ) -> Result<String, CharkleFfiError> {
+        let id = parse_uuid(&asset_id)?;
+        let path_trimmed = video_path.trim().to_string();
+        if path_trimmed.is_empty() {
+            return Err(CharkleFfiError::InvalidArgument {
+                detail: "video_path must not be empty".to_string(),
+            });
+        }
+        let engine = Arc::clone(&self.engine);
+        let updated = self
+            .runtime
+            .spawn(async move {
+                let path = PathBuf::from(&path_trimmed);
+                let res = engine
+                    .attach_video_file_to_bookmark_with_options(
+                        id,
+                        &path,
+                        fallback_source_url.as_deref(),
+                        pin_offline,
+                    )
+                    .await;
+                if path.starts_with(&engine.media().staging) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                res
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Attach local video task failed: {e}"),
+            })??;
+        Ok(serde_json::to_string(&updated)?)
+    }
+
+    pub async fn video_auth_list_statuses_json(&self) -> Result<String, CharkleFfiError> {
+        let engine = Arc::clone(&self.engine);
+        let statuses = self
+            .runtime
+            .spawn(async move { engine.video_auth_store().list_statuses().await })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Video auth list failed: {e}"),
+            })?;
+        Ok(serde_json::to_string(&statuses)?)
+    }
+
+    pub async fn video_auth_save_cookies_json(
+        &self,
+        platform: String,
+        cookie_header: String,
+    ) -> Result<String, CharkleFfiError> {
+        let plat = parse_video_auth_platform_android(&platform, true)?;
+        let entries = parse_android_cookie_header_entries(plat, &cookie_header);
+        let engine = Arc::clone(&self.engine);
+        let status = self
+            .runtime
+            .spawn(async move {
+                let status = build_verified_account_status(plat, &entries, None).await;
+                if status.signed_in {
+                    let session = StoredVideoPlatformSession {
+                        status: status.clone(),
+                        cookies: entries,
+                    };
+                    engine.video_auth_store().save_session(&session).await?;
+                }
+                Ok::<_, CoreError>(status)
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Video auth save failed: {e}"),
+            })??;
+        Ok(serde_json::to_string(&status)?)
+    }
+
+    pub async fn video_auth_sign_out(&self, platform: String) -> Result<(), CharkleFfiError> {
+        let plat = parse_video_auth_platform_android(&platform, false)?;
+        let engine = Arc::clone(&self.engine);
+        self.runtime
+            .spawn(async move { engine.video_auth_store().clear_session(plat).await })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Video auth sign out failed: {e}"),
+            })??;
+        Ok(())
+    }
+
+    // =========================================================================
+    // Document Studio, Version History, Diff, Scheme B 2-Way Merge & Packages
+    // =========================================================================
+
+    pub async fn read_structured_document_json(
+        &self,
+        asset_id: String,
+    ) -> Result<String, CharkleFfiError> {
+        let uuid = parse_uuid(&asset_id)?;
+        let engine = Arc::clone(&self.engine);
+        let payload = self
+            .runtime
+            .spawn(async move { engine.read_structured_document(uuid).await })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Read structured document task failed: {e}"),
+            })??;
+        Ok(serde_json::to_string(&payload)?)
+    }
+
+    pub async fn read_asset_text_content(
+        &self,
+        asset_id: String,
+    ) -> Result<Option<String>, CharkleFfiError> {
+        let uuid = parse_uuid(&asset_id)?;
+        let engine = Arc::clone(&self.engine);
+        let text = self
+            .runtime
+            .spawn(async move {
+                let Some(asset) = engine.fetch_asset(uuid)? else {
+                    return Ok::<_, CoreError>(None);
+                };
+                if let Some(format) = DocumentTextFormat::for_asset(&asset) {
+                    if format.is_embedded_text_format() {
+                        let path = engine.original_path_or_download(uuid).await?;
+                        let direct = tokio::task::spawn_blocking(move || {
+                            format.read(&path, DOCUMENT_PREVIEW_BYTES)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if direct.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                            return Ok(direct);
+                        }
+                    }
+                }
+                if asset.media_kind == MediaKind::Document {
+                    if let Ok(payload) = engine.read_structured_document(uuid).await {
+                        if !payload.plain_text.trim().is_empty() {
+                            return Ok(Some(payload.plain_text));
+                        }
+                    }
+                }
+                Ok(None)
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Read asset text content task failed: {e}"),
+            })??;
+        Ok(text)
+    }
+
+    pub async fn detect_version_stack_candidate_json(
+        &self,
+        file_path: Option<String>,
+        file_name: Option<String>,
+        target_folder_id: Option<String>,
+        asset_id: Option<String>,
+    ) -> Result<Option<String>, CharkleFfiError> {
+        let parsed_asset = parse_opt_uuid(asset_id)?;
+        let parsed_folder = parse_opt_uuid(target_folder_id)?;
+        let engine = Arc::clone(&self.engine);
+        let candidate = self
+            .runtime
+            .spawn(async move {
+                if let Some(uuid) = parsed_asset {
+                    return engine.detect_version_stack_candidate_for_asset(uuid).await;
+                }
+                if let Some(raw_path) = file_path.filter(|s| !s.trim().is_empty()) {
+                    return engine
+                        .detect_version_stack_candidate_for_path(
+                            &PathBuf::from(raw_path),
+                            parsed_folder,
+                        )
+                        .await;
+                }
+                if let Some(raw_name) = file_name.filter(|s| !s.trim().is_empty()) {
+                    return engine
+                        .detect_version_stack_candidate_for_path(
+                            &PathBuf::from(raw_name),
+                            parsed_folder,
+                        )
+                        .await;
+                }
+                Ok(None)
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Detect version candidate task failed: {e}"),
+            })??;
+        Ok(match candidate {
+            Some(c) => Some(serde_json::to_string(&c)?),
+            None => None,
+        })
+    }
+
+    pub async fn manage_version_stack_json(
+        &self,
+        mutation_json: String,
+    ) -> Result<String, CharkleFfiError> {
+        let mutation: VersionStackMutation = serde_json::from_str(&mutation_json)?;
+        let engine = Arc::clone(&self.engine);
+        let updated = self
+            .runtime
+            .spawn(async move { engine.manage_version_stack(mutation).await })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Manage version stack task failed: {e}"),
+            })??;
+        Ok(serde_json::to_string(&updated)?)
+    }
+
+    pub async fn compare_document_versions_json(
+        &self,
+        base_asset_id: String,
+        target_asset_id: String,
+        sheet_name: Option<String>,
+        primary_key_col: Option<u32>,
+        use_ocr_if_scanned: bool,
+    ) -> Result<String, CharkleFfiError> {
+        let base_uuid = parse_uuid(&base_asset_id)?;
+        let target_uuid = parse_uuid(&target_asset_id)?;
+        let pk_col = primary_key_col.map(|v| v as usize);
+        let engine = Arc::clone(&self.engine);
+        let report = self
+            .runtime
+            .spawn(async move {
+                engine
+                    .compare_document_versions(
+                        base_uuid,
+                        target_uuid,
+                        sheet_name.as_deref(),
+                        pk_col,
+                        use_ocr_if_scanned,
+                    )
+                    .await
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Compare document versions task failed: {e}"),
+            })??;
+        Ok(serde_json::to_string(&report)?)
+    }
+
+    pub async fn synthesize_document_version_json(
+        &self,
+        base_asset_id: String,
+        target_asset_id: String,
+        prefer_target_as_template: bool,
+        decisions_json: String,
+        editor_name: Option<String>,
+        change_note: Option<String>,
+    ) -> Result<String, CharkleFfiError> {
+        let base_uuid = parse_uuid(&base_asset_id)?;
+        let target_uuid = parse_uuid(&target_asset_id)?;
+        let decisions: Vec<DocumentMergeDecision> = if decisions_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&decisions_json)?
+        };
+        let engine = Arc::clone(&self.engine);
+        let result = self
+            .runtime
+            .spawn(async move {
+                engine
+                    .synthesize_document_version(
+                        base_uuid,
+                        target_uuid,
+                        prefer_target_as_template,
+                        &decisions,
+                        editor_name.as_deref(),
+                        change_note.as_deref(),
+                    )
+                    .await
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Synthesize document version task failed: {e}"),
+            })??;
+        Ok(serde_json::to_string(&result)?)
+    }
+
+    pub async fn import_material_packages_json(
+        &self,
+        paths: Vec<String>,
+        target_folder_id: Option<String>,
+        target_board_id: Option<String>,
+    ) -> Result<String, CharkleFfiError> {
+        let folder = parse_opt_uuid(target_folder_id)?;
+        let board = parse_opt_uuid(target_board_id)?;
+        let engine = Arc::clone(&self.engine);
+        let results = self
+            .runtime
+            .spawn(async move {
+                let mut out = Vec::with_capacity(paths.len());
+                for raw in paths {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let res = engine
+                        .import_material_package(&PathBuf::from(trimmed), folder, board)
+                        .await?;
+                    out.push(res);
+                }
+                Ok::<_, CoreError>(out)
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Import material packages task failed: {e}"),
+            })??;
+        Ok(serde_json::to_string(&results)?)
+    }
+
+    pub async fn import_pureref_scenes_json(
+        &self,
+        paths: Vec<String>,
+        target_folder_id: Option<String>,
+        create_moodboard: bool,
+    ) -> Result<String, CharkleFfiError> {
+        let folder = parse_opt_uuid(target_folder_id)?;
+        let engine = Arc::clone(&self.engine);
+        let results = self
+            .runtime
+            .spawn(async move {
+                let mut out = Vec::with_capacity(paths.len());
+                for raw in paths {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let res = engine
+                        .import_pure_ref_scene(&PathBuf::from(trimmed), folder, create_moodboard)
+                        .await?;
+                    out.push(res);
+                }
+                Ok::<_, CoreError>(out)
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Import PureRef scenes task failed: {e}"),
+            })??;
+        Ok(serde_json::to_string(&results)?)
+    }
+}
+
+fn parse_attachment_kind(raw: &str) -> Result<SocialMediaAttachmentKind, CharkleFfiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "photo" | "image" => Ok(SocialMediaAttachmentKind::Photo),
+        "video" => Ok(SocialMediaAttachmentKind::Video),
+        "gif" => Ok(SocialMediaAttachmentKind::Gif),
+        other => Err(CharkleFfiError::InvalidArgument {
+            detail: format!("Unsupported attachment kind: {other}"),
+        }),
+    }
+}
+
+fn parse_video_auth_platform_android(
+    raw: &str,
+    forbid_google_webview: bool,
+) -> Result<VideoAuthPlatform, CharkleFfiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bilibili" => Ok(VideoAuthPlatform::Bilibili),
+        "douyin" => Ok(VideoAuthPlatform::Douyin),
+        "youtube" => {
+            if forbid_google_webview {
+                Err(CharkleFfiError::InvalidArgument {
+                    detail: "Android 端不允许通过嵌入式 WebView 登录 Google / YouTube 账号。".to_string(),
+                })
+            } else {
+                Ok(VideoAuthPlatform::Youtube)
+            }
+        }
+        other => Err(CharkleFfiError::InvalidArgument {
+            detail: format!("Unsupported video auth platform: {other}"),
+        }),
+    }
+}
+
+fn parse_android_cookie_header_entries(
+    platform: VideoAuthPlatform,
+    cookie_header: &str,
+) -> Vec<VideoCookieEntry> {
+    let default_domain = match platform {
+        VideoAuthPlatform::Bilibili => ".bilibili.com",
+        VideoAuthPlatform::Douyin => ".douyin.com",
+        VideoAuthPlatform::Youtube => ".youtube.com",
+    };
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    for pair in cookie_header.split(';') {
+        let trimmed = pair.trim();
+        let Some((raw_name, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let name = raw_name.trim();
+        let value = raw_val.trim();
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        if seen.insert(name.to_string()) {
+            entries.push(VideoCookieEntry {
+                domain: default_domain.to_string(),
+                include_subdomains: true,
+                path: "/".to_string(),
+                secure: true,
+                expires: 0,
+                name: name.to_string(),
+                value: value.to_string(),
+            });
+        }
+    }
+    entries
 }
 
 const ANDROID_LOOPBACK_RETURN_URI: &str = "charkle-android://oauth/loopback-complete";
@@ -3575,5 +4383,291 @@ mod tests {
             .await
             .expect("manual quiet sync")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn video_bookmark_ffi_supports_clips_cover_attach_release_and_auth_guard() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let handle = AndroidEngineHandle::open(
+            dir.path().to_string_lossy().into_owned(),
+            Box::new(TestVault::default()),
+            None,
+        )
+        .expect("open handle");
+
+        // Create a realistic YouTube video bookmark directly in the engine DB
+        let mut asset = AssetRecord::new("Sample Vocaloid MV", "Sample Vocaloid MV.md");
+        asset.media_kind = charkle_core::models::core::MediaKind::WebBookmark;
+        asset.mime_type = "text/markdown".to_string();
+        asset.file_size_bytes = 128;
+        asset.pixel_width = 1280;
+        asset.pixel_height = 720;
+        asset.content_hash = "hash-yt-bookmark".to_string();
+        asset.source_url = Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string());
+        asset.source_domain = Some("youtube.com".to_string());
+        asset.duration_seconds = Some(212.0);
+        asset.rich_metadata = Some(charkle_core::models::core::AssetRichMetadata {
+            social_post: Some(charkle_core::models::core::SocialPostMetadata {
+                platform: charkle_core::models::core::SocialPlatform::Youtube,
+                author_name: "Studio Artist".to_string(),
+                author_handle: "UC0123456789012345678901".to_string(),
+                author_avatar_url: None,
+                published_at_text: Some("2026-10-01".to_string()),
+                body_text: "Official music video description.\n00:00 Intro\n01:02 Chorus".to_string(),
+                quoted_author: None,
+                quoted_text: None,
+                article_title: Some("Sample Vocaloid MV".to_string()),
+                media_urls: vec![],
+                media_thumbnail_urls: vec![],
+                attachments: vec![],
+                has_video: true,
+                video_url: Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string()),
+                reply_count: None,
+                repost_count: None,
+                like_count: Some(42000),
+                view_count: Some(980000),
+                original_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                media_fetch_failed: false,
+                video_duration_seconds: Some(212.0),
+                video_summary: Some("A concise summary of the MV.".to_string()),
+                video_outline: vec!["00:00 Intro".to_string(), "01:02 Chorus".to_string()],
+                video_id: Some("dQw4w9WgXcQ".to_string()),
+                video_cid: None,
+            }),
+            ..Default::default()
+        });
+        let saved = handle
+            .engine
+            .database()
+            .save_asset_locally(&asset, true)
+            .expect("seed yt bookmark");
+        let id_str = format_swift_uuid(&saved.id);
+
+        // 1) Update cover image with valid JPEG bytes rendered by MediaArtwork
+        let img = charkle_core::media::MediaArtwork::card("CoverFrame", "VIDEO", "Test", &[]);
+        let jpg_bytes =
+            charkle_core::media::MediaArtwork::encode_jpeg(&img, 88).expect("encode cover jpeg");
+        let cover_updated_json = handle
+            .update_asset_cover_image_json(id_str.clone(), jpg_bytes.clone())
+            .expect("update cover");
+        let cover_updated: AssetRecord = serde_json::from_str(&cover_updated_json).unwrap();
+        assert!(!cover_updated.dominant_colors.is_empty());
+
+        // 2) Upsert and delete video clip annotation + verify local keyframe thumbnail
+        let clip_input = json!({
+            "startSeconds": 12.5,
+            "endSeconds": 28.0,
+            "title": "副歌切镜",
+            "note": "色彩反差很强",
+            "colorHex": "#2A60E0",
+            "removeThumbnail": false
+        });
+        let with_clip_json = handle
+            .upsert_video_clip_annotation_json(
+                id_str.clone(),
+                clip_input.to_string(),
+                Some(jpg_bytes),
+            )
+            .expect("upsert clip");
+        let with_clip: AssetRecord = serde_json::from_str(&with_clip_json).unwrap();
+        let clips = &with_clip.rich_metadata.as_ref().unwrap().video_clip_annotations;
+        assert_eq!(clips.len(), 1);
+        assert!(clips[0].has_thumbnail);
+        let clip_thumb = handle
+            .cached_clip_thumbnail_path(id_str.clone(), clips[0].id.clone())
+            .expect("clip thumb lookup");
+        assert!(clip_thumb.is_some());
+
+        let after_del_json = handle
+            .delete_video_clip_annotation_json(id_str.clone(), clips[0].id.clone())
+            .expect("delete clip");
+        let after_del: AssetRecord = serde_json::from_str(&after_del_json).unwrap();
+        assert!(after_del
+            .rich_metadata
+            .as_ref()
+            .unwrap()
+            .video_clip_annotations
+            .is_empty());
+
+        // 3) Attach local MP4 to bookmark and release local video cache cleanly
+        let staged_mp4 = handle.engine.media().staging.join("sample_muxed.mp4");
+        std::fs::write(&staged_mp4, vec![0u8; 8192]).expect("write mock mp4");
+        let attached_json = handle
+            .attach_local_video_to_bookmark_json(
+                id_str.clone(),
+                staged_mp4.to_string_lossy().into_owned(),
+                None,
+                Some(false),
+            )
+            .await
+            .expect("attach local video");
+        let attached: AssetRecord = serde_json::from_str(&attached_json).unwrap();
+        assert!(attached.has_attached_video_file());
+        assert!(attached.is_local_original_cached);
+        assert!(!staged_mp4.exists(), "staged temp mp4 must be cleaned up");
+
+        let release_json = handle
+            .release_bookmark_local_videos_json(vec![id_str.clone()], true)
+            .expect("release local video");
+        let release_val: Value = serde_json::from_str(&release_json).unwrap();
+        assert_eq!(release_val["releasedAssetIds"].as_array().unwrap().len(), 1);
+
+        // 4) Android Google/YouTube embedded WebView cookie save must be rejected
+        assert!(handle
+            .video_auth_save_cookies_json("youtube".to_string(), "SID=abc".to_string())
+            .await
+            .is_err());
+
+        // 5) Cookie header parsing handles semicolon-separated CookieManager pairs cleanly
+        let parsed_cookies = parse_android_cookie_header_entries(
+            VideoAuthPlatform::Bilibili,
+            "SESSDATA=abc123; DedeUserID=9988; bili_jct=xyz",
+        );
+        assert_eq!(parsed_cookies.len(), 3);
+        assert_eq!(parsed_cookies[0].domain, ".bilibili.com");
+    }
+
+    #[tokio::test]
+    async fn document_studio_version_stack_diff_merge_and_text_note_ffi_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault: Box<dyn AndroidSecretVault> = Box::new(TestVault::default());
+        let handle = AndroidEngineHandle::open_with_bridges(
+            dir.path().to_string_lossy().into_owned(),
+            vault,
+            None,
+            None,
+        )
+        .expect("open handle with bridges");
+
+        // 1) Ingest v1 & v2 Markdown files with matching stem -> verify structured parse + candidate detection
+        let doc_dir = dir.path().join("docs_src");
+        std::fs::create_dir_all(&doc_dir).unwrap();
+        let v1_path = doc_dir.join("产品方案_v1.md");
+        let v2_path = doc_dir.join("产品方案_v2.md");
+        std::fs::write(
+            &v1_path,
+            "# 产品方案\n\n项目预算为 10000 元，截止日期 2026-08-01。\n\n保留的共同段落。\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &v2_path,
+            "# 产品方案\n\n项目预算调整为 15000 元，截止日期 2026-09-15。\n\n保留的共同段落。\n\n新增上线验收标准。\n",
+        )
+        .unwrap();
+
+        let v1_assets_json = handle
+            .ingest_local_files_json(
+                vec![v1_path.to_string_lossy().into_owned()],
+                None,
+                None,
+            )
+            .await
+            .expect("ingest v1");
+        let v1_assets: Vec<AssetRecord> = serde_json::from_str(&v1_assets_json).unwrap();
+        assert_eq!(v1_assets.len(), 1);
+        let v1_id = charkle_core::wire::swift_codec::format_swift_uuid(&v1_assets[0].id);
+
+        // Verify read_structured_document_json & read_asset_text_content
+        let structured_json = handle
+            .read_structured_document_json(v1_id.clone())
+            .await
+            .expect("read structured doc");
+        let structured_val: Value = serde_json::from_str(&structured_json).unwrap();
+        assert_eq!(structured_val["formatFamily"].as_str(), Some("markdown"));
+        assert!(structured_val["wordCount"].as_i64().unwrap_or(0) > 0);
+        let raw_text = handle
+            .read_asset_text_content(v1_id.clone())
+            .await
+            .expect("read asset text");
+        assert!(raw_text.as_deref().unwrap_or("").contains("10000"));
+
+        // Ingest v2 and verify smart version candidate detection
+        let v2_assets_json = handle
+            .ingest_local_files_json(
+                vec![v2_path.to_string_lossy().into_owned()],
+                None,
+                None,
+            )
+            .await
+            .expect("ingest v2");
+        let v2_assets: Vec<AssetRecord> = serde_json::from_str(&v2_assets_json).unwrap();
+        assert_eq!(v2_assets.len(), 1);
+        let v2_id = charkle_core::wire::swift_codec::format_swift_uuid(&v2_assets[0].id);
+
+        let cand_json = handle
+            .detect_version_stack_candidate_json(None, None, None, Some(v2_id.clone()))
+            .await
+            .expect("detect version candidate");
+        assert!(cand_json.is_some(), "matching v1/v2 stem should detect version stack candidate");
+
+        // 2) Join v2 into v1 stack, verify primary resolution & compare versions
+        let join_mutation = json!({
+            "action": "join",
+            "assetIDs": [v2_id],
+            "targetAssetOrGroupID": v1_id,
+            "editorName": "林夏",
+            "pinAsPrimary": true,
+            "adoptTargetFolder": true
+        });
+        let stack_json = handle
+            .manage_version_stack_json(join_mutation.to_string())
+            .await
+            .expect("join version stack");
+        let stack_assets: Vec<AssetRecord> = serde_json::from_str(&stack_json).unwrap();
+        assert_eq!(stack_assets.len(), 2);
+
+        let primary_json = handle
+            .resolve_primary_stack_asset_json(v1_id.clone())
+            .expect("resolve primary")
+            .expect("primary exists");
+        let primary_asset: AssetRecord = serde_json::from_str(&primary_json).unwrap();
+        assert_eq!(primary_asset.id, v2_assets[0].id);
+
+        // 3) Compare v1 -> v2 and verify high-risk number/date detection + Scheme B 2-Way merge
+        let diff_json = handle
+            .compare_document_versions_json(v1_id.clone(), v2_id.clone(), None, None, false)
+            .await
+            .expect("compare versions");
+        let diff_val: Value = serde_json::from_str(&diff_json).unwrap();
+        assert_eq!(diff_val["canSynthesizeTwoWay"].as_bool(), Some(true));
+        assert!(diff_val["summary"]["modifiedBlocks"].as_i64().unwrap_or(0) >= 1);
+
+        let synth_json = handle
+            .synthesize_document_version_json(
+                v1_id.clone(),
+                v2_id.clone(),
+                true,
+                "[]".to_string(),
+                Some("林夏".to_string()),
+                None,
+            )
+            .await
+            .expect("synthesize v3");
+        let synth_val: Value = serde_json::from_str(&synth_json).unwrap();
+        let created_v3: AssetRecord = serde_json::from_value(synth_val["createdAsset"].clone()).unwrap();
+        let v3_meta = created_v3
+            .rich_metadata
+            .as_ref()
+            .and_then(|m| m.version_stack.as_ref())
+            .expect("v3 version stack meta");
+        assert_eq!(v3_meta.version_number, 3);
+        assert!(v3_meta.is_pinned_primary);
+        assert!(
+            v3_meta.change_note.as_deref().map(str::trim).unwrap_or("").is_empty(),
+            "optional blank merge note must remain empty"
+        );
+
+        // 4) Ingest standalone Markdown text note
+        let note_json = handle
+            .ingest_text_note_json(
+                "# 会议纪要\n\n对齐 Android 与 Windows 文档功能。".to_string(),
+                Some("会议纪要".to_string()),
+                None,
+            )
+            .await
+            .expect("ingest text note");
+        let note_assets: Vec<AssetRecord> = serde_json::from_str(&note_json).unwrap();
+        assert_eq!(note_assets.len(), 1);
+        assert_eq!(note_assets[0].media_kind.raw_value(), "document");
     }
 }

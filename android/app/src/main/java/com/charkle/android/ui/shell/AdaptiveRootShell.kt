@@ -3,18 +3,20 @@
 package com.charkle.android.ui.shell
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -28,76 +30,89 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
-import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.Label
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Dock
-import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.RestoreFromTrash
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material3.DrawerValue
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.charkle.android.core.AssetDto
-import com.charkle.android.core.FolderDto
-import com.charkle.android.core.SyncStatusDto
+import com.charkle.android.core.FilterCriteriaDto
 import com.charkle.android.core.activeLocationSummary
+import com.charkle.android.core.areMediaKindsStackCompatible
 import com.charkle.android.core.enabledBackends
 import com.charkle.android.core.formatRelativeCocoaTime
 import com.charkle.android.core.hasOnlyUnauthenticatedGoogleBackends
 import com.charkle.android.designsystem.CharkleDuotoneIcon
-import com.charkle.android.designsystem.CharkleFluentTheme
+import com.charkle.android.designsystem.CharkleM3Theme
+import com.charkle.android.designsystem.FluentBrandMark
 import com.charkle.android.designsystem.FluentButton
 import com.charkle.android.designsystem.FluentButtonSize
 import com.charkle.android.designsystem.FluentButtonVariant
 import com.charkle.android.designsystem.FluentCardDivider
+import com.charkle.android.designsystem.FluentDialogShell
 import com.charkle.android.designsystem.FluentHairlineDivider
-import com.charkle.android.designsystem.FluentIconButton
 import com.charkle.android.designsystem.FluentInfoBarToast
 import com.charkle.android.designsystem.FluentMotion
-import com.charkle.android.designsystem.FluentNavDestination
-import com.charkle.android.designsystem.FluentPhoneBottomBar
 import com.charkle.android.designsystem.FluentProgressBar
-import com.charkle.android.designsystem.FluentRadii
 import com.charkle.android.designsystem.FluentSectionCard
 import com.charkle.android.designsystem.FluentSettingsRow
 import com.charkle.android.designsystem.FluentSheetDragHandle
-import com.charkle.android.designsystem.FluentWorkspaceSearchBar
-import com.charkle.android.designsystem.FluentWorkspaceStatusBar
+import com.charkle.android.designsystem.FluentTextField
 import com.charkle.android.designsystem.LocalCharkleFluentColors
 import com.charkle.android.designsystem.LocalCharkleReduceMotion
-import com.charkle.android.designsystem.fluentFlyoutBorder
+import com.charkle.android.designsystem.M3AdaptiveNavigationRail
+import com.charkle.android.designsystem.M3ConnectedAction
+import com.charkle.android.designsystem.M3ConnectedButtonGroup
+import com.charkle.android.designsystem.M3FloatingDockSurface
+import com.charkle.android.designsystem.M3FloatingNavigationBar
+import com.charkle.android.designsystem.M3NavDestination
+import com.charkle.android.designsystem.M3Radii
+import com.charkle.android.designsystem.M3SyncStatusDotButton
 import com.charkle.android.store.CharkleAppStore
 import com.charkle.android.store.CharkleUiState
 import com.charkle.android.store.LibraryScope
@@ -105,6 +120,9 @@ import com.charkle.android.store.PrimaryTab
 import com.charkle.android.ui.capture.CaptureSheetContent
 import com.charkle.android.ui.detail.AssetDetailScreen
 import com.charkle.android.ui.detail.AssetInspectorPanel
+import com.charkle.android.ui.detail.player.FullscreenVideoHostController
+import com.charkle.android.ui.detail.player.FullscreenVideoHostOverlay
+import com.charkle.android.ui.detail.player.LocalFullscreenVideoHost
 import com.charkle.android.ui.gallery.MasonryGalleryScreen
 import com.charkle.android.ui.inbox.InboxTriageScreen
 import com.charkle.android.ui.moodboard.MoodboardStudioScreen
@@ -113,9 +131,9 @@ import com.charkle.android.ui.pinterest.PinterestExploreScreen
 import com.charkle.android.ui.search.QuickJumpDialog
 import com.charkle.android.ui.search.SearchAndFilterSheetContent
 import com.charkle.android.ui.settings.SettingsSheetContent
+import com.charkle.android.ui.sidebar.DirectoryBrowseScreen
 import com.charkle.android.ui.sidebar.DirectoryDrawerContent
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
@@ -128,19 +146,30 @@ private enum class DetailSource {
 private data class DetailContext(
     val source: DetailSource,
     val initialAssetId: String,
-    val fallbackAssets: List<AssetDto> = emptyList()
+    val fallbackAssets: List<AssetDto> = emptyList(),
+    val initialDocumentMode: String = "read",
+    val initialCompareBaseId: String? = null,
+    val initialCompareTargetId: String? = null
 )
 
-private fun buildFolderBreadcrumbs(folders: List<FolderDto>, targetId: String): List<FolderDto> {
-    val byId = folders.associateBy { it.id.uppercase() }
-    val chain = mutableListOf<FolderDto>()
-    val visited = mutableSetOf<String>()
-    var cur = byId[targetId.uppercase()]
-    while (cur != null && visited.add(cur.id.uppercase())) {
-        chain.add(0, cur)
-        cur = cur.parentId?.let { byId[it.uppercase()] }
-    }
-    return chain
+private fun countActiveCriteriaFilters(criteria: FilterCriteriaDto): Int {
+    var count = 0
+    if (criteria.searchQuery.isNotBlank()) count++
+    if (criteria.kinds.isNotEmpty()) count++
+    if (criteria.selectedColorHex != null) count++
+    if (criteria.shape != null) count++
+    if (criteria.minRating > 0) count++
+    if (criteria.tags.isNotEmpty()) count++
+    if (criteria.onlyPinnedOffline) count++
+    return count
+}
+
+internal fun countActiveViewAndFilterBadges(
+    scope: LibraryScope,
+    criteria: FilterCriteriaDto
+): Int {
+    val scopeCount = if (scope != LibraryScope.AllItems) 1 else 0
+    return scopeCount + countActiveCriteriaFilters(criteria)
 }
 
 internal fun resolveSyncSummary(
@@ -184,24 +213,29 @@ internal fun resolveSyncSummary(
 @Composable
 fun AdaptiveRootShell(store: CharkleAppStore) {
     val state by store.state.collectAsState()
-    val coroutineScope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
         store.bootstrap()
     }
 
-    var showSearchFilterSheet by remember { mutableStateOf(false) }
+    var showSearchOverlay by remember { mutableStateOf(false) }
+    var showViewAndFilterSheet by remember { mutableStateOf(false) }
     var showQuickJumpDialog by remember { mutableStateOf(false) }
     var showCaptureSheet by remember { mutableStateOf(false) }
-    var showSettingsSheet by remember { mutableStateOf(false) }
+    var showSettingsScreen by remember { mutableStateOf(false) }
     var settingsInitialTab by remember { mutableStateOf("general") }
     var showSyncStatusSheet by remember { mutableStateOf(false) }
     var showBatchMoveSheet by remember { mutableStateOf(false) }
+    var showBatchTagDialog by remember { mutableStateOf(false) }
+    var showBatchPermanentDeleteConfirm by remember { mutableStateOf(false) }
     var activeDetailContext by remember { mutableStateOf<DetailContext?>(null) }
     var customHydratedMap by remember { mutableStateOf<Map<String, AssetDto>>(emptyMap()) }
     var sharedInspectorTab by remember { mutableIntStateOf(0) }
+    var isPhoneBottomBarVisible by remember { mutableStateOf(true) }
 
-    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    LaunchedEffect(state.activeTab, state.scope) {
+        isPhoneBottomBarVisible = true
+    }
 
     LaunchedEffect(activeDetailContext, state.assets, state.inboxAssets) {
         val ctx = activeDetailContext
@@ -252,19 +286,16 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
     }
 
     val screenWidthDp = LocalConfiguration.current.screenWidthDp
-    val isExpandedWidth = screenWidthDp >= 600
+    val isMediumOrExpanded = screenWidthDp >= 600
+    val isExpandedSidebar = screenWidthDp >= 840
 
-    LaunchedEffect(isExpandedWidth) {
-        if (isExpandedWidth && drawerState.isOpen) {
-            drawerState.close()
-        }
-    }
-
-    BackHandler(enabled = drawerState.isOpen) {
-        coroutineScope.launch { drawerState.close() }
-    }
-    BackHandler(enabled = state.activeTab != PrimaryTab.Library) {
+    // Android Native Back-Stack Hierarchy (innermost state unwinds first)
+    val inSubScope = state.activeTab == PrimaryTab.Library && state.scope != LibraryScope.AllItems
+    BackHandler(enabled = state.activeTab != PrimaryTab.Library && !state.isMultiSelectMode) {
         store.selectTab(PrimaryTab.Library)
+    }
+    BackHandler(enabled = inSubScope && !state.isMultiSelectMode) {
+        store.selectScope(LibraryScope.AllItems)
     }
     BackHandler(enabled = state.isMultiSelectMode) {
         store.toggleMultiSelect(false)
@@ -282,14 +313,17 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
     val closeFullScreenWorkspaces: () -> Unit = {
         if (state.activeMoodboardId != null) store.closeMoodboard()
         if (state.showPinterestExplore) store.closePinterestExplore()
+        showSettingsScreen = false
+        showSearchOverlay = false
     }
 
-    CharkleFluentTheme(
+    CharkleM3Theme(
         appearanceMode = state.appearanceMode,
         followSystemAccentOnControls = state.followSystemAccentOnControls,
         useWallpaperWorkspaceTint = state.useWallpaperWorkspaceTint
     ) {
         val c = LocalCharkleFluentColors.current
+        val scheme = MaterialTheme.colorScheme
         val reduceMotion = LocalCharkleReduceMotion.current
         val (syncSummary, isSyncBusy, isSyncError) = remember(state.syncConfig, state.syncStatus, state.isSyncing) {
             resolveSyncSummary(state)
@@ -303,8 +337,17 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
         val syncDotColor = when {
             isSyncError -> c.danger
             state.syncStatus.pendingOpCount > 0 -> c.warning
-            enabledBackendCount == 0 || awaitingGoogleSignIn -> c.textTertiary
+            enabledBackendCount == 0 || awaitingGoogleSignIn -> scheme.outline
             else -> c.success
+        }
+
+        val navDestinations = remember(state.inboxCount) {
+            listOf(
+                M3NavDestination(PrimaryTab.Library.id, "素材库", "library"),
+                M3NavDestination(PrimaryTab.Browse.id, "目录", "folder"),
+                M3NavDestination(PrimaryTab.Inbox.id, "收件箱", "inbox", calmCount = state.inboxCount),
+                M3NavDestination(PrimaryTab.Moodboards.id, "情绪板", "moodboard")
+            )
         }
 
         val mainContent: @Composable (Modifier) -> Unit = { contentMod ->
@@ -312,50 +355,84 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                 PrimaryTab.Library -> MasonryGalleryScreen(
                     state = state,
                     store = store,
-                    onOpenAdvancedSearch = { showSearchFilterSheet = true },
+                    onOpenAdvancedSearch = { showViewAndFilterSheet = true },
                     onOpenCapture = { showCaptureSheet = true },
                     onOpenAsset = { asset ->
-                        activeDetailContext = DetailContext(DetailSource.Library, asset.id, state.assets)
+                        val inLibrary = state.assets.any { it.id.equals(asset.id, ignoreCase = true) }
+                        activeDetailContext = if (inLibrary) {
+                            DetailContext(DetailSource.Library, asset.id, state.assets)
+                        } else {
+                            DetailContext(DetailSource.Custom, asset.id, listOf(asset))
+                        }
                     },
-                    isExpandedWidth = isExpandedWidth,
+                    onOpenVersionCompare = { asset, baseId, targetId ->
+                        activeDetailContext = DetailContext(
+                            source = DetailSource.Custom,
+                            initialAssetId = asset.id,
+                            fallbackAssets = listOf(asset),
+                            initialDocumentMode = "diff",
+                            initialCompareBaseId = baseId,
+                            initialCompareTargetId = targetId
+                        )
+                    },
+                    onBottomBarVisibilityChange = { visible ->
+                        isPhoneBottomBarVisible = visible
+                    },
+                    isExpandedWidth = isMediumOrExpanded,
                     modifier = contentMod
                 )
-                PrimaryTab.Inbox -> InboxTriageScreen(
+                PrimaryTab.Browse -> DirectoryBrowseScreen(
                     state = state,
                     store = store,
-                    onOpenAsset = { asset ->
-                        activeDetailContext = DetailContext(DetailSource.Inbox, asset.id, state.inboxAssets)
-                    },
-                    onOpenCapture = { showCaptureSheet = true },
-                    isExpandedWidth = isExpandedWidth,
+                    onSelectScope = { store.selectScope(it) },
+                    onOpenPinterest = { store.openPinterestExplore() },
                     modifier = contentMod
                 )
+                PrimaryTab.Inbox -> {
+                    val isInboxForegroundActive = state.activeTab == PrimaryTab.Inbox &&
+                        activeDetailContext == null &&
+                        !showSearchOverlay &&
+                        !showSettingsScreen &&
+                        state.activeMoodboardId == null &&
+                        !state.showPinterestExplore &&
+                        !showCaptureSheet &&
+                        !showQuickJumpDialog
+                    InboxTriageScreen(
+                        state = state,
+                        store = store,
+                        onOpenAsset = { asset ->
+                            activeDetailContext = DetailContext(DetailSource.Inbox, asset.id, state.inboxAssets)
+                        },
+                        onOpenCapture = { showCaptureSheet = true },
+                        isExpandedWidth = isMediumOrExpanded,
+                        isForegroundActive = isInboxForegroundActive,
+                        modifier = contentMod
+                    )
+                }
                 PrimaryTab.Moodboards -> MoodboardsScreen(
                     state = state,
                     store = store,
                     onOpenBoard = { boardId -> store.openMoodboard(boardId) },
-                    isExpandedWidth = isExpandedWidth,
+                    isExpandedWidth = isMediumOrExpanded,
                     modifier = contentMod
                 )
             }
         }
 
-        Box(modifier = Modifier.fillMaxSize()) {
-            if (isExpandedWidth) {
+        val fullscreenVideoHost = remember { FullscreenVideoHostController() }
+
+        CompositionLocalProvider(LocalFullscreenVideoHost provides fullscreenVideoHost) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(scheme.background)
+            ) {
+            if (isMediumOrExpanded) {
                 // =============================================================
-                // TABLET / FOLDABLE: 1:1 Windows 11 3-Pane Workspace + Status Bar
+                // TABLET & FOLDABLE: Material 3 Adaptive Rail / Sidebar + Supporting Inspector Pane
                 // =============================================================
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(c.railSurface)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                    ) {
-                        // Left Collapsible Windows NavigationView Rail / Sidebar
+                Row(modifier = Modifier.fillMaxSize()) {
+                    if (isExpandedSidebar) {
                         DirectoryDrawerContent(
                             state = state,
                             store = store,
@@ -366,272 +443,301 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                             onOpenCapture = { showCaptureSheet = true },
                             onOpenSettings = {
                                 settingsInitialTab = "general"
-                                showSettingsSheet = true
+                                showSettingsScreen = true
                             },
+                            onOpenSyncStatus = { showSyncStatusSheet = true },
+                            syncDotColor = syncDotColor,
+                            isSyncing = isSyncBusy,
                             isCollapsed = state.isSidebarCollapsed,
                             onToggleCollapse = { store.toggleSidebarCollapsed() },
                             modifier = Modifier
                                 .then(
-                                    if (state.isSidebarCollapsed) Modifier.width(68.dp) else Modifier.width(248.dp)
+                                    if (state.isSidebarCollapsed) Modifier.width(80.dp) else Modifier.width(268.dp)
                                 )
                                 .fillMaxHeight()
                                 .statusBarsPadding()
                         )
-
-                        // Right Column: Slim 48dp Titlebar + Rounded Top-Left Elevated Frame
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .background(c.topBarSurface)
-                        ) {
-                            FluentDesktopTopBar(
-                                state = state,
-                                store = store,
-                                onOpenQuickJump = { showQuickJumpDialog = true },
-                                onOpenCapture = { showCaptureSheet = true },
-                                onOpenSettings = {
-                                    settingsInitialTab = "general"
-                                    showSettingsSheet = true
-                                }
-                            )
-
-                            // Rounded top-left elevated canvas + docked right 300dp inspector
-                            val frameShape = RoundedCornerShape(topStart = FluentRadii.Overlay)
-                            Row(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth()
-                                    .clip(frameShape)
-                                    .background(c.canvasSurface, frameShape)
-                                    .border(1.dp, c.strokeCard, frameShape)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight()
-                                ) {
-                                    mainContent(Modifier.fillMaxSize())
-
-                                    if (state.isMultiSelectMode) {
-                                        FluentMultiSelectAcrylicBar(
-                                            state = state,
-                                            store = store,
-                                            onRequestBatchMove = { showBatchMoveSheet = true },
-                                            modifier = Modifier
-                                                .align(Alignment.BottomCenter)
-                                                .padding(horizontal = 16.dp, vertical = 14.dp)
-                                        )
-                                    }
-                                }
-
-                                val selectedAssets = remember(state.assets, state.selectedAssetIds) {
-                                    if (state.selectedAssetIds.isEmpty()) emptyList()
-                                    else state.assets.filter { it.id in state.selectedAssetIds }
-                                }
-                                val inspectedAsset = when {
-                                    state.isMultiSelectMode && selectedAssets.size == 1 -> selectedAssets.first()
-                                    else -> state.assets.firstOrNull { it.id == state.inspectedAssetId }
-                                        ?: state.assets.firstOrNull()
-                                }
-                                val showDockedInspector = state.isTabletInspectorVisible &&
-                                    state.activeTab == PrimaryTab.Library &&
-                                    (inspectedAsset != null || (state.isMultiSelectMode && selectedAssets.isNotEmpty()))
-
-                                if (showDockedInspector) {
-                                    Box(
-                                        modifier = Modifier
-                                            .width(1.dp)
-                                            .fillMaxHeight()
-                                            .background(c.strokeDivider)
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .width(300.dp)
-                                            .fillMaxHeight()
-                                            .background(c.inspectorSurface)
-                                    ) {
-                                        if (state.isMultiSelectMode && selectedAssets.size > 1) {
-                                            FluentMultiSelectInspectorPane(
-                                                selectedAssets = selectedAssets,
-                                                isTrashScope = state.scope == LibraryScope.Trash,
-                                                onMoveToFolder = { showBatchMoveSheet = true },
-                                                onTrashOrRestore = {
-                                                    val ids = state.selectedAssetIds.toList()
-                                                    if (state.scope == LibraryScope.Trash) {
-                                                        store.restoreAssets(ids)
-                                                    } else {
-                                                        store.trashAssets(ids)
-                                                    }
-                                                },
-                                                onExitMultiSelect = { store.toggleMultiSelect(false) }
-                                            )
-                                        } else if (inspectedAsset != null) {
-                                            AssetInspectorPanel(
-                                                asset = inspectedAsset,
-                                                activeTab = sharedInspectorTab,
-                                                onSelectTab = { sharedInspectorTab = it },
-                                                store = store,
-                                                onFilterByColor = { store.setColorFilter(it) },
-                                                onSelectSimilar = { targetAsset ->
-                                                    store.selectInspectedAsset(targetAsset.id)
-                                                    openAssetFromSearchOrExternal(targetAsset)
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Full-width Windows 11 Workspace Status Bar (36dp)
-                    val statusCountText = when {
-                        state.activeTab == PrimaryTab.Moodboards -> "共 ${state.boards.size} 个情绪板"
-                        state.activeTab == PrimaryTab.Inbox -> "收件箱待整理 ${state.inboxAssets.size} 项"
-                        state.isMultiSelectMode && state.selectedAssetIds.isNotEmpty() ->
-                            "已选 ${state.selectedAssetIds.size} 项"
-                        !state.isLoading -> "${state.assets.size} 项素材"
-                        else -> null
-                    }
-                    FluentWorkspaceStatusBar(
-                        countText = statusCountText,
-                        syncSummary = syncSummary,
-                        dotColor = syncDotColor,
-                        isSyncing = isSyncBusy,
-                        isError = isSyncError,
-                        onClickSync = { showSyncStatusSheet = true }
-                    )
-                }
-            } else {
-                // =============================================================
-                // PHONE: Fluent 2 Top Search Chrome + Rounded Canvas + Bottom Bar + Left Drawer
-                // =============================================================
-                ModalNavigationDrawer(
-                    drawerState = drawerState,
-                    gesturesEnabled = activeDetailContext == null &&
-                        state.activeMoodboardId == null &&
-                        !state.showPinterestExplore,
-                    scrimColor = c.smokeScrim,
-                    drawerContent = {
-                        ModalDrawerSheet(
-                            drawerShape = RoundedCornerShape(topEnd = FluentRadii.Overlay, bottomEnd = FluentRadii.Overlay),
-                            drawerContainerColor = c.railSurface,
-                            modifier = Modifier.width(292.dp)
-                        ) {
-                            DirectoryDrawerContent(
-                                state = state,
-                                store = store,
-                                onSelectScope = { newScope ->
-                                    store.selectScope(newScope)
-                                    coroutineScope.launch { drawerState.close() }
-                                },
-                                onSelectTab = { tab ->
-                                    store.selectTab(tab)
-                                    coroutineScope.launch { drawerState.close() }
-                                },
-                                onOpenBoard = { boardId ->
-                                    coroutineScope.launch { drawerState.close() }
-                                    store.openMoodboard(boardId)
-                                },
-                                onOpenPinterest = {
-                                    coroutineScope.launch { drawerState.close() }
-                                    store.openPinterestExplore()
-                                },
-                                onOpenCapture = {
-                                    coroutineScope.launch { drawerState.close() }
-                                    showCaptureSheet = true
-                                },
-                                onOpenSettings = {
-                                    coroutineScope.launch { drawerState.close() }
-                                    settingsInitialTab = "general"
-                                    showSettingsSheet = true
-                                },
-                                showCloseButton = true,
-                                onCloseDrawer = { coroutineScope.launch { drawerState.close() } },
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .navigationBarsPadding()
-                            )
-                        }
-                    }
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(c.topBarSurface)
-                    ) {
-                        // Fluent Mobile Workspace Top Bar (Drawer Toggle + 8dp Inline Search + Actions)
-                        FluentMobileTopBar(
-                            state = state,
-                            store = store,
-                            onOpenDrawer = { coroutineScope.launch { drawerState.open() } },
-                            onOpenQuickJump = { showQuickJumpDialog = true },
-                            onOpenCapture = { showCaptureSheet = true },
-                            onOpenSettings = {
-                                settingsInitialTab = "general"
-                                showSettingsSheet = true
-                            }
-                        )
-
-                        // Rounded Elevated Main Canvas Surface
-                        val canvasShape = RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp)
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .clip(canvasShape)
-                                .background(c.canvasSurface, canvasShape)
-                                .border(1.dp, c.strokeCard, canvasShape)
-                        ) {
-                            mainContent(Modifier.fillMaxSize())
-
-                            if (state.isMultiSelectMode) {
-                                FluentMultiSelectAcrylicBar(
-                                    state = state,
-                                    store = store,
-                                    onRequestBatchMove = { showBatchMoveSheet = true },
-                                    modifier = Modifier
-                                        .align(Alignment.BottomCenter)
-                                        .padding(horizontal = 12.dp, vertical = 12.dp)
-                                )
-                            }
-                        }
-
-                        // Docked Fluent 2 Bottom Navigation Bar (3dp Accent Indicator + Calm Tabular Count)
-                        FluentPhoneBottomBar(
-                            destinations = listOf(
-                                FluentNavDestination(
-                                    id = PrimaryTab.Library.id,
-                                    label = "素材库",
-                                    duotoneIconName = "library"
-                                ),
-                                FluentNavDestination(
-                                    id = PrimaryTab.Inbox.id,
-                                    label = "收件箱",
-                                    duotoneIconName = "inbox",
-                                    calmCount = state.inboxCount
-                                ),
-                                FluentNavDestination(
-                                    id = PrimaryTab.Moodboards.id,
-                                    label = "情绪板",
-                                    duotoneIconName = "moodboard"
-                                )
-                            ),
+                    } else {
+                        M3AdaptiveNavigationRail(
+                            destinations = navDestinations,
                             activeId = state.activeTab.id,
                             onSelect = { id ->
                                 PrimaryTab.entries.firstOrNull { it.id == id }?.let { store.selectTab(it) }
                             },
-                            onReselectLibrary = { coroutineScope.launch { drawerState.open() } },
+                            onClickCapture = { showCaptureSheet = true },
+                            onOpenPinterest = { store.openPinterestExplore() },
+                            onOpenSyncStatus = { showSyncStatusSheet = true },
+                            onOpenSettings = {
+                                settingsInitialTab = "general"
+                                showSettingsScreen = true
+                            },
                             syncDotColor = syncDotColor,
                             isSyncing = isSyncBusy,
-                            onOpenSyncStatus = { showSyncStatusSheet = true }
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .statusBarsPadding()
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .background(scheme.background)
+                    ) {
+                        M3AdaptiveTopBar(
+                            state = state,
+                            store = store,
+                            isMediumOrExpanded = true,
+                            syncDotColor = syncDotColor,
+                            isSyncing = isSyncBusy,
+                            syncSummary = syncSummary,
+                            onOpenSearch = { showSearchOverlay = true },
+                            onOpenFilterAndView = { showViewAndFilterSheet = true },
+                            onOpenSyncStatus = { showSyncStatusSheet = true },
+                            onOpenSettings = {
+                                settingsInitialTab = "general"
+                                showSettingsScreen = true
+                            }
+                        )
+
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                            ) {
+                                mainContent(Modifier.fillMaxSize())
+
+                                if (state.isMultiSelectMode) {
+                                    M3MultiSelectConnectedToolbar(
+                                        state = state,
+                                        store = store,
+                                        onRequestBatchMove = { showBatchMoveSheet = true },
+                                        onRequestBatchTag = { showBatchTagDialog = true },
+                                        onRequestPermanentDelete = { showBatchPermanentDeleteConfirm = true },
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .navigationBarsPadding()
+                                            .padding(horizontal = 16.dp, vertical = 14.dp)
+                                    )
+                                }
+                            }
+
+                            val selectedAssets = remember(state.assets, state.selectedAssetIds) {
+                                if (state.selectedAssetIds.isEmpty()) emptyList()
+                                else state.assets.filter { it.id in state.selectedAssetIds }
+                            }
+                            val inspectedAsset = when {
+                                state.isMultiSelectMode && selectedAssets.size == 1 -> selectedAssets.first()
+                                else -> state.assets.firstOrNull { it.id == state.inspectedAssetId }
+                                    ?: state.assets.firstOrNull()
+                            }
+                            val showSupportingInspector = state.isTabletInspectorVisible &&
+                                state.activeTab == PrimaryTab.Library &&
+                                (inspectedAsset != null || (state.isMultiSelectMode && selectedAssets.isNotEmpty()))
+
+                            if (showSupportingInspector) {
+                                Surface(
+                                    shape = RoundedCornerShape(topStart = 20.dp),
+                                    color = if (c.isDark) scheme.surfaceContainerLow else scheme.surfaceContainerLowest,
+                                    modifier = Modifier
+                                        .width(320.dp)
+                                        .fillMaxHeight()
+                                        .border(
+                                            0.75.dp,
+                                            scheme.outlineVariant,
+                                            RoundedCornerShape(topStart = 20.dp)
+                                        )
+                                ) {
+                                    if (state.isMultiSelectMode && selectedAssets.size > 1) {
+                                        M3MultiSelectSupportingPane(
+                                            selectedAssets = selectedAssets,
+                                            isTrashScope = state.scope == LibraryScope.Trash,
+                                            onMoveToFolder = { showBatchMoveSheet = true },
+                                            onAddTag = { showBatchTagDialog = true },
+                                            onMergeVersionStack = {
+                                                store.createVersionStack(selectedAssets.map { it.id })
+                                            },
+                                            onTrashOrRestore = {
+                                                val ids = state.selectedAssetIds.toList()
+                                                if (state.scope == LibraryScope.Trash) {
+                                                    store.restoreAssets(ids)
+                                                } else {
+                                                    store.trashAssets(ids)
+                                                }
+                                            },
+                                            onExitMultiSelect = { store.toggleMultiSelect(false) }
+                                        )
+                                    } else if (inspectedAsset != null) {
+                                        AssetInspectorPanel(
+                                            asset = inspectedAsset,
+                                            activeTab = sharedInspectorTab,
+                                            onSelectTab = { sharedInspectorTab = it },
+                                            store = store,
+                                            onFilterByColor = { store.setColorFilter(it) },
+                                            onSelectSimilar = { targetAsset ->
+                                                store.selectInspectedAsset(targetAsset.id)
+                                                openAssetFromSearchOrExternal(targetAsset)
+                                            },
+                                            onSelectVersion = { picked ->
+                                                activeDetailContext = DetailContext(
+                                                    source = DetailSource.Custom,
+                                                    initialAssetId = picked.id,
+                                                    fallbackAssets = listOf(picked)
+                                                )
+                                            },
+                                            onCompareVersionPair = { baseId, targetId ->
+                                                activeDetailContext = DetailContext(
+                                                    source = DetailSource.Custom,
+                                                    initialAssetId = inspectedAsset.id,
+                                                    fallbackAssets = listOf(inspectedAsset),
+                                                    initialDocumentMode = "diff",
+                                                    initialCompareBaseId = baseId,
+                                                    initialCompareTargetId = targetId
+                                                )
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // =============================================================
+                // PHONE (< 600dp): Edge-to-Edge M3 Stage + Contextual TopBar + Thumb-Zone Floating Bar + FAB
+                // =============================================================
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        M3AdaptiveTopBar(
+                            state = state,
+                            store = store,
+                            isMediumOrExpanded = false,
+                            syncDotColor = syncDotColor,
+                            isSyncing = isSyncBusy,
+                            syncSummary = null,
+                            onOpenSearch = { showSearchOverlay = true },
+                            onOpenFilterAndView = { showViewAndFilterSheet = true },
+                            onOpenSyncStatus = { showSyncStatusSheet = true },
+                            onOpenSettings = {
+                                settingsInitialTab = "general"
+                                showSettingsScreen = true
+                            }
+                        )
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        ) {
+                            mainContent(Modifier.fillMaxSize())
+                        }
+                    }
+
+                    if (state.isMultiSelectMode) {
+                        M3MultiSelectConnectedToolbar(
+                            state = state,
+                            store = store,
+                            onRequestBatchMove = { showBatchMoveSheet = true },
+                            onRequestBatchTag = { showBatchTagDialog = true },
+                            onRequestPermanentDelete = { showBatchPermanentDeleteConfirm = true },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                        )
+                    } else {
+                        M3FloatingNavigationBar(
+                            destinations = navDestinations,
+                            activeId = state.activeTab.id,
+                            onSelect = { id ->
+                                PrimaryTab.entries.firstOrNull { it.id == id }?.let { store.selectTab(it) }
+                            },
+                            onReselectActive = { id ->
+                                if (id == PrimaryTab.Library.id) {
+                                    showViewAndFilterSheet = true
+                                }
+                            },
+                            onClickCapture = { showCaptureSheet = true },
+                            visible = isPhoneBottomBarVisible || state.activeTab != PrimaryTab.Library,
+                            modifier = Modifier.align(Alignment.BottomCenter)
                         )
                     }
                 }
             }
 
-            // Full-Screen Interactive Moodboard Studio Overlay
+            // =============================================================
+            // FULL-SCREEN NATIVE ROUTES (Predictive Back / BackHandler aware)
+            // =============================================================
+
+            // 1. Unified Native M3 Full-Screen Search & Visual Filter View
+            AnimatedVisibility(
+                visible = showSearchOverlay,
+                enter = fadeIn(FluentMotion.fastSpec(reduceMotion)),
+                exit = fadeOut(FluentMotion.exitSpec(reduceMotion))
+            ) {
+                BackHandler { showSearchOverlay = false }
+                Surface(
+                    color = scheme.background,
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    SearchAndFilterSheetContent(
+                        state = state,
+                        store = store,
+                        isFullScreenSearch = true,
+                        onJumpToFolder = { fid ->
+                            closeFullScreenWorkspaces()
+                            store.selectScope(LibraryScope.Folder(fid))
+                        },
+                        onJumpToTag = { tag ->
+                            closeFullScreenWorkspaces()
+                            store.selectScope(LibraryScope.Tag(tag))
+                        },
+                        onOpenBoard = { boardId ->
+                            closeFullScreenWorkspaces()
+                            store.openMoodboard(boardId)
+                        },
+                        onOpenAsset = { asset ->
+                            showSearchOverlay = false
+                            openAssetFromSearchOrExternal(asset)
+                        },
+                        onOpenPinterest = {
+                            showSearchOverlay = false
+                            store.openPinterestExplore()
+                        },
+                        onDone = { showSearchOverlay = false }
+                    )
+                }
+            }
+
+            // 2. Full-Screen Native Android Settings & Multi-Backend Sync Page
+            AnimatedVisibility(
+                visible = showSettingsScreen,
+                enter = slideInVertically(FluentMotion.normalSpec(reduceMotion)) { it / 10 } +
+                    fadeIn(FluentMotion.fastSpec(reduceMotion)),
+                exit = slideOutVertically(FluentMotion.exitSpec(reduceMotion)) { it / 12 } +
+                    fadeOut(FluentMotion.exitSpec(reduceMotion))
+            ) {
+                Surface(
+                    color = scheme.background,
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    SettingsSheetContent(
+                        state = state,
+                        store = store,
+                        isExpandedWidth = isMediumOrExpanded,
+                        initialTab = settingsInitialTab,
+                        onDone = { showSettingsScreen = false }
+                    )
+                }
+            }
+
+            // 3. Full-Screen Interactive Moodboard Studio
             state.activeMoodboardId?.let { activeBoardId ->
                 MoodboardStudioScreen(
                     boardId = activeBoardId,
@@ -645,7 +751,7 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                 )
             }
 
-            // Full-Screen Pinterest Infinite 2D Spatial Explorer
+            // 4. Full-Screen Pinterest Infinite 2D Spatial Explorer
             if (state.showPinterestExplore) {
                 PinterestExploreScreen(
                     state = state,
@@ -654,7 +760,7 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                 )
             }
 
-            // Full-Screen Windows-Style Quick Look Overlay (Neutral + Subtle Ambient Glow)
+            // 5. Full-Screen Immersive Asset Viewer & Inspector
             activeDetailContext?.let { detailCtx ->
                 val liveById = remember(state.assets, state.inboxAssets, customHydratedMap) {
                     buildMap(state.assets.size + state.inboxAssets.size + customHydratedMap.size) {
@@ -678,29 +784,96 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                     }
                 }
 
-                AssetDetailScreen(
-                    assets = liveAssets,
-                    initialAssetId = detailCtx.initialAssetId,
-                    state = state,
-                    store = store,
-                    onDismiss = { activeDetailContext = null },
-                    onFilterByColor = { hex ->
-                        closeFullScreenWorkspaces()
-                        store.selectTab(PrimaryTab.Library)
-                        store.setColorFilter(hex)
-                    },
-                    inspectorTab = sharedInspectorTab,
-                    onSelectInspectorTab = { sharedInspectorTab = it },
-                    onOpenExternalAsset = { target ->
-                        activeDetailContext = DetailContext(DetailSource.Custom, target.id, listOf(target))
-                    }
-                )
+                key(detailCtx.source, detailCtx.initialAssetId) {
+                    AssetDetailScreen(
+                        assets = liveAssets,
+                        initialAssetId = detailCtx.initialAssetId,
+                        state = state,
+                        store = store,
+                        onDismiss = { activeDetailContext = null },
+                        onFilterByColor = { hex ->
+                            closeFullScreenWorkspaces()
+                            store.selectTab(PrimaryTab.Library)
+                            store.setColorFilter(hex)
+                        },
+                        inspectorTab = sharedInspectorTab,
+                        onSelectInspectorTab = { sharedInspectorTab = it },
+                        onOpenExternalAsset = openAssetFromSearchOrExternal,
+                        initialDocumentMode = detailCtx.initialDocumentMode,
+                        initialCompareBaseId = detailCtx.initialCompareBaseId,
+                        initialCompareTargetId = detailCtx.initialCompareTargetId
+                    )
+                }
             }
 
-            // Fluent 2 InfoBar Toast (always topmost above overlays, safe-area aware)
-            val hasFullScreenOverlay = activeDetailContext != null ||
+            // Non-blocking Post-Import Smart Version Candidate Prompt
+            val pendingCandidate = state.pendingVersionCandidate
+            if (pendingCandidate != null && activeDetailContext == null) {
+                Surface(
+                    shape = M3Radii.LargeShape,
+                    color = scheme.surfaceContainerHigh,
+                    shadowElevation = 8.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(
+                            start = 16.dp,
+                            end = 16.dp,
+                            bottom = if (isMediumOrExpanded) 18.dp else 94.dp
+                        )
+                        .border(0.75.dp, scheme.outlineVariant, M3Radii.LargeShape)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "归入《${pendingCandidate.candidate.targetTitle}》历史版本？",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = scheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "检测到同源文档，可作为 v${pendingCandidate.candidate.nextVersionNumber} 归入版本栈",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        FluentButton(
+                            onClick = { store.dismissPendingVersionCandidate() },
+                            variant = FluentButtonVariant.Subtle,
+                            size = FluentButtonSize.Sm
+                        ) {
+                            Text("保留独立", style = MaterialTheme.typography.labelSmall)
+                        }
+                        FluentButton(
+                            onClick = { store.acceptPendingVersionCandidate(pinAsPrimary = true) },
+                            variant = FluentButtonVariant.Accent,
+                            size = FluentButtonSize.Sm
+                        ) {
+                            Text("归入版本", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+
+            // 6. Root-Level Fullscreen Immersive Video Overlay (same Window, 0ms ExoPlayer handoff)
+            FullscreenVideoHostOverlay(host = fullscreenVideoHost)
+
+            // Topmost M3 Expressive Snackbar
+            val hasFullScreenOverlay = fullscreenVideoHost.isFullscreenActive ||
+                activeDetailContext != null ||
                 state.activeMoodboardId != null ||
-                state.showPinterestExplore
+                state.showPinterestExplore ||
+                showSettingsScreen ||
+                showSearchOverlay
 
             AnimatedVisibility(
                 visible = state.toast != null,
@@ -712,7 +885,7 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                     .align(
                         when {
                             hasFullScreenOverlay -> Alignment.TopCenter
-                            isExpandedWidth -> Alignment.BottomEnd
+                            isMediumOrExpanded -> Alignment.BottomEnd
                             else -> Alignment.BottomCenter
                         }
                     )
@@ -720,17 +893,17 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                         if (hasFullScreenOverlay) {
                             Modifier
                                 .statusBarsPadding()
-                                .padding(top = 60.dp, start = 16.dp, end = 16.dp)
-                        } else if (isExpandedWidth) {
+                                .padding(top = 64.dp, start = 16.dp, end = 16.dp)
+                        } else if (isMediumOrExpanded) {
                             Modifier
                                 .navigationBarsPadding()
                                 .imePadding()
-                                .padding(end = 18.dp, bottom = 48.dp, start = 18.dp)
+                                .padding(end = 20.dp, bottom = 24.dp, start = 20.dp)
                         } else {
                             Modifier
                                 .navigationBarsPadding()
                                 .imePadding()
-                                .padding(horizontal = 14.dp, vertical = 68.dp)
+                                .padding(horizontal = 16.dp, vertical = 86.dp)
                         }
                     )
             ) {
@@ -745,7 +918,7 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                 }
             }
 
-            // 0ms Instant Quick Jump Command Palette (`Ctrl+J` parity)
+            // Optional Quick Jump Command Dialog (for hardware keyboard shortcut parity)
             if (showQuickJumpDialog) {
                 QuickJumpDialog(
                     state = state,
@@ -765,31 +938,46 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                 )
             }
 
-            // Fluent Modal Bottom Sheets (12dp crisp top corners, Fluent drag handle)
-            val sheetShape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)
+            // =============================================================
+            // MATERIAL 3 MODAL BOTTOM SHEETS (`28dp` ExtraLarge Top Corners)
+            // =============================================================
 
-            if (showSearchFilterSheet) {
+            if (showViewAndFilterSheet) {
                 ModalBottomSheet(
-                    onDismissRequest = { showSearchFilterSheet = false },
-                    shape = sheetShape,
-                    containerColor = c.railSurface,
-                    scrimColor = c.smokeScrim,
+                    onDismissRequest = { showViewAndFilterSheet = false },
+                    shape = M3Radii.SheetTopShape,
+                    containerColor = scheme.surfaceContainerLow,
                     dragHandle = { FluentSheetDragHandle() }
                 ) {
                     SearchAndFilterSheetContent(
                         state = state,
                         store = store,
+                        isFullScreenSearch = false,
                         onJumpToFolder = { fid ->
-                            closeFullScreenWorkspaces()
+                            showViewAndFilterSheet = false
                             store.selectScope(LibraryScope.Folder(fid))
                         },
                         onJumpToTag = { tag ->
-                            closeFullScreenWorkspaces()
+                            showViewAndFilterSheet = false
                             store.selectScope(LibraryScope.Tag(tag))
                         },
-                        onOpenAsset = openAssetFromSearchOrExternal,
-                        onOpenPinterest = { store.openPinterestExplore() },
-                        onDone = { showSearchFilterSheet = false }
+                        onOpenBoard = { boardId ->
+                            showViewAndFilterSheet = false
+                            store.openMoodboard(boardId)
+                        },
+                        onOpenAsset = { asset ->
+                            showViewAndFilterSheet = false
+                            openAssetFromSearchOrExternal(asset)
+                        },
+                        onOpenPinterest = {
+                            showViewAndFilterSheet = false
+                            store.openPinterestExplore()
+                        },
+                        onOpenFullBrowseTab = {
+                            showViewAndFilterSheet = false
+                            store.selectTab(PrimaryTab.Browse)
+                        },
+                        onDone = { showViewAndFilterSheet = false }
                     )
                 }
             }
@@ -797,9 +985,8 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
             if (showCaptureSheet) {
                 ModalBottomSheet(
                     onDismissRequest = { showCaptureSheet = false },
-                    shape = sheetShape,
-                    containerColor = c.railSurface,
-                    scrimColor = c.smokeScrim,
+                    shape = M3Radii.SheetTopShape,
+                    containerColor = scheme.surfaceContainerLow,
                     dragHandle = { FluentSheetDragHandle() }
                 ) {
                     CaptureSheetContent(
@@ -810,33 +997,14 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                 }
             }
 
-            if (showSettingsSheet) {
-                ModalBottomSheet(
-                    onDismissRequest = { showSettingsSheet = false },
-                    shape = sheetShape,
-                    containerColor = c.railSurface,
-                    scrimColor = c.smokeScrim,
-                    dragHandle = { FluentSheetDragHandle() }
-                ) {
-                    SettingsSheetContent(
-                        state = state,
-                        store = store,
-                        isExpandedWidth = isExpandedWidth,
-                        initialTab = settingsInitialTab,
-                        onDone = { showSettingsSheet = false }
-                    )
-                }
-            }
-
             if (showSyncStatusSheet) {
                 ModalBottomSheet(
                     onDismissRequest = { showSyncStatusSheet = false },
-                    shape = sheetShape,
-                    containerColor = c.railSurface,
-                    scrimColor = c.smokeScrim,
+                    shape = M3Radii.SheetTopShape,
+                    containerColor = scheme.surfaceContainerLow,
                     dragHandle = { FluentSheetDragHandle() }
                 ) {
-                    FluentSyncStatusSheetContent(
+                    M3SyncStatusSheetContent(
                         state = state,
                         syncSummary = syncSummary,
                         isBusy = isSyncBusy,
@@ -845,7 +1013,7 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                         onOpenSyncSettings = {
                             showSyncStatusSheet = false
                             settingsInitialTab = "sync"
-                            showSettingsSheet = true
+                            showSettingsScreen = true
                         }
                     )
                 }
@@ -855,9 +1023,8 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                 val targetIds = state.selectedAssetIds.toList()
                 ModalBottomSheet(
                     onDismissRequest = { showBatchMoveSheet = false },
-                    shape = sheetShape,
-                    containerColor = c.railSurface,
-                    scrimColor = c.smokeScrim,
+                    shape = M3Radii.SheetTopShape,
+                    containerColor = scheme.surfaceContainerLow,
                     dragHandle = { FluentSheetDragHandle() }
                 ) {
                     Column(
@@ -872,7 +1039,7 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                         Text(
                             text = "移动已选的 ${targetIds.size} 项素材",
                             style = MaterialTheme.typography.titleMedium,
-                            color = c.textPrimary
+                            color = scheme.onSurface
                         )
                         val rows = listOf<Triple<String?, String, String?>>(Triple(null, "收件箱", null)) +
                             state.folders.map { Triple(it.id, it.name, it.colorHex) }
@@ -881,25 +1048,25 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                                 if (idx > 0) FluentCardDivider()
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable {
                                             store.moveAssetsToFolder(targetIds, fid, name)
                                             showBatchMoveSheet = false
                                         }
-                                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                                        .padding(horizontal = 16.dp, vertical = 14.dp)
                                 ) {
                                     CharkleDuotoneIcon(
                                         name = if (fid == null) "inbox" else "folder",
                                         contentDescription = null,
                                         customHex = colorHex,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(20.dp)
                                     )
                                     Text(
                                         text = name,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = c.textPrimary,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = scheme.onSurface,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
@@ -910,299 +1077,486 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                     }
                 }
             }
-        }
-    }
-}
 
-@Composable
-private fun FluentMobileTopBar(
-    state: CharkleUiState,
-    store: CharkleAppStore,
-    onOpenDrawer: () -> Unit,
-    onOpenQuickJump: () -> Unit,
-    onOpenCapture: () -> Unit,
-    onOpenSettings: () -> Unit
-) {
-    val c = LocalCharkleFluentColors.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(c.topBarSurface)
-            .statusBarsPadding()
-            .padding(horizontal = 10.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        FluentIconButton(
-            icon = Icons.Rounded.Menu,
-            contentDescription = "打开目录侧栏",
-            onClick = onOpenDrawer,
-            buttonSize = 34.dp
-        )
-
-        FluentWorkspaceSearchBar(
-            query = state.criteria.searchQuery,
-            onQueryChange = { q ->
-                if (state.activeTab != PrimaryTab.Library && q.isNotBlank()) {
-                    store.selectTab(PrimaryTab.Library)
+            if (showBatchTagDialog) {
+                var batchTagDraft by remember { mutableStateOf("") }
+                val targetIds = state.selectedAssetIds.toList()
+                FluentDialogShell(
+                    title = "批量添加标签",
+                    subtitle = "为已选的 ${targetIds.size} 项素材统一添加标签",
+                    onDismissRequest = { showBatchTagDialog = false },
+                    dismissButton = {
+                        FluentButton(
+                            onClick = { showBatchTagDialog = false },
+                            variant = FluentButtonVariant.Subtle,
+                            size = FluentButtonSize.Sm
+                        ) { Text("取消", style = MaterialTheme.typography.labelLarge) }
+                    },
+                    confirmButton = {
+                        FluentButton(
+                            onClick = {
+                                store.addTagToAssets(targetIds, batchTagDraft)
+                                showBatchTagDialog = false
+                            },
+                            enabled = batchTagDraft.trim().removePrefix("#").isNotBlank(),
+                            variant = FluentButtonVariant.Accent,
+                            size = FluentButtonSize.Sm
+                        ) { Text("添加", style = MaterialTheme.typography.labelLarge) }
+                    }
+                ) {
+                    FluentTextField(
+                        value = batchTagDraft,
+                        onValueChange = { batchTagDraft = it },
+                        placeholder = "输入标签名称，例如 极简海报",
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(
+                            onDone = {
+                                if (batchTagDraft.trim().removePrefix("#").isNotBlank()) {
+                                    store.addTagToAssets(targetIds, batchTagDraft)
+                                    showBatchTagDialog = false
+                                }
+                            }
+                        )
+                    )
                 }
-                store.setSearchQuery(q)
-            },
-            placeholder = "搜索素材或内容…",
-            onOpenQuickJump = onOpenQuickJump,
-            modifier = Modifier.weight(1f)
-        )
+            }
 
-        FluentIconButton(
-            icon = Icons.Rounded.Add,
-            contentDescription = "采集素材",
-            onClick = onOpenCapture,
-            buttonSize = 34.dp
-        )
-
-        FluentIconButton(
-            icon = Icons.Rounded.Settings,
-            contentDescription = "设置与同步",
-            onClick = onOpenSettings,
-            buttonSize = 34.dp
-        )
+            if (showBatchPermanentDeleteConfirm) {
+                val targetIds = state.selectedAssetIds.toList()
+                FluentDialogShell(
+                    title = "彻底删除所选素材",
+                    subtitle = "确定从素材库和云同步记录中永久删除已选的 ${targetIds.size} 项素材吗？此操作无法撤销。",
+                    onDismissRequest = { showBatchPermanentDeleteConfirm = false },
+                    dismissButton = {
+                        FluentButton(
+                            onClick = { showBatchPermanentDeleteConfirm = false },
+                            variant = FluentButtonVariant.Subtle,
+                            size = FluentButtonSize.Sm
+                        ) { Text("取消", style = MaterialTheme.typography.labelLarge) }
+                    },
+                    confirmButton = {
+                        FluentButton(
+                            onClick = {
+                                store.permanentlyDeleteAssets(targetIds)
+                                store.toggleMultiSelect(false)
+                                showBatchPermanentDeleteConfirm = false
+                            },
+                            variant = FluentButtonVariant.Danger,
+                            size = FluentButtonSize.Sm
+                        ) { Text("彻底删除", style = MaterialTheme.typography.labelLarge) }
+                    }
+                ) {}
+            }
+            }
+        }
     }
 }
 
+/**
+ * Native Android Material 3 Top App Bar:
+ * - Morphs seamlessly into a Contextual Multi-Select TopAppBar when `state.isMultiSelectMode` is true
+ * - Displays the Charkle App Icon at the top-left on the Library tab (tapping returns to All Items when in a sub-scope),
+ *   and consolidates Browse Scope + View & Filter controls into the top-right `Tune` button alongside Search, Sync, and Settings
+ */
 @Composable
-private fun FluentDesktopTopBar(
+private fun M3AdaptiveTopBar(
     state: CharkleUiState,
     store: CharkleAppStore,
-    onOpenQuickJump: () -> Unit,
-    onOpenCapture: () -> Unit,
+    isMediumOrExpanded: Boolean,
+    syncDotColor: Color,
+    isSyncing: Boolean,
+    syncSummary: String?,
+    onOpenSearch: () -> Unit,
+    onOpenFilterAndView: () -> Unit,
+    onOpenSyncStatus: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
-    val c = LocalCharkleFluentColors.current
-    val folderBreadcrumbs = remember(state.scope, state.folders, state.activeTab) {
-        if (state.activeTab == PrimaryTab.Library && state.scope is LibraryScope.Folder) {
-            buildFolderBreadcrumbs(state.folders, state.scope.folderId)
-        } else {
-            emptyList()
-        }
+    val scheme = MaterialTheme.colorScheme
+    val activeFilterCount = remember(state.scope, state.criteria) {
+        countActiveViewAndFilterBadges(state.scope, state.criteria)
     }
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(c.topBarSurface)
-            .statusBarsPadding()
-            .height(48.dp)
-            .padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        // Folder breadcrumbs when inside a folder
-        if (folderBreadcrumbs.isNotEmpty()) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                modifier = Modifier
-                    .weight(1f, fill = false)
-                    .horizontalScroll(rememberScrollState())
+    AnimatedContent(
+        targetState = state.isMultiSelectMode,
+        transitionSpec = { fadeIn() togetherWith fadeOut() },
+        label = "m3TopBarMode"
+    ) { inMultiSelect ->
+        if (inMultiSelect) {
+            // Contextual Selection TopAppBar
+            Surface(
+                color = scheme.secondaryContainer,
+                contentColor = scheme.onSecondaryContainer,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                folderBreadcrumbs.forEachIndexed { idx, crumb ->
-                    val isLast = idx == folderBreadcrumbs.lastIndex
-                    if (idx > 0) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .height(58.dp)
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    IconButton(onClick = { store.toggleMultiSelect(false) }) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = c.textTertiary,
-                            modifier = Modifier.size(14.dp)
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "退出多选"
                         )
                     }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier
-                            .clip(FluentRadii.ControlShape)
-                            .then(
-                                if (!isLast) {
-                                    Modifier.clickable { store.selectScope(LibraryScope.Folder(crumb.id)) }
-                                } else {
-                                    Modifier
-                                }
-                            )
-                            .padding(horizontal = 6.dp, vertical = 4.dp)
-                    ) {
-                        if (isLast) {
-                            CharkleDuotoneIcon(
-                                name = "folder",
-                                contentDescription = null,
-                                active = true,
-                                customHex = crumb.colorHex,
-                                modifier = Modifier.size(14.dp)
+                    Text(
+                        text = "已选 ${state.selectedAssetIds.size} 项",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = scheme.onSecondaryContainer,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { store.selectAllVisibleAssets() }) {
+                        Icon(
+                            imageVector = Icons.Rounded.SelectAll,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (state.selectedAssetIds.size == state.assets.size && state.assets.isNotEmpty()) {
+                                "取消全选"
+                            } else {
+                                "全选"
+                            },
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
+            }
+        } else {
+            // Normal Native M3 Top App Bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(scheme.background)
+                    .statusBarsPadding()
+                    .height(58.dp)
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                when (state.activeTab) {
+                    PrimaryTab.Library -> {
+                        val inSubScope = state.scope != LibraryScope.AllItems
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .then(
+                                    if (inSubScope) {
+                                        Modifier.clickable(
+                                            role = Role.Button,
+                                            onClickLabel = "返回全部素材",
+                                            onClick = { store.selectScope(LibraryScope.AllItems) }
+                                        )
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                        ) {
+                            FluentBrandMark(
+                                size = 30.dp,
+                                contentDescription = if (inSubScope) "Charkle，返回全部素材" else "Charkle"
                             )
                         }
+                    }
+
+                    PrimaryTab.Browse -> {
                         Text(
-                            text = crumb.name,
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal
-                            ),
-                            color = if (isLast) c.textPrimary else c.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            text = "目录与分类",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = scheme.onSurface,
+                            modifier = Modifier.padding(start = 4.dp)
+                        )
+                    }
+
+                    PrimaryTab.Inbox -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(start = 4.dp)
+                        ) {
+                            Text(
+                                text = "收件箱",
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = scheme.onSurface
+                            )
+                            if (state.inboxAssets.isNotEmpty()) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = scheme.secondaryContainer
+                                ) {
+                                    Text(
+                                        text = "${state.inboxAssets.size}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = scheme.onSecondaryContainer,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    PrimaryTab.Moodboards -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(start = 4.dp)
+                        ) {
+                            Text(
+                                text = "情绪板",
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = scheme.onSurface
+                            )
+                            if (state.boards.isNotEmpty()) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = scheme.secondaryContainer
+                                ) {
+                                    Text(
+                                        text = "${state.boards.size}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = scheme.onSecondaryContainer,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.weight(1f))
+
+                // Tablet wide search pill vs Phone crisp search icon button
+                if (isMediumOrExpanded) {
+                    Surface(
+                        onClick = onOpenSearch,
+                        shape = CircleShape,
+                        color = scheme.surfaceContainerHigh,
+                        modifier = Modifier
+                            .width(240.dp)
+                            .height(38.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(horizontal = 14.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                tint = scheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = state.criteria.searchQuery.ifBlank { "搜索、色板或快跳…" },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (state.criteria.searchQuery.isBlank()) {
+                                    scheme.onSurfaceVariant
+                                } else {
+                                    scheme.onSurface
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                } else {
+                    IconButton(onClick = onOpenSearch) {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = "全局搜索与快速跳转",
+                            tint = if (state.criteria.searchQuery.isNotBlank()) scheme.primary else scheme.onSurface
+                        )
+                    }
+                }
+
+                if (state.activeTab == PrimaryTab.Library) {
+                    IconButton(onClick = onOpenFilterAndView) {
+                        if (activeFilterCount > 0) {
+                            BadgedBox(
+                                badge = {
+                                    Badge(
+                                        containerColor = scheme.primary,
+                                        contentColor = scheme.onPrimary
+                                    ) {
+                                        Text(activeFilterCount.toString(), style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tune,
+                                    contentDescription = "浏览范围、视图与筛选",
+                                    tint = scheme.primary
+                                )
+                            }
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = "浏览范围、视图与筛选",
+                                tint = scheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                M3SyncStatusDotButton(
+                    dotColor = syncDotColor,
+                    isSyncing = isSyncing,
+                    summaryLabel = if (isMediumOrExpanded) syncSummary else null,
+                    onClick = onOpenSyncStatus
+                )
+
+                if (isMediumOrExpanded && state.activeTab == PrimaryTab.Library) {
+                    IconButton(onClick = { store.toggleTabletInspector() }) {
+                        Icon(
+                            imageVector = Icons.Rounded.Dock,
+                            contentDescription = if (state.isTabletInspectorVisible) "隐藏检查器" else "显示检查器",
+                            tint = if (state.isTabletInspectorVisible) scheme.primary else scheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                if (!isMediumOrExpanded) {
+                    IconButton(onClick = onOpenSettings) {
+                        Icon(
+                            imageVector = Icons.Rounded.Settings,
+                            contentDescription = "设置",
+                            tint = scheme.onSurfaceVariant
                         )
                     }
                 }
             }
         }
-
-        // Windows WorkspaceSearch (8dp soft-rounded uniform stroke)
-        FluentWorkspaceSearchBar(
-            query = state.criteria.searchQuery,
-            onQueryChange = { q ->
-                if (state.activeTab != PrimaryTab.Library && q.isNotBlank()) {
-                    store.selectTab(PrimaryTab.Library)
-                }
-                store.setSearchQuery(q)
-            },
-            placeholder = "搜索素材或内容…",
-            onOpenQuickJump = onOpenQuickJump,
-            modifier = Modifier
-                .width(268.dp)
-                .weight(1f, fill = false)
-        )
-
-        Spacer(Modifier.weight(1f))
-
-        // Right Fluent utility cluster (Recent Folder Bounce + Capture + Inspector Toggle + Settings)
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            if (state.recentFolderIds.size >= 2) {
-                FluentIconButton(
-                    icon = Icons.Rounded.SwapHoriz,
-                    contentDescription = "切换最近文件夹",
-                    onClick = { store.toggleRecentTwoFolders() },
-                    buttonSize = 32.dp
-                )
-            }
-            FluentIconButton(
-                icon = Icons.Rounded.Add,
-                contentDescription = "采集素材",
-                onClick = onOpenCapture,
-                buttonSize = 32.dp
-            )
-            Box(
-                modifier = Modifier
-                    .padding(horizontal = 2.dp)
-                    .width(1.dp)
-                    .height(14.dp)
-                    .background(c.strokeDivider)
-            )
-            FluentIconButton(
-                icon = Icons.Rounded.Dock,
-                contentDescription = if (state.isTabletInspectorVisible) "隐藏右侧检查器" else "显示右侧检查器",
-                active = state.isTabletInspectorVisible && state.activeTab == PrimaryTab.Library,
-                onClick = { store.toggleTabletInspector() },
-                buttonSize = 32.dp
-            )
-            FluentIconButton(
-                icon = Icons.Rounded.Settings,
-                contentDescription = "设置中心",
-                onClick = onOpenSettings,
-                buttonSize = 32.dp
-            )
-        }
     }
 }
 
+/**
+ * Floating M3 Expressive Connected Batch Action Bar during Contextual Multi-Select.
+ */
 @Composable
-private fun FluentMultiSelectAcrylicBar(
+private fun M3MultiSelectConnectedToolbar(
     state: CharkleUiState,
     store: CharkleAppStore,
     onRequestBatchMove: () -> Unit,
+    onRequestBatchTag: () -> Unit,
+    onRequestPermanentDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val c = LocalCharkleFluentColors.current
     val count = state.selectedAssetIds.size
     val isTrashScope = state.scope == LibraryScope.Trash
+    val selectedAssets = remember(state.assets, state.selectedAssetIds) {
+        if (state.selectedAssetIds.isEmpty()) emptyList()
+        else state.assets.filter { it.id in state.selectedAssetIds }
+    }
+    val canMergeVersions = !isTrashScope &&
+        selectedAssets.size >= 2 &&
+        selectedAssets.all { !it.isTrashed } &&
+        selectedAssets.all { areMediaKindsStackCompatible(selectedAssets.first().mediaKind, it.mediaKind) }
 
-    Surface(
-        shape = FluentRadii.OverlayShape,
-        color = c.acrylicSurface,
-        contentColor = c.textPrimary,
-        shadowElevation = 8.dp,
-        modifier = modifier.fluentFlyoutBorder(FluentRadii.OverlayShape)
+    M3FloatingDockSurface(
+        shape = CircleShape,
+        shadowElevation = 12.dp,
+        modifier = modifier
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text(
-                text = "已选 $count 项",
-                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                color = c.textPrimary,
-                modifier = Modifier.padding(horizontal = 4.dp)
-            )
-            Box(
-                modifier = Modifier
-                    .width(1.dp)
-                    .height(16.dp)
-                    .background(c.strokeDivider)
-            )
-            if (isTrashScope) {
-                FluentButton(
-                    onClick = {
-                        if (count > 0) store.restoreAssets(state.selectedAssetIds.toList())
-                    },
-                    enabled = count > 0,
-                    variant = FluentButtonVariant.Accent,
-                    size = FluentButtonSize.Xs
-                ) {
-                    Icon(Icons.Rounded.RestoreFromTrash, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Text("恢复", style = MaterialTheme.typography.labelMedium)
-                }
+        Box(modifier = Modifier.padding(6.dp)) {
+            val actions = if (isTrashScope) {
+                listOf(
+                    M3ConnectedAction(
+                        id = "restore",
+                        label = "恢复",
+                        icon = Icons.Rounded.RestoreFromTrash,
+                        contentDescription = "恢复所选素材",
+                        active = true,
+                        enabled = count > 0,
+                        onClick = { store.restoreAssets(state.selectedAssetIds.toList()) }
+                    ),
+                    M3ConnectedAction(
+                        id = "delete_forever",
+                        label = "彻底删除",
+                        icon = Icons.Rounded.DeleteForever,
+                        contentDescription = "彻底删除所选素材",
+                        destructive = true,
+                        enabled = count > 0,
+                        onClick = onRequestPermanentDelete
+                    )
+                )
             } else {
-                FluentButton(
-                    onClick = { if (count > 0) onRequestBatchMove() },
-                    enabled = count > 0,
-                    variant = FluentButtonVariant.Standard,
-                    size = FluentButtonSize.Xs
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Text("移动到", style = MaterialTheme.typography.labelMedium)
-                }
-                FluentButton(
-                    onClick = {
-                        if (count > 0) store.trashAssets(state.selectedAssetIds.toList())
-                    },
-                    enabled = count > 0,
-                    variant = FluentButtonVariant.Danger,
-                    size = FluentButtonSize.Xs
-                ) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Text("回收站", style = MaterialTheme.typography.labelMedium)
+                buildList {
+                    add(
+                        M3ConnectedAction(
+                            id = "move",
+                            label = "移动到",
+                            icon = Icons.AutoMirrored.Rounded.DriveFileMove,
+                            contentDescription = "移动到文件夹",
+                            active = true,
+                            enabled = count > 0,
+                            onClick = onRequestBatchMove
+                        )
+                    )
+                    if (canMergeVersions) {
+                        add(
+                            M3ConnectedAction(
+                                id = "merge_versions",
+                                label = "合并版本",
+                                icon = Icons.Rounded.Layers,
+                                contentDescription = "合并为历史版本栈",
+                                enabled = true,
+                                onClick = { store.createVersionStack(selectedAssets.map { it.id }) }
+                            )
+                        )
+                    }
+                    add(
+                        M3ConnectedAction(
+                            id = "tag",
+                            label = "加标签",
+                            icon = Icons.AutoMirrored.Rounded.Label,
+                            contentDescription = "批量添加标签",
+                            enabled = count > 0,
+                            onClick = onRequestBatchTag
+                        )
+                    )
+                    add(
+                        M3ConnectedAction(
+                            id = "trash",
+                            label = "回收站",
+                            icon = Icons.Rounded.DeleteOutline,
+                            contentDescription = "移至回收站",
+                            destructive = true,
+                            enabled = count > 0,
+                            onClick = { store.trashAssets(state.selectedAssetIds.toList()) }
+                        )
+                    )
                 }
             }
-            FluentIconButton(
-                icon = Icons.Rounded.Close,
-                contentDescription = "退出多选",
-                onClick = { store.toggleMultiSelect(false) },
-                iconSize = 16.dp,
-                buttonSize = 28.dp
-            )
+            M3ConnectedButtonGroup(actions = actions, itemHeight = 42.dp)
         }
     }
 }
 
 @Composable
-private fun FluentMultiSelectInspectorPane(
+private fun M3MultiSelectSupportingPane(
     selectedAssets: List<AssetDto>,
     isTrashScope: Boolean,
     onMoveToFolder: () -> Unit,
+    onAddTag: () -> Unit,
+    onMergeVersionStack: () -> Unit = {},
     onTrashOrRestore: () -> Unit,
     onExitMultiSelect: () -> Unit
 ) {
-    val c = LocalCharkleFluentColors.current
+    val scheme = MaterialTheme.colorScheme
     val totalBytes = remember(selectedAssets) { selectedAssets.sumOf { it.fileSizeBytes } }
+    val canMergeVersions = !isTrashScope &&
+        selectedAssets.size >= 2 &&
+        selectedAssets.all { !it.isTrashed } &&
+        selectedAssets.all { areMediaKindsStackCompatible(selectedAssets.first().mediaKind, it.mediaKind) }
     val kindSummary = remember(selectedAssets) {
         selectedAssets.groupingBy { it.displayTypeLabel }.eachCount()
             .entries.sortedByDescending { it.value }
@@ -1214,8 +1568,8 @@ private fun FluentMultiSelectInspectorPane(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1225,14 +1579,10 @@ private fun FluentMultiSelectInspectorPane(
             Text(
                 text = "已选 ${selectedAssets.size} 项",
                 style = MaterialTheme.typography.titleMedium,
-                color = c.textPrimary
+                color = scheme.onSurface
             )
-            FluentButton(
-                onClick = onExitMultiSelect,
-                variant = FluentButtonVariant.Subtle,
-                size = FluentButtonSize.Xs
-            ) {
-                Text("完成", style = MaterialTheme.typography.labelMedium)
+            TextButton(onClick = onExitMultiSelect) {
+                Text("完成", style = MaterialTheme.typography.labelLarge)
             }
         }
 
@@ -1250,28 +1600,48 @@ private fun FluentMultiSelectInspectorPane(
             )
         }
 
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (!isTrashScope) {
                 FluentButton(
                     onClick = onMoveToFolder,
-                    variant = FluentButtonVariant.Standard,
-                    size = FluentButtonSize.Sm,
+                    variant = FluentButtonVariant.Accent,
+                    size = FluentButtonSize.Md,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null, modifier = Modifier.size(18.dp))
                     Text("移动到文件夹", style = MaterialTheme.typography.labelLarge)
+                }
+                FluentButton(
+                    onClick = onAddTag,
+                    variant = FluentButtonVariant.Standard,
+                    size = FluentButtonSize.Md,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.Label, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Text("批量添加标签", style = MaterialTheme.typography.labelLarge)
+                }
+                if (canMergeVersions) {
+                    FluentButton(
+                        onClick = onMergeVersionStack,
+                        variant = FluentButtonVariant.Standard,
+                        size = FluentButtonSize.Md,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.Layers, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text("合并为历史版本", style = MaterialTheme.typography.labelLarge)
+                    }
                 }
             }
             FluentButton(
                 onClick = onTrashOrRestore,
                 variant = if (isTrashScope) FluentButtonVariant.Accent else FluentButtonVariant.Danger,
-                size = FluentButtonSize.Sm,
+                size = FluentButtonSize.Md,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Icon(
                     imageVector = if (isTrashScope) Icons.Rounded.RestoreFromTrash else Icons.Rounded.DeleteOutline,
                     contentDescription = null,
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(18.dp)
                 )
                 Text(
                     text = if (isTrashScope) "从回收站恢复所选" else "移至回收站",
@@ -1282,11 +1652,8 @@ private fun FluentMultiSelectInspectorPane(
     }
 }
 
-/**
- * Windows `WorkspaceStatusBar` Sync Status Popover rendered cleanly as a Fluent bottom sheet.
- */
 @Composable
-private fun FluentSyncStatusSheetContent(
+private fun M3SyncStatusSheetContent(
     state: CharkleUiState,
     syncSummary: String,
     isBusy: Boolean,
@@ -1295,6 +1662,7 @@ private fun FluentSyncStatusSheetContent(
     onOpenSyncSettings: () -> Unit
 ) {
     val c = LocalCharkleFluentColors.current
+    val scheme = MaterialTheme.colorScheme
     val enabledCount = state.syncConfig.enabledBackends().size
     val awaitingGoogleSignIn = state.syncConfig.hasOnlyUnauthenticatedGoogleBackends(state.syncStatus)
     val isSyncReady = enabledCount > 0 && !awaitingGoogleSignIn
@@ -1308,20 +1676,20 @@ private fun FluentSyncStatusSheetContent(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 18.dp)
-            .padding(bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 26.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = if (enabledCount == 0) "本地存储模式" else syncSummary,
                     style = MaterialTheme.typography.titleMedium,
-                    color = c.textPrimary
+                    color = scheme.onSurface
                 )
                 Text(
                     text = when {
@@ -1331,14 +1699,14 @@ private fun FluentSyncStatusSheetContent(
                         else -> "已启用 $enabledCount 个同步后端 / ${state.syncConfig.activeLocationSummary()}"
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = c.textSecondary
+                    color = scheme.onSurfaceVariant
                 )
             }
             if (isBusy && fraction != null) {
                 Text(
                     text = "${(fraction * 100).toInt()}%",
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = c.accent
+                    color = scheme.primary
                 )
             }
         }
@@ -1350,7 +1718,7 @@ private fun FluentSyncStatusSheetContent(
                     Text(
                         text = detail,
                         style = MaterialTheme.typography.bodySmall,
-                        color = c.textSecondary,
+                        color = scheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -1359,17 +1727,16 @@ private fun FluentSyncStatusSheetContent(
         }
 
         if (!isBusy && isError && !errorText.isNullOrBlank()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(FluentRadii.ControlShape)
-                    .background(c.dangerSoft, FluentRadii.ControlShape)
-                    .padding(10.dp)
+            Surface(
+                shape = M3Radii.MediumShape,
+                color = scheme.errorContainer,
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
                     text = errorText,
                     style = MaterialTheme.typography.bodySmall,
-                    color = c.danger
+                    color = scheme.onErrorContainer,
+                    modifier = Modifier.padding(12.dp)
                 )
             }
         }
@@ -1388,34 +1755,28 @@ private fun FluentSyncStatusSheetContent(
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             if (isSyncReady) {
                 FluentButton(
                     onClick = onSyncNow,
                     enabled = !isBusy,
                     variant = FluentButtonVariant.Accent,
-                    size = FluentButtonSize.Sm,
+                    size = FluentButtonSize.Md,
                     modifier = Modifier.weight(1f)
                 ) {
-                    Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
                     Text(if (isBusy) "同步中…" else "立即同步", style = MaterialTheme.typography.labelLarge)
                 }
             }
             FluentButton(
                 onClick = onOpenSyncSettings,
-                variant = if (!isSyncReady) FluentButtonVariant.Accent else FluentButtonVariant.Standard,
-                size = FluentButtonSize.Sm,
+                variant = if (isSyncReady) FluentButtonVariant.Standard else FluentButtonVariant.Accent,
+                size = FluentButtonSize.Md,
                 modifier = Modifier.weight(1f)
             ) {
-                Text(
-                    text = when {
-                        awaitingGoogleSignIn -> "登录 Google Drive"
-                        enabledCount == 0 -> "配置云端同步"
-                        else -> "同步设置"
-                    },
-                    style = MaterialTheme.typography.labelLarge
-                )
+                Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                Text("同步设置", style = MaterialTheme.typography.labelLarge)
             }
         }
     }
@@ -1423,10 +1784,13 @@ private fun FluentSyncStatusSheetContent(
 
 private fun formatShellBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
-    if (bytes < 1024L) return "$bytes B"
-    val kb = bytes / 1024.0
-    if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
-    val mb = kb / 1024.0
-    if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
-    return String.format(Locale.US, "%.2f GB", mb / 1024.0)
+    val kb = 1024.0
+    val mb = kb * 1024.0
+    val gb = mb * 1024.0
+    return when {
+        bytes >= gb -> String.format(Locale.ROOT, "%.2f GB", bytes / gb)
+        bytes >= mb -> String.format(Locale.ROOT, "%.1f MB", bytes / mb)
+        bytes >= kb -> String.format(Locale.ROOT, "%.0f KB", bytes / kb)
+        else -> "$bytes B"
+    }
 }

@@ -24,8 +24,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -215,9 +217,10 @@ fun MultiBackendSyncContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (!embedded) Modifier.statusBarsPadding().navigationBarsPadding() else Modifier)
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = if (embedded) 20.dp else 16.dp)
-            .padding(top = if (embedded) 16.dp else 0.dp, bottom = 28.dp),
+            .padding(horizontal = if (embedded) 24.dp else 16.dp)
+            .padding(top = if (embedded) 20.dp else 8.dp, bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Row(

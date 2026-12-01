@@ -1,8 +1,8 @@
-# Charkle for Android (`v1.5.0-alpha01` / Windows 11 Fluent 2 Style)
+# Charkle for Android (`v1.5.0` / Google Material 3 Expressive + Adaptive)
 
-Native **Android** client built with **Kotlin + Jetpack Compose**, styled 1:1 after the **Charkle Windows 11 Fluent 2** design language (pure neutral workspace canvas, crisp `4dp / 8dp / 10dp` geometry, WinUI 3 bevel borders and controls, tablet 3-pane desktop workspace, and docked phone chrome). Directly shares the platform-agnostic Rust core ([`windows/crates/charkle-core`](../windows/crates/charkle-core)) via **UniFFI** for 100% lossless `/.charkle/` bidirectional sync parity with macOS, iOS/iPadOS, Windows, and Web.
+Native **Android** client built with **Kotlin + Jetpack Compose**, designed around authentic **Google Material 3 (M3 Expressive + M3 Adaptive)** interaction patterns — thumb-zone floating 4-destination navigation + primary Capture FAB, zero left-drawer edge-back conflict, unified full-screen M3 Search & Quick Jump, vertical swipe-to-dismiss immersive viewer with two-stage Inspector BottomSheet, horizontal swipe-card Inbox triage, full-screen hierarchical Settings (2-pane List-Detail on tablets), and high-purity studio neutral surfaces (`#F5F5F6` / `#141518`). Directly shares the platform-agnostic Rust core ([`windows/crates/charkle-core`](../windows/crates/charkle-core)) via **UniFFI** for 100% lossless `/.charkle/` bidirectional sync parity with macOS, iOS/iPadOS, Windows, and Web.
 
-> **开发必读**：[文档总索引](../docs/README.md) / [协作指南](../CONTRIBUTING.md) / [Android 架构与工程契约](../.trellis/spec/android/index.md) / [Android Fluent 2 设计规范](../.trellis/spec/android/fluent2-design-system.md)
+> **开发必读**：[文档总索引](../docs/README.md) / [协作指南](../CONTRIBUTING.md) / [Android 架构与工程契约](../.trellis/spec/android/index.md) / [Android Material 3 设计规范](../.trellis/spec/android/m3-expressive-design-system.md)
 
 ---
 
@@ -23,13 +23,16 @@ android/
 │           ├── uniffi/               # Generated UniFFI Kotlin bindings
 │           └── com/charkle/android/
 │               ├── core/             # CharkleRepository, AndroidSecretVaultImpl (Keystore), Models
-│               ├── store/            # CharkleAppStore (StateFlow, recent-folder bounce, lock-free media cache)
-│               ├── designsystem/     # CharkleFluentTheme (Fluent 2 neutral + WCAG accent + soft glow),
-│               │                     # FluentComponents, CharkleDuotoneIcon, MiniatureEmptyState
-│               ├── ui/               # shell (3-pane tablet / docked phone), gallery (masonry + compact list),
-│               │                     # inbox, detail (Quick Look + 300dp Inspector), search (0ms Quick Jump),
-│               │                     # sidebar, capture, moodboard, pinterest, settings
-│               └── system/           # CharkleSyncWorker (WorkManager), QuickCaptureTileService, Glance Widget
+│               ├── store/            # CharkleAppStore (StateFlow, 4-tab state, recent-folder bounce, media cache)
+│               ├── designsystem/     # CharkleM3Theme (MaterialExpressiveTheme, studio neutral + WCAG accent),
+│               │                     # M3ExpressiveComponents (FloatingNavBar, ConnectedGroup, SegmentedCards),
+│               │                     # CharkleDuotoneIcon, MiniatureEmptyState
+│               ├── ui/               # shell (M3 Adaptive phone/tablet), gallery (12dp masonry + compact list),
+│               │                     # sidebar (DirectoryBrowseScreen + Tablet Sidebar),
+│               │                     # inbox (swipe-card triage + grid), detail (swipe-dismiss + 2-stage Inspector),
+│               │                     # search (full-screen M3 Search + unified Browse Scope & View/Filter sheet), capture (photo/camera/file/URL),
+│               │                     # moodboard, pinterest, settings (full-screen M3 / tablet 2-pane + multi-backend sync)
+│               └── system/           # CharkleSyncWorker, GoogleOAuthKeepAliveService, QuickCaptureTileService, Glance Widget
 └── scripts/
     ├── build-rust-android.sh         # cargo-ndk cross-compile + uniffi-bindgen Kotlin generation
     ├── verify-android.sh             # Rust unit tests + cross-compile + :app:assembleDebug + :app:testDebugUnitTest

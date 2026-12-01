@@ -10,6 +10,7 @@ import coil3.gif.GifDecoder
 import coil3.request.crossfade
 import coil3.svg.SvgDecoder
 import com.charkle.android.core.AndroidSecretVaultImpl
+import com.charkle.android.core.AndroidThumbnailBridgeImpl
 import com.charkle.android.core.CharkleRepository
 import com.charkle.android.store.CharkleAppStore
 import kotlinx.coroutines.CoroutineScope
@@ -42,10 +43,11 @@ class CharkleApplication : Application(), SingletonImageLoader.Factory {
         // Defer native library load, SQLite WAL init, Tokio runtime & TLS setup off the main thread.
         engineDeferred = appScope.async(Dispatchers.IO) {
             libraryRoot.mkdirs()
-            AndroidEngineHandle.open(
+            AndroidEngineHandle.openWithBridges(
                 dataDir = libraryRoot.absolutePath,
                 vault = vault,
-                ocr = null
+                ocr = null,
+                thumbnails = AndroidThumbnailBridgeImpl()
             )
         }
         repository = CharkleRepository(engineDeferred, appScope)

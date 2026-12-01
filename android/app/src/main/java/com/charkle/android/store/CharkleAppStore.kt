@@ -4,10 +4,13 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import com.charkle.android.core.AndroidVideoMediaHelper
 import com.charkle.android.core.AssetDto
 import com.charkle.android.core.CacheStatsDto
 import com.charkle.android.core.CachedMediaPathsDto
 import com.charkle.android.core.CharkleRepository
+import com.charkle.android.core.DocumentComparisonReportDto
+import com.charkle.android.core.DocumentMergeDecisionDto
 import com.charkle.android.core.DriveSyncConfigDto
 import com.charkle.android.core.EditorialLayoutResultDto
 import com.charkle.android.core.FigmaBridgeExportReportDto
@@ -17,13 +20,30 @@ import com.charkle.android.core.FolderSuggestionDto
 import com.charkle.android.core.MoodboardDocumentDto
 import com.charkle.android.core.MoodboardSummaryDto
 import com.charkle.android.core.QuickJumpMatchDto
+import com.charkle.android.core.ReleaseLocalVideoReportDto
 import com.charkle.android.core.ScoredAssetDto
 import com.charkle.android.core.SemanticSearchReportDto
 import com.charkle.android.core.SmartFolderDto
+import com.charkle.android.core.SocialMediaAttachmentDto
+import com.charkle.android.core.StructuredDocumentPayloadDto
 import com.charkle.android.core.SyncBackendProfileDto
 import com.charkle.android.core.SyncStatusDto
+import com.charkle.android.core.SynthesizeDocumentResultDto
 import com.charkle.android.core.TagCountDto
+import com.charkle.android.core.VersionStackCandidateDto
+import com.charkle.android.core.VersionStackMutationDto
+import com.charkle.android.core.VideoClipAnnotationInputDto
+import com.charkle.android.core.VideoDownloadPreferenceDto
+import com.charkle.android.core.VideoDownloadProbeResultDto
+import com.charkle.android.core.VideoPlatformAccountStatusDto
+import com.charkle.android.core.VideoQualityOptionDto
+import com.charkle.android.core.VideoStreamPlaybackPlanDto
+import com.charkle.android.core.buildVersionStacksByGroupId
+import com.charkle.android.core.extensionFromMimeFallback
+import com.charkle.android.core.foldVersionStackedAssets
 import com.charkle.android.core.foregroundSyncCooldownMs
+import com.charkle.android.core.formatVideoTimestamp
+import com.charkle.android.core.getVersionStackSiblingsFromPool
 import com.charkle.android.core.isGoogleDriveBackendMode
 import com.charkle.android.core.resolvedBackends
 import com.charkle.android.core.synchronizePrimaryFields
@@ -57,6 +77,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.exp
+import kotlin.math.max
 
 sealed interface LibraryScope {
     data object AllItems : LibraryScope
@@ -71,6 +93,7 @@ sealed interface LibraryScope {
 
 enum class PrimaryTab(val id: String, val label: String) {
     Library("library", "素材库"),
+    Browse("browse", "目录"),
     Inbox("inbox", "收件箱"),
     Moodboards("moodboards", "情绪板")
 }
@@ -95,12 +118,28 @@ enum class GalleryLayoutMode(val wireId: String, val label: String) {
     CompactList("compactList", "紧凑列表")
 }
 
+data class PendingVersionCandidatePrompt(
+    val importedAsset: AssetDto,
+    val candidate: VersionStackCandidateDto
+)
+
+data class IngestProgressState(
+    val active: Boolean = false,
+    val progress: Float = 0f,
+    val stageLabel: String = "",
+    val completedItems: Int = 0,
+    val totalItems: Int = 0
+)
+
 data class CharkleUiState(
     val isBootstrapped: Boolean = false,
     val isLoading: Boolean = true,
     val activeTab: PrimaryTab = PrimaryTab.Library,
     val scope: LibraryScope = LibraryScope.AllItems,
     val assets: List<AssetDto> = emptyList(),
+    val allAssets: List<AssetDto> = emptyList(),
+    val versionStacksByGroupId: Map<String, List<AssetDto>> = emptyMap(),
+    val pendingVersionCandidate: PendingVersionCandidatePrompt? = null,
     val inboxAssets: List<AssetDto> = emptyList(),
     val folders: List<FolderDto> = emptyList(),
     val smartFolders: List<SmartFolderDto> = emptyList(),
@@ -110,6 +149,8 @@ data class CharkleUiState(
     val criteria: FilterCriteriaDto = FilterCriteriaDto(),
     val columnCount: Int = 2,
     val galleryLayoutMode: GalleryLayoutMode = GalleryLayoutMode.VerticalMasonry,
+    val compactListCategoryFilter: String = "all",
+    val compactListColumns: Int = 1,
     val isVisualFilterBarOpen: Boolean = false,
     val isMultiSelectMode: Boolean = false,
     val selectedAssetIds: Set<String> = emptySet(),
@@ -127,6 +168,8 @@ data class CharkleUiState(
     val followSystemAccentOnControls: Boolean = false,
     val useWallpaperWorkspaceTint: Boolean = false,
     val defaultColorProofing: Boolean = false,
+    val autoRotateVideoFullscreen: Boolean = true,
+    val preferredVideoQualityMode: String = "auto",
     val syncConfig: DriveSyncConfigDto = DriveSyncConfigDto(),
     val syncStatus: SyncStatusDto = SyncStatusDto(),
     val hasGoogleOAuthClient: Boolean = false,
@@ -139,6 +182,7 @@ data class CharkleUiState(
     val cacheStats: CacheStatsDto = CacheStatsDto(),
     val isSyncing: Boolean = false,
     val isIngesting: Boolean = false,
+    val ingestProgress: IngestProgressState = IngestProgressState(),
     val mediaCacheRevision: Long = 0L,
     val toast: AppToast? = null,
     val engineVersion: String = "0.1.0"
@@ -320,6 +364,29 @@ internal fun sanitizeStagedFileName(
     return if (hasExt || cleanExt == null) rawLeaf else "$rawLeaf.$cleanExt"
 }
 
+internal fun computeStagingProgress(
+    completedItems: Int,
+    totalItems: Int,
+    currentItemBytesRead: Long,
+    currentItemTotalBytes: Long?,
+    rangeStart: Float = 0.06f,
+    rangeEnd: Float = 0.58f
+): Float {
+    val safeTotal = totalItems.coerceAtLeast(1)
+    val safeCompleted = completedItems.coerceIn(0, safeTotal)
+    if (safeCompleted >= safeTotal) return rangeEnd
+    val safeBytesRead = currentItemBytesRead.coerceAtLeast(0L)
+    val itemFraction = when {
+        currentItemTotalBytes != null && currentItemTotalBytes > 0L ->
+            (safeBytesRead.toDouble() / currentItemTotalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+        safeBytesRead > 0L ->
+            (1.0 - exp(-safeBytesRead.toDouble() / (512.0 * 1024.0))).toFloat().coerceIn(0f, 0.92f)
+        else -> 0f
+    }
+    val overall = ((safeCompleted.toFloat() + itemFraction) / safeTotal.toFloat()).coerceIn(0f, 1f)
+    return (rangeStart + overall * (rangeEnd - rangeStart)).coerceIn(rangeStart, rangeEnd)
+}
+
 internal fun buildEffectiveCriteria(scope: LibraryScope, base: FilterCriteriaDto): FilterCriteriaDto {
     val cleanBase = base.copy(
         folderId = null,
@@ -448,6 +515,8 @@ class CharkleAppStore(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val prefs = context.getSharedPreferences("charkle_ui_prefs", Context.MODE_PRIVATE)
     private val mediaPathCache = MediaPathCache()
+    private val structuredDocCache = ConcurrentHashMap<String, StructuredDocumentPayloadDto>()
+    private val assetTextCache = ConcurrentHashMap<String, String>()
     private val pkceJson = Json { ignoreUnknownKeys = true }
 
     private val _state = MutableStateFlow(
@@ -463,6 +532,8 @@ class CharkleAppStore(
             followSystemAccentOnControls = prefs.getBoolean("follow_system_accent", false),
             useWallpaperWorkspaceTint = prefs.getBoolean("use_wallpaper_workspace_tint", false),
             defaultColorProofing = prefs.getBoolean("default_color_proofing", false),
+            autoRotateVideoFullscreen = prefs.getBoolean("auto_rotate_video_fullscreen", true),
+            preferredVideoQualityMode = prefs.getString("preferred_video_quality_mode", "auto") ?: "auto",
             engineVersion = repository.engineVersion()
         )
     )
@@ -1482,12 +1553,59 @@ class CharkleAppStore(
         _state.update { it.copy(defaultColorProofing = enabled) }
     }
 
+    fun setAutoRotateVideoFullscreen(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_rotate_video_fullscreen", enabled).apply()
+        _state.update { it.copy(autoRotateVideoFullscreen = enabled) }
+    }
+
+    fun setPreferredVideoQualityMode(mode: String) {
+        val clean = when (mode.trim().lowercase(Locale.ROOT)) {
+            "auto", "highest", "1080", "720" -> mode.trim().lowercase(Locale.ROOT)
+            else -> "auto"
+        }
+        prefs.edit().putString("preferred_video_quality_mode", clean).apply()
+        _state.update { it.copy(preferredVideoQualityMode = clean) }
+    }
+
     fun toggleMultiSelect(enabled: Boolean) {
         _state.update {
             it.copy(
                 isMultiSelectMode = enabled,
                 selectedAssetIds = if (enabled) it.selectedAssetIds else emptySet()
             )
+        }
+    }
+
+    fun selectAllVisibleAssets() {
+        _state.update { current ->
+            val allIds = current.assets.map { it.id }.toSet()
+            current.copy(
+                isMultiSelectMode = true,
+                selectedAssetIds = if (current.selectedAssetIds.size == allIds.size && allIds.isNotEmpty()) {
+                    emptySet()
+                } else {
+                    allIds
+                }
+            )
+        }
+    }
+
+    fun addTagToAssets(assetIds: List<String>, rawTag: String) {
+        val cleanTag = rawTag.trim().removePrefix("#").trim()
+        if (assetIds.isEmpty() || cleanTag.isEmpty()) return
+        scope.launch {
+            runCatching {
+                repository.updateAssets(
+                    assetIds = assetIds,
+                    addTags = listOf(cleanTag)
+                )
+            }.onSuccess {
+                _state.update { it.copy(isMultiSelectMode = false, selectedAssetIds = emptySet()) }
+                reloadLibrary(quiet = true)
+                showToast("已为 ${assetIds.size} 项素材添加标签 #$cleanTag", tone = AppToastTone.Success)
+            }.onFailure {
+                showToast("添加标签失败：${it.message}", tone = AppToastTone.Error)
+            }
         }
     }
 
@@ -1585,6 +1703,240 @@ class CharkleAppStore(
         scope.launch { runCatching { repository.markAssetOpened(assetId) } }
     }
 
+    fun touchActiveOriginal(assetId: String) {
+        scope.launch(Dispatchers.IO) { repository.touchActiveOriginal(assetId) }
+    }
+
+    private fun replaceAssetInState(updated: AssetDto) {
+        val targetKey = normalizeUuidKey(updated.id)
+        _state.update { current ->
+            current.copy(
+                assets = current.assets.map { if (normalizeUuidKey(it.id) == targetKey) updated else it },
+                inboxAssets = current.inboxAssets.map { if (normalizeUuidKey(it.id) == targetKey) updated else it },
+                mediaCacheRevision = current.mediaCacheRevision + 1L
+            )
+        }
+    }
+
+    suspend fun resolveVideoPlaybackPlan(assetId: String): VideoStreamPlaybackPlanDto {
+        return runCatching { repository.resolveVideoPlaybackPlan(assetId) }
+            .getOrElse { VideoStreamPlaybackPlanDto() }
+    }
+
+    suspend fun probeVideoDownloadOptions(
+        assetId: String,
+        attachmentUrl: String?
+    ): VideoDownloadProbeResultDto {
+        return repository.probeVideoDownloadOptions(assetId, attachmentUrl)
+    }
+
+    /**
+     * Downloads a video bookmark attachment and merges it directly onto the source bookmark asset.
+     * Supports both native progressive MP4 streams and zero-FFmpeg Android `MediaMuxer` DASH remuxing
+     * (e.g. Bilibili 1080P/4K DASH after sign-in, or YouTube adaptive H.264 + AAC direct streams).
+     */
+    suspend fun downloadBookmarkVideo(
+        asset: AssetDto,
+        attachment: SocialMediaAttachmentDto,
+        selectedOption: VideoQualityOptionDto?,
+        pinOffline: Boolean
+    ): AssetDto {
+        val pref = VideoDownloadPreferenceDto(
+            qualityId = selectedOption?.id,
+            maxHeight = selectedOption?.height,
+            formatSelector = selectedOption?.formatSelector,
+            bilibiliQn = selectedOption?.bilibiliQn,
+            pinOffline = pinOffline
+        )
+        val platform = asset.richMetadata?.socialPost?.platform?.lowercase()
+        val shouldUseAndroidDashMux = selectedOption != null &&
+            selectedOption.requiresFfmpeg &&
+            !selectedOption.isProgressive &&
+            (
+                !selectedOption.requiresYtDlp ||
+                    (platform == "youtube" && selectedOption.canDownloadNativelyOnAndroid("youtube"))
+            )
+
+        val updated = if (shouldUseAndroidDashMux) {
+            downloadAndMuxDashOnAndroid(asset, attachment, pref, pinOffline)
+        } else {
+            try {
+                repository.extractLinkMediaAttachment(
+                    assetId = asset.id,
+                    attachmentUrl = attachment.url,
+                    attachmentKind = attachment.kind.ifBlank { "video" },
+                    attachmentIndex = 0,
+                    preference = pref
+                )
+            } catch (primaryErr: Throwable) {
+                val platform = asset.richMetadata?.socialPost?.platform?.lowercase()
+                if (platform == "bilibili" || platform == "youtube") {
+                    runCatching {
+                        downloadAndMuxDashOnAndroid(asset, attachment, pref, pinOffline)
+                    }.getOrElse { throw primaryErr }
+                } else {
+                    throw primaryErr
+                }
+            }
+        }
+
+        mediaPathCache.invalidate(listOf(updated.id))
+        warmMediaPaths(listOf(updated.id))
+        replaceAssetInState(updated)
+        reloadLibrary(quiet = true)
+        scope.launch { loadSyncAndStorage() }
+        showToast(
+            message = if (selectedOption != null) {
+                "已下载 ${selectedOption.label} 并保存到当前视频书签"
+            } else {
+                "已下载视频并保存到当前书签"
+            },
+            tone = AppToastTone.Success
+        )
+        return updated
+    }
+
+    private suspend fun downloadAndMuxDashOnAndroid(
+        asset: AssetDto,
+        attachment: SocialMediaAttachmentDto,
+        pref: VideoDownloadPreferenceDto,
+        pinOffline: Boolean
+    ): AssetDto {
+        val tracks = repository.downloadDashTracksForMux(asset.id, pref)
+        val videoFile = File(tracks.videoPath)
+        val audioFile = tracks.audioPath?.takeIf { it.isNotBlank() }?.let(::File)
+        val outDir = tracks.stagingDir.takeIf { it.isNotBlank() }?.let(::File)
+            ?: File(context.cacheDir, "dash-mux").apply { mkdirs() }
+        val muxedFile = File(outDir, "android-mux-${System.nanoTime()}.mp4")
+        try {
+            val muxedOk = withContext(Dispatchers.IO) {
+                AndroidVideoMediaHelper.muxDashTracksToMp4(
+                    videoFile = videoFile,
+                    audioFile = audioFile,
+                    outputFile = muxedFile
+                )
+            }
+            if (!muxedOk) {
+                throw IllegalStateException("手机端合并高清音视频轨道失败，请尝试切换为 H.264 或免组件直下清晰度")
+            }
+            return repository.attachLocalVideoToBookmark(
+                assetId = asset.id,
+                videoPath = muxedFile.absolutePath,
+                fallbackSourceUrl = attachment.url,
+                pinOffline = pinOffline
+            )
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { if (videoFile.exists()) videoFile.delete() }
+                runCatching { if (audioFile != null && audioFile.exists()) audioFile.delete() }
+                runCatching { if (muxedFile.exists()) muxedFile.delete() }
+            }
+        }
+    }
+
+    suspend fun releaseBookmarkLocalVideo(assetId: String): ReleaseLocalVideoReportDto? {
+        return runCatching {
+            val report = repository.releaseBookmarkLocalVideos(listOf(assetId), allowPinned = true)
+            mediaPathCache.invalidate(listOf(assetId))
+            warmMediaPaths(listOf(assetId))
+            repository.fetchAsset(assetId)?.let(::replaceAssetInState)
+            reloadLibrary(quiet = true)
+            scope.launch { loadSyncAndStorage() }
+            val freedMb = report.freedBytes / (1024.0 * 1024.0)
+            val freedText = if (report.freedBytes > 0L) {
+                String.format(Locale.US, "（已释放 %.1f MB）", freedMb)
+            } else {
+                ""
+            }
+            showToast("已释放本地视频空间$freedText", tone = AppToastTone.Info)
+            report
+        }.onFailure { err ->
+            showToast("释放空间失败：${err.message ?: "请稍后重试"}", tone = AppToastTone.Error)
+        }.getOrNull()
+    }
+
+    suspend fun refreshRichAsset(assetId: String): AssetDto? {
+        return runCatching {
+            val updated = repository.refreshRichAsset(assetId)
+            mediaPathCache.invalidate(listOf(updated.id))
+            warmMediaPaths(listOf(updated.id))
+            replaceAssetInState(updated)
+            reloadLibrary(quiet = true)
+            showToast("已刷新视频简介与封面信息", tone = AppToastTone.Success)
+            updated
+        }.onFailure { err ->
+            showToast("刷新信息失败：${err.message ?: "请检查网络连接"}", tone = AppToastTone.Error)
+        }.getOrNull()
+    }
+
+    suspend fun updateAssetCoverImage(
+        assetId: String,
+        jpegBytes: ByteArray,
+        timestampSeconds: Double? = null
+    ): AssetDto? {
+        return runCatching {
+            val updated = repository.updateAssetCoverImage(assetId, jpegBytes)
+            mediaPathCache.invalidate(listOf(updated.id))
+            warmMediaPaths(listOf(updated.id))
+            replaceAssetInState(updated)
+            reloadLibrary(quiet = true)
+            val tsHint = timestampSeconds?.takeIf { it.isFinite() && it >= 0.0 }
+                ?.let { "（${formatVideoTimestamp(it)}）" }
+                .orEmpty()
+            showToast("已将当前画面设为封面$tsHint", tone = AppToastTone.Success)
+            updated
+        }.onFailure { err ->
+            showToast("设置封面失败：${err.message ?: "请稍后重试"}", tone = AppToastTone.Error)
+        }.getOrNull()
+    }
+
+    suspend fun upsertVideoClipAnnotation(
+        assetId: String,
+        input: VideoClipAnnotationInputDto,
+        thumbnailBytes: ByteArray? = null
+    ): AssetDto? {
+        return runCatching {
+            val updated = repository.upsertVideoClipAnnotation(assetId, input, thumbnailBytes)
+            replaceAssetInState(updated)
+            reloadLibrary(quiet = true)
+            showToast(
+                if (input.id.isNullOrBlank()) "已添加视频片段标注" else "已更新片段标注",
+                tone = AppToastTone.Success
+            )
+            updated
+        }.onFailure { err ->
+            showToast("保存片段标注失败：${err.message ?: "请检查时间范围"}", tone = AppToastTone.Error)
+        }.getOrNull()
+    }
+
+    suspend fun deleteVideoClipAnnotation(assetId: String, clipId: String): AssetDto? {
+        return runCatching {
+            val updated = repository.deleteVideoClipAnnotation(assetId, clipId)
+            replaceAssetInState(updated)
+            reloadLibrary(quiet = true)
+            showToast("已移除片段标注", tone = AppToastTone.Info)
+            updated
+        }.onFailure { err ->
+            showToast("移除片段标注失败：${err.message ?: "请稍后重试"}", tone = AppToastTone.Error)
+        }.getOrNull()
+    }
+
+    suspend fun resolveClipThumbnailFile(assetId: String, clipId: String): File? {
+        val path = repository.cachedClipThumbnailPath(assetId, clipId) ?: return null
+        return File(path).takeIf { it.isFile }
+    }
+
+    suspend fun saveVideoPlatformCookies(
+        platform: String,
+        cookieHeader: String
+    ): VideoPlatformAccountStatusDto {
+        return repository.videoAuthSaveCookies(platform, cookieHeader)
+    }
+
+    suspend fun signOutVideoPlatform(platform: String) {
+        repository.videoAuthSignOut(platform)
+    }
+
     fun setAssetRating(assetId: String, rating: Int) {
         scope.launch {
             runCatching { repository.updateAssets(listOf(assetId), rating = rating) }
@@ -1615,7 +1967,8 @@ class CharkleAppStore(
                 repository.updateAssets(
                     assetIds = assetIds,
                     folderId = folderId,
-                    moveToInbox = folderId == null
+                    moveToInbox = folderId == null,
+                    propagateToVersionStack = true
                 )
             }.onSuccess {
                 _state.update { it.copy(isMultiSelectMode = false, selectedAssetIds = emptySet()) }
@@ -1631,28 +1984,38 @@ class CharkleAppStore(
     fun trashAssets(assetIds: List<String>) {
         if (assetIds.isEmpty()) return
         scope.launch {
-            runCatching { repository.updateAssets(assetIds = assetIds, isTrashed = true) }
-                .onSuccess {
-                    _state.update { it.copy(isMultiSelectMode = false, selectedAssetIds = emptySet()) }
-                    reloadLibrary(quiet = true)
-                    showToast(
-                        message = "已移至回收站（${assetIds.size} 项）",
-                        actionLabel = "撤销",
-                        onAction = { restoreAssets(assetIds) }
-                    )
-                }
+            runCatching {
+                repository.updateAssets(
+                    assetIds = assetIds,
+                    isTrashed = true,
+                    propagateToVersionStack = true
+                )
+            }.onSuccess {
+                _state.update { it.copy(isMultiSelectMode = false, selectedAssetIds = emptySet()) }
+                reloadLibrary(quiet = true)
+                showToast(
+                    message = "已移至回收站（${assetIds.size} 项）",
+                    actionLabel = "撤销",
+                    onAction = { restoreAssets(assetIds) }
+                )
+            }
         }
     }
 
     fun restoreAssets(assetIds: List<String>) {
         if (assetIds.isEmpty()) return
         scope.launch {
-            runCatching { repository.updateAssets(assetIds = assetIds, isTrashed = false) }
-                .onSuccess {
-                    _state.update { it.copy(isMultiSelectMode = false, selectedAssetIds = emptySet()) }
-                    reloadLibrary(quiet = true)
-                    showToast("已放回原处（${assetIds.size} 项）", tone = AppToastTone.Success)
-                }
+            runCatching {
+                repository.updateAssets(
+                    assetIds = assetIds,
+                    isTrashed = false,
+                    propagateToVersionStack = true
+                )
+            }.onSuccess {
+                _state.update { it.copy(isMultiSelectMode = false, selectedAssetIds = emptySet()) }
+                reloadLibrary(quiet = true)
+                showToast("已放回原处（${assetIds.size} 项）", tone = AppToastTone.Success)
+            }
         }
     }
 
@@ -1716,7 +2079,11 @@ class CharkleAppStore(
             return
         }
         scope.launch {
-            beginIngest()
+            beginIngest(
+                stageLabel = "正在连接并解析链接…",
+                totalItems = 1,
+                initialProgress = 0.08f
+            )
             try {
                 val imported = repository.ingestWebUrl(
                     url = cleaned,
@@ -1724,8 +2091,20 @@ class CharkleAppStore(
                     notes = notes,
                     targetFolderId = targetFolderId
                 )
+                updateIngestProgress(
+                    progress = 0.86f,
+                    stageLabel = "正在写入素材库并生成预览…",
+                    completedItems = imported.size,
+                    totalItems = imported.size.coerceAtLeast(1)
+                )
                 warmMediaPaths(imported.map { it.id })
                 reloadLibrary(quiet = true)
+                updateIngestProgress(
+                    progress = 0.98f,
+                    stageLabel = "收藏完成",
+                    completedItems = imported.size,
+                    totalItems = imported.size.coerceAtLeast(1)
+                )
                 showToast("已收藏 ${imported.size} 项网页/灵感")
                 onDone()
             } catch (ce: CancellationException) {
@@ -1752,50 +2131,55 @@ class CharkleAppStore(
             return
         }
         scope.launch {
-            beginIngest()
+            beginIngest(
+                stageLabel = if (uris.size > 1) "准备读取 ${uris.size} 项文件…" else "正在读取文件…",
+                totalItems = uris.size,
+                initialProgress = 0.06f
+            )
             try {
-                val result = withContext(Dispatchers.IO) {
-                    val stagingDir = File(context.cacheDir, "ingest-staging").apply { mkdirs() }
-                    val createdFiles = mutableListOf<File>()
-                    val stagedPaths = mutableListOf<String>()
-                    try {
-                        for (uri in uris) {
-                            val displayName = resolveDisplayName(uri)
-                            val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
-                            val ext = mime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
-                            val safeName = sanitizeStagedFileName(displayName, ext)
-                            val dst = File(stagingDir, "${System.nanoTime()}_$safeName")
-                            createdFiles.add(dst)
-                            runCatching {
-                                context.contentResolver.openInputStream(uri)?.use { input ->
-                                    dst.outputStream().use { output -> input.copyTo(output) }
-                                }
-                                if (dst.isFile && dst.length() > 0L) {
-                                    stagedPaths.add(dst.absolutePath)
-                                }
-                            }
-                        }
-                        if (stagedPaths.isEmpty()) {
-                            Result.failure(IllegalStateException("未能读取所选文件"))
-                        } else {
-                            runCatching {
-                                repository.ingestLocalFiles(stagedPaths, targetFolderId = targetFolderId)
-                            }
-                        }
-                    } finally {
-                        withContext(NonCancellable) {
-                            createdFiles.forEach { file ->
-                                runCatching { if (file.exists()) file.delete() }
-                            }
-                        }
-                    }
-                }
+                val result = stageAndIngestUris(uris, targetFolderId = targetFolderId)
                 result.onSuccess { imported ->
                     if (imported.isNotEmpty()) {
+                        updateIngestProgress(
+                            progress = 0.88f,
+                            stageLabel = "正在生成预览与刷新素材库…",
+                            completedItems = imported.size,
+                            totalItems = uris.size
+                        )
                         warmMediaPaths(imported.map { it.id })
                         reloadLibrary(quiet = true)
                         loadSyncAndStorage()
-                        showToast("已收藏 ${imported.size} 项素材")
+                        updateIngestProgress(
+                            progress = 0.98f,
+                            stageLabel = "导入完成",
+                            completedItems = imported.size,
+                            totalItems = uris.size
+                        )
+                        showToast("已收藏 ${imported.size} 项素材", tone = AppToastTone.Success)
+                        // Check smart version stack candidate for single or small-batch local file imports
+                        if (imported.size <= 3) {
+                            val probe = imported.firstOrNull { it.richMetadata?.versionStack == null }
+                            if (probe != null) {
+                                scope.launch {
+                                    val candidate = runCatching {
+                                        repository.detectVersionStackCandidate(
+                                            assetId = probe.id,
+                                            targetFolderId = targetFolderId ?: probe.folderId
+                                        )
+                                    }.getOrNull()
+                                    if (candidate != null) {
+                                        _state.update {
+                                            it.copy(
+                                                pendingVersionCandidate = PendingVersionCandidatePrompt(
+                                                    importedAsset = probe,
+                                                    candidate = candidate
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         onDone()
                     } else {
                         val msg = "未能导入所选文件"
@@ -1813,16 +2197,554 @@ class CharkleAppStore(
         }
     }
 
-    private fun beginIngest() {
+    private suspend fun stageAndIngestUris(
+        uris: List<Uri>,
+        targetFolderId: String? = null
+    ): Result<List<AssetDto>> = withContext(Dispatchers.IO) {
+        val stagingRoot = File(context.cacheDir, "ingest-staging").apply { mkdirs() }
+        val createdDirs = mutableListOf<File>()
+        val stagedPaths = mutableListOf<String>()
+        val totalCount = uris.size.coerceAtLeast(1)
+        try {
+            val buffer = ByteArray(64 * 1024)
+            uris.forEachIndexed { idx, uri ->
+                val (displayName, totalBytes) = resolveUriMeta(uri)
+                val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+                val ext = extensionFromMimeFallback(mime)
+                    ?: mime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+                val safeName = sanitizeStagedFileName(displayName, ext)
+                val itemDir = File(stagingRoot, "item_${System.nanoTime()}_$idx").apply { mkdirs() }
+                createdDirs.add(itemDir)
+                val dst = File(itemDir, safeName)
+                val readLabel = if (totalCount > 1) {
+                    "正在读取文件 (${idx + 1}/$totalCount)…"
+                } else {
+                    "正在读取文件…"
+                }
+                updateIngestProgress(
+                    progress = computeStagingProgress(
+                        completedItems = idx,
+                        totalItems = totalCount,
+                        currentItemBytesRead = 0L,
+                        currentItemTotalBytes = totalBytes
+                    ),
+                    stageLabel = readLabel,
+                    completedItems = idx,
+                    totalItems = totalCount
+                )
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        dst.outputStream().use { output ->
+                            var bytesRead = 0L
+                            var lastEmitNs = System.nanoTime()
+                            var lastEmittedProgress = -1f
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                if (read > 0) {
+                                    output.write(buffer, 0, read)
+                                    bytesRead += read
+                                    val nowNs = System.nanoTime()
+                                    val frac = computeStagingProgress(
+                                        completedItems = idx,
+                                        totalItems = totalCount,
+                                        currentItemBytesRead = bytesRead,
+                                        currentItemTotalBytes = totalBytes
+                                    )
+                                    if (nowNs - lastEmitNs >= 32_000_000L || frac - lastEmittedProgress >= 0.015f) {
+                                        lastEmitNs = nowNs
+                                        lastEmittedProgress = frac
+                                        updateIngestProgress(
+                                            progress = frac,
+                                            stageLabel = readLabel,
+                                            completedItems = idx,
+                                            totalItems = totalCount
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (dst.isFile && dst.length() > 0L) {
+                        stagedPaths.add(dst.absolutePath)
+                    }
+                }
+                updateIngestProgress(
+                    progress = computeStagingProgress(
+                        completedItems = idx + 1,
+                        totalItems = totalCount,
+                        currentItemBytesRead = 0L,
+                        currentItemTotalBytes = null
+                    ),
+                    stageLabel = readLabel,
+                    completedItems = idx + 1,
+                    totalItems = totalCount
+                )
+            }
+            if (stagedPaths.isEmpty()) {
+                Result.failure(IllegalStateException("未能读取所选文件"))
+            } else {
+                updateIngestProgress(
+                    progress = 0.62f,
+                    stageLabel = if (stagedPaths.size > 1) {
+                        "正在解析并写入素材库 (${stagedPaths.size} 项)…"
+                    } else {
+                        "正在解析并写入素材库…"
+                    },
+                    completedItems = stagedPaths.size,
+                    totalItems = totalCount
+                )
+                runCatching {
+                    repository.ingestLocalFiles(stagedPaths, targetFolderId = targetFolderId)
+                }
+            }
+        } finally {
+            withContext(NonCancellable) {
+                createdDirs.forEach { dir ->
+                    runCatching { dir.deleteRecursively() }
+                }
+            }
+        }
+    }
+
+    fun ingestTextNote(
+        text: String,
+        title: String? = null,
+        targetFolderId: String? = null,
+        onError: (String) -> Unit = {},
+        onDone: () -> Unit = {}
+    ) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) {
+            val msg = "请输入文档或笔记内容"
+            onError(msg)
+            showToast(msg)
+            return
+        }
+        scope.launch {
+            beginIngest(
+                stageLabel = "正在保存文本笔记…",
+                totalItems = 1,
+                initialProgress = 0.10f
+            )
+            try {
+                val imported = repository.ingestTextNote(
+                    text = cleaned,
+                    title = title?.trim()?.takeIf { it.isNotEmpty() },
+                    targetFolderId = targetFolderId
+                )
+                updateIngestProgress(
+                    progress = 0.86f,
+                    stageLabel = "正在整理素材库…",
+                    completedItems = imported.size,
+                    totalItems = 1
+                )
+                warmMediaPaths(imported.map { it.id })
+                reloadLibrary(quiet = true)
+                updateIngestProgress(
+                    progress = 0.98f,
+                    stageLabel = "保存完成",
+                    completedItems = imported.size,
+                    totalItems = 1
+                )
+                showToast("已保存 Markdown 文档", tone = AppToastTone.Success)
+                onDone()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val msg = "保存笔记失败：${t.message ?: "请重试"}"
+                showToast(msg, tone = AppToastTone.Error)
+                onError(msg)
+            } finally {
+                endIngest()
+            }
+        }
+    }
+
+    fun setCompactListCategoryFilter(filter: String) {
+        val normalized = if (filter in setOf("all", "document", "media")) filter else "all"
+        _state.update { it.copy(compactListCategoryFilter = normalized) }
+    }
+
+    fun setCompactListColumns(columns: Int) {
+        val clamped = columns.coerceIn(1, 2)
+        _state.update { it.copy(compactListColumns = clamped) }
+    }
+
+    fun getAssetById(assetId: String): AssetDto? {
+        val s = _state.value
+        return s.allAssets.firstOrNull { it.id.equals(assetId, ignoreCase = true) }
+            ?: s.assets.firstOrNull { it.id.equals(assetId, ignoreCase = true) }
+            ?: s.inboxAssets.firstOrNull { it.id.equals(assetId, ignoreCase = true) }
+    }
+
+    fun getVersionStackSiblings(assetId: String): List<AssetDto> {
+        val pool = _state.value.allAssets.ifEmpty { _state.value.assets }
+        return getVersionStackSiblingsFromPool(pool, assetId)
+    }
+
+    fun cachedAssetText(assetId: String): String? = assetTextCache[normalizeUuidKey(assetId)]
+
+    suspend fun readStructuredDocument(
+        assetId: String,
+        forceRefresh: Boolean = false
+    ): StructuredDocumentPayloadDto {
+        val key = normalizeUuidKey(assetId)
+        if (!forceRefresh) {
+            structuredDocCache[key]?.let { return it }
+        }
+        val payload = repository.readStructuredDocument(assetId)
+        if (structuredDocCache.size > 96) structuredDocCache.clear()
+        structuredDocCache[key] = payload
+        if (payload.plainText.isNotBlank()) {
+            if (assetTextCache.size > 400) assetTextCache.clear()
+            assetTextCache[key] = payload.plainText.take(2400)
+        }
+        return payload
+    }
+
+    suspend fun readAssetTextContent(assetId: String): String? {
+        val key = normalizeUuidKey(assetId)
+        assetTextCache[key]?.let { return it }
+        val text = repository.readAssetTextContent(assetId)
+        if (!text.isNullOrBlank()) {
+            if (assetTextCache.size > 400) assetTextCache.clear()
+            assetTextCache[key] = text
+        }
+        return text
+    }
+
+    suspend fun detectVersionStackCandidate(assetId: String): VersionStackCandidateDto? {
+        val asset = getAssetById(assetId)
+        return runCatching {
+            repository.detectVersionStackCandidate(
+                assetId = assetId,
+                targetFolderId = asset?.folderId
+            )
+        }.getOrNull()
+    }
+
+    suspend fun compareDocumentVersions(
+        baseAssetId: String,
+        targetAssetId: String,
+        sheetName: String? = null,
+        primaryKeyCol: Int? = null,
+        useOcrIfScanned: Boolean = false
+    ): DocumentComparisonReportDto {
+        return repository.compareDocumentVersions(
+            baseAssetId = baseAssetId,
+            targetAssetId = targetAssetId,
+            sheetName = sheetName,
+            primaryKeyCol = primaryKeyCol,
+            useOcrIfScanned = useOcrIfScanned
+        )
+    }
+
+    suspend fun synthesizeDocumentVersion(
+        baseAssetId: String,
+        targetAssetId: String,
+        preferTargetAsTemplate: Boolean,
+        decisions: List<DocumentMergeDecisionDto>,
+        editorName: String? = null,
+        changeNote: String? = null
+    ): SynthesizeDocumentResultDto {
+        val result = repository.synthesizeDocumentVersion(
+            baseAssetId = baseAssetId,
+            targetAssetId = targetAssetId,
+            preferTargetAsTemplate = preferTargetAsTemplate,
+            decisions = decisions,
+            editorName = editorName?.trim()?.takeIf { it.isNotEmpty() },
+            changeNote = changeNote?.trim()?.takeIf { it.isNotEmpty() }
+        )
+        invalidateDocumentCaches(result.updatedStackAssets.map { it.id } + result.createdAsset.id)
+        warmMediaPaths(listOf(result.createdAsset.id))
+        reloadLibrary(quiet = true)
+        val verNum = result.createdAsset.richMetadata?.versionStack?.versionNumber
+        val label = if (verNum != null) "v$verNum" else "新版本"
+        showToast("已保存为 $label 并设为主版本", tone = AppToastTone.Success)
+        return result
+    }
+
+    fun joinVersionStack(
+        assetId: String,
+        targetAssetOrGroupId: String,
+        editorName: String? = null,
+        changeNote: String? = null,
+        versionLabel: String? = null,
+        pinAsPrimary: Boolean = true,
+        adoptTargetFolder: Boolean = true,
+        onDone: (List<AssetDto>) -> Unit = {}
+    ) {
+        scope.launch {
+            runCatching {
+                repository.manageVersionStack(
+                    VersionStackMutationDto.join(
+                        assetId = assetId,
+                        targetAssetOrGroupId = targetAssetOrGroupId,
+                        editorName = editorName?.trim()?.takeIf { it.isNotEmpty() },
+                        changeNote = changeNote?.trim()?.takeIf { it.isNotEmpty() },
+                        versionLabel = versionLabel?.trim()?.takeIf { it.isNotEmpty() },
+                        pinAsPrimary = pinAsPrimary,
+                        adoptTargetFolder = adoptTargetFolder
+                    )
+                )
+            }.onSuccess { updated ->
+                invalidateDocumentCaches(updated.map { it.id })
+                reloadLibrary(quiet = true)
+                showToast("已归入历史版本", tone = AppToastTone.Success)
+                onDone(updated)
+            }.onFailure { err ->
+                showToast("归入版本失败：${err.message ?: "请重试"}", tone = AppToastTone.Error)
+            }
+        }
+    }
+
+    fun createVersionStack(
+        assetIds: List<String>,
+        primaryAssetId: String? = null,
+        editorName: String? = null,
+        changeNote: String? = null,
+        onDone: (List<AssetDto>) -> Unit = {}
+    ) {
+        if (assetIds.size < 2) {
+            showToast("请至少选择 2 个素材合并为历史版本")
+            return
+        }
+        scope.launch {
+            runCatching {
+                repository.manageVersionStack(
+                    VersionStackMutationDto.create(
+                        assetIds = assetIds,
+                        primaryAssetId = primaryAssetId,
+                        editorName = editorName?.trim()?.takeIf { it.isNotEmpty() },
+                        changeNote = changeNote?.trim()?.takeIf { it.isNotEmpty() }
+                    )
+                )
+            }.onSuccess { updated ->
+                invalidateDocumentCaches(updated.map { it.id })
+                _state.update { it.copy(isMultiSelectMode = false, selectedAssetIds = emptySet()) }
+                reloadLibrary(quiet = true)
+                showToast("已合并为 ${updated.size} 个历史版本", tone = AppToastTone.Success)
+                onDone(updated)
+            }.onFailure { err ->
+                showToast("合并版本失败：${err.message ?: "请确认所选素材类型兼容"}", tone = AppToastTone.Error)
+            }
+        }
+    }
+
+    fun setPrimaryVersion(assetId: String, onDone: (List<AssetDto>) -> Unit = {}) {
+        scope.launch {
+            runCatching {
+                repository.manageVersionStack(VersionStackMutationDto.setPrimary(assetId))
+            }.onSuccess { updated ->
+                invalidateDocumentCaches(updated.map { it.id })
+                reloadLibrary(quiet = true)
+                val ver = updated.firstOrNull { it.id.equals(assetId, ignoreCase = true) }
+                    ?.richMetadata?.versionStack?.displayVersionTag ?: "该版本"
+                showToast("已将 $ver 设为主版本", tone = AppToastTone.Success)
+                onDone(updated)
+            }.onFailure { err ->
+                showToast("切换主版本失败：${err.message ?: "请重试"}", tone = AppToastTone.Error)
+            }
+        }
+    }
+
+    fun unstackVersion(assetId: String, onDone: (List<AssetDto>) -> Unit = {}) {
+        scope.launch {
+            runCatching {
+                repository.manageVersionStack(VersionStackMutationDto.unstack(assetId))
+            }.onSuccess { updated ->
+                invalidateDocumentCaches(updated.map { it.id } + assetId)
+                reloadLibrary(quiet = true)
+                showToast("已拆分为独立素材", tone = AppToastTone.Success)
+                onDone(updated)
+            }.onFailure { err ->
+                showToast("拆分失败：${err.message ?: "请重试"}", tone = AppToastTone.Error)
+            }
+        }
+    }
+
+    fun updateVersionMetadata(
+        assetId: String,
+        versionLabel: String? = null,
+        editorName: String? = null,
+        changeNote: String? = null,
+        onDone: (List<AssetDto>) -> Unit = {}
+    ) {
+        scope.launch {
+            runCatching {
+                repository.manageVersionStack(
+                    VersionStackMutationDto.updateMeta(
+                        assetId = assetId,
+                        versionLabel = versionLabel?.trim(),
+                        editorName = editorName?.trim(),
+                        changeNote = changeNote?.trim()
+                    )
+                )
+            }.onSuccess { updated ->
+                invalidateDocumentCaches(updated.map { it.id })
+                reloadLibrary(quiet = true)
+                showToast("已更新版本信息", tone = AppToastTone.Success)
+                onDone(updated)
+            }.onFailure { err ->
+                showToast("更新版本信息失败：${err.message ?: "请重试"}", tone = AppToastTone.Error)
+            }
+        }
+    }
+
+    fun importNewVersionForAsset(
+        targetAssetId: String,
+        uris: List<Uri>,
+        editorName: String? = null,
+        changeNote: String? = null,
+        pinAsPrimary: Boolean = true,
+        onDone: (AssetDto?) -> Unit = {}
+    ) {
+        if (uris.isEmpty()) return
+        scope.launch {
+            beginIngest(
+                stageLabel = "正在导入新版本…",
+                totalItems = uris.size,
+                initialProgress = 0.06f
+            )
+            try {
+                val targetAsset = getAssetById(targetAssetId)
+                val targetGroupOrId = targetAsset?.richMetadata?.versionStack?.groupId ?: targetAssetId
+                val ingestResult = stageAndIngestUris(uris, targetFolderId = targetAsset?.folderId)
+                ingestResult.onSuccess { imported ->
+                    if (imported.isEmpty()) {
+                        showToast("未能导入所选新版本文件", tone = AppToastTone.Warning)
+                        onDone(null)
+                        return@onSuccess
+                    }
+                    var latestJoined: AssetDto? = null
+                    for ((index, asset) in imported.withIndex()) {
+                        val isLast = index == imported.lastIndex
+                        runCatching {
+                            repository.manageVersionStack(
+                                VersionStackMutationDto.join(
+                                    assetId = asset.id,
+                                    targetAssetOrGroupId = targetGroupOrId,
+                                    editorName = editorName?.trim()?.takeIf { it.isNotEmpty() },
+                                    changeNote = changeNote?.trim()?.takeIf { it.isNotEmpty() },
+                                    pinAsPrimary = pinAsPrimary && isLast,
+                                    adoptTargetFolder = true
+                                )
+                            )
+                        }.onSuccess { stack ->
+                            latestJoined = stack.firstOrNull { it.id.equals(asset.id, ignoreCase = true) } ?: asset
+                            invalidateDocumentCaches(stack.map { it.id })
+                        }
+                    }
+                    warmMediaPaths(imported.map { it.id })
+                    reloadLibrary(quiet = true)
+                    val verTag = latestJoined?.richMetadata?.versionStack?.displayVersionTag ?: "新版本"
+                    showToast("已导入并归入 $verTag", tone = AppToastTone.Success)
+                    onDone(latestJoined)
+                }.onFailure { err ->
+                    showToast("导入新版本失败：${err.message ?: "请重试"}", tone = AppToastTone.Error)
+                    onDone(null)
+                }
+            } finally {
+                endIngest()
+            }
+        }
+    }
+
+    fun acceptPendingVersionCandidate(pinAsPrimary: Boolean = true) {
+        val pending = _state.value.pendingVersionCandidate ?: return
+        _state.update { it.copy(pendingVersionCandidate = null) }
+        joinVersionStack(
+            assetId = pending.importedAsset.id,
+            targetAssetOrGroupId = if (pending.candidate.existingStackExists) {
+                pending.candidate.targetGroupId
+            } else {
+                pending.candidate.targetAssetId
+            },
+            editorName = pending.candidate.suggestedEditorName,
+            versionLabel = pending.candidate.suggestedVersionLabel,
+            pinAsPrimary = pinAsPrimary,
+            adoptTargetFolder = true
+        )
+    }
+
+    fun dismissPendingVersionCandidate() {
+        _state.update { it.copy(pendingVersionCandidate = null) }
+    }
+
+    suspend fun resolvePrimaryAssetForExport(assetId: String): AssetDto? {
+        return runCatching { repository.resolvePrimaryStackAsset(assetId) }.getOrNull()
+            ?: getAssetById(assetId)
+    }
+
+    private fun invalidateDocumentCaches(assetIds: Collection<String>) {
+        assetIds.forEach { id ->
+            val key = normalizeUuidKey(id)
+            structuredDocCache.remove(key)
+            assetTextCache.remove(key)
+        }
+    }
+
+    private fun foldScopeKey(scope: LibraryScope): String = when (scope) {
+        LibraryScope.AllItems -> "allItems"
+        LibraryScope.Inbox -> "inbox"
+        LibraryScope.Trash -> "trash"
+        else -> "filtered"
+    }
+
+    private fun beginIngest(
+        stageLabel: String = "正在导入并解析内容…",
+        totalItems: Int = 1,
+        initialProgress: Float = 0.05f
+    ) {
         if (activeIngestCount.incrementAndGet() > 0) {
-            _state.update { it.copy(isIngesting = true) }
+            val clamped = initialProgress.coerceIn(0f, 0.95f)
+            _state.update {
+                it.copy(
+                    isIngesting = true,
+                    ingestProgress = IngestProgressState(
+                        active = true,
+                        progress = clamped,
+                        stageLabel = stageLabel,
+                        completedItems = 0,
+                        totalItems = totalItems.coerceAtLeast(1)
+                    )
+                )
+            }
+        }
+    }
+
+    private fun updateIngestProgress(
+        progress: Float,
+        stageLabel: String,
+        completedItems: Int? = null,
+        totalItems: Int? = null
+    ) {
+        if (activeIngestCount.get() <= 0) return
+        val clamped = progress.coerceIn(0f, 0.99f)
+        _state.update { current ->
+            val prev = current.ingestProgress
+            current.copy(
+                ingestProgress = prev.copy(
+                    active = true,
+                    progress = max(prev.progress, clamped),
+                    stageLabel = stageLabel,
+                    completedItems = completedItems ?: prev.completedItems,
+                    totalItems = (totalItems ?: prev.totalItems).coerceAtLeast(1)
+                )
+            )
         }
     }
 
     private fun endIngest() {
         if (activeIngestCount.decrementAndGet().coerceAtLeast(0) == 0) {
             activeIngestCount.set(0)
-            _state.update { it.copy(isIngesting = false) }
+            _state.update {
+                it.copy(
+                    isIngesting = false,
+                    ingestProgress = IngestProgressState()
+                )
+            }
         }
     }
 
@@ -1994,11 +2916,16 @@ class CharkleAppStore(
                 val snapshotScope = _state.value.scope
                 val snapshotCriteria = _state.value.criteria
 
-                val (folders, smartFolders, boards, tags, assets, inboxAssets) = coroutineScope {
+                val snapshot = coroutineScope {
                     val fDef = async { runCatching { repository.fetchFolders() }.getOrDefault(emptyList()) }
                     val sfDef = async { runCatching { repository.fetchSmartFolders() }.getOrDefault(emptyList()) }
                     val bDef = async { runCatching { repository.fetchBoards() }.getOrDefault(emptyList()) }
                     val tDef = async { runCatching { repository.fetchTagCounts() }.getOrDefault(emptyList()) }
+                    val allDef = async {
+                        runCatching {
+                            repository.fetchAssets(FilterCriteriaDto(includeTrashed = true, includeSubfolders = true))
+                        }.getOrDefault(emptyList())
+                    }
                     val aDef = async { fetchAssetsForScope(snapshotScope, snapshotCriteria) }
                     val iDef = async {
                         runCatching {
@@ -2010,6 +2937,7 @@ class CharkleAppStore(
                         smartFolders = sfDef.await(),
                         boards = bDef.await(),
                         tagCounts = tDef.await(),
+                        allAssets = allDef.await(),
                         assets = aDef.await(),
                         inboxAssets = iDef.await()
                     )
@@ -2017,10 +2945,23 @@ class CharkleAppStore(
 
                 if (gen != libraryGeneration.get()) return@launch
 
-                val idsToWarm = buildList(assets.size + inboxAssets.size + boards.size * 4) {
-                    assets.forEach { add(it.id) }
-                    inboxAssets.forEach { add(it.id) }
-                    boards.forEach { board -> addAll(board.previewAssetIDs) }
+                val allAssets = snapshot.allAssets
+                val versionStacksByGroupId = buildVersionStacksByGroupId(allAssets)
+                val foldedAssets = foldVersionStackedAssets(
+                    rawAssets = snapshot.assets,
+                    allAssets = allAssets,
+                    scope = foldScopeKey(snapshotScope)
+                )
+                val foldedInbox = foldVersionStackedAssets(
+                    rawAssets = snapshot.inboxAssets,
+                    allAssets = allAssets,
+                    scope = "inbox"
+                )
+
+                val idsToWarm = buildList(foldedAssets.size + foldedInbox.size + snapshot.boards.size * 4) {
+                    foldedAssets.forEach { add(it.id) }
+                    foldedInbox.forEach { add(it.id) }
+                    snapshot.boards.forEach { board -> addAll(board.previewAssetIDs) }
                 }
                 warmMediaPaths(idsToWarm)
 
@@ -2028,13 +2969,15 @@ class CharkleAppStore(
 
                 _state.update { current ->
                     current.copy(
-                        folders = folders,
-                        smartFolders = smartFolders,
-                        boards = boards,
-                        tagCounts = tags,
-                        assets = if (assetsGen == assetsGeneration.get()) assets else current.assets,
-                        inboxAssets = if (inboxGen == inboxGeneration.get()) inboxAssets else current.inboxAssets,
-                        inboxCount = if (inboxGen == inboxGeneration.get()) inboxAssets.size else current.inboxCount,
+                        folders = snapshot.folders,
+                        smartFolders = snapshot.smartFolders,
+                        boards = snapshot.boards,
+                        tagCounts = snapshot.tagCounts,
+                        allAssets = allAssets,
+                        versionStacksByGroupId = versionStacksByGroupId,
+                        assets = if (assetsGen == assetsGeneration.get()) foldedAssets else current.assets,
+                        inboxAssets = if (inboxGen == inboxGeneration.get()) foldedInbox else current.inboxAssets,
+                        inboxCount = if (inboxGen == inboxGeneration.get()) foldedInbox.size else current.inboxCount,
                         mediaCacheRevision = current.mediaCacheRevision + 1L,
                         isLoading = false
                     )
@@ -2061,7 +3004,12 @@ class CharkleAppStore(
         val gen = assetsGeneration.incrementAndGet()
         val snapshotScope = _state.value.scope
         val snapshotCriteria = _state.value.criteria
-        val fetched = fetchAssetsForScope(snapshotScope, snapshotCriteria)
+        val rawFetched = fetchAssetsForScope(snapshotScope, snapshotCriteria)
+        val fetched = foldVersionStackedAssets(
+            rawAssets = rawFetched,
+            allAssets = _state.value.allAssets,
+            scope = foldScopeKey(snapshotScope)
+        )
         if (gen != assetsGeneration.get()) return
         warmMediaPaths(fetched.map { it.id })
         if (gen != assetsGeneration.get()) return
@@ -2094,7 +3042,12 @@ class CharkleAppStore(
         inboxLoadJob = scope.launch {
             val gen = inboxGeneration.incrementAndGet()
             val inboxCriteria = FilterCriteriaDto(onlyInbox = true, includeSubfolders = false)
-            val fetched = runCatching { repository.fetchAssets(inboxCriteria) }.getOrDefault(emptyList())
+            val rawFetched = runCatching { repository.fetchAssets(inboxCriteria) }.getOrDefault(emptyList())
+            val fetched = foldVersionStackedAssets(
+                rawAssets = rawFetched,
+                allAssets = _state.value.allAssets,
+                scope = "inbox"
+            )
             if (gen != inboxGeneration.get()) return@launch
             warmMediaPaths(fetched.map { it.id })
             if (gen != inboxGeneration.get()) return@launch
@@ -2136,12 +3089,22 @@ class CharkleAppStore(
         }
     }
 
-    private fun resolveDisplayName(uri: Uri): String? {
+    private fun resolveUriMeta(uri: Uri): Pair<String?, Long?> {
         return runCatching {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
-            }
-        }.getOrNull()
+            val projection = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+            context.contentResolver.query(uri, projection, null, null, null)?.use { c ->
+                if (!c.moveToFirst()) return@use null to null
+                val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                val name = if (nameIdx >= 0 && !c.isNull(nameIdx)) c.getString(nameIdx) else null
+                val size = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) {
+                    c.getLong(sizeIdx).takeIf { it > 0L }
+                } else {
+                    null
+                }
+                name to size
+            } ?: (null to null)
+        }.getOrDefault(null to null)
     }
 
     private data class LibraryReloadSnapshot(
@@ -2149,6 +3112,7 @@ class CharkleAppStore(
         val smartFolders: List<SmartFolderDto>,
         val boards: List<MoodboardSummaryDto>,
         val tagCounts: List<TagCountDto>,
+        val allAssets: List<AssetDto>,
         val assets: List<AssetDto>,
         val inboxAssets: List<AssetDto>
     )

@@ -1,3 +1,5 @@
+@file:OptIn(ExperimentalLayoutApi::class)
+
 package com.charkle.android.ui.sidebar
 
 import androidx.compose.foundation.background
@@ -8,14 +10,18 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,11 +38,14 @@ import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -50,15 +59,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.charkle.android.core.FolderDto
 import com.charkle.android.core.SmartFolderDto
-import com.charkle.android.core.SmartFolderRuleDto
 import com.charkle.android.designsystem.CharkleDuotoneIcon
 import com.charkle.android.designsystem.CharklePaletteTokens
 import com.charkle.android.designsystem.FluentBrandMark
@@ -71,9 +77,13 @@ import com.charkle.android.designsystem.FluentFilterChip
 import com.charkle.android.designsystem.FluentHairlineDivider
 import com.charkle.android.designsystem.FluentIconButton
 import com.charkle.android.designsystem.FluentNavItemRow
-import com.charkle.android.designsystem.FluentRadii
 import com.charkle.android.designsystem.FluentTextField
+import com.charkle.android.designsystem.FluentWorkspaceSearchBar
 import com.charkle.android.designsystem.LocalCharkleFluentColors
+import com.charkle.android.designsystem.M3AdaptiveNavigationRail
+import com.charkle.android.designsystem.M3NavDestination
+import com.charkle.android.designsystem.M3Radii
+import com.charkle.android.designsystem.M3SegmentedCardGroup
 import com.charkle.android.designsystem.parseHexColor
 import com.charkle.android.store.CharkleAppStore
 import com.charkle.android.store.CharkleUiState
@@ -144,13 +154,597 @@ private fun containsQuery(nodes: List<FolderTreeNode>, query: String): Boolean {
 }
 
 /**
- * Windows 11 Fluent 2 NavigationView Sidebar (`SidebarView.tsx` 1:1 Android Port):
- * - Top 48dp brand header with Charkle mark, collapse toggle, and quick capture
- * - Primary scopes with 3dp x 16dp accent selection indicator and calm tabular Inbox counts
- * - Moodboards section, collapsible Smart Folders, collapsible hierarchical Folder Tree, Tags & Pinterest
- * - Supports collapsed 72dp icon rail mode on tablets/foldables
+ * Dedicated Native Android Material 3 Browse & Organization Screen (`PrimaryTab.Browse` — "目录"):
+ * Replaces the legacy left-edge hamburger drawer on phones so users never fight Android's edge-back gesture,
+ * placing Quick Scopes, Recent 2-Folder Bounce, Pinterest Spatial Explore, Folder Tree CRUD, Smart Folders,
+ * and Tags directly in a thumb-friendly scrollable hub.
  */
-@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun DirectoryBrowseScreen(
+    state: CharkleUiState,
+    store: CharkleAppStore,
+    onSelectScope: (LibraryScope) -> Unit,
+    onOpenPinterest: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val scheme = MaterialTheme.colorScheme
+    val c = LocalCharkleFluentColors.current
+
+    var quickFilter by remember { mutableStateOf("") }
+    var expandedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var createParentId by remember { mutableStateOf<String?>(null) }
+    var showCreateFolder by remember { mutableStateOf(false) }
+    var newFolderName by remember { mutableStateOf("") }
+    var editingFolder by remember { mutableStateOf<FolderDto?>(null) }
+    var deletingFolder by remember { mutableStateOf<FolderDto?>(null) }
+
+    val forest = remember(state.folders) { buildFolderForest(state.folders) }
+    val nodeById = remember(forest) {
+        val map = mutableMapOf<String, FolderTreeNode>()
+        fun index(nodes: List<FolderTreeNode>) {
+            for (n in nodes) {
+                map[n.folder.id.uppercase()] = n
+                index(n.children)
+            }
+        }
+        index(forest)
+        map
+    }
+    val query = quickFilter.trim()
+
+    LaunchedEffect(state.scope, state.folders) {
+        val activeFolderId = (state.scope as? LibraryScope.Folder)?.folderId ?: return@LaunchedEffect
+        val ancestors = findAncestorIds(state.folders, activeFolderId)
+        if (ancestors.isNotEmpty()) {
+            expandedIds = expandedIds + ancestors
+        }
+    }
+
+    val visibleFolderRows = remember(forest, expandedIds, query) {
+        val out = mutableListOf<FolderTreeNode>()
+        fun walk(nodes: List<FolderTreeNode>) {
+            for (n in nodes) {
+                val matchesSelf = query.isEmpty() || n.folder.name.contains(query, ignoreCase = true)
+                val hasMatchingDesc = query.isNotEmpty() && containsQuery(n.children, query)
+                if (matchesSelf || hasMatchingDesc) {
+                    out.add(n)
+                    if (n.children.isNotEmpty() && (query.isNotEmpty() || n.folder.id in expandedIds)) {
+                        walk(n.children)
+                    }
+                }
+            }
+        }
+        walk(forest)
+        out
+    }
+
+    val filteredSmartFolders = remember(state.smartFolders, query) {
+        val sorted = state.smartFolders.sortedWith(
+            compareBy<SmartFolderDto> { it.sortOrder }.thenBy { it.name.lowercase() }
+        )
+        if (query.isEmpty()) sorted
+        else sorted.filter { it.name.contains(query, ignoreCase = true) }
+    }
+
+    val filteredTags = remember(state.tagCounts, query) {
+        if (query.isEmpty()) state.tagCounts.take(28)
+        else state.tagCounts.filter { it.tag.contains(query, ignoreCase = true) }.take(28)
+    }
+
+    val recentFolders = remember(state.recentFolderIds, state.folders) {
+        state.recentFolderIds.mapNotNull { rid ->
+            state.folders.firstOrNull { it.id.equals(rid, ignoreCase = true) }
+        }
+    }
+
+    LazyColumn(
+        modifier = modifier
+            .fillMaxSize()
+            .background(scheme.background),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 112.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        // 1. Pill Filter Input
+        item(key = "filter_bar") {
+            FluentWorkspaceSearchBar(
+                query = quickFilter,
+                onQueryChange = { quickFilter = it },
+                placeholder = "筛选文件夹、智能目录或标签…",
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        // 2. Quick Scopes 2x2 Expressive Bento Grid
+        if (query.isEmpty()) {
+            item(key = "quick_scopes") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        ScopeBentoTile(
+                            label = "全部素材",
+                            subtitle = "浏览完整灵感库",
+                            duotoneName = "library",
+                            active = state.scope == LibraryScope.AllItems,
+                            onClick = { onSelectScope(LibraryScope.AllItems) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        ScopeBentoTile(
+                            label = "最近浏览",
+                            subtitle = "近期查看记录",
+                            duotoneName = "recent",
+                            active = state.scope == LibraryScope.Recent,
+                            onClick = { onSelectScope(LibraryScope.Recent) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        ScopeBentoTile(
+                            label = "未打标签",
+                            subtitle = "待补充分类标签",
+                            duotoneName = "untagged",
+                            active = state.scope == LibraryScope.Untagged,
+                            onClick = { onSelectScope(LibraryScope.Untagged) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        ScopeBentoTile(
+                            label = "回收站",
+                            subtitle = "恢复或彻底清理",
+                            duotoneName = "trash",
+                            active = state.scope == LibraryScope.Trash,
+                            onClick = { onSelectScope(LibraryScope.Trash) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            // 3. Recent 2-Folder Quick Bounce Card
+            if (recentFolders.isNotEmpty()) {
+                item(key = "recent_bounce") {
+                    Surface(
+                        shape = M3Radii.LargeShape,
+                        color = scheme.secondaryContainer.copy(alpha = 0.65f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SwapHoriz,
+                                contentDescription = null,
+                                tint = scheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "最近目录快切",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = scheme.onSecondaryContainer
+                                )
+                                Text(
+                                    text = recentFolders.joinToString(" / ") { it.name },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = scheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (recentFolders.size >= 2) {
+                                FilledTonalButton(
+                                    onClick = { store.toggleRecentTwoFolders() },
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                ) {
+                                    Text("来回切换", style = MaterialTheme.typography.labelMedium)
+                                }
+                            } else {
+                                FilledTonalButton(
+                                    onClick = { onSelectScope(LibraryScope.Folder(recentFolders.first().id)) },
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                ) {
+                                    Text("进入", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Pinterest Infinite 2D Spatial Explore Feature Card
+            item(key = "pinterest_card") {
+                Surface(
+                    onClick = onOpenPinterest,
+                    shape = M3Radii.LargeShape,
+                    color = if (c.isDark) scheme.surfaceContainer else scheme.surfaceContainerLowest,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(0.75.dp, scheme.outlineVariant, M3Radii.LargeShape)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(M3Radii.MediumShape)
+                                .background(scheme.primaryContainer)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Explore,
+                                contentDescription = null,
+                                tint = scheme.onPrimaryContainer,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Pinterest 无限空间探索",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = scheme.onSurface
+                            )
+                            Text(
+                                text = "全向 2D 画布漫游、托盘快选与按画板批量导入",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = scheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
+        // 5. Hierarchical Folder Tree (M3 Segmented Card Group)
+        item(key = "folders_section") {
+            if (visibleFolderRows.isEmpty()) {
+                M3SegmentedCardGroup(
+                    title = "文件夹",
+                    caption = "${state.folders.size}",
+                    action = {
+                        FluentButton(
+                            onClick = {
+                                createParentId = null
+                                newFolderName = ""
+                                showCreateFolder = true
+                            },
+                            variant = FluentButtonVariant.Subtle,
+                            size = FluentButtonSize.Xs
+                        ) {
+                            Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Text("新建文件夹", style = MaterialTheme.typography.labelMedium)
+                        }
+                    },
+                    items = listOf {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    if (query.isEmpty()) {
+                                        createParentId = null
+                                        newFolderName = ""
+                                        showCreateFolder = true
+                                    } else {
+                                        quickFilter = ""
+                                    }
+                                }
+                                .padding(horizontal = 16.dp, vertical = 16.dp)
+                        ) {
+                            Text(
+                                text = if (query.isEmpty()) "暂无文件夹，点此创建第一个灵感目录" else "没有匹配的文件夹，点此清空筛选",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = scheme.primary
+                            )
+                            Icon(Icons.Rounded.Add, contentDescription = null, tint = scheme.primary)
+                        }
+                    }
+                )
+            } else {
+                M3SegmentedCardGroup(
+                    title = "文件夹",
+                    caption = "${state.folders.size}",
+                    action = {
+                        FluentButton(
+                            onClick = {
+                                createParentId = null
+                                newFolderName = ""
+                                showCreateFolder = true
+                            },
+                            variant = FluentButtonVariant.Subtle,
+                            size = FluentButtonSize.Xs
+                        ) {
+                            Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Text("新建", style = MaterialTheme.typography.labelMedium)
+                        }
+                    },
+                    items = visibleFolderRows.map { node ->
+                        {
+                            val folder = node.folder
+                            val active = (state.scope as? LibraryScope.Folder)?.folderId
+                                .equals(folder.id, ignoreCase = true)
+                            val expanded = query.isNotEmpty() || folder.id in expandedIds
+                            val indentDp = (minOf(node.depth, 4) * 16).dp
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(
+                                        if (active) scheme.secondaryContainer.copy(alpha = 0.55f) else Color.Transparent
+                                    )
+                                    .clickable(role = Role.Button) {
+                                        onSelectScope(LibraryScope.Folder(folder.id))
+                                    }
+                                    .padding(start = 14.dp + indentDp, end = 8.dp, top = 11.dp, bottom = 11.dp)
+                            ) {
+                                if (node.children.isNotEmpty()) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(CircleShape)
+                                            .clickable(role = Role.Button) {
+                                                expandedIds = if (folder.id in expandedIds) {
+                                                    expandedIds - folder.id
+                                                } else {
+                                                    expandedIds + folder.id
+                                                }
+                                            }
+                                    ) {
+                                        Icon(
+                                            imageVector = if (expanded) {
+                                                Icons.Rounded.KeyboardArrowDown
+                                            } else {
+                                                Icons.AutoMirrored.Rounded.KeyboardArrowRight
+                                            },
+                                            contentDescription = if (expanded) "收起子文件夹" else "展开子文件夹",
+                                            tint = scheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                CharkleDuotoneIcon(
+                                    name = "folder",
+                                    contentDescription = null,
+                                    active = active,
+                                    customHex = folder.colorHex,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = folder.name,
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                                    ),
+                                    color = scheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (folder.assetCount > 0) {
+                                    Text(
+                                        text = folder.assetCount.toString(),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = scheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { editingFolder = folder },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.MoreHoriz,
+                                        contentDescription = "管理文件夹",
+                                        tint = scheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+        }
+
+        // 6. Smart Folders (M3 Segmented Card Group)
+        if (filteredSmartFolders.isNotEmpty()) {
+            item(key = "smart_folders_section") {
+                M3SegmentedCardGroup(
+                    title = "智能文件夹",
+                    caption = "${filteredSmartFolders.size}",
+                    items = filteredSmartFolders.map { sf ->
+                        {
+                            val active = (state.scope as? LibraryScope.SmartFolder)?.smartFolderId
+                                .equals(sf.id, ignoreCase = true)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(
+                                        if (active) scheme.secondaryContainer.copy(alpha = 0.55f) else Color.Transparent
+                                    )
+                                    .clickable { onSelectScope(LibraryScope.SmartFolder(sf.id)) }
+                                    .padding(horizontal = 16.dp, vertical = 13.dp)
+                            ) {
+                                CharkleDuotoneIcon(
+                                    name = "smart-folder",
+                                    contentDescription = null,
+                                    active = active,
+                                    customHex = sf.colorHex,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = sf.name,
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                                    ),
+                                    color = scheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = scheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                )
+            }
+        }
+
+        // 7. Popular Tags Cloud
+        if (filteredTags.isNotEmpty()) {
+            item(key = "tags_section") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "标签",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = scheme.primary
+                        )
+                        Text(
+                            text = "${state.tagCounts.size}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant
+                        )
+                    }
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        filteredTags.forEach { tc ->
+                            val tagActive = (state.scope as? LibraryScope.Tag)?.tag
+                                .equals(tc.tag, ignoreCase = true)
+                            FluentFilterChip(
+                                label = "#${tc.tag}  ${tc.count}",
+                                selected = tagActive,
+                                onClick = { onSelectScope(LibraryScope.Tag(tc.tag)) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    FolderManagementDialogs(
+        state = state,
+        store = store,
+        nodeById = nodeById,
+        showCreateFolder = showCreateFolder,
+        createParentId = createParentId,
+        newFolderName = newFolderName,
+        onNewFolderNameChange = { newFolderName = it },
+        onDismissCreate = {
+            showCreateFolder = false
+            newFolderName = ""
+        },
+        onCreatedChildUnder = { pid -> expandedIds = expandedIds + pid },
+        editingFolder = editingFolder,
+        onUpdateEditingFolder = { editingFolder = it },
+        onRequestSubfolder = { parentId ->
+            createParentId = parentId
+            newFolderName = ""
+            editingFolder = null
+            showCreateFolder = true
+        },
+        onRequestDelete = { target ->
+            editingFolder = null
+            deletingFolder = target
+        },
+        deletingFolder = deletingFolder,
+        onDismissDelete = { deletingFolder = null }
+    )
+}
+
+@Composable
+private fun ScopeBentoTile(
+    label: String,
+    subtitle: String,
+    duotoneName: String,
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val scheme = MaterialTheme.colorScheme
+    val c = LocalCharkleFluentColors.current
+    val bg = when {
+        active -> scheme.secondaryContainer
+        c.isDark -> scheme.surfaceContainer
+        else -> scheme.surfaceContainerLowest
+    }
+    Surface(
+        onClick = onClick,
+        shape = M3Radii.LargeShape,
+        color = bg,
+        modifier = modifier.border(
+            width = if (active) 1.dp else 0.75.dp,
+            color = if (active) scheme.primary.copy(alpha = 0.45f) else scheme.outlineVariant,
+            shape = M3Radii.LargeShape
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            CharkleDuotoneIcon(
+                name = duotoneName,
+                contentDescription = null,
+                active = active,
+                modifier = Modifier.size(22.dp)
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (active) scheme.onSecondaryContainer else scheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Material 3 Adaptive Sidebar for Expanded Tablets / Foldables (`>= 840dp`):
+ * Supports full `268dp` M3 Permanent Navigation Sidebar or `80dp` `M3AdaptiveNavigationRail` when collapsed.
+ */
 @Composable
 fun DirectoryDrawerContent(
     state: CharkleUiState,
@@ -161,22 +755,45 @@ fun DirectoryDrawerContent(
     onOpenPinterest: () -> Unit,
     onOpenCapture: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenSyncStatus: () -> Unit = {},
+    syncDotColor: Color = MaterialTheme.colorScheme.primary,
+    isSyncing: Boolean = false,
     modifier: Modifier = Modifier,
     isCollapsed: Boolean = false,
-    onToggleCollapse: (() -> Unit)? = null,
-    showCloseButton: Boolean = false,
-    onCloseDrawer: (() -> Unit)? = null
+    onToggleCollapse: (() -> Unit)? = null
 ) {
-    val c = LocalCharkleFluentColors.current
-
+    val scheme = MaterialTheme.colorScheme
     if (isCollapsed) {
-        CollapsedFluentRail(
-            state = state,
-            onSelectScope = onSelectScope,
-            onSelectTab = onSelectTab,
+        M3AdaptiveNavigationRail(
+            destinations = listOf(
+                M3NavDestination(PrimaryTab.Library.id, "素材库", "library"),
+                M3NavDestination(PrimaryTab.Browse.id, "目录", "folder"),
+                M3NavDestination(PrimaryTab.Inbox.id, "收件箱", "inbox", calmCount = state.inboxCount),
+                M3NavDestination(PrimaryTab.Moodboards.id, "情绪板", "moodboard")
+            ),
+            activeId = state.activeTab.id,
+            onSelect = { id ->
+                PrimaryTab.entries.firstOrNull { it.id == id }?.let(onSelectTab)
+            },
+            onClickCapture = onOpenCapture,
             onOpenPinterest = onOpenPinterest,
-            onOpenCapture = onOpenCapture,
-            onExpand = { onToggleCollapse?.invoke() },
+            onOpenSyncStatus = onOpenSyncStatus,
+            onOpenSettings = onOpenSettings,
+            syncDotColor = syncDotColor,
+            isSyncing = isSyncing,
+            headerAction = if (onToggleCollapse != null) {
+                {
+                    IconButton(onClick = onToggleCollapse) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.MenuOpen,
+                            contentDescription = "展开侧边导航栏",
+                            tint = scheme.onSurfaceVariant
+                        )
+                    }
+                }
+            } else {
+                null
+            },
             modifier = modifier
         )
         return
@@ -253,84 +870,67 @@ fun DirectoryDrawerContent(
     Column(
         modifier = modifier
             .fillMaxHeight()
-            .background(c.railSurface)
+            .background(scheme.surfaceContainerLow)
     ) {
-        // Windows 11 Brand Header (48dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(48.dp)
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            FluentBrandMark(size = 22.dp)
+            FluentBrandMark(size = 24.dp)
             Text(
                 text = "Charkle",
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = c.textPrimary,
+                color = scheme.onSurface,
                 maxLines = 1,
                 modifier = Modifier.weight(1f)
             )
             if (onToggleCollapse != null) {
                 FluentIconButton(
                     icon = Icons.AutoMirrored.Rounded.MenuOpen,
-                    contentDescription = "折叠侧边栏",
+                    contentDescription = "收起侧栏为导航轨",
                     onClick = onToggleCollapse,
-                    iconSize = 18.dp,
-                    buttonSize = 30.dp
-                )
-            }
-            FluentIconButton(
-                icon = Icons.Rounded.Add,
-                contentDescription = "快速采集",
-                onClick = onOpenCapture,
-                iconSize = 18.dp,
-                buttonSize = 30.dp
-            )
-            if (showCloseButton && onCloseDrawer != null) {
-                FluentIconButton(
-                    icon = Icons.Rounded.Close,
-                    contentDescription = "关闭目录",
-                    onClick = onCloseDrawer,
-                    iconSize = 18.dp,
-                    buttonSize = 30.dp
+                    buttonSize = 36.dp
                 )
             }
         }
+
+        // Primary Expressive Capture Button in Tablet Sidebar
+        FluentButton(
+            onClick = onOpenCapture,
+            variant = FluentButtonVariant.Accent,
+            size = FluentButtonSize.Md,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp)
+        ) {
+            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(20.dp))
+            Text("导入与采集素材", style = MaterialTheme.typography.labelLarge)
+        }
+
+        Spacer(Modifier.height(10.dp))
 
         Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+                .padding(horizontal = 10.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            // Optional inline folder quick-filter when folders or tags grow
-            if (state.folders.size >= 6 || state.tagCounts.size >= 10) {
-                FluentTextField(
-                    value = quickFilter,
-                    onValueChange = { quickFilter = it },
+            if (state.folders.size >= 5 || state.tagCounts.size >= 8) {
+                FluentWorkspaceSearchBar(
+                    query = quickFilter,
+                    onQueryChange = { quickFilter = it },
                     placeholder = "筛选目录或标签…",
-                    trailingContent = if (quickFilter.isNotEmpty()) {
-                        {
-                            FluentIconButton(
-                                icon = Icons.Rounded.Close,
-                                contentDescription = "清空筛选",
-                                onClick = { quickFilter = "" },
-                                iconSize = 14.dp,
-                                buttonSize = 22.dp
-                            )
-                        }
-                    } else {
-                        null
-                    },
-                    modifier = Modifier.padding(horizontal = 2.dp, vertical = 4.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
                 )
             }
 
-            // Primary Navigation Scopes (Calm neutral counts, zero loud accent pills on Inbox)
             val inLibrary = state.activeTab == PrimaryTab.Library
             FluentNavItemRow(
                 label = "全部素材",
@@ -346,16 +946,16 @@ fun DirectoryDrawerContent(
                 onClick = { onSelectTab(PrimaryTab.Inbox) }
             )
             FluentNavItemRow(
-                label = "未打标签",
-                active = inLibrary && state.scope == LibraryScope.Untagged,
-                duotoneIconName = "untagged",
-                onClick = { onSelectScope(LibraryScope.Untagged) }
-            )
-            FluentNavItemRow(
                 label = "最近浏览",
                 active = inLibrary && state.scope == LibraryScope.Recent,
                 duotoneIconName = "recent",
                 onClick = { onSelectScope(LibraryScope.Recent) }
+            )
+            FluentNavItemRow(
+                label = "未打标签",
+                active = inLibrary && state.scope == LibraryScope.Untagged,
+                duotoneIconName = "untagged",
+                onClick = { onSelectScope(LibraryScope.Untagged) }
             )
             FluentNavItemRow(
                 label = "回收站",
@@ -371,10 +971,9 @@ fun DirectoryDrawerContent(
             )
 
             Spacer(Modifier.height(6.dp))
-            FluentHairlineDivider(modifier = Modifier.padding(horizontal = 4.dp))
+            FluentHairlineDivider(modifier = Modifier.padding(horizontal = 8.dp))
             Spacer(Modifier.height(4.dp))
 
-            // Moodboards Section
             FluentDisclosureHeader(
                 title = "情绪板",
                 expanded = moodboardsExpanded,
@@ -383,10 +982,10 @@ fun DirectoryDrawerContent(
                 trailing = {
                     FluentIconButton(
                         icon = Icons.Rounded.Add,
-                        contentDescription = "查看或新建情绪板",
+                        contentDescription = "情绪板",
                         onClick = { onSelectTab(PrimaryTab.Moodboards) },
-                        iconSize = 15.dp,
-                        buttonSize = 24.dp
+                        iconSize = 16.dp,
+                        buttonSize = 28.dp
                     )
                 }
             )
@@ -405,15 +1004,13 @@ fun DirectoryDrawerContent(
                         duotoneIconName = "sparkle-board",
                         isPinnedOffline = board.pinnedOffline,
                         badgeText = if (board.itemCount > 0) board.itemCount.toString() else null,
-                        indentDp = 6.dp,
+                        indentDp = 8.dp,
                         onClick = { onOpenBoard(board.id) }
                     )
                 }
             }
 
-            // Smart Folders Section
             if (filteredSmartFolders.isNotEmpty()) {
-                Spacer(Modifier.height(4.dp))
                 FluentDisclosureHeader(
                     title = "智能文件夹",
                     expanded = smartFoldersExpanded,
@@ -435,8 +1032,6 @@ fun DirectoryDrawerContent(
                 }
             }
 
-            // Hierarchical Folders Tree Section
-            Spacer(Modifier.height(4.dp))
             FluentDisclosureHeader(
                 title = "文件夹",
                 expanded = foldersExpanded,
@@ -451,100 +1046,73 @@ fun DirectoryDrawerContent(
                             newFolderName = ""
                             showCreateFolder = true
                         },
-                        iconSize = 15.dp,
-                        buttonSize = 24.dp
+                        iconSize = 16.dp,
+                        buttonSize = 28.dp
                     )
                 }
             )
             if (foldersExpanded) {
-                if (visibleFolderRows.isEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(FluentRadii.ControlShape)
-                            .clickable {
-                                if (query.isEmpty()) {
-                                    createParentId = null
-                                    newFolderName = ""
-                                    showCreateFolder = true
-                                } else {
-                                    quickFilter = ""
+                visibleFolderRows.forEach { node ->
+                    val folder = node.folder
+                    val active = inLibrary && (state.scope as? LibraryScope.Folder)?.folderId
+                        .equals(folder.id, ignoreCase = true)
+                    val expanded = query.isNotEmpty() || folder.id in expandedIds
+                    val indentDp = (minOf(node.depth, 4) * 14).dp
+
+                    FluentNavItemRow(
+                        label = folder.name,
+                        active = active,
+                        duotoneIconName = "folder",
+                        customFolderHex = folder.colorHex,
+                        badgeText = if (folder.assetCount > 0) folder.assetCount.toString() else null,
+                        indentDp = indentDp,
+                        leadingExpander = if (node.children.isNotEmpty()) {
+                            {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .clickable(role = Role.Button) {
+                                            expandedIds = if (folder.id in expandedIds) {
+                                                expandedIds - folder.id
+                                            } else {
+                                                expandedIds + folder.id
+                                            }
+                                        }
+                                ) {
+                                    Icon(
+                                        imageVector = if (expanded) {
+                                            Icons.Rounded.KeyboardArrowDown
+                                        } else {
+                                            Icons.AutoMirrored.Rounded.KeyboardArrowRight
+                                        },
+                                        contentDescription = if (expanded) "收起" else "展开",
+                                        tint = scheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp)
+                                    )
                                 }
                             }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = if (query.isEmpty()) "点击新建文件夹" else "无匹配目录，点此清空筛选",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = c.accent
-                        )
-                    }
-                } else {
-                    visibleFolderRows.forEach { node ->
-                        val folder = node.folder
-                        val active = inLibrary && (state.scope as? LibraryScope.Folder)?.folderId
-                            .equals(folder.id, ignoreCase = true)
-                        val expanded = query.isNotEmpty() || folder.id in expandedIds
-                        val indentDp = (minOf(node.depth, 4) * 14).dp
-
-                        FluentNavItemRow(
-                            label = folder.name,
-                            active = active,
-                            duotoneIconName = "folder",
-                            customFolderHex = folder.colorHex,
-                            badgeText = if (folder.assetCount > 0) folder.assetCount.toString() else null,
-                            indentDp = indentDp,
-                            leadingExpander = if (node.children.isNotEmpty()) {
-                                {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .size(20.dp)
-                                            .clip(FluentRadii.ControlShape)
-                                            .clickable(role = Role.Button) {
-                                                expandedIds = if (folder.id in expandedIds) {
-                                                    expandedIds - folder.id
-                                                } else {
-                                                    expandedIds + folder.id
-                                                }
-                                            }
-                                    ) {
-                                        Icon(
-                                            imageVector = if (expanded) {
-                                                Icons.Rounded.KeyboardArrowDown
-                                            } else {
-                                                Icons.AutoMirrored.Rounded.KeyboardArrowRight
-                                            },
-                                            contentDescription = if (expanded) "收起子文件夹" else "展开子文件夹",
-                                            tint = c.textTertiary,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                    }
-                                }
-                            } else if (hasAnyParentFolder) {
-                                { Spacer(Modifier.width(20.dp)) }
-                            } else {
-                                null
-                            },
-                            trailingAction = {
-                                FluentIconButton(
-                                    icon = Icons.Rounded.MoreHoriz,
-                                    contentDescription = "管理文件夹",
-                                    onClick = { editingFolder = folder },
-                                    iconSize = 15.dp,
-                                    buttonSize = 24.dp
-                                )
-                            },
-                            onClick = { onSelectScope(LibraryScope.Folder(folder.id)) }
-                        )
-                    }
+                        } else if (hasAnyParentFolder) {
+                            { Spacer(Modifier.width(22.dp)) }
+                        } else {
+                            null
+                        },
+                        trailingAction = {
+                            FluentIconButton(
+                                icon = Icons.Rounded.MoreHoriz,
+                                contentDescription = "管理文件夹",
+                                onClick = { editingFolder = folder },
+                                iconSize = 16.dp,
+                                buttonSize = 28.dp
+                            )
+                        },
+                        onClick = { onSelectScope(LibraryScope.Folder(folder.id)) }
+                    )
                 }
             }
 
-            // Popular Tags Section (Zero middle-dot concatenation)
             if (filteredTags.isNotEmpty()) {
-                Spacer(Modifier.height(4.dp))
                 FluentDisclosureHeader(
                     title = "标签",
                     expanded = tagsExpanded,
@@ -572,36 +1140,85 @@ fun DirectoryDrawerContent(
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(16.dp))
         }
 
-        // Bottom Settings entry in Phone Drawer (keeps parity when sidebar is opened on phone)
-        if (showCloseButton) {
-            FluentHairlineDivider()
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(role = Role.Button, onClick = onOpenSettings)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Settings,
-                    contentDescription = null,
-                    tint = c.textSecondary,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = "设置与多后端同步",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = c.textPrimary
-                )
-            }
+        FluentHairlineDivider()
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .clickable(role = Role.Button, onClick = onOpenSettings)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Settings,
+                contentDescription = null,
+                tint = scheme.onSurfaceVariant,
+                modifier = Modifier.size(19.dp)
+            )
+            Text(
+                text = "设置与多后端同步",
+                style = MaterialTheme.typography.bodyMedium,
+                color = scheme.onSurface,
+                modifier = Modifier.weight(1f)
+            )
         }
     }
 
-    // Create Folder Dialog (WinUI 3 ContentDialog)
+    FolderManagementDialogs(
+        state = state,
+        store = store,
+        nodeById = nodeById,
+        showCreateFolder = showCreateFolder,
+        createParentId = createParentId,
+        newFolderName = newFolderName,
+        onNewFolderNameChange = { newFolderName = it },
+        onDismissCreate = {
+            showCreateFolder = false
+            newFolderName = ""
+        },
+        onCreatedChildUnder = { pid -> expandedIds = expandedIds + pid },
+        editingFolder = editingFolder,
+        onUpdateEditingFolder = { editingFolder = it },
+        onRequestSubfolder = { parentId ->
+            createParentId = parentId
+            newFolderName = ""
+            editingFolder = null
+            showCreateFolder = true
+        },
+        onRequestDelete = { target ->
+            editingFolder = null
+            deletingFolder = target
+        },
+        deletingFolder = deletingFolder,
+        onDismissDelete = { deletingFolder = null }
+    )
+}
+
+@Composable
+private fun FolderManagementDialogs(
+    state: CharkleUiState,
+    store: CharkleAppStore,
+    nodeById: Map<String, FolderTreeNode>,
+    showCreateFolder: Boolean,
+    createParentId: String?,
+    newFolderName: String,
+    onNewFolderNameChange: (String) -> Unit,
+    onDismissCreate: () -> Unit,
+    onCreatedChildUnder: (String) -> Unit,
+    editingFolder: FolderDto?,
+    onUpdateEditingFolder: (FolderDto?) -> Unit,
+    onRequestSubfolder: (String) -> Unit,
+    onRequestDelete: (FolderDto) -> Unit,
+    deletingFolder: FolderDto?,
+    onDismissDelete: () -> Unit
+) {
+    val c = LocalCharkleFluentColors.current
+    val scheme = MaterialTheme.colorScheme
+
     if (showCreateFolder) {
         val parentFolder = createParentId?.let { pid ->
             state.folders.firstOrNull { it.id.equals(pid, ignoreCase = true) }
@@ -610,29 +1227,21 @@ fun DirectoryDrawerContent(
         fun submitCreate() {
             val trimmed = newFolderName.trim()
             if (trimmed.isEmpty()) return
-            val pid = createParentId
-            store.createFolder(trimmed, parentId = pid)
-            if (pid != null) {
-                expandedIds = expandedIds + pid
+            store.createFolder(trimmed, parentId = createParentId)
+            if (createParentId != null) {
+                onCreatedChildUnder(createParentId)
             }
-            newFolderName = ""
-            showCreateFolder = false
+            onDismissCreate()
         }
 
         FluentDialogShell(
             title = if (parentFolder == null) "新建文件夹" else "新建子文件夹",
-            subtitle = parentFolder?.let { "位置：${it.name}" },
-            onDismissRequest = {
-                showCreateFolder = false
-                newFolderName = ""
-            },
+            subtitle = parentFolder?.let { "上级目录：${it.name}" },
+            onDismissRequest = onDismissCreate,
             dismissButton = {
                 FluentButton(
-                    onClick = {
-                        showCreateFolder = false
-                        newFolderName = ""
-                    },
-                    variant = FluentButtonVariant.Standard,
+                    onClick = onDismissCreate,
+                    variant = FluentButtonVariant.Subtle,
                     size = FluentButtonSize.Sm
                 ) { Text("取消", style = MaterialTheme.typography.labelLarge) }
             },
@@ -647,7 +1256,7 @@ fun DirectoryDrawerContent(
         ) {
             FluentTextField(
                 value = newFolderName,
-                onValueChange = { newFolderName = it },
+                onValueChange = onNewFolderNameChange,
                 placeholder = "例如：色彩参考、构图灵感",
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
@@ -656,7 +1265,6 @@ fun DirectoryDrawerContent(
         }
     }
 
-    // Manage Folder Dialog
     editingFolder?.let { target ->
         var renameDraft by remember(target.id) { mutableStateOf(target.name) }
         val trimmedRename = renameDraft.trim()
@@ -664,13 +1272,13 @@ fun DirectoryDrawerContent(
 
         FluentDialogShell(
             title = "管理文件夹",
-            onDismissRequest = { editingFolder = null },
+            onDismissRequest = { onUpdateEditingFolder(null) },
             dismissButton = {
                 FluentButton(
-                    onClick = { editingFolder = null },
-                    variant = FluentButtonVariant.Standard,
+                    onClick = { onUpdateEditingFolder(null) },
+                    variant = FluentButtonVariant.Subtle,
                     size = FluentButtonSize.Sm
-                ) { Text("关闭", style = MaterialTheme.typography.labelLarge) }
+                ) { Text("取消", style = MaterialTheme.typography.labelLarge) }
             },
             confirmButton = {
                 FluentButton(
@@ -678,7 +1286,7 @@ fun DirectoryDrawerContent(
                         if (trimmedRename.isNotEmpty() && trimmedRename != target.name) {
                             store.renameFolder(target.id, trimmedRename)
                         }
-                        editingFolder = null
+                        onUpdateEditingFolder(null)
                     },
                     enabled = canSave,
                     variant = FluentButtonVariant.Accent,
@@ -695,7 +1303,7 @@ fun DirectoryDrawerContent(
                 singleLine = true
             )
 
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -704,20 +1312,20 @@ fun DirectoryDrawerContent(
                     Text(
                         text = "文件夹色标",
                         style = MaterialTheme.typography.labelMedium,
-                        color = c.textSecondary
+                        color = scheme.onSurfaceVariant
                     )
                     if (target.colorHex != null) {
                         Text(
                             text = "恢复默认",
                             style = MaterialTheme.typography.labelMedium,
-                            color = c.accent,
+                            color = scheme.primary,
                             modifier = Modifier
-                                .clip(FluentRadii.ControlShape)
+                                .clip(CircleShape)
                                 .clickable {
                                     store.updateFolderColor(target.id, null)
-                                    editingFolder = target.copy(colorHex = null)
+                                    onUpdateEditingFolder(target.copy(colorHex = null))
                                 }
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }
                 }
@@ -729,22 +1337,21 @@ fun DirectoryDrawerContent(
                         rowHexes.forEach { hex ->
                             val swatch = parseHexColor(hex) ?: c.accent
                             val isSelected = target.colorHex.equals(hex, ignoreCase = true)
-                            val swatchShape = RoundedCornerShape(6.dp)
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(swatchShape)
+                                    .size(38.dp)
+                                    .clip(CircleShape)
                                     .background(swatch)
                                     .border(
-                                        width = if (isSelected) 2.dp else 1.dp,
-                                        color = if (isSelected) c.textPrimary else c.strokeCard,
-                                        shape = swatchShape
+                                        width = if (isSelected) 2.5.dp else 1.dp,
+                                        color = if (isSelected) scheme.onSurface else scheme.outlineVariant,
+                                        shape = CircleShape
                                     )
                                     .clickable {
                                         val nextHex = if (isSelected) null else hex
                                         store.updateFolderColor(target.id, nextHex)
-                                        editingFolder = target.copy(colorHex = nextHex)
+                                        onUpdateEditingFolder(target.copy(colorHex = nextHex))
                                     }
                             ) {
                                 if (isSelected) {
@@ -752,7 +1359,7 @@ fun DirectoryDrawerContent(
                                         imageVector = Icons.Rounded.Check,
                                         contentDescription = "已选色标",
                                         tint = if (swatch.luminance() > 0.55f) Color(0xFF18191C) else Color.White,
-                                        modifier = Modifier.size(16.dp)
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
                             }
@@ -763,12 +1370,7 @@ fun DirectoryDrawerContent(
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 FluentButton(
-                    onClick = {
-                        createParentId = target.id
-                        newFolderName = ""
-                        editingFolder = null
-                        showCreateFolder = true
-                    },
+                    onClick = { onRequestSubfolder(target.id) },
                     variant = FluentButtonVariant.Standard,
                     size = FluentButtonSize.Sm,
                     modifier = Modifier.fillMaxWidth()
@@ -777,10 +1379,7 @@ fun DirectoryDrawerContent(
                     Text("新建子文件夹", style = MaterialTheme.typography.labelLarge)
                 }
                 FluentButton(
-                    onClick = {
-                        editingFolder = null
-                        deletingFolder = target
-                    },
+                    onClick = { onRequestDelete(target) },
                     variant = FluentButtonVariant.Danger,
                     size = FluentButtonSize.Sm,
                     modifier = Modifier.fillMaxWidth()
@@ -792,7 +1391,6 @@ fun DirectoryDrawerContent(
         }
     }
 
-    // Delete Folder Confirmation Dialog
     deletingFolder?.let { target ->
         val descendantCount = nodeById[target.id.uppercase()]?.let { countDescendants(it) } ?: 0
         val detailMessage = buildString {
@@ -808,11 +1406,11 @@ fun DirectoryDrawerContent(
         FluentDialogShell(
             title = "删除文件夹",
             subtitle = detailMessage,
-            onDismissRequest = { deletingFolder = null },
+            onDismissRequest = onDismissDelete,
             dismissButton = {
                 FluentButton(
-                    onClick = { deletingFolder = null },
-                    variant = FluentButtonVariant.Standard,
+                    onClick = onDismissDelete,
+                    variant = FluentButtonVariant.Subtle,
                     size = FluentButtonSize.Sm
                 ) { Text("取消", style = MaterialTheme.typography.labelLarge) }
             }
@@ -820,7 +1418,7 @@ fun DirectoryDrawerContent(
             FluentButton(
                 onClick = {
                     store.deleteFolder(target.id, trashContents = false)
-                    deletingFolder = null
+                    onDismissDelete()
                 },
                 variant = FluentButtonVariant.Standard,
                 size = FluentButtonSize.Sm,
@@ -831,7 +1429,7 @@ fun DirectoryDrawerContent(
             FluentButton(
                 onClick = {
                     store.deleteFolder(target.id, trashContents = true)
-                    deletingFolder = null
+                    onDismissDelete()
                 },
                 variant = FluentButtonVariant.Danger,
                 size = FluentButtonSize.Sm,
@@ -842,170 +1440,4 @@ fun DirectoryDrawerContent(
             }
         }
     }
-}
-
-/**
- * Windows 11 Collapsed 68dp Icon Rail (`SidebarView.tsx` collapsed mode):
- * Zero notification dot on Inbox (`DESIGN.md §7.7`), crisp 3dp x 16dp active accent indicator.
- */
-@Composable
-private fun CollapsedFluentRail(
-    state: CharkleUiState,
-    onSelectScope: (LibraryScope) -> Unit,
-    onSelectTab: (PrimaryTab) -> Unit,
-    onOpenPinterest: () -> Unit,
-    onOpenCapture: () -> Unit,
-    onExpand: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val c = LocalCharkleFluentColors.current
-    val inLibrary = state.activeTab == PrimaryTab.Library
-
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-        modifier = modifier
-            .width(68.dp)
-            .fillMaxHeight()
-            .background(c.railSurface)
-            .padding(vertical = 8.dp, horizontal = 8.dp)
-    ) {
-        FluentBrandMark(size = 22.dp)
-        Spacer(Modifier.height(4.dp))
-        FluentIconButton(
-            icon = Icons.Rounded.Menu,
-            contentDescription = "展开侧边栏",
-            onClick = onExpand,
-            buttonSize = 36.dp
-        )
-        FluentIconButton(
-            icon = Icons.Rounded.Add,
-            contentDescription = "快速采集",
-            onClick = onOpenCapture,
-            buttonSize = 36.dp
-        )
-        FluentHairlineDivider(modifier = Modifier.padding(vertical = 4.dp))
-
-        CollapsedRailItem(
-            duotoneName = "library",
-            contentDescription = "全部素材",
-            active = inLibrary && state.scope == LibraryScope.AllItems,
-            onClick = { onSelectScope(LibraryScope.AllItems) }
-        )
-        CollapsedRailItem(
-            duotoneName = "inbox",
-            contentDescription = if (state.inboxCount > 0) "收件箱（${state.inboxCount}）" else "收件箱",
-            active = state.activeTab == PrimaryTab.Inbox || (inLibrary && state.scope == LibraryScope.Inbox),
-            onClick = { onSelectTab(PrimaryTab.Inbox) }
-        )
-        CollapsedRailItem(
-            duotoneName = "untagged",
-            contentDescription = "未打标签",
-            active = inLibrary && state.scope == LibraryScope.Untagged,
-            onClick = { onSelectScope(LibraryScope.Untagged) }
-        )
-        CollapsedRailItem(
-            duotoneName = "recent",
-            contentDescription = "最近浏览",
-            active = inLibrary && state.scope == LibraryScope.Recent,
-            onClick = { onSelectScope(LibraryScope.Recent) }
-        )
-        CollapsedRailItem(
-            duotoneName = "trash",
-            contentDescription = "回收站",
-            active = inLibrary && state.scope == LibraryScope.Trash,
-            onClick = { onSelectScope(LibraryScope.Trash) }
-        )
-
-        FluentHairlineDivider(modifier = Modifier.padding(vertical = 4.dp))
-
-        CollapsedRailItem(
-            duotoneName = "moodboard",
-            contentDescription = "情绪板",
-            active = state.activeTab == PrimaryTab.Moodboards,
-            onClick = { onSelectTab(PrimaryTab.Moodboards) }
-        )
-        CollapsedRailItem(
-            vectorIcon = Icons.Rounded.Explore,
-            contentDescription = "Pinterest 空间",
-            active = state.showPinterestExplore,
-            onClick = onOpenPinterest
-        )
-
-        val topFolders = remember(state.folders) {
-            state.folders.filter { it.parentId == null }.take(5)
-        }
-        if (topFolders.isNotEmpty()) {
-            FluentHairlineDivider(modifier = Modifier.padding(vertical = 4.dp))
-            topFolders.forEach { folder ->
-                val active = inLibrary && (state.scope as? LibraryScope.Folder)?.folderId
-                    .equals(folder.id, ignoreCase = true)
-                CollapsedRailItem(
-                    duotoneName = "folder",
-                    customFolderHex = folder.colorHex,
-                    contentDescription = folder.name,
-                    active = active,
-                    onClick = { onSelectScope(LibraryScope.Folder(folder.id)) }
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun CollapsedRailItem(
-    contentDescription: String,
-    active: Boolean,
-    onClick: () -> Unit,
-    duotoneName: String? = null,
-    customFolderHex: String? = null,
-    vectorIcon: androidx.compose.ui.graphics.vector.ImageVector? = null
-) {
-    val c = LocalCharkleFluentColors.current
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .size(width = 48.dp, height = 38.dp)
-            .clip(FluentRadii.ControlShape)
-            .background(if (active) c.navSelected else Color.Transparent, FluentRadii.ControlShape)
-            .semantics { this.selected = active }
-            .clickable(role = Role.Tab, onClick = onClick)
-    ) {
-        if (active) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .size(width = 3.dp, height = 16.dp)
-                    .clip(CircleShape)
-                    .background(c.accent)
-            )
-        }
-        if (duotoneName != null) {
-            CharkleDuotoneIcon(
-                name = duotoneName,
-                contentDescription = contentDescription,
-                active = active,
-                customHex = customFolderHex,
-                modifier = Modifier.size(18.dp)
-            )
-        } else if (vectorIcon != null) {
-            Icon(
-                imageVector = vectorIcon,
-                contentDescription = contentDescription,
-                tint = if (active) c.accent else c.textSecondary,
-                modifier = Modifier.size(18.dp)
-            )
-        }
-    }
-}
-
-internal fun summarizeSmartFolderRule(rule: SmartFolderRuleDto): String? {
-    val parts = buildList {
-        if (rule.tags.isNotEmpty()) add("标签 ${rule.tags.take(2).joinToString("、") { "#$it" }}")
-        if (rule.minRating > 0) add("${rule.minRating}星及以上")
-        if (rule.colorHexes.isNotEmpty()) add("色彩 ${rule.colorHexes.first().uppercase()}")
-        if (rule.mediaKinds.isNotEmpty()) add("${rule.mediaKinds.size} 种类型")
-        if (rule.descriptionQuery.isNotBlank()) add("含「${rule.descriptionQuery}」")
-    }
-    return parts.takeIf { it.isNotEmpty() }?.joinToString(" / ")
 }

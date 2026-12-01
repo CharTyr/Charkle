@@ -1506,8 +1506,8 @@ fun MoodboardStudioScreen(
         }
         ModalBottomSheet(
             onDismissRequest = { showAssetPicker = false },
-            shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
-            containerColor = fc.railSurface,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
             scrimColor = fc.smokeScrim,
             dragHandle = { FluentSheetDragHandle() }
         ) {

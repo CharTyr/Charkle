@@ -13,10 +13,10 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -53,6 +53,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -60,14 +61,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
-import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
-import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.RotateRight
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ColorLens
+import androidx.compose.material.icons.rounded.Compare
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Flip
 import androidx.compose.material.icons.rounded.Info
@@ -78,10 +79,14 @@ import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SecondaryTabRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -89,6 +94,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -98,6 +104,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -117,6 +124,18 @@ import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import com.charkle.android.core.AssetDto
 import com.charkle.android.core.ScoredAssetDto
+import com.charkle.android.core.documentFormatLabel
+import com.charkle.android.core.formatCompactSpecText
+import com.charkle.android.core.formatVideoDurationText
+import com.charkle.android.core.hasAssetPixelDimensions
+import com.charkle.android.core.hasPlayableBoundVideo
+import com.charkle.android.core.isAlphaCapableMediaAsset
+import com.charkle.android.core.isSwatchAsset
+import com.charkle.android.core.isVideoBookmarkAsset
+import com.charkle.android.core.isVideoDetailAsset
+import com.charkle.android.core.resolveDetailPagerAssets
+import com.charkle.android.core.resolveMimeTypeForAsset
+import com.charkle.android.core.sortedVersionStack
 import com.charkle.android.designsystem.AmbientTintVariant
 import com.charkle.android.designsystem.CharkleDuotoneIcon
 import com.charkle.android.designsystem.FluentButton
@@ -128,25 +147,28 @@ import com.charkle.android.designsystem.FluentFilterChip
 import com.charkle.android.designsystem.FluentHairlineDivider
 import com.charkle.android.designsystem.FluentIconButton
 import com.charkle.android.designsystem.FluentMotion
-import com.charkle.android.designsystem.FluentRadii
 import com.charkle.android.designsystem.FluentSectionCard
-import com.charkle.android.designsystem.FluentSegmentOption
-import com.charkle.android.designsystem.FluentSegmentedControl
 import com.charkle.android.designsystem.FluentSheetDragHandle
 import com.charkle.android.designsystem.FluentSpinner
 import com.charkle.android.designsystem.FluentTextField
 import com.charkle.android.designsystem.LocalCharkleFluentColors
 import com.charkle.android.designsystem.LocalCharkleReduceMotion
-import com.charkle.android.designsystem.fluentCardBorder
+import com.charkle.android.designsystem.M3ConnectedAction
+import com.charkle.android.designsystem.M3ConnectedButtonGroup
+import com.charkle.android.designsystem.M3FloatingDockSurface
+import com.charkle.android.designsystem.M3Motion
+import com.charkle.android.designsystem.M3Radii
+import com.charkle.android.designsystem.M3SegmentedCardGroup
+import com.charkle.android.designsystem.m3BottomDockScrimBrush
 import com.charkle.android.designsystem.fluentCheckerboardBackground
-import com.charkle.android.designsystem.fluentFlyoutBorder
 import com.charkle.android.designsystem.parseHexColor
 import com.charkle.android.designsystem.rememberAssetPreviewFile
 import com.charkle.android.designsystem.rememberAssetThumbnailFile
-import com.charkle.android.designsystem.rememberFluentAmbientTintBrush
+import com.charkle.android.designsystem.rememberM3AmbientTintBrush
 import com.charkle.android.store.AppToastTone
 import com.charkle.android.store.CharkleAppStore
 import com.charkle.android.store.CharkleUiState
+import com.charkle.android.ui.detail.player.LocalFullscreenVideoHost
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -155,25 +177,15 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private fun isDetailAlphaImage(asset: AssetDto): Boolean {
-    val lower = asset.fileName.lowercase(Locale.ROOT)
-    val mime = asset.mimeType.lowercase(Locale.ROOT)
-    return lower.endsWith(".png") ||
-        lower.endsWith(".webp") ||
-        lower.endsWith(".svg") ||
-        lower.endsWith(".gif") ||
-        mime == "image/png" ||
-        mime == "image/webp" ||
-        mime == "image/svg+xml" ||
-        mime == "image/gif"
-}
+private fun isDetailAlphaImage(asset: AssetDto): Boolean = isAlphaCapableMediaAsset(asset)
 
 /**
- * Windows 11 Fluent 2 Full-Screen Quick Look Overlay (`QuickLookOverlay.tsx` 1:1 Android Port):
- * - High-purity neutral studio backdrop + subtle radial ambient glow (10% Light / 14% Dark),
- *   with instant 1-tap Color-Proofing override (`#0A0B0D` Dark / `#F6F6F5` Light).
- * - Slim Acrylic top header + synchronized bottom Filmstrip + Acrylic HUD action strip.
- * - Full-resolution media stage (Zoomable image with alpha checkerboard, Media3 Video, Audio, PDF, Editorial).
+ * Native Android Material 3 Immersive Asset Viewer & Two-Stage Inspector:
+ * - Routes documents into unified `DocumentVersionStudioStage` (Read / Diff / Scheme B 2-Way Merge)
+ * - Routes `.swatch`, `model3D`, `audio`, `video`, `webBookmark`, and visual version compare (`并排` / `卷帘`)
+ * - Single-finger vertical drag-down-to-dismiss gesture (at `1x` zoom) with live backdrop fade & scale
+ * - Predictive Back (`BackHandler` closes Inspector / Visual Compare first, then dismisses viewer)
+ * - Two-stage (`PartiallyExpanded` / `Expanded`) `28dp` `ModalBottomSheet` Inspector (`素材信息` + `历史版本` & `相似素材`)
  */
 @Composable
 fun AssetDetailScreen(
@@ -185,48 +197,130 @@ fun AssetDetailScreen(
     onFilterByColor: (String) -> Unit,
     inspectorTab: Int = 0,
     onSelectInspectorTab: ((Int) -> Unit)? = null,
-    onOpenExternalAsset: ((AssetDto) -> Unit)? = null
+    onOpenExternalAsset: ((AssetDto) -> Unit)? = null,
+    initialDocumentMode: String = "read",
+    initialCompareBaseId: String? = null,
+    initialCompareTargetId: String? = null
 ) {
-    BackHandler(onBack = onDismiss)
     val c = LocalCharkleFluentColors.current
+    val scheme = MaterialTheme.colorScheme
     val context = LocalContext.current
     val density = LocalDensity.current
     val reduceMotion = LocalCharkleReduceMotion.current
 
-    LaunchedEffect(assets.isEmpty()) {
-        if (assets.isEmpty()) onDismiss()
+    var showInspectorSheet by remember { mutableStateOf(false) }
+    var showFolderSheet by remember { mutableStateOf(false) }
+    var requestedDocMode by remember(initialAssetId, initialDocumentMode) { mutableStateOf(initialDocumentMode) }
+    var requestedComparePair by remember(initialAssetId, initialCompareBaseId, initialCompareTargetId) {
+        mutableStateOf(
+            if (initialCompareBaseId != null && initialCompareTargetId != null) {
+                initialCompareBaseId to initialCompareTargetId
+            } else {
+                null
+            }
+        )
     }
-    if (assets.isEmpty()) return
+    var visualComparePair by remember(initialAssetId) { mutableStateOf<Pair<String, String>?>(null) }
 
-    val initialIndex = remember(initialAssetId) {
-        assets.indexOfFirst { it.id == initialAssetId }.coerceAtLeast(0)
+    BackHandler(onBack = onDismiss)
+    BackHandler(enabled = visualComparePair != null) { visualComparePair = null }
+    BackHandler(enabled = showInspectorSheet) { showInspectorSheet = false }
+
+    // Scope detail navigation by media category:
+    // - Video playback stays isolated on the opened video (no horizontal swipe switching or filmstrip).
+    // - Non-video browsing (images, animated images, design files, etc.) skips video items so swiping
+    //   switches images cleanly without landing on a swipe-locked video page.
+    val resolvedBaseAssets = remember(assets, initialAssetId, state.allAssets) {
+        val fallback = if (assets.any { it.id.equals(initialAssetId, ignoreCase = true) }) {
+            null
+        } else {
+            store.getAssetById(initialAssetId)
+        }
+        resolveDetailPagerAssets(
+            assets = assets,
+            initialAssetId = initialAssetId,
+            fallbackInitialAsset = fallback
+        )
     }
-    val pagerState = rememberPagerState(initialPage = initialIndex) { assets.size }
+
+    LaunchedEffect(resolvedBaseAssets.isEmpty()) {
+        if (resolvedBaseAssets.isEmpty()) onDismiss()
+    }
+    if (resolvedBaseAssets.isEmpty()) return
+
+    val assetOverrides = remember { mutableStateMapOf<String, AssetDto>() }
+    val activeVersionIdBySlot = remember { mutableStateMapOf<String, String>() }
+    val allById = remember(state.allAssets) {
+        state.allAssets.associateBy { it.id.uppercase(Locale.ROOT) }
+    }
+
+    val effectiveAssets = resolvedBaseAssets.map { slotAsset ->
+        val switchedId = activeVersionIdBySlot[slotAsset.id]
+        val resolved = if (switchedId != null) {
+            allById[switchedId.uppercase(Locale.ROOT)] ?: store.getAssetById(switchedId) ?: slotAsset
+        } else {
+            allById[slotAsset.id.uppercase(Locale.ROOT)] ?: slotAsset
+        }
+        val local = assetOverrides[resolved.id]
+        if (local != null && local.updatedAt >= resolved.updatedAt) local else resolved
+    }
+
+    val initialIndex = remember(initialAssetId, resolvedBaseAssets) {
+        resolvedBaseAssets.indexOfFirst { it.id.equals(initialAssetId, ignoreCase = true) }.coerceAtLeast(0)
+    }
+    val pagerState = rememberPagerState(initialPage = initialIndex) { effectiveAssets.size }
     val filmstripState = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex)
     val coroutineScope = rememberCoroutineScope()
 
-    val safePage = pagerState.currentPage.coerceIn(0, assets.lastIndex)
-    val currentAsset = assets[safePage]
+    val safePage = pagerState.currentPage.coerceIn(0, effectiveAssets.lastIndex)
+    val currentSlotAsset = resolvedBaseAssets[safePage]
+    val currentAsset = effectiveAssets[safePage]
+    val currentIsVideo = isVideoDetailAsset(currentAsset)
+    val showFilmstrip = !currentIsVideo && effectiveAssets.size > 1
+    val showQuickChipStrip = !currentIsVideo
+    val currentSiblings = remember(currentAsset.id, state.allAssets) {
+        val raw = store.getVersionStackSiblings(currentAsset.id)
+        if (raw.isNotEmpty()) sortedVersionStack(raw) else listOf(currentAsset)
+    }
+
+    // Trigger visual compare immediately when launched with an explicit pair on a visual asset
+    LaunchedEffect(initialAssetId, initialCompareBaseId, initialCompareTargetId) {
+        if (initialCompareBaseId != null &&
+            initialCompareTargetId != null &&
+            currentAsset.mediaKind != "document" &&
+            currentSiblings.size > 1
+        ) {
+            visualComparePair = initialCompareBaseId to initialCompareTargetId
+        }
+    }
 
     var isChromeVisible by remember { mutableStateOf(true) }
     var colorProofing by remember { mutableStateOf(state.defaultColorProofing) }
-    var showInspectorSheet by remember { mutableStateOf(false) }
     var localInspectorTab by remember { mutableIntStateOf(inspectorTab) }
     val activeInspectorTab = if (onSelectInspectorTab != null) inspectorTab else localInspectorTab
     val setInspectorTab: (Int) -> Unit = { tab ->
         localInspectorTab = tab
         onSelectInspectorTab?.invoke(tab)
     }
-    var showFolderSheet by remember { mutableStateOf(false) }
     var rotationDeg by remember(currentAsset.id) { mutableFloatStateOf(0f) }
     var flipX by remember(currentAsset.id) { mutableStateOf(false) }
 
+    // Vertical drag-to-dismiss state (active when unzoomed)
+    var dismissDragY by remember(currentAsset.id) { mutableFloatStateOf(0f) }
+    val animatedDismissY by animateFloatAsState(
+        targetValue = dismissDragY,
+        animationSpec = M3Motion.defaultSpatial(reduceMotion),
+        label = "detailDismissY"
+    )
+    val dismissThresholdPx = with(density) { 115.dp.toPx() }
+    val backdropAlpha = (1f - (abs(animatedDismissY) / (dismissThresholdPx * 3.2f))).coerceIn(0.35f, 1f)
+
     val activeThumbHalfPx = with(density) { 24.dp.roundToPx() }
 
-    LaunchedEffect(currentAsset.id, safePage) {
+    LaunchedEffect(currentAsset.id, safePage, showFilmstrip) {
         store.markOpened(currentAsset.id)
         store.selectInspectedAsset(currentAsset.id)
-        if (assets.size > 1) {
+        if (showFilmstrip) {
             val viewportWidth = filmstripState.layoutInfo.viewportSize.width
             val centerOffset = if (viewportWidth > 0) -(viewportWidth / 2 - activeThumbHalfPx) else 0
             val dist = abs(filmstripState.firstVisibleItemIndex - safePage)
@@ -238,237 +332,512 @@ fun AssetDetailScreen(
         }
     }
 
-    val currentIsPdf = currentAsset.fileName.endsWith(".pdf", ignoreCase = true) ||
-        currentAsset.mimeType.equals("application/pdf", ignoreCase = true)
-    val currentIsRichEditorial = currentAsset.richMetadata?.githubRepo != null ||
-        currentAsset.richMetadata?.socialPost != null ||
-        currentAsset.richMetadata?.isMarkdown == true ||
-        (currentAsset.mediaKind == "webBookmark" && !currentAsset.sourceUrl.isNullOrBlank())
+    val currentIsDocumentStudio = currentAsset.mediaKind == "document" && !isSwatchAsset(currentAsset)
+    val currentIsSwatch = isSwatchAsset(currentAsset)
+    val currentIsModel3D = currentAsset.mediaKind == "model3D"
+    val currentIsVideoBookmark = isVideoBookmarkAsset(currentAsset)
+    val currentIsRichEditorial = !currentIsVideoBookmark && !currentIsDocumentStudio && (
+        currentAsset.richMetadata?.githubRepo != null ||
+            currentAsset.richMetadata?.socialPost != null ||
+            (currentAsset.mediaKind == "webBookmark" && !currentAsset.sourceUrl.isNullOrBlank())
+        )
     val currentSupportsImageTransform = currentAsset.mediaKind != "video" &&
         currentAsset.mediaKind != "audio" &&
-        !currentIsPdf &&
+        !currentIsDocumentStudio &&
+        !currentIsSwatch &&
+        !currentIsModel3D &&
+        !currentIsVideoBookmark &&
         !currentIsRichEditorial
 
     val stageGround = when {
         colorProofing && c.isDark -> Color(0xFF0A0B0D)
-        colorProofing && !c.isDark -> Color(0xFFF6F6F5)
-        else -> c.canvasSurface
+        colorProofing && !c.isDark -> Color(0xFFF5F5F6)
+        else -> scheme.background
     }
-    val ambientBrush = rememberFluentAmbientTintBrush(
+    val ambientBrush = rememberM3AmbientTintBrush(
         dominantHex = currentAsset.primarySwatchHex,
         isDark = c.isDark,
         variant = AmbientTintVariant.QuickLook,
         colorProofingEnabled = colorProofing
     )
 
-    val chromeEnter = fadeIn(FluentMotion.fastSpec(reduceMotion)) +
-        expandVertically(FluentMotion.fastSpec(reduceMotion))
-    val chromeExit = fadeOut(FluentMotion.exitSpec(reduceMotion)) +
-        shrinkVertically(FluentMotion.exitSpec(reduceMotion))
+    fun shareAsset(target: AssetDto) {
+        coroutineScope.launch {
+            val isOnlineOnlyBookmark = target.mediaKind == "webBookmark" && !hasPlayableBoundVideo(target)
+            if (isOnlineOnlyBookmark && !target.sourceUrl.isNullOrBlank()) {
+                val ok = shareTextLink(context = context, title = target.title, url = target.sourceUrl)
+                if (!ok) {
+                    store.showToast("无法分享该链接，请稍后重试", tone = AppToastTone.Error)
+                }
+                return@launch
+            }
+            val file = store.resolveOriginalFile(target.id)
+            if (file != null) {
+                val ok = shareLocalFile(
+                    context = context,
+                    file = file,
+                    mimeType = resolveMimeTypeForAsset(target),
+                    title = target.title
+                )
+                if (!ok) {
+                    store.showToast("无法分享该文件，请稍后重试", tone = AppToastTone.Error)
+                }
+            } else if (!target.sourceUrl.isNullOrBlank()) {
+                shareTextLink(context = context, title = target.title, url = target.sourceUrl)
+            } else {
+                store.showToast("原文件尚未缓存到本地", tone = AppToastTone.Warning)
+            }
+        }
+    }
+
+    // Full-screen Visual Version Compare overlay for multi-version images/design files
+    val activeVisualCompare = visualComparePair
+    if (activeVisualCompare != null && !currentIsDocumentStudio && currentSiblings.size > 1) {
+        VisualVersionCompareStage(
+            siblings = currentSiblings,
+            initialBaseId = activeVisualCompare.first,
+            initialTargetId = activeVisualCompare.second,
+            store = store,
+            onExitCompare = { visualComparePair = null }
+        )
+        return
+    }
+
+    val fullscreenHost = LocalFullscreenVideoHost.current
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(stageGround)
-            .background(ambientBrush)
+            .background(stageGround.copy(alpha = backdropAlpha))
+            .background(ambientBrush, alpha = backdropAlpha)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-        ) {
-            // 1. Slim Fluent Acrylic Top Header Bar
-            AnimatedVisibility(
-                visible = isChromeVisible,
-                enter = chromeEnter,
-                exit = chromeExit
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(c.acrylicHeaderSurface)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FluentIconButton(
-                            icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "返回画廊",
-                            variant = FluentButtonVariant.Standard,
-                            onClick = onDismiss,
-                            buttonSize = 34.dp
-                        )
+        // 1. Edge-to-Edge Multi-Format Media Stage
+        val canSwipePager = !currentIsDocumentStudio &&
+            !currentIsVideo &&
+            fullscreenHost?.isFullscreenActive != true &&
+            effectiveAssets.size > 1
+        HorizontalPager(
+            state = pagerState,
+            key = { page -> resolvedBaseAssets.getOrNull(page)?.id ?: page },
+            userScrollEnabled = canSwipePager,
+            modifier = Modifier.fillMaxSize()
+        ) { page ->
+            val slotAsset = resolvedBaseAssets.getOrNull(page) ?: return@HorizontalPager
+            val pageAsset = effectiveAssets.getOrNull(page) ?: slotAsset
+            val isActivePage = page == safePage
 
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = currentAsset.title,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = c.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "${currentAsset.displayTypeLabel}  ${currentAsset.pixelWidth} × ${currentAsset.pixelHeight}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = c.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+            val isDocStudio = pageAsset.mediaKind == "document" && !isSwatchAsset(pageAsset)
+            val isSwatch = isSwatchAsset(pageAsset)
+            val isModel3D = pageAsset.mediaKind == "model3D"
+            val isVideoBookmark = isVideoBookmarkAsset(pageAsset)
+            val isLocalVideo = pageAsset.mediaKind == "video"
+            val isRichEditorial = !isVideoBookmark && !isDocStudio && (
+                pageAsset.richMetadata?.githubRepo != null ||
+                    pageAsset.richMetadata?.socialPost != null ||
+                    (pageAsset.mediaKind == "webBookmark" && !pageAsset.sourceUrl.isNullOrBlank())
+                )
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            FluentIconButton(
-                                icon = if (currentAsset.rating > 0) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                                contentDescription = "标星",
-                                active = currentAsset.rating > 0,
-                                variant = FluentButtonVariant.Subtle,
-                                onClick = {
-                                    store.setAssetRating(
-                                        currentAsset.id,
-                                        if (currentAsset.rating > 0) 0 else 5
-                                    )
-                                },
-                                buttonSize = 34.dp
-                            )
-                            FluentIconButton(
-                                icon = Icons.Rounded.ColorLens,
-                                contentDescription = if (colorProofing) "开启微弱环境光" else "原色校对",
-                                active = colorProofing,
-                                variant = FluentButtonVariant.Subtle,
-                                onClick = { colorProofing = !colorProofing },
-                                buttonSize = 34.dp
-                            )
-                            FluentIconButton(
-                                icon = Icons.Rounded.Share,
-                                contentDescription = "分享原文件",
-                                variant = FluentButtonVariant.Subtle,
-                                onClick = {
-                                    coroutineScope.launch {
-                                        val file = store.resolveOriginalFile(currentAsset.id)
-                                        if (file != null) {
-                                            val ok = shareLocalFile(
-                                                context = context,
-                                                file = file,
-                                                mimeType = currentAsset.mimeType,
-                                                title = currentAsset.title
-                                            )
-                                            if (!ok) {
-                                                store.showToast("无法分享该文件，请稍后重试", tone = AppToastTone.Error)
-                                            }
-                                        } else {
-                                            store.showToast("原图尚未下载到本地", tone = AppToastTone.Warning)
-                                        }
-                                    }
-                                },
-                                buttonSize = 34.dp
-                            )
-                            FluentIconButton(
-                                icon = Icons.Rounded.Info,
-                                contentDescription = "打开检查器",
-                                active = showInspectorSheet,
-                                variant = FluentButtonVariant.Standard,
-                                onClick = { showInspectorSheet = true },
-                                buttonSize = 34.dp
-                            )
-                        }
-                    }
-                    FluentHairlineDivider()
+            if (isDocStudio) {
+                val pageSiblings = remember(pageAsset.id, state.allAssets) {
+                    val raw = store.getVersionStackSiblings(pageAsset.id)
+                    if (raw.isNotEmpty()) sortedVersionStack(raw) else listOf(pageAsset)
                 }
+                DocumentVersionStudioStage(
+                    asset = pageAsset,
+                    siblings = pageSiblings,
+                    store = store,
+                    initialMode = if (isActivePage) requestedDocMode else "read",
+                    initialBaseId = if (isActivePage) requestedComparePair?.first else null,
+                    initialTargetId = if (isActivePage) requestedComparePair?.second else null,
+                    onDismiss = onDismiss,
+                    onSelectVersion = { picked ->
+                        activeVersionIdBySlot[slotAsset.id] = picked.id
+                        requestedDocMode = "read"
+                        requestedComparePair = null
+                    },
+                    onOpenInspector = { showInspectorSheet = true },
+                    onShare = { shareAsset(it) }
+                )
+                return@HorizontalPager
             }
 
-            // 2. Unobstructed Multi-Format Media Stage
-            HorizontalPager(
-                state = pagerState,
-                key = { page -> assets.getOrNull(page)?.id ?: page },
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            ) { page ->
-                val pageAsset = assets.getOrNull(page) ?: return@HorizontalPager
-                val isActivePage = page == safePage
-                val file = rememberAssetPreviewFile(
+            val coverThumbFile = rememberAssetThumbnailFile(
+                store = store,
+                assetId = pageAsset.id,
+                updatedAt = pageAsset.updatedAt,
+                previewTier = true
+            )
+            val originalFile = if (!isVideoBookmark && !isRichEditorial && !isSwatch) {
+                rememberAssetPreviewFile(
                     store = store,
                     assetId = pageAsset.id,
                     updatedAt = pageAsset.updatedAt,
                     upgradeToOriginal = true
                 )
+            } else {
+                null
+            }
 
-                val isPdf = pageAsset.fileName.endsWith(".pdf", ignoreCase = true) ||
-                    pageAsset.mimeType.equals("application/pdf", ignoreCase = true)
-                val isRichEditorial = pageAsset.richMetadata?.githubRepo != null ||
-                    pageAsset.richMetadata?.socialPost != null ||
-                    pageAsset.richMetadata?.isMarkdown == true ||
-                    (pageAsset.mediaKind == "webBookmark" && !pageAsset.sourceUrl.isNullOrBlank())
+            when {
+                isSwatch -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(vertical = if (isChromeVisible) 72.dp else 16.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        SwatchDetailStage(
+                            asset = pageAsset,
+                            onFilterByColor = { hex ->
+                                onDismiss()
+                                onFilterByColor(hex)
+                            },
+                            onCopiedHex = { hex ->
+                                store.showToast("已复制色值 $hex", tone = AppToastTone.Success)
+                            }
+                        )
+                    }
+                }
+                isModel3D -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(
+                                top = if (isChromeVisible) 76.dp else 12.dp,
+                                bottom = if (isChromeVisible) (if (showFilmstrip) 186.dp else 132.dp) else 16.dp
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Model3DDetailStage(
+                            asset = pageAsset,
+                            file = originalFile
+                        )
+                    }
+                }
+                isVideoBookmark -> {
+                    VideoBookmarkDetailStage(
+                        asset = pageAsset,
+                        coverThumbFile = coverThumbFile,
+                        isActivePage = isActivePage,
+                        isChromeVisible = isChromeVisible,
+                        hasFilmstrip = showFilmstrip,
+                        autoRotateVideoFullscreen = state.autoRotateVideoFullscreen,
+                        preferredVideoQualityMode = state.preferredVideoQualityMode,
+                        onToggleAutoRotateVideoFullscreen = { store.setAutoRotateVideoFullscreen(it) },
+                        store = store,
+                        onOpenSourceUrl = { url -> openUrlInCustomTab(context, url) },
+                        onShareLocalVideo = { shareAsset(it) },
+                        onAssetUpdated = { updated -> assetOverrides[updated.id] = updated }
+                    )
+                }
+                isLocalVideo -> {
+                    LocalVideoDetailStage(
+                        asset = pageAsset,
+                        videoFile = originalFile,
+                        coverThumbFile = coverThumbFile,
+                        isActivePage = isActivePage,
+                        isChromeVisible = isChromeVisible,
+                        hasFilmstrip = showFilmstrip,
+                        autoRotateVideoFullscreen = state.autoRotateVideoFullscreen,
+                        onToggleAutoRotateVideoFullscreen = { store.setAutoRotateVideoFullscreen(it) },
+                        store = store,
+                        onAssetUpdated = { updated -> assetOverrides[updated.id] = updated }
+                    )
+                }
+                isRichEditorial -> {
+                    RichEditorialCardStage(
+                        asset = pageAsset,
+                        coverFile = coverThumbFile,
+                        onOpenSourceUrl = { url -> openUrlInCustomTab(context, url) },
+                        isChromeVisible = isChromeVisible,
+                        hasFilmstrip = showFilmstrip
+                    )
+                }
+                else -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(
+                                horizontal = if (isChromeVisible) 8.dp else 0.dp,
+                                vertical = if (isChromeVisible) 64.dp else 0.dp
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        when {
+                            pageAsset.mediaKind == "audio" && originalFile != null -> {
+                                AudioWavyPlayerStage(
+                                    asset = pageAsset,
+                                    file = originalFile,
+                                    isActivePage = isActivePage
+                                )
+                            }
+                            else -> {
+                                ZoomableArtworkStage(
+                                    asset = pageAsset,
+                                    file = originalFile,
+                                    isActivePage = isActivePage,
+                                    isChromeVisible = isChromeVisible,
+                                    rotationDeg = if (isActivePage) rotationDeg else 0f,
+                                    flipX = if (isActivePage) flipX else false,
+                                    verticalDismissOffsetY = if (isActivePage) animatedDismissY else 0f,
+                                    onVerticalDismissDrag = { dy ->
+                                        if (isActivePage) dismissDragY += dy
+                                    },
+                                    onVerticalDismissRelease = {
+                                        if (abs(dismissDragY) >= dismissThresholdPx) {
+                                            dismissDragY = 0f
+                                            onDismiss()
+                                        } else {
+                                            dismissDragY = 0f
+                                        }
+                                    },
+                                    onToggleChrome = { isChromeVisible = !isChromeVisible }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = if (isChromeVisible) 12.dp else 0.dp, vertical = 6.dp),
-                    contentAlignment = Alignment.Center
+        // 2. Floating M3 Top Pill Bar (Hidden for Document Studio which hosts its own unified header)
+        AnimatedVisibility(
+            visible = !currentIsDocumentStudio && isChromeVisible && abs(animatedDismissY) < 24f,
+            enter = slideInVertically(M3Motion.defaultSpatial(reduceMotion)) { -it } +
+                fadeIn(M3Motion.fastEffects(reduceMotion)),
+            exit = slideOutVertically(M3Motion.fastEffects(reduceMotion)) { -it } +
+                fadeOut(M3Motion.fastEffects(reduceMotion)),
+            modifier = Modifier.align(Alignment.TopCenter)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                M3FloatingDockSurface(
+                    shape = CircleShape,
+                    shadowElevation = 6.dp
                 ) {
-                    when {
-                        pageAsset.mediaKind == "video" && file != null -> {
-                            VideoPlayerStage(file = file, isActivePage = isActivePage)
-                        }
-                        pageAsset.mediaKind == "audio" && file != null -> {
-                            AudioWavyPlayerStage(
-                                asset = pageAsset,
-                                file = file,
-                                isActivePage = isActivePage
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(end = 14.dp)
+                    ) {
+                        IconButton(onClick = onDismiss) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "返回",
+                                tint = scheme.onSurface
                             )
                         }
-                        isPdf && file != null -> {
-                            PdfDocumentStage(file = file)
-                        }
-                        isRichEditorial -> {
-                            RichEditorialCardStage(
-                                asset = pageAsset,
-                                coverFile = file,
-                                onOpenSourceUrl = { url -> openUrlInCustomTab(context, url) }
+                        Column(
+                            modifier = Modifier.width(148.dp)
+                        ) {
+                            Text(
+                                text = currentAsset.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = scheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val topSubtitleMeta = formatVideoDurationText(
+                                currentAsset.richMetadata?.socialPost?.videoDurationSeconds ?: currentAsset.durationSeconds
+                            ) ?: if (currentAsset.pixelWidth > 0 && currentAsset.pixelHeight > 0) {
+                                "${currentAsset.pixelWidth}×${currentAsset.pixelHeight}"
+                            } else {
+                                currentAsset.displayTypeLabel
+                            }
+                            val topSubtitleText = if (effectiveAssets.size > 1) {
+                                "${safePage + 1} / ${effectiveAssets.size}  $topSubtitleMeta"
+                            } else if (topSubtitleMeta == currentAsset.displayTypeLabel) {
+                                topSubtitleMeta
+                            } else {
+                                "${currentAsset.displayTypeLabel}  $topSubtitleMeta"
+                            }
+                            Text(
+                                text = topSubtitleText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        else -> {
-                            ZoomableArtworkStage(
-                                asset = pageAsset,
-                                file = file,
-                                isActivePage = isActivePage,
-                                isChromeVisible = isChromeVisible,
-                                rotationDeg = if (isActivePage) rotationDeg else 0f,
-                                flipX = if (isActivePage) flipX else false,
-                                onToggleChrome = { isChromeVisible = !isChromeVisible }
+                    }
+                }
+
+                Spacer(Modifier.weight(1f))
+
+                // Right Floating M3 Quick Utility Pills
+                M3FloatingDockSurface(
+                    shape = CircleShape,
+                    shadowElevation = 6.dp
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                    ) {
+                        IconButton(
+                            onClick = { colorProofing = !colorProofing },
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ColorLens,
+                                contentDescription = if (colorProofing) "关闭原色校对" else "开启原色校对",
+                                tint = if (colorProofing) scheme.primary else scheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                store.setAssetRating(currentAsset.id, if (currentAsset.rating > 0) 0 else 5)
+                            },
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (currentAsset.rating > 0) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                contentDescription = "标星",
+                                tint = if (currentAsset.rating > 0) Color(0xFFE5A93B) else scheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { shareAsset(currentAsset) },
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Share,
+                                contentDescription = "系统分享",
+                                tint = scheme.onSurfaceVariant,
+                                modifier = Modifier.size(19.dp)
                             )
                         }
                     }
                 }
             }
+        }
 
-            // 3. Bottom Filmstrip + Fluent Acrylic HUD Bar
-            AnimatedVisibility(
-                visible = isChromeVisible,
-                enter = chromeEnter,
-                exit = chromeExit
+        // 3. Floating M3 Bottom Filmstrip & Connected Action Dock (Hidden for Document Studio)
+        val bottomDockScrim = m3BottomDockScrimBrush(stageGround)
+        AnimatedVisibility(
+            visible = !currentIsDocumentStudio && isChromeVisible && abs(animatedDismissY) < 24f,
+            enter = slideInVertically(M3Motion.defaultSpatial(reduceMotion)) { it } +
+                fadeIn(M3Motion.fastEffects(reduceMotion)),
+            exit = slideOutVertically(M3Motion.fastEffects(reduceMotion)) { it } +
+                fadeOut(M3Motion.fastEffects(reduceMotion)),
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(bottomDockScrim)
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .navigationBarsPadding()
+                        .padding(
+                            start = 14.dp,
+                            end = 14.dp,
+                            top = if (showQuickChipStrip || showFilmstrip) 16.dp else 18.dp,
+                            bottom = 10.dp
+                        ),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (assets.size > 1) {
+                    // Quick Swatch & Transform Chip Strip (hidden on video playback to keep lower cards unobstructed)
+                    if (showQuickChipStrip) {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            currentAsset.dominantColors.take(3).forEach { swatch ->
+                                val parsed = parseHexColor(swatch.hex) ?: return@forEach
+                                item(key = "swatch_${swatch.hex}") {
+                                    FluentFilterChip(
+                                        label = swatch.hex.uppercase(Locale.ROOT),
+                                        selected = false,
+                                        swatchColor = parsed,
+                                        onClick = {
+                                            onDismiss()
+                                            onFilterByColor(swatch.hex)
+                                        }
+                                    )
+                                }
+                            }
+                            if (currentSupportsImageTransform) {
+                                item(key = "rotate") {
+                                    FluentFilterChip(
+                                        label = "旋转",
+                                        selected = (rotationDeg.roundToInt() % 360) != 0,
+                                        leadingIcon = Icons.AutoMirrored.Rounded.RotateRight,
+                                        onClick = { rotationDeg += 90f }
+                                    )
+                                }
+                                item(key = "flip") {
+                                    FluentFilterChip(
+                                        label = "镜像",
+                                        selected = flipX,
+                                        leadingIcon = Icons.Rounded.Flip,
+                                        onClick = { flipX = !flipX }
+                                    )
+                                }
+                            }
+                            if (currentSiblings.size > 1 && currentAsset.mediaKind in setOf("image", "animatedImage", "designFile")) {
+                                item(key = "visual_compare") {
+                                    FluentFilterChip(
+                                        label = "对比版本 (${currentSiblings.size})",
+                                        selected = false,
+                                        leadingIcon = Icons.Rounded.Compare,
+                                        onClick = {
+                                            val pair = currentSiblings[currentSiblings.size - 2].id to currentSiblings.last().id
+                                            visualComparePair = pair
+                                        }
+                                    )
+                                }
+                            }
+                            if (currentAsset.mediaKind in setOf("designFile", "model3D", "audio")) {
+                                item(key = "open_external") {
+                                    FluentFilterChip(
+                                        label = "外部打开",
+                                        selected = false,
+                                        leadingIcon = Icons.AutoMirrored.Rounded.OpenInNew,
+                                        onClick = {
+                                            coroutineScope.launch {
+                                                val file = store.resolveOriginalFile(currentAsset.id)
+                                                if (file != null) {
+                                                    openFileInExternalApp(context, file, resolveMimeTypeForAsset(currentAsset))
+                                                } else {
+                                                    store.showToast("原文件尚未缓存到本地", tone = AppToastTone.Warning)
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                            item(key = "offline") {
+                                FluentFilterChip(
+                                    label = if (currentAsset.pinnedOffline) "已离线" else "离线保留",
+                                    selected = currentAsset.pinnedOffline,
+                                    leadingIcon = Icons.Rounded.PushPin,
+                                    onClick = { store.toggleOfflinePin(currentAsset) }
+                                )
+                            }
+                        }
+                    }
+
+                    // Synchronized Filmstrip Scrubber (images / non-video assets only)
+                    if (showFilmstrip) {
                         LazyRow(
                             state = filmstripState,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            contentPadding = PaddingValues(horizontal = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            contentPadding = PaddingValues(horizontal = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            itemsIndexed(assets, key = { _, a -> a.id }) { idx, item ->
-                                FilmstripThumbTile(
+                            itemsIndexed(effectiveAssets, key = { _, a -> a.id }) { idx, item ->
+                                M3FilmstripTile(
                                     asset = item,
                                     store = store,
                                     isCurrent = idx == safePage,
@@ -487,151 +856,78 @@ fun AssetDetailScreen(
                         }
                     }
 
-                    // Fluent Acrylic HUD Control Card (8dp radius, 1dp flyout border)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(FluentRadii.CardShape)
-                            .background(c.acrylicBarSurface, FluentRadii.CardShape)
-                            .fluentFlyoutBorder(FluentRadii.CardShape)
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    // M3 Expressive Layered Connected Bottom Action Dock (concentric 6dp shell padding)
+                    M3FloatingDockSurface(
+                        shape = CircleShape,
+                        shadowElevation = 12.dp
                     ) {
-                        LazyRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            currentAsset.dominantColors.take(2).forEach { swatch ->
-                                val parsed = parseHexColor(swatch.hex) ?: return@forEach
-                                item(key = "swatch_${swatch.hex}") {
-                                    FluentFilterChip(
-                                        label = swatch.hex.uppercase(Locale.ROOT),
-                                        selected = false,
-                                        swatchColor = parsed,
-                                        onClick = {
-                                            onDismiss()
-                                            onFilterByColor(swatch.hex)
-                                        }
+                        Box(modifier = Modifier.padding(6.dp)) {
+                            val bottomActions = buildList {
+                                if (!currentAsset.isTrashed) {
+                                    add(
+                                        M3ConnectedAction(
+                                            id = "move",
+                                            label = "移动到",
+                                            icon = Icons.AutoMirrored.Rounded.DriveFileMove,
+                                            contentDescription = "移动到文件夹",
+                                            onClick = { showFolderSheet = true }
+                                        )
                                     )
                                 }
-                            }
-                            if (currentSupportsImageTransform) {
-                                item(key = "act_rotate") {
-                                    FluentFilterChip(
-                                        label = "旋转",
-                                        selected = (rotationDeg.roundToInt() % 360) != 0,
-                                        leadingIcon = Icons.AutoMirrored.Rounded.RotateRight,
-                                        onClick = { rotationDeg += 90f }
+                                add(
+                                    M3ConnectedAction(
+                                        id = "inspector",
+                                        label = "详情与相似",
+                                        icon = Icons.Rounded.Info,
+                                        contentDescription = "打开详情与相似素材检查器",
+                                        active = true,
+                                        onClick = { showInspectorSheet = true }
                                     )
-                                }
-                                item(key = "act_flip") {
-                                    FluentFilterChip(
-                                        label = "镜像",
-                                        selected = flipX,
-                                        leadingIcon = Icons.Rounded.Flip,
-                                        onClick = { flipX = !flipX }
-                                    )
-                                }
-                            }
-                            if (!currentAsset.isTrashed) {
-                                item(key = "act_move") {
-                                    FluentFilterChip(
-                                        label = "移动到",
-                                        selected = false,
-                                        leadingIcon = Icons.AutoMirrored.Rounded.DriveFileMove,
-                                        onClick = { showFolderSheet = true }
-                                    )
-                                }
-                            }
-                            item(key = "act_pin") {
-                                FluentFilterChip(
-                                    label = if (currentAsset.pinnedOffline) "已离线置顶" else "离线保留",
-                                    selected = currentAsset.pinnedOffline,
-                                    leadingIcon = Icons.Rounded.PushPin,
-                                    onClick = { store.toggleOfflinePin(currentAsset) }
                                 )
-                            }
-                            item(key = "act_trash_or_restore") {
                                 if (currentAsset.isTrashed) {
-                                    FluentFilterChip(
-                                        label = "放回原处",
-                                        selected = false,
-                                        leadingIcon = Icons.Rounded.RestoreFromTrash,
-                                        onClick = {
-                                            store.restoreAssets(listOf(currentAsset.id))
-                                            if (assets.size <= 1) onDismiss()
-                                        }
+                                    add(
+                                        M3ConnectedAction(
+                                            id = "restore",
+                                            label = "恢复",
+                                            icon = Icons.Rounded.RestoreFromTrash,
+                                            contentDescription = "从回收站恢复",
+                                            onClick = {
+                                                store.restoreAssets(listOf(currentAsset.id))
+                                                if (effectiveAssets.size <= 1) onDismiss()
+                                            }
+                                        )
                                     )
                                 } else {
-                                    FluentFilterChip(
-                                        label = "移至回收站",
-                                        selected = false,
-                                        leadingIcon = Icons.Rounded.DeleteOutline,
-                                        onClick = {
-                                            store.trashAssets(listOf(currentAsset.id))
-                                            if (assets.size <= 1) onDismiss()
-                                        }
+                                    add(
+                                        M3ConnectedAction(
+                                            id = "trash",
+                                            label = "删除",
+                                            icon = Icons.Rounded.DeleteOutline,
+                                            contentDescription = "移至回收站",
+                                            destructive = true,
+                                            onClick = {
+                                                store.trashAssets(listOf(currentAsset.id))
+                                                if (effectiveAssets.size <= 1) onDismiss()
+                                            }
+                                        )
                                     )
                                 }
                             }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            FluentButton(
-                                onClick = {
-                                    if (safePage > 0) {
-                                        coroutineScope.launch { pagerState.animateScrollToPage(safePage - 1) }
-                                    }
-                                },
-                                enabled = safePage > 0,
-                                variant = FluentButtonVariant.Standard,
-                                size = FluentButtonSize.Sm
-                            ) {
-                                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, contentDescription = "上一张", modifier = Modifier.size(18.dp))
-                            }
-
-                            FluentButton(
-                                onClick = { showInspectorSheet = true },
-                                variant = FluentButtonVariant.Accent,
-                                size = FluentButtonSize.Sm,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(Icons.Rounded.Info, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Text(
-                                    text = "检查器  ${safePage + 1} / ${assets.size}",
-                                    style = MaterialTheme.typography.labelLarge
-                                )
-                            }
-
-                            FluentButton(
-                                onClick = {
-                                    if (safePage < assets.lastIndex) {
-                                        coroutineScope.launch { pagerState.animateScrollToPage(safePage + 1) }
-                                    }
-                                },
-                                enabled = safePage < assets.lastIndex,
-                                variant = FluentButtonVariant.Standard,
-                                size = FluentButtonSize.Sm
-                            ) {
-                                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = "下一张", modifier = Modifier.size(18.dp))
-                            }
+                            M3ConnectedButtonGroup(actions = bottomActions, itemHeight = 42.dp)
                         }
                     }
                 }
             }
         }
 
+        // Two-Stage (`PartiallyExpanded` / `Expanded`) `28dp` M3 ModalBottomSheet Inspector
         if (showInspectorSheet) {
+            val inspectorSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
             ModalBottomSheet(
+                sheetState = inspectorSheetState,
                 onDismissRequest = { showInspectorSheet = false },
-                shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
-                containerColor = c.inspectorSurface,
-                scrimColor = c.smokeScrim,
+                shape = M3Radii.SheetTopShape,
+                containerColor = if (c.isDark) scheme.surfaceContainerLow else scheme.surfaceContainerLowest,
                 dragHandle = { FluentSheetDragHandle() }
             ) {
                 AssetInspectorPanel(
@@ -645,14 +941,30 @@ fun AssetDetailScreen(
                         onFilterByColor(hex)
                     },
                     onSelectSimilar = { targetAsset ->
-                        val idx = assets.indexOfFirst { it.id == targetAsset.id }
+                        val idx = effectiveAssets.indexOfFirst { it.id == targetAsset.id }
                         showInspectorSheet = false
                         if (idx >= 0) {
                             coroutineScope.launch { pagerState.animateScrollToPage(idx) }
                         } else {
                             onOpenExternalAsset?.invoke(targetAsset)
                         }
-                    }
+                    },
+                    onSelectVersion = { picked ->
+                        activeVersionIdBySlot[currentSlotAsset.id] = picked.id
+                        requestedDocMode = "read"
+                        requestedComparePair = null
+                        showInspectorSheet = false
+                    },
+                    onCompareVersionPair = { baseId, targetId ->
+                        showInspectorSheet = false
+                        if (currentIsDocumentStudio) {
+                            requestedComparePair = baseId to targetId
+                            requestedDocMode = "diff"
+                        } else {
+                            visualComparePair = baseId to targetId
+                        }
+                    },
+                    onShareAsset = { shareAsset(it) }
                 )
             }
         }
@@ -660,9 +972,8 @@ fun AssetDetailScreen(
         if (showFolderSheet) {
             ModalBottomSheet(
                 onDismissRequest = { showFolderSheet = false },
-                shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
-                containerColor = c.railSurface,
-                scrimColor = c.smokeScrim,
+                shape = M3Radii.SheetTopShape,
+                containerColor = scheme.surfaceContainerLow,
                 dragHandle = { FluentSheetDragHandle() }
             ) {
                 Column(
@@ -674,7 +985,7 @@ fun AssetDetailScreen(
                         .padding(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text("移动到文件夹", style = MaterialTheme.typography.titleMedium, color = c.textPrimary)
+                    Text("移动到文件夹", style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
                     val rows = listOf<Triple<String?, String, String?>>(Triple(null, "收件箱", null)) +
                         state.folders.map { Triple(it.id, it.name, it.colorHex) }
                     FluentSectionCard {
@@ -685,25 +996,25 @@ fun AssetDetailScreen(
                                     currentAsset.folderId.equals(fid, ignoreCase = true))
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
                                         store.moveAssetsToFolder(listOf(currentAsset.id), fid, name)
                                         showFolderSheet = false
                                     }
-                                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                                    .padding(horizontal = 16.dp, vertical = 14.dp)
                             ) {
                                 CharkleDuotoneIcon(
                                     name = if (fid == null) "inbox" else "folder",
                                     contentDescription = null,
                                     customHex = colorHex,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(20.dp)
                                 )
                                 Text(
                                     text = name,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = c.textPrimary,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = scheme.onSurface,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
@@ -712,7 +1023,7 @@ fun AssetDetailScreen(
                                     Text(
                                         text = "当前",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = c.accent
+                                        color = scheme.primary
                                     )
                                 }
                             }
@@ -725,19 +1036,19 @@ fun AssetDetailScreen(
 }
 
 @Composable
-private fun FilmstripThumbTile(
+private fun M3FilmstripTile(
     asset: AssetDto,
     store: CharkleAppStore,
     isCurrent: Boolean,
     reduceMotion: Boolean,
     onClick: () -> Unit
 ) {
-    val c = LocalCharkleFluentColors.current
+    val scheme = MaterialTheme.colorScheme
     val context = LocalContext.current
     val widthDp by animateDpAsState(
-        targetValue = if (isCurrent) 48.dp else 32.dp,
-        animationSpec = FluentMotion.fastSpec(reduceMotion),
-        label = "fluentFilmstripWidth"
+        targetValue = if (isCurrent) 52.dp else 34.dp,
+        animationSpec = M3Motion.fastSpatial(reduceMotion),
+        label = "m3FilmstripWidth"
     )
     val thumb = rememberAssetThumbnailFile(
         store = store,
@@ -753,17 +1064,29 @@ private fun FilmstripThumbTile(
                 .build()
         }
     }
-    val shape = FluentRadii.ControlShape
+    val shape = M3Radii.ExtraSmallShape
+    val tileElevation by animateDpAsState(
+        targetValue = if (isCurrent) 5.dp else 1.dp,
+        animationSpec = M3Motion.fastEffects(reduceMotion),
+        label = "m3FilmstripElev"
+    )
 
     Box(
         modifier = Modifier
             .width(widthDp)
             .height(40.dp)
+            .shadow(
+                elevation = tileElevation,
+                shape = shape,
+                clip = false,
+                ambientColor = if (isCurrent) scheme.primary.copy(alpha = 0.25f) else Color.Black.copy(alpha = 0.14f),
+                spotColor = if (isCurrent) scheme.primary.copy(alpha = 0.35f) else Color.Black.copy(alpha = 0.18f)
+            )
             .clip(shape)
-            .background(c.subtleSurface)
+            .background(scheme.surfaceContainer)
             .border(
-                width = if (isCurrent) 2.dp else 1.dp,
-                color = if (isCurrent) c.accent else c.strokeCard,
+                width = if (isCurrent) 2.dp else 0.75.dp,
+                color = if (isCurrent) scheme.primary else scheme.outlineVariant,
                 shape = shape
             )
             .clickable(onClick = onClick)
@@ -787,6 +1110,9 @@ private fun ZoomableArtworkStage(
     isChromeVisible: Boolean,
     rotationDeg: Float,
     flipX: Boolean,
+    verticalDismissOffsetY: Float,
+    onVerticalDismissDrag: (Float) -> Unit,
+    onVerticalDismissRelease: () -> Unit,
     onToggleChrome: () -> Unit
 ) {
     val reduceMotion = LocalCharkleReduceMotion.current
@@ -871,6 +1197,8 @@ private fun ZoomableArtworkStage(
         val latestComputeMaxX by rememberUpdatedState(::computeMaxOffsetX)
         val latestComputeMaxY by rememberUpdatedState(::computeMaxOffsetY)
         val latestToggleChrome by rememberUpdatedState(onToggleChrome)
+        val latestDismissDrag by rememberUpdatedState(onVerticalDismissDrag)
+        val latestDismissRelease by rememberUpdatedState(onVerticalDismissRelease)
 
         fun animateTransformTo(targetScale: Float, targetX: Float, targetY: Float) {
             zoomAnimJob?.cancel()
@@ -910,6 +1238,8 @@ private fun ZoomableArtworkStage(
             label = "rotatedArtworkHeight"
         )
 
+        val dismissScale = (1f - (abs(verticalDismissOffsetY) / 1500f)).coerceIn(0.82f, 1f)
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -919,6 +1249,7 @@ private fun ZoomableArtworkStage(
                         zoomAnimJob?.cancel()
                         var pastTouchSlop = false
                         var multiTouchActive = false
+                        var verticalDismissActive = false
                         var panAccum = Offset.Zero
                         var zoomAccum = 1f
                         val touchSlop = viewConfiguration.touchSlop
@@ -931,7 +1262,10 @@ private fun ZoomableArtworkStage(
                                 val zoomChange = event.calculateZoom()
                                 val panChange = event.calculatePan()
 
-                                if (pressedCount >= 2) multiTouchActive = true
+                                if (pressedCount >= 2) {
+                                    multiTouchActive = true
+                                    verticalDismissActive = false
+                                }
 
                                 if (!pastTouchSlop) {
                                     zoomAccum *= zoomChange
@@ -942,18 +1276,27 @@ private fun ZoomableArtworkStage(
 
                                     if (zoomMotion > touchSlop || (pressedCount >= 2 && abs(1f - zoomAccum) > 0.02f)) {
                                         pastTouchSlop = true
-                                    } else if (panMotion > touchSlop && scale > 1.02f) {
-                                        val maxX = latestComputeMaxX(scale)
-                                        val horizontalDominant = abs(panAccum.x) > abs(panAccum.y)
-                                        val atLeftEdge = offsetX >= maxX - 2f && panAccum.x > 0f
-                                        val atRightEdge = offsetX <= -maxX + 2f && panAccum.x < 0f
-                                        if (!(horizontalDominant && (atLeftEdge || atRightEdge || maxX <= 1f))) {
+                                    } else if (panMotion > touchSlop) {
+                                        if (scale > 1.02f) {
+                                            val maxX = latestComputeMaxX(scale)
+                                            val horizontalDominant = abs(panAccum.x) > abs(panAccum.y)
+                                            val atLeftEdge = offsetX >= maxX - 2f && panAccum.x > 0f
+                                            val atRightEdge = offsetX <= -maxX + 2f && panAccum.x < 0f
+                                            if (!(horizontalDominant && (atLeftEdge || atRightEdge || maxX <= 1f))) {
+                                                pastTouchSlop = true
+                                            }
+                                        } else if (!multiTouchActive && abs(panAccum.y) > abs(panAccum.x) * 1.25f) {
+                                            // Single-finger vertical drag at 1x zoom -> Android Swipe-to-Dismiss
                                             pastTouchSlop = true
+                                            verticalDismissActive = true
                                         }
                                     }
                                 }
 
-                                if (pastTouchSlop && (multiTouchActive || scale > 1.02f)) {
+                                if (pastTouchSlop && verticalDismissActive && !multiTouchActive && scale <= 1.02f) {
+                                    latestDismissDrag(panChange.y)
+                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                } else if (pastTouchSlop && (multiTouchActive || scale > 1.02f)) {
                                     val oldScale = scale
                                     val newScale = (oldScale * zoomChange).coerceIn(1f, 8f)
                                     val newMaxX = latestComputeMaxX(newScale)
@@ -998,7 +1341,9 @@ private fun ZoomableArtworkStage(
                             }
                         } while (!canceled && event.changes.any { it.pressed })
 
-                        if (scale < 1.04f && (scale != 1f || offsetX != 0f || offsetY != 0f)) {
+                        if (verticalDismissActive) {
+                            latestDismissRelease()
+                        } else if (scale < 1.04f && (scale != 1f || offsetX != 0f || offsetY != 0f)) {
                             animateTransformTo(1f, 0f, 0f)
                         }
                     }
@@ -1025,13 +1370,13 @@ private fun ZoomableArtworkStage(
             contentAlignment = Alignment.Center
         ) {
             if (file != null) {
-                val frameShape = RoundedCornerShape(if (isChromeVisible) FluentRadii.Card else 0.dp)
+                val frameShape = RoundedCornerShape(if (isChromeVisible) 14.dp else 0.dp)
                 Box(
                     modifier = Modifier.graphicsLayer {
                         translationX = offsetX
-                        translationY = offsetY
-                        scaleX = scale * animFlipX
-                        scaleY = scale
+                        translationY = offsetY + verticalDismissOffsetY
+                        scaleX = scale * dismissScale * animFlipX
+                        scaleY = scale * dismissScale
                     }
                 ) {
                     AsyncImage(
@@ -1046,17 +1391,19 @@ private fun ZoomableArtworkStage(
                     )
                 }
             } else {
-                FluentSpinner(size = 28.dp)
+                FluentSpinner(size = 30.dp)
             }
         }
     }
 }
 
 /**
- * Windows Fluent 2 Hairline-Divided Inspector (`InspectorView.tsx` & `DESIGN.md §7.7` 1:1 Android Port):
- * - Zero card-inside-card nesting: unified `inspectorSurface` + subtle top ambient tint (6%/10%) + 1dp hairlines
- * - Click-to-copy tag text (isolated `x` remove hit target) + inline Tag Autocomplete tray
- * - Default-collapsed "详细信息" section (Basic Specs + gated Camera EXIF + AI Generation parameters)
+ * Material 3 Asset Inspector Panel (`AssetInspectorPanel`):
+ * - Shared seamlessly between Phone Two-Stage `ModalBottomSheet` and Tablet `320dp` Supporting Pane
+ * - Native M3 `SecondaryTabRow` (`信息` / `相似素材`)
+ * - Subtle top artwork ambient wash (`6%` Light / `10%` Dark per `DESIGN.md §2.3`)
+ * - Circular palette swatches, inline Title/Notes editor, Tap-to-Copy + isolated `x` Tag pills with autocomplete,
+ *   and collapsible Technical/EXIF/AI Prompt card
  */
 @Composable
 fun AssetInspectorPanel(
@@ -1066,9 +1413,13 @@ fun AssetInspectorPanel(
     store: CharkleAppStore,
     onFilterByColor: (String) -> Unit,
     onSelectSimilar: (AssetDto) -> Unit,
+    onSelectVersion: ((AssetDto) -> Unit)? = null,
+    onCompareVersionPair: ((baseId: String, targetId: String) -> Unit)? = null,
+    onShareAsset: ((AssetDto) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val c = LocalCharkleFluentColors.current
+    val scheme = MaterialTheme.colorScheme
     val context = LocalContext.current
     val uiState by store.state.collectAsState()
 
@@ -1141,7 +1492,7 @@ fun AssetInspectorPanel(
         newTagDraft = ""
     }
 
-    val topAmbient = rememberFluentAmbientTintBrush(
+    val topAmbient = rememberM3AmbientTintBrush(
         dominantHex = asset.primarySwatchHex,
         isDark = c.isDark,
         variant = AmbientTintVariant.Inspector,
@@ -1167,13 +1518,12 @@ fun AssetInspectorPanel(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .background(c.inspectorSurface)
+            .background(if (c.isDark) scheme.surfaceContainerLow else scheme.surfaceContainerLowest)
     ) {
-        // Subtle 140dp top ambient wash (6% Light / 10% Dark per DESIGN.md §2.3)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(140.dp)
+                .height(148.dp)
                 .background(topAmbient)
         )
 
@@ -1183,85 +1533,71 @@ fun AssetInspectorPanel(
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .imePadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
-                .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Inspector Header + 2-Tab Segmented Switcher
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            SecondaryTabRow(
+                selectedTabIndex = activeTab.coerceIn(0, 1),
+                containerColor = Color.Transparent
             ) {
-                Text(
-                    text = trimmedTitle.ifEmpty { asset.title },
-                    style = MaterialTheme.typography.titleMedium,
-                    color = c.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
+                Tab(
+                    selected = activeTab == 0,
+                    onClick = { onSelectTab(0) },
+                    text = { Text("素材信息", style = MaterialTheme.typography.labelLarge) }
                 )
-                FluentSegmentedControl(
-                    options = listOf(
-                        FluentSegmentOption("信息", Icons.Rounded.Info),
-                        FluentSegmentOption("相似", Icons.Rounded.AutoAwesome)
-                    ),
-                    selectedIndex = activeTab,
-                    onSelect = onSelectTab,
-                    height = 30.dp,
-                    modifier = Modifier.width(128.dp)
+                Tab(
+                    selected = activeTab == 1,
+                    onClick = { onSelectTab(1) },
+                    text = { Text("相似素材", style = MaterialTheme.typography.labelLarge) }
                 )
             }
 
-            FluentHairlineDivider()
-
             if (activeTab == 0) {
-                // 1. Extracted Dominant Palette (6dp rounded squares, tap to copy & filter)
+                // 1. Extracted Dominant Color Swatches (Circular M3 Swatches)
                 if (asset.dominantColors.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            text = "主色板",
+                            text = "主色板（点击复制并按色筛选）",
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = c.textSecondary
+                            color = scheme.onSurfaceVariant
                         )
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             items(asset.dominantColors, key = { it.hex }) { swatch ->
-                                val parsed = parseHexColor(swatch.hex) ?: c.accent
+                                val parsed = parseHexColor(swatch.hex) ?: scheme.primary
                                 val upperHex = swatch.hex.uppercase(Locale.ROOT)
-                                val swatchShape = RoundedCornerShape(6.dp)
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     modifier = Modifier
-                                        .clip(FluentRadii.ControlShape)
+                                        .clip(M3Radii.SmallShape)
                                         .clickable {
                                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                             cm?.setPrimaryClip(ClipData.newPlainText("Charkle Color", upperHex))
                                             store.showToast("已复制色值 $upperHex", tone = AppToastTone.Success)
                                             onFilterByColor(swatch.hex)
                                         }
-                                        .padding(2.dp)
+                                        .padding(4.dp)
                                 ) {
                                     Box(
                                         Modifier
-                                            .size(34.dp)
-                                            .clip(swatchShape)
+                                            .size(38.dp)
+                                            .clip(CircleShape)
                                             .background(parsed)
-                                            .border(1.dp, c.strokeCard, swatchShape)
+                                            .border(1.dp, scheme.outlineVariant, CircleShape)
                                     )
                                     Spacer(Modifier.height(4.dp))
                                     Text(
                                         text = upperHex,
                                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                        color = c.textTertiary
+                                        color = scheme.onSurfaceVariant
                                     )
                                 }
                             }
                         }
                     }
-                    FluentHairlineDivider()
                 }
 
-                // 2. Rating + Inline Title & Notes
+                // 2. Star Rating, Offline Pin + Editable Title & Notes
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1271,22 +1607,43 @@ fun AssetInspectorPanel(
                         Text(
                             text = "评分",
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = c.textSecondary
+                            color = scheme.onSurfaceVariant
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                             for (star in 1..5) {
-                                FluentIconButton(
-                                    icon = if (star <= asset.rating) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                                    contentDescription = "$star 星",
+                                IconButton(
                                     onClick = {
                                         store.setAssetRating(asset.id, if (asset.rating == star) 0 else star)
                                     },
-                                    active = star <= asset.rating,
-                                    iconSize = 18.dp,
-                                    buttonSize = 28.dp
-                                )
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (star <= asset.rating) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                        contentDescription = "$star 星",
+                                        tint = if (star <= asset.rating) Color(0xFFE5A93B) else scheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "离线保留",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = scheme.onSurfaceVariant
+                        )
+                        FluentFilterChip(
+                            label = if (asset.pinnedOffline) "已置顶离线" else "设为离线保留",
+                            selected = asset.pinnedOffline,
+                            leadingIcon = Icons.Rounded.PushPin,
+                            onClick = { store.toggleOfflinePin(asset) }
+                        )
                     }
 
                     FluentTextField(
@@ -1303,8 +1660,8 @@ fun AssetInspectorPanel(
                     FluentTextField(
                         value = notesDraft,
                         onValueChange = { notesDraft = it },
-                        label = "备注",
-                        placeholder = "添加创作思路或参考说明…",
+                        label = "创作备注",
+                        placeholder = "记录灵感亮点、构图或用色思路…",
                         singleLine = false,
                         maxLines = 4
                     )
@@ -1318,7 +1675,7 @@ fun AssetInspectorPanel(
                             Text(
                                 text = if (isTitleInvalid) "请输入有效标题" else "停顿或关闭后自动保存",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (isTitleInvalid) c.danger else c.textTertiary
+                                color = if (isTitleInvalid) scheme.error else scheme.onSurfaceVariant
                             )
                             FluentButton(
                                 onClick = { commitDraftIfNeeded() },
@@ -1327,7 +1684,7 @@ fun AssetInspectorPanel(
                                 size = FluentButtonSize.Xs
                             ) {
                                 Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(14.dp))
-                                Text("保存", style = MaterialTheme.typography.labelMedium)
+                                Text("立即保存", style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }
@@ -1335,7 +1692,7 @@ fun AssetInspectorPanel(
 
                 FluentHairlineDivider()
 
-                // 3. Tags (Click-to-Copy Tag Text + Isolated Remove + Inline Autocomplete Tray)
+                // 3. Tags (Pill Chips with Tap-to-Copy + Isolated Remove + Autocomplete)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1345,67 +1702,64 @@ fun AssetInspectorPanel(
                         Text(
                             text = "标签",
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = c.textSecondary
+                            color = scheme.onSurfaceVariant
                         )
                         if (asset.tags.size > 1) {
                             Text(
                                 text = "复制全部",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = c.accent,
+                                color = scheme.primary,
                                 modifier = Modifier
-                                    .clip(FluentRadii.ControlShape)
+                                    .clip(CircleShape)
                                     .clickable {
                                         val joined = asset.tags.joinToString(" ")
                                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                         cm?.setPrimaryClip(ClipData.newPlainText("Charkle Tags", joined))
                                         store.showToast("已复制 ${asset.tags.size} 个标签", tone = AppToastTone.Success)
                                     }
-                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
                             )
                         }
                     }
 
                     if (asset.tags.isNotEmpty()) {
                         FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             asset.tags.forEach { tag ->
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier
-                                        .clip(FluentRadii.ControlShape)
-                                        .background(c.accentSoft, FluentRadii.ControlShape)
-                                        .border(1.dp, c.accentRing, FluentRadii.ControlShape)
+                                Surface(
+                                    shape = CircleShape,
+                                    color = scheme.secondaryContainer
                                 ) {
-                                    // Isolated Click-to-Copy text target
-                                    Text(
-                                        text = "#$tag",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = c.accent,
-                                        modifier = Modifier
-                                            .clickable(role = Role.Button) {
-                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                cm?.setPrimaryClip(ClipData.newPlainText("Charkle Tag", tag))
-                                                store.showToast("已复制标签 $tag", tone = AppToastTone.Success)
-                                            }
-                                            .padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
-                                    )
-                                    // Isolated Remove hit target
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .clickable(role = Role.Button) {
-                                                store.updateAssetDetails(asset.id, removeTags = listOf(tag))
-                                            }
-                                            .padding(start = 2.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Close,
-                                            contentDescription = "移除标签 $tag",
-                                            tint = c.accent,
-                                            modifier = Modifier.size(13.dp)
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = "#$tag",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = scheme.onSecondaryContainer,
+                                            modifier = Modifier
+                                                .clickable(role = Role.Button) {
+                                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                    cm?.setPrimaryClip(ClipData.newPlainText("Charkle Tag", tag))
+                                                    store.showToast("已复制标签 $tag", tone = AppToastTone.Success)
+                                                }
+                                                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp)
                                         )
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .clickable(role = Role.Button) {
+                                                    store.updateAssetDetails(asset.id, removeTags = listOf(tag))
+                                                }
+                                                .padding(start = 2.dp, end = 10.dp, top = 6.dp, bottom = 6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "移除标签 $tag",
+                                                tint = scheme.onSecondaryContainer,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1435,12 +1789,12 @@ fun AssetInspectorPanel(
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         FluentTextField(
                             value = newTagDraft,
                             onValueChange = { newTagDraft = it },
-                            placeholder = "输入标签（回车添加）…",
+                            placeholder = "输入新标签（回车添加）…",
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                             keyboardActions = KeyboardActions(onDone = { addSingleTag(newTagDraft) }),
@@ -1452,48 +1806,57 @@ fun AssetInspectorPanel(
                             enabled = newTagDraft.trim().removePrefix("#").isNotEmpty(),
                             variant = FluentButtonVariant.Standard,
                             onClick = { addSingleTag(newTagDraft) },
-                            buttonSize = 36.dp
+                            buttonSize = 42.dp
                         )
                     }
 
-                    // Inline Tag Autocomplete Candidates Tray
                     if (autocompleteMatches.isNotEmpty()) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(FluentRadii.ControlShape)
-                                .background(c.elevatedSurface, FluentRadii.ControlShape)
-                                .fluentCardBorder(FluentRadii.ControlShape)
-                        ) {
-                            autocompleteMatches.forEachIndexed { idx, tc ->
-                                if (idx > 0) FluentHairlineDivider()
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { addSingleTag(tc.tag) }
-                                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = "#${tc.tag}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = c.textPrimary
-                                    )
-                                    Text(
-                                        text = tc.count.toString(),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = c.textTertiary
-                                    )
+                        M3SegmentedCardGroup(
+                            items = autocompleteMatches.map { tc ->
+                                {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { addSingleTag(tc.tag) }
+                                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "#${tc.tag}",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = scheme.onSurface
+                                        )
+                                        Text(
+                                            text = tc.count.toString(),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = scheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                             }
-                        }
+                        )
                     }
                 }
 
                 FluentHairlineDivider()
 
-                // 4. Default-Collapsed "详细信息" (`DESIGN.md §7.7` & Windows `inspectorCategories.ts`)
+                // 3.5 Version History & Stack Timeline (Windows Parity)
+                VersionHistorySection(
+                    asset = asset,
+                    store = store,
+                    onSelectVersion = { picked ->
+                        onSelectVersion?.invoke(picked) ?: onSelectSimilar(picked)
+                    },
+                    onComparePair = { baseId, targetId ->
+                        onCompareVersionPair?.invoke(baseId, targetId)
+                    },
+                    onShareVersion = onShareAsset
+                )
+
+                FluentHairlineDivider()
+
+                // 4. Default-Collapsed Technical, Document, EXIF & AI Generation Details
                 FluentDisclosureHeader(
                     title = "详细信息",
                     expanded = uiState.inspectorDetailsExpanded,
@@ -1501,49 +1864,102 @@ fun AssetInspectorPanel(
                 )
 
                 if (uiState.inspectorDetailsExpanded) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    Surface(
+                        shape = M3Radii.LargeShape,
+                        color = scheme.surfaceContainer,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        InspectorSpecRow("类型", asset.displayTypeLabel)
-                        InspectorSpecRow("尺寸", "${asset.pixelWidth} × ${asset.pixelHeight} px")
-                        if (asset.fileSizeBytes > 0) {
-                            InspectorSpecRow("大小", formatBytes(asset.fileSizeBytes))
-                        }
-                        asset.sourceDomain?.takeIf { it.isNotBlank() }?.let {
-                            InspectorSpecRow("来源", it)
-                        }
-
-                        // Camera EXIF gated strictly by meaningful camera metadata
-                        asset.richMetadata?.photoExif?.takeIf { it.hasMeaningfulCameraInfo }?.let { exif ->
-                            Spacer(Modifier.height(6.dp))
-                            FluentHairlineDivider()
-                            Spacer(Modifier.height(6.dp))
-                            listOfNotNull(exif.cameraMake, exif.cameraModel)
-                                .joinToString(" ")
-                                .takeIf { it.isNotBlank() }
-                                ?.let { InspectorSpecRow("相机", it) }
-                            exif.lensModel?.let { InspectorSpecRow("镜头", it) }
-                            exif.focalLengthMm?.let { InspectorSpecRow("焦距", "${it.toInt()} mm") }
-                            exif.apertureFNumber?.let { InspectorSpecRow("光圈", "f/$it") }
-                            exif.isoSpeed?.let { InspectorSpecRow("ISO", it.toString()) }
-                        }
-
-                        // AI Generation Parameters
-                        asset.richMetadata?.aiGeneration?.takeIf { it.hasContent }?.let { ai ->
-                            Spacer(Modifier.height(6.dp))
-                            FluentHairlineDivider()
-                            Spacer(Modifier.height(6.dp))
-                            ai.modelName?.let { InspectorSpecRow("模型", it) }
-                            ai.prompt?.let { prompt ->
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            M3InspectorSpecRow("类型", asset.displayTypeLabel)
+                            val fmtLabel = documentFormatLabel(asset)
+                            if (fmtLabel.isNotBlank() && (asset.mediaKind == "document" || asset.mediaKind == "designFile" || asset.mediaKind == "model3D")) {
+                                M3InspectorSpecRow("格式", fmtLabel)
+                            }
+                            asset.richMetadata?.document?.let { docMeta ->
+                                if (docMeta.pageCount > 0) M3InspectorSpecRow("页数", "${docMeta.pageCount} 页")
+                                if (docMeta.wordCount > 0) M3InspectorSpecRow("字数", "${docMeta.wordCount} 字")
+                                if (docMeta.sheetNames.isNotEmpty()) {
+                                    M3InspectorSpecRow("工作表", docMeta.sheetNames.joinToString("、"))
+                                }
+                                if (docMeta.hasNativeRevisions) {
+                                    M3InspectorSpecRow("原生修订", "含 Word 修订痕迹")
+                                }
+                            }
+                            if (hasAssetPixelDimensions(asset)) {
+                                M3InspectorSpecRow("尺寸", "${asset.pixelWidth} × ${asset.pixelHeight} px")
+                            }
+                            val durationLabel = formatVideoDurationText(
+                                asset.richMetadata?.socialPost?.videoDurationSeconds ?: asset.durationSeconds
+                            )
+                            if (durationLabel != null) {
+                                M3InspectorSpecRow("时长", durationLabel)
+                            }
+                            if (isVideoBookmarkAsset(asset)) {
+                                val storageMode = when {
+                                    hasPlayableBoundVideo(asset) && asset.pinnedOffline -> "已下载（常驻离线）"
+                                    hasPlayableBoundVideo(asset) -> "已下载（本地缓存）"
+                                    else -> "在线流式（未占空间）"
+                                }
+                                M3InspectorSpecRow("视频存储", storageMode)
+                            }
+                            val clipCount = asset.richMetadata?.videoClipAnnotations?.size ?: 0
+                            if (clipCount > 0) {
+                                M3InspectorSpecRow("片段标注", "$clipCount 段")
+                            }
+                            if (asset.fileSizeBytes > 0) {
+                                M3InspectorSpecRow("大小", formatBytes(asset.fileSizeBytes))
+                            }
+                            asset.sourceDomain?.takeIf { it.isNotBlank() }?.let {
+                                M3InspectorSpecRow("来源", it)
+                            }
+                            asset.richMetadata?.socialPost?.videoSummary?.trim()?.takeIf { it.isNotEmpty() }?.let { summary ->
+                                FluentHairlineDivider(modifier = Modifier.padding(vertical = 4.dp))
                                 Text(
-                                    text = prompt,
+                                    text = summary,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = c.textSecondary,
-                                    modifier = Modifier.padding(top = 4.dp)
+                                    color = scheme.onSurfaceVariant,
+                                    maxLines = 4,
+                                    overflow = TextOverflow.Ellipsis
                                 )
+                            }
+                            asset.sourceUrl?.takeIf { it.isNotBlank() }?.let { url ->
+                                Text(
+                                    text = "在浏览器打开来源链接",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = scheme.primary,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .clickable { openUrlInCustomTab(context, url) }
+                                        .padding(vertical = 4.dp)
+                                )
+                            }
+
+                            asset.richMetadata?.photoExif?.takeIf { it.hasMeaningfulCameraInfo }?.let { exif ->
+                                FluentHairlineDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                listOfNotNull(exif.cameraMake, exif.cameraModel)
+                                    .joinToString(" ")
+                                    .takeIf { it.isNotBlank() }
+                                    ?.let { M3InspectorSpecRow("相机", it) }
+                                exif.lensModel?.let { M3InspectorSpecRow("镜头", it) }
+                                exif.focalLengthMm?.let { M3InspectorSpecRow("焦距", "${it.toInt()} mm") }
+                                exif.apertureFNumber?.let { M3InspectorSpecRow("光圈", "f/$it") }
+                                exif.isoSpeed?.let { M3InspectorSpecRow("ISO", it.toString()) }
+                            }
+
+                            asset.richMetadata?.aiGeneration?.takeIf { it.hasContent }?.let { ai ->
+                                FluentHairlineDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                ai.modelName?.let { M3InspectorSpecRow("模型", it) }
+                                ai.prompt?.let { prompt ->
+                                    Text(
+                                        text = prompt,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = scheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(top = 4.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -1552,23 +1968,23 @@ fun AssetInspectorPanel(
                 // Similar Assets Tab
                 val items = similarItems
                 if (items == null) {
-                    Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
-                        FluentSpinner(size = 24.dp)
+                    Box(Modifier.fillMaxWidth().height(140.dp), contentAlignment = Alignment.Center) {
+                        FluentSpinner(size = 28.dp)
                     }
                 } else if (items.isEmpty()) {
                     Text(
                         text = "暂无足够的视觉相似结果。",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = c.textSecondary,
-                        modifier = Modifier.padding(vertical = 20.dp)
+                        color = scheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 24.dp)
                     )
                 } else {
                     LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(vertical = 4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(vertical = 6.dp)
                     ) {
                         items(items, key = { it.asset.id }) { scored ->
-                            SimilarAssetCard(
+                            M3SimilarAssetCard(
                                 scored = scored,
                                 store = store,
                                 onClick = { onSelectSimilar(scored.asset) }
@@ -1582,25 +1998,25 @@ fun AssetInspectorPanel(
 }
 
 @Composable
-private fun InspectorSpecRow(label: String, value: String) {
-    val c = LocalCharkleFluentColors.current
+private fun M3InspectorSpecRow(label: String, value: String) {
+    val scheme = MaterialTheme.colorScheme
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
+            .padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
-            color = c.textSecondary
+            color = scheme.onSurfaceVariant
         )
         Spacer(Modifier.width(12.dp))
         Text(
             text = value,
             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-            color = c.textPrimary,
+            color = scheme.onSurface,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
@@ -1608,12 +2024,12 @@ private fun InspectorSpecRow(label: String, value: String) {
 }
 
 @Composable
-private fun SimilarAssetCard(
+private fun M3SimilarAssetCard(
     scored: ScoredAssetDto,
     store: CharkleAppStore,
     onClick: () -> Unit
 ) {
-    val c = LocalCharkleFluentColors.current
+    val scheme = MaterialTheme.colorScheme
     val file = rememberAssetThumbnailFile(
         store = store,
         assetId = scored.asset.id,
@@ -1622,17 +2038,18 @@ private fun SimilarAssetCard(
     )
     Column(
         modifier = Modifier
-            .width(112.dp)
+            .width(118.dp)
+            .clip(M3Radii.MediumShape)
             .clickable(onClick = onClick),
-        verticalArrangement = Arrangement.spacedBy(5.dp)
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(124.dp)
-                .clip(FluentRadii.CardShape)
-                .background(c.subtleSurface)
-                .fluentCardBorder(FluentRadii.CardShape)
+                .height(132.dp)
+                .clip(M3Radii.MediumShape)
+                .background(scheme.surfaceContainer)
+                .border(0.5.dp, scheme.outlineVariant, M3Radii.MediumShape)
         ) {
             if (file != null) {
                 AsyncImage(
@@ -1646,7 +2063,8 @@ private fun SimilarAssetCard(
         Text(
             text = "${(scored.score * 100).toInt()}% 相似",
             style = MaterialTheme.typography.labelSmall,
-            color = c.textSecondary
+            color = scheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 4.dp)
         )
     }
 }
@@ -1665,7 +2083,20 @@ private fun shareLocalFile(context: Context, file: File, mimeType: String, title
     }.getOrDefault(false)
 }
 
-private fun openUrlInCustomTab(context: Context, url: String) {
+private fun shareTextLink(context: Context, title: String, url: String): Boolean {
+    return runCatching {
+        val body = if (title.isNotBlank()) "$title\n$url" else url
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, title)
+            putExtra(Intent.EXTRA_TEXT, body)
+        }
+        context.startActivity(Intent.createChooser(shareIntent, "分享视频链接"))
+        true
+    }.getOrDefault(false)
+}
+
+internal fun openUrlInCustomTab(context: Context, url: String) {
     val parsed = runCatching { Uri.parse(url) }.getOrNull() ?: return
     val launched = runCatching {
         CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(context, parsed)

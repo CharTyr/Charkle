@@ -320,7 +320,8 @@ class CharkleRepository(
         folderId: String? = null,
         moveToInbox: Boolean = false,
         pinnedOffline: Boolean? = null,
-        isTrashed: Boolean? = null
+        isTrashed: Boolean? = null,
+        propagateToVersionStack: Boolean? = null
     ): List<AssetDto> = withContext(Dispatchers.IO) {
         val patch = buildJsonObject {
             put("assetIDs", buildJsonArray { assetIds.forEach { add(JsonPrimitive(it)) } })
@@ -342,6 +343,7 @@ class CharkleRepository(
             }
             pinnedOffline?.let { put("pinnedOffline", it) }
             isTrashed?.let { put("isTrashed", it) }
+            propagateToVersionStack?.let { put("propagateToVersionStack", it) }
         }
         val raw = awaitEngine().updateAssetsJson(patch.toString())
         json.decodeFromString(raw)
@@ -518,5 +520,234 @@ class CharkleRepository(
 
     suspend fun hasBackendWebDavPassword(backendId: String): Boolean = withContext(Dispatchers.IO) {
         awaitEngine().hasBackendWebdavPassword(backendId)
+    }
+
+    // =========================================================================
+    // Video Streaming, Download, Cover Capture, Clip Annotations & Platform Auth
+    // =========================================================================
+
+    suspend fun touchActiveOriginal(assetId: String) = withContext(Dispatchers.IO) {
+        runCatching { awaitEngine().touchActiveOriginal(assetId) }
+    }
+
+    suspend fun refreshRichAsset(assetId: String): AssetDto = withContext(Dispatchers.IO) {
+        json.decodeFromString(awaitEngine().refreshRichAssetJson(assetId))
+    }
+
+    suspend fun resolveVideoPlaybackPlan(assetId: String): VideoStreamPlaybackPlanDto =
+        withContext(Dispatchers.IO) {
+            json.decodeFromString(awaitEngine().resolveVideoPlaybackPlanJson(assetId))
+        }
+
+    suspend fun probeVideoDownloadOptions(
+        assetId: String,
+        attachmentUrl: String? = null
+    ): VideoDownloadProbeResultDto = withContext(Dispatchers.IO) {
+        json.decodeFromString(awaitEngine().probeVideoDownloadOptionsJson(assetId, attachmentUrl))
+    }
+
+    suspend fun extractLinkMediaAttachment(
+        assetId: String,
+        attachmentUrl: String,
+        attachmentKind: String = "video",
+        attachmentIndex: Int? = 0,
+        preference: VideoDownloadPreferenceDto? = null
+    ): AssetDto = withContext(Dispatchers.IO) {
+        val prefJson = preference?.let { json.encodeToString(it) }
+        val raw = awaitEngine().extractLinkMediaAttachmentJson(
+            assetId = assetId,
+            attachmentUrl = attachmentUrl,
+            attachmentKind = attachmentKind,
+            attachmentIndex = attachmentIndex?.toUInt(),
+            preferenceJson = prefJson
+        )
+        json.decodeFromString(raw)
+    }
+
+    suspend fun downloadDashTracksForMux(
+        assetId: String,
+        preference: VideoDownloadPreferenceDto? = null
+    ): DashTracksDownloadDto = withContext(Dispatchers.IO) {
+        val prefJson = preference?.let { json.encodeToString(it) }
+        json.decodeFromString(awaitEngine().downloadDashTracksForMuxJson(assetId, prefJson))
+    }
+
+    suspend fun attachLocalVideoToBookmark(
+        assetId: String,
+        videoPath: String,
+        fallbackSourceUrl: String? = null,
+        pinOffline: Boolean? = null
+    ): AssetDto = withContext(Dispatchers.IO) {
+        val raw = awaitEngine().attachLocalVideoToBookmarkJson(
+            assetId = assetId,
+            videoPath = videoPath,
+            fallbackSourceUrl = fallbackSourceUrl,
+            pinOffline = pinOffline
+        )
+        json.decodeFromString(raw)
+    }
+
+    suspend fun releaseBookmarkLocalVideos(
+        assetIds: List<String>,
+        allowPinned: Boolean = true
+    ): ReleaseLocalVideoReportDto = withContext(Dispatchers.IO) {
+        json.decodeFromString(awaitEngine().releaseBookmarkLocalVideosJson(assetIds, allowPinned))
+    }
+
+    suspend fun updateAssetCoverImage(
+        assetId: String,
+        imageBytes: ByteArray
+    ): AssetDto = withContext(Dispatchers.IO) {
+        json.decodeFromString(awaitEngine().updateAssetCoverImageJson(assetId, imageBytes))
+    }
+
+    suspend fun upsertVideoClipAnnotation(
+        assetId: String,
+        input: VideoClipAnnotationInputDto,
+        thumbnailBytes: ByteArray? = null
+    ): AssetDto = withContext(Dispatchers.IO) {
+        val raw = awaitEngine().upsertVideoClipAnnotationJson(
+            assetId = assetId,
+            inputJson = json.encodeToString(input),
+            thumbnailBytes = thumbnailBytes
+        )
+        json.decodeFromString(raw)
+    }
+
+    suspend fun deleteVideoClipAnnotation(
+        assetId: String,
+        clipId: String
+    ): AssetDto = withContext(Dispatchers.IO) {
+        json.decodeFromString(awaitEngine().deleteVideoClipAnnotationJson(assetId, clipId))
+    }
+
+    suspend fun cachedClipThumbnailPath(assetId: String, clipId: String): String? =
+        withContext(Dispatchers.IO) {
+            runCatching { awaitEngine().cachedClipThumbnailPath(assetId, clipId) }.getOrNull()
+        }
+
+    suspend fun videoAuthListStatuses(): List<VideoPlatformAccountStatusDto> =
+        withContext(Dispatchers.IO) {
+            json.decodeFromString(awaitEngine().videoAuthListStatusesJson())
+        }
+
+    suspend fun videoAuthSaveCookies(
+        platform: String,
+        cookieHeader: String
+    ): VideoPlatformAccountStatusDto = withContext(Dispatchers.IO) {
+        json.decodeFromString(awaitEngine().videoAuthSaveCookiesJson(platform, cookieHeader))
+    }
+
+    suspend fun videoAuthSignOut(platform: String) = withContext(Dispatchers.IO) {
+        awaitEngine().videoAuthSignOut(platform)
+    }
+
+    // =========================================================================
+    // Document Studio, Version Stacks, Multi-Modal Diff, 2-Way Merge & Packages
+    // =========================================================================
+
+    suspend fun ingestTextNote(
+        text: String,
+        title: String? = null,
+        targetFolderId: String? = null
+    ): List<AssetDto> = withContext(Dispatchers.IO) {
+        val raw = awaitEngine().ingestTextNoteJson(text, title, targetFolderId)
+        json.decodeFromString(raw)
+    }
+
+    suspend fun exportBoardPureRef(
+        boardId: String,
+        destinationPath: String
+    ): PureRefExportReportDto = withContext(Dispatchers.IO) {
+        val raw = awaitEngine().exportBoardPurerefJson(boardId, destinationPath)
+        json.decodeFromString(raw)
+    }
+
+    suspend fun resolvePrimaryStackAsset(assetId: String): AssetDto? = withContext(Dispatchers.IO) {
+        awaitEngine().resolvePrimaryStackAssetJson(assetId)?.let { json.decodeFromString(it) }
+    }
+
+    suspend fun readStructuredDocument(assetId: String): StructuredDocumentPayloadDto =
+        withContext(Dispatchers.IO) {
+            val raw = awaitEngine().readStructuredDocumentJson(assetId)
+            json.decodeFromString(raw)
+        }
+
+    suspend fun readAssetTextContent(assetId: String): String? = withContext(Dispatchers.IO) {
+        awaitEngine().readAssetTextContent(assetId)
+    }
+
+    suspend fun detectVersionStackCandidate(
+        filePath: String? = null,
+        fileName: String? = null,
+        targetFolderId: String? = null,
+        assetId: String? = null
+    ): VersionStackCandidateDto? = withContext(Dispatchers.IO) {
+        awaitEngine().detectVersionStackCandidateJson(
+            filePath = filePath,
+            fileName = fileName,
+            targetFolderId = targetFolderId,
+            assetId = assetId
+        )?.let { json.decodeFromString(it) }
+    }
+
+    suspend fun manageVersionStack(mutation: VersionStackMutationDto): List<AssetDto> =
+        withContext(Dispatchers.IO) {
+            val raw = awaitEngine().manageVersionStackJson(json.encodeToString(mutation))
+            json.decodeFromString(raw)
+        }
+
+    suspend fun compareDocumentVersions(
+        baseAssetId: String,
+        targetAssetId: String,
+        sheetName: String? = null,
+        primaryKeyCol: Int? = null,
+        useOcrIfScanned: Boolean = false
+    ): DocumentComparisonReportDto = withContext(Dispatchers.IO) {
+        val raw = awaitEngine().compareDocumentVersionsJson(
+            baseAssetId = baseAssetId,
+            targetAssetId = targetAssetId,
+            sheetName = sheetName,
+            primaryKeyCol = primaryKeyCol?.toUInt(),
+            useOcrIfScanned = useOcrIfScanned
+        )
+        json.decodeFromString(raw)
+    }
+
+    suspend fun synthesizeDocumentVersion(
+        baseAssetId: String,
+        targetAssetId: String,
+        preferTargetAsTemplate: Boolean,
+        decisions: List<DocumentMergeDecisionDto>,
+        editorName: String? = null,
+        changeNote: String? = null
+    ): SynthesizeDocumentResultDto = withContext(Dispatchers.IO) {
+        val raw = awaitEngine().synthesizeDocumentVersionJson(
+            baseAssetId = baseAssetId,
+            targetAssetId = targetAssetId,
+            preferTargetAsTemplate = preferTargetAsTemplate,
+            decisionsJson = json.encodeToString(decisions),
+            editorName = editorName,
+            changeNote = changeNote
+        )
+        json.decodeFromString(raw)
+    }
+
+    suspend fun importMaterialPackages(
+        paths: List<String>,
+        targetFolderId: String? = null,
+        targetBoardId: String? = null
+    ): List<MaterialPackageImportResultDto> = withContext(Dispatchers.IO) {
+        val raw = awaitEngine().importMaterialPackagesJson(paths, targetFolderId, targetBoardId)
+        json.decodeFromString(raw)
+    }
+
+    suspend fun importPureRefScenes(
+        paths: List<String>,
+        targetFolderId: String? = null,
+        createMoodboard: Boolean = true
+    ): List<PureRefImportResultDto> = withContext(Dispatchers.IO) {
+        val raw = awaitEngine().importPurerefScenesJson(paths, targetFolderId, createMoodboard)
+        json.decodeFromString(raw)
     }
 }

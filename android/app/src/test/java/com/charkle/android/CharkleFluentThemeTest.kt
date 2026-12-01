@@ -1,14 +1,26 @@
 package com.charkle.android
 
+import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import com.charkle.android.designsystem.AmbientTintVariant
 import com.charkle.android.designsystem.CharklePaletteTokens
+import com.charkle.android.designsystem.FluentButtonSize
+import com.charkle.android.designsystem.M3Motion
+import com.charkle.android.designsystem.M3Radii
+import com.charkle.android.designsystem.buildFluentColors
+import com.charkle.android.designsystem.buildM3ColorScheme
 import com.charkle.android.designsystem.computeAmbientTintAlpha
 import com.charkle.android.designsystem.deriveFluentAccentPalette
 import com.charkle.android.designsystem.deriveWorkspaceTintPalette
 import com.charkle.android.designsystem.parseHexRgbTriple
 import com.charkle.android.designsystem.relativeLuminanceRgb
 import com.charkle.android.designsystem.rgbToHsl
+import com.charkle.android.designsystem.sanitizeNonVioletSystemSeed
 import com.charkle.android.designsystem.wcagContrastRatio
+import com.charkle.android.store.PrimaryTab
 import com.charkle.android.store.recordRecentFolderVisit
 import com.charkle.android.store.resolveRecentFolderBounceTarget
 import org.junit.Assert.assertEquals
@@ -134,5 +146,81 @@ class CharkleFluentThemeTest {
         val onlyA = setOf("folder-a")
         assertNull(resolveRecentFolderBounceTarget(history, "folder-a", onlyA))
         assertEquals("FOLDER-A", resolveRecentFolderBounceTarget(history, null, onlyA))
+    }
+
+    @Test
+    fun m3SystemSeedSanitizerRejectsVioletAndPreservesSafeHues() {
+        // Forbidden violet hues (270..330 deg) fall back cleanly to Studio Cobalt (null)
+        assertNull(sanitizeNonVioletSystemSeed("#8A2BE2"))
+        assertNull(sanitizeNonVioletSystemSeed("#B042FF"))
+        assertNull(sanitizeNonVioletSystemSeed("#D946EF"))
+
+        // Safe teal, cobalt, terracotta, and neutral seeds pass through intact
+        assertEquals("#2A60E0", sanitizeNonVioletSystemSeed("#2A60E0"))
+        assertEquals("#2E86AB", sanitizeNonVioletSystemSeed("#2E86AB"))
+        assertEquals("#BA6B55", sanitizeNonVioletSystemSeed("#BA6B55"))
+        assertEquals("#808080", sanitizeNonVioletSystemSeed("#808080"))
+    }
+
+    @Test
+    fun m3ColorSchemeMaintainsPureStudioNeutralCanvasAndFourTabNavigation() {
+        val lightColors = buildFluentColors(isDark = false)
+        val lightScheme = buildM3ColorScheme(lightColors)
+        assertEquals(Color(0xFFF5F5F6), lightScheme.background)
+        assertEquals(Color(0xFFF5F5F6), lightScheme.surface)
+        assertEquals(Color(0xFF2A60E0), lightScheme.primary)
+
+        val darkColors = buildFluentColors(isDark = true)
+        val darkScheme = buildM3ColorScheme(darkColors)
+        assertEquals(Color(0xFF141518), darkScheme.background)
+        assertEquals(Color(0xFF141518), darkScheme.surface)
+        assertEquals(Color(0xFF5B8DEF), darkScheme.primary)
+
+        // Thumb-zone 4-destination primary tabs eliminate left hamburger drawer gesture conflict
+        assertEquals(
+            listOf("library", "browse", "inbox", "moodboards"),
+            PrimaryTab.entries.map { it.id }
+        )
+
+        // M3 Expressive segmented & connected shape helpers produce valid distinct shapes
+        assertEquals(M3Radii.segmentedItemShape(0, 1), M3Radii.segmentedItemShape(0, 1))
+        assertNotNull(M3Radii.segmentedItemShape(0, 3, outerRadius = 20.dp, innerRadius = 4.dp))
+        assertNotNull(M3Radii.connectedButtonShape(1, 3, activeOrPressed = true))
+    }
+
+    @Test
+    fun m3MotionNonNegativeDpTransitionsNeverOvershootBelowZero() {
+        // Multi-select card inset return (5.dp -> 0.dp) uses fastEffects (critically damped, zero overshoot)
+        // so Modifier.padding never receives a negative Dp value when cancelling long-press multi-select.
+        val insetVectorized = M3Motion.fastEffects<Dp>(reduceMotion = false).vectorize(Dp.VectorConverter)
+        val startInset = AnimationVector1D(5f)
+        val endInset = AnimationVector1D(0f)
+        val zeroVelocity = AnimationVector1D(0f)
+        val insetDurationNs = insetVectorized.getDurationNanos(startInset, endInset, zeroVelocity)
+        for (ms in 0..400 step 4) {
+            val playTimeNs = (ms * 1_000_000L).coerceAtMost(insetDurationNs)
+            val sampled = insetVectorized.getValueFromNanos(playTimeNs, startInset, endInset, zeroVelocity).value
+            assertTrue(
+                "Expected non-negative inset padding at ${ms}ms, got ${sampled}dp",
+                sampled >= 0f
+            )
+        }
+
+        // Pill FluentButton press corner morph (size.height / 2 -> 12.dp) stays strictly non-negative
+        // across all button sizes so RoundedCornerShape never throws negative corner size errors.
+        val cornerVectorized = M3Motion.fastSpatial<Dp>(reduceMotion = false).vectorize(Dp.VectorConverter)
+        val targetCorner = AnimationVector1D(12f)
+        FluentButtonSize.entries.forEach { size ->
+            val startCorner = AnimationVector1D((size.height / 2).value)
+            val cornerDurationNs = cornerVectorized.getDurationNanos(startCorner, targetCorner, zeroVelocity)
+            for (ms in 0..400 step 4) {
+                val playTimeNs = (ms * 1_000_000L).coerceAtMost(cornerDurationNs)
+                val sampled = cornerVectorized.getValueFromNanos(playTimeNs, startCorner, targetCorner, zeroVelocity).value
+                assertTrue(
+                    "Expected non-negative pill corner for $size at ${ms}ms, got ${sampled}dp",
+                    sampled >= 0f
+                )
+            }
+        }
     }
 }
