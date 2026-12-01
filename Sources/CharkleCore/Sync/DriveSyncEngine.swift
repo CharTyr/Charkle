@@ -3330,7 +3330,7 @@ extension DriveSyncEngine {
         }
     }
 
-    private nonisolated static func mergeRefreshedRichMetadata(
+    nonisolated static func mergeRefreshedRichMetadata(
         incoming: AssetRichMetadata,
         into current: AssetRichMetadata?
     ) -> AssetRichMetadata {
@@ -3340,6 +3340,7 @@ extension DriveSyncEngine {
         if let excerpt = incoming.textExcerpt { merged.textExcerpt = excerpt }
         if incoming.isMarkdown { merged.isMarkdown = true }
         if let format = incoming.model3DFormat { merged.model3DFormat = format }
+        if let video = incoming.videoMetadata { merged.videoMetadata = video }
         if var doc = incoming.document {
             if doc.diffSummary == nil, let existingSummary = current?.document?.diffSummary {
                 doc.diffSummary = existingSummary
@@ -3374,8 +3375,11 @@ extension DriveSyncEngine {
                 result.contentHash = rendered.contentHash
                 result.fileSizeBytes = rendered.fileSizeBytes
                 result.mimeType = rendered.mimeType
-                result.pixelWidth = rendered.pixelWidth
-                result.pixelHeight = rendered.pixelHeight
+                if current.mediaKind != .webBookmark
+                    || (current.pixelWidth == matching?.pixelWidth && current.pixelHeight == matching?.pixelHeight) {
+                    result.pixelWidth = rendered.pixelWidth
+                    result.pixelHeight = rendered.pixelHeight
+                }
                 if let duration = rendered.durationSeconds { result.durationSeconds = duration }
                 if !rendered.waveformPeaks.isEmpty { result.waveformPeaks = rendered.waveformPeaks }
                 if current.mediaKind != .webBookmark { result.mediaKind = rendered.mediaKind }

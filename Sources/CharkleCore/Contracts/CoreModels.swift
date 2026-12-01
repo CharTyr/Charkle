@@ -1035,7 +1035,9 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
             model3DFormat: nil,
             versionStack: nil,
             document: nil,
-            videoClipAnnotations: []
+            videoClipAnnotations: [],
+            videoMetadata: nil,
+            extraFields: [:]
         )
 
         let githubRepo: ImmutableMetadataBox<GitHubRepoMetadata>?
@@ -1049,6 +1051,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
         let versionStack: ImmutableMetadataBox<AssetVersionStackMetadata>?
         let document: ImmutableMetadataBox<DocumentRichMetadata>?
         let videoClipAnnotations: [VideoClipAnnotation]
+        let videoMetadata: ImmutableMetadataBox<VideoTechnicalMetadata>?
+        let extraFields: [String: JSONValue]
 
         init(
             githubRepo: ImmutableMetadataBox<GitHubRepoMetadata>?,
@@ -1061,7 +1065,9 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
             model3DFormat: String?,
             versionStack: ImmutableMetadataBox<AssetVersionStackMetadata>?,
             document: ImmutableMetadataBox<DocumentRichMetadata>?,
-            videoClipAnnotations: [VideoClipAnnotation]
+            videoClipAnnotations: [VideoClipAnnotation],
+            videoMetadata: ImmutableMetadataBox<VideoTechnicalMetadata>?,
+            extraFields: [String: JSONValue]
         ) {
             self.githubRepo = githubRepo
             self.socialPost = socialPost
@@ -1074,6 +1080,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
             self.versionStack = versionStack
             self.document = document
             self.videoClipAnnotations = videoClipAnnotations
+            self.videoMetadata = videoMetadata
+            self.extraFields = extraFields
         }
 
         static func == (lhs: Storage, rhs: Storage) -> Bool {
@@ -1089,6 +1097,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 && lhs.versionStack == rhs.versionStack
                 && lhs.document == rhs.document
                 && lhs.videoClipAnnotations == rhs.videoClipAnnotations
+                && lhs.videoMetadata == rhs.videoMetadata
+                && lhs.extraFields == rhs.extraFields
         }
 
         func hash(into hasher: inout Hasher) {
@@ -1103,6 +1113,8 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
             hasher.combine(versionStack)
             hasher.combine(document)
             hasher.combine(videoClipAnnotations)
+            hasher.combine(videoMetadata)
+            hasher.combine(extraFields)
         }
     }
 
@@ -1118,6 +1130,15 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
         case versionStack
         case document
         case videoClipAnnotations
+        case videoMetadata
+    }
+
+    private struct MetadataCodingKey: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
     }
 
     private var storage: Storage
@@ -1136,7 +1157,9 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
                 document: storage.document,
-                videoClipAnnotations: storage.videoClipAnnotations
+                videoClipAnnotations: storage.videoClipAnnotations,
+                videoMetadata: storage.videoMetadata,
+                extraFields: storage.extraFields
             )
         }
     }
@@ -1155,7 +1178,9 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
                 document: storage.document,
-                videoClipAnnotations: storage.videoClipAnnotations
+                videoClipAnnotations: storage.videoClipAnnotations,
+                videoMetadata: storage.videoMetadata,
+                extraFields: storage.extraFields
             )
         }
     }
@@ -1174,7 +1199,9 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
                 document: storage.document,
-                videoClipAnnotations: storage.videoClipAnnotations
+                videoClipAnnotations: storage.videoClipAnnotations,
+                videoMetadata: storage.videoMetadata,
+                extraFields: storage.extraFields
             )
         }
     }
@@ -1193,7 +1220,9 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
                 document: storage.document,
-                videoClipAnnotations: storage.videoClipAnnotations
+                videoClipAnnotations: storage.videoClipAnnotations,
+                videoMetadata: storage.videoMetadata,
+                extraFields: storage.extraFields
             )
         }
     }
@@ -1212,7 +1241,9 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
                 document: storage.document,
-                videoClipAnnotations: storage.videoClipAnnotations
+                videoClipAnnotations: storage.videoClipAnnotations,
+                videoMetadata: storage.videoMetadata,
+                extraFields: storage.extraFields
             )
         }
     }
@@ -1231,7 +1262,9 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
                 document: storage.document,
-                videoClipAnnotations: storage.videoClipAnnotations
+                videoClipAnnotations: storage.videoClipAnnotations,
+                videoMetadata: storage.videoMetadata,
+                extraFields: storage.extraFields
             )
         }
     }
@@ -1250,7 +1283,9 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
                 document: storage.document,
-                videoClipAnnotations: storage.videoClipAnnotations
+                videoClipAnnotations: storage.videoClipAnnotations,
+                videoMetadata: storage.videoMetadata,
+                extraFields: storage.extraFields
             )
         }
     }
@@ -1269,7 +1304,9 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 model3DFormat: newValue,
                 versionStack: storage.versionStack,
                 document: storage.document,
-                videoClipAnnotations: storage.videoClipAnnotations
+                videoClipAnnotations: storage.videoClipAnnotations,
+                videoMetadata: storage.videoMetadata,
+                extraFields: storage.extraFields
             )
         }
     }
@@ -1288,7 +1325,9 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 model3DFormat: storage.model3DFormat,
                 versionStack: newValue.map(ImmutableMetadataBox.init),
                 document: storage.document,
-                videoClipAnnotations: storage.videoClipAnnotations
+                videoClipAnnotations: storage.videoClipAnnotations,
+                videoMetadata: storage.videoMetadata,
+                extraFields: storage.extraFields
             )
         }
     }
@@ -1307,7 +1346,9 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
                 document: newValue.map(ImmutableMetadataBox.init),
-                videoClipAnnotations: storage.videoClipAnnotations
+                videoClipAnnotations: storage.videoClipAnnotations,
+                videoMetadata: storage.videoMetadata,
+                extraFields: storage.extraFields
             )
         }
     }
@@ -1326,7 +1367,52 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 model3DFormat: storage.model3DFormat,
                 versionStack: storage.versionStack,
                 document: storage.document,
-                videoClipAnnotations: VideoClipAnnotation.sortedCanonical(newValue)
+                videoClipAnnotations: VideoClipAnnotation.sortedCanonical(newValue),
+                videoMetadata: storage.videoMetadata,
+                extraFields: storage.extraFields
+            )
+        }
+    }
+
+    public var videoMetadata: VideoTechnicalMetadata? {
+        get { storage.videoMetadata?.value }
+        set {
+            storage = Storage(
+                githubRepo: storage.githubRepo,
+                socialPost: storage.socialPost,
+                webPage: storage.webPage,
+                photoExif: storage.photoExif,
+                aiGeneration: storage.aiGeneration,
+                textExcerpt: storage.textExcerpt,
+                isMarkdown: storage.isMarkdown,
+                model3DFormat: storage.model3DFormat,
+                versionStack: storage.versionStack,
+                document: storage.document,
+                videoClipAnnotations: storage.videoClipAnnotations,
+                videoMetadata: newValue.map(ImmutableMetadataBox.init),
+                extraFields: storage.extraFields
+            )
+        }
+    }
+
+    /// Unrecognized sibling fields from the cross-platform wire payload.
+    public var extraFields: [String: JSONValue] {
+        get { storage.extraFields }
+        set {
+            storage = Storage(
+                githubRepo: storage.githubRepo,
+                socialPost: storage.socialPost,
+                webPage: storage.webPage,
+                photoExif: storage.photoExif,
+                aiGeneration: storage.aiGeneration,
+                textExcerpt: storage.textExcerpt,
+                isMarkdown: storage.isMarkdown,
+                model3DFormat: storage.model3DFormat,
+                versionStack: storage.versionStack,
+                document: storage.document,
+                videoClipAnnotations: storage.videoClipAnnotations,
+                videoMetadata: storage.videoMetadata,
+                extraFields: newValue.filter { CodingKeys(rawValue: $0.key) == nil }
             )
         }
     }
@@ -1342,12 +1428,15 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
         model3DFormat: String? = nil,
         versionStack: AssetVersionStackMetadata? = nil,
         document: DocumentRichMetadata? = nil,
-        videoClipAnnotations: [VideoClipAnnotation] = []
+        videoClipAnnotations: [VideoClipAnnotation] = [],
+        videoMetadata: VideoTechnicalMetadata? = nil,
+        extraFields: [String: JSONValue] = [:]
     ) {
+        let unknown = extraFields.filter { CodingKeys(rawValue: $0.key) == nil }
         let sortedClips = VideoClipAnnotation.sortedCanonical(videoClipAnnotations)
         if githubRepo == nil, socialPost == nil, webPage == nil, photoExif == nil, aiGeneration == nil,
            textExcerpt == nil, !isMarkdown, model3DFormat == nil, versionStack == nil, document == nil,
-           sortedClips.isEmpty {
+           sortedClips.isEmpty, videoMetadata == nil, unknown.isEmpty {
             self.storage = .empty
         } else {
             self.storage = Storage(
@@ -1361,7 +1450,9 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
                 model3DFormat: model3DFormat,
                 versionStack: versionStack.map(ImmutableMetadataBox.init),
                 document: document.map(ImmutableMetadataBox.init),
-                videoClipAnnotations: sortedClips
+                videoClipAnnotations: sortedClips,
+                videoMetadata: videoMetadata.map(ImmutableMetadataBox.init),
+                extraFields: unknown
             )
         }
     }
@@ -1379,6 +1470,12 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
         let versionStack = try container.decodeIfPresent(AssetVersionStackMetadata.self, forKey: .versionStack)
         let document = try container.decodeIfPresent(DocumentRichMetadata.self, forKey: .document)
         let videoClipAnnotations = try container.decodeIfPresent([VideoClipAnnotation].self, forKey: .videoClipAnnotations) ?? []
+        let videoMetadata = try container.decodeIfPresent(VideoTechnicalMetadata.self, forKey: .videoMetadata)
+        let dynamic = try decoder.container(keyedBy: MetadataCodingKey.self)
+        var extraFields: [String: JSONValue] = [:]
+        for key in dynamic.allKeys where CodingKeys(rawValue: key.stringValue) == nil {
+            extraFields[key.stringValue] = try dynamic.decode(JSONValue.self, forKey: key)
+        }
         self.init(
             githubRepo: githubRepo,
             socialPost: socialPost,
@@ -1390,7 +1487,9 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
             model3DFormat: model3DFormat,
             versionStack: versionStack,
             document: document,
-            videoClipAnnotations: videoClipAnnotations
+            videoClipAnnotations: videoClipAnnotations,
+            videoMetadata: videoMetadata,
+            extraFields: extraFields
         )
     }
 
@@ -1406,8 +1505,15 @@ public struct AssetRichMetadata: Codable, Hashable, Sendable {
         try container.encodeIfPresent(storage.model3DFormat, forKey: .model3DFormat)
         try container.encodeIfPresent(storage.versionStack?.value, forKey: .versionStack)
         try container.encodeIfPresent(storage.document?.value, forKey: .document)
+        try container.encodeIfPresent(storage.videoMetadata?.value, forKey: .videoMetadata)
         if !storage.videoClipAnnotations.isEmpty {
             try container.encode(storage.videoClipAnnotations, forKey: .videoClipAnnotations)
+        }
+        if !storage.extraFields.isEmpty {
+            var dynamic = encoder.container(keyedBy: MetadataCodingKey.self)
+            for (key, value) in storage.extraFields {
+                try dynamic.encode(value, forKey: MetadataCodingKey(stringValue: key))
+            }
         }
     }
 }
@@ -1933,6 +2039,7 @@ public nonisolated enum InspectorInfoSection: String, CaseIterable, Codable, Has
     case notesAndOCR
     case aiGeneration
     case photoExif
+    case videoSpecs
     case mediaSpecs
     case githubRepo
     case socialMediaExtract
@@ -1947,6 +2054,7 @@ public nonisolated enum InspectorInfoSection: String, CaseIterable, Codable, Has
         case .notesAndOCR: "备注与识别文本"
         case .aiGeneration: "AI 生图参数"
         case .photoExif: "拍摄参数"
+        case .videoSpecs: "视频规格"
         case .mediaSpecs: "详细信息"
         case .githubRepo: "仓库信息"
         case .socialMediaExtract: "媒体提取"
@@ -1956,7 +2064,7 @@ public nonisolated enum InspectorInfoSection: String, CaseIterable, Codable, Has
     /// Conditional sections only appear when the selected asset carries matching metadata.
     public var isConditional: Bool {
         switch self {
-        case .aiGeneration, .photoExif, .githubRepo, .socialMediaExtract:
+        case .aiGeneration, .photoExif, .videoSpecs, .githubRepo, .socialMediaExtract:
             return true
         case .previewIdentity, .quickActions, .colorsAndTags, .notesAndOCR, .mediaSpecs:
             return false
@@ -1970,6 +2078,7 @@ public nonisolated enum InspectorInfoSection: String, CaseIterable, Codable, Has
         .notesAndOCR,
         .aiGeneration,
         .photoExif,
+        .videoSpecs,
         .mediaSpecs,
         .githubRepo,
         .socialMediaExtract

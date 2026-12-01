@@ -111,6 +111,9 @@ public final class LibraryStore {
     @ObservationIgnored private var inspectorContextAssetID: UUID?
     @ObservationIgnored private var inspectorContextLoaded: Bool = false
     @ObservationIgnored private var metadataHydrationAttemptedIDs: Set<UUID> = []
+    /// `"<assetID>|<contentHash>"` keys: a replaced original earns a fresh attempt; cancelled attempts are not recorded.
+    @ObservationIgnored private var videoMetadataHydrationAttemptedKeys: Set<String> = []
+    @ObservationIgnored private var videoMetadataHydrationInFlightIDs: Set<UUID> = []
     @ObservationIgnored private var imageMetadataCache: [UUID: ExtractedImageMetadata] = [:]
     @ObservationIgnored private var retagTask: Task<RetagBatchOutcome, Never>?
     @ObservationIgnored private var activeRetagBatchID: UUID?
@@ -303,6 +306,7 @@ public final class LibraryStore {
         inboxTriageRecommendations = []
         imageMetadataCache.removeAll()
         metadataHydrationAttemptedIDs.removeAll()
+        videoMetadataHydrationAttemptedKeys.removeAll()
         thumbnailLoader.setLowResourceMode(true)
     }
 
@@ -2653,6 +2657,39 @@ public final class LibraryStore {
             allAssetsByID[updated.id] = updated
             suppressDerivedAssetRebuild = false
         }
+    }
+
+    /// Lazily extracts `richMetadata.videoMetadata` for a selected legacy local video (or bookmark with a
+    /// cached bound video) that predates spec extraction. `engine.fetchAsset(id:)` performs the AVFoundation
+    /// probe off the main actor and persists the result once; this only mirrors it into the in-memory index.
+    public func hydrateVideoMetadataIfNeeded(for assetID: UUID) async {
+        guard let asset = allAssetsByID[assetID],
+              !asset.isTrashed,
+              asset.mediaKind == .video || asset.hasAttachedVideoFile,
+              asset.isLocalOriginalCached,
+              asset.richMetadata?.videoMetadata?.isEmpty != false else {
+            return
+        }
+        let attemptKey = "\(assetID.uuidString)|\(asset.contentHash)"
+        guard !videoMetadataHydrationAttemptedKeys.contains(attemptKey),
+              videoMetadataHydrationInFlightIDs.insert(assetID).inserted else {
+            return
+        }
+        defer { videoMetadataHydrationInFlightIDs.remove(assetID) }
+        let fetched = try? await engine.fetchAsset(id: assetID)
+        // A selection change cancels the inspector task before the engine persists anything; let the
+        // next selection retry instead of marking this original as done for the whole session.
+        guard !Task.isCancelled else { return }
+        videoMetadataHydrationAttemptedKeys.insert(attemptKey)
+        guard let updated = fetched,
+              updated.richMetadata?.videoMetadata?.isEmpty == false,
+              allAssetsByID[assetID] != nil else {
+            return
+        }
+        // Spec hydration never alters folder counts, tags, or smart-folder rules.
+        suppressDerivedAssetRebuild = true
+        allAssetsByID[updated.id] = updated
+        suppressDerivedAssetRebuild = false
     }
 
     public func analyzeLocally(ids: [UUID]) async {

@@ -542,6 +542,8 @@ public struct InspectorView: View {
                 return resolvedMeta.aiGeneration?.isEmpty == false
             case .photoExif:
                 return resolvedMeta.photoExif?.hasMeaningfulCameraExif == true
+            case .videoSpecs:
+                return Self.showsVideoSpecs(for: asset)
             case .githubRepo:
                 return asset.richMetadata?.githubRepo != nil
             case .socialMediaExtract:
@@ -689,6 +691,7 @@ public struct InspectorView: View {
         .task(id: "\(asset.id.uuidString)-\(isActive || isQuickLookHosted)") {
             guard isActive || isQuickLookHosted else { return }
             await library.hydrateImageMetadataIfNeeded(for: asset.id)
+            await library.hydrateVideoMetadataIfNeeded(for: asset.id)
         }
     }
 
@@ -772,6 +775,10 @@ public struct InspectorView: View {
         case .photoExif:
             if let exif = resolvedMeta.photoExif, exif.hasMeaningfulCameraExif {
                 photoExifInspectorSection(exif, visibleSections: visibleSections, showsTopDivider: showsTopDivider)
+            }
+        case .videoSpecs:
+            if Self.showsVideoSpecs(for: asset) {
+                singleAssetVideoSpecsSection(asset, visibleSections: visibleSections, showsTopDivider: showsTopDivider)
             }
         case .mediaSpecs:
             singleAssetMediaSpecsSection(asset, resolvedExif: resolvedMeta.photoExif, visibleSections: visibleSections, showsTopDivider: showsTopDivider)
@@ -1586,6 +1593,108 @@ public struct InspectorView: View {
         return parts.isEmpty ? nil : parts.joined(separator: " / ")
     }
 
+    /// Online-only video bookmark: nothing bound or downloaded, playback streams from the site.
+    private static func isOnlineOnlyVideoBookmark(_ asset: AssetRecord) -> Bool {
+        asset.isVideoBookmark && !asset.hasAttachedVideoFile
+    }
+
+    /// `视频规格` appears for any asset carrying synced/extracted `videoMetadata`, and for online-only video
+    /// bookmarks (to state that the original is not downloaded); never as an empty card.
+    private static func showsVideoSpecs(for asset: AssetRecord) -> Bool {
+        VideoSpecFormatter.hasDisplayableSpecs(asset.richMetadata?.videoMetadata) || isOnlineOnlyVideoBookmark(asset)
+    }
+
+    private func singleAssetVideoSpecsSection(
+        _ asset: AssetRecord,
+        visibleSections: [InspectorInfoSection],
+        showsTopDivider: Bool
+    ) -> some View {
+        let meta = asset.richMetadata?.videoMetadata.flatMap { VideoSpecFormatter.hasDisplayableSpecs($0) ? $0 : nil }
+        let isOnlineOnly = Self.isOnlineOnlyVideoBookmark(asset)
+        let duration = meta?.durationSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+            ?? asset.durationSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let primaryBitrate = VideoSpecFormatter.bitrate(meta?.videoBitrateBps)
+            ?? VideoSpecFormatter.bitrate(meta?.overallBitrateBps)
+        let overallBitrate = VideoSpecFormatter.showsSeparateOverallBitrate(meta)
+            ? VideoSpecFormatter.bitrate(meta?.overallBitrateBps)
+            : nil
+        let pixelCopyValue: String? = {
+            guard let width = meta?.width, let height = meta?.height, width > 0, height > 0 else { return nil }
+            return "\(width)×\(height)"
+        }()
+
+        return CharkleInspectorSection(
+            "视频规格",
+            systemImage: nil,
+            isExpanded: sectionExpandedBinding(for: .videoSpecs),
+            showsTopDivider: showsTopDivider,
+            isReorderHighlighted: isSectionHighlighted(.videoSpecs),
+            reorderActions: reorderActions(for: .videoSpecs, visibleSections: visibleSections),
+            headerTrailing: {
+                if isOnlineOnly {
+                    Label("未下载", systemImage: "icloud")
+                        .font(CharkleTheme.text(.caption))
+                        .foregroundStyle(CharkleTheme.tertiaryInk(for: colorScheme))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .accessibilityLabel("原片未下载，在线播放")
+                        .charkleTooltip("在线播放，原片未下载到本地", group: "inspector-video-specs", edge: .top)
+                }
+            }
+        ) {
+            VStack(spacing: 2) {
+                if let quality = VideoSpecFormatter.text(meta?.qualityLabel) {
+                    CharkleSpecRow("画质", value: quality)
+                }
+                if let resolution = VideoSpecFormatter.resolution(meta) {
+                    CharkleSpecRow(
+                        "视频分辨率",
+                        value: resolution,
+                        copyable: pixelCopyValue != nil,
+                        copyValue: pixelCopyValue
+                    ) { copied in
+                        coordinator.showToast("已复制视频分辨率 \(copied)", icon: "doc.on.doc")
+                    }
+                }
+                if let container = VideoSpecFormatter.text(meta?.containerFormat) {
+                    CharkleSpecRow("视频格式", value: container)
+                }
+                if let codec = VideoSpecFormatter.videoCodecSummary(meta) {
+                    CharkleSpecRow("视频编码", value: codec)
+                }
+                if let primaryBitrate {
+                    CharkleSpecRow("视频码率", value: primaryBitrate)
+                }
+                if let overallBitrate {
+                    CharkleSpecRow("总码率", value: overallBitrate)
+                }
+                if let frameRate = VideoSpecFormatter.frameRate(meta?.frameRate) {
+                    CharkleSpecRow("帧率", value: frameRate)
+                }
+                if let audio = VideoSpecFormatter.audioSummary(meta) {
+                    CharkleSpecRow("音频", value: audio, lineLimit: 2)
+                }
+                if let colorSpace = VideoSpecFormatter.text(meta?.colorSpace) {
+                    CharkleSpecRow("色彩空间", value: colorSpace)
+                }
+                if isOnlineOnly, let size = meta?.fileSizeBytes, size > 0 {
+                    CharkleSpecRow("大小", value: "\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))（在线流）")
+                }
+                if let duration {
+                    CharkleSpecRow("时长", value: CanvasFormatters.durationString(duration))
+                }
+                if isOnlineOnly && meta == nil {
+                    Text("原片未下载，下载后可查看编码、码率等完整规格。")
+                        .font(CharkleTheme.text(.caption))
+                        .foregroundStyle(CharkleTheme.tertiaryInk(for: colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, duration == nil ? 0 : 4)
+                }
+            }
+        }
+    }
+
     private func singleAssetMediaSpecsSection(
         _ asset: AssetRecord,
         resolvedExif: PhotoExifMetadata?,
@@ -1609,7 +1718,7 @@ public struct InspectorView: View {
                     }
                 } else {
                     CharkleSpecRow(
-                        "尺寸",
+                        asset.isVideoBookmark ? "封面尺寸" : "尺寸",
                         value: "\(asset.pixelWidth) × \(asset.pixelHeight) (\(asset.aspectShape.localizedLabel))",
                         copyable: true,
                         copyValue: "\(asset.pixelWidth)×\(asset.pixelHeight)"
