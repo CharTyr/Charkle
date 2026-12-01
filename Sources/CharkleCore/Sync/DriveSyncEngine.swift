@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import ImageIO
+import Synchronization
 import UniformTypeIdentifiers
 
 public struct SyncExecutionOptions: Sendable {
@@ -83,7 +84,44 @@ public final actor DriveSyncEngine {
     private var running = false
     private var suppressProgressBroadcasts = false
     private var cachedFastPathSessions: [String: CachedFastPathSession] = [:]
-    private var originalDownloads: [UUID: Task<URL, Error>] = [:]
+    private struct OriginalTransfer {
+        let id: UUID
+        let task: Task<URL, Error>
+        let progress: OriginalTransferProgress
+        var consumers: Set<UUID>
+    }
+
+    private final class OriginalTransferProgress: Sendable {
+        private struct State {
+            var latest: (received: Int64, expected: Int64?)?
+            var subscribers: [UUID: OriginalDownloadProgress.Reporter] = [:]
+        }
+
+        private let state = Mutex(State())
+
+        func subscribe(_ id: UUID, reporter: OriginalDownloadProgress.Reporter?) {
+            guard let reporter else { return }
+            state.withLock {
+                $0.subscribers[id] = reporter
+                if let latest = $0.latest { reporter(latest.received, latest.expected) }
+            }
+        }
+
+        func unsubscribe(_ id: UUID) {
+            state.withLock { _ = $0.subscribers.removeValue(forKey: id) }
+        }
+
+        func report(_ received: Int64, _ expected: Int64?) {
+            state.withLock {
+                guard received > ($0.latest?.received ?? -1) else { return }
+                $0.latest = (received, expected)
+                // Reporters enqueue their own work. Keep replay and live samples in order.
+                for reporter in $0.subscribers.values { reporter(received, expected) }
+            }
+        }
+    }
+
+    private var originalDownloads: [UUID: OriginalTransfer] = [:]
     private var lastStatusBroadcastAt: ContinuousClock.Instant?
 
     public init(database: LibraryDatabase, media: MediaPipeline, intelligence: IntelligenceEngine = IntelligenceEngine()) {
@@ -997,11 +1035,52 @@ public final actor DriveSyncEngine {
         using transport: any DriveTransport,
         remoteFileIDOverride: String? = nil
     ) async throws -> URL {
-        if let inFlight = originalDownloads[assetID] { return try await inFlight.value }
-        let task = Task { try await copyOriginal(for: assetID, using: transport, remoteFileIDOverride: remoteFileIDOverride) }
-        originalDownloads[assetID] = task
-        defer { originalDownloads.removeValue(forKey: assetID) }
-        return try await task.value
+        while let transfer = originalDownloads[assetID], transfer.task.isCancelled {
+            _ = await transfer.task.result
+            if originalDownloads[assetID]?.id == transfer.id {
+                originalDownloads.removeValue(forKey: assetID)
+            }
+        }
+        try Task.checkCancellation()
+        let consumer = UUID()
+        let transfer: OriginalTransfer
+        if var existing = originalDownloads[assetID] {
+            existing.consumers.insert(consumer)
+            transfer = existing
+        } else {
+            let progress = OriginalTransferProgress()
+            let task = Task {
+                try await OriginalDownloadProgress.$reporter.withValue(progress.report) {
+                    try await copyOriginal(for: assetID, using: transport, remoteFileIDOverride: remoteFileIDOverride)
+                }
+            }
+            transfer = OriginalTransfer(id: UUID(), task: task, progress: progress, consumers: [consumer])
+        }
+        transfer.progress.subscribe(consumer, reporter: OriginalDownloadProgress.reporter)
+        originalDownloads[assetID] = transfer
+        defer { finishOriginalTransfer(assetID, transferID: transfer.id, consumer: consumer, cancel: false) }
+        return try await withTaskCancellationHandler {
+            let url = try await transfer.task.value
+            try Task.checkCancellation()
+            return url
+        } onCancel: {
+            Task { await self.finishOriginalTransfer(assetID, transferID: transfer.id, consumer: consumer, cancel: true) }
+        }
+    }
+
+    private func finishOriginalTransfer(_ assetID: UUID, transferID: UUID, consumer: UUID, cancel: Bool) {
+        guard var transfer = originalDownloads[assetID], transfer.id == transferID else { return }
+        transfer.consumers.remove(consumer)
+        transfer.progress.unsubscribe(consumer)
+        if transfer.consumers.isEmpty {
+            if cancel {
+                transfer.task.cancel()
+            } else {
+                originalDownloads.removeValue(forKey: assetID)
+                return
+            }
+        }
+        originalDownloads[assetID] = transfer
     }
 
     private func copyOriginal(
@@ -1016,6 +1095,7 @@ public final actor DriveSyncEngine {
         let target = media.staging.appending(path: "original-" + assetID.uuidString)
         defer { try? FileManager.default.removeItem(at: target) }
         try await transport.downloadFile(fileID: remote, to: target)
+        try Task.checkCancellation()
         if remoteFileIDOverride != nil, !asset.contentHash.isEmpty,
            try MediaPipeline.digests(target).sha256 != asset.contentHash {
             throw DriveTransportError.invalidResponse("副后端原件内容与素材记录不一致。")

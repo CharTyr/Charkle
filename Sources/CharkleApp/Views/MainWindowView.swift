@@ -41,6 +41,7 @@ public struct MainWindowView: View {
     @State private var showInboxBatchTriageSheet: Bool = false
     @State private var selectedTriageIDs: Set<UUID> = []
     @State private var galleryViewportWidth: CGFloat = 960
+    @State private var multiSelectPillHeight: CGFloat = 44
     @State private var windowContentWidth: CGFloat = 1280
     @State private var windowContentHeight: CGFloat = 800
     @State private var liveDraggedSidebarWidth: CGFloat? = nil
@@ -86,6 +87,28 @@ public struct MainWindowView: View {
 
     private var isMainWorkspaceOverlayPresented: Bool {
         coordinator.isModalOverlayPresented || showInboxBatchTriageSheet
+    }
+
+    private var isBottomSelectionToolbarVisible: Bool {
+        guard !isMainWorkspaceOverlayPresented else { return false }
+        switch coordinator.selectedDestination {
+        case .moodboardsHome, .moodboard, .pinterest:
+            return false
+        default:
+            return library.selectedAssetIDs.count >= 2
+        }
+    }
+
+    private var downloadActivityBottomClearance: CGFloat {
+        if isBottomSelectionToolbarVisible {
+            // Stack cleanly 12pt above the bottom-center multi-select pill (20pt bottom inset + pill height).
+            return 20 + multiSelectPillHeight + 12
+        }
+        if !isMainWorkspaceOverlayPresented, case .moodboard = coordinator.selectedDestination {
+            // Clear the moodboard bottom floating dock (16pt bottom inset + dock height + 12pt gap).
+            return 80
+        }
+        return 16
     }
 
     public init(
@@ -453,6 +476,35 @@ public struct MainWindowView: View {
             // Interactive Floating Liquid Glass Toasts (Top-Trailing, hover-pause + Undo countdown)
             CharkleToastOverlay(coordinator: coordinator)
                 .zIndex(300)
+
+            if !library.originalDownloads.batches.isEmpty {
+                let showInspectorChrome = coordinator.isInspectorVisible
+                    && coordinator.selectedDestination != .pinterest
+                    && !isMainWorkspaceOverlayPresented
+                let showSidebarChrome = isSidebarVisible && !isMainWorkspaceOverlayPresented
+                OriginalDownloadActivityView(center: library.originalDownloads) { ids in
+                    coordinator.selectedDestination = .allItems
+                    coordinator.applySavedLayoutMode(for: .allItems)
+                    searchDebounceTask?.cancel()
+                    searchDraft = ""
+                    Task {
+                        await library.applyDestination(.allItems)
+                        guard coordinator.selectedDestination == .allItems else { return }
+                        library.selectedAssetIDs = Set(ids)
+                        coordinator.focusedStageAssetID = ids.first
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, downloadActivityBottomClearance)
+                .padding(.leading, showSidebarChrome ? effectiveSidebarTargetWidth + 1 : 0)
+                .padding(.trailing, showInspectorChrome ? effectiveInspectorWidth + 1 : 0)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .animation(
+                    CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion),
+                    value: downloadActivityBottomClearance
+                )
+                .zIndex(290)
+            }
         }
         .coordinateSpace(name: "mainWorkspace")
         .environment(\.charkleAccentSource, coordinator.accentSource)
@@ -711,8 +763,7 @@ public struct MainWindowView: View {
                     },
                     onCopyAssets: { ids in
                         Task {
-                            let count = await library.copyAssetsToPasteboard(ids)
-                            coordinator.showToast("已拷贝 \(count) 项素材到剪贴板", icon: "doc.on.doc")
+                            await library.copyAssetsWithFeedback(ids)
                         }
                     },
                     onRevealInFinder: { id in
@@ -785,6 +836,7 @@ public struct MainWindowView: View {
                     onCutAssets: { ids in
                         Task {
                             let count = await library.cutAssets(ids)
+                            guard count > 0 else { return }
                             coordinator.showToast("已剪切 \(count) 项素材", icon: "scissors")
                         }
                     },
@@ -843,13 +895,13 @@ public struct MainWindowView: View {
                     },
                     onCopyAssets: { ids in
                         Task {
-                            let count = await library.copyAssetsToPasteboard(ids)
-                            coordinator.showToast("已拷贝 \(count) 项素材到剪贴板", icon: "doc.on.doc")
+                            await library.copyAssetsWithFeedback(ids)
                         }
                     },
                     onCutAssets: { ids in
                         Task {
                             let count = await library.cutAssets(ids)
+                            guard count > 0 else { return }
                             coordinator.showToast("已剪切 \(count) 项素材，前往目标文件夹或情绪板按 ⌘V 移动", icon: "scissors")
                         }
                     },
@@ -1129,13 +1181,13 @@ public struct MainWindowView: View {
                         onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } },
                         onCopyAssets: { ids in
                             Task {
-                                let count = await library.copyAssetsToPasteboard(ids)
-                                coordinator.showToast("已拷贝 \(count) 项素材到剪贴板", icon: "doc.on.doc")
+                                await library.copyAssetsWithFeedback(ids)
                             }
                         },
                         onCutAssets: { ids in
                             Task {
                                 let count = await library.cutAssets(ids)
+                                guard count > 0 else { return }
                                 coordinator.showToast("已剪切 \(count) 项素材，前往目标文件夹按 ⌘V 移动", icon: "scissors")
                             }
                         },
@@ -1166,16 +1218,6 @@ public struct MainWindowView: View {
                         },
                         onPermanentlyDeleteAssets: { ids in
                             pendingPermanentDeleteIDs = ids
-                        },
-                        onResolveDragFileURL: { assetID in
-                            if let primaryURL = library.cachedPrimaryDragFileURL(for: assetID) {
-                                return primaryURL
-                            }
-                            if let asset = library.allAssetsByID[assetID],
-                               let original = library.engine.cachedOriginalURL(for: asset) {
-                                return original
-                            }
-                            return nil
                         },
                         onZoomColumnWidth: { newWidth in
                             let clamped = Double(max(130, min(420, newWidth)))
@@ -1217,7 +1259,7 @@ public struct MainWindowView: View {
                         onReorderAssets: coordinator.selectedDestination == .trash ? nil : { draggedIDs, targetAssetID, zone in
                             handleGalleryDragReorder(draggedIDs: draggedIDs, targetAssetID: targetAssetID, zone: zone)
                         }
-                    )
+                    ).exportingOriginals(with: library.masonryDragExport)
                 )
             }
 
@@ -1270,6 +1312,13 @@ public struct MainWindowView: View {
                 VStack {
                     Spacer()
                     multiSelectFloatingActionPill
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            ceil(proxy.size.height)
+                        } action: { _, newHeight in
+                            if newHeight > 10, abs(newHeight - multiSelectPillHeight) >= 1 {
+                                multiSelectPillHeight = newHeight
+                            }
+                        }
                         .padding(.bottom, 20)
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -3489,13 +3538,13 @@ public struct MainWindowView: View {
                     onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } },
                     onCopyAssets: { ids in
                         Task {
-                            let count = await library.copyAssetsToPasteboard(ids)
-                            coordinator.showToast("已拷贝 \(count) 项素材到剪贴板", icon: "doc.on.doc")
+                            await library.copyAssetsWithFeedback(ids)
                         }
                     },
                     onCutAssets: { ids in
                         Task {
                             let count = await library.cutAssets(ids)
+                            guard count > 0 else { return }
                             coordinator.showToast("已剪切 \(count) 项素材，可按 ⌘V 粘贴到其他情绪板或文件夹", icon: "scissors")
                         }
                     },

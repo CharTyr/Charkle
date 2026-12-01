@@ -1,16 +1,31 @@
 import Foundation
 import Synchronization
 
+/// Keeps a group of originals available until its consumer releases the lease.
+public final class OriginalCacheLease: Sendable {
+    private let release: @Sendable () -> Void
+
+    init(release: @escaping @Sendable () -> Void) {
+        self.release = release
+    }
+
+    deinit { release() }
+}
+
 final class PlaybackLeases: Sendable {
-    private let leases = Mutex<[UUID: UUID]>([:])
+    private let leases = Mutex<[UUID: Set<UUID>]>([:])
 
     var assetIDs: Set<UUID> {
-        leases.withLock { Set($0.values) }
+        leases.withLock { $0.values.reduce(into: Set<UUID>()) { $0.formUnion($1) } }
     }
 
     func begin(for assetID: UUID) -> UUID {
+        begin(for: [assetID])
+    }
+
+    func begin(for assetIDs: Set<UUID>) -> UUID {
         let token = UUID()
-        leases.withLock { $0[token] = assetID }
+        leases.withLock { $0[token] = assetIDs }
         return token
     }
 
@@ -24,7 +39,7 @@ final class PlaybackLeases: Sendable {
 
     func withUnleasedAsset<T>(_ assetID: UUID, perform: () throws -> T) rethrows -> T? {
         try leases.withLock { active in
-            guard !active.values.contains(assetID) else { return nil }
+            guard !active.values.contains(where: { $0.contains(assetID) }) else { return nil }
             return try perform()
         }
     }

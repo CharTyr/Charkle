@@ -55,7 +55,8 @@ private final class NotchDropHostingView: NSHostingView<NotchShelfView> {
             NSPasteboard.PasteboardType(UTType.gif.identifier),
             NSPasteboard.PasteboardType(UTType.webP.identifier),
             NSPasteboard.PasteboardType(UTType.image.identifier),
-            .string
+            .string,
+            CharkleDragIdentifiers.internalPasteboardType
         ]
         types.append(contentsOf: NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
         return types
@@ -194,7 +195,8 @@ private final class NotchSensorView: NSView {
             NSPasteboard.PasteboardType(UTType.gif.identifier),
             NSPasteboard.PasteboardType(UTType.webP.identifier),
             NSPasteboard.PasteboardType(UTType.image.identifier),
-            .string
+            .string,
+            CharkleDragIdentifiers.internalPasteboardType
         ]
         types.append(contentsOf: NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
         registerForDraggedTypes(types)
@@ -305,6 +307,7 @@ public final class NotchShelfController {
     private let hoverVelocityTracker = PointerVelocityTracker()
     private var panelOrderOutWorkItem: DispatchWorkItem?
     private var bannerResetTask: Task<Void, Never>?
+    private var isShowingOriginalDownloadProcessing = false
     private let promiseQueue = OperationQueue()
 
     private var isSensorDragging = false
@@ -676,6 +679,7 @@ public final class NotchShelfController {
 
     /// Shows an active in-progress spinner in the Notch Shelf (e.g. while downloading X post media).
     public func showProcessing(_ message: String) {
+        isShowingOriginalDownloadProcessing = false
         expand(trigger: .statusBanner)
         bannerResetTask?.cancel()
         cancelAutoCollapse()
@@ -683,8 +687,21 @@ public final class NotchShelfController {
         shelfState.processingMessage = message
     }
 
+    func showOriginalDownloadProcessing(_ message: String) {
+        showProcessing(message)
+        isShowingOriginalDownloadProcessing = true
+    }
+
+    func clearOriginalDownloadProcessing() {
+        guard isShowingOriginalDownloadProcessing else { return }
+        isShowingOriginalDownloadProcessing = false
+        shelfState.processingMessage = nil
+        scheduleAutoCollapse()
+    }
+
     /// Shows a brief confirmation in the Notch Shelf (e.g. after screenshot, clipboard, or X post collect).
     public func flashConfirmation(_ message: String) {
+        isShowingOriginalDownloadProcessing = false
         expand(trigger: .statusBanner)
         bannerResetTask?.cancel()
         shelfState.processingMessage = nil
@@ -752,7 +769,7 @@ public final class NotchShelfController {
                 self.library.selectedAssetIDs = [asset.id]
                 self.coordinator.openQuickLook(assetID: asset.id, playlist: [asset.id])
             },
-            onResolveDragFileURL: { [weak self] assetID in
+            onResolveCompactDragFileURL: { [weak self] assetID in
                 guard let self else { return nil }
                 return self.library.cachedPrimaryDragFileURL(for: assetID)
             },
@@ -1288,8 +1305,7 @@ public final class NotchShelfController {
         let cc = dragPB.changeCount
         if cc != lastObservedDragPasteboardChangeCount {
             lastObservedDragPasteboardChangeCount = cc
-            let rawString = dragPB.string(forType: .string) ?? ""
-            cachedDragPBIsInternal = CharkleDragIdentifiers.isInternalDrag(rawString)
+            cachedDragPBIsInternal = CharkleDragPasteboardResolver.isInternalDrag(pasteboard: dragPB)
             cachedDragPBHasDroppable = !cachedDragPBIsInternal && dragPasteboardHasDroppablePayload(dragPB)
             cachedDragPBItemCount = cachedDragPBIsInternal ? 0 : max(1, dragPB.pasteboardItems?.count ?? 1)
         }

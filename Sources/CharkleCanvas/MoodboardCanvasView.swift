@@ -328,7 +328,7 @@ public struct MoodboardCanvasView: View {
                     ensureFreeformModeIfLegacy()
                 }
             }
-            .onDrop(of: [.fileURL, .url, .image, .plainText], isTargeted: $isDropTargeted) { providers, location in
+            .onDrop(of: [CharkleDragIdentifiers.internalDragUTType, .fileURL, .url, .image, .plainText], isTargeted: $isDropTargeted) { providers, location in
                 handleCanvasDrop(providers: providers, screenLocation: location)
             }
             .onChange(of: pasteAndMoveRequest?.id) {
@@ -2843,6 +2843,12 @@ public struct MoodboardCanvasView: View {
         }
 
         Task {
+            if let privatePayload = await CharkleDragPasteboardResolver.resolvePrivateProviders(providers) {
+                if !privatePayload.assetIDs.isEmpty {
+                    callbacks.onDropLibraryAssetIDs(privatePayload.assetIDs, dropPoint)
+                }
+                return
+            }
             var internalIDs: [UUID] = []
             var externalInputs: [CaptureInput] = []
 

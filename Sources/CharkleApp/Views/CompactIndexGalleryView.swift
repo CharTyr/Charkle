@@ -291,7 +291,7 @@ public struct CompactIndexGalleryView: View {
             CanvasDropRingOverlay(isTargeted: isStageDropTargeted && dropTargetedCardID == nil, padding: 12, fillOpacity: 0.05)
         }
         .coordinateSpace(name: "compactStage")
-        .onDrop(of: [.fileURL, .url, .png, .tiff, .plainText], isTargeted: $isStageDropTargeted) { providers in
+        .onDrop(of: [CharkleDragIdentifiers.internalDragUTType, .fileURL, .url, .png, .tiff, .plainText], isTargeted: $isStageDropTargeted) { providers in
             handleStageBackgroundDrop(providers: providers)
         }
         .onAppear {
@@ -540,7 +540,7 @@ public struct CompactIndexGalleryView: View {
                 activePopoverGroupID = (activePopoverGroupID == gid) ? nil : gid
             },
             onCopyPrimaryFile: {
-                copyPrimaryFileWithToast(for: asset, siblings: siblings)
+                Task { await library.copyAssetsWithFeedback([asset.id]) }
             },
             onTrashAsset: {
                 let targets = effectiveSelectionIDs(including: asset.id)
@@ -599,7 +599,7 @@ public struct CompactIndexGalleryView: View {
             }
         }
         .onDrop(
-            of: [.plainText, .fileURL],
+            of: [CharkleDragIdentifiers.internalDragUTType, .plainText, .fileURL],
             delegate: CompactCardStackDropDelegate(
                 targetAsset: asset,
                 library: library,
@@ -649,24 +649,6 @@ public struct CompactIndexGalleryView: View {
         }
         lastClickedAssetID = asset.id
         coordinator.focusedStageAssetID = asset.id
-    }
-
-    private func copyPrimaryFileWithToast(for asset: AssetRecord, siblings: [AssetRecord]) {
-        Task {
-            let count = await library.copyAssetsToPasteboard([asset.id], preferStackPrimary: true)
-            guard count > 0 else {
-                coordinator.showToast("尚未找到本地原文件缓存", icon: "exclamationmark.triangle", tone: .warning)
-                return
-            }
-            let primary = library.primaryVersionAsset(for: asset.id) ?? asset
-            let vNum = primary.richMetadata?.versionStack?.versionNumber ?? 1
-            let suffix = siblings.count > 1 ? " (v\(vNum))" : ""
-            coordinator.showToast(
-                "已拷贝「\(primary.title)\(suffix)」",
-                icon: "doc.on.doc.fill",
-                tone: .success
-            )
-        }
     }
 
     private func makeDragItemProvider(for ids: [UUID]) -> NSItemProvider {
@@ -777,14 +759,7 @@ public struct CompactIndexGalleryView: View {
             Divider()
 
             Button {
-                if targets.count == 1 {
-                    copyPrimaryFileWithToast(for: asset, siblings: siblings)
-                } else {
-                    Task {
-                        let count = await library.copyAssetsToPasteboard(targets, preferStackPrimary: true)
-                        coordinator.showToast("已拷贝 \(count) 项原文件", icon: "doc.on.doc")
-                    }
-                }
+                Task { await library.copyAssetsWithFeedback(targets) }
             } label: {
                 Label(isMulti ? "拷贝 \(targets.count) 项" : "拷贝", systemImage: "doc.on.doc")
             }
@@ -792,6 +767,7 @@ public struct CompactIndexGalleryView: View {
             Button {
                 Task {
                     let count = await library.cutAssets(targets)
+                    guard count > 0 else { return }
                     coordinator.showToast("已剪切 \(count) 项素材", icon: "scissors")
                 }
             } label: {
@@ -1124,7 +1100,12 @@ public struct CompactIndexGalleryView: View {
     // MARK: - Stage Drop & Instant 0ms Keyboard Navigation
 
     private func handleStageBackgroundDrop(providers: [NSItemProvider]) -> Bool {
-        let syncPayload = CharkleDragPasteboardResolver.resolveSynchronously { url in
+        let dragPasteboard = NSPasteboard(name: .drag)
+        if CharkleDragPasteboardResolver.isInternalDrag(pasteboard: dragPasteboard)
+            || providers.contains(where: { $0.hasItemConformingToTypeIdentifier(CharkleDragIdentifiers.internalDragUTType.identifier) }) {
+            return false
+        }
+        let syncPayload = CharkleDragPasteboardResolver.resolveSynchronously(from: dragPasteboard) { url in
             library.resolveInternalCachedAssetID(for: url)
         }
         if syncPayload.hasInternalPayload {
@@ -1134,7 +1115,7 @@ public struct CompactIndexGalleryView: View {
             onDropExternalInputs(syncPayload.externalFileURLs.map { .fileURL($0) })
             return true
         }
-        let inputs = ClipboardCollector.extractInputs(from: NSPasteboard(name: .drag))
+        let inputs = ClipboardCollector.extractInputs(from: dragPasteboard)
         guard !inputs.isEmpty else { return false }
         onDropExternalInputs(inputs)
         return true
@@ -1184,20 +1165,14 @@ public struct CompactIndexGalleryView: View {
             case "c":
                 guard !library.selectedAssetIDs.isEmpty else { return event }
                 let ids = Array(library.selectedAssetIDs)
-                if ids.count == 1, let single = library.allAssetsByID[ids[0]] {
-                    copyPrimaryFileWithToast(for: single, siblings: library.versionStackSiblings(for: single.id))
-                } else {
-                    Task {
-                        let count = await library.copyAssetsToPasteboard(ids, preferStackPrimary: true)
-                        coordinator.showToast("已拷贝 \(count) 项原文件", icon: "doc.on.doc")
-                    }
-                }
+                Task { await library.copyAssetsWithFeedback(ids) }
                 return nil
             case "x":
                 guard !library.selectedAssetIDs.isEmpty else { return event }
                 let ids = Array(library.selectedAssetIDs)
                 Task {
                     let count = await library.cutAssets(ids)
+                    guard count > 0 else { return }
                     coordinator.showToast("已剪切 \(count) 项素材", icon: "scissors")
                 }
                 return nil
@@ -2326,7 +2301,9 @@ private struct CompactCardStackDropDelegate: DropDelegate {
             library.resolveInternalCachedAssetID(for: url)
         }
         let otherInternal = payload.assetIDs.filter { $0 != targetAsset.id }
-        if !otherInternal.isEmpty || !payload.externalFileURLs.isEmpty {
+        if !otherInternal.isEmpty
+            || (!payload.hasInternalPayload && info.hasItemsConforming(to: [CharkleDragIdentifiers.internalDragUTType]))
+            || !payload.externalFileURLs.isEmpty {
             dropTargetedCardID = targetAsset.id
         }
     }
@@ -2349,6 +2326,21 @@ private struct CompactCardStackDropDelegate: DropDelegate {
             var combined = otherInternal
             combined.append(targetAsset.id)
             onMergeAssets(combined, targetAsset.id)
+            return true
+        }
+        if payload.hasInternalPayload {
+            return false
+        }
+        if info.hasItemsConforming(to: [CharkleDragIdentifiers.internalDragUTType]) {
+            let providers = info.itemProviders(for: [CharkleDragIdentifiers.internalDragUTType])
+            let targetID = targetAsset.id
+            let merge = onMergeAssets
+            Task { @MainActor in
+                guard let privatePayload = await CharkleDragPasteboardResolver.resolvePrivateProviders(providers) else { return }
+                let other = privatePayload.assetIDs.filter { $0 != targetID }
+                guard !other.isEmpty else { return }
+                merge(other + [targetID], targetID)
+            }
             return true
         }
         if !payload.externalFileURLs.isEmpty {

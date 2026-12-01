@@ -1433,12 +1433,7 @@ private struct FilmstripScrubberBar<ContextMenuContent: View>: View {
     @State private var dropIndicator: (targetID: UUID, zone: AssetReorderZone)? = nil
 
     private var dropUTTypes: [UTType] {
-        var types: [UTType] = []
-        if let custom = UTType(CharkleDragIdentifiers.internalPasteboardType.rawValue) {
-            types.append(custom)
-        }
-        types.append(.plainText)
-        return types
+        [CharkleDragIdentifiers.internalDragUTType, .plainText]
     }
 
     var body: some View {
@@ -1625,9 +1620,8 @@ private struct FilmstripCardDropDelegate: DropDelegate {
         let raw = dragPB.string(forType: CharkleDragIdentifiers.internalPasteboardType)
             ?? dragPB.pasteboardItems?.first?.string(forType: CharkleDragIdentifiers.internalPasteboardType)
             ?? dragPB.string(forType: .string)
-        let customID = CharkleDragIdentifiers.internalPasteboardType.rawValue
         let hasInternalType = (dragPB.types?.contains(CharkleDragIdentifiers.internalPasteboardType) == true)
-            || (UTType(customID).map { info.hasItemsConforming(to: [$0]) } ?? false)
+            || info.hasItemsConforming(to: [CharkleDragIdentifiers.internalDragUTType])
         return FilmstripDragSession.resolveLiveIDs(
             session: &activeDragSession,
             pasteboardChangeCount: dragPB.changeCount,
@@ -1658,11 +1652,7 @@ private struct FilmstripCardDropDelegate: DropDelegate {
         if !liveIDs.isEmpty {
             return !liveIDs.contains(targetItemID)
         }
-        if let customUT = UTType(CharkleDragIdentifiers.internalPasteboardType.rawValue),
-           info.hasItemsConforming(to: [customUT]) {
-            return true
-        }
-        return false
+        return info.hasItemsConforming(to: [CharkleDragIdentifiers.internalDragUTType])
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
@@ -1672,10 +1662,8 @@ private struct FilmstripCardDropDelegate: DropDelegate {
             canAccept = false
         } else if !liveIDs.isEmpty {
             canAccept = !liveIDs.contains(targetItemID)
-        } else if let customUT = UTType(CharkleDragIdentifiers.internalPasteboardType.rawValue) {
-            canAccept = info.hasItemsConforming(to: [customUT])
         } else {
-            canAccept = false
+            canAccept = info.hasItemsConforming(to: [CharkleDragIdentifiers.internalDragUTType])
         }
         guard canAccept else {
             if dropIndicator?.targetID == targetItemID {
@@ -1709,8 +1697,7 @@ private struct FilmstripCardDropDelegate: DropDelegate {
             return true
         }
 
-        let customID = CharkleDragIdentifiers.internalPasteboardType.rawValue
-        guard let customUT = UTType(customID) else { return false }
+        let customUT = CharkleDragIdentifiers.internalDragUTType
         let targetID = targetItemID
         let currentAssets = assets
         let dropLocation = info.location
@@ -1718,7 +1705,7 @@ private struct FilmstripCardDropDelegate: DropDelegate {
         let tgtIndex = targetIndex
         let callbackBox = FilmstripReorderCallbackBox(onReorderAssets)
         for provider in info.itemProviders(for: [customUT]) {
-            provider.loadDataRepresentation(forTypeIdentifier: customID) { data, _ in
+            provider.loadDataRepresentation(forTypeIdentifier: customUT.identifier) { data, _ in
                 guard let data, let raw = String(data: data, encoding: .utf8) else { return }
                 Task { @MainActor in
                     guard let ids = CharkleDragIdentifiers.decodeAssetIDs(from: raw),

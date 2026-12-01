@@ -322,7 +322,8 @@ struct PureRefCodecTests {
 
         #expect(libraryStore.contains("let item = NSPasteboardItem()"))
         #expect(libraryStore.contains("pb.writeObjects([item])"))
-        #expect(mainWindow.contains("cachedOriginalURL(for: asset)"))
+        #expect(mainWindow.contains("exportingOriginals(with: library.masonryDragExport)"))
+        #expect(libraryStore.contains("cachedOriginal: { [engine] asset in engine.cachedOriginalURL(for: asset) }"))
         #expect(mainWindow.contains("exportAssetsToPureRef("))
         #expect(mainWindow.contains("exportCurrentBoardToPureRef("))
         #expect(masonry.contains("发送到 PureRef"))

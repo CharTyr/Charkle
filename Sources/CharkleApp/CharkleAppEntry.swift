@@ -521,6 +521,26 @@ public final class CharkleRuntime {
             }
         )
 
+        library.originalDownloads.onBackgroundStatus = { [weak self] message, isActive in
+            guard let self else { return }
+            if !isActive {
+                guard !library.originalDownloads.batches.contains(where: \.isActive) else { return }
+                notchController?.clearOriginalDownloadProcessing()
+            }
+            guard coordinator.notchShelfEnabled,
+                  !NSApplication.shared.windows.contains(where: {
+                      isMainWorkspaceWindow($0) && !$0.isMiniaturized && $0.occlusionState.contains(.visible)
+                  }) else {
+                // Main window became visible or shelf was disabled while downloading: clear any stuck shelf spinner.
+                notchController?.clearOriginalDownloadProcessing()
+                return
+            }
+            if isActive {
+                notchController?.showOriginalDownloadProcessing(message)
+            } else {
+                notchController?.flashConfirmation(message)
+            }
+        }
         syncHotkeys(enabled: coordinator.globalHotkeysEnabled)
     }
 

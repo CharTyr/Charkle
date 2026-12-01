@@ -452,7 +452,7 @@ public struct SidebarView: View {
                     tooltip: library.inboxCount > 0 ? "收件箱 (\(library.inboxCount))" : "收件箱",
                     isDropHighlighted: dropTargetedInbox
                 )
-                .onDrop(of: [.plainText, .fileURL, .url, .image], isTargeted: $dropTargetedInbox) { providers in
+                .onDrop(of: [CharkleDragIdentifiers.internalDragUTType, .plainText, .fileURL, .url, .image], isTargeted: $dropTargetedInbox) { providers in
                     handleDrop(providers: providers, folderID: nil, boardID: nil)
                 }
                 .contextMenu {
@@ -530,7 +530,7 @@ public struct SidebarView: View {
                         }
                     }
                     .onDrop(
-                        of: [.plainText, .fileURL, .url, .image],
+                        of: [CharkleDragIdentifiers.internalDragUTType, .plainText, .fileURL, .url, .image],
                         isTargeted: Binding(
                             get: { dropTargetedFolderID == folder.id },
                             set: { targeted in
@@ -933,7 +933,7 @@ public struct SidebarView: View {
                     badgeCount: library.inboxCount,
                     isDropHighlighted: dropTargetedInbox
                 )
-                .onDrop(of: [.plainText, .fileURL, .url, .image], isTargeted: $dropTargetedInbox) { providers in
+                .onDrop(of: [CharkleDragIdentifiers.internalDragUTType, .plainText, .fileURL, .url, .image], isTargeted: $dropTargetedInbox) { providers in
                     handleDrop(providers: providers, folderID: nil, boardID: nil)
                 }
                 .contextMenu {
@@ -1029,7 +1029,7 @@ public struct SidebarView: View {
                         isDropHighlighted: dropTargetedBoardID == board.id
                     )
                     .onDrop(
-                        of: [.plainText, .fileURL, .url, .image],
+                        of: [CharkleDragIdentifiers.internalDragUTType, .plainText, .fileURL, .url, .image],
                         isTargeted: Binding(
                             get: { dropTargetedBoardID == board.id },
                             set: { targeted in
@@ -1205,7 +1205,7 @@ public struct SidebarView: View {
                         .fill(dropTargetedFolderRoot && draggingSidebarSection == nil ? activeAccent.opacity(0.14) : Color.clear)
                         .padding(.horizontal, 8)
                 )
-                .onDrop(of: [.plainText, .fileURL, .url], isTargeted: $dropTargetedFolderRoot) { providers in
+                .onDrop(of: [CharkleDragIdentifiers.internalDragUTType, .plainText, .fileURL, .url], isTargeted: $dropTargetedFolderRoot) { providers in
                     guard draggingSidebarSection == nil else { return false }
                     return handleFolderHeaderDrop(providers: providers)
                 }
@@ -1221,7 +1221,7 @@ public struct SidebarView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .onDrop(of: [.fileURL, .url], isTargeted: $dropTargetedFolderRoot) { providers in
+                        .onDrop(of: [CharkleDragIdentifiers.internalDragUTType, .plainText, .fileURL, .url], isTargeted: $dropTargetedFolderRoot) { providers in
                             guard draggingSidebarSection == nil else { return false }
                             return handleFolderHeaderDrop(providers: providers)
                         }
@@ -1594,7 +1594,7 @@ public struct SidebarView: View {
         }
         .contentShape(Rectangle())
         .onDrop(
-            of: [.plainText, .fileURL, .url],
+            of: [CharkleDragIdentifiers.internalDragUTType, .plainText, .fileURL, .url],
             isTargeted: Binding(
                 get: { dropTargetedSlot == slotKey },
                 set: { targeted in
@@ -1758,7 +1758,7 @@ public struct SidebarView: View {
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
             }
             .onDrop(
-                of: [.plainText, .fileURL, .url, .image],
+                of: [CharkleDragIdentifiers.internalDragUTType, .plainText, .fileURL, .url, .image],
                 isTargeted: Binding(
                     get: { dropTargetedFolderID == folder.id },
                     set: { targeted in
@@ -2409,7 +2409,13 @@ extension SidebarView {
             var internalAssetIDs: [UUID] = syncPayload.assetIDs
             var externalInputs: [CaptureInput] = syncPayload.externalFileURLs.map { .fileURL($0) }
 
-            if syncPayload.isEmpty {
+            if syncPayload.isEmpty,
+               let privatePayload = await CharkleDragPasteboardResolver.resolvePrivateProviders(providers) {
+                draggedFolderIDs = privatePayload.folderIDs
+                internalAssetIDs = privatePayload.assetIDs
+            }
+
+            if syncPayload.isEmpty, draggedFolderIDs.isEmpty, internalAssetIDs.isEmpty {
                 for provider in providers {
                     if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
                        let str = await loadText(provider) {
@@ -2475,7 +2481,13 @@ extension SidebarView {
             var internalAssetIDs: [UUID] = syncPayload.assetIDs
             var externalInputs: [CaptureInput] = syncPayload.externalFileURLs.map { .fileURL($0) }
 
-            if syncPayload.isEmpty {
+            if syncPayload.isEmpty,
+               let privatePayload = await CharkleDragPasteboardResolver.resolvePrivateProviders(providers) {
+                draggedFolderIDs = privatePayload.folderIDs
+                internalAssetIDs = privatePayload.assetIDs
+            }
+
+            if syncPayload.isEmpty, draggedFolderIDs.isEmpty, internalAssetIDs.isEmpty {
                 for provider in providers {
                     if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
                        let str = await loadText(provider) {
@@ -2565,7 +2577,13 @@ extension SidebarView {
             var internalIDs: [UUID] = syncPayload.assetIDs
             var externalInputs: [CaptureInput] = syncPayload.externalFileURLs.map { .fileURL($0) }
 
-            if syncPayload.isEmpty {
+            if syncPayload.isEmpty,
+               let privatePayload = await CharkleDragPasteboardResolver.resolvePrivateProviders(providers) {
+                draggedFolderIDs = privatePayload.folderIDs
+                internalIDs = privatePayload.assetIDs
+            }
+
+            if syncPayload.isEmpty, draggedFolderIDs.isEmpty, internalIDs.isEmpty {
                 for provider in providers {
                     var plainTextCandidate: String?
                     if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),

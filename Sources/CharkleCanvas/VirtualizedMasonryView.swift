@@ -726,7 +726,7 @@ public struct MasonryCallbacks {
     public var onTrashAssets: ([UUID]) -> Void
     public var onRestoreAssets: ([UUID]) -> Void
     public var onPermanentlyDeleteAssets: ([UUID]) -> Void
-    public var onResolveDragFileURL: (UUID) -> URL?
+    package var dragExport: MasonryDragExport?
     public var onZoomColumnWidth: ((CGFloat) -> Void)?
     public var onMergeIntoVersionStack: ([UUID], UUID?) -> Void
     public var onSetPrimaryVersion: (UUID) -> Void
@@ -756,7 +756,6 @@ public struct MasonryCallbacks {
         onTrashAssets: @escaping ([UUID]) -> Void = { _ in },
         onRestoreAssets: @escaping ([UUID]) -> Void = { _ in },
         onPermanentlyDeleteAssets: @escaping ([UUID]) -> Void = { _ in },
-        onResolveDragFileURL: @escaping (UUID) -> URL? = { _ in nil },
         onZoomColumnWidth: ((CGFloat) -> Void)? = nil,
         onMergeIntoVersionStack: @escaping ([UUID], UUID?) -> Void = { _, _ in },
         onSetPrimaryVersion: @escaping (UUID) -> Void = { _ in },
@@ -785,7 +784,6 @@ public struct MasonryCallbacks {
         self.onTrashAssets = onTrashAssets
         self.onRestoreAssets = onRestoreAssets
         self.onPermanentlyDeleteAssets = onPermanentlyDeleteAssets
-        self.onResolveDragFileURL = onResolveDragFileURL
         self.onZoomColumnWidth = onZoomColumnWidth
         self.onMergeIntoVersionStack = onMergeIntoVersionStack
         self.onSetPrimaryVersion = onSetPrimaryVersion
@@ -795,6 +793,12 @@ public struct MasonryCallbacks {
         self.onAddToSpecificMoodboard = onAddToSpecificMoodboard
         self.onCreateMoodboardWithAssets = onCreateMoodboardWithAssets
         self.onReorderAssets = onReorderAssets
+    }
+
+    package func exportingOriginals(with export: MasonryDragExport) -> Self {
+        var callbacks = self
+        callbacks.dragExport = export
+        return callbacks
     }
 }
 
@@ -2586,8 +2590,14 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
         paneTransitionTargetWidth != nil && CFAbsoluteTimeGetCurrent() < paneTransitionDeadline
     }
 
+    private struct ActiveDragSession {
+        let lease: OriginalCacheLease?
+        let feedback: MasonryDragFeedback?
+    }
+
     // O(1) pasteboard changeCount cache for zero-XPC `draggingUpdated`
     private var cachedDragChangeCount: Int = -1
+    private var activeDragSessions: [ObjectIdentifier: ActiveDragSession] = [:]
     private var cachedDragIsInternal: Bool = false
     private var cachedDragAssetIDs: [UUID] = []
 
@@ -4617,32 +4627,58 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
     }
 
     private func startCardDragSession(asset: AssetRecord, cardFrame: CGRect, event: NSEvent) {
+        guard !MasonryDragFileURLWaiter.isWaitingOnMainThread else { return }
         let ids = effectiveSelection(including: asset.id)
         let previewSize = CGSize(width: min(120, max(64, cardFrame.width)), height: min(120, max(64, cardFrame.height)))
         let baseOrigin = CGPoint(x: cardFrame.midX - previewSize.width * 0.5, y: cardFrame.midY - previewSize.height * 0.5)
 
-        // Item 0 ALWAYS carries ALL selected IDs for instant internal folder/moodboard drops (even 1,000+ items).
-        // Additional NSDraggingItems carry local file URLs (capped to 32) for dragging multiple files out to Finder/apps.
-        let maxExternalDragItems = 32
+        let encoded = CharkleDragIdentifiers.encode(assetIDs: ids)
+        let export = callbacks.dragExport
+        let exportAssets = export.map { export in
+            OriginalExport.deduplicatedPrimaryIDs(for: ids, primaryID: export.primaryID).compactMap(export.asset)
+        } ?? []
+        let lease = export?.leaseOriginals(Set(exportAssets.map(\.id)))
+        let originals = exportAssets.map { ($0, export?.cachedOriginal($0)) }
+        let uncached = originals.compactMap { asset, url in url == nil ? asset : nil }
+        let downloads = callbacks.dragExport?.prefetch(uncached) ?? [:]
+        let feedback = (!downloads.isEmpty ? callbacks.dragExport : nil).map {
+            MasonryDragFeedback(tickets: downloads, onIncomplete: $0.onIncomplete)
+        }
+        let fileURLWaiter = MasonryDragFileURLWaiter()
+
+        // Keep all selected IDs on item 0. File export uses only the deduplicated primaries.
+        var writers: [(UUID, any NSPasteboardWriting)] = []
+        writers.reserveCapacity(originals.count)
+        for (asset, url) in originals {
+            let internalIDs = writers.isEmpty ? encoded : nil
+            if let url {
+                let item = NSPasteboardItem()
+                item.setString(url.absoluteString, forType: .fileURL)
+                if let internalIDs { item.setString(internalIDs, forType: CharkleDragIdentifiers.internalPasteboardType) }
+                writers.append((asset.id, item))
+            } else if let ticket = downloads[asset.id], let feedback {
+                writers.append((asset.id, MasonryOriginalFilePromise(
+                    asset: asset,
+                    ticket: ticket,
+                    internalIDs: internalIDs,
+                    feedback: feedback,
+                    waiter: fileURLWaiter
+                )))
+            }
+        }
+        if writers.isEmpty {
+            let item = NSPasteboardItem()
+            item.setString(encoded, forType: CharkleDragIdentifiers.internalPasteboardType)
+            writers.append((asset.id, item))
+        }
+
         let maxVisibleStackPreviews = 4
         let tinyPlaceholder = NSImage(size: NSSize(width: 2, height: 2))
 
         var dragItems: [NSDraggingItem] = []
-        dragItems.reserveCapacity(min(ids.count, maxExternalDragItems))
-
-        for (idx, id) in ids.prefix(maxExternalDragItems).enumerated() {
-            let pbItem = NSPasteboardItem()
-            if idx == 0 {
-                let encoded = CharkleDragIdentifiers.encode(assetIDs: ids)
-                pbItem.setString(encoded, forType: CharkleDragIdentifiers.internalPasteboardType)
-                pbItem.setString(encoded, forType: .string)
-            }
-            if let localURL = callbacks.onResolveDragFileURL(id) {
-                pbItem.setString(localURL.absoluteString, forType: .fileURL)
-            } else if idx > 0 {
-                continue
-            }
-            let dragItem = NSDraggingItem(pasteboardWriter: pbItem)
+        dragItems.reserveCapacity(writers.count)
+        for (idx, (id, writer)) in writers.enumerated() {
+            let dragItem = NSDraggingItem(pasteboardWriter: writer)
             if idx < maxVisibleStackPreviews {
                 let img = loader?.cachedImage(for: id, tier: .grid520) ?? NSImage(size: previewSize)
                 let offset = CGFloat(idx) * 6
@@ -4658,8 +4694,12 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
             }
             dragItems.append(dragItem)
         }
-        guard !dragItems.isEmpty else { return }
         let session = beginDraggingSession(with: dragItems, event: event, source: self)
+        MasonryOriginalFilePromise.attachLazyFileURLProviders(
+            to: session.draggingPasteboard,
+            for: writers.map(\.1)
+        )
+        activeDragSessions[ObjectIdentifier(session)] = ActiveDragSession(lease: lease, feedback: feedback)
         session.draggingFormation = ids.count > 1 ? .pile : .default
     }
 
@@ -4668,7 +4708,30 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
     }
 
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        if let active = activeDragSessions.removeValue(forKey: ObjectIdentifier(session)) {
+            if let lease = active.lease {
+                // A receiver can read a file URL after the drag-end callback.
+                Task.detached {
+                    try? await Task.sleep(for: .seconds(60))
+                    withExtendedLifetime(lease) {}
+                }
+            }
+            if let feedback = active.feedback {
+                let droppedInApp = operation == .move || Self.isPointInsideOwnWindow(screenPoint)
+                feedback.dragEnded(droppedInApp: droppedInApp)
+            }
+        }
         clearDragReorderState()
+    }
+
+    private static func isPointInsideOwnWindow(_ screenPoint: NSPoint) -> Bool {
+        let windowNumber = NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0)
+        guard windowNumber > 0,
+              let window = NSApp.window(withWindowNumber: windowNumber),
+              window.isVisible,
+              !window.ignoresMouseEvents else { return false }
+        let windowPoint = window.convertPoint(fromScreen: screenPoint)
+        return window.contentView?.hitTest(windowPoint) != nil
     }
 
     // MARK: - Internal Card Reorder & External Drop Destination

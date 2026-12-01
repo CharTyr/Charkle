@@ -456,7 +456,8 @@ struct SwarmMacOSAuditTests {
         let conciseSpecMiddleDotExemptFiles: Set<String> = [
             "CompactIndexGalleryView.swift",
             "QuickLookDocumentStudioView.swift",
-            "InspectorView.swift"
+            "InspectorView.swift",
+            "OriginalDownloadActivityView.swift"
         ]
         var violations: [String] = []
 

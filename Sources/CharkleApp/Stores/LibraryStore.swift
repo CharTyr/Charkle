@@ -14,6 +14,7 @@ private let libraryStoreLogger = Logger(subsystem: "com.charkle.app", category: 
 public final class LibraryStore {
     public let engine: any CharkleEngineProtocol
     public let thumbnailLoader: ThumbnailImageLoader
+    let originalDownloads: OriginalDownloadCenter
     @ObservationIgnored private weak var coordinator: AppCoordinatorStore?
 
     public var assets: [AssetRecord] = [] {
@@ -82,6 +83,10 @@ public final class LibraryStore {
     public var cutAssetIDs: Set<UUID> = []
     public var copiedAssetIDs: [UUID] = []
     @ObservationIgnored private var lastInternalPasteboardChangeCount: Int?
+    @ObservationIgnored private var pasteboardPreparation: Task<PreparedPasteboardFiles?, Never>?
+    @ObservationIgnored private var pasteboardPreparationID: UUID?
+    @ObservationIgnored private var pasteboardLease: OriginalCacheLease?
+    @ObservationIgnored private var pasteboardLeaseMonitor: Task<Void, Never>?
 
     public var similarAssets: [ScoredAsset] = []
     public var isLoadingSimilarAssets: Bool = false
@@ -159,6 +164,12 @@ public final class LibraryStore {
         self.coordinator = coordinator
         self.engine = engine
         self.thumbnailLoader = ThumbnailImageLoader(engine: engine)
+        self.originalDownloads = OriginalDownloadCenter(lease: { engine.leaseOriginals(for: $0) }) {
+            try await engine.originalURL(for: $0)
+        }
+        self.originalDownloads.onSummary = { [weak coordinator] message in
+            coordinator?.showToast(message, icon: "arrow.down.circle")
+        }
         self.recentlyTouchedTags = UserDefaults.standard.stringArray(forKey: Self.recentTagsDefaultsKey) ?? []
         self.tagUsageFrequency = UserDefaults.standard.dictionary(forKey: Self.tagUsageFreqDefaultsKey) as? [String: Int] ?? [:]
         if let rawOrder = UserDefaults.standard.stringArray(forKey: Self.customAssetOrderDefaultsKey) {
@@ -188,6 +199,8 @@ public final class LibraryStore {
         activeRefreshAllTask?.cancel()
         activeRefreshAssetsTask?.cancel()
         enrichmentDebounceTask?.cancel()
+        pasteboardPreparation?.cancel()
+        pasteboardLeaseMonitor?.cancel()
         stopOriginalsWatcherForTermination()
         if let observer = enrichmentObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -1435,85 +1448,59 @@ public final class LibraryStore {
     /// configured local library folder if present, falling back to the cached original file.
     public func resolveFinderFileURL(for assetID: UUID) async -> URL? {
         let syncCfg = await engine.syncConfig()
-        return await resolveFinderFileURL(for: assetID, syncCfg: syncCfg)
-    }
-
-    private func resolveFinderFileURL(for assetID: UUID, syncCfg: DriveSyncConfig) async -> URL? {
         if let asset = allAssetsByID[assetID] {
-            if syncCfg.mode == .iCloudDrive {
-                let custom = syncCfg.iCloudCustomFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
-                let baseDir: URL? = if !custom.isEmpty {
-                    URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
-                } else if let cloudDocs = ICloudDriveTransport.macOSCloudDocsURL() {
-                    cloudDocs.appending(
-                        path: syncCfg.iCloudFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Charkle" : syncCfg.iCloudFolderName,
-                        directoryHint: .isDirectory
-                    )
-                } else {
-                    nil
-                }
-                if var candidate = baseDir {
-                    if let folderID = asset.folderID {
-                        for crumb in folderBreadcrumbs(for: folderID) {
-                            candidate = candidate.appending(path: crumb.name, directoryHint: .isDirectory)
-                        }
-                    } else {
-                        candidate = candidate.appending(path: "Inbox", directoryHint: .isDirectory)
-                    }
-                    candidate = candidate.appending(path: asset.fileName)
-                    if FileManager.default.fileExists(atPath: candidate.path) {
-                        return candidate
-                    }
-                }
-            } else if syncCfg.mode == .localOnly {
-                let rawRoot = syncCfg.localLibraryPath.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !rawRoot.isEmpty {
-                    var candidate = URL(fileURLWithPath: (rawRoot as NSString).expandingTildeInPath, isDirectory: true)
-                    if let folderID = asset.folderID {
-                        for crumb in folderBreadcrumbs(for: folderID) {
-                            candidate = candidate.appending(path: crumb.name, directoryHint: .isDirectory)
-                        }
-                    } else {
-                        candidate = candidate.appending(path: "Inbox", directoryHint: .isDirectory)
-                    }
-                    candidate = candidate.appending(path: asset.fileName)
-                    if FileManager.default.fileExists(atPath: candidate.path) {
-                        return candidate
-                    }
-                }
-            } else if syncCfg.mode == .gdirectMount || syncCfg.mode == .directAPIWithGDirect {
-                let mountRoot = (syncCfg.mountPath as NSString).expandingTildeInPath
-                if GDirectIntegration.isMountActive(at: mountRoot) {
-                    if let driveID = asset.driveFileID, driveID.hasPrefix("mounted-path:") {
-                        let rel = String(driveID.dropFirst("mounted-path:".count))
-                        let mountedCandidate = URL(fileURLWithPath: mountRoot, isDirectory: true).appending(path: rel)
-                        if FileManager.default.fileExists(atPath: mountedCandidate.path) {
-                            return mountedCandidate
-                        }
-                    }
-                    let rootSegments = syncCfg.rootFolderName
-                        .split(separator: "/")
-                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { !$0.isEmpty && $0 != "." && $0 != ".." }
-                    var candidate = URL(fileURLWithPath: mountRoot, isDirectory: true)
-                    for seg in (rootSegments.isEmpty ? ["Charkle"] : rootSegments) {
-                        candidate = candidate.appending(path: seg, directoryHint: .isDirectory)
-                    }
-                    if let folderID = asset.folderID {
-                        for crumb in folderBreadcrumbs(for: folderID) {
-                            candidate = candidate.appending(path: crumb.name, directoryHint: .isDirectory)
-                        }
-                    } else {
-                        candidate = candidate.appending(path: "Inbox", directoryHint: .isDirectory)
-                    }
-                    candidate = candidate.appending(path: asset.fileName)
-                    if FileManager.default.fileExists(atPath: candidate.path) {
-                        return candidate
-                    }
-                }
-            }
+            let candidates = finderFileCandidates(for: asset, syncCfg: syncCfg)
+            if let url = await Self.firstExistingFinderFile(candidates) { return url }
         }
         return await resolveOriginalURL(for: assetID)
+    }
+
+    private func finderFileCandidates(for asset: AssetRecord, syncCfg: DriveSyncConfig) -> [URL] {
+        let root: URL
+        var candidates: [URL] = []
+        switch syncCfg.mode {
+        case .iCloudDrive:
+            let custom = syncCfg.iCloudCustomFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !custom.isEmpty {
+                root = URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
+            } else if let cloudDocs = ICloudDriveTransport.macOSCloudDocsURL() {
+                let folder = syncCfg.iCloudFolderName
+                root = cloudDocs.appending(
+                    path: folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Charkle" : folder,
+                    directoryHint: .isDirectory
+                )
+            } else {
+                return []
+            }
+        case .localOnly:
+            let rawRoot = syncCfg.localLibraryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawRoot.isEmpty else { return [] }
+            root = URL(fileURLWithPath: (rawRoot as NSString).expandingTildeInPath, isDirectory: true)
+        case .gdirectMount, .directAPIWithGDirect:
+            let mountPath = (syncCfg.mountPath as NSString).expandingTildeInPath
+            guard GDirectIntegration.isMountActive(at: mountPath) else { return [] }
+            let mount = URL(fileURLWithPath: mountPath, isDirectory: true)
+            if let driveID = asset.driveFileID, driveID.hasPrefix("mounted-path:") {
+                candidates.append(mount.appending(path: String(driveID.dropFirst("mounted-path:".count))))
+            }
+            let segments = syncCfg.rootFolderName.split(separator: "/")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && $0 != "." && $0 != ".." }
+            root = (segments.isEmpty ? ["Charkle"] : segments).reduce(mount) {
+                $0.appending(path: $1, directoryHint: .isDirectory)
+            }
+        default:
+            return []
+        }
+        let segments = asset.folderID.map { folderBreadcrumbs(for: $0).map(\.name) } ?? ["Inbox"]
+        let folder = segments.reduce(root) { $0.appending(path: $1, directoryHint: .isDirectory) }
+        candidates.append(folder.appending(path: asset.fileName))
+        return candidates
+    }
+
+    @concurrent
+    private static func firstExistingFinderFile(_ candidates: [URL]) async -> URL? {
+        candidates.first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     @discardableResult
@@ -1552,20 +1539,50 @@ public final class LibraryStore {
         quickLook(asset)
     }
 
-    @discardableResult
-    public func copyAssetsToPasteboard(_ ids: [UUID], preferStackPrimary: Bool = true) async -> Int {
-        guard !ids.isEmpty else { return 0 }
-        let resolvedIDs = preferStackPrimary ? deduplicatedPrimaryAssetIDs(for: ids) : ids
-        let urls = await resolveURLs(for: resolvedIDs)
-        guard !urls.isEmpty else { return 0 }
-        await writeFilesToGeneralPasteboard(urls)
-        copiedAssetIDs = resolvedIDs
-        cutAssetIDs.removeAll()
-        lastInternalPasteboardChangeCount = NSPasteboard.general.changeCount
-        return urls.count
+    public struct PasteboardCopyResult: Sendable {
+        public let copied: Int
+        public let failed: Int
+        public let cancelled: Bool
     }
 
-    /// Synchronously resolves the local file URL for drag-out from Gallery, Compact View, or Notch Shelf,
+    @discardableResult
+    public func copyAssetsToPasteboard(_ ids: [UUID], preferStackPrimary: Bool = true) async -> PasteboardCopyResult {
+        guard !ids.isEmpty else { return PasteboardCopyResult(copied: 0, failed: 0, cancelled: false) }
+        let resolvedIDs = preferStackPrimary ? deduplicatedPrimaryAssetIDs(for: ids) : ids
+        let (requestID, changeCount, task) = startPasteboardPreparation(for: resolvedIDs, source: .copy)
+        guard let prepared = await finishPasteboardPreparation(requestID, task: task),
+              requestID == pasteboardPreparationID, !Task.isCancelled,
+              NSPasteboard.general.changeCount == changeCount else {
+            return PasteboardCopyResult(copied: 0, failed: 0, cancelled: true)
+        }
+        let resolution = prepared.resolution
+        let result = PasteboardCopyResult(copied: resolution.resolved.count, failed: resolution.failed, cancelled: false)
+        guard result.copied > 0 else { return result }
+        writeFilesToGeneralPasteboard(prepared)
+        copiedAssetIDs = resolution.resolved.map(\.id)
+        cutAssetIDs.removeAll()
+        return result
+    }
+
+    @discardableResult
+    func copyAssetsWithFeedback(_ ids: [UUID], preferStackPrimary: Bool = true) async -> Int {
+        let result = await copyAssetsToPasteboard(ids, preferStackPrimary: preferStackPrimary)
+        guard !result.cancelled else { return 0 }
+        if result.copied == 0, result.failed > 0 {
+            coordinator?.showToast("原文件下载失败，没有拷贝任何素材", icon: "exclamationmark.triangle", tone: .warning)
+        } else if result.failed > 0 {
+            coordinator?.showToast(
+                "已拷贝 \(result.copied) 项素材到剪贴板；\(result.failed) 项原文件下载失败，未拷贝",
+                icon: "exclamationmark.triangle",
+                tone: .warning
+            )
+        } else if result.copied > 0 {
+            coordinator?.showToast("已拷贝 \(result.copied) 项素材到剪贴板", icon: "doc.on.doc")
+        }
+        return result.copied
+    }
+
+    /// Synchronously resolves the local file URL for the compact SwiftUI drag sources,
     /// strictly enforcing the Version Stack's `isPinnedPrimary` (or latest) file so unreviewed drafts are never mis-sent.
     public func cachedPrimaryDragFileURL(for assetID: UUID) -> URL? {
         let effectiveID = primaryVersionAssetID(for: assetID)
@@ -1577,25 +1594,59 @@ public final class LibraryStore {
             ?? engine.cachedThumbnailURL(for: effectiveID, tier: .grid520)
     }
 
-    private func deduplicatedPrimaryAssetIDs(for ids: [UUID]) -> [UUID] {
-        var seen = Set<UUID>()
-        var result: [UUID] = []
-        result.reserveCapacity(ids.count)
-        for id in ids {
-            let primaryID = primaryVersionAssetID(for: id)
-            if seen.insert(primaryID).inserted {
-                result.append(primaryID)
+    var masonryDragExport: MasonryDragExport {
+        MasonryDragExport(
+            primaryID: { [weak self] id in self?.primaryVersionAssetID(for: id) ?? id },
+            asset: { [weak self] id in self?.allAssetsByID[id] },
+            leaseOriginals: { [engine] ids in engine.leaseOriginals(for: ids) },
+            cachedOriginal: { [engine] asset in engine.cachedOriginalURL(for: asset) },
+            prefetch: { [weak self] assets in
+                guard let self, !assets.isEmpty else { return [:] }
+                let files = assets.map { OriginalDownloadCenter.File(id: $0.id, asset: $0) }
+                return originalDownloads.start(files, source: .drag).tickets
+            },
+            onIncomplete: { [weak coordinator] report in
+                guard let toast = Self.dragIncompleteToast(for: report) else { return }
+                coordinator?.showToast(toast.message, icon: toast.icon, tone: toast.tone)
             }
+        )
+    }
+
+    static func dragIncompleteToast(for report: MasonryDragReport) -> (message: String, icon: String, tone: ToastTone)? {
+        var messages: [String] = []
+        let downloadFailures = max(0, report.failed - report.renamed.count)
+        if downloadFailures > 0 { messages.append("\(downloadFailures) 项原文件下载失败，未导出") }
+        if report.timedOut > 0 { messages.append("\(report.timedOut) 项原文件还在下载，下载完成后再拖一次即可") }
+        messages.append(contentsOf: report.renamed)
+        if report.downloading > 0, report.downloaded > 0 {
+            messages.append("\(report.downloading) 项原文件正在下载，\(report.downloaded) 项已下载，下载完成后再拖一次即可")
+        } else if report.downloading > 0 {
+            messages.append("\(report.downloading) 项原文件正在下载，下载完成后再拖一次即可")
+        } else if report.downloaded > 0 {
+            messages.append("\(report.downloaded) 项原文件已下载，再拖一次即可")
         }
-        return result
+        guard !messages.isEmpty else { return nil }
+        let isWarning = report.failed > 0 || report.timedOut > 0 || !report.renamed.isEmpty
+        return (
+            message: messages.joined(separator: "；"),
+            icon: isWarning ? "exclamationmark.triangle" : "arrow.down.circle",
+            tone: isWarning ? .warning : .neutral
+        )
+    }
+
+    private func deduplicatedPrimaryAssetIDs(for ids: [UUID]) -> [UUID] {
+        OriginalExport.deduplicatedPrimaryIDs(for: ids, primaryID: primaryVersionAssetID(for:))
     }
 
     @discardableResult
     public func cutAssets(_ ids: [UUID]) async -> Int {
         guard !ids.isEmpty else { return 0 }
-        let urls = await resolveURLs(for: ids)
-        if !urls.isEmpty {
-            await writeFilesToGeneralPasteboard(urls)
+        let (requestID, changeCount, task) = startPasteboardPreparation(for: ids, source: .cut)
+        guard let prepared = await finishPasteboardPreparation(requestID, task: task),
+              requestID == pasteboardPreparationID, !Task.isCancelled,
+              NSPasteboard.general.changeCount == changeCount else { return 0 }
+        if !prepared.resolution.resolved.isEmpty {
+            writeFilesToGeneralPasteboard(prepared)
         }
         cutAssetIDs = Set(ids)
         copiedAssetIDs.removeAll()
@@ -1639,39 +1690,129 @@ public final class LibraryStore {
         }
     }
 
-    private func resolveURLs(for ids: [UUID]) async -> [URL] {
-        guard !ids.isEmpty else { return [] }
-        let syncCfg = await engine.syncConfig()
-        var urls: [URL] = []
-        urls.reserveCapacity(ids.count)
-        for id in ids {
-            if let url = await resolveFinderFileURL(for: id, syncCfg: syncCfg) {
-                urls.append(url)
-            }
-        }
-        return urls
+    private struct PreparedPasteboardFiles: Sendable {
+        let resolution: OriginalExport.Resolution
+        let image: (data: Data, isPNG: Bool)?
+        let lease: OriginalCacheLease?
     }
 
-    private func writeFilesToGeneralPasteboard(_ urls: [URL]) async {
-        guard !urls.isEmpty else { return }
+    private func startPasteboardPreparation(
+        for ids: [UUID], source: OriginalDownloadCenter.Source
+    ) -> (UUID, Int, Task<PreparedPasteboardFiles?, Never>) {
+        pasteboardPreparation?.cancel()
+        let requestID = UUID()
+        pasteboardPreparationID = requestID
+        let task = Task { await preparePasteboardFiles(ids, source: source) }
+        pasteboardPreparation = task
+        return (requestID, NSPasteboard.general.changeCount, task)
+    }
+
+    private func finishPasteboardPreparation(
+        _ requestID: UUID,
+        task: Task<PreparedPasteboardFiles?, Never>
+    ) async -> PreparedPasteboardFiles? {
+        let prepared = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        guard requestID == pasteboardPreparationID else { return nil }
+        pasteboardPreparation = nil
+        return prepared
+    }
+
+    private func preparePasteboardFiles(
+        _ ids: [UUID], source: OriginalDownloadCenter.Source
+    ) async -> PreparedPasteboardFiles? {
+        guard !Task.isCancelled else { return nil }
+        let lease = engine.leaseOriginals(for: Set(ids))
+        let syncCfg = await engine.syncConfig()
+        guard !Task.isCancelled else { return nil }
+        let candidates = ids.compactMap { id in
+            allAssetsByID[id].map { ($0, finderFileCandidates(for: $0, syncCfg: syncCfg)) }
+        }
+        let (cached, cacheEntries) = await Self.cachedPasteboardFiles(candidates, engine: engine)
+        guard !Task.isCancelled else { return nil }
+        do {
+            try await engine.touchCachedOriginals(cacheEntries)
+        } catch {
+            libraryStoreLogger.warning("Could not refresh original cache access times: \(error.localizedDescription, privacy: .private)")
+        }
+        guard !Task.isCancelled else { return nil }
+        let missing = ids.filter { cached[$0] == nil }.map {
+            OriginalDownloadCenter.File(id: $0, asset: allAssetsByID[$0])
+        }
+        let request = originalDownloads.start(missing, source: source)
+        let resolution = await withTaskCancellationHandler {
+            await OriginalExport.resolve(ids: ids, cached: cached, download: { id in
+                guard let ticket = request.tickets[id] else { throw CocoaError(.fileNoSuchFile) }
+                return try await ticket.value()
+            }, progress: { _, _ in })
+        } onCancel: {
+            request.cancel()
+        }
+        guard let resolution, !request.tickets.values.contains(where: \.isCancelled) else { return nil }
+        // Decode and encode a single image before entering the synchronous pasteboard commit.
+        let image = if resolution.resolved.count == 1, let single = resolution.resolved.first {
+            await Self.prepareSinglePasteboardImagePayload(for: single.url)
+        } else {
+            nil as (data: Data, isPNG: Bool)?
+        }
+        return PreparedPasteboardFiles(resolution: resolution, image: image, lease: lease)
+    }
+
+    @concurrent
+    private static func cachedPasteboardFiles(
+        _ candidates: [(AssetRecord, [URL])],
+        engine: any CharkleEngineProtocol
+    ) async -> ([UUID: URL], [UUID]) {
+        var urls: [UUID: URL] = [:]
+        var cachedIDs: [UUID] = []
+        for (asset, syncFiles) in candidates {
+            guard !Task.isCancelled else { break }
+            if let syncFile = syncFiles.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+                urls[asset.id] = syncFile
+            } else if let original = engine.cachedOriginalURL(for: asset) {
+                urls[asset.id] = original
+                cachedIDs.append(asset.id)
+            }
+        }
+        return (urls, cachedIDs)
+    }
+
+    private func writeFilesToGeneralPasteboard(_ prepared: PreparedPasteboardFiles) {
+        let urls = prepared.resolution.resolved.map(\.url)
+        let pb = NSPasteboard.general
+        pb.clearContents()
         if urls.count == 1, let single = urls.first {
-            // Decode/encode single-image representation off the main actor so copying large assets never stalls UI.
-            let preparedImage = await Self.prepareSinglePasteboardImagePayload(for: single)
-            let pb = NSPasteboard.general
-            pb.clearContents()
             // Keep fileURL and image pixels on a SINGLE NSPasteboardItem so apps that read
             // pasteboardItems (such as PureRef) never paste duplicate copies of one image,
             // while chat/document apps that read TIFF/PNG data still paste cleanly.
             let item = NSPasteboardItem()
             item.setString(single.absoluteString, forType: .fileURL)
-            if let preparedImage {
+            if let preparedImage = prepared.image {
                 item.setData(preparedImage.data, forType: preparedImage.isPNG ? .png : .tiff)
             }
             pb.writeObjects([item])
         } else {
-            let pb = NSPasteboard.general
-            pb.clearContents()
             pb.writeObjects(urls.map { $0 as NSURL })
+        }
+        let changeCount = pb.changeCount
+        lastInternalPasteboardChangeCount = changeCount
+        pasteboardLeaseMonitor?.cancel()
+        pasteboardLease = prepared.lease
+        guard pasteboardLease != nil else { return }
+        // File URLs need to remain readable for as long as this copy occupies the clipboard.
+        pasteboardLeaseMonitor = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, let self else { return }
+                if NSPasteboard.general.changeCount != changeCount {
+                    self.pasteboardLease = nil
+                    self.pasteboardLeaseMonitor = nil
+                    return
+                }
+            }
         }
     }
 

@@ -405,7 +405,7 @@ public final actor WebDAVTransport: DriveTransport {
         while true {
             try Task.checkCancellation()
             do {
-                let (tempURL, response) = try await session.download(for: request)
+                let (tempURL, response) = try await OriginalDownloadProgress.download(request, using: session)
                 if let http = response as? HTTPURLResponse, Self.isRetryableStatus(http.statusCode), attempt < 3 {
                     try? FileManager.default.removeItem(at: tempURL)
                     attempt += 1
