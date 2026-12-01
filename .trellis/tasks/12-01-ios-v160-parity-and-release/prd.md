@@ -47,9 +47,9 @@ macOS `v1.6.0`（`b16db1e`，2026-12-01 已发布）领先 iOS/iPadOS 多项能�
 - [x] macOS：严格构建零警告、全量测试通过；iOS：模拟器构建与真机 Release（`CODE_SIGNING_ALLOWED=NO`）构建均成功。
 - [x] iOS 版本统一为 1.6.0 / Build 14：Xcode 项目 4 组 `MARKETING_VERSION`/`CURRENT_PROJECT_VERSION`、App 与分享扩展 `Info.plist`、`MobileSettingsView` 回退值；`ios/README.md`、`docs/PLATFORM_MATRIX.md`、`docs/ARCHITECTURE.md` 同步；`docs/RELEASE_AND_COLLABORATION.md` 的 iOS 清单补全 Plist 与设置页。
 - [x] `Charkle-iOS-1.6.0-unsigned.ipa` 内含 `Payload/Charkle.app/PlugIns/CharkleShareExtension.appex`，两者版本均为 1.6.0 / 14、arm64、未签名。
-- [ ] IPA 追加到 `v1.6.0` Release：不删除、不覆盖 macOS 资产与段落，只插入 iOS 段落（体积与 SHA-256），保留 Windows 占位段。
+- [x] IPA 追加到 `v1.6.0` Release：不删除、不覆盖 macOS 资产与段落，只插入 iOS 段落（体积与 SHA-256）。（发布时 Windows 与 Android 已各自补上正式段落，均原样保留；iOS 段落插在 macOS 与 Windows 之间。）
 - [x] 改动经只读审查，High/Medium 问题已修复。（①②④ 由 `gpt-6.2-sol` 审查；其 ChatGPT 额度用尽后，按用户 2026-12-01 的选择，③⑤ 与整体集成审查改由 `kimi-k31` 完成。）
-- [ ] 提交推送 `dev`，经 PR 合入 `main`（发版协作规范）。
+- [x] 提交推送 `dev`，经 PR #23 合入 `main`（发版协作规范）。
 
 ## Out of Scope
 
