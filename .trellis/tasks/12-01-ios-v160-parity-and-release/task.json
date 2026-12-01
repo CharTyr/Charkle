@@ -1,0 +1,32 @@
+{
+  "id": "ios-v160-parity-and-release",
+  "name": "ios-v160-parity-and-release",
+  "title": "iOS 1.6.0 跟进 macOS：视频播放可靠性、真实操作回执与视频规格",
+  "description": "iOS/iPadOS 补齐 macOS 1.6.0 的 8 项能力（书签绑定视频离线播放与原位绑定/释放、播放租约、播放器失败恢复、真实操作回执、视频筛选、视频规格板块、默认暂停、隐藏无效自定义排序），升版 1.6.0 并追加 unsigned IPA 到 v1.6.0 Release",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": "macos",
+  "priority": "P2",
+  "creator": "CharTyr",
+  "assignee": "CharTyr",
+  "createdAt": "2026-12-01",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-01-ios-video-playback-reliability",
+    "12-01-ios-video-studio-clips-auth",
+    "12-01-ios-library-outcomes-filter-sort",
+    "12-01-ios-inspector-preview-parity",
+    "12-01-ios-jev-closed-set-tagging"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}
