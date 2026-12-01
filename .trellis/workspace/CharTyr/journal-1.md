@@ -193,3 +193,35 @@ Consolidated dev milestones into main via PR #3–#10, verified and fixed all 13
 ### Next Steps
 
 - ARCHITECTURE/PLATFORM_MATRIX 中 Windows 的功能矩阵单元格可能需要按 5dfc475 更新（由 Windows 负责人确认）
+
+
+## Session 5: 素材库原名存放、默认应用打开、外部编辑同步与本地导入复制/移动（macOS + iOS）
+<!-- trellis-session: v=2 fp=fda86a30d154ed6d -->
+
+**Date**: 2026-12-01
+**Task**: 素材库原名存放、默认应用打开、外部编辑同步与本地导入复制/移动（macOS + iOS）
+**Package**: macos
+**Branch**: `dev`
+
+### Summary
+
+Originals stored as Originals/<UUID>/<name> with a one-time migration (real library: 2571 moved, 0 lost); open with default app, ⌘O and double-click routing; rename file with title; sync uploads edited originals for every kind and keeps both sides of a conflict in the version stack; FSEvents external-edit refresh with eviction/Save-As protections; local import copy/move (settings, onboarding, ⌥/⌘ drag, ⌘⌥V) with hash-verified trash; iOS parity; cross-platform spec doc plus Windows/Android planning tasks; GUI smoke test on the real library, which found and fixed a stuck-disabled 粘贴并移动 menu item.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `0608db7` | chore(task): plan readable originals, open/edit sync and local import mode |
+| `7d65a03` | feat(core): store originals under their readable file names |
+| `7a9e174` | feat(macos): open originals in the default app and rename files with titles |
+| `6914644` | feat(sync): upload edited originals and keep both sides of a content conflict |
+| `a461f37` | feat(macos): refresh originals edited in other apps and protect Save As copies |
+| `fa43308` | feat(macos): let local file imports copy or move the originals |
+| `32adee3` | feat(ios): readable originals, open in another app, import copy/move and rename with title |
+| `a53c83d` | docs: specify readable originals, external edits and local import for every client |
+| `9a1de9a` | docs(spec): record originals, sync conflict and local import contracts |
+| `8c8287c` | fix(macos): keep Edit > 粘贴并移动 enabled outside text fields |
+
+### Status
+
+[OK] **Completed**
