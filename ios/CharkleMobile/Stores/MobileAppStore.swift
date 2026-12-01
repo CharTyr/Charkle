@@ -86,6 +86,16 @@ final class MobileAppStore {
     var tagUsageFrequency: [String: Int] = [:]
     var hiddenInspectorSections: Set<InspectorInfoSection> = InspectorInfoSection.defaultHiddenSections
     var collapsedInspectorSections: Set<InspectorInfoSection> = InspectorInfoSection.defaultCollapsedSections
+    /// Inspector section order (local to this device); upgrades append new sections via `normalizedOrder`.
+    var inspectorInfoSectionOrder: [InspectorInfoSection] = InspectorInfoSection.defaultOrder
+    /// iPad inspector preview height (104–440 pt); `nil` follows the image's natural ratio.
+    var inspectorPreviewHeight: CGFloat? = nil
+    /// iPad sidebar group order (local to this device).
+    var sidebarSectionOrder: [SidebarSectionID] = SidebarSectionID.defaultOrder
+    @ObservationIgnored
+    var videoMetadataHydrationAttemptedKeys: Set<String> = []
+    @ObservationIgnored
+    var videoMetadataHydrationInFlightIDs: Set<UUID> = []
     private(set) var recentFolderIDs: [UUID] = []
     var folders: [FolderRecord] = [] {
         didSet { rebuildFolderCaches() }
@@ -121,6 +131,9 @@ final class MobileAppStore {
     private static let inspectorHiddenSectionsDefaultsKey = "com.charkle.mobile.inspectorHiddenSections"
     private static let inspectorCollapsedSectionsDefaultsKey = "com.charkle.mobile.inspectorCollapsedSections"
     private static let recentFoldersDefaultsKey = "com.charkle.mobile.recentFolderIDs"
+    static let inspectorSectionOrderDefaultsKey = "com.charkle.mobile.inspectorInfoSectionOrder"
+    static let inspectorPreviewHeightDefaultsKey = "com.charkle.mobile.inspectorPreviewHeight"
+    static let sidebarSectionOrderDefaultsKey = "com.charkle.mobile.sidebarSectionOrder"
 
     // MARK: - Search & Filter State
     var criteria: FilterCriteria = FilterCriteria(includeSubfolders: true)
@@ -238,6 +251,15 @@ final class MobileAppStore {
         }
         if let savedRecentFolders = defaults.stringArray(forKey: Self.recentFoldersDefaultsKey) {
             self.recentFolderIDs = savedRecentFolders.compactMap(UUID.init(uuidString:))
+        }
+        if let savedOrder = defaults.stringArray(forKey: Self.inspectorSectionOrderDefaultsKey) {
+            self.inspectorInfoSectionOrder = InspectorInfoSection.normalizedOrder(from: savedOrder)
+        }
+        if let savedHeight = defaults.object(forKey: Self.inspectorPreviewHeightDefaultsKey) as? Double {
+            self.inspectorPreviewHeight = Self.clampedInspectorPreviewHeight(CGFloat(savedHeight))
+        }
+        if let savedSidebar = defaults.stringArray(forKey: Self.sidebarSectionOrderDefaultsKey) {
+            self.sidebarSectionOrder = SidebarSectionID.normalizedOrder(from: savedSidebar)
         }
         if let data = defaults.data(forKey: Self.quickLookPreferencesDefaultsKey),
            let decoded = try? JSONDecoder().decode(QuickLookPreviewPreferences.self, from: data) {
@@ -2035,6 +2057,8 @@ final class MobileAppStore {
     var isInspectorLayoutCustomized: Bool {
         isInspectorVisibilityCustomized
             || collapsedInspectorSections != InspectorInfoSection.defaultCollapsedSections
+            || inspectorInfoSectionOrder != InspectorInfoSection.defaultOrder
+            || inspectorPreviewHeight != nil
     }
 
     func isInspectorSectionHidden(_ section: InspectorInfoSection) -> Bool {
@@ -2089,7 +2113,10 @@ final class MobileAppStore {
         UserDefaults.standard.set([String](), forKey: Self.inspectorCollapsedSectionsDefaultsKey)
     }
 
+    /// Restores order, visibility, collapse state and preview height together.
     func resetInspectorCustomization() {
+        setInspectorSectionOrder(InspectorInfoSection.defaultOrder)
+        setInspectorPreviewHeight(nil)
         hiddenInspectorSections = InspectorInfoSection.defaultHiddenSections
         collapsedInspectorSections = InspectorInfoSection.defaultCollapsedSections
         UserDefaults.standard.set(

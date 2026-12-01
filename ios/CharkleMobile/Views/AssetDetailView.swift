@@ -479,6 +479,8 @@ struct AssetDetailView: View {
                 localHydratedAssets[hydrated.id] = hydrated
                 store.applyHydratedAsset(hydrated)
             }
+            guard !Task.isCancelled else { return }
+            await store.hydrateVideoMetadataIfNeeded(for: currentAssetID)
             if selectedInspectorTab == .similar {
                 await store.loadSimilarAssets(for: currentAssetID)
             }
@@ -4134,6 +4136,7 @@ private struct DetailInspectorPanel: View {
     var onReleaseLocalVideo: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.mobileAccentSource) private var accentSource
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @FocusState private var focusedField: FocusField?
@@ -4152,6 +4155,10 @@ private struct DetailInspectorPanel: View {
     @State private var clipNoteDraft: String = ""
     @State private var clipColorHex: String = MobileTheme.clipMarkerPalette[0]
     @State private var isInspectorCustomizePresented: Bool = false
+    @State private var inspectorPreviewImage: UIImage?
+    @State private var inspectorCustomizeEditMode: EditMode = .inactive
+    @State private var liveInspectorPreviewHeight: CGFloat?
+    @State private var inspectorPreviewDragStartHeight: CGFloat?
 
     private static let customizableSections: [InspectorInfoSection] = [
         .previewIdentity,
@@ -4388,13 +4395,13 @@ private struct DetailInspectorPanel: View {
     }
 
     private var inspectorCustomizationSheet: some View {
-        let hasCollapsedVisible = Self.customizableSections.contains {
+        let hasCollapsedVisible = customizableSections.contains {
             !store.isInspectorSectionHidden($0) && store.isInspectorSectionCollapsed($0)
         }
         return NavigationStack {
             List {
                 Section {
-                    ForEach(Self.customizableSections) { section in
+                    ForEach(customizableSections) { section in
                         let isHidden = store.isInspectorSectionHidden(section)
                         let isCollapsed = store.isInspectorSectionCollapsed(section)
                         HStack(spacing: 12) {
@@ -4444,10 +4451,16 @@ private struct DetailInspectorPanel: View {
                         }
                         .padding(.vertical, 2)
                     }
+                    .onMove { source, destination in
+                        MobileHaptics.light()
+                        store.moveInspectorSections(customizableSections, fromOffsets: source, toOffset: destination)
+                    }
                 } header: {
-                    Text("显示与折叠状态")
+                    Text("顺序、显示与折叠")
                 } footer: {
-                    Text("详细信息默认折叠以减少视觉干扰，也可在检查器中直接轻点各板块标题展开或收起。")
+                    Text(horizontalSizeClass == .regular
+                         ? "点「排序」后拖动调整板块顺序；也可长按检查器里的板块标题上移、下移或隐藏。详细信息默认折叠。"
+                         : "点「排序」后拖动调整板块顺序。详细信息默认折叠，也可在检查器中轻点板块标题展开或收起。")
                 }
 
                 Section {
@@ -4466,11 +4479,20 @@ private struct DetailInspectorPanel: View {
                     }
                 }
             }
+            .environment(\.editMode, $inspectorCustomizeEditMode)
             .navigationTitle("自定义检查器板块")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(inspectorCustomizeEditMode.isEditing ? "结束排序" : "排序") {
+                        withAnimation {
+                            inspectorCustomizeEditMode = inspectorCustomizeEditMode.isEditing ? .inactive : .active
+                        }
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") {
+                        inspectorCustomizeEditMode = .inactive
                         isInspectorCustomizePresented = false
                     }
                 }
@@ -4478,21 +4500,99 @@ private struct DetailInspectorPanel: View {
         }
     }
 
+    /// Sections the iOS inspector can render (no quick-actions or GitHub cards here).
+    private static let supportedSections: Set<InspectorInfoSection> = [
+        .previewIdentity, .colorsAndTags, .notesAndOCR, .aiGeneration,
+        .photoExif, .videoSpecs, .mediaSpecs, .socialMediaExtract
+    ]
+
+    /// Online-only video bookmark: nothing bound or downloaded, playback streams from the site.
+    private var isOnlineOnlyVideoBookmark: Bool {
+        asset.isVideoBookmark && !asset.hasAttachedVideoFile
+    }
+
+    /// `视频规格` appears for any asset with displayable `videoMetadata`, and for online-only video
+    /// bookmarks (to say the original is not downloaded); never as an empty section.
+    private var showsVideoSpecs: Bool {
+        VideoSpecFormatter.hasDisplayableSpecs(asset.richMetadata?.videoMetadata) || isOnlineOnlyVideoBookmark
+    }
+
+    private var socialSectionApplies: Bool {
+        if asset.mediaKind == .webBookmark,
+           asset.hasPlayableBoundVideo || asset.richMetadata?.socialPost?.isZeroDownloadVideoBookmark == true
+            || asset.richMetadata?.webPage?.attachments.contains(where: { $0.kind == .video }) == true {
+            return true
+        }
+        return asset.richMetadata?.socialPost.map { !$0.effectiveAttachments.isEmpty } ?? false
+    }
+
+    private func sectionHasContent(_ section: InspectorInfoSection) -> Bool {
+        switch section {
+        case .previewIdentity, .colorsAndTags, .notesAndOCR, .mediaSpecs:
+            return true
+        case .aiGeneration:
+            return asset.richMetadata?.aiGeneration?.isEmpty == false
+        case .photoExif:
+            return asset.richMetadata?.photoExif?.hasMeaningfulCameraExif == true
+        case .videoSpecs:
+            return showsVideoSpecs
+        case .socialMediaExtract:
+            return socialSectionApplies
+        case .quickActions, .githubRepo:
+            return false
+        }
+    }
+
+    /// Sections in the saved order, minus hidden ones and conditional ones without data for this asset.
+    private var orderedVisibleSections: [InspectorInfoSection] {
+        store.inspectorInfoSectionOrder.filter {
+            Self.supportedSections.contains($0) && !store.isInspectorSectionHidden($0) && sectionHasContent($0)
+        }
+    }
+
+    private var customizableSections: [InspectorInfoSection] {
+        store.inspectorInfoSectionOrder.filter { Self.supportedSections.contains($0) }
+    }
+
+    private func sectionMenuActions(
+        for section: InspectorInfoSection,
+        visibleSections: [InspectorInfoSection]
+    ) -> MobileInspectorSectionMenuActions? {
+        guard horizontalSizeClass == .regular else { return nil }
+        let index = visibleSections.firstIndex(of: section)
+        return MobileInspectorSectionMenuActions(
+            canMoveUp: index.map { $0 > 0 } ?? false,
+            canMoveDown: index.map { $0 < visibleSections.count - 1 } ?? false,
+            isCollapsed: store.isInspectorSectionCollapsed(section),
+            isCustomized: store.isInspectorLayoutCustomized,
+            onMoveUp: { store.stepInspectorSection(section, delta: -1, visibleSections: visibleSections) },
+            onMoveDown: { store.stepInspectorSection(section, delta: 1, visibleSections: visibleSections) },
+            onMoveToTop: { store.moveInspectorSectionToTop(section) },
+            onMoveToBottom: { store.moveInspectorSectionToBottom(section) },
+            onToggleCollapse: { store.toggleInspectorSectionCollapsed(section) },
+            onHide: {
+                store.setInspectorSectionHidden(section, hidden: true)
+                store.showToast(
+                    "已隐藏「\(section.defaultTitle)」板块",
+                    tone: .info,
+                    actionTitle: "撤销",
+                    onAction: { store.setInspectorSectionHidden(section, hidden: false) }
+                )
+            },
+            onReset: {
+                store.resetInspectorCustomization()
+                store.showToast("已恢复检查器默认设置", tone: .info)
+            }
+        )
+    }
+
     private var infoTabContent: some View {
         let strokeWidth = MobileTheme.resolvedHairlineWidth(reduceTransparency: reduceTransparency)
-        let showsBasic = !store.isInspectorSectionHidden(.previewIdentity)
-        let showsSocial = !store.isInspectorSectionHidden(.socialMediaExtract)
-            && (asset.richMetadata?.socialPost.map { !$0.effectiveAttachments.isEmpty || $0.isZeroDownloadVideoBookmark } ?? false)
-        let showsColorsAndTags = !store.isInspectorSectionHidden(.colorsAndTags)
-        let showsNotes = !store.isInspectorSectionHidden(.notesAndOCR)
-        let showsAI = !store.isInspectorSectionHidden(.aiGeneration) && (asset.richMetadata?.aiGeneration?.isEmpty == false)
-        let showsExif = !store.isInspectorSectionHidden(.photoExif) && (asset.richMetadata?.photoExif?.hasMeaningfulCameraExif == true)
-        let showsDetails = !store.isInspectorSectionHidden(.mediaSpecs)
-        let hasAnyVisibleSection = showsBasic || showsSocial || showsColorsAndTags || showsNotes || showsAI || showsExif || showsDetails || supportsVideoClips
+        let visibleSections = orderedVisibleSections
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                if !hasAnyVisibleSection {
+                if visibleSections.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "eye.slash")
                             .font(.system(size: 22, weight: .medium))
@@ -4514,523 +4614,9 @@ private struct DetailInspectorPanel: View {
                     .padding(.horizontal, 16)
                 }
 
-                if showsBasic {
-                MobileInspectorSection(
-                    "基本信息",
-                    showsTopDivider: false,
-                    isExpanded: sectionExpandedBinding(for: .previewIdentity)
-                ) {
-                    TextField("标题", text: $titleDraft)
-                        .focused($focusedField, equals: .title)
-                        .font(MobileTheme.text(.body, weight: .semibold))
-                        .onSubmit { saveTitle() }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 9)
-                        .background(
-                            MobileTheme.inspectorFieldSurface(for: colorScheme),
-                            in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: strokeWidth)
-                        )
-
-                    HStack {
-                        Text("评分")
-                            .font(MobileTheme.text(.body))
-                            .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
-                        Spacer()
-                        HStack(spacing: 4) {
-                            ForEach(1...5, id: \.self) { star in
-                                Button {
-                                    let next = asset.rating == star ? 0 : star
-                                    Task {
-                                        await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], rating: next))
-                                    }
-                                } label: {
-                                    Image(systemName: star <= asset.rating ? "star.fill" : "star")
-                                        .font(.system(size: 16))
-                                        .foregroundStyle(
-                                            star <= asset.rating
-                                                ? MobileTheme.starGold
-                                                : MobileTheme.tertiaryInk(for: colorScheme)
-                                        )
-                                        .frame(width: 26, height: 26)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    HStack {
-                        Text("文件夹")
-                            .font(MobileTheme.text(.body))
-                            .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
-                        Spacer()
-                        Menu {
-                            Button {
-                                Task {
-                                    await store.patchAssets(
-                                        AssetBatchPatch(assetIDs: [asset.id], folderAssignment: .inbox),
-                                        successToast: "已移回收件箱"
-                                    )
-                                }
-                            } label: {
-                                Label(
-                                    asset.folderID == nil ? "收件箱  ✓" : "收件箱",
-                                    systemImage: "tray"
-                                )
-                            }
-                            if !store.folderTree.isEmpty {
-                                Divider()
-                                HierarchicalFolderMenuContent(
-                                    nodes: store.folderTree,
-                                    currentFolderID: asset.folderID
-                                ) { folderID, folderName in
-                                    Task {
-                                        await store.patchAssets(
-                                            AssetBatchPatch(assetIDs: [asset.id], folderAssignment: .folder(folderID)),
-                                            successToast: "已归档到「\(folderName)」"
-                                        )
-                                    }
-                                }
-                                Divider()
-                                Button {
-                                    isInspectorFolderPickerPresented = true
-                                } label: {
-                                    Label("按层级浏览并搜索…", systemImage: "list.bullet.indent")
-                                }
-                            }
-                        } label: {
-                            MobileMenuTriggerLabel(title: folderName)
-                        }
-                    }
-                    .sheet(isPresented: $isInspectorFolderPickerPresented) {
-                        NavigationStack {
-                            HierarchicalFolderPickerSheet(
-                                title: "选择文件夹",
-                                folderTree: store.folderTree,
-                                currentFolderID: asset.folderID,
-                                onPick: { folderID, pickedName in
-                                    let id = asset.id
-                                    isInspectorFolderPickerPresented = false
-                                    Task {
-                                        await store.patchAssets(
-                                            AssetBatchPatch(
-                                                assetIDs: [id],
-                                                folderAssignment: folderID.map { .folder($0) } ?? .inbox
-                                            ),
-                                            successToast: folderID == nil ? "已移回收件箱" : "已归档到「\(pickedName)」"
-                                        )
-                                    }
-                                }
-                            )
-                        }
-                        .presentationDetents([.medium, .large])
-                    }
-
-                    Toggle(asset.isReleasableBookmarkVideo ? "离线保留原视频" : "离线置顶原图", isOn: Binding(
-                        get: { asset.pinnedOffline },
-                        set: { next in
-                            if asset.isReleasableBookmarkVideo {
-                                let id = asset.id
-                                Task { await store.setDownloadedVideoPinnedOffline(assetID: id, pinned: next) }
-                                return
-                            }
-                            Task {
-                                await store.patchAssets(
-                                    AssetBatchPatch(assetIDs: [asset.id], pinnedOffline: next),
-                                    successToast: next ? "已置顶离线原图" : "已取消离线置顶"
-                                )
-                            }
-                        }
-                    ))
-                    .font(MobileTheme.text(.body))
-                    .tint(activeAccent)
-                }
-                }
-
-                InspectorVersionStackCard(
-                    store: store,
-                    asset: asset,
-                    onSelectVersion: { member in
-                        onSelectAsset(member.id)
-                    },
-                    onOpenDiff: { baseID, targetID in
-                        onOpenDiffPair(baseID, targetID)
-                    },
-                    onRequestMergeSheet: onRequestMergeSheet
-                )
-
-                if supportsVideoClips {
-                    videoClipAnnotationsSection
-                }
-
-                if showsSocial, asset.mediaKind == .webBookmark,
-                   asset.hasPlayableBoundVideo || asset.richMetadata?.socialPost?.isZeroDownloadVideoBookmark == true
-                    || asset.richMetadata?.webPage?.attachments.contains(where: { $0.kind == .video }) == true {
-                    MobileInspectorSection(
-                        "本地视频",
-                        isExpanded: sectionExpandedBinding(for: .socialMediaExtract)
-                    ) {
-                        inspectorBookmarkVideoControls
-                    }
-                } else if showsSocial, let post = asset.richMetadata?.socialPost, !post.effectiveAttachments.isEmpty {
-                    let attachments = post.effectiveAttachments
-                    MobileInspectorSection(
-                        "帖子媒体（\(attachments.count) 项）",
-                        isExpanded: sectionExpandedBinding(for: .socialMediaExtract)
-                    ) {
-                        Button {
-                            MobileHaptics.light()
-                            let target = asset
-                            Task { _ = await store.extractAllMediaFromSocialPost(postAsset: target) }
-                        } label: {
-                            HStack(spacing: 6) {
-                                if store.isExtractingSocialMedia {
-                                    ProgressView().controlSize(.mini).tint(.white)
-                                } else {
-                                    Image(systemName: "square.and.arrow.down.on.square")
-                                }
-                                Text(
-                                    store.isExtractingSocialMedia
-                                        ? "正在提取…"
-                                        : "全部提取为独立素材（\(attachments.count) 项）"
-                                )
-                            }
-                        }
-                        .buttonStyle(MobileButtonStyle(.accent, size: .sm, fullWidth: true))
-                        .disabled(store.isExtractingSocialMedia)
-
-                        if !post.isZeroDownloadVideoBookmark {
-                            ForEach(Array(attachments.enumerated()), id: \.offset) { idx, attachment in
-                                Button {
-                                    MobileHaptics.light()
-                                    let target = asset
-                                    Task {
-                                        _ = await store.extractMediaFromSocialPost(
-                                            postAsset: target,
-                                            attachment: attachment,
-                                            index: idx
-                                        )
-                                    }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: attachment.kind == .photo ? "photo" : "film")
-                                            .font(MobileTheme.text(.caption, weight: .medium))
-                                            .foregroundStyle(activeAccent)
-                                        Text("提取第 \(idx + 1) 个\(attachment.kind.localizedLabel)")
-                                            .font(MobileTheme.text(.body, weight: .medium))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        Spacer()
-                                        Image(systemName: "square.and.arrow.down")
-                                            .font(MobileTheme.text(.caption, weight: .semibold))
-                                            .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
-                                    }
-                                    .padding(.vertical, 4)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(store.isExtractingSocialMedia)
-                            }
-                        }
-                    }
-                }
-
-                if showsColorsAndTags, !asset.dominantColors.isEmpty {
-                    MobileInspectorSection(
-                        "主色板",
-                        isExpanded: sectionExpandedBinding(for: .colorsAndTags)
-                    ) {
-                        HStack(spacing: 8) {
-                            ForEach(asset.dominantColors.prefix(6), id: \.hex) { swatch in
-                                VStack(spacing: 4) {
-                                    RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                                        .fill(Color(charkleHex: swatch.hex))
-                                        .frame(height: 36)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                                                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: strokeWidth)
-                                        )
-                                        .onTapGesture {
-                                            UIPasteboard.general.string = swatch.hex
-                                            MobileHaptics.light()
-                                            store.showToast("已复制色值 \(swatch.hex)", tone: .info)
-                                        }
-                                        .contextMenu {
-                                            Button("复制色值 \(swatch.hex)", systemImage: "doc.on.doc") {
-                                                UIPasteboard.general.string = swatch.hex
-                                            }
-                                            Button("按此颜色筛图", systemImage: "paintpalette") {
-                                                onFilterByColor(swatch.hex)
-                                            }
-                                        }
-                                    Text(swatch.hex.replacingOccurrences(of: "#", with: ""))
-                                        .font(MobileTheme.text(.caption, design: .monospaced))
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.75)
-                                        .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if showsColorsAndTags {
-                MobileInspectorSection(
-                    "标签",
-                    isExpanded: sectionExpandedBinding(for: .colorsAndTags),
-                    headerTrailing: {
-                        if asset.tags.count >= 2 {
-                            Button {
-                                copyTagText(
-                                    asset.tags.joined(separator: ", "),
-                                    toast: "已复制全部 \(asset.tags.count) 个标签"
-                                )
-                            } label: {
-                                Label("复制全部", systemImage: "doc.on.doc")
-                                    .font(MobileTheme.text(.caption, weight: .medium))
-                                    .foregroundStyle(activeAccent)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                ) {
-                    if !asset.tags.isEmpty {
-                        FlowTagGrid(tags: asset.tags) { tag in
-                            HStack(spacing: 4) {
-                                Button("#\(tag)") {
-                                    copyTagText(tag, toast: "已复制标签「\(tag)」")
-                                }
-                                .font(MobileTheme.text(.caption, weight: .medium))
-                                .buttonStyle(.plain)
-                                .accessibilityHint("轻点复制标签文字")
-                                Button {
-                                    Task {
-                                        await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], removeTags: [tag]))
-                                    }
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(MobileTheme.text(.caption, weight: .semibold))
-                                        .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("移除标签 \(tag)")
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(MobileTheme.inspectorFieldSurface(for: colorScheme), in: Capsule())
-                            .contextMenu {
-                                Button {
-                                    copyTagText(tag, toast: "已复制标签「\(tag)」")
-                                } label: {
-                                    Label("复制标签文字", systemImage: "doc.on.doc")
-                                }
-                                Button {
-                                    copyTagText("#\(tag)", toast: "已复制标签「#\(tag)」")
-                                } label: {
-                                    Label("复制 #\(tag)", systemImage: "number")
-                                }
-                                Button {
-                                    onFilterByTag(tag)
-                                } label: {
-                                    Label("按此标签筛选", systemImage: "line.3.horizontal.decrease.circle")
-                                }
-                                Divider()
-                                Button(role: .destructive) {
-                                    Task {
-                                        await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], removeTags: [tag]))
-                                    }
-                                } label: {
-                                    Label("移除标签", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-
-                    if !asset.suggestedTags.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text("推荐标签")
-                                    .font(MobileTheme.text(.caption, weight: .medium))
-                                    .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
-                                Spacer()
-                                Button("全部采纳") {
-                                    Task {
-                                        await store.patchAssets(
-                                            AssetBatchPatch(assetIDs: [asset.id], acceptSuggestedTags: true),
-                                            successToast: "已采纳推荐标签"
-                                        )
-                                    }
-                                }
-                                .font(MobileTheme.text(.caption, weight: .semibold))
-                                .foregroundStyle(activeAccent)
-                            }
-                            FlowTagGrid(tags: asset.suggestedTags) { tag in
-                                Button {
-                                    Task {
-                                        await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], addTags: [tag]))
-                                    }
-                                } label: {
-                                    Text("+ \(tag)")
-                                        .font(MobileTheme.text(.caption, weight: .medium))
-                                        .foregroundStyle(activeAccent)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(MobileTheme.accentSoft(for: colorScheme, source: accentSource), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    MobileTagAutocompleteField(
-                        placeholder: "添加标签…",
-                        text: $newTagText,
-                        libraryTags: store.tagCounts,
-                        recentTagNames: store.recentManualTagNames,
-                        tagUsageFrequency: store.tagUsageFrequency,
-                        suggestedAssetTags: asset.suggestedTags,
-                        excludedTags: asset.tags,
-                        isInputFocused: $isTagAutocompleteFocused,
-                        onCommitTags: { committed in
-                            Task {
-                                await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], addTags: committed))
-                            }
-                        }
-                    )
-                }
-                }
-
-                if showsNotes {
-                MobileInspectorSection(
-                    "备注与识别文本",
-                    isExpanded: sectionExpandedBinding(for: .notesAndOCR)
-                ) {
-                    TextField("写下说明或用途备注…", text: $notesDraft, axis: .vertical)
-                        .focused($focusedField, equals: .notes)
-                        .lineLimit(3...6)
-                        .font(MobileTheme.text(.body))
-                        .padding(10)
-                        .background(
-                            MobileTheme.inspectorFieldSurface(for: colorScheme),
-                            in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                                .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: strokeWidth)
-                        )
-
-                    if notesDraft != asset.notes {
-                        Button("保存备注") {
-                            let targetID = asset.id
-                            let draft = notesDraft
-                            loadedNotesBaseline = draft
-                            Task {
-                                await store.patchAssets(
-                                    AssetBatchPatch(assetIDs: [targetID], notes: draft),
-                                    successToast: "备注已保存"
-                                )
-                            }
-                        }
-                        .buttonStyle(MobileButtonStyle(.accent, size: .xs))
-                    }
-
-                    if let ocr = asset.ocrText, !ocr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("画面识别文字")
-                                .font(MobileTheme.text(.caption, weight: .semibold))
-                                .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
-                            Text(ocr)
-                                .font(MobileTheme.text(.caption))
-                                .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
-                                .textSelection(.enabled)
-                        }
-                    }
-                }
-                }
-
-                if showsAI, let ai = asset.richMetadata?.aiGeneration, !ai.isEmpty {
-                    MobileInspectorSection(
-                        "AI 生图参数",
-                        isExpanded: sectionExpandedBinding(for: .aiGeneration)
-                    ) {
-                        if let prompt = ai.prompt, !prompt.isEmpty {
-                            Text(prompt)
-                                .font(MobileTheme.text(.caption))
-                                .textSelection(.enabled)
-                            Button("复制提示词") {
-                                UIPasteboard.general.string = prompt
-                                store.showToast("已复制提示词", tone: .info)
-                            }
-                            .buttonStyle(MobileButtonStyle(.standard, size: .xs))
-                        }
-                        if let model = ai.modelName { MobileInspectorSpecRow(label: "模型", value: model) }
-                        if let sampler = ai.sampler { MobileInspectorSpecRow(label: "采样器", value: sampler) }
-                        if let steps = ai.steps { MobileInspectorSpecRow(label: "步数", value: "\(steps)") }
-                        if let seed = ai.seed { MobileInspectorSpecRow(label: "种子", value: seed, isTechnicalValue: true) }
-                    }
-                }
-
-                if showsExif, let exif = asset.richMetadata?.photoExif, exif.hasMeaningfulCameraExif {
-                    MobileInspectorSection(
-                        "拍摄参数",
-                        isExpanded: sectionExpandedBinding(for: .photoExif)
-                    ) {
-                        if let camera = exif.cameraDisplayName { MobileInspectorSpecRow(label: "相机", value: camera) }
-                        if let lens = exif.lensModel { MobileInspectorSpecRow(label: "镜头", value: lens) }
-                        if let exposure = exif.exposureSummary { MobileInspectorSpecRow(label: "曝光", value: exposure) }
-                    }
-                }
-
-                if showsDetails {
-                MobileInspectorSection(
-                    "详细信息",
-                    isExpanded: sectionExpandedBinding(for: .mediaSpecs)
-                ) {
-                    MobileInspectorSpecRow(label: "文件名", value: asset.fileName)
-                    if let doc = asset.richMetadata?.document {
-                        MobileInspectorSpecRow(label: "文档格式", value: doc.parsedFormatFamily.badgeLabel)
-                        if doc.pageCount > 0 {
-                            MobileInspectorSpecRow(label: "页数", value: "\(doc.pageCount) 页")
-                        }
-                        if doc.wordCount > 0 {
-                            MobileInspectorSpecRow(label: "字数", value: "\(doc.wordCount) 字")
-                        }
-                        if !doc.sheetNames.isEmpty {
-                            MobileInspectorSpecRow(label: "工作表", value: doc.sheetNames.joined(separator: "、"))
-                        }
-                        if doc.hasNativeRevisions {
-                            MobileInspectorSpecRow(label: "修订痕迹", value: "包含原生修订 / 批注")
-                        }
-                        if doc.parsedFormatFamily == .pdf && !doc.hasTextLayer {
-                            MobileInspectorSpecRow(label: "文本层", value: "扫描件（支持本地 OCR）")
-                        }
-                    }
-                    if asset.pixelWidth > 0 && asset.pixelHeight > 0 {
-                        MobileInspectorSpecRow(label: "尺寸", value: "\(asset.pixelWidth) × \(asset.pixelHeight)")
-                    }
-                    if asset.fileSizeBytes > 0 {
-                        MobileInspectorSpecRow(label: "大小", value: MobileFormatters.byteCount(asset.fileSizeBytes))
-                    }
-                    if let domain = asset.sourceDomain, !domain.isEmpty {
-                        MobileInspectorSpecRow(label: "来源", value: domain)
-                    }
-                    HStack(spacing: 8) {
-                        Button("重提视觉特征") {
-                            Task { await store.analyzeLocally(assetID: asset.id) }
-                        }
-                        .buttonStyle(MobileButtonStyle(.standard, size: .xs))
-
-                        if asset.sourceURL != nil {
-                            Button("刷新来源") {
-                                Task { await store.refreshRichMetadata(assetID: asset.id) }
-                            }
-                            .buttonStyle(MobileButtonStyle(.standard, size: .xs))
-                        }
-                    }
-                }
+                ForEach(Array(visibleSections.enumerated()), id: \.element) { index, section in
+                    inspectorSection(section, showsTopDivider: index > 0, strokeWidth: strokeWidth)
+                        .environment(\.mobileInspectorSectionMenu, sectionMenuActions(for: section, visibleSections: visibleSections))
                 }
 
                 VStack(spacing: 0) {
@@ -5078,6 +4664,757 @@ private struct DetailInspectorPanel: View {
             .padding(.bottom, 20)
         }
         .charkleDismissKeyboardOnScroll()
+    }
+
+    /// Version stack follows the overview section and clip annotations follow notes (macOS parity).
+    @ViewBuilder
+    private func inspectorSection(_ section: InspectorInfoSection, showsTopDivider: Bool, strokeWidth: CGFloat) -> some View {
+        switch section {
+        case .previewIdentity:
+            VStack(alignment: .leading, spacing: 0) {
+                previewIdentitySection(showsTopDivider: showsTopDivider, strokeWidth: strokeWidth)
+                InspectorVersionStackCard(
+                    store: store,
+                    asset: asset,
+                    onSelectVersion: { member in
+                        onSelectAsset(member.id)
+                    },
+                    onOpenDiff: { baseID, targetID in
+                        onOpenDiffPair(baseID, targetID)
+                    },
+                    onRequestMergeSheet: onRequestMergeSheet
+                )
+            }
+        case .colorsAndTags:
+            colorsAndTagsSection(showsTopDivider: showsTopDivider, strokeWidth: strokeWidth)
+        case .notesAndOCR:
+            VStack(alignment: .leading, spacing: 0) {
+                notesSection(showsTopDivider: showsTopDivider, strokeWidth: strokeWidth)
+                if supportsVideoClips {
+                    videoClipAnnotationsSection
+                }
+            }
+        case .aiGeneration:
+            aiGenerationSection(showsTopDivider: showsTopDivider)
+        case .photoExif:
+            photoExifSection(showsTopDivider: showsTopDivider)
+        case .videoSpecs:
+            videoSpecsSection(showsTopDivider: showsTopDivider)
+        case .mediaSpecs:
+            mediaSpecsSection(showsTopDivider: showsTopDivider)
+        case .socialMediaExtract:
+            socialMediaSection(showsTopDivider: showsTopDivider)
+        case .quickActions, .githubRepo:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func previewIdentitySection(showsTopDivider: Bool, strokeWidth: CGFloat) -> some View {
+        MobileInspectorSection(
+            "基本信息",
+            showsTopDivider: showsTopDivider,
+            isExpanded: sectionExpandedBinding(for: .previewIdentity)
+        ) {
+            if horizontalSizeClass == .regular {
+                resizableInspectorPreview
+            }
+            TextField("标题", text: $titleDraft)
+                .focused($focusedField, equals: .title)
+                .font(MobileTheme.text(.body, weight: .semibold))
+                .onSubmit { saveTitle() }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 9)
+                .background(
+                    MobileTheme.inspectorFieldSurface(for: colorScheme),
+                    in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
+                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: strokeWidth)
+                )
+
+            HStack {
+                Text("评分")
+                    .font(MobileTheme.text(.body))
+                    .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                Spacer()
+                HStack(spacing: 4) {
+                    ForEach(1...5, id: \.self) { star in
+                        Button {
+                            let next = asset.rating == star ? 0 : star
+                            Task {
+                                await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], rating: next))
+                            }
+                        } label: {
+                            Image(systemName: star <= asset.rating ? "star.fill" : "star")
+                                .font(.system(size: 16))
+                                .foregroundStyle(
+                                    star <= asset.rating
+                                        ? MobileTheme.starGold
+                                        : MobileTheme.tertiaryInk(for: colorScheme)
+                                )
+                                .frame(width: 26, height: 26)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            HStack {
+                Text("文件夹")
+                    .font(MobileTheme.text(.body))
+                    .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                Spacer()
+                Menu {
+                    Button {
+                        Task {
+                            await store.patchAssets(
+                                AssetBatchPatch(assetIDs: [asset.id], folderAssignment: .inbox),
+                                successToast: "已移回收件箱"
+                            )
+                        }
+                    } label: {
+                        Label(
+                            asset.folderID == nil ? "收件箱  ✓" : "收件箱",
+                            systemImage: "tray"
+                        )
+                    }
+                    if !store.folderTree.isEmpty {
+                        Divider()
+                        HierarchicalFolderMenuContent(
+                            nodes: store.folderTree,
+                            currentFolderID: asset.folderID
+                        ) { folderID, folderName in
+                            Task {
+                                await store.patchAssets(
+                                    AssetBatchPatch(assetIDs: [asset.id], folderAssignment: .folder(folderID)),
+                                    successToast: "已归档到「\(folderName)」"
+                                )
+                            }
+                        }
+                        Divider()
+                        Button {
+                            isInspectorFolderPickerPresented = true
+                        } label: {
+                            Label("按层级浏览并搜索…", systemImage: "list.bullet.indent")
+                        }
+                    }
+                } label: {
+                    MobileMenuTriggerLabel(title: folderName)
+                }
+            }
+            .sheet(isPresented: $isInspectorFolderPickerPresented) {
+                NavigationStack {
+                    HierarchicalFolderPickerSheet(
+                        title: "选择文件夹",
+                        folderTree: store.folderTree,
+                        currentFolderID: asset.folderID,
+                        onPick: { folderID, pickedName in
+                            let id = asset.id
+                            isInspectorFolderPickerPresented = false
+                            Task {
+                                await store.patchAssets(
+                                    AssetBatchPatch(
+                                        assetIDs: [id],
+                                        folderAssignment: folderID.map { .folder($0) } ?? .inbox
+                                    ),
+                                    successToast: folderID == nil ? "已移回收件箱" : "已归档到「\(pickedName)」"
+                                )
+                            }
+                        }
+                    )
+                }
+                .presentationDetents([.medium, .large])
+            }
+
+            Toggle(asset.isReleasableBookmarkVideo ? "离线保留原视频" : "离线置顶原图", isOn: Binding(
+                get: { asset.pinnedOffline },
+                set: { next in
+                    if asset.isReleasableBookmarkVideo {
+                        let id = asset.id
+                        Task { await store.setDownloadedVideoPinnedOffline(assetID: id, pinned: next) }
+                        return
+                    }
+                    Task {
+                        await store.patchAssets(
+                            AssetBatchPatch(assetIDs: [asset.id], pinnedOffline: next),
+                            successToast: next ? "已置顶离线原图" : "已取消离线置顶"
+                        )
+                    }
+                }
+            ))
+            .font(MobileTheme.text(.body))
+            .tint(activeAccent)
+        }
+    }
+
+    @ViewBuilder
+    private func colorsAndTagsSection(showsTopDivider: Bool, strokeWidth: CGFloat) -> some View {
+        if !asset.dominantColors.isEmpty {
+            MobileInspectorSection(
+                "主色板",
+                showsTopDivider: showsTopDivider,
+                isExpanded: sectionExpandedBinding(for: .colorsAndTags)
+            ) {
+                HStack(spacing: 8) {
+                    ForEach(asset.dominantColors.prefix(6), id: \.hex) { swatch in
+                        VStack(spacing: 4) {
+                            RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
+                                .fill(Color(charkleHex: swatch.hex))
+                                .frame(height: 36)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
+                                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: strokeWidth)
+                                )
+                                .onTapGesture {
+                                    UIPasteboard.general.string = swatch.hex
+                                    MobileHaptics.light()
+                                    store.showToast("已复制色值 \(swatch.hex)", tone: .info)
+                                }
+                                .contextMenu {
+                                    Button("复制色值 \(swatch.hex)", systemImage: "doc.on.doc") {
+                                        UIPasteboard.general.string = swatch.hex
+                                    }
+                                    Button("按此颜色筛图", systemImage: "paintpalette") {
+                                        onFilterByColor(swatch.hex)
+                                    }
+                                }
+                            Text(swatch.hex.replacingOccurrences(of: "#", with: ""))
+                                .font(MobileTheme.text(.caption, design: .monospaced))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
+                        }
+                    }
+                }
+            }
+        }
+
+        MobileInspectorSection(
+            "标签",
+            showsTopDivider: asset.dominantColors.isEmpty ? showsTopDivider : true,
+            isExpanded: sectionExpandedBinding(for: .colorsAndTags),
+            headerTrailing: {
+                if asset.tags.count >= 2 {
+                    Button {
+                        copyTagText(
+                            asset.tags.joined(separator: ", "),
+                            toast: "已复制全部 \(asset.tags.count) 个标签"
+                        )
+                    } label: {
+                        Label("复制全部", systemImage: "doc.on.doc")
+                            .font(MobileTheme.text(.caption, weight: .medium))
+                            .foregroundStyle(activeAccent)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        ) {
+            if !asset.tags.isEmpty {
+                FlowTagGrid(tags: asset.tags) { tag in
+                    HStack(spacing: 4) {
+                        Button("#\(tag)") {
+                            copyTagText(tag, toast: "已复制标签「\(tag)」")
+                        }
+                        .font(MobileTheme.text(.caption, weight: .medium))
+                        .buttonStyle(.plain)
+                        .accessibilityHint("轻点复制标签文字")
+                        Button {
+                            Task {
+                                await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], removeTags: [tag]))
+                            }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(MobileTheme.text(.caption, weight: .semibold))
+                                .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("移除标签 \(tag)")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(MobileTheme.inspectorFieldSurface(for: colorScheme), in: Capsule())
+                    .contextMenu {
+                        Button {
+                            copyTagText(tag, toast: "已复制标签「\(tag)」")
+                        } label: {
+                            Label("复制标签文字", systemImage: "doc.on.doc")
+                        }
+                        Button {
+                            copyTagText("#\(tag)", toast: "已复制标签「#\(tag)」")
+                        } label: {
+                            Label("复制 #\(tag)", systemImage: "number")
+                        }
+                        Button {
+                            onFilterByTag(tag)
+                        } label: {
+                            Label("按此标签筛选", systemImage: "line.3.horizontal.decrease.circle")
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            Task {
+                                await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], removeTags: [tag]))
+                            }
+                        } label: {
+                            Label("移除标签", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+
+            if !asset.suggestedTags.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("推荐标签")
+                            .font(MobileTheme.text(.caption, weight: .medium))
+                            .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                        Spacer()
+                        Button("全部采纳") {
+                            Task {
+                                await store.patchAssets(
+                                    AssetBatchPatch(assetIDs: [asset.id], acceptSuggestedTags: true),
+                                    successToast: "已采纳推荐标签"
+                                )
+                            }
+                        }
+                        .font(MobileTheme.text(.caption, weight: .semibold))
+                        .foregroundStyle(activeAccent)
+                    }
+                    FlowTagGrid(tags: asset.suggestedTags) { tag in
+                        Button {
+                            Task {
+                                await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], addTags: [tag]))
+                            }
+                        } label: {
+                            Text("+ \(tag)")
+                                .font(MobileTheme.text(.caption, weight: .medium))
+                                .foregroundStyle(activeAccent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(MobileTheme.accentSoft(for: colorScheme, source: accentSource), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            MobileTagAutocompleteField(
+                placeholder: "添加标签…",
+                text: $newTagText,
+                libraryTags: store.tagCounts,
+                recentTagNames: store.recentManualTagNames,
+                tagUsageFrequency: store.tagUsageFrequency,
+                suggestedAssetTags: asset.suggestedTags,
+                excludedTags: asset.tags,
+                isInputFocused: $isTagAutocompleteFocused,
+                onCommitTags: { committed in
+                    Task {
+                        await store.patchAssets(AssetBatchPatch(assetIDs: [asset.id], addTags: committed))
+                    }
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func notesSection(showsTopDivider: Bool, strokeWidth: CGFloat) -> some View {
+        MobileInspectorSection(
+            "备注与识别文本",
+            showsTopDivider: showsTopDivider,
+            isExpanded: sectionExpandedBinding(for: .notesAndOCR)
+        ) {
+            TextField("写下说明或用途备注…", text: $notesDraft, axis: .vertical)
+                .focused($focusedField, equals: .notes)
+                .lineLimit(3...6)
+                .font(MobileTheme.text(.body))
+                .padding(10)
+                .background(
+                    MobileTheme.inspectorFieldSurface(for: colorScheme),
+                    in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
+                        .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: strokeWidth)
+                )
+
+            if notesDraft != asset.notes {
+                Button("保存备注") {
+                    let targetID = asset.id
+                    let draft = notesDraft
+                    loadedNotesBaseline = draft
+                    Task {
+                        await store.patchAssets(
+                            AssetBatchPatch(assetIDs: [targetID], notes: draft),
+                            successToast: "备注已保存"
+                        )
+                    }
+                }
+                .buttonStyle(MobileButtonStyle(.accent, size: .xs))
+            }
+
+            if let ocr = asset.ocrText, !ocr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("画面识别文字")
+                        .font(MobileTheme.text(.caption, weight: .semibold))
+                        .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                    Text(ocr)
+                        .font(MobileTheme.text(.caption))
+                        .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                        .textSelection(.enabled)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func aiGenerationSection(showsTopDivider: Bool) -> some View {
+        if let ai = asset.richMetadata?.aiGeneration, !ai.isEmpty {
+            MobileInspectorSection(
+                "AI 生图参数",
+                showsTopDivider: showsTopDivider,
+                isExpanded: sectionExpandedBinding(for: .aiGeneration)
+            ) {
+                if let prompt = ai.prompt, !prompt.isEmpty {
+                    Text(prompt)
+                        .font(MobileTheme.text(.caption))
+                        .textSelection(.enabled)
+                    Button("复制提示词") {
+                        UIPasteboard.general.string = prompt
+                        store.showToast("已复制提示词", tone: .info)
+                    }
+                    .buttonStyle(MobileButtonStyle(.standard, size: .xs))
+                }
+                if let model = ai.modelName { MobileInspectorSpecRow(label: "模型", value: model) }
+                if let sampler = ai.sampler { MobileInspectorSpecRow(label: "采样器", value: sampler) }
+                if let steps = ai.steps { MobileInspectorSpecRow(label: "步数", value: "\(steps)") }
+                if let seed = ai.seed { MobileInspectorSpecRow(label: "种子", value: seed, isTechnicalValue: true) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func photoExifSection(showsTopDivider: Bool) -> some View {
+        if let exif = asset.richMetadata?.photoExif, exif.hasMeaningfulCameraExif {
+            MobileInspectorSection(
+                "拍摄参数",
+                showsTopDivider: showsTopDivider,
+                isExpanded: sectionExpandedBinding(for: .photoExif)
+            ) {
+                if let camera = exif.cameraDisplayName { MobileInspectorSpecRow(label: "相机", value: camera) }
+                if let lens = exif.lensModel { MobileInspectorSpecRow(label: "镜头", value: lens) }
+                if let exposure = exif.exposureSummary { MobileInspectorSpecRow(label: "曝光", value: exposure) }
+            }
+        }
+    }
+
+    /// 视频规格 (macOS v1.6.0 parity): rows, wording and order match the desktop inspector.
+    @ViewBuilder
+    private func videoSpecsSection(showsTopDivider: Bool) -> some View {
+        let meta = asset.richMetadata?.videoMetadata.flatMap { VideoSpecFormatter.hasDisplayableSpecs($0) ? $0 : nil }
+        let isOnlineOnly = isOnlineOnlyVideoBookmark
+        let duration = meta?.durationSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+            ?? asset.durationSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let primaryBitrate = VideoSpecFormatter.bitrate(meta?.videoBitrateBps)
+            ?? VideoSpecFormatter.bitrate(meta?.overallBitrateBps)
+        let overallBitrate = VideoSpecFormatter.showsSeparateOverallBitrate(meta)
+            ? VideoSpecFormatter.bitrate(meta?.overallBitrateBps)
+            : nil
+        let pixelCopyValue: String? = {
+            guard let width = meta?.width, let height = meta?.height, width > 0, height > 0 else { return nil }
+            return "\(width)×\(height)"
+        }()
+
+        MobileInspectorSection(
+            "视频规格",
+            showsTopDivider: showsTopDivider,
+            isExpanded: sectionExpandedBinding(for: .videoSpecs),
+            headerTrailing: {
+                if isOnlineOnly {
+                    Label("未下载", systemImage: "icloud")
+                        .font(MobileTheme.text(.caption))
+                        .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .accessibilityLabel("原片未下载，在线播放")
+                }
+            }
+        ) {
+            if let quality = VideoSpecFormatter.text(meta?.qualityLabel) {
+                MobileInspectorSpecRow(label: "画质", value: quality)
+            }
+            if let resolution = VideoSpecFormatter.resolution(meta) {
+                MobileInspectorSpecRow(
+                    label: "视频分辨率",
+                    value: resolution,
+                    copyValue: pixelCopyValue,
+                    onCopy: { copied in store.showToast("已复制视频分辨率 \(copied)", tone: .info) }
+                )
+            }
+            if let container = VideoSpecFormatter.text(meta?.containerFormat) {
+                MobileInspectorSpecRow(label: "视频格式", value: container)
+            }
+            if let codec = VideoSpecFormatter.videoCodecSummary(meta) {
+                MobileInspectorSpecRow(label: "视频编码", value: codec)
+            }
+            if let primaryBitrate {
+                MobileInspectorSpecRow(label: "视频码率", value: primaryBitrate)
+            }
+            if let overallBitrate {
+                MobileInspectorSpecRow(label: "总码率", value: overallBitrate)
+            }
+            if let frameRate = VideoSpecFormatter.frameRate(meta?.frameRate) {
+                MobileInspectorSpecRow(label: "帧率", value: frameRate)
+            }
+            if let audio = VideoSpecFormatter.audioSummary(meta) {
+                MobileInspectorSpecRow(label: "音频", value: audio, lineLimit: 2)
+            }
+            if let colorSpace = VideoSpecFormatter.text(meta?.colorSpace) {
+                MobileInspectorSpecRow(label: "色彩空间", value: colorSpace)
+            }
+            if isOnlineOnly, let size = meta?.fileSizeBytes, size > 0 {
+                MobileInspectorSpecRow(label: "大小", value: "\(MobileFormatters.byteCount(size))（在线流）")
+            }
+            if let duration {
+                MobileInspectorSpecRow(label: "时长", value: MobileFormatters.duration(duration))
+            }
+            if isOnlineOnly && meta == nil {
+                Text("原片未下载，下载后可查看编码、码率等完整规格。")
+                    .font(MobileTheme.text(.caption))
+                    .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    // MARK: iPad Resizable Inspector Preview
+
+    private var resolvedInspectorPreviewImage: UIImage? {
+        inspectorPreviewImage
+            ?? store.thumbnails.cachedImage(for: asset.id, tier: .preview1400)
+            ?? store.thumbnails.cachedImage(for: asset.id, tier: .grid520)
+    }
+
+    /// Preview at the top of the overview section on iPad: drag the grip to set 104–440 pt (HUD while
+    /// dragging, saved on release), double-tap the grip or use the menu to return to the natural height.
+    private var resizableInspectorPreview: some View {
+        let image = resolvedInspectorPreviewImage
+        let naturalHeight: CGFloat = {
+            guard let image, image.size.width > 0 else { return 180 }
+            return min(220, max(MobileAppStore.minInspectorPreviewHeight, 288 * image.size.height / image.size.width))
+        }()
+        let height = liveInspectorPreviewHeight ?? store.inspectorPreviewHeight ?? naturalHeight
+
+        return VStack(spacing: 0) {
+            ZStack {
+                MobileTheme.surfaceSubtle(for: colorScheme)
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .mobileAlphaBackdrop(MobileAlphaTransparencyStage.shouldUseAlphaBackdrop(for: asset, uiImage: image))
+                } else {
+                    Image(systemName: MobileTheme.mediaKindSymbol(for: asset.mediaKind))
+                        .font(.system(size: 22, weight: .light))
+                        .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous))
+            .overlay(alignment: .bottom) {
+                if let live = liveInspectorPreviewHeight {
+                    Text("\(Int(live)) pt")
+                        .font(MobileTheme.text(.caption, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.black.opacity(0.62), in: Capsule())
+                        .padding(.bottom, 8)
+                }
+            }
+            .contextMenu {
+                if store.inspectorPreviewHeight != nil {
+                    Button("恢复默认预览高度", systemImage: "arrow.counterclockwise") {
+                        store.resetInspectorPreviewHeight()
+                    }
+                }
+            }
+
+            Capsule()
+                .fill(MobileTheme.tertiaryInk(for: colorScheme).opacity(0.6))
+                .frame(width: 36, height: 4)
+                .frame(maxWidth: .infinity)
+                .frame(height: 20)
+                .contentShape(Rectangle())
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 2)
+                        .onChanged { value in
+                            let start = inspectorPreviewDragStartHeight ?? height
+                            if inspectorPreviewDragStartHeight == nil {
+                                inspectorPreviewDragStartHeight = start
+                                MobileHaptics.light()
+                            }
+                            liveInspectorPreviewHeight = MobileAppStore.clampedInspectorPreviewHeight(start + value.translation.height)
+                        }
+                        .onEnded { _ in
+                            store.setInspectorPreviewHeight(liveInspectorPreviewHeight)
+                            liveInspectorPreviewHeight = nil
+                            inspectorPreviewDragStartHeight = nil
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    MobileHaptics.light()
+                    store.resetInspectorPreviewHeight()
+                }
+                .accessibilityElement()
+                .accessibilityLabel("预览高度")
+                .accessibilityValue("\(Int(height)) pt")
+                .accessibilityAdjustableAction { direction in
+                    let step: CGFloat = direction == .increment ? 24 : -24
+                    store.setInspectorPreviewHeight(height + step)
+                }
+        }
+        .task(id: "\(asset.id.uuidString)-\(store.thumbnails.revision)") {
+            inspectorPreviewImage = await store.thumbnails.loadImage(for: asset.id, tier: .preview1400)
+        }
+    }
+
+    @ViewBuilder
+    private func mediaSpecsSection(showsTopDivider: Bool) -> some View {
+        MobileInspectorSection(
+            "详细信息",
+            showsTopDivider: showsTopDivider,
+            isExpanded: sectionExpandedBinding(for: .mediaSpecs)
+        ) {
+            MobileInspectorSpecRow(label: "文件名", value: asset.fileName)
+            if let doc = asset.richMetadata?.document {
+                MobileInspectorSpecRow(label: "文档格式", value: doc.parsedFormatFamily.badgeLabel)
+                if doc.pageCount > 0 {
+                    MobileInspectorSpecRow(label: "页数", value: "\(doc.pageCount) 页")
+                }
+                if doc.wordCount > 0 {
+                    MobileInspectorSpecRow(label: "字数", value: "\(doc.wordCount) 字")
+                }
+                if !doc.sheetNames.isEmpty {
+                    MobileInspectorSpecRow(label: "工作表", value: doc.sheetNames.joined(separator: "、"))
+                }
+                if doc.hasNativeRevisions {
+                    MobileInspectorSpecRow(label: "修订痕迹", value: "包含原生修订 / 批注")
+                }
+                if doc.parsedFormatFamily == .pdf && !doc.hasTextLayer {
+                    MobileInspectorSpecRow(label: "文本层", value: "扫描件（支持本地 OCR）")
+                }
+            }
+            if asset.mediaKind != .document && asset.pixelWidth > 0 && asset.pixelHeight > 0 {
+                MobileInspectorSpecRow(
+                    label: asset.isVideoBookmark ? "封面尺寸" : "尺寸",
+                    value: "\(asset.pixelWidth) × \(asset.pixelHeight)",
+                    copyValue: "\(asset.pixelWidth)×\(asset.pixelHeight)",
+                    onCopy: { copied in store.showToast("已复制尺寸 \(copied)", tone: .info) }
+                )
+            }
+            if asset.fileSizeBytes > 0 {
+                MobileInspectorSpecRow(label: "大小", value: MobileFormatters.byteCount(asset.fileSizeBytes))
+            }
+            if let duration = asset.durationSeconds, duration.isFinite, duration > 0 {
+                MobileInspectorSpecRow(label: "时长", value: MobileFormatters.duration(duration))
+            }
+            if let domain = asset.sourceDomain, !domain.isEmpty {
+                MobileInspectorSpecRow(label: "来源", value: domain)
+            }
+            HStack(spacing: 8) {
+                Button("重提视觉特征") {
+                    Task { await store.analyzeLocally(assetID: asset.id) }
+                }
+                .buttonStyle(MobileButtonStyle(.standard, size: .xs))
+
+                if asset.sourceURL != nil {
+                    Button("刷新来源") {
+                        Task { await store.refreshRichMetadata(assetID: asset.id) }
+                    }
+                    .buttonStyle(MobileButtonStyle(.standard, size: .xs))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func socialMediaSection(showsTopDivider: Bool) -> some View {
+        if asset.mediaKind == .webBookmark,
+           asset.hasPlayableBoundVideo || asset.richMetadata?.socialPost?.isZeroDownloadVideoBookmark == true
+            || asset.richMetadata?.webPage?.attachments.contains(where: { $0.kind == .video }) == true {
+            MobileInspectorSection(
+                "本地视频",
+                showsTopDivider: showsTopDivider,
+                isExpanded: sectionExpandedBinding(for: .socialMediaExtract)
+            ) {
+                inspectorBookmarkVideoControls
+            }
+        } else if let post = asset.richMetadata?.socialPost, !post.effectiveAttachments.isEmpty {
+            let attachments = post.effectiveAttachments
+            MobileInspectorSection(
+                "帖子媒体（\(attachments.count) 项）",
+                showsTopDivider: showsTopDivider,
+                isExpanded: sectionExpandedBinding(for: .socialMediaExtract)
+            ) {
+                Button {
+                    MobileHaptics.light()
+                    let target = asset
+                    Task { _ = await store.extractAllMediaFromSocialPost(postAsset: target) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if store.isExtractingSocialMedia {
+                            ProgressView().controlSize(.mini).tint(.white)
+                        } else {
+                            Image(systemName: "square.and.arrow.down.on.square")
+                        }
+                        Text(
+                            store.isExtractingSocialMedia
+                                ? "正在提取…"
+                                : "全部提取为独立素材（\(attachments.count) 项）"
+                        )
+                    }
+                }
+                .buttonStyle(MobileButtonStyle(.accent, size: .sm, fullWidth: true))
+                .disabled(store.isExtractingSocialMedia)
+
+                if !post.isZeroDownloadVideoBookmark {
+                    ForEach(Array(attachments.enumerated()), id: \.offset) { idx, attachment in
+                        Button {
+                            MobileHaptics.light()
+                            let target = asset
+                            Task {
+                                _ = await store.extractMediaFromSocialPost(
+                                    postAsset: target,
+                                    attachment: attachment,
+                                    index: idx
+                                )
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: attachment.kind == .photo ? "photo" : "film")
+                                    .font(MobileTheme.text(.caption, weight: .medium))
+                                    .foregroundStyle(activeAccent)
+                                Text("提取第 \(idx + 1) 个\(attachment.kind.localizedLabel)")
+                                    .font(MobileTheme.text(.body, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Image(systemName: "square.and.arrow.down")
+                                    .font(MobileTheme.text(.caption, weight: .semibold))
+                                    .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                            }
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.isExtractingSocialMedia)
+                    }
+                }
+            }
+        }
     }
 
     @ViewBuilder

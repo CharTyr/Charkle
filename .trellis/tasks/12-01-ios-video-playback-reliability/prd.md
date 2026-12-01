@@ -81,18 +81,18 @@
 
 ## Acceptance Criteria
 
-- [ ] 源码断言：
-  - [ ] 舞台优先判断 `hasPlayableBoundVideo` 或 `hasLocalVideoOriginal`；`RootShellView` 不拦截这类书签。
-  - [ ] 下载路径调用 `attachVideoFileToBookmark(`，不再把零下载视频书签走 `ingest([.fileURL(videoFile)])`。
-  - [ ] 已实现 `swapPlaybackLease`，能处理 `skippedPlayingCount`。
-  - [ ] 本地播放器不再传入 `onPlaybackFailed: {}`；不再无条件 `player.play()`。
-  - [ ] `embedHTML(for:autoPlay:)` 透传偏好；设置页遍历 `QuickLookFormatKey.allCases`。
-- [ ] Core 单元测试：
-  - [ ] 可重试判定（`VideoPlaybackRecovery`）对 6 个致命错误码返回 false。
-  - [ ] `QuickLookPreviewPreferences` 编解码往返，规则优先级正确。
-  - [ ] 只在云端的绑定书签被分类为 `.videoBookmark`。
-- [ ] macOS 改为复用 Core 的可重试判定后行为不变；严格构建与全量测试通过；iOS 模拟器构建成功。
-- [ ] 新文件已登记到 pbxproj，并通过 iOS 设计规范扫描。
+- [x] 源码断言：
+  - [x] 舞台优先判断 `hasPlayableBoundVideo` 或 `hasLocalVideoOriginal`；`RootShellView` 不拦截这类书签。
+  - [x] 下载路径调用 `attachVideoFileToBookmark(`，不再把零下载视频书签走 `ingest([.fileURL(videoFile)])`。
+  - [x] 已实现 `swapPlaybackLease`，能处理 `skippedPlayingCount`。
+  - [x] 本地播放器不再传入 `onPlaybackFailed: {}`；不再无条件 `player.play()`。
+  - [x] `embedHTML(for:autoPlay:)` 透传偏好；设置页遍历 `QuickLookFormatKey.allCases`。
+- [x] Core 单元测试：
+  - [x] 可重试判定（`VideoPlaybackRecovery`）对 6 个致命错误码返回 false。
+  - [x] `QuickLookPreviewPreferences` 编解码往返，规则优先级正确。
+  - [x] 只在云端的绑定书签被分类为 `.videoBookmark`。
+- [x] macOS 改为复用 Core 的可重试判定后行为不变；严格构建与全量测试通过；iOS 模拟器构建成功。
+- [x] 新文件已登记到 pbxproj，并通过 iOS 设计规范扫描。
 
 ## Out of Scope
 
