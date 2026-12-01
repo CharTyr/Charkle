@@ -1506,6 +1506,7 @@ private struct FilmstripThumbCell: View {
                     Image(uiImage: displayImage)
                         .resizable()
                         .scaledToFill()
+                        .mobileAlphaBackdrop(MobileAlphaTransparencyStage.shouldUseAlphaBackdrop(for: asset, uiImage: displayImage))
                 }
             }
             .clipped()
@@ -1645,6 +1646,9 @@ private struct AssetStageContentView: View {
                                 transform: transform,
                                 isActivePage: isActivePage,
                                 fitWidthMode: shouldUseLongStripFitWidth,
+                                alphaBackdropColor: MobileAlphaTransparencyStage.shouldUseAlphaBackdrop(for: asset, uiImage: displayImage)
+                                    ? MobileAlphaTransparencyStage.uiPatternColor(isDark: colorScheme == .dark)
+                                    : nil,
                                 onZoomInteractionChanged: onZoomInteractionChanged,
                                 onSingleTap: onSingleTap
                             )
@@ -3577,6 +3581,8 @@ private struct ZoomableImageView: UIViewRepresentable {
     let transform: PreviewTransformState
     let isActivePage: Bool
     var fitWidthMode: Bool = false
+    /// Checkerboard painted on the image view itself, so it covers only the image pixels and follows zoom / rotation.
+    var alphaBackdropColor: UIColor? = nil
     let onZoomInteractionChanged: (Bool) -> Void
     let onSingleTap: () -> Void
 
@@ -3618,6 +3624,7 @@ private struct ZoomableImageView: UIViewRepresentable {
 
         context.coordinator.scrollView = scrollView
         scrollView.configure(image: image, transform: transform, fitWidthMode: fitWidthMode)
+        scrollView.setAlphaBackdropColor(alphaBackdropColor)
         scrollView.syncPanEnabledForCurrentZoom()
         return scrollView
     }
@@ -3626,6 +3633,7 @@ private struct ZoomableImageView: UIViewRepresentable {
         context.coordinator.onZoomInteractionChanged = onZoomInteractionChanged
         context.coordinator.onSingleTap = onSingleTap
         scrollView.configure(image: image, transform: transform, fitWidthMode: fitWidthMode)
+        scrollView.setAlphaBackdropColor(alphaBackdropColor)
         scrollView.attachPinchPriorityToModalTransitionIfNeeded()
 
         if !isActivePage && scrollView.zoomScale > 1.01 {
@@ -3779,6 +3787,13 @@ private final class ZoomablePhotoScrollView: UIScrollView {
             }
         } else {
             centerContent()
+        }
+    }
+
+    func setAlphaBackdropColor(_ color: UIColor?) {
+        let next = color ?? .clear
+        if imageView.backgroundColor != next {
+            imageView.backgroundColor = next
         }
     }
 

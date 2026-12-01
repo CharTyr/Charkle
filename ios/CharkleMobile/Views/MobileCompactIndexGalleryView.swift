@@ -1501,12 +1501,19 @@ private struct CompactMiniatureSheetThumb: View {
 
         default:
             if let thumbnail {
+                let showsAlphaBackdrop = MobileAlphaTransparencyStage.shouldUseAlphaBackdrop(for: asset, uiImage: thumbnail)
                 Image(uiImage: thumbnail)
                     .resizable()
                     .scaledToFill()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
-                    .background(paperSurface)
+                    .background {
+                        if showsAlphaBackdrop {
+                            MobileAlphaBackdropView()
+                        } else {
+                            paperSurface
+                        }
+                    }
             } else {
                 let firstHex = asset.dominantColors.first?.hex
                 ZStack {

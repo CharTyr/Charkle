@@ -2625,6 +2625,7 @@ struct GalleryCardView: View {
                         Image(uiImage: displayImage)
                             .resizable()
                             .scaledToFill()
+                            .mobileAlphaBackdrop(MobileAlphaTransparencyStage.shouldUseAlphaBackdrop(for: asset, uiImage: displayImage))
                     } else {
                         placeholderColor
                             .overlay {

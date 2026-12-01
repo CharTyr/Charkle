@@ -430,7 +430,10 @@ final class MobileThumbnailCache {
         }
 
         let localURL: URL?
-        if let fastURL = engine.cachedThumbnailURL(for: assetID, tier: tier) {
+        // Legacy transparent images still have only a JPEG thumbnail; skip the fast hit so the engine can
+        // lazily build the alpha-preserving PNG sidecar (macOS ThumbnailImageLoader parity).
+        if !engine.needsLazyAlphaThumbnailUpgrade(for: assetID),
+           let fastURL = engine.cachedThumbnailURL(for: assetID, tier: tier) {
             localURL = fastURL
         } else {
             holding = false

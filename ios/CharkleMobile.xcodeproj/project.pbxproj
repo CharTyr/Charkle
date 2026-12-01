@@ -44,6 +44,7 @@
 		A10000250000000000000001 /* MobileAppStore+VideoPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000250000000000000001 /* MobileAppStore+VideoPlayback.swift */; };
 		A10000260000000000000001 /* MobileVideoPlaybackBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000260000000000000001 /* MobileVideoPlaybackBridge.swift */; };
 		A10000270000000000000001 /* MobileAudioSessionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000270000000000000001 /* MobileAudioSessionCoordinator.swift */; };
+		A10000280000000000000001 /* MobileAlphaBackdrop.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000280000000000000001 /* MobileAlphaBackdrop.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -111,6 +112,7 @@
 		B10000250000000000000001 /* MobileAppStore+VideoPlayback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileAppStore+VideoPlayback.swift"; sourceTree = "<group>"; };
 		B10000260000000000000001 /* MobileVideoPlaybackBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileVideoPlaybackBridge.swift; sourceTree = "<group>"; };
 		B10000270000000000000001 /* MobileAudioSessionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileAudioSessionCoordinator.swift; sourceTree = "<group>"; };
+		B10000280000000000000001 /* MobileAlphaBackdrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileAlphaBackdrop.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -168,6 +170,7 @@
 		G10000030000000000000001 /* DesignSystem */ = {
 			isa = PBXGroup;
 			children = (
+				B10000280000000000000001 /* MobileAlphaBackdrop.swift */,
 				B10000040000000000000001 /* MobileTheme.swift */,
 				B10000230000000000000001 /* MobileControls.swift */,
 				B10000240000000000000001 /* MobileTagAutocompleteField.swift */,
@@ -349,6 +352,7 @@
 				A10000050000000000000001 /* MobileEmptyStateView.swift in Sources */,
 				A10000060000000000000001 /* MobileThumbnailCache.swift in Sources */,
 				A10000070000000000000001 /* MobileAppStore.swift in Sources */,
+				A10000280000000000000001 /* MobileAlphaBackdrop.swift in Sources */,
 				A10000270000000000000001 /* MobileAudioSessionCoordinator.swift in Sources */,
 				A10000260000000000000001 /* MobileVideoPlaybackBridge.swift in Sources */,
 				A10000250000000000000001 /* MobileAppStore+VideoPlayback.swift in Sources */,
