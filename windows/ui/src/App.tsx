@@ -903,6 +903,31 @@ export const App: React.FC = () => {
       // Suspend background workspace shortcuts while Quick Look is active
       if (coord.quickLookAssetId) return;
 
+      // Ctrl+Tab: toggle back and forth between the two most recently opened folders
+      // (or jump back to the most recently opened folder from any non-folder destination)
+      if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key === 'Tab') {
+        e.preventDefault();
+        if (e.repeat) return;
+        const validIds = new Set(lib.folders.map((f) => f.id));
+        const targetId = coord.nextRecentFolderTarget(validIds);
+        const targetFolder = targetId ? lib.folders.find((f) => f.id === targetId) : null;
+        if (!targetId || !targetFolder) {
+          coord.pushToast({
+            message: '打开过至少两个文件夹后，可用 Ctrl+Tab 快速来回切换',
+            tone: 'info',
+            durationMs: 2200,
+          });
+          return;
+        }
+        coord.setDestination({ type: 'folder', id: targetId });
+        coord.pushToast({
+          message: `已切换到「${targetFolder.name}」`,
+          tone: 'info',
+          durationMs: 1800,
+        });
+        return;
+      }
+
       if (mod && !e.shiftKey && !e.altKey && lowerKey === 'n') {
         e.preventDefault();
         coord.setCaptureOpen(true);
@@ -948,6 +973,11 @@ export const App: React.FC = () => {
       if (mod && !e.shiftKey && !e.altKey && e.key === '4') {
         e.preventDefault();
         coord.setLayoutMode('ringGallery');
+        return;
+      }
+      if (mod && !e.shiftKey && !e.altKey && e.key === '5') {
+        e.preventDefault();
+        coord.setLayoutMode('compactList');
         return;
       }
 

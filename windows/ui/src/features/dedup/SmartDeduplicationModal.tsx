@@ -19,6 +19,7 @@ import {
   CustomSelect,
   ModalShell,
   SegmentedControl,
+  Tooltip,
   formatBytes,
   type SelectOption,
 } from '../../design-system';
@@ -691,12 +692,11 @@ export const SmartDeduplicationModal: React.FC = () => {
 
                               {/* Title + Technical Metadata */}
                               <div className="min-w-0">
-                                <div
-                                  className="text-[13px] font-medium truncate"
-                                  title={cand.asset.title}
-                                >
-                                  {cand.asset.title}
-                                </div>
+                                <Tooltip content={cand.asset.title} side="top">
+                                  <div className="text-[13px] font-medium truncate">
+                                    {cand.asset.title}
+                                  </div>
+                                </Tooltip>
                                 <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-secondary)] charkle-tabular">
                                   <span className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] font-medium text-[var(--text-primary)]">
                                     {cand.formatLabel}

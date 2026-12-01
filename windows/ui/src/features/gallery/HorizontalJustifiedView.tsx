@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ClipboardPaste16Regular } from '@fluentui/react-icons';
 import { getTransport } from '../../api/transport';
-import { ContextMenu, MenuItem } from '../../design-system';
+import { ContextMenu, MenuItem, galleryHoverPreviewCoordinator } from '../../design-system';
 import { useCoordinatorStore, useLibraryStore } from '../../stores';
 import type { AssetRecord } from '../../types/domain';
 import { AssetCard } from './AssetCard';
@@ -144,7 +144,7 @@ export const HorizontalJustifiedView: React.FC<HorizontalJustifiedViewProps> = (
   const refreshAll = useLibraryStore((s) => s.refreshAll);
   const reorderAnimationNonce = useLibraryStore((s) => s.reorderAnimationNonce);
   const prevReorderNonceRef = useRef<number>(reorderAnimationNonce);
-  const canReorder = destination.type === 'allItems';
+  const canReorder = destination.type !== 'trash';
 
   useGalleryDragAutoScroll({ scrollRef, enabled: canReorder, topInset });
 
@@ -615,6 +615,7 @@ export const HorizontalJustifiedView: React.FC<HorizontalJustifiedViewProps> = (
         ref={setScrollContainerRef}
         data-testid="gallery-justified-scroll"
         onScroll={(e) => {
+          galleryHoverPreviewCoordinator.cancelAll('scroll');
           const nextTop = e.currentTarget.scrollTop;
           prevScrollTopRef.current = nextTop;
           const targetProg = programmaticTargetScrollRef.current;

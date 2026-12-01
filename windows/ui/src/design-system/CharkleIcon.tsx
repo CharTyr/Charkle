@@ -2,6 +2,8 @@ import React from 'react';
 import {
   Add20Filled,
   Add20Regular,
+  AppsList20Filled,
+  AppsList20Regular,
   ArrowDownload20Filled,
   ArrowDownload20Regular,
   ArrowSwap20Filled,
@@ -156,6 +158,7 @@ const MasonryVerticalIcon = bundleIcon(LayoutColumnThree20Filled, LayoutColumnTh
 const MasonryHorizontalIcon = bundleIcon(LayoutRowTwo20Filled, LayoutRowTwo20Regular);
 const FilmstripIcon = bundleIcon(Filmstrip20Filled, Filmstrip20Regular);
 const GalleryRingIcon = bundleIcon(Shapes20Filled, Shapes20Regular);
+const CompactListIcon = bundleIcon(AppsList20Filled, AppsList20Regular);
 const CodeIcon = bundleIcon(Code20Filled, Code20Regular);
 const Model3DIcon = bundleIcon(Cube20Filled, Cube20Regular);
 const AudioIcon = bundleIcon(SoundWaveCircle20Filled, SoundWaveCircle20Regular);
@@ -206,6 +209,7 @@ const FLUENT_ICON_MAP: Record<string, FluentIcon> = {
   'masonry-horizontal': MasonryHorizontalIcon,
   'gallery-filmstrip': FilmstripIcon,
   'gallery-ring': GalleryRingIcon,
+  'gallery-compact': CompactListIcon,
   github: CodeIcon,
   model3d: Model3DIcon,
   audio: AudioIcon,

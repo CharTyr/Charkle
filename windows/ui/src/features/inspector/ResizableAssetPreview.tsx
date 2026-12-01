@@ -5,6 +5,7 @@ import {
   Open16Regular,
   Share16Regular,
 } from '@fluentui/react-icons';
+import { Tooltip } from '../../design-system';
 import { useCoordinatorStore } from '../../stores';
 import type { AssetRecord } from '../../types/domain';
 import {
@@ -405,58 +406,62 @@ export const ResizableAssetPreview: React.FC<ResizableAssetPreviewProps> = ({
         data-resizing={isDragging ? 'true' : 'false'}
         className="group/preview relative inline-flex items-center justify-center"
       >
-        <button
-          type="button"
-          data-testid="inspector-preview-button"
-          onPointerDown={onPointerDownPreview}
-          onClick={onClickPreview}
-          title={
+        <Tooltip
+          content={
             plainBookmark
-              ? '点击在默认浏览器中打开网页 · 按住可拖出 · 拖动边框可调整列表卡片大小'
-              : '点击打开全屏预览 · 按住可拖出到其他应用 · 拖动边框可调整列表卡片大小'
+              ? '点击在浏览器中打开，按住可拖出，拖边框可调大小'
+              : '点击全屏预览，按住可拖出，拖边框可调大小'
           }
-          style={{ width: previewFrame.width, height: previewFrame.height }}
-          className={[
-            'group relative rounded-[var(--win-radius-card)] overflow-hidden flex items-center justify-center cursor-pointer charkle-pressable border',
-            isDragging
-              ? 'border-[var(--accent)] ring-2 ring-[var(--accent)]/35'
-              : isInlineDocPreview
-                ? 'border-[var(--win-doc-border)] bg-[var(--win-doc-surface)]'
-                : isAlphaPreview
-                  ? 'border-[var(--win-card-frame-stroke)] charkle-alpha-stage'
-                  : 'border-[var(--win-card-frame-stroke)] bg-[var(--bg-subtle)]/40',
-          ].join(' ')}
+          side="left"
         >
-          {isInlineDocPreview ? (
-            renderDocumentPreview(previewFrame.height)
-          ) : previewLoadFailed ? (
-            <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 text-[var(--text-tertiary)]">
-              <ImageOff20Regular className="w-5 h-5" />
-              <span className="text-[10.5px]">预览暂不可用</span>
-            </div>
-          ) : (
-            <img
-              src={previewSrc}
-              alt={asset.title}
-              draggable={false}
-              onError={onPreviewImageError}
-              className={[
-                'w-full h-full',
-                previewFrame.isCustom ? 'object-cover' : 'object-contain',
-              ].join(' ')}
-            />
-          )}
+          <button
+            type="button"
+            data-testid="inspector-preview-button"
+            onPointerDown={onPointerDownPreview}
+            onClick={onClickPreview}
+            style={{ width: previewFrame.width, height: previewFrame.height }}
+            className={[
+              'group relative rounded-[var(--win-radius-card)] overflow-hidden flex items-center justify-center cursor-pointer charkle-pressable border',
+              isDragging
+                ? 'border-[var(--accent)] ring-2 ring-[var(--accent)]/35'
+                : isInlineDocPreview
+                  ? 'border-[var(--win-doc-border)] bg-[var(--win-doc-surface)]'
+                  : isAlphaPreview
+                    ? 'border-[var(--win-card-frame-stroke)] charkle-alpha-stage'
+                    : 'border-[var(--win-card-frame-stroke)] bg-[var(--bg-subtle)]/40',
+            ].join(' ')}
+          >
+            {isInlineDocPreview ? (
+              renderDocumentPreview(previewFrame.height)
+            ) : previewLoadFailed ? (
+              <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 text-[var(--text-tertiary)]">
+                <ImageOff20Regular className="w-5 h-5" />
+                <span className="text-[10.5px]">预览暂不可用</span>
+              </div>
+            ) : (
+              <img
+                src={previewSrc}
+                alt={asset.title}
+                draggable={false}
+                onError={onPreviewImageError}
+                className={[
+                  'w-full h-full',
+                  previewFrame.isCustom ? 'object-cover' : 'object-contain',
+                ].join(' ')}
+              />
+            )}
 
-          {!isDragging && (
-            <span className="pointer-events-none absolute bottom-1.5 right-1.5 h-6 w-6 rounded-full bg-black/60 text-white inline-flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-150">
-              {plainBookmark ? (
-                <Open16Regular className="w-3.5 h-3.5" />
-              ) : (
-                <Share16Regular className="w-3 h-3" />
-              )}
-            </span>
-          )}
-        </button>
+            {!isDragging && (
+              <span className="pointer-events-none absolute bottom-1.5 right-1.5 h-6 w-6 rounded-full bg-black/60 text-white inline-flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-150">
+                {plainBookmark ? (
+                  <Open16Regular className="w-3.5 h-3.5" />
+                ) : (
+                  <Share16Regular className="w-3 h-3" />
+                )}
+              </span>
+            )}
+          </button>
+        </Tooltip>
 
         {/* Live floating dimension HUD pill during active border drag */}
         {isDragging && (
@@ -473,10 +478,9 @@ export const ResizableAssetPreview: React.FC<ResizableAssetPreviewProps> = ({
         <div
           role="slider"
           tabIndex={-1}
-          aria-label={HANDLE_LABELS.n}
+          aria-label={`${HANDLE_LABELS.n}（双击恢复默认）`}
           aria-valuenow={previewFrame.estimatedCardHeight}
           data-testid="preview-resize-handle-n"
-          title={`${HANDLE_LABELS.n}（双击恢复默认）`}
           onPointerEnter={() => setHoveredHandle('n')}
           onPointerLeave={() => setHoveredHandle((cur) => (cur === 'n' ? null : cur))}
           onPointerDown={(e) => handleResizePointerDown(e, 'n')}
@@ -504,10 +508,9 @@ export const ResizableAssetPreview: React.FC<ResizableAssetPreviewProps> = ({
         <div
           role="slider"
           tabIndex={0}
-          aria-label={HANDLE_LABELS.s}
+          aria-label={`${HANDLE_LABELS.s}（双击恢复默认）`}
           aria-valuenow={previewFrame.estimatedCardHeight}
           data-testid="preview-resize-handle-s"
-          title={`${HANDLE_LABELS.s}（双击恢复默认）`}
           onPointerEnter={() => setHoveredHandle('s')}
           onPointerLeave={() => setHoveredHandle((cur) => (cur === 's' ? null : cur))}
           onPointerDown={(e) => handleResizePointerDown(e, 's')}
@@ -536,10 +539,9 @@ export const ResizableAssetPreview: React.FC<ResizableAssetPreviewProps> = ({
         <div
           role="slider"
           tabIndex={-1}
-          aria-label={HANDLE_LABELS.w}
+          aria-label={`${HANDLE_LABELS.w}（双击恢复默认）`}
           aria-valuenow={previewFrame.effectiveColSpan}
           data-testid="preview-resize-handle-w"
-          title={`${HANDLE_LABELS.w}（双击恢复默认）`}
           onPointerEnter={() => setHoveredHandle('w')}
           onPointerLeave={() => setHoveredHandle((cur) => (cur === 'w' ? null : cur))}
           onPointerDown={(e) => handleResizePointerDown(e, 'w')}
@@ -567,10 +569,9 @@ export const ResizableAssetPreview: React.FC<ResizableAssetPreviewProps> = ({
         <div
           role="slider"
           tabIndex={0}
-          aria-label={HANDLE_LABELS.e}
+          aria-label={`${HANDLE_LABELS.e}（双击恢复默认）`}
           aria-valuenow={previewFrame.effectiveColSpan}
           data-testid="preview-resize-handle-e"
-          title={`${HANDLE_LABELS.e}（双击恢复默认）`}
           onPointerEnter={() => setHoveredHandle('e')}
           onPointerLeave={() => setHoveredHandle((cur) => (cur === 'e' ? null : cur))}
           onPointerDown={(e) => handleResizePointerDown(e, 'e')}
@@ -597,9 +598,8 @@ export const ResizableAssetPreview: React.FC<ResizableAssetPreviewProps> = ({
 
         {/* Top-left corner handle (NW) */}
         <div
-          aria-label={HANDLE_LABELS.nw}
+          aria-label={`${HANDLE_LABELS.nw}（双击恢复默认）`}
           data-testid="preview-resize-handle-nw"
-          title={`${HANDLE_LABELS.nw}（双击恢复默认）`}
           onPointerEnter={() => setHoveredHandle('nw')}
           onPointerLeave={() => setHoveredHandle((cur) => (cur === 'nw' ? null : cur))}
           onPointerDown={(e) => handleResizePointerDown(e, 'nw')}
@@ -617,9 +617,8 @@ export const ResizableAssetPreview: React.FC<ResizableAssetPreviewProps> = ({
 
         {/* Top-right corner handle (NE) */}
         <div
-          aria-label={HANDLE_LABELS.ne}
+          aria-label={`${HANDLE_LABELS.ne}（双击恢复默认）`}
           data-testid="preview-resize-handle-ne"
-          title={`${HANDLE_LABELS.ne}（双击恢复默认）`}
           onPointerEnter={() => setHoveredHandle('ne')}
           onPointerLeave={() => setHoveredHandle((cur) => (cur === 'ne' ? null : cur))}
           onPointerDown={(e) => handleResizePointerDown(e, 'ne')}
@@ -637,9 +636,8 @@ export const ResizableAssetPreview: React.FC<ResizableAssetPreviewProps> = ({
 
         {/* Bottom-left corner handle (SW) */}
         <div
-          aria-label={HANDLE_LABELS.sw}
+          aria-label={`${HANDLE_LABELS.sw}（双击恢复默认）`}
           data-testid="preview-resize-handle-sw"
-          title={`${HANDLE_LABELS.sw}（双击恢复默认）`}
           onPointerEnter={() => setHoveredHandle('sw')}
           onPointerLeave={() => setHoveredHandle((cur) => (cur === 'sw' ? null : cur))}
           onPointerDown={(e) => handleResizePointerDown(e, 'sw')}
@@ -669,10 +667,9 @@ export const ResizableAssetPreview: React.FC<ResizableAssetPreviewProps> = ({
         <div
           role="slider"
           tabIndex={0}
-          aria-label={HANDLE_LABELS.se}
+          aria-label={`${HANDLE_LABELS.se}（双击恢复默认）`}
           aria-valuenow={previewFrame.estimatedCardWidth}
           data-testid="preview-resize-handle-se"
-          title={`${HANDLE_LABELS.se}（双击恢复默认）`}
           onPointerEnter={() => setHoveredHandle('se')}
           onPointerLeave={() => setHoveredHandle((cur) => (cur === 'se' ? null : cur))}
           onPointerDown={(e) => handleResizePointerDown(e, 'se')}
@@ -734,25 +731,27 @@ export const ResizableAssetPreview: React.FC<ResizableAssetPreviewProps> = ({
         </div>
 
         <div className="inline-flex items-center gap-1 min-w-0">
-          <span
-            data-testid="preview-card-size-readout"
-            title="拖动预览框四边或四角可自由调整卡片宽高，周围素材将自动重排"
-            className="text-[10px] text-[var(--text-tertiary)] charkle-tabular truncate"
-          >
-            {previewFrame.estimatedCardWidth}×{previewFrame.estimatedCardHeight}
-          </span>
-          {previewFrame.isCustom && (
-            <button
-              type="button"
-              data-testid="preview-resize-reset"
-              aria-label="恢复默认卡片大小"
-              title="恢复默认卡片大小"
-              onClick={handleReset}
-              className="charkle-pressable inline-flex items-center gap-0.5 px-1.5 h-[20px] rounded-[var(--win-radius-control)] text-[10px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer shrink-0"
+          <Tooltip content="拖动预览框四边或四角可自由调整卡片宽高" side="top">
+            <span
+              data-testid="preview-card-size-readout"
+              className="text-[10px] text-[var(--text-tertiary)] charkle-tabular truncate"
             >
-              <ArrowReset20Regular className="w-3 h-3" />
-              <span>重置</span>
-            </button>
+              {previewFrame.estimatedCardWidth}×{previewFrame.estimatedCardHeight}
+            </span>
+          </Tooltip>
+          {previewFrame.isCustom && (
+            <Tooltip content="恢复默认卡片大小" side="top">
+              <button
+                type="button"
+                data-testid="preview-resize-reset"
+                aria-label="恢复默认卡片大小"
+                onClick={handleReset}
+                className="charkle-pressable inline-flex items-center gap-0.5 px-1.5 h-[20px] rounded-[var(--win-radius-control)] text-[10px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer shrink-0"
+              >
+                <ArrowReset20Regular className="w-3 h-3" />
+                <span>重置</span>
+              </button>
+            </Tooltip>
           )}
         </div>
       </div>

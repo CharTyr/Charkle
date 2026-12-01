@@ -1,4 +1,4 @@
-# Charkle for Windows (`v1.5.1`)
+# Charkle for Windows (`v1.6.0`)
 
 Native-grade **Windows desktop client** for Charkle built with **Tauri v2 + pure Rust Core + React 19 (Fluent 2)**, delivering lossless bidirectional `/.charkle/` sync parity with Charkle for macOS, iOS/iPadOS, Android, and Web.
 

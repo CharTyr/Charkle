@@ -16,6 +16,7 @@ import {
   CustomSelect,
   ModalShell,
   Popover,
+  Tooltip,
   useDelayedFlag,
   type SelectOption,
 } from '../../design-system';
@@ -289,36 +290,38 @@ export const InboxTriageBar: React.FC<InboxTriageBarProps> = ({ assets }) => {
 
         {/* AI Suggested Folder 1-Click Action */}
         {suggestion && (
-          <button
-            type="button"
-            onClick={() => void moveToFolder(suggestion.folderID, suggestion.folderName)}
-            title={suggestion.reason}
-            className="charkle-pressable h-[26px] px-2 inline-flex items-center gap-1 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] hover:brightness-95 text-[11.5px] font-semibold cursor-pointer shrink-0 whitespace-nowrap"
-          >
-            <Sparkle16Regular className="w-3 h-3 shrink-0" />
-            <span className="max-w-[96px] truncate">推荐：{suggestion.folderName}</span>
-          </button>
+          <Tooltip content={suggestion.reason} side="bottom">
+            <button
+              type="button"
+              onClick={() => void moveToFolder(suggestion.folderID, suggestion.folderName)}
+              className="charkle-pressable h-[26px] px-2 inline-flex items-center gap-1 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] hover:brightness-95 text-[11.5px] font-semibold cursor-pointer shrink-0 whitespace-nowrap"
+            >
+              <Sparkle16Regular className="w-3 h-3 shrink-0" />
+              <span className="max-w-[96px] truncate">推荐：{suggestion.folderName}</span>
+            </button>
+          </Tooltip>
         )}
 
         {/* Batch Inbox Smart Triage */}
         {folders.length > 0 && (
-          <button
-            type="button"
-            disabled={triageRunning}
-            onClick={() => void handleRunSmartTriage()}
-            title="批量识别收件箱素材并推荐归档目录"
-            className="charkle-pressable h-[26px] px-2 inline-flex items-center gap-1 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] hover:brightness-95 text-[11.5px] font-semibold cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-50"
-          >
-            {showTriageSpinner ? (
-              <span
-                aria-hidden="true"
-                className="h-3 w-3 rounded-full border-2 border-current border-t-transparent animate-spin motion-reduce:animate-none"
-              />
-            ) : (
-              <Wand16Regular className="w-3.5 h-3.5 shrink-0" />
-            )}
-            <span>{triageRunning ? '分拣中…' : '智能分拣'}</span>
-          </button>
+          <Tooltip content="批量识别收件箱素材并推荐归档目录" side="bottom">
+            <button
+              type="button"
+              disabled={triageRunning}
+              onClick={() => void handleRunSmartTriage()}
+              className="charkle-pressable h-[26px] px-2 inline-flex items-center gap-1 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] hover:brightness-95 text-[11.5px] font-semibold cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-50"
+            >
+              {showTriageSpinner ? (
+                <span
+                  aria-hidden="true"
+                  className="h-3 w-3 rounded-full border-2 border-current border-t-transparent animate-spin motion-reduce:animate-none"
+                />
+              ) : (
+                <Wand16Regular className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{triageRunning ? '分拣中…' : '智能分拣'}</span>
+            </button>
+          </Tooltip>
         )}
 
         {/* Quick 1-9 Folder Archive Chips */}
@@ -331,55 +334,62 @@ export const InboxTriageBar: React.FC<InboxTriageBarProps> = ({ assets }) => {
           className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto charkle-scroll-hidden"
         >
           {topNineFolders.map((node, index) => (
-            <button
+            <Tooltip
               key={node.folder.id}
-              type="button"
-              onClick={() => void moveToFolder(node.folder.id, node.folder.name)}
-              title={`${folderDisplayPath(node.folder.id)}（按数字键 ${index + 1}）`}
-              className="charkle-pressable h-[26px] px-2 inline-flex items-center gap-1.5 rounded-[var(--win-radius-control)] bg-[var(--win-subtle-hover)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] text-[11.5px] font-medium text-[var(--text-primary)] cursor-pointer shrink-0 whitespace-nowrap"
+              content={folderDisplayPath(node.folder.id)}
+              shortcut={String(index + 1)}
+              side="bottom"
             >
-              <kbd className="text-[10px] font-semibold charkle-mono w-[15px] h-[15px] inline-flex items-center justify-center rounded-[3px] bg-[var(--bg-subtle)] text-[var(--text-secondary)] shrink-0">
-                {index + 1}
-              </kbd>
-              <CharkleFolderIcon
-                colorHex={node.folder.colorHex}
-                customSymbol={node.folder.customSymbol}
-                size={13}
-              />
-              <span className="max-w-[116px] shrink-0 truncate">
-                {node.depth > 0 ? `↳ ${node.folder.name}` : node.folder.name}
-              </span>
-            </button>
+              <button
+                type="button"
+                onClick={() => void moveToFolder(node.folder.id, node.folder.name)}
+                className="charkle-pressable h-[26px] px-2 inline-flex items-center gap-1.5 rounded-[var(--win-radius-control)] bg-[var(--win-subtle-hover)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] text-[11.5px] font-medium text-[var(--text-primary)] cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                <kbd className="text-[10px] font-semibold charkle-mono w-[15px] h-[15px] inline-flex items-center justify-center rounded-[3px] bg-[var(--bg-subtle)] text-[var(--text-secondary)] shrink-0">
+                  {index + 1}
+                </kbd>
+                <CharkleFolderIcon
+                  colorHex={node.folder.colorHex}
+                  customSymbol={node.folder.customSymbol}
+                  size={13}
+                />
+                <span className="max-w-[116px] shrink-0 truncate">
+                  {node.depth > 0 ? `↳ ${node.folder.name}` : node.folder.name}
+                </span>
+              </button>
+            </Tooltip>
           ))}
         </div>
 
         {/* Always-accessible Full Folder Menu */}
         {folders.length > 0 && (
-          <Button
-            ref={allFoldersBtnRef}
-            variant="subtle"
-            size="xs"
-            title="展开全部文件夹归档目录"
-            onClick={() => setAllFoldersOpen((v) => !v)}
-            className="shrink-0"
-          >
-            <Folder16Regular className="w-3.5 h-3.5 shrink-0" />
-            <span>目录</span>
-          </Button>
+          <Tooltip content="展开全部文件夹归档目录" side="bottom">
+            <Button
+              ref={allFoldersBtnRef}
+              variant="subtle"
+              size="xs"
+              onClick={() => setAllFoldersOpen((v) => !v)}
+              className="shrink-0"
+            >
+              <Folder16Regular className="w-3.5 h-3.5 shrink-0" />
+              <span>目录</span>
+            </Button>
+          </Tooltip>
         )}
 
         {/* 1-Click Send to Moodboard Menu */}
-        <Button
-          ref={moodboardBtnRef}
-          variant="standard"
-          size="xs"
-          title="一键收入情绪板"
-          onClick={() => setMoodboardMenuOpen((v) => !v)}
-          className="shrink-0"
-        >
-          <CharkleIcon name="sparkle-board" style="duotone" size={14} isActive />
-          <span>收入情绪板</span>
-        </Button>
+        <Tooltip content="一键收入情绪板" side="bottom">
+          <Button
+            ref={moodboardBtnRef}
+            variant="standard"
+            size="xs"
+            onClick={() => setMoodboardMenuOpen((v) => !v)}
+            className="shrink-0"
+          >
+            <CharkleIcon name="sparkle-board" style="duotone" size={14} isActive />
+            <span>收入情绪板</span>
+          </Button>
+        </Tooltip>
       </div>
 
       {/* All Folders Hierarchical Popover */}

@@ -28,6 +28,8 @@ import {
   Dismiss16Regular,
   DocumentAdd16Regular,
   DocumentText16Regular,
+  Eye16Regular,
+  EyeOff16Regular,
   Filmstrip16Regular,
   Folder16Regular,
   FolderOpen16Regular,
@@ -63,10 +65,12 @@ import {
   CharkleIcon,
   DropdownMenu,
   EmptyStateVignette,
+  HoverCard,
   InspectorSimilarSkeleton,
   MenuItem,
   MenuSeparator,
   Popover,
+  Switch,
   Tooltip,
   computeAmbientTintStyle,
   formatBytes,
@@ -82,6 +86,7 @@ import {
   getVersionStackSiblingsFromPool,
   isInspectorExpandedGroupsCustomized,
   isInspectorGroupOrderCustomized,
+  isInspectorHiddenGroupsCustomized,
   isPlainWebBookmark,
   resolveEnrichEngineStatus,
   useCoordinatorStore,
@@ -91,6 +96,9 @@ import {
   type InspectorCardId,
   type InspectorGroupId,
 } from '../../stores';
+import { TagAutocompleteInput } from '../../components/TagAutocompleteInput';
+import { normalizeSearchText } from '../../utils/pinyinSearch';
+import { computeBatchTagContext } from '../../utils/tagAutocomplete';
 import {
   areMediaKindsStackCompatible,
   documentFormatLabel,
@@ -265,13 +273,6 @@ function formatExposureSummary(exif: PhotoExifMetadata): string | null {
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
-function parseTagInput(raw: string): string[] {
-  return raw
-    .split(/[,，]/)
-    .map((part) => part.replace(/^[#＃]+/, '').trim())
-    .filter(Boolean);
-}
-
 // ---------------------------------------------------------------------------
 // Visual Primitives (Exact macOS InspectorView.swift proportions & hairlines)
 // ---------------------------------------------------------------------------
@@ -410,29 +411,32 @@ const InspectorCategoryGroup: React.FC<InspectorCategoryGroupProps> = ({
           />
         }
       >
-        <div
-          data-inspector-group-header={groupId}
-          onClickCapture={onHeaderClickCapture}
-          onPointerDown={
-            reorderable && onStartHeaderDrag
-              ? (e) => onStartHeaderDrag(e, groupId, title, icon)
-              : undefined
-          }
-          onContextMenu={
-            onHeaderContextMenu ? (e) => onHeaderContextMenu(e, groupId) : undefined
-          }
-          title={
+        <Tooltip
+          content={
             reorderable
-              ? '单击展开或折叠，长按或拖动可调整分类顺序，右键可快速置顶或重置'
+              ? '单击展开或折叠，长按或拖动可调整分类顺序，右键可快速置顶、隐藏或重置'
               : '单击展开或折叠'
           }
-          className={[
-            'flex items-center min-h-[34px] pr-1.5 select-none transition-colors duration-[83ms] ease-[var(--win-ease-out)]',
-            isAnyDragging
-              ? 'cursor-grabbing'
-              : 'hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)]',
-          ].join(' ')}
+          side="top"
         >
+          <div
+            data-inspector-group-header={groupId}
+            onClickCapture={onHeaderClickCapture}
+            onPointerDown={
+              reorderable && onStartHeaderDrag
+                ? (e) => onStartHeaderDrag(e, groupId, title, icon)
+                : undefined
+            }
+            onContextMenu={
+              onHeaderContextMenu ? (e) => onHeaderContextMenu(e, groupId) : undefined
+            }
+            className={[
+              'flex items-center min-h-[34px] pr-1.5 select-none transition-colors duration-[83ms] ease-[var(--win-ease-out)]',
+              isAnyDragging
+                ? 'cursor-grabbing'
+                : 'hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)]',
+            ].join(' ')}
+          >
           <BaseCollapsible.Trigger
             data-testid={`inspector-group-toggle-${groupId}`}
             className={[
@@ -467,7 +471,8 @@ const InspectorCategoryGroup: React.FC<InspectorCategoryGroupProps> = ({
             </div>
           )}
           {reorderable && <InspectorDragGripDots highlighted={hovered || isDraggingSelf || isPressingSelf} />}
-        </div>
+          </div>
+        </Tooltip>
 
         <BaseCollapsible.Panel className="win-collapsible-panel">
           <div className="px-2.5 pb-2.5 pt-2 border-t border-[var(--win-stroke-divider)] flex flex-col gap-2.5">
@@ -772,9 +777,12 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   );
   const inspectorGroupOrder = useCoordinatorStore((s) => s.inspectorGroupOrder);
   const inspectorExpandedGroups = useCoordinatorStore((s) => s.inspectorExpandedGroups);
+  const inspectorHiddenGroups = useCoordinatorStore((s) => s.inspectorHiddenGroups);
   const setInspectorGroupExpanded = useCoordinatorStore((s) => s.setInspectorGroupExpanded);
   const setAllInspectorGroupsExpanded = useCoordinatorStore((s) => s.setAllInspectorGroupsExpanded);
   const resetInspectorExpandedGroups = useCoordinatorStore((s) => s.resetInspectorExpandedGroups);
+  const setInspectorGroupHidden = useCoordinatorStore((s) => s.setInspectorGroupHidden);
+  const showAllInspectorGroups = useCoordinatorStore((s) => s.showAllInspectorGroups);
   const moveInspectorGroup = useCoordinatorStore((s) => s.moveInspectorGroup);
   const moveInspectorGroupToTop = useCoordinatorStore((s) => s.moveInspectorGroupToTop);
   const moveInspectorGroupToBottom = useCoordinatorStore((s) => s.moveInspectorGroupToBottom);
@@ -860,6 +868,8 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const [socialAvatarFailed, setSocialAvatarFailed] = useState(false);
   const [failedSocialThumbKeys, setFailedSocialThumbKeys] = useState<Record<string, boolean>>({});
   const [thumbBustNonce, setThumbBustNonce] = useState(0);
+  const [customizeSectionsOpen, setCustomizeSectionsOpen] = useState(false);
+  const customizeBtnRef = useRef<HTMLButtonElement | null>(null);
 
   if ((asset?.id ?? null) !== boundAssetId) {
     setBoundAssetId(asset?.id ?? null);
@@ -961,6 +971,13 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     hex: string;
     point: { x: number; y: number };
   } | null>(null);
+  const [tagMenu, setTagMenu] = useState<{
+    tag: string;
+    targetIds: string[];
+    point: { x: number; y: number };
+  } | null>(null);
+  const [copiedTagKey, setCopiedTagKey] = useState<string | null>(null);
+  const copiedTagTimerRef = useRef<number | null>(null);
   const [suggestedTagMenu, setSuggestedTagMenu] = useState<{
     tag: string;
     point: { x: number; y: number };
@@ -1089,7 +1106,12 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     return set;
   }, [asset, isQuickLookHosted, assetVersionSiblings.length]);
 
-  const visibleGroups = useMemo<InspectorGroupId[]>(() => {
+  const hiddenGroupSet = useMemo(
+    () => new Set<InspectorGroupId>(inspectorHiddenGroups),
+    [inspectorHiddenGroups],
+  );
+
+  const applicableGroups = useMemo<InspectorGroupId[]>(() => {
     if (!asset) return [];
     return inspectorGroupOrder.filter((groupId) => {
       const def = INSPECTOR_GROUP_MAP[groupId];
@@ -1098,6 +1120,12 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       return def.cards.some((cardId) => availableCardSet.has(cardId));
     });
   }, [asset, inspectorGroupOrder, availableCardSet]);
+
+  const visibleGroups = useMemo<InspectorGroupId[]>(() => {
+    return applicableGroups.filter((groupId) => !hiddenGroupSet.has(groupId));
+  }, [applicableGroups, hiddenGroupSet]);
+
+  const hiddenApplicableCount = Math.max(0, applicableGroups.length - visibleGroups.length);
 
   const visibleGroupsRef = useRef<InspectorGroupId[]>(visibleGroups);
   visibleGroupsRef.current = visibleGroups;
@@ -1671,6 +1699,39 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     }
   };
 
+  useEffect(() => {
+    return () => {
+      if (copiedTagTimerRef.current !== null) {
+        window.clearTimeout(copiedTagTimerRef.current);
+        copiedTagTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleCopyTagText = (tag: string, withHash = false, keyPrefix = 'single') => {
+    const payload = withHash ? `#${tag}` : tag;
+    const toastMessage = withHash ? `已复制标签「#${tag}」` : `已复制标签「${tag}」`;
+    void copyText(payload, toastMessage);
+    const key = `${keyPrefix}:${tag}`;
+    setCopiedTagKey(key);
+    if (copiedTagTimerRef.current !== null) {
+      window.clearTimeout(copiedTagTimerRef.current);
+    }
+    copiedTagTimerRef.current = window.setTimeout(() => {
+      copiedTagTimerRef.current = null;
+      setCopiedTagKey((prev) => (prev === key ? null : prev));
+    }, 900);
+  };
+
+  const handleFilterByTag = (tag: string) => {
+    if (isQuickLookHosted) {
+      onRequestCloseQuickLook?.();
+      useCoordinatorStore.getState().closeQuickLook();
+    }
+    useLibraryStore.getState().recordTouchedTags([tag]);
+    setDestination({ type: 'tag', name: tag });
+  };
+
   const handleFilterByColor = (hex: string) => {
     if (isQuickLookHosted) {
       onRequestCloseQuickLook?.();
@@ -1759,7 +1820,9 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const transport = getTransport();
   const isGroupOrderCustomized = isInspectorGroupOrderCustomized(inspectorGroupOrder);
   const isGroupExpandedCustomized = isInspectorExpandedGroupsCustomized(inspectorExpandedGroups);
-  const isGroupLayoutCustomized = isGroupOrderCustomized || isGroupExpandedCustomized;
+  const isGroupHiddenCustomized = isInspectorHiddenGroupsCustomized(inspectorHiddenGroups);
+  const isGroupLayoutCustomized =
+    isGroupOrderCustomized || isGroupExpandedCustomized || isGroupHiddenCustomized;
 
   // -------------------------------------------------------------------------
   // Single Asset Card Body Renderers (hosted inside Major Collapsible Categories)
@@ -2022,27 +2085,28 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 <span className="text-[11px] font-medium text-[var(--text-secondary)] shrink-0">
                   文件夹
                 </span>
-                <button
-                  ref={folderBtnRef}
-                  type="button"
-                  title={folderPath}
-                  data-testid="inspector-folder-select-btn"
-                  onClick={() => setFolderMenuOpen((v) => !v)}
-                  className="charkle-pressable win-control-elevation max-w-[196px] h-[28px] px-2.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer min-w-0"
-                >
-                  {currentFolderObj ? (
-                    <CharkleFolderIcon
-                      colorHex={currentFolderObj.colorHex}
-                      customSymbol={currentFolderObj.customSymbol}
-                      size={14}
-                      isActive
-                    />
-                  ) : (
-                    <Folder16Regular className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
-                  )}
-                  <span className="truncate">{folderLabelFor(targetAsset.folderID)}</span>
-                  <ChevronDown12Regular className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
-                </button>
+                <Tooltip content={folderPath} side="top">
+                  <button
+                    ref={folderBtnRef}
+                    type="button"
+                    data-testid="inspector-folder-select-btn"
+                    onClick={() => setFolderMenuOpen((v) => !v)}
+                    className="charkle-pressable win-control-elevation max-w-[196px] h-[28px] px-2.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer min-w-0"
+                  >
+                    {currentFolderObj ? (
+                      <CharkleFolderIcon
+                        colorHex={currentFolderObj.colorHex}
+                        customSymbol={currentFolderObj.customSymbol}
+                        size={14}
+                        isActive
+                      />
+                    ) : (
+                      <Folder16Regular className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+                    )}
+                    <span className="truncate">{folderLabelFor(targetAsset.folderID)}</span>
+                    <ChevronDown12Regular className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
+                  </button>
+                </Tooltip>
               </div>
 
               {/* Row 2: Single-Row Core Action Strip ([加入情绪板] + [拷贝] [定位] [打开来源] + [···]) */}
@@ -2127,21 +2191,22 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   </Tooltip>
                 )}
 
-                <DropdownMenu
-                  side="bottom"
-                  align="end"
-                  trigger={
-                    <button
-                      type="button"
-                      data-testid="inspector-quick-actions-more-btn"
-                      aria-label="更多快捷操作"
-                      title="更多操作"
-                      className="charkle-pressable win-control-elevation w-[28px] h-[28px] rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                <Tooltip content="更多操作" side="top">
+                  <span className="inline-flex shrink-0">
+                    <DropdownMenu
+                      side="bottom"
+                      align="end"
+                      trigger={
+                        <button
+                          type="button"
+                          data-testid="inspector-quick-actions-more-btn"
+                          aria-label="更多快捷操作"
+                          className="charkle-pressable win-control-elevation w-[28px] h-[28px] rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                        >
+                          <MoreHorizontal16Regular className="w-3.5 h-3.5" />
+                        </button>
+                      }
                     >
-                      <MoreHorizontal16Regular className="w-3.5 h-3.5" />
-                    </button>
-                  }
-                >
                   <MenuItem
                     icon={<Cut16Regular className="w-4 h-4" />}
                     shortcut="Ctrl+X"
@@ -2220,7 +2285,9 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   >
                     移至回收站
                   </MenuItem>
-                </DropdownMenu>
+                    </DropdownMenu>
+                  </span>
+                </Tooltip>
               </div>
             </div>
           )}
@@ -2282,88 +2349,147 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     <span className="text-[10.5px] font-medium text-[var(--text-secondary)]">
                       标签
                     </span>
-                    {enrichStatus.canEnrich && (
-                      <button
-                        type="button"
-                        data-testid="inspector-ai-tag-btn"
-                        disabled={enrichingAssetIds.length > 0}
-                        title={
-                          enrichStatus.label
-                            ? `当前引擎：${enrichStatus.label}`
-                            : '运行 AI 自动打标'
-                        }
-                        onClick={() => void enrichAssets([targetAsset.id], destination)}
-                        className="charkle-pressable inline-flex items-center gap-1 text-[10.5px] font-medium text-[var(--accent)] hover:underline disabled:opacity-50 cursor-pointer"
-                      >
-                        <Sparkle16Regular className="w-3 h-3" />
-                        <span>
-                          {isEnrichingThis
-                            ? `${enrichEngineLabel ?? 'AI 打标'}中${
-                                enrichProgress && enrichProgress.total > 1
-                                  ? ` (${enrichProgress.completed}/${enrichProgress.total})`
-                                  : '…'
-                              }`
-                            : hasExistingTagging
-                              ? '重新打标'
-                              : 'AI 打标'}
-                        </span>
-                      </button>
-                    )}
+                    <div className="flex items-center gap-2 shrink-0">
+                      {targetAsset.tags.length >= 2 && (
+                        <Tooltip content="复制全部标签">
+                          <button
+                            type="button"
+                            data-testid="inspector-copy-all-tags-btn"
+                            aria-label="复制全部标签"
+                            onClick={() =>
+                              void copyText(
+                                targetAsset.tags.join(', '),
+                                `已复制全部 ${targetAsset.tags.length} 个标签`,
+                              )
+                            }
+                            className="charkle-pressable inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
+                          >
+                            <Copy16Regular className="w-3 h-3" />
+                            <span>复制全部</span>
+                          </button>
+                        </Tooltip>
+                      )}
+                      {enrichStatus.canEnrich && (
+                        <Tooltip
+                          content={
+                            enrichStatus.label
+                              ? `当前引擎：${enrichStatus.label}`
+                              : '运行 AI 自动打标'
+                          }
+                          side="top"
+                        >
+                          <button
+                            type="button"
+                            data-testid="inspector-ai-tag-btn"
+                            disabled={enrichingAssetIds.length > 0}
+                            onClick={() => void enrichAssets([targetAsset.id], destination)}
+                            className="charkle-pressable inline-flex items-center gap-1 text-[10.5px] font-medium text-[var(--accent)] hover:underline disabled:opacity-50 cursor-pointer"
+                          >
+                            <Sparkle16Regular className="w-3 h-3" />
+                            <span>
+                              {isEnrichingThis
+                                ? `${enrichEngineLabel ?? 'AI 打标'}中${
+                                    enrichProgress && enrichProgress.total > 1
+                                      ? ` (${enrichProgress.completed}/${enrichProgress.total})`
+                                      : '…'
+                                  }`
+                                : hasExistingTagging
+                                  ? '重新打标'
+                                  : 'AI 打标'}
+                            </span>
+                          </button>
+                        </Tooltip>
+                      )}
+                    </div>
                   </div>
                 );
               })()}
 
               {targetAsset.tags.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
-                  {targetAsset.tags.map((tag) => (
-                    <span
-                      key={tag}
-                      className="inline-flex items-center gap-1 px-2 py-[3.5px] rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)]/75 border border-[var(--win-stroke-control)] text-[11px] font-medium text-[var(--text-primary)]"
-                    >
-                      <span>#{tag}</span>
-                      <button
-                        type="button"
-                        aria-label={`移除标签 ${tag}`}
-                        onClick={() =>
-                          void updateAssets(
-                            { assetIDs: [targetAsset.id], removeTags: [tag] },
-                            destination,
-                          )
-                        }
-                        className="text-[var(--text-tertiary)] hover:text-[var(--danger)] cursor-pointer inline-flex items-center"
+                  {targetAsset.tags.map((tag) => {
+                    const isCopied = copiedTagKey === `single:${tag}`;
+                    return (
+                      <span
+                        key={tag}
+                        data-testid={`inspector-tag-chip-${tag}`}
+                        className={[
+                          'inline-flex items-center rounded-[var(--win-radius-control)] border text-[11px] font-medium transition-colors duration-[83ms]',
+                          isCopied
+                            ? 'bg-[var(--accent-soft)] border-[var(--accent)]/40 text-[var(--accent)]'
+                            : 'bg-[var(--bg-subtle)]/75 border-[var(--win-stroke-control)] hover:border-[var(--win-stroke-control-bevel)] text-[var(--text-primary)]',
+                        ].join(' ')}
                       >
-                        <Dismiss16Regular className="w-2.5 h-2.5" />
-                      </button>
-                    </span>
-                  ))}
+                        <Tooltip content="单击复制标签文字，右键更多操作">
+                          <button
+                            type="button"
+                            aria-label={`复制标签 ${tag}`}
+                            onClick={() => handleCopyTagText(tag, false, 'single')}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setTagMenu({
+                                tag,
+                                targetIds: [targetAsset.id],
+                                point: { x: e.clientX, y: e.clientY },
+                              });
+                            }}
+                            className="charkle-pressable inline-flex items-center gap-1 pl-2 pr-1 py-[3.5px] rounded-l-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
+                          >
+                            <span>#{tag}</span>
+                            {isCopied && (
+                              <Checkmark16Regular
+                                aria-hidden="true"
+                                className="w-2.5 h-2.5 text-[var(--accent)] shrink-0"
+                              />
+                            )}
+                          </button>
+                        </Tooltip>
+                        <button
+                          type="button"
+                          aria-label={`移除标签 ${tag}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void updateAssets(
+                              { assetIDs: [targetAsset.id], removeTags: [tag] },
+                              destination,
+                            );
+                          }}
+                          className="pl-0.5 pr-1.5 py-[3.5px] rounded-r-[var(--win-radius-control)] text-[var(--text-tertiary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)]/70 cursor-pointer inline-flex items-center"
+                        >
+                          <Dismiss16Regular className="w-2.5 h-2.5" />
+                        </button>
+                      </span>
+                    );
+                  })}
                 </div>
               )}
 
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const parsed = parseTagInput(newTagDraft);
-                  if (parsed.length === 0) return;
-                  setNewTagDraft('');
-                  void updateAssets({ assetIDs: [targetAsset.id], addTags: parsed }, destination);
+              <TagAutocompleteInput
+                value={newTagDraft}
+                onChange={setNewTagDraft}
+                onCommitTags={(tags) => {
+                  const committedNorms = new Set(tags.map((t) => normalizeSearchText(t)));
+                  const matchingSuggested = targetAsset.suggestedTags.filter((s) =>
+                    committedNorms.has(normalizeSearchText(s)),
+                  );
+                  void updateAssets(
+                    {
+                      assetIDs: [targetAsset.id],
+                      addTags: tags,
+                      ...(matchingSuggested.length > 0
+                        ? { dismissSuggestedTags: matchingSuggested }
+                        : {}),
+                    },
+                    destination,
+                  );
                 }}
-                className="win-input-elevation flex items-center gap-1.5 px-2 h-[29px] rounded-[var(--win-radius-control)] bg-[var(--win-workspace-field)]"
-              >
-                <NumberSymbol16Regular className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
-                <input
-                  type="text"
-                  value={newTagDraft}
-                  onChange={(e) => setNewTagDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && (e.nativeEvent.isComposing || e.keyCode === 229)) {
-                      e.preventDefault();
-                    }
-                  }}
-                  placeholder="添加标签，回车确认…"
-                  aria-label="添加标签"
-                  className="flex-1 min-w-0 bg-transparent text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none"
-                />
-              </form>
+                suggestedAssetTags={targetAsset.suggestedTags}
+                excludedTags={targetAsset.tags}
+                placeholder="添加标签，支持拼音与首字母联想…"
+                ariaLabel="添加标签"
+                data-testid="inspector-single-tag-input"
+              />
 
               {targetAsset.suggestedTags.length > 0 && (
                 <div className="pt-0.5 flex flex-col gap-1.5">
@@ -2372,24 +2498,25 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                       AI 建议标签
                     </span>
                     <span className="flex-1" />
-                    <button
-                      type="button"
-                      title="忽略并清空当前未采纳的建议标签"
-                      onClick={() => {
-                        void updateAssets(
-                          {
-                            assetIDs: [targetAsset.id],
-                            dismissSuggestedTags: [...targetAsset.suggestedTags],
-                          },
-                          destination,
-                        ).then(() =>
-                          pushToast({ message: '已清空未采纳的建议标签', tone: 'info' }),
-                        );
-                      }}
-                      className="text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                    >
-                      清空
-                    </button>
+                    <Tooltip content="忽略并清空当前未采纳的建议标签" side="top">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void updateAssets(
+                            {
+                              assetIDs: [targetAsset.id],
+                              dismissSuggestedTags: [...targetAsset.suggestedTags],
+                            },
+                            destination,
+                          ).then(() =>
+                            pushToast({ message: '已清空未采纳的建议标签', tone: 'info' }),
+                          );
+                        }}
+                        className="text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        清空
+                      </button>
+                    </Tooltip>
                     <button
                       type="button"
                       onClick={() =>
@@ -2405,30 +2532,30 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   </div>
                   <div className="flex flex-wrap gap-[5px]">
                     {targetAsset.suggestedTags.map((tag) => (
-                      <button
-                        key={tag}
-                        type="button"
-                        title="点击采纳标签，右键可忽略此建议"
-                        onClick={() =>
-                          void updateAssets(
-                            {
-                              assetIDs: [targetAsset.id],
-                              addTags: [tag],
-                              dismissSuggestedTags: [tag],
-                            },
-                            destination,
-                          )
-                        }
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          setSuggestedTagMenu({ tag, point: { x: e.clientX, y: e.clientY } });
-                        }}
-                        className="charkle-pressable inline-flex items-center gap-[3px] px-2 py-[3.5px] rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] hover:bg-[var(--accent)]/20 text-[11px] font-medium text-[var(--accent)] cursor-pointer"
-                      >
-                        <span>+</span>
-                        <span>{tag}</span>
-                      </button>
+                      <Tooltip key={tag} content="点击采纳标签，右键可忽略此建议" side="top">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void updateAssets(
+                              {
+                                assetIDs: [targetAsset.id],
+                                addTags: [tag],
+                                dismissSuggestedTags: [tag],
+                              },
+                              destination,
+                            )
+                          }
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setSuggestedTagMenu({ tag, point: { x: e.clientX, y: e.clientY } });
+                          }}
+                          className="charkle-pressable inline-flex items-center gap-[3px] px-2 py-[3.5px] rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] hover:bg-[var(--accent)]/20 text-[11px] font-medium text-[var(--accent)] cursor-pointer"
+                        >
+                          <span>+</span>
+                          <span>{tag}</span>
+                        </button>
+                      </Tooltip>
                     ))}
                   </div>
                 </div>
@@ -2513,15 +2640,16 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           key: 'seed',
           label: '随机种子',
           node: (
-            <button
-              type="button"
-              title="点击复制 Seed"
-              onClick={() => void copyText(aiGen.seed!, `已复制 Seed：${aiGen.seed}`)}
-              className="inline-flex items-center gap-1 charkle-mono hover:text-[var(--accent)] cursor-pointer"
-            >
-              <span>{aiGen.seed}</span>
-              <Copy16Regular className="w-2.5 h-2.5 text-[var(--text-tertiary)]" />
-            </button>
+            <Tooltip content="点击复制 Seed" side="top">
+              <button
+                type="button"
+                onClick={() => void copyText(aiGen.seed!, `已复制 Seed：${aiGen.seed}`)}
+                className="inline-flex items-center gap-1 charkle-mono hover:text-[var(--accent)] cursor-pointer"
+              >
+                <span>{aiGen.seed}</span>
+                <Copy16Regular className="w-2.5 h-2.5 text-[var(--text-tertiary)]" />
+              </button>
+            </Tooltip>
           ),
         });
       }
@@ -2698,23 +2826,24 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   {rows.length > 0 && <InspectorRowDivider />}
                   <div className="flex items-center justify-between gap-2 py-[5px] text-[11px]">
                     <span className="text-[var(--text-secondary)] shrink-0">拍摄位置</span>
-                    <button
-                      type="button"
-                      title="在地图中查看拍摄位置"
-                      onClick={() =>
-                        void transport
-                          .openExternalUrl(
-                            `https://www.openstreetmap.org/?mlat=${exif.latitude}&mlon=${exif.longitude}#map=15/${exif.latitude}/${exif.longitude}`,
-                          )
-                          .catch(() => {
-                            pushToast({ message: '无法在默认浏览器中打开地图链接', tone: 'error' });
-                          })
-                      }
-                      className="inline-flex items-center gap-1 text-[10.5px] font-medium charkle-mono text-[var(--accent)] hover:underline cursor-pointer"
-                    >
-                      <Location16Regular className="w-3 h-3" />
-                      <span>{coordText}</span>
-                    </button>
+                    <Tooltip content="在地图中查看拍摄位置" side="top">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void transport
+                            .openExternalUrl(
+                              `https://www.openstreetmap.org/?mlat=${exif.latitude}&mlon=${exif.longitude}#map=15/${exif.latitude}/${exif.longitude}`,
+                            )
+                            .catch(() => {
+                              pushToast({ message: '无法在默认浏览器中打开地图链接', tone: 'error' });
+                            })
+                        }
+                        className="inline-flex items-center gap-1 text-[10.5px] font-medium charkle-mono text-[var(--accent)] hover:underline cursor-pointer"
+                      >
+                        <Location16Regular className="w-3 h-3" />
+                        <span>{coordText}</span>
+                      </button>
+                    </Tooltip>
                   </div>
                 </>
               )}
@@ -3947,68 +4076,99 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               ),
             );
             return (
-              <button
+              <HoverCard
                 key={scored.asset.id}
-                type="button"
-                onPointerDown={(e) => {
-                  beginPointerDrag(e, {
-                    kind: 'assets',
-                    assetIds: [scored.asset.id],
-                    previewAssetId: scored.asset.id,
-                    title: scored.asset.title,
-                  });
-                }}
-                onClick={() => {
-                  if (wasRecentPointerDrag()) return;
-                  setSelection([scored.asset.id], scored.asset.id);
-                  if (isQuickLookHosted && !isPlainWebBookmark(scored.asset)) {
-                    openQuickLook(scored.asset.id, null);
-                  }
-                }}
-                onDoubleClick={() => {
-                  setSelection([scored.asset.id], scored.asset.id);
-                  if (isPlainWebBookmark(scored.asset) && scored.asset.sourceURL) {
-                    const domain = formatBookmarkDomain(scored.asset);
-                    void transport
-                      .openExternalUrl(scored.asset.sourceURL)
-                      .then(() => {
-                        pushToast({
-                          message: `已在默认浏览器中打开 ${domain}`,
-                          tone: 'info',
-                        });
-                      })
-                      .catch(() => {
-                        pushToast({ message: '无法在默认浏览器中打开链接', tone: 'error' });
-                      });
-                    void markAssetOpened(scored.asset.id);
-                  } else {
-                    openQuickLook(scored.asset.id, null);
-                  }
-                }}
-                title={
-                  scored.matchReasons.length > 0
-                    ? `${scored.asset.title} (${scored.matchReasons.join(' / ')})`
-                    : scored.asset.title
+                side="left"
+                align="center"
+                content={
+                  <div className="flex flex-col gap-1.5 min-w-[180px] max-w-[236px]">
+                    <div className="text-[12px] font-semibold text-[var(--text-primary)] leading-snug line-clamp-2">
+                      {scored.asset.title || scored.asset.fileName}
+                    </div>
+                    {scored.matchReasons.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {scored.matchReasons.map((reason) => (
+                          <span
+                            key={reason}
+                            className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-medium"
+                          >
+                            {reason}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex items-center gap-2 text-[10.5px] text-[var(--text-secondary)] charkle-tabular">
+                      {scored.asset.pixelWidth > 0 && scored.asset.pixelHeight > 0 && (
+                        <span>
+                          {scored.asset.pixelWidth}×{scored.asset.pixelHeight}
+                        </span>
+                      )}
+                      {scored.asset.tags.length > 0 && (
+                        <span className="truncate">
+                          {scored.asset.tags.slice(0, 3).map((t) => `#${t}`).join(' ')}
+                        </span>
+                      )}
+                    </div>
+                  </div>
                 }
-                style={{ aspectRatio: String(ratio) }}
-                className={[
-                  'group relative rounded-[var(--win-radius-card)] overflow-hidden border border-[var(--win-card-frame-stroke)] hover:border-[var(--accent)] cursor-pointer',
-                  isAlphaCapableMediaAsset(scored.asset)
-                    ? 'charkle-alpha-stage'
-                    : 'bg-[var(--bg-elevated)]',
-                ].join(' ')}
               >
-                <img
-                  src={withThumbCacheBust(
-                    transport.thumbnailUrl(scored.asset.id, 'grid520'),
-                    scored.asset.updatedAt,
-                  )}
-                  alt={scored.asset.title}
-                  loading="lazy"
-                  draggable={false}
-                  className="w-full h-full object-cover charkle-media-zoom"
-                />
-              </button>
+                <button
+                  type="button"
+                  onPointerDown={(e) => {
+                    beginPointerDrag(e, {
+                      kind: 'assets',
+                      assetIds: [scored.asset.id],
+                      previewAssetId: scored.asset.id,
+                      title: scored.asset.title,
+                    });
+                  }}
+                  onClick={() => {
+                    if (wasRecentPointerDrag()) return;
+                    setSelection([scored.asset.id], scored.asset.id);
+                    if (isQuickLookHosted && !isPlainWebBookmark(scored.asset)) {
+                      openQuickLook(scored.asset.id, null);
+                    }
+                  }}
+                  onDoubleClick={() => {
+                    setSelection([scored.asset.id], scored.asset.id);
+                    if (isPlainWebBookmark(scored.asset) && scored.asset.sourceURL) {
+                      const domain = formatBookmarkDomain(scored.asset);
+                      void transport
+                        .openExternalUrl(scored.asset.sourceURL)
+                        .then(() => {
+                          pushToast({
+                            message: `已在默认浏览器中打开 ${domain}`,
+                            tone: 'info',
+                          });
+                        })
+                        .catch(() => {
+                          pushToast({ message: '无法在默认浏览器中打开链接', tone: 'error' });
+                        });
+                      void markAssetOpened(scored.asset.id);
+                    } else {
+                      openQuickLook(scored.asset.id, null);
+                    }
+                  }}
+                  style={{ aspectRatio: String(ratio) }}
+                  className={[
+                    'group relative rounded-[var(--win-radius-card)] overflow-hidden border border-[var(--win-card-frame-stroke)] hover:border-[var(--accent)] cursor-pointer',
+                    isAlphaCapableMediaAsset(scored.asset)
+                      ? 'charkle-alpha-stage'
+                      : 'bg-[var(--bg-elevated)]',
+                  ].join(' ')}
+                >
+                  <img
+                    src={withThumbCacheBust(
+                      transport.thumbnailUrl(scored.asset.id, 'grid520'),
+                      scored.asset.updatedAt,
+                    )}
+                    alt={scored.asset.title}
+                    loading="lazy"
+                    draggable={false}
+                    className="w-full h-full object-cover charkle-media-zoom"
+                  />
+                </button>
+              </HoverCard>
             );
           })}
         </div>
@@ -4114,12 +4274,11 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               {expanded ? `${siblings.length} 版` : `${siblings.length} 版 · 主版 v${primaryNum}`}
             </span>
             {newerCount > 0 && (
-              <span
-                title={`主版本之后还有 ${newerCount} 个更新版本`}
-                className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[9.5px] font-semibold charkle-tabular shrink-0"
-              >
-                +{newerCount}
-              </span>
+              <Tooltip content={`主版本之后还有 ${newerCount} 个更新版本`} side="top">
+                <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[9.5px] font-semibold charkle-tabular shrink-0">
+                  +{newerCount}
+                </span>
+              </Tooltip>
             )}
           </>
         );
@@ -4448,38 +4607,39 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
 
       if (canRefreshRich) {
         expandedAction = (
-          <button
-            type="button"
-            disabled={refreshingRichAssetId === targetAsset.id}
-            title="刷新富媒体元数据"
-            onClick={async () => {
-              const reqAssetId = targetAsset.id;
-              setRefreshingRichAssetId(reqAssetId);
-              try {
-                await refreshRichAsset(reqAssetId);
-                setPreviewFallbackThumb(false);
-                setPreviewLoadFailed(false);
-                setThumbBustNonce((n) => n + 1);
-              } catch (err) {
-                pushToast({
-                  message: `刷新元数据失败：${err instanceof Error ? err.message : String(err)}`,
-                  tone: 'error',
-                });
-              } finally {
-                setRefreshingRichAssetId((cur) => (cur === reqAssetId ? null : cur));
-              }
-            }}
-            className="charkle-pressable inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--accent)] hover:bg-[var(--win-subtle-hover)] disabled:opacity-50 cursor-pointer"
-          >
-            <ArrowSync16Regular
-              className={`w-3 h-3 ${
-                refreshingRichAssetId === targetAsset.id
-                  ? 'animate-spin motion-reduce:animate-none'
-                  : ''
-              }`}
-            />
-            <span>刷新</span>
-          </button>
+          <Tooltip content="刷新富媒体元数据" side="top">
+            <button
+              type="button"
+              disabled={refreshingRichAssetId === targetAsset.id}
+              onClick={async () => {
+                const reqAssetId = targetAsset.id;
+                setRefreshingRichAssetId(reqAssetId);
+                try {
+                  await refreshRichAsset(reqAssetId);
+                  setPreviewFallbackThumb(false);
+                  setPreviewLoadFailed(false);
+                  setThumbBustNonce((n) => n + 1);
+                } catch (err) {
+                  pushToast({
+                    message: `刷新元数据失败：${err instanceof Error ? err.message : String(err)}`,
+                    tone: 'error',
+                  });
+                } finally {
+                  setRefreshingRichAssetId((cur) => (cur === reqAssetId ? null : cur));
+                }
+              }}
+              className="charkle-pressable inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--accent)] hover:bg-[var(--win-subtle-hover)] disabled:opacity-50 cursor-pointer"
+            >
+              <ArrowSync16Regular
+                className={`w-3 h-3 ${
+                  refreshingRichAssetId === targetAsset.id
+                    ? 'animate-spin motion-reduce:animate-none'
+                    : ''
+                }`}
+              />
+              <span>刷新</span>
+            </button>
+          </Tooltip>
         );
       }
 
@@ -4667,76 +4827,134 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 <InspectorInnerDivider />
 
                 <div className="flex flex-col gap-1.5">
-                  <span className="text-[10.5px] font-medium text-[var(--text-secondary)]">
-                    批量标签
-                  </span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10.5px] font-medium text-[var(--text-secondary)]">
+                      批量标签
+                    </span>
+                    {batchExistingTags.length >= 2 && (
+                      <Tooltip content="复制全部标签">
+                        <button
+                          type="button"
+                          aria-label="复制全部批量标签"
+                          onClick={() =>
+                            void copyText(
+                              batchExistingTags.map(([t]) => t).join(', '),
+                              `已复制全部 ${batchExistingTags.length} 个标签`,
+                            )
+                          }
+                          className="charkle-pressable inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
+                        >
+                          <Copy16Regular className="w-3 h-3" />
+                          <span>复制全部</span>
+                        </button>
+                      </Tooltip>
+                    )}
+                  </div>
                   {batchExistingTags.length > 0 && (
                     <div className="flex flex-wrap gap-1.5">
-                      {batchExistingTags.map(([tag, count]) => (
-                        <span
-                          key={tag}
-                          className="inline-flex items-center gap-1 px-2 py-[3.5px] rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)]/75 border border-[var(--win-stroke-control)] text-[11px] font-medium text-[var(--text-primary)]"
-                        >
-                          <span>#{tag}</span>
-                          {count < ids.length && (
-                            <span className="text-[9.5px] text-[var(--text-tertiary)] charkle-tabular">
-                              {count}/{ids.length}
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            aria-label={`从所选移除标签 ${tag}`}
-                            title={`从全部 ${ids.length} 项所选素材移除 #${tag}`}
-                            onClick={() =>
-                              void updateAssets(
-                                { assetIDs: ids, removeTags: [tag] },
-                                destination,
-                              ).then(() =>
-                                pushToast({
-                                  message: `已从所选素材移除标签 #${tag}`,
-                                  tone: 'info',
-                                }),
-                              )
-                            }
-                            className="text-[var(--text-tertiary)] hover:text-[var(--danger)] cursor-pointer inline-flex items-center"
+                      {batchExistingTags.map(([tag, count]) => {
+                        const isCopied = copiedTagKey === `batch:${tag}`;
+                        return (
+                          <span
+                            key={tag}
+                            className={[
+                              'inline-flex items-center rounded-[var(--win-radius-control)] border text-[11px] font-medium transition-colors duration-[83ms]',
+                              isCopied
+                                ? 'bg-[var(--accent-soft)] border-[var(--accent)]/40 text-[var(--accent)]'
+                                : 'bg-[var(--bg-subtle)]/75 border-[var(--win-stroke-control)] hover:border-[var(--win-stroke-control-bevel)] text-[var(--text-primary)]',
+                            ].join(' ')}
                           >
-                            <Dismiss16Regular className="w-2.5 h-2.5" />
-                          </button>
-                        </span>
-                      ))}
+                            <Tooltip content="单击复制标签文字，右键更多操作">
+                              <button
+                                type="button"
+                                aria-label={`复制标签 ${tag}`}
+                                onClick={() => handleCopyTagText(tag, false, 'batch')}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setTagMenu({
+                                    tag,
+                                    targetIds: ids,
+                                    point: { x: e.clientX, y: e.clientY },
+                                  });
+                                }}
+                                className="charkle-pressable inline-flex items-center gap-1 pl-2 pr-1 py-[3.5px] rounded-l-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] active:bg-[var(--win-subtle-active)] cursor-pointer"
+                              >
+                                <span>#{tag}</span>
+                                {count < ids.length && (
+                                  <span className="text-[9.5px] text-[var(--text-tertiary)] charkle-tabular">
+                                    {count}/{ids.length}
+                                  </span>
+                                )}
+                                {isCopied && (
+                                  <Checkmark16Regular
+                                    aria-hidden="true"
+                                    className="w-2.5 h-2.5 text-[var(--accent)] shrink-0"
+                                  />
+                                )}
+                              </button>
+                            </Tooltip>
+                            <Tooltip content={`从全部 ${ids.length} 项所选素材移除 #${tag}`} side="top">
+                              <button
+                                type="button"
+                                aria-label={`从所选移除标签 ${tag}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void updateAssets(
+                                    { assetIDs: ids, removeTags: [tag] },
+                                    destination,
+                                  ).then(() =>
+                                    pushToast({
+                                      message: `已从所选素材移除标签 #${tag}`,
+                                      tone: 'info',
+                                    }),
+                                  );
+                                }}
+                                className="pl-0.5 pr-1.5 py-[3.5px] rounded-r-[var(--win-radius-control)] text-[var(--text-tertiary)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)]/70 cursor-pointer inline-flex items-center"
+                              >
+                                <Dismiss16Regular className="w-2.5 h-2.5" />
+                              </button>
+                            </Tooltip>
+                          </span>
+                        );
+                      })}
                     </div>
                   )}
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const parsed = parseTagInput(batchTagDraft);
-                      if (parsed.length === 0) return;
-                      setBatchTagDraft('');
-                      void updateAssets({ assetIDs: ids, addTags: parsed }, destination).then(
-                        () =>
-                          pushToast({
-                            message: `已为 ${ids.length} 项添加标签 #${parsed.join(' #')}`,
-                            tone: 'success',
-                          }),
-                      );
-                    }}
-                    className="win-input-elevation flex items-center gap-1.5 px-2 h-[29px] rounded-[var(--win-radius-control)] bg-[var(--win-workspace-field)]"
-                  >
-                    <NumberSymbol16Regular className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
-                    <input
-                      type="text"
-                      value={batchTagDraft}
-                      onChange={(e) => setBatchTagDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && (e.nativeEvent.isComposing || e.keyCode === 229)) {
-                          e.preventDefault();
-                        }
-                      }}
-                      placeholder="输入标签回车批量添加…"
-                      aria-label="批量添加标签"
-                      className="flex-1 min-w-0 bg-transparent text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none"
-                    />
-                  </form>
+                  {(() => {
+                    const batchContext = computeBatchTagContext(selectedAssets);
+                    return (
+                      <TagAutocompleteInput
+                        value={batchTagDraft}
+                        onChange={setBatchTagDraft}
+                        onCommitTags={(tags) => {
+                          const committedNorms = new Set(tags.map((t) => normalizeSearchText(t)));
+                          const matchingSuggested = batchContext.suggestedTags.filter((s) =>
+                            committedNorms.has(normalizeSearchText(s)),
+                          );
+                          void updateAssets(
+                            {
+                              assetIDs: ids,
+                              addTags: tags,
+                              ...(matchingSuggested.length > 0
+                                ? { dismissSuggestedTags: matchingSuggested }
+                                : {}),
+                            },
+                            destination,
+                          ).then(() =>
+                            pushToast({
+                              message: `已为 ${ids.length} 项添加标签 #${tags.join(' #')}`,
+                              tone: 'success',
+                            }),
+                          );
+                        }}
+                        suggestedAssetTags={batchContext.suggestedTags}
+                        excludedTags={batchContext.excludedTags}
+                        placeholder="输入标签批量添加，支持拼音联想…"
+                        ariaLabel="批量添加标签"
+                        data-testid="inspector-batch-tag-input"
+                      />
+                    );
+                  })()}
 
                   {assetsWithSuggestions.length > 0 && (
                     <div className="flex items-center justify-between gap-2 pt-0.5">
@@ -4996,23 +5214,114 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           /* Unified Single-Asset Collapsible Major Categories (including merged Similar Assets) */
           asset && (
             <div ref={groupListRef} className="relative flex flex-col gap-2 pb-2 charkle-pane-fade">
-              {visibleGroups.map((groupId, index) =>
-                renderSingleAssetGroup(groupId, index, asset),
+              {/* Slim Fluent 2 Inspector Header Strip with Section Visibility Customization */}
+              <div className="flex items-center justify-between gap-2 px-1 pt-0.5">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-[11px] font-semibold tracking-[0.02em] text-[var(--text-tertiary)] select-none">
+                    检查器板块
+                  </span>
+                  {hiddenApplicableCount > 0 && (
+                    <span
+                      data-testid="inspector-hidden-count-badge"
+                      className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-medium charkle-tabular shrink-0"
+                    >
+                      已隐藏 {hiddenApplicableCount}
+                    </span>
+                  )}
+                </div>
+                <Tooltip content="自定义检查器板块（显示 / 隐藏）" side="left">
+                  <button
+                    ref={customizeBtnRef}
+                    type="button"
+                    data-testid="inspector-customize-sections-btn"
+                    aria-label="自定义检查器板块"
+                    aria-expanded={customizeSectionsOpen}
+                    onClick={() => setCustomizeSectionsOpen((v) => !v)}
+                    className={[
+                      'charkle-pressable h-6 px-1.5 rounded-[var(--win-radius-control)] inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer transition-colors duration-[83ms]',
+                      customizeSectionsOpen || isGroupHiddenCustomized
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)]',
+                    ].join(' ')}
+                  >
+                    <Options16Regular className="w-3.5 h-3.5" />
+                    <span>板块</span>
+                  </button>
+                </Tooltip>
+              </div>
+
+              {visibleGroups.length === 0 ? (
+                <div
+                  data-testid="inspector-all-hidden-fallback"
+                  className="mt-4 rounded-[var(--win-radius-card)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-card)] p-4 flex flex-col items-center text-center gap-2.5"
+                >
+                  <div className="h-9 w-9 rounded-full bg-[var(--bg-subtle)] text-[var(--text-tertiary)] inline-flex items-center justify-center">
+                    <EyeOff16Regular className="w-4 h-4" />
+                  </div>
+                  <div className="flex flex-col gap-0.5">
+                    <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                      检查器板块已全部隐藏
+                    </div>
+                    <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                      可一键恢复全部板块，或按需勾选要展示的内容
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <Button
+                      variant="accent"
+                      size="xs"
+                      data-testid="inspector-show-all-groups-btn"
+                      onClick={() => {
+                        showAllInspectorGroups();
+                        pushToast({ message: '已显示全部检查器板块', tone: 'info', durationMs: 2200 });
+                      }}
+                    >
+                      <Eye16Regular className="w-3.5 h-3.5" />
+                      <span>显示全部板块</span>
+                    </Button>
+                    <Button
+                      variant="standard"
+                      size="xs"
+                      onClick={() => setCustomizeSectionsOpen(true)}
+                    >
+                      自定义板块…
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                visibleGroups.map((groupId, index) =>
+                  renderSingleAssetGroup(groupId, index, asset),
+                )
               )}
 
-              {isGroupOrderCustomized && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    captureGroupPositionsForFlip();
-                    resetInspectorGroupOrder();
-                    pushToast({ message: '已恢复分类默认排序', tone: 'info', durationMs: 2200 });
-                  }}
-                  className="charkle-pressable mx-auto mt-1 inline-flex items-center gap-1 px-2.5 py-[5px] rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)]/80 hover:bg-[var(--bg-subtle)] text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                >
-                  <ArrowReset20Regular className="w-3 h-3" />
-                  <span>恢复分类默认排序</span>
-                </button>
+              {visibleGroups.length > 0 && (isGroupOrderCustomized || hiddenApplicableCount > 0) && (
+                <div className="flex flex-wrap items-center justify-center gap-1.5 mt-1">
+                  {hiddenApplicableCount > 0 && (
+                    <button
+                      type="button"
+                      data-testid="inspector-manage-hidden-pill"
+                      onClick={() => setCustomizeSectionsOpen(true)}
+                      className="charkle-pressable inline-flex items-center gap-1 px-2.5 py-[5px] rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] hover:bg-[var(--accent)]/18 text-[10.5px] font-medium text-[var(--accent)] cursor-pointer"
+                    >
+                      <Eye16Regular className="w-3 h-3" />
+                      <span>管理已隐藏板块 ({hiddenApplicableCount})</span>
+                    </button>
+                  )}
+                  {isGroupOrderCustomized && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        captureGroupPositionsForFlip();
+                        resetInspectorGroupOrder();
+                        pushToast({ message: '已恢复分类默认排序', tone: 'info', durationMs: 2200 });
+                      }}
+                      className="charkle-pressable inline-flex items-center gap-1 px-2.5 py-[5px] rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)]/80 hover:bg-[var(--bg-subtle)] text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <ArrowReset20Regular className="w-3 h-3" />
+                      <span>恢复分类默认排序</span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )
@@ -5164,6 +5473,70 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         )}
       </Popover>
 
+      {/* Tag Chip Right-Click Context Menu */}
+      <Popover
+        open={tagMenu !== null}
+        onOpenChange={(open) => {
+          if (!open) setTagMenu(null);
+        }}
+        anchorPoint={tagMenu?.point ?? null}
+        className="!z-[170] w-[184px] p-1"
+      >
+        {tagMenu && (
+          <div className="flex flex-col gap-0.5 text-[12px]">
+            <button
+              type="button"
+              onClick={() => {
+                const { tag } = tagMenu;
+                setTagMenu(null);
+                handleCopyTagText(tag, false);
+              }}
+              className="charkle-pressable w-full flex items-center gap-2 text-left px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] truncate cursor-pointer"
+            >
+              <Copy16Regular className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+              <span className="truncate">复制「{tagMenu.tag}」</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const { tag } = tagMenu;
+                setTagMenu(null);
+                handleCopyTagText(tag, true);
+              }}
+              className="charkle-pressable w-full flex items-center gap-2 text-left px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] truncate cursor-pointer"
+            >
+              <NumberSymbol16Regular className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
+              <span className="truncate">复制「#{tagMenu.tag}」</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const { tag } = tagMenu;
+                setTagMenu(null);
+                handleFilterByTag(tag);
+              }}
+              className="charkle-pressable w-full flex items-center gap-2 text-left px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
+            >
+              <CharkleIcon name="tag" style="duotone" size={14} />
+              <span className="truncate">按此标签筛选</span>
+            </button>
+            <div className="my-1 h-px bg-[var(--win-stroke-divider)]" />
+            <button
+              type="button"
+              onClick={() => {
+                const { tag, targetIds } = tagMenu;
+                setTagMenu(null);
+                void updateAssets({ assetIDs: targetIds, removeTags: [tag] }, destination);
+              }}
+              className="charkle-pressable w-full flex items-center gap-2 text-left px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
+            >
+              <Delete16Regular className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">移除标签</span>
+            </button>
+          </div>
+        )}
+      </Popover>
+
       {/* AI Suggested Tag Right-Click Context Menu */}
       <Popover
         open={suggestedTagMenu !== null && Boolean(asset)}
@@ -5171,7 +5544,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           if (!open) setSuggestedTagMenu(null);
         }}
         anchorPoint={suggestedTagMenu?.point ?? null}
-        className="!z-[170] w-[166px] p-1"
+        className="!z-[170] w-[176px] p-1"
       >
         {suggestedTagMenu && asset && (
           <div className="flex flex-col gap-0.5 text-[12px]">
@@ -5189,9 +5562,20 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   destination,
                 );
               }}
-              className="charkle-pressable w-full text-left px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] truncate cursor-pointer"
+              className="charkle-pressable w-full text-left px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] truncate cursor-pointer"
             >
               采纳「{suggestedTagMenu.tag}」
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const tag = suggestedTagMenu.tag;
+                setSuggestedTagMenu(null);
+                void copyText(tag, `已复制标签「${tag}」`);
+              }}
+              className="charkle-pressable w-full text-left px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] truncate cursor-pointer"
+            >
+              复制「{suggestedTagMenu.tag}」
             </button>
             <button
               type="button"
@@ -5211,7 +5595,116 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         )}
       </Popover>
 
-      {/* Major Category Header Context Menu (Expand / Collapse / Reorder / Reset) */}
+      {/* Customize Inspector Sections Acrylic Popover (Show / Hide / Expand / Reset) */}
+      <Popover
+        open={customizeSectionsOpen && Boolean(asset)}
+        onOpenChange={setCustomizeSectionsOpen}
+        anchorEl={customizeBtnRef.current}
+        placement="bottom-end"
+        className="!z-[170] w-[276px] p-3"
+      >
+        <div
+          data-testid="inspector-customize-sections-popover"
+          className="flex flex-col gap-2.5 text-[12px]"
+        >
+          <div className="flex flex-col gap-0.5">
+            <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+              自定义检查器板块
+            </div>
+            <p className="text-[11px] text-[var(--text-secondary)] leading-snug">
+              按需隐藏不常用的板块，右键板块标题也可快速隐藏或调整顺序
+            </p>
+          </div>
+
+          <div className="h-px bg-[var(--win-stroke-divider)]" />
+
+          <div className="flex flex-col gap-1 max-h-[280px] overflow-y-auto charkle-scroll">
+            {inspectorGroupOrder.map((groupId) => {
+              const def = INSPECTOR_GROUP_MAP[groupId];
+              if (!def) return null;
+              const isVisible = !hiddenGroupSet.has(groupId);
+              const isApplicable = applicableGroups.includes(groupId);
+              return (
+                <div
+                  key={groupId}
+                  data-testid={`inspector-customize-row-${groupId}`}
+                  className="flex items-center justify-between gap-2.5 px-2 py-1.5 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] transition-colors duration-[83ms]"
+                >
+                  <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-[12px] font-medium text-[var(--text-primary)] truncate">
+                        {def.title}
+                      </span>
+                      {def.conditional && !isApplicable && (
+                        <span className="px-1 py-[0.5px] rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] text-[var(--text-tertiary)] text-[9.5px] shrink-0">
+                          按需显示
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[10.5px] text-[var(--text-tertiary)] truncate">
+                      {def.description}
+                    </span>
+                  </div>
+                  <Switch
+                    size="sm"
+                    checked={isVisible}
+                    ariaLabel={`显示${def.title}板块`}
+                    data-testid={`inspector-visibility-switch-${groupId}`}
+                    onCheckedChange={(nextVisible) => {
+                      setInspectorGroupHidden(groupId, !nextVisible);
+                    }}
+                  />
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="h-px bg-[var(--win-stroke-divider)]" />
+
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1.5">
+              {inspectorHiddenGroups.length > 0 && (
+                <Button
+                  variant="standard"
+                  size="xs"
+                  onClick={() => {
+                    showAllInspectorGroups();
+                    pushToast({ message: '已显示全部检查器板块', tone: 'info', durationMs: 2200 });
+                  }}
+                >
+                  全部显示
+                </Button>
+              )}
+              <Button
+                variant="subtle"
+                size="xs"
+                onClick={() => {
+                  if (isQuickLookHosted) setQuickLookVersionExpanded(true);
+                  setAllInspectorGroupsExpanded(true);
+                }}
+              >
+                全部展开
+              </Button>
+            </div>
+            {isGroupLayoutCustomized && (
+              <Button
+                variant="subtle"
+                size="xs"
+                data-testid="inspector-customize-reset-btn"
+                onClick={() => {
+                  if (isGroupOrderCustomized) captureGroupPositionsForFlip();
+                  resetInspectorGroupLayout();
+                  pushToast({ message: '已恢复默认板块显示与排序', tone: 'info', durationMs: 2200 });
+                }}
+              >
+                恢复默认
+              </Button>
+            )}
+          </div>
+        </div>
+      </Popover>
+
+      {/* Major Category Header Context Menu (Expand / Collapse / Hide / Reorder / Reset) */}
       <Popover
         open={groupContextMenu !== null}
         onOpenChange={(open) => {
@@ -5237,6 +5730,42 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               )}
               <span>{contextGroupExpanded ? '折叠此分类' : '展开此分类'}</span>
             </button>
+            <button
+              type="button"
+              data-testid="inspector-ctx-hide-group"
+              onClick={() => {
+                const targetId = groupContextMenu.groupId;
+                const title = INSPECTOR_GROUP_MAP[targetId]?.title ?? '此板块';
+                setInspectorGroupHidden(targetId, true);
+                setGroupContextMenu(null);
+                pushToast({
+                  message: `已隐藏「${title}」板块`,
+                  tone: 'info',
+                  durationMs: 4200,
+                  actionLabel: '撤销',
+                  onAction: () => {
+                    setInspectorGroupHidden(targetId, false);
+                  },
+                });
+              }}
+              className="charkle-pressable w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
+            >
+              <EyeOff16Regular className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+              <span>隐藏此板块</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setGroupContextMenu(null);
+                setCustomizeSectionsOpen(true);
+              }}
+              className="charkle-pressable w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[var(--radius-popover-inner)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
+            >
+              <Options16Regular className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+              <span>自定义板块…</span>
+            </button>
+
+            <div className="my-1 h-px bg-[var(--win-stroke-divider)]" />
             <button
               type="button"
               onClick={() => {

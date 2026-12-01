@@ -31,7 +31,7 @@ import {
   isInlineDocumentCardAsset,
   resolveDocumentFormatVisual,
 } from '../gallery/documentCardPreview';
-import { isLightHex, useResolvedIsDark } from '../../design-system';
+import { isLightHex, Tooltip, useResolvedIsDark } from '../../design-system';
 import {
   useCoordinatorStore,
   useLibraryStore,
@@ -625,24 +625,28 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
               <span>{isActiveBoard ? '当前活跃板' : '设为活跃板'}</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => void setBoardPinnedOffline(activeBoard.id, !activeBoard.pinnedOffline)}
-              title={
+            <Tooltip
+              content={
                 activeBoard.pinnedOffline
                   ? '整板素材已始终保留在本机，离线可用'
                   : '始终将此情绪板引用的素材保留在本机'
               }
-              className={[
-                'charkle-pressable h-6.5 px-2.5 rounded-[var(--win-radius-control)] border inline-flex items-center gap-1 text-[10.5px] font-medium cursor-pointer',
-                activeBoard.pinnedOffline
-                  ? 'bg-[var(--accent-soft)] border-[var(--accent-ring)] text-[var(--accent)]'
-                  : 'win-control-elevation bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] border-[var(--win-stroke-control)] text-[var(--text-primary)]',
-              ].join(' ')}
+              side="top"
             >
-              <ArrowCircleDown16Regular className="w-3 h-3" />
-              <span>{activeBoard.pinnedOffline ? '已保留本地' : '始终保留本地'}</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => void setBoardPinnedOffline(activeBoard.id, !activeBoard.pinnedOffline)}
+                className={[
+                  'charkle-pressable h-6.5 px-2.5 rounded-[var(--win-radius-control)] border inline-flex items-center gap-1 text-[10.5px] font-medium cursor-pointer',
+                  activeBoard.pinnedOffline
+                    ? 'bg-[var(--accent-soft)] border-[var(--accent-ring)] text-[var(--accent)]'
+                    : 'win-control-elevation bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] border-[var(--win-stroke-control)] text-[var(--text-primary)]',
+                ].join(' ')}
+              >
+                <ArrowCircleDown16Regular className="w-3 h-3" />
+                <span>{activeBoard.pinnedOffline ? '已保留本地' : '始终保留本地'}</span>
+              </button>
+            </Tooltip>
           </div>
         </section>
 
@@ -652,17 +656,18 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
           icon={<Sparkle16Regular className="w-3.5 h-3.5 text-[var(--accent)]" />}
           trailing={
             historyPast.length > 0 && !isRefiningActiveBoard ? (
-              <button
-                type="button"
-                onClick={() => {
-                  undo();
-                  pushToast({ message: '已撤销上一步画布调整', tone: 'info', durationMs: 2200 });
-                }}
-                title="撤销上一步 (Ctrl+Z)"
-                className="text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                撤销
-              </button>
+              <Tooltip content="撤销上一步" shortcut="Ctrl+Z" side="top">
+                <button
+                  type="button"
+                  onClick={() => {
+                    undo();
+                    pushToast({ message: '已撤销上一步画布调整', tone: 'info', durationMs: 2200 });
+                  }}
+                  className="text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  撤销
+                </button>
+              </Tooltip>
             ) : null
           }
         >
@@ -681,19 +686,20 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
               placeholder="输入指令微调当前情绪板…"
               className="win-input-elevation flex-1 min-w-0 h-7 px-2.5 rounded-[var(--win-radius-control)] bg-[var(--bg-inspector-field)] text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none disabled:opacity-60"
             />
-            <button
-              type="submit"
-              disabled={!refineText.trim() || isRefiningActiveBoard}
-              aria-label="执行 AI 策展微调"
-              title="执行 AI 策展微调"
-              className="charkle-pressable h-7 w-7 shrink-0 rounded-[var(--win-radius-control)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-text)] inline-flex items-center justify-center cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-            >
-              {isRefiningActiveBoard ? (
-                <ArrowSync16Regular className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />
-              ) : (
-                <ArrowUp16Regular className="w-3.5 h-3.5" />
-              )}
-            </button>
+            <Tooltip content="执行 AI 策展微调" side="top">
+              <button
+                type="submit"
+                disabled={!refineText.trim() || isRefiningActiveBoard}
+                aria-label="执行 AI 策展微调"
+                className="charkle-pressable h-7 w-7 shrink-0 rounded-[var(--win-radius-control)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-text)] inline-flex items-center justify-center cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                {isRefiningActiveBoard ? (
+                  <ArrowSync16Regular className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />
+                ) : (
+                  <ArrowUp16Regular className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </Tooltip>
           </form>
 
           <div className="grid grid-cols-3 gap-1.5">
@@ -832,69 +838,73 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
           ) : (
             <div className="grid grid-cols-2 gap-2">
               {displayedCandidates.map((item) => (
-                <div
+                <Tooltip
                   key={item.asset.id}
-                  onPointerDown={(e) => {
-                    if ((e.target as HTMLElement).closest('button')) return;
-                    beginPointerDrag(e, {
-                      kind: 'candidate',
-                      assetId: item.asset.id,
-                      title: item.asset.title,
-                    });
-                  }}
-                  onClick={() => {
-                    if (wasRecentPointerDrag()) return;
-                    if (swappingNodeId) {
-                      swapNodeAsset(swappingNodeId, item.asset.id, assetsById);
-                    } else {
-                      handleAddAssetToCanvas(item.asset);
-                      pushToast({ message: `已追加「${item.asset.title}」到情绪板`, tone: 'success', durationMs: 2000 });
-                    }
-                  }}
-                  title={
+                  content={
                     item.matchReasons[0]
-                      ? `${item.asset.title} · ${item.matchReasons.join(' / ')}`
+                      ? `${item.asset.title}（${item.matchReasons.join(' / ')}）`
                       : item.asset.title
                   }
-                  className="group relative w-full h-[84px] rounded-[var(--win-radius-control)] overflow-hidden bg-[var(--bg-elevated)] border border-[var(--win-stroke-card)] hover:border-[var(--accent)] cursor-grab active:cursor-grabbing transition-colors duration-150"
+                  side="top"
                 >
-                  <CandidateTileMedia asset={item.asset} />
-                  <div className="pointer-events-none absolute inset-x-0 bottom-0 px-1.5 py-0.5 bg-gradient-to-t from-black/68 via-black/32 to-transparent group-hover:opacity-0 transition-opacity duration-150">
-                    <div className="text-[9.5px] font-medium text-white truncate leading-tight">
-                      {item.asset.title || item.asset.fileName}
+                  <div
+                    onPointerDown={(e) => {
+                      if ((e.target as HTMLElement).closest('button')) return;
+                      beginPointerDrag(e, {
+                        kind: 'candidate',
+                        assetId: item.asset.id,
+                        title: item.asset.title,
+                      });
+                    }}
+                    onClick={() => {
+                      if (wasRecentPointerDrag()) return;
+                      if (swappingNodeId) {
+                        swapNodeAsset(swappingNodeId, item.asset.id, assetsById);
+                      } else {
+                        handleAddAssetToCanvas(item.asset);
+                        pushToast({ message: `已追加「${item.asset.title}」到情绪板`, tone: 'success', durationMs: 2000 });
+                      }
+                    }}
+                    className="group relative w-full h-[84px] rounded-[var(--win-radius-control)] overflow-hidden bg-[var(--bg-elevated)] border border-[var(--win-stroke-card)] hover:border-[var(--accent)] cursor-grab active:cursor-grabbing transition-colors duration-150"
+                  >
+                    <CandidateTileMedia asset={item.asset} />
+                    <div className="pointer-events-none absolute inset-x-0 bottom-0 px-1.5 py-0.5 bg-gradient-to-t from-black/68 via-black/32 to-transparent group-hover:opacity-0 transition-opacity duration-150">
+                      <div className="text-[9.5px] font-medium text-white truncate leading-tight">
+                        {item.asset.title || item.asset.fileName}
+                      </div>
                     </div>
-                  </div>
-                  <div className="absolute inset-x-1 bottom-1 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity duration-150">
-                    {effectiveSwapNodeId && (
+                    <div className="absolute inset-x-1 bottom-1 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity duration-150">
+                      {effectiveSwapNodeId && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (wasRecentPointerDrag()) return;
+                            swapNodeAsset(effectiveSwapNodeId, item.asset.id, assetsById);
+                          }}
+                          className="charkle-pressable flex-1 h-5.5 px-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent)] text-[var(--accent-text)] text-[10px] font-medium inline-flex items-center justify-center gap-0.5 cursor-pointer"
+                        >
+                          <ArrowSwap16Regular className="w-2.5 h-2.5" />
+                          替换
+                        </button>
+                      )}
                       <button
                         type="button"
+                        aria-label={`添加 ${item.asset.title} 到画布`}
                         onClick={(e) => {
                           e.stopPropagation();
                           if (wasRecentPointerDrag()) return;
-                          swapNodeAsset(effectiveSwapNodeId, item.asset.id, assetsById);
+                          handleAddAssetToCanvas(item.asset);
+                          pushToast({ message: `已追加「${item.asset.title}」到情绪板`, tone: 'success', durationMs: 2000 });
                         }}
-                        className="charkle-pressable flex-1 h-5.5 px-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent)] text-[var(--accent-text)] text-[10px] font-medium inline-flex items-center justify-center gap-0.5 cursor-pointer"
+                        className="charkle-pressable h-5.5 px-1.5 rounded-[var(--win-radius-control)] bg-black/72 text-white text-[10px] inline-flex items-center justify-center gap-0.5 cursor-pointer"
                       >
-                        <ArrowSwap16Regular className="w-2.5 h-2.5" />
-                        替换
+                        <Add16Regular className="w-2.5 h-2.5" />
+                        添加
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      aria-label={`添加 ${item.asset.title} 到画布`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (wasRecentPointerDrag()) return;
-                        handleAddAssetToCanvas(item.asset);
-                        pushToast({ message: `已追加「${item.asset.title}」到情绪板`, tone: 'success', durationMs: 2000 });
-                      }}
-                      className="charkle-pressable h-5.5 px-1.5 rounded-[var(--win-radius-control)] bg-black/72 text-white text-[10px] inline-flex items-center justify-center gap-0.5 cursor-pointer"
-                    >
-                      <Add16Regular className="w-2.5 h-2.5" />
-                      添加
-                    </button>
+                    </div>
                   </div>
-                </div>
+                </Tooltip>
               ))}
             </div>
           )}
@@ -905,18 +915,19 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
           title="全板和谐色板"
           icon={<Color16Regular className="w-3.5 h-3.5" />}
           trailing={
-            <button
-              type="button"
-              onClick={() => {
-                syncBoardPalette(assetsById);
-                pushToast({ message: '已重新提取全板和谐色卡', tone: 'info', durationMs: 2200 });
-              }}
-              title="重新分析板内素材并更新和谐色板"
-              className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-            >
-              <ArrowSync16Regular className="w-2.5 h-2.5" />
-              <span>重新提取</span>
-            </button>
+            <Tooltip content="重新分析板内素材并更新和谐色板" side="top">
+              <button
+                type="button"
+                onClick={() => {
+                  syncBoardPalette(assetsById);
+                  pushToast({ message: '已重新提取全板和谐色卡', tone: 'info', durationMs: 2200 });
+                }}
+                className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <ArrowSync16Regular className="w-2.5 h-2.5" />
+                <span>重新提取</span>
+              </button>
+            </Tooltip>
           }
         >
           {extractedPalette.length === 0 ? (
@@ -928,19 +939,19 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
               {extractedPalette.slice(0, 7).map((swatch) => {
                 const hex = swatch.hex.toUpperCase();
                 return (
-                  <button
-                    key={hex}
-                    type="button"
-                    onClick={() => handleCopyHex(hex)}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      handleSearchColor(hex);
-                    }}
-                    title={`点击复制 ${hex}，右键以此色筛选素材库`}
-                    aria-label={`色卡 ${hex}`}
-                    style={{ backgroundColor: hex }}
-                    className="charkle-pressable flex-1 h-[30px] rounded-[var(--win-radius-control)] border border-black/12 dark:border-white/15 cursor-pointer"
-                  />
+                  <Tooltip key={hex} content={`点击复制 ${hex}，右键以此色筛选素材库`} side="top">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyHex(hex)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        handleSearchColor(hex);
+                      }}
+                      aria-label={`色卡 ${hex}`}
+                      style={{ backgroundColor: hex }}
+                      className="charkle-pressable flex-1 h-[30px] rounded-[var(--win-radius-control)] border border-black/12 dark:border-white/15 cursor-pointer"
+                    />
+                  </Tooltip>
                 );
               })}
             </div>
@@ -973,35 +984,35 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
           {quickAddResults.length > 0 ? (
             <div className="grid grid-cols-3 gap-1.5">
               {quickAddResults.map((asset) => (
-                <button
-                  key={asset.id}
-                  type="button"
-                  title={`点击加入或拖入画布：${asset.title}`}
-                  onPointerDown={(e) => {
-                    beginPointerDrag(e, {
-                      kind: 'candidate',
-                      assetId: asset.id,
-                      title: asset.title,
-                    });
-                  }}
-                  onClick={() => {
-                    if (wasRecentPointerDrag()) return;
-                    handleAddAssetToCanvas(asset);
-                    pushToast({
-                      message: `已将「${asset.title}」加入情绪板`,
-                      tone: 'success',
-                      durationMs: 2000,
-                    });
-                  }}
-                  className="group relative w-full h-[60px] rounded-[var(--win-radius-control)] overflow-hidden bg-[var(--bg-elevated)] border border-[var(--win-stroke-card)] hover:border-[var(--accent)] cursor-grab active:cursor-grabbing text-left"
-                >
-                  <CandidateTileMedia asset={asset} compact />
-                  <div className="pointer-events-none absolute inset-x-0 bottom-0 px-1 py-0.5 bg-gradient-to-t from-black/68 via-black/32 to-transparent">
-                    <div className="text-[9px] font-medium text-white truncate leading-tight">
-                      {asset.title || asset.fileName}
+                <Tooltip key={asset.id} content={`点击加入或拖入画布：${asset.title}`} side="top">
+                  <button
+                    type="button"
+                    onPointerDown={(e) => {
+                      beginPointerDrag(e, {
+                        kind: 'candidate',
+                        assetId: asset.id,
+                        title: asset.title,
+                      });
+                    }}
+                    onClick={() => {
+                      if (wasRecentPointerDrag()) return;
+                      handleAddAssetToCanvas(asset);
+                      pushToast({
+                        message: `已将「${asset.title}」加入情绪板`,
+                        tone: 'success',
+                        durationMs: 2000,
+                      });
+                    }}
+                    className="group relative w-full h-[60px] rounded-[var(--win-radius-control)] overflow-hidden bg-[var(--bg-elevated)] border border-[var(--win-stroke-card)] hover:border-[var(--accent)] cursor-grab active:cursor-grabbing text-left"
+                  >
+                    <CandidateTileMedia asset={asset} compact />
+                    <div className="pointer-events-none absolute inset-x-0 bottom-0 px-1 py-0.5 bg-gradient-to-t from-black/68 via-black/32 to-transparent">
+                      <div className="text-[9px] font-medium text-white truncate leading-tight">
+                        {asset.title || asset.fileName}
+                      </div>
                     </div>
-                  </div>
-                </button>
+                  </button>
+                </Tooltip>
               ))}
             </div>
           ) : quickAddQuery.trim() ? (
@@ -1014,40 +1025,49 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
           title="导出与交付"
           icon={<Share16Regular className="w-3.5 h-3.5" />}
           trailing={
-            <button
-              type="button"
-              onClick={() => openSettings('extensions')}
-              title="查看 Figma / FigJam 本地插件安装说明"
-              className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-            >
-              <PuzzlePiece16Regular className="w-3 h-3" />
-              <span>插件指南</span>
-            </button>
+            <Tooltip content="查看 Figma / FigJam 本地插件安装说明" side="top">
+              <button
+                type="button"
+                onClick={() => openSettings('extensions')}
+                className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <PuzzlePiece16Regular className="w-3 h-3" />
+                <span>插件指南</span>
+              </button>
+            </Tooltip>
           }
         >
           <div className="flex flex-col gap-1.5">
-            <button
-              type="button"
-              disabled={isExporting}
-              onClick={() => void triggerExportFigma()}
-              title="导出 .charkleboard 文件，在 Figma / FigJam 中导入为独立可编辑图层"
-              className="charkle-pressable w-full px-2.5 py-2 rounded-[var(--win-radius-control)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-text)] text-[11.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            <Tooltip
+              content="导出 .charkleboard 文件，在 Figma / FigJam 中导入为独立可编辑图层"
+              side="top"
             >
-              <LayerDiagonal16Regular className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">导出到 Figma / FigJam（可编辑图层）</span>
-            </button>
+              <button
+                type="button"
+                disabled={isExporting}
+                onClick={() => void triggerExportFigma()}
+                className="charkle-pressable w-full px-2.5 py-2 rounded-[var(--win-radius-control)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-text)] text-[11.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <LayerDiagonal16Regular className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">导出到 Figma / FigJam（可编辑图层）</span>
+              </button>
+            </Tooltip>
 
-            <button
-              type="button"
-              disabled={isExporting}
-              data-testid="studio-export-pureref-rail"
-              onClick={() => void triggerExportPureRef()}
-              title="导出为 PureRef (.pur) 场景，完整保留位置、缩放、旋转、裁切与便签"
-              className="charkle-pressable w-full px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] hover:bg-[var(--accent)]/18 text-[var(--accent)] text-[11.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            <Tooltip
+              content="导出为 PureRef (.pur) 场景，完整保留位置、缩放、旋转、裁切与便签"
+              side="top"
             >
-              <ArrowCircleDown16Regular className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">导出 PureRef (.pur) 场景</span>
-            </button>
+              <button
+                type="button"
+                disabled={isExporting}
+                data-testid="studio-export-pureref-rail"
+                onClick={() => void triggerExportPureRef()}
+                className="charkle-pressable w-full px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] hover:bg-[var(--accent)]/18 text-[var(--accent)] text-[11.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <ArrowCircleDown16Regular className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">导出 PureRef (.pur) 场景</span>
+              </button>
+            </Tooltip>
 
             <button
               type="button"

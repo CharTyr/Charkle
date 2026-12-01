@@ -23,6 +23,9 @@ import {
   useMoodboardStore,
   useSyncAIStore,
 } from '../../stores';
+import { TagAutocompleteInput } from '../../components/TagAutocompleteInput';
+import { computeBatchTagContext } from '../../utils/tagAutocomplete';
+import { normalizeSearchText } from '../../utils/pinyinSearch';
 import { extractableLinkAttachments, hasLocalVideoOriginal } from '../../types/domain';
 import { FolderMoveMenu } from '../sidebar/FolderMoveMenu';
 
@@ -109,6 +112,10 @@ export const BatchActionPill: React.FC = () => {
     () => resolveEnrichEngineStatus(aiState, typesafeState, selectedAssets),
     [aiState, typesafeState, selectedAssets],
   );
+  const batchTagContext = useMemo(
+    () => computeBatchTagContext(selectedAssets),
+    [selectedAssets],
+  );
   const isEnrichingBatch = enrichingAssetIds.length > 0;
 
   const showPill = selectedAssetIds.length >= 2 && !isModalOverlayActive;
@@ -184,15 +191,25 @@ export const BatchActionPill: React.FC = () => {
     }
   };
 
-  const applyBatchTag = async (tag: string) => {
-    const clean = tag.trim();
+  const applyBatchTags = async (tags: string[]) => {
     const ids = [...selectedAssetIds];
-    if (!clean || ids.length === 0) return;
-    await updateAssets({ assetIDs: ids, addTags: [clean] }, destination);
+    if (tags.length === 0 || ids.length === 0) return;
+    const committedNorms = new Set(tags.map((t) => normalizeSearchText(t)));
+    const matchingSuggested = batchTagContext.suggestedTags.filter((s) =>
+      committedNorms.has(normalizeSearchText(s)),
+    );
+    await updateAssets(
+      {
+        assetIDs: ids,
+        addTags: tags,
+        ...(matchingSuggested.length > 0 ? { dismissSuggestedTags: matchingSuggested } : {}),
+      },
+      destination,
+    );
     setTagDraft('');
     setTagOpen(false);
     pushToast({
-      message: `已为 ${ids.length} 项添加标签 #${clean}`,
+      message: `已为 ${ids.length} 项添加标签 #${tags.join(' #')}`,
       tone: 'success',
     });
   };
@@ -249,24 +266,28 @@ export const BatchActionPill: React.FC = () => {
                 </Button>
 
                 {enrichStatus.canEnrich && (
-                  <Button
-                    variant="subtle"
-                    size="xs"
-                    loading={isEnrichingBatch}
-                    data-testid="batch-ai-tag"
-                    title={
+                  <Tooltip
+                    content={
                       enrichStatus.label ? `当前引擎：${enrichStatus.label}` : '批量 AI 自动打标'
                     }
-                    onClick={() => void enrichAssets([...selectedAssetIds], destination)}
-                    className="text-[var(--accent)] font-semibold"
+                    side="top"
                   >
-                    <Tag16Regular className="w-3.5 h-3.5" />
-                    <span>
-                      {isEnrichingBatch
-                        ? `${enrichEngineLabel ?? 'AI 打标'} ${enrichProgress?.completed ?? 0}/${enrichProgress?.total ?? selectedAssetIds.length}`
-                        : 'AI 打标'}
-                    </span>
-                  </Button>
+                    <Button
+                      variant="subtle"
+                      size="xs"
+                      loading={isEnrichingBatch}
+                      data-testid="batch-ai-tag"
+                      onClick={() => void enrichAssets([...selectedAssetIds], destination)}
+                      className="text-[var(--accent)] font-semibold"
+                    >
+                      <Tag16Regular className="w-3.5 h-3.5" />
+                      <span>
+                        {isEnrichingBatch
+                          ? `${enrichEngineLabel ?? 'AI 打标'} ${enrichProgress?.completed ?? 0}/${enrichProgress?.total ?? selectedAssetIds.length}`
+                          : 'AI 打标'}
+                      </span>
+                    </Button>
+                  </Tooltip>
                 )}
 
                 {extractableLinkAssets.length > 0 && (
@@ -471,41 +492,26 @@ export const BatchActionPill: React.FC = () => {
         onOpenChange={setTagOpen}
         anchorEl={tagBtnRef.current}
         placement="top-center"
-        className="w-[248px] p-3"
+        className="w-[272px] p-3"
       >
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void applyBatchTag(tagDraft);
-          }}
-          className="flex flex-col gap-2"
-        >
+        <div className="flex flex-col gap-2">
           <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
             为 {selectedAssetIds.length} 项素材添加标签
           </div>
-          <input
-            type="text"
+          <TagAutocompleteInput
             value={tagDraft}
+            onChange={setTagDraft}
+            onCommitTags={(tags) => void applyBatchTags(tags)}
+            libraryTags={tagCounts}
+            suggestedAssetTags={batchTagContext.suggestedTags}
+            excludedTags={batchTagContext.excludedTags}
             autoFocus
-            onChange={(e) => setTagDraft(e.target.value)}
-            placeholder="输入标签回车…"
-            className="win-input-elevation h-8 px-2.5 rounded-[var(--win-radius-control)] text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none"
+            keepFocusAfterCommit={false}
+            placeholder="输入标签，支持拼音与逗号多选…"
+            ariaLabel="批量添加标签"
+            data-testid="batch-pill-tag-input"
           />
-          {tagCounts.length > 0 && (
-            <div className="flex flex-wrap gap-1">
-              {tagCounts.slice(0, 8).map((t) => (
-                <button
-                  key={t.name}
-                  type="button"
-                  onClick={() => void applyBatchTag(t.name)}
-                  className="charkle-pressable px-2 py-0.5 text-[11.5px] rounded-[var(--win-radius-control)] bg-[var(--win-subtle-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--win-subtle-active)] cursor-pointer"
-                >
-                  #{t.name}
-                </button>
-              ))}
-            </div>
-          )}
-        </form>
+        </div>
       </Popover>
 
       {/* Batch Rating Popover */}

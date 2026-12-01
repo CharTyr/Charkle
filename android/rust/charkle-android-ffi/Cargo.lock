@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "charkle-core"
-version = "1.5.1"
+version = "1.6.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "charkle-media"
-version = "1.5.1"
+version = "1.6.0"
 dependencies = [
  "base64 0.22.1",
  "charkle-types",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "charkle-types"
-version = "1.5.1"
+version = "1.6.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

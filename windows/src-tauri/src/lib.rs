@@ -28,7 +28,7 @@ use charkle_core::media::MediaPipeline;
 use charkle_core::wire::swift_codec::format_swift_uuid;
 use charkle_platform_win::clipboard::start_clipboard_listener;
 use charkle_platform_win::shelf_win::{
-    start_top_edge_monitor_with_yield, sync_shelf_drop_catcher, ShelfDockEdge, ShelfMonitorConfig,
+    start_top_edge_monitor_with_trigger, sync_shelf_drop_catcher, ShelfDockEdge, ShelfMonitorConfig,
 };
 use charkle_platform_win::wake::start_library_wake_listener;
 use charkle_platform_win::{
@@ -44,8 +44,8 @@ use crate::commands::AppState;
 use crate::desktop::{
     configure_main_window, ensure_shelf_window, handle_deep_link_url, hide_shelf_window,
     hide_shelf_window_immediate, read_initial_clipboard_preview, register_configured_hotkeys,
-    setup_system_tray, show_or_focus_main_window, show_shelf_window_async, CaptureFrameStore,
-    HotkeyConfig, ShelfSettings,
+    setup_system_tray, show_or_focus_main_window, show_shelf_window_async_with_trigger,
+    CaptureFrameStore, HotkeyConfig, ShelfSettings,
 };
 use crate::web_snapshot::TauriWebViewSnapshotter;
 
@@ -271,7 +271,7 @@ pub fn run() {
             let app_for_edge_yield = app.handle().clone();
             let app_for_catcher = app.handle().clone();
             let shelf_hwnd_for_catcher = Arc::clone(&shelf_hwnd);
-            let top_edge_monitor = start_top_edge_monitor_with_yield(
+            let top_edge_monitor = start_top_edge_monitor_with_trigger(
                 ShelfMonitorConfig {
                     enabled: Arc::clone(&shelf_enabled),
                     hover_trigger_enabled: Arc::clone(&shelf_hover_trigger),
@@ -283,10 +283,12 @@ pub fn run() {
                     shelf_hold_until_ms: Arc::clone(&shelf_hold_until_ms),
                     shelf_hwnd: Arc::clone(&shelf_hwnd),
                 },
-                move || {
+                move |trigger| {
                     let handle = app_for_edge_open.clone();
                     tauri::async_runtime::spawn(async move {
-                        if let Err(err) = show_shelf_window_async(&handle, false).await {
+                        if let Err(err) =
+                            show_shelf_window_async_with_trigger(&handle, false, trigger).await
+                        {
                             tracing::warn!(%err, "Top-edge monitor failed to open Drop Shelf");
                         }
                     });

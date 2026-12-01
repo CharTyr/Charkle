@@ -24,7 +24,7 @@ import {
   bundleIcon,
   type FluentIcon,
 } from '@fluentui/react-icons';
-import { Button, LayoutGroup, m, WIN_SPRING_SNAPPY } from '../../design-system';
+import { Button, LayoutGroup, Tooltip, m, WIN_SPRING_SNAPPY } from '../../design-system';
 import { useCoordinatorStore, useSyncAIStore } from '../../stores';
 import type { SettingsTabId } from '../../types/domain';
 import { SettingsFeedbackBanner } from './SettingsChrome';
@@ -264,27 +264,37 @@ export const SettingsOverlay: React.FC = () => {
 
                 <div className="flex items-center gap-2 shrink-0">
                   {resumeOnboarding && (
-                    <Button
-                      variant="accent"
-                      size="xs"
-                      data-testid="settings-return-onboarding"
-                      onClick={closeSettings}
-                      title={`返回新手引导第 ${onboardingStep + 1} 步继续配置 (Esc)`}
+                    <Tooltip
+                      content={`返回新手引导第 ${onboardingStep + 1} 步`}
+                      shortcut="Esc"
+                      side="bottom"
                     >
-                      <ArrowLeft16Regular className="w-3.5 h-3.5 shrink-0" />
-                      <span>返回继续引导</span>
-                    </Button>
+                      <Button
+                        variant="accent"
+                        size="xs"
+                        data-testid="settings-return-onboarding"
+                        onClick={closeSettings}
+                      >
+                        <ArrowLeft16Regular className="w-3.5 h-3.5 shrink-0" />
+                        <span>返回继续引导</span>
+                      </Button>
+                    </Tooltip>
                   )}
 
-                  <Button
-                    variant="subtle"
-                    size="icon"
-                    aria-label={resumeOnboarding ? '返回继续引导' : '关闭设置'}
-                    title={resumeOnboarding ? '返回继续引导 (Esc)' : '关闭设置 (Esc)'}
-                    onClick={closeSettings}
+                  <Tooltip
+                    content={resumeOnboarding ? '返回继续引导' : '关闭设置'}
+                    shortcut="Esc"
+                    side="bottom"
                   >
-                    <Dismiss16Regular className="w-4 h-4" />
-                  </Button>
+                    <Button
+                      variant="subtle"
+                      size="icon"
+                      aria-label={resumeOnboarding ? '返回继续引导' : '关闭设置'}
+                      onClick={closeSettings}
+                    >
+                      <Dismiss16Regular className="w-4 h-4" />
+                    </Button>
+                  </Tooltip>
                 </div>
               </header>
 

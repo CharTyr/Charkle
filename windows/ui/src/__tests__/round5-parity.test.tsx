@@ -452,7 +452,7 @@ describe('Round 5 Full macOS Parity Regressions (3D Ring Gallery, Responsive Doc
     expect(aside!.className).toContain('w-full');
     unmountSidebar();
 
-    // 2. Settings -> General shows 4th option "环形画廊"
+    // 2. Settings -> General shows 5-mode gallery layout CustomSelect including "环形画廊" & "紧凑索引"
     useCoordinatorStore.setState({
       sidebarCollapsed: false,
       settingsOpen: true,
@@ -460,7 +460,11 @@ describe('Round 5 Full macOS Parity Regressions (3D Ring Gallery, Responsive Doc
     });
     const setMinimalSpy = vi.spyOn(mock, 'setMinimalMode');
     render(<SettingsOverlay />);
-    const ringOpt = await screen.findByRole('radio', { name: '环形画廊' });
+    const layoutSelect = await screen.findByRole('combobox', { name: '默认画廊布局' });
+    fireEvent.click(layoutSelect);
+    expect(await screen.findByRole('option', { name: /紧凑索引/ })).toBeInTheDocument();
+    const ringOpt = await screen.findByRole('option', { name: /环形画廊/ });
+    fireEvent.pointerDown(ringOpt);
     fireEvent.click(ringOpt);
     expect(useCoordinatorStore.getState().layoutMode).toBe('ringGallery');
 

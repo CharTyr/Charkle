@@ -121,9 +121,12 @@ export const DEFAULT_INSPECTOR_EXPANDED_GROUPS: InspectorGroupId[] = INSPECTOR_G
   .filter((g) => g.defaultExpanded)
   .map((g) => g.id);
 
+export const DEFAULT_INSPECTOR_HIDDEN_GROUPS: InspectorGroupId[] = [];
+
 export const INSPECTOR_OPEN_STORAGE_KEY = 'charkle.win.inspectorOpen.v1';
 export const INSPECTOR_GROUP_ORDER_STORAGE_KEY = 'charkle.win.inspectorGroupOrder.v1';
 export const INSPECTOR_EXPANDED_GROUPS_STORAGE_KEY = 'charkle.win.inspectorExpandedGroups.v1';
+export const INSPECTOR_HIDDEN_GROUPS_STORAGE_KEY = 'charkle.win.inspectorHiddenGroups.v1';
 
 const VALID_GROUP_ID_SET = new Set<string>(DEFAULT_INSPECTOR_GROUP_ORDER);
 
@@ -175,6 +178,25 @@ export function isInspectorExpandedGroupsCustomized(expanded: readonly Inspector
   if (expanded.length !== DEFAULT_INSPECTOR_EXPANDED_GROUPS.length) return true;
   const set = new Set(expanded);
   return DEFAULT_INSPECTOR_EXPANDED_GROUPS.some((id) => !set.has(id));
+}
+
+export function normalizeInspectorHiddenGroups(raw: unknown): InspectorGroupId[] {
+  if (!Array.isArray(raw)) {
+    return [...DEFAULT_INSPECTOR_HIDDEN_GROUPS];
+  }
+  const result: InspectorGroupId[] = [];
+  const seen = new Set<InspectorGroupId>();
+  for (const entry of raw) {
+    if (isInspectorGroupId(entry) && !seen.has(entry)) {
+      seen.add(entry);
+      result.push(entry);
+    }
+  }
+  return result;
+}
+
+export function isInspectorHiddenGroupsCustomized(hidden: readonly InspectorGroupId[]): boolean {
+  return hidden.length > 0;
 }
 
 export function readStoredInspectorOpen(): boolean {
@@ -232,6 +254,28 @@ export function persistInspectorExpandedGroups(expanded: readonly InspectorGroup
   if (typeof localStorage === 'undefined') return;
   try {
     localStorage.setItem(INSPECTOR_EXPANDED_GROUPS_STORAGE_KEY, JSON.stringify(expanded));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+export function readStoredInspectorHiddenGroups(): InspectorGroupId[] {
+  if (typeof localStorage === 'undefined') return [...DEFAULT_INSPECTOR_HIDDEN_GROUPS];
+  try {
+    const raw = localStorage.getItem(INSPECTOR_HIDDEN_GROUPS_STORAGE_KEY);
+    if (raw !== null) {
+      return normalizeInspectorHiddenGroups(JSON.parse(raw));
+    }
+  } catch {
+    // Ignore malformed localStorage
+  }
+  return [...DEFAULT_INSPECTOR_HIDDEN_GROUPS];
+}
+
+export function persistInspectorHiddenGroups(hidden: readonly InspectorGroupId[]): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(INSPECTOR_HIDDEN_GROUPS_STORAGE_KEY, JSON.stringify(hidden));
   } catch {
     // Ignore quota errors
   }

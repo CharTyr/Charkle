@@ -13,6 +13,7 @@ import {
   Dismiss16Regular,
   Eye16Regular,
   Grid16Regular,
+  ImageMultiple16Regular,
   Link16Regular,
   Open16Regular,
   Pin16Filled,
@@ -20,18 +21,22 @@ import {
   Search16Regular,
 } from '@fluentui/react-icons';
 import { getTransport, isTauriRuntime } from '../../api/transport';
-import { CharkleBrandMark, CustomSelect, type SelectOption } from '../../design-system';
+import { CharkleBrandMark, CustomSelect, Tooltip, type SelectOption } from '../../design-system';
 import {
   buildFolderTree,
   createDefaultFilterCriteria,
   flattenFolderTree,
   isPlainWebBookmark,
+  normalizeShelfPresentationMode,
+  shouldShowRecentStripOnExpand,
   wireDateToMs,
   type AssetRecord,
   type ClipboardPreview,
   type FolderRecord,
   type MoodboardSummary,
   type ShelfDockEdge,
+  type ShelfExpandTrigger,
+  type ShelfPresentationMode,
   type ShelfSettings,
   type ShelfTargetMode,
 } from '../../types/domain';
@@ -41,12 +46,14 @@ const BOTTOM_CORNER_RADIUS = 24;
 const TOP_BAND_HEIGHT = 38;
 const COMPACT_WIDTH = 668;
 const COMPACT_HEIGHT = 330;
+const DROP_ONLY_HEIGHT = 200;
 const FULL_WIDTH = 980;
 const FULL_HEIGHT = 564;
 const COLLAPSED_WIDTH = 228;
 const COLLAPSED_HEIGHT = 36;
 const SIDE_COMPACT_WIDTH = 344;
 const SIDE_COMPACT_HEIGHT = 560;
+const SIDE_DROP_ONLY_HEIGHT = 296;
 const SIDE_FULL_WIDTH = 520;
 const SIDE_FULL_HEIGHT = 700;
 const SIDE_COLLAPSED_WIDTH = 36;
@@ -289,12 +296,15 @@ export interface TopEdgeDropShelfProps {
   initialFullGallery?: boolean;
   initialExpanded?: boolean;
   initialDockEdge?: ShelfDockEdge;
+  initialPresentationMode?: ShelfPresentationMode;
+  initialRecentStripExpanded?: boolean;
 }
 
 /**
  * Pure-black Hardware Notch Drop Shelf (`shelf.html`) supporting top, left, and right screen-edge docking:
  * - Concave bezel-ear silhouette with directional rim gradient & capsule-only drop shadow
- * - Fluid `notchMorphSpring` expand/collapse from the docked screen edge & compact <-> full-waterfall morph
+ * - 3-mode expansion presentation (`alwaysShowRecent` / `dropOnlyOnDrag` / `alwaysDropOnlyUntilExpanded`)
+ *   switching fluidly between Slim Collection Capsule, Compact Shelf, and Full-Waterfall Drawer
  * - Zero invented title bar text; exact wing controls (brand mark + Pin / Open Main / Close)
  * - Native Tauri v2 OS file/folder drop + threshold-guarded Win32 OLE `DoDragDrop` drag-out
  * - Full-Waterfall rubber-band marquee multi-select + live search
@@ -303,14 +313,29 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
   initialFullGallery = false,
   initialExpanded,
   initialDockEdge,
+  initialPresentationMode,
+  initialRecentStripExpanded,
 }) => {
   const capsuleRef = useRef<HTMLDivElement | null>(null);
   const filmstripRef = useRef<HTMLDivElement | null>(null);
   const waterfallGridRef = useRef<HTMLDivElement | null>(null);
 
+  const normalizedInitialPresentationMode = normalizeShelfPresentationMode(initialPresentationMode);
   const [expanded, setExpanded] = useState<boolean>(
     initialExpanded ?? !isTauriRuntime(),
   );
+  const [presentationMode, setPresentationMode] = useState<ShelfPresentationMode>(
+    normalizedInitialPresentationMode,
+  );
+  const presentationModeRef = useRef<ShelfPresentationMode>(presentationMode);
+  presentationModeRef.current = presentationMode;
+  const [recentStripExpanded, setRecentStripExpanded] = useState<boolean>(
+    initialRecentStripExpanded ??
+      (initialFullGallery ||
+        shouldShowRecentStripOnExpand(normalizedInitialPresentationMode, 'manual')),
+  );
+  const recentStripExpandedRef = useRef<boolean>(recentStripExpanded);
+  recentStripExpandedRef.current = recentStripExpanded;
   const [fullGallery, setFullGallery] = useState(initialFullGallery);
   const fullGalleryRef = useRef(fullGallery);
   fullGalleryRef.current = fullGallery;
@@ -354,6 +379,7 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
     defaultFolderId: null,
     minimalMode: false,
     dockEdge: normalizeDockEdge(initialDockEdge),
+    presentationMode: normalizedInitialPresentationMode,
   });
 
   const isDropTargeted = htmlDragHovering || nativeDragHover.active;
@@ -493,6 +519,8 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
       return;
     }
     cancelAutoCollapse();
+    recentStripExpandedRef.current = true;
+    setRecentStripExpanded(true);
     setFullGallery(true);
     setPinned(true);
     void transport.setShelfPinned(true).catch(() => {});
@@ -557,6 +585,7 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
         defaultTargetMode: nextMode,
         defaultFolderId: nextFolderId || null,
         dockEdge: dockEdgeRef.current,
+        presentationMode: presentationModeRef.current,
       };
       shelfSettingsRef.current = next;
       void transport.saveShelfSettings(next).catch(() => {});
@@ -567,7 +596,12 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
   // Sync settled target capsule bounds (+ any open portaled folder Popover) to Win32 WM_NCHITTEST
   // so outside pixels stay click-through while dropdowns and expanded drawers remain 100% interactive.
   const reportHitRectFor = useCallback(
-    (isExpanded: boolean, isFullGallery: boolean, edge: ShelfDockEdge = dockEdgeRef.current) => {
+    (
+      isExpanded: boolean,
+      isFullGallery: boolean,
+      isRecentExpanded: boolean = recentStripExpandedRef.current,
+      edge: ShelfDockEdge = dockEdgeRef.current,
+    ) => {
       if (!isExpanded) {
         if (lastHitRectKeyRef.current !== 'null') {
           lastHitRectKeyRef.current = 'null';
@@ -591,7 +625,11 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
           Math.max(200, viewportW - 16),
         );
         logicalH = Math.min(
-          isFullGallery ? SIDE_FULL_HEIGHT : SIDE_COMPACT_HEIGHT,
+          isFullGallery
+            ? SIDE_FULL_HEIGHT
+            : isRecentExpanded
+              ? SIDE_COMPACT_HEIGHT
+              : SIDE_DROP_ONLY_HEIGHT,
           Math.max(240, viewportH - 16),
         );
         logicalTop = Math.max(0, (viewportH - logicalH) / 2);
@@ -602,7 +640,11 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
           Math.max(200, viewportW - 16),
         );
         logicalH = Math.min(
-          isFullGallery ? FULL_HEIGHT : COMPACT_HEIGHT,
+          isFullGallery
+            ? FULL_HEIGHT
+            : isRecentExpanded
+              ? COMPACT_HEIGHT
+              : DROP_ONLY_HEIGHT,
           Math.max(160, viewportH - 8),
         );
         logicalLeft = Math.max(0, (viewportW - logicalW) / 2);
@@ -647,17 +689,44 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
   );
 
   const reportHitRect = useCallback(() => {
-    reportHitRectFor(expanded, fullGallery, dockEdge);
-  }, [reportHitRectFor, expanded, fullGallery, dockEdge]);
+    reportHitRectFor(expanded, fullGallery, recentStripExpanded, dockEdge);
+  }, [reportHitRectFor, expanded, fullGallery, recentStripExpanded, dockEdge]);
+
+  const setRecentExpandedLive = useCallback(
+    (nextExpanded: boolean) => {
+      cancelAutoCollapse();
+      if (!nextExpanded && fullGalleryRef.current) {
+        setFullGallery(false);
+        fullGalleryRef.current = false;
+        void transport.setShelfAllowActivate(false).catch(() => {});
+      }
+      recentStripExpandedRef.current = nextExpanded;
+      setRecentStripExpanded(nextExpanded);
+      if (expandedRef.current) {
+        reportHitRectFor(true, fullGalleryRef.current, nextExpanded, dockEdgeRef.current);
+      }
+    },
+    [cancelAutoCollapse, reportHitRectFor, transport],
+  );
 
   useEffect(() => {
     void refreshData();
     void transport
       .getShelfSettings()
       .then((cfg) => {
-        shelfSettingsRef.current = cfg;
+        const nextMode = normalizeShelfPresentationMode(cfg.presentationMode);
+        shelfSettingsRef.current = { ...cfg, presentationMode: nextMode };
         setTargetMode(cfg.defaultTargetMode);
         if (cfg.defaultFolderId) setSelectedFolderId(cfg.defaultFolderId);
+        if (initialPresentationMode === undefined) {
+          presentationModeRef.current = nextMode;
+          setPresentationMode(nextMode);
+          if (initialRecentStripExpanded === undefined && !fullGalleryRef.current) {
+            const nextRecent = shouldShowRecentStripOnExpand(nextMode, 'manual');
+            recentStripExpandedRef.current = nextRecent;
+            setRecentStripExpanded(nextRecent);
+          }
+        }
         if (initialDockEdge === undefined && cfg.dockEdge) {
           const nextEdge = normalizeDockEdge(cfg.dockEdge);
           dockEdgeRef.current = nextEdge;
@@ -676,7 +745,12 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
           setPinned(status.shelfPinned);
           if (status.shelfVisible) {
             setExpanded(true);
-            reportHitRectFor(true, fullGalleryRef.current, dockEdgeRef.current);
+            reportHitRectFor(
+              true,
+              fullGalleryRef.current,
+              recentStripExpandedRef.current,
+              dockEdgeRef.current,
+            );
             void refreshData();
           }
         })
@@ -699,16 +773,32 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
         },
         onClipboardChanged: (preview) => setClipboard(preview),
         onShelfSettings: (cfg) => {
-          shelfSettingsRef.current = cfg;
+          const nextMode = normalizeShelfPresentationMode(cfg.presentationMode);
+          shelfSettingsRef.current = { ...cfg, presentationMode: nextMode };
+          presentationModeRef.current = nextMode;
+          setPresentationMode(nextMode);
           setTargetMode(cfg.defaultTargetMode);
           if (cfg.defaultFolderId) setSelectedFolderId(cfg.defaultFolderId);
+          let nextEdge = dockEdgeRef.current;
           if (cfg.dockEdge) {
-            const nextEdge = normalizeDockEdge(cfg.dockEdge);
+            nextEdge = normalizeDockEdge(cfg.dockEdge);
             dockEdgeRef.current = nextEdge;
             setDockEdge(nextEdge);
-            if (expandedRef.current) {
-              reportHitRectFor(true, fullGalleryRef.current, nextEdge);
+          }
+          let nextRecent = recentStripExpandedRef.current;
+          if (!fullGalleryRef.current) {
+            if (nextMode === 'alwaysShowRecent') {
+              nextRecent = true;
+              recentStripExpandedRef.current = true;
+              setRecentStripExpanded(true);
+            } else if (nextMode === 'alwaysDropOnlyUntilExpanded') {
+              nextRecent = false;
+              recentStripExpandedRef.current = false;
+              setRecentStripExpanded(false);
             }
+          }
+          if (expandedRef.current) {
+            reportHitRectFor(true, fullGalleryRef.current, nextRecent, nextEdge);
           }
         },
         onShelfDragHover: (payload) => {
@@ -730,10 +820,20 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
           setPinned(s.pinned);
           let nextFullGallery = fullGalleryRef.current;
           let nextEdge = dockEdgeRef.current;
+          let nextMode = presentationModeRef.current;
           if (s.dockEdge) {
             nextEdge = normalizeDockEdge(s.dockEdge);
             dockEdgeRef.current = nextEdge;
             setDockEdge(nextEdge);
+          }
+          if (s.presentationMode) {
+            nextMode = normalizeShelfPresentationMode(s.presentationMode);
+            presentationModeRef.current = nextMode;
+            setPresentationMode(nextMode);
+            shelfSettingsRef.current = {
+              ...shelfSettingsRef.current,
+              presentationMode: nextMode,
+            };
           }
           if (typeof s.minimalMode === 'boolean') {
             setMinimalMode(s.minimalMode);
@@ -748,11 +848,21 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
           if (s.expanded) {
             // Set expanded directly (never inside requestAnimationFrame, which hidden WebView2 suspends!)
             const wasExpanded = expandedRef.current;
+            let nextRecent = recentStripExpandedRef.current;
+            if (!wasExpanded) {
+              const trigger: ShelfExpandTrigger =
+                s.trigger ?? (s.pinned ? 'manual' : 'hover');
+              nextFullGallery = false;
+              setFullGallery(false);
+              fullGalleryRef.current = false;
+              nextRecent = shouldShowRecentStripOnExpand(nextMode, trigger);
+              recentStripExpandedRef.current = nextRecent;
+              setRecentStripExpanded(nextRecent);
+              lastHitRectKeyRef.current = null;
+            }
             expandedRef.current = true;
             setExpanded(true);
-            // Force a fresh hit-rect push when transitioning from hidden -> expanded
-            if (!wasExpanded) lastHitRectKeyRef.current = null;
-            reportHitRectFor(true, nextFullGallery, nextEdge);
+            reportHitRectFor(true, nextFullGallery, nextRecent, nextEdge);
             if (!wasExpanded || dirtyWhileHiddenRef.current) {
               void refreshData();
             }
@@ -764,7 +874,7 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
             setNativeDragHover({ active: false, count: 0 });
             setSelectedIds([]);
             setSearchQuery('');
-            reportHitRectFor(false, false, nextEdge);
+            reportHitRectFor(false, false, false, nextEdge);
             void transport.setShelfAllowActivate(false).catch(() => {});
           }
         },
@@ -790,6 +900,8 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
     showBanner,
     initialExpanded,
     initialDockEdge,
+    initialPresentationMode,
+    initialRecentStripExpanded,
     cancelAutoCollapse,
     clearBannerTimer,
     reportHitRectFor,
@@ -1169,13 +1281,17 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
       ? SIDE_COLLAPSED_WIDTH
       : COLLAPSED_WIDTH;
   const targetH = expanded
-    ? fullGallery
+    ? fullGallery && !minimalMode
       ? isSideDock
         ? SIDE_FULL_HEIGHT
         : FULL_HEIGHT
-      : isSideDock
-        ? SIDE_COMPACT_HEIGHT
-        : COMPACT_HEIGHT
+      : recentStripExpanded
+        ? isSideDock
+          ? SIDE_COMPACT_HEIGHT
+          : COMPACT_HEIGHT
+        : isSideDock
+          ? SIDE_DROP_ONLY_HEIGHT
+          : DROP_ONLY_HEIGHT
     : isSideDock
       ? SIDE_COLLAPSED_HEIGHT
       : COLLAPSED_HEIGHT;
@@ -1288,15 +1404,16 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
               保存
             </span>
           </button>
-          <button
-            type="button"
-            title="忽略剪贴板链接"
-            aria-label="忽略剪贴板链接"
-            onClick={() => setDismissedClipboardLabel(activeClipboardUrlPrompt.clip.label)}
-            className="charkle-pressable w-6 h-6 rounded-[var(--win-radius-control)] bg-white/8 hover:bg-white/16 text-white/62 hover:text-white inline-flex items-center justify-center shrink-0 cursor-pointer"
-          >
-            <Dismiss16Regular className="w-3 h-3" />
-          </button>
+          <Tooltip content="忽略剪贴板链接" side="bottom">
+            <button
+              type="button"
+              aria-label="忽略剪贴板链接"
+              onClick={() => setDismissedClipboardLabel(activeClipboardUrlPrompt.clip.label)}
+              className="charkle-pressable w-6 h-6 rounded-[var(--win-radius-control)] bg-white/8 hover:bg-white/16 text-white/62 hover:text-white inline-flex items-center justify-center shrink-0 cursor-pointer"
+            >
+              <Dismiss16Regular className="w-3 h-3" />
+            </button>
+          </Tooltip>
         </div>
       );
     }
@@ -1339,8 +1456,10 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
       <div
         ref={capsuleRef}
         data-testid="top-edge-drop-shelf"
-        data-mode={fullGallery ? 'waterfall' : 'compact'}
+        data-mode={fullGallery ? 'waterfall' : recentStripExpanded ? 'compact' : 'dropOnly'}
         data-expanded={expanded ? 'true' : 'false'}
+        data-recent-expanded={recentStripExpanded ? 'true' : 'false'}
+        data-presentation-mode={presentationMode}
         data-dock-edge={dockEdge}
         style={{
           width: `min(${targetW}px, calc(100vw - 16px))`,
@@ -1399,52 +1518,55 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                title={pinned ? '取消固定展开' : '固定展开托盘'}
-                aria-label={pinned ? '取消固定展开' : '固定展开托盘'}
-                onClick={() => {
-                  cancelAutoCollapse();
-                  const next = !pinned;
-                  setPinned(next);
-                  void transport.setShelfPinned(next).catch(() => {});
-                }}
-                className={[
-                  'charkle-pressable w-[22px] h-[22px] rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
-                  pinned
-                    ? 'bg-white/16 text-[#5B8DEF]'
-                    : 'bg-white/8 text-white/68 hover:text-white hover:bg-white/14',
-                ].join(' ')}
-              >
-                {pinned ? (
-                  <Pin16Filled className="w-3 h-3" />
-                ) : (
-                  <Pin16Regular className="w-3 h-3" />
-                )}
-              </button>
+              <Tooltip content={pinned ? '取消固定展开' : '固定展开托盘'} side="bottom">
+                <button
+                  type="button"
+                  aria-label={pinned ? '取消固定展开' : '固定展开托盘'}
+                  onClick={() => {
+                    cancelAutoCollapse();
+                    const next = !pinned;
+                    setPinned(next);
+                    void transport.setShelfPinned(next).catch(() => {});
+                  }}
+                  className={[
+                    'charkle-pressable w-[22px] h-[22px] rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
+                    pinned
+                      ? 'bg-white/16 text-[#5B8DEF]'
+                      : 'bg-white/8 text-white/68 hover:text-white hover:bg-white/14',
+                  ].join(' ')}
+                >
+                  {pinned ? (
+                    <Pin16Filled className="w-3 h-3" />
+                  ) : (
+                    <Pin16Regular className="w-3 h-3" />
+                  )}
+                </button>
+              </Tooltip>
 
-              <button
-                type="button"
-                title="打开 Charkle 主窗口"
-                aria-label="打开主窗口"
-                onClick={openMainWindowAndCollapse}
-                className="charkle-pressable w-[22px] h-[22px] rounded-[var(--win-radius-control)] bg-white/8 text-white/68 hover:text-white hover:bg-white/14 inline-flex items-center justify-center cursor-pointer"
-              >
-                <ArrowUpRight16Regular className="w-3 h-3" />
-              </button>
+              <Tooltip content="打开 Charkle 主窗口" side="bottom">
+                <button
+                  type="button"
+                  aria-label="打开主窗口"
+                  onClick={openMainWindowAndCollapse}
+                  className="charkle-pressable w-[22px] h-[22px] rounded-[var(--win-radius-control)] bg-white/8 text-white/68 hover:text-white hover:bg-white/14 inline-flex items-center justify-center cursor-pointer"
+                >
+                  <ArrowUpRight16Regular className="w-3 h-3" />
+                </button>
+              </Tooltip>
 
-              <button
-                type="button"
-                title={isSideDock ? '收起侧边托盘' : '收起顶部托盘'}
-                aria-label="收起抽屉"
-                onClick={() => {
-                  cancelAutoCollapse();
-                  void transport.hideShelf().catch(() => {});
-                }}
-                className="charkle-pressable w-[22px] h-[22px] rounded-[var(--win-radius-control)] bg-white/10 text-white/68 hover:text-white hover:bg-white/18 inline-flex items-center justify-center cursor-pointer"
-              >
-                <Dismiss16Regular className="w-3 h-3" />
-              </button>
+              <Tooltip content={isSideDock ? '收起侧边托盘' : '收起顶部托盘'} side="bottom">
+                <button
+                  type="button"
+                  aria-label="收起抽屉"
+                  onClick={() => {
+                    cancelAutoCollapse();
+                    void transport.hideShelf().catch(() => {});
+                  }}
+                  className="charkle-pressable w-[22px] h-[22px] rounded-[var(--win-radius-control)] bg-white/10 text-white/68 hover:text-white hover:bg-white/18 inline-flex items-center justify-center cursor-pointer"
+                >
+                  <Dismiss16Regular className="w-3 h-3" />
+                </button>
+              </Tooltip>
             </div>
           </div>
 
@@ -1455,37 +1577,43 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
               <div className="pt-2 flex-1 min-h-0 flex flex-col gap-2.5 overflow-hidden">
                 {/* Equal-width Quick Capture Actions */}
                 <div className="grid grid-cols-3 gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    title="区域截图 (Alt+Shift+A)"
-                    aria-label="区域截图采集"
-                    onClick={handleStartRegionCapture}
-                    className="charkle-pressable h-[29px] px-1.5 rounded-[var(--win-radius-control)] bg-white/9 hover:bg-white/14 text-white/88 inline-flex items-center justify-center gap-1 text-[11px] font-medium cursor-pointer whitespace-nowrap"
-                  >
-                    <Camera16Regular className="w-3.5 h-3.5 shrink-0" />
-                    <span>区域截图</span>
-                  </button>
+                  <Tooltip content="区域截图" shortcut="Alt+Shift+A" side="bottom">
+                    <button
+                      type="button"
+                      aria-label="区域截图采集"
+                      onClick={handleStartRegionCapture}
+                      className="charkle-pressable h-[29px] px-1.5 rounded-[var(--win-radius-control)] bg-white/9 hover:bg-white/14 text-white/88 inline-flex items-center justify-center gap-1 text-[11px] font-medium cursor-pointer whitespace-nowrap"
+                    >
+                      <Camera16Regular className="w-3.5 h-3.5 shrink-0" />
+                      <span>区域截图</span>
+                    </button>
+                  </Tooltip>
 
-                  <button
-                    type="button"
-                    title="采集剪贴板 (Alt+Shift+V)"
-                    aria-label="采集剪贴板"
-                    onClick={() => void handleCollectClipboard()}
-                    className="charkle-pressable h-[29px] px-1.5 rounded-[var(--win-radius-control)] bg-white/9 hover:bg-white/14 text-white/88 inline-flex items-center justify-center gap-1 text-[11px] font-medium cursor-pointer whitespace-nowrap"
-                  >
-                    <Clipboard16Regular className="w-3.5 h-3.5 shrink-0" />
-                    <span>剪贴板</span>
-                  </button>
+                  <Tooltip content="采集剪贴板" shortcut="Alt+Shift+V" side="bottom">
+                    <button
+                      type="button"
+                      aria-label="采集剪贴板"
+                      onClick={() => void handleCollectClipboard()}
+                      className="charkle-pressable h-[29px] px-1.5 rounded-[var(--win-radius-control)] bg-white/9 hover:bg-white/14 text-white/88 inline-flex items-center justify-center gap-1 text-[11px] font-medium cursor-pointer whitespace-nowrap"
+                    >
+                      <Clipboard16Regular className="w-3.5 h-3.5 shrink-0" />
+                      <span>剪贴板</span>
+                    </button>
+                  </Tooltip>
 
-                  <button
-                    type="button"
-                    title={minimalMode ? '退出极简模式并打开主窗' : '打开 Charkle 主窗'}
-                    onClick={openMainWindowAndCollapse}
-                    className="charkle-pressable h-[29px] px-1.5 rounded-[var(--win-radius-control)] bg-white/9 hover:bg-white/14 text-white/88 inline-flex items-center justify-center gap-1 text-[11px] font-medium cursor-pointer whitespace-nowrap"
+                  <Tooltip
+                    content={minimalMode ? '退出极简模式并打开主窗' : '打开 Charkle 主窗'}
+                    side="bottom"
                   >
-                    <Grid16Regular className="w-3.5 h-3.5 shrink-0" />
-                    <span>{minimalMode ? '恢复主窗' : '主窗'}</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={openMainWindowAndCollapse}
+                      className="charkle-pressable h-[29px] px-1.5 rounded-[var(--win-radius-control)] bg-white/9 hover:bg-white/14 text-white/88 inline-flex items-center justify-center gap-1 text-[11px] font-medium cursor-pointer whitespace-nowrap"
+                    >
+                      <Grid16Regular className="w-3.5 h-3.5 shrink-0" />
+                      <span>{minimalMode ? '恢复主窗' : '主窗'}</span>
+                    </button>
+                  </Tooltip>
                 </div>
 
                 {/* Stacked Target Switcher + Contextual Target Sub-row */}
@@ -1581,37 +1709,54 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
                   {renderDropWellContent(true)}
                 </div>
 
-                {/* Recent Assets 2-Column Scrollable Grid */}
+                {/* Recent Assets 2-Column Scrollable Grid OR Slim Collection Footer */}
+                {recentStripExpanded ? (
                 <div className="flex-1 min-h-0 flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between gap-2 shrink-0">
+                  <div className="flex items-center justify-between gap-1.5 shrink-0">
                     <span className="px-2.5 py-[3px] rounded-[var(--win-radius-control)] bg-white/14 text-[11px] font-semibold text-white shrink-0">
                       最近素材
                     </span>
 
-                    {minimalMode ? (
-                      <button
-                        type="button"
-                        title="退出极简模式并打开主窗口浏览全部素材"
-                        aria-label="恢复主窗看全部"
-                        onClick={openMainWindowAndCollapse}
-                        className="charkle-pressable px-2.5 py-[3px] rounded-[var(--win-radius-control)] bg-white/9 hover:bg-white/16 text-[10.5px] font-semibold text-white/78 inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
-                      >
-                        <span>恢复主窗看全部</span>
-                        <ArrowUpRight16Regular className="w-3 h-3" />
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        title="展开全画面瀑布流浏览最近素材（支持框选多选）"
-                        aria-label="展开为全瀑布流抽屉"
-                        onClick={openFullGallery}
-                        className="charkle-pressable px-2.5 py-[3px] rounded-[var(--win-radius-control)] bg-white/10 hover:bg-white/16 text-[11px] font-semibold text-white/84 inline-flex items-center gap-1 cursor-pointer shrink-0 charkle-tabular"
-                      >
-                        {dockEdge === 'right' && <ChevronLeft16Regular className="w-3 h-3" />}
-                        <span>全部 ({assets.length})</span>
-                        {dockEdge === 'left' && <ChevronRight16Regular className="w-3 h-3" />}
-                      </button>
-                    )}
+                    <div className="flex items-center gap-1 shrink-0">
+                      <Tooltip content="收起最近素材，仅保留收集窗" side="bottom">
+                        <button
+                          type="button"
+                          aria-label="仅收集"
+                          onClick={() => setRecentExpandedLive(false)}
+                          className="charkle-pressable px-2 py-[3px] rounded-[var(--win-radius-control)] bg-white/8 hover:bg-white/14 text-[10.5px] font-medium text-white/70 hover:text-white inline-flex items-center gap-0.5 cursor-pointer shrink-0 whitespace-nowrap"
+                        >
+                          <span>仅收集</span>
+                          <ChevronUp16Regular className="w-3 h-3" />
+                        </button>
+                      </Tooltip>
+
+                      {minimalMode ? (
+                        <Tooltip content="退出极简模式并打开主窗口" side="bottom">
+                          <button
+                            type="button"
+                            aria-label="恢复主窗看全部"
+                            onClick={openMainWindowAndCollapse}
+                            className="charkle-pressable px-2 py-[3px] rounded-[var(--win-radius-control)] bg-white/9 hover:bg-white/16 text-[10.5px] font-semibold text-white/78 inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+                          >
+                            <span>恢复主窗看全部</span>
+                            <ArrowUpRight16Regular className="w-3 h-3" />
+                          </button>
+                        </Tooltip>
+                      ) : (
+                        <Tooltip content="展开瀑布流浏览最近素材" side="bottom">
+                          <button
+                            type="button"
+                            aria-label="展开为全瀑布流抽屉"
+                            onClick={openFullGallery}
+                            className="charkle-pressable px-2 py-[3px] rounded-[var(--win-radius-control)] bg-white/10 hover:bg-white/16 text-[11px] font-semibold text-white/84 inline-flex items-center gap-1 cursor-pointer shrink-0 charkle-tabular"
+                          >
+                            {dockEdge === 'right' && <ChevronLeft16Regular className="w-3 h-3" />}
+                            <span>全部 ({assets.length})</span>
+                            {dockEdge === 'left' && <ChevronRight16Regular className="w-3 h-3" />}
+                          </button>
+                        </Tooltip>
+                      )}
+                    </div>
                   </div>
 
                   {assets.length === 0 ? (
@@ -1635,49 +1780,54 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
                             />
 
                             <div className="absolute top-1.5 right-1.5 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity duration-150">
-                              <button
-                                type="button"
-                                title="拷贝文件到剪贴板"
-                                aria-label={`拷贝 ${asset.title}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void transport
-                                    .copyAssetsToClipboard([asset.id])
-                                    .then(() => showBanner('已拷贝文件到剪贴板'))
-                                    .catch((err) =>
-                                      showBanner(
-                                        err instanceof Error ? err.message : '无法拷贝该素材',
-                                      ),
-                                    );
-                                }}
-                                className="charkle-pressable w-[22px] h-[22px] rounded-[var(--win-radius-control)] bg-black/72 hover:bg-black/90 text-white inline-flex items-center justify-center cursor-pointer"
-                              >
-                                <Copy16Regular className="w-3 h-3" />
-                              </button>
-                              <button
-                                type="button"
-                                title={
+                              <Tooltip content="拷贝文件" side="top">
+                                <button
+                                  type="button"
+                                  aria-label={`拷贝 ${asset.title}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void transport
+                                      .copyAssetsToClipboard([asset.id])
+                                      .then(() => showBanner('已拷贝文件到剪贴板'))
+                                      .catch((err) =>
+                                        showBanner(
+                                          err instanceof Error ? err.message : '无法拷贝该素材',
+                                        ),
+                                      );
+                                  }}
+                                  className="charkle-pressable w-[22px] h-[22px] rounded-[var(--win-radius-control)] bg-black/72 hover:bg-black/90 text-white inline-flex items-center justify-center cursor-pointer"
+                                >
+                                  <Copy16Regular className="w-3 h-3" />
+                                </button>
+                              </Tooltip>
+                              <Tooltip
+                                content={
                                   isPlainWebBookmark(asset)
                                     ? '在默认浏览器中打开'
-                                    : '在主窗中沉浸预览'
+                                    : '在主窗中预览'
                                 }
-                                aria-label={
-                                  isPlainWebBookmark(asset)
-                                    ? `在默认浏览器中打开 ${asset.title}`
-                                    : `预览 ${asset.title}`
-                                }
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  openShelfAsset(asset);
-                                }}
-                                className="charkle-pressable w-[22px] h-[22px] rounded-[var(--win-radius-control)] bg-black/72 hover:bg-black/90 text-white inline-flex items-center justify-center cursor-pointer"
+                                side="top"
                               >
-                                {isPlainWebBookmark(asset) ? (
-                                  <Open16Regular className="w-3 h-3" />
-                                ) : (
-                                  <Eye16Regular className="w-3 h-3" />
-                                )}
-                              </button>
+                                <button
+                                  type="button"
+                                  aria-label={
+                                    isPlainWebBookmark(asset)
+                                      ? `在默认浏览器中打开 ${asset.title}`
+                                      : `预览 ${asset.title}`
+                                  }
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openShelfAsset(asset);
+                                  }}
+                                  className="charkle-pressable w-[22px] h-[22px] rounded-[var(--win-radius-control)] bg-black/72 hover:bg-black/90 text-white inline-flex items-center justify-center cursor-pointer"
+                                >
+                                  {isPlainWebBookmark(asset) ? (
+                                    <Open16Regular className="w-3 h-3" />
+                                  ) : (
+                                    <Eye16Regular className="w-3 h-3" />
+                                  )}
+                                </button>
+                              </Tooltip>
                             </div>
                           </div>
 
@@ -1689,43 +1839,69 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
                     </div>
                   )}
                 </div>
+                ) : (
+                <div className="shrink-0 flex items-center justify-between gap-2 pt-0.5">
+                  <span className="inline-flex items-center gap-1.5 text-[10.5px] text-white/58 min-w-0">
+                    <span className="w-[5px] h-[5px] rounded-full bg-[#5B8DEF] shrink-0" />
+                    <span className="truncate">{targetDropHint}</span>
+                  </span>
+                  <Tooltip content="展开最近素材列表" side="bottom">
+                    <button
+                      type="button"
+                      data-testid="shelf-expand-recent-btn"
+                      onClick={() => setRecentExpandedLive(true)}
+                      className="charkle-pressable px-2.5 py-1 rounded-[var(--win-radius-control)] bg-white/11 hover:bg-white/18 text-[11px] font-semibold text-white/88 inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap charkle-tabular"
+                    >
+                      <ImageMultiple16Regular className="w-3 h-3 shrink-0" />
+                      <span>展开最近素材 ({assets.length})</span>
+                      <ChevronDown16Regular className="w-3 h-3 shrink-0" />
+                    </button>
+                  </Tooltip>
+                </div>
+                )}
               </div>
             ) : (
             <div className="pt-2 flex-1 min-h-0 flex flex-col gap-2.5">
               {/* Row 2: Quick Capture Actions (Pitfall 3: shrink-0 whitespace-nowrap) + Target Switcher + Truncated Detail Chip */}
               <div className="flex items-center justify-between gap-2 min-w-0">
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    title="区域截图 (Alt+Shift+A)"
-                    aria-label="区域截图采集"
-                    onClick={handleStartRegionCapture}
-                    className="charkle-pressable shrink-0 whitespace-nowrap h-[27px] px-2.5 rounded-[var(--win-radius-control)] bg-white/9 hover:bg-white/14 text-white/88 inline-flex items-center gap-1.5 text-[11px] font-medium cursor-pointer"
-                  >
-                    <Camera16Regular className="w-3.5 h-3.5 shrink-0" />
-                    <span>区域截图</span>
-                  </button>
+                  <Tooltip content="区域截图" shortcut="Alt+Shift+A" side="bottom">
+                    <button
+                      type="button"
+                      aria-label="区域截图采集"
+                      onClick={handleStartRegionCapture}
+                      className="charkle-pressable shrink-0 whitespace-nowrap h-[27px] px-2.5 rounded-[var(--win-radius-control)] bg-white/9 hover:bg-white/14 text-white/88 inline-flex items-center gap-1.5 text-[11px] font-medium cursor-pointer"
+                    >
+                      <Camera16Regular className="w-3.5 h-3.5 shrink-0" />
+                      <span>区域截图</span>
+                    </button>
+                  </Tooltip>
 
-                  <button
-                    type="button"
-                    title="采集剪贴板 (Alt+Shift+V)"
-                    aria-label="采集剪贴板"
-                    onClick={() => void handleCollectClipboard()}
-                    className="charkle-pressable shrink-0 whitespace-nowrap h-[27px] px-2.5 rounded-[var(--win-radius-control)] bg-white/9 hover:bg-white/14 text-white/88 inline-flex items-center gap-1.5 text-[11px] font-medium cursor-pointer"
-                  >
-                    <Clipboard16Regular className="w-3.5 h-3.5 shrink-0" />
-                    <span>剪贴板</span>
-                  </button>
+                  <Tooltip content="采集剪贴板" shortcut="Alt+Shift+V" side="bottom">
+                    <button
+                      type="button"
+                      aria-label="采集剪贴板"
+                      onClick={() => void handleCollectClipboard()}
+                      className="charkle-pressable shrink-0 whitespace-nowrap h-[27px] px-2.5 rounded-[var(--win-radius-control)] bg-white/9 hover:bg-white/14 text-white/88 inline-flex items-center gap-1.5 text-[11px] font-medium cursor-pointer"
+                    >
+                      <Clipboard16Regular className="w-3.5 h-3.5 shrink-0" />
+                      <span>剪贴板</span>
+                    </button>
+                  </Tooltip>
 
-                  <button
-                    type="button"
-                    title={minimalMode ? '退出极简模式并打开主窗' : '打开 Charkle 主窗'}
-                    onClick={openMainWindowAndCollapse}
-                    className="charkle-pressable shrink-0 whitespace-nowrap h-[27px] px-2.5 rounded-[var(--win-radius-control)] bg-white/9 hover:bg-white/14 text-white/88 inline-flex items-center gap-1.5 text-[11px] font-medium cursor-pointer"
+                  <Tooltip
+                    content={minimalMode ? '退出极简模式并打开主窗' : '打开 Charkle 主窗'}
+                    side="bottom"
                   >
-                    <Grid16Regular className="w-3.5 h-3.5 shrink-0" />
-                    <span>{minimalMode ? '恢复主窗' : '主窗'}</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={openMainWindowAndCollapse}
+                      className="charkle-pressable shrink-0 whitespace-nowrap h-[27px] px-2.5 rounded-[var(--win-radius-control)] bg-white/9 hover:bg-white/14 text-white/88 inline-flex items-center gap-1.5 text-[11px] font-medium cursor-pointer"
+                    >
+                      <Grid16Regular className="w-3.5 h-3.5 shrink-0" />
+                      <span>{minimalMode ? '恢复主窗' : '主窗'}</span>
+                    </button>
+                  </Tooltip>
                 </div>
 
                 <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
@@ -1813,7 +1989,8 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
                 {renderDropWellContent(false)}
               </div>
 
-              {/* Row 4: Recent Assets Header + Horizontal Wheel-Scrollable Filmstrip */}
+              {/* Row 4: Recent Assets Header + Filmstrip OR Slim Collection Capsule Footer */}
+              {recentStripExpanded ? (
               <div className="flex-1 min-h-0 flex flex-col gap-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
@@ -1825,29 +2002,45 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
                     </span>
                   </div>
 
-                  {minimalMode ? (
-                    <button
-                      type="button"
-                      title="退出极简模式并打开主窗口浏览全部素材"
-                      aria-label="恢复主窗看全部"
-                      onClick={openMainWindowAndCollapse}
-                      className="charkle-pressable px-2.5 py-[3px] rounded-[var(--win-radius-control)] bg-white/9 hover:bg-white/16 text-[10.5px] font-semibold text-white/78 inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
-                    >
-                      <span>恢复主窗看全部</span>
-                      <ArrowUpRight16Regular className="w-3 h-3" />
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      title="展开全画面瀑布流浏览最近素材（支持框选多选）"
-                      aria-label="展开为全瀑布流抽屉"
-                      onClick={openFullGallery}
-                      className="charkle-pressable px-2.5 py-[3px] rounded-[var(--win-radius-control)] bg-white/10 hover:bg-white/16 text-[11px] font-semibold text-white/84 inline-flex items-center gap-1 cursor-pointer shrink-0 charkle-tabular"
-                    >
-                      <span>全部 ({assets.length})</span>
-                      <ChevronDown16Regular className="w-3 h-3" />
-                    </button>
-                  )}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Tooltip content="收起最近素材，仅保留收集窗" side="bottom">
+                      <button
+                        type="button"
+                        aria-label="仅收集"
+                        onClick={() => setRecentExpandedLive(false)}
+                        className="charkle-pressable px-2 py-[3px] rounded-[var(--win-radius-control)] bg-white/8 hover:bg-white/14 text-[10.5px] font-medium text-white/70 hover:text-white inline-flex items-center gap-0.5 cursor-pointer shrink-0 whitespace-nowrap"
+                      >
+                        <span>仅收集</span>
+                        <ChevronUp16Regular className="w-3 h-3" />
+                      </button>
+                    </Tooltip>
+
+                    {minimalMode ? (
+                      <Tooltip content="退出极简模式并打开主窗口" side="bottom">
+                        <button
+                          type="button"
+                          aria-label="恢复主窗看全部"
+                          onClick={openMainWindowAndCollapse}
+                          className="charkle-pressable px-2.5 py-[3px] rounded-[var(--win-radius-control)] bg-white/9 hover:bg-white/16 text-[10.5px] font-semibold text-white/78 inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+                        >
+                          <span>恢复主窗看全部</span>
+                          <ArrowUpRight16Regular className="w-3 h-3" />
+                        </button>
+                      </Tooltip>
+                    ) : (
+                      <Tooltip content="展开瀑布流浏览最近素材" side="bottom">
+                        <button
+                          type="button"
+                          aria-label="展开为全瀑布流抽屉"
+                          onClick={openFullGallery}
+                          className="charkle-pressable px-2.5 py-[3px] rounded-[var(--win-radius-control)] bg-white/10 hover:bg-white/16 text-[11px] font-semibold text-white/84 inline-flex items-center gap-1 cursor-pointer shrink-0 charkle-tabular"
+                        >
+                          <span>全部 ({assets.length})</span>
+                          <ChevronDown16Regular className="w-3 h-3" />
+                        </button>
+                      </Tooltip>
+                    )}
+                  </div>
                 </div>
 
                 {assets.length === 0 ? (
@@ -1886,49 +2079,54 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
 
                           {/* Hover Quick Actions: Copy File + Open in Main Quick Look */}
                           <div className="absolute top-1.5 right-1.5 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity duration-150">
-                            <button
-                              type="button"
-                              title="拷贝文件到剪贴板"
-                              aria-label={`拷贝 ${asset.title}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void transport
-                                  .copyAssetsToClipboard([asset.id])
-                                  .then(() => showBanner('已拷贝文件到剪贴板'))
-                                  .catch((err) =>
-                                    showBanner(
-                                      err instanceof Error ? err.message : '无法拷贝该素材',
-                                    ),
-                                  );
-                              }}
-                              className="charkle-pressable w-[22px] h-[22px] rounded-[var(--win-radius-control)] bg-black/72 hover:bg-black/90 text-white inline-flex items-center justify-center cursor-pointer"
-                            >
-                              <Copy16Regular className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
-                              title={
+                            <Tooltip content="拷贝文件" side="top">
+                              <button
+                                type="button"
+                                aria-label={`拷贝 ${asset.title}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void transport
+                                    .copyAssetsToClipboard([asset.id])
+                                    .then(() => showBanner('已拷贝文件到剪贴板'))
+                                    .catch((err) =>
+                                      showBanner(
+                                        err instanceof Error ? err.message : '无法拷贝该素材',
+                                      ),
+                                    );
+                                }}
+                                className="charkle-pressable w-[22px] h-[22px] rounded-[var(--win-radius-control)] bg-black/72 hover:bg-black/90 text-white inline-flex items-center justify-center cursor-pointer"
+                              >
+                                <Copy16Regular className="w-3 h-3" />
+                              </button>
+                            </Tooltip>
+                            <Tooltip
+                              content={
                                 isPlainWebBookmark(asset)
                                   ? '在默认浏览器中打开'
-                                  : '在主窗中沉浸预览'
+                                  : '在主窗中预览'
                               }
-                              aria-label={
-                                isPlainWebBookmark(asset)
-                                  ? `在默认浏览器中打开 ${asset.title}`
-                                  : `预览 ${asset.title}`
-                              }
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                openShelfAsset(asset);
-                              }}
-                              className="charkle-pressable w-[22px] h-[22px] rounded-[var(--win-radius-control)] bg-black/72 hover:bg-black/90 text-white inline-flex items-center justify-center cursor-pointer"
+                              side="top"
                             >
-                              {isPlainWebBookmark(asset) ? (
-                                <Open16Regular className="w-3 h-3" />
-                              ) : (
-                                <Eye16Regular className="w-3 h-3" />
-                              )}
-                            </button>
+                              <button
+                                type="button"
+                                aria-label={
+                                  isPlainWebBookmark(asset)
+                                    ? `在默认浏览器中打开 ${asset.title}`
+                                    : `预览 ${asset.title}`
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openShelfAsset(asset);
+                                }}
+                                className="charkle-pressable w-[22px] h-[22px] rounded-[var(--win-radius-control)] bg-black/72 hover:bg-black/90 text-white inline-flex items-center justify-center cursor-pointer"
+                              >
+                                {isPlainWebBookmark(asset) ? (
+                                  <Open16Regular className="w-3 h-3" />
+                                ) : (
+                                  <Eye16Regular className="w-3 h-3" />
+                                )}
+                              </button>
+                            </Tooltip>
                           </div>
                         </div>
 
@@ -1940,6 +2138,27 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
                   </div>
                 )}
               </div>
+              ) : (
+              <div className="h-[28px] shrink-0 flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-white/58 min-w-0">
+                  <span className="w-[5px] h-[5px] rounded-full bg-[#5B8DEF] shrink-0" />
+                  <span className="truncate">{targetDropHint}</span>
+                </span>
+
+                <Tooltip content="展开最近素材横条" side="bottom">
+                  <button
+                    type="button"
+                    data-testid="shelf-expand-recent-btn"
+                    onClick={() => setRecentExpandedLive(true)}
+                    className="charkle-pressable px-2.5 py-1 rounded-[var(--win-radius-control)] bg-white/11 hover:bg-white/18 text-[11px] font-semibold text-white/88 inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap charkle-tabular"
+                  >
+                    <ImageMultiple16Regular className="w-3 h-3 shrink-0" />
+                    <span>展开最近素材 ({assets.length})</span>
+                    <ChevronDown16Regular className="w-3 h-3 shrink-0" />
+                  </button>
+                </Tooltip>
+              </div>
+              )}
             </div>
             )
           ) : (
@@ -2160,46 +2379,52 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
                         />
 
                         <div className="absolute top-1.5 right-1.5 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity duration-150">
-                          <button
-                            type="button"
-                            title="拷贝文件到剪贴板"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void transport
-                                .copyAssetsToClipboard(dragIds)
-                                .then(() => showBanner(`已拷贝 ${dragIds.length} 项文件`))
-                                .catch((err) =>
-                                  showBanner(err instanceof Error ? err.message : '无法拷贝该素材'),
-                                );
-                            }}
-                            className="charkle-pressable w-6 h-6 rounded-[var(--win-radius-control)] bg-black/72 hover:bg-black/90 text-white inline-flex items-center justify-center cursor-pointer"
-                          >
-                            <Copy16Regular className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            title={
+                          <Tooltip content="拷贝文件" side="top">
+                            <button
+                              type="button"
+                              aria-label={`拷贝 ${asset.title}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void transport
+                                  .copyAssetsToClipboard(dragIds)
+                                  .then(() => showBanner(`已拷贝 ${dragIds.length} 项文件`))
+                                  .catch((err) =>
+                                    showBanner(err instanceof Error ? err.message : '无法拷贝该素材'),
+                                  );
+                              }}
+                              className="charkle-pressable w-6 h-6 rounded-[var(--win-radius-control)] bg-black/72 hover:bg-black/90 text-white inline-flex items-center justify-center cursor-pointer"
+                            >
+                              <Copy16Regular className="w-3 h-3" />
+                            </button>
+                          </Tooltip>
+                          <Tooltip
+                            content={
                               isPlainWebBookmark(asset)
                                 ? '在默认浏览器中打开'
-                                : '在主窗中沉浸预览'
+                                : '在主窗中预览'
                             }
-                            aria-label={
-                              isPlainWebBookmark(asset)
-                                ? `在默认浏览器中打开 ${asset.title}`
-                                : `预览 ${asset.title}`
-                            }
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              openShelfAsset(asset);
-                            }}
-                            className="charkle-pressable w-6 h-6 rounded-[var(--win-radius-control)] bg-black/72 hover:bg-black/90 text-white inline-flex items-center justify-center cursor-pointer"
+                            side="top"
                           >
-                            {isPlainWebBookmark(asset) ? (
-                              <Open16Regular className="w-3 h-3" />
-                            ) : (
-                              <Eye16Regular className="w-3 h-3" />
-                            )}
-                          </button>
+                            <button
+                              type="button"
+                              aria-label={
+                                isPlainWebBookmark(asset)
+                                  ? `在默认浏览器中打开 ${asset.title}`
+                                  : `预览 ${asset.title}`
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openShelfAsset(asset);
+                              }}
+                              className="charkle-pressable w-6 h-6 rounded-[var(--win-radius-control)] bg-black/72 hover:bg-black/90 text-white inline-flex items-center justify-center cursor-pointer"
+                            >
+                              {isPlainWebBookmark(asset) ? (
+                                <Open16Regular className="w-3 h-3" />
+                              ) : (
+                                <Eye16Regular className="w-3 h-3" />
+                              )}
+                            </button>
+                          </Tooltip>
                         </div>
                       </div>
                     );

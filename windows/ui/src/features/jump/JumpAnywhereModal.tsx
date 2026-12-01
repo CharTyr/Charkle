@@ -4,6 +4,7 @@ import {
   ArrowEnter16Regular,
   Board16Filled,
   Board16Regular,
+  Copy16Regular,
   DismissCircle16Regular,
   DocumentCopy16Filled,
   DocumentCopy16Regular,
@@ -28,7 +29,7 @@ import {
   WindowHeaderHorizontal20Regular,
 } from '@fluentui/react-icons';
 import { getTransport } from '../../api/transport';
-import type { ThemeMode } from '../../design-system';
+import { Tooltip, type ThemeMode } from '../../design-system';
 import { runMaterialPackageImport } from '../import/materialPackageImport';
 import {
   isPlainWebBookmark,
@@ -171,7 +172,7 @@ export const JumpAnywhereModal: React.FC = () => {
   const [activeIndex, setActiveIndex] = useState(0);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const rowRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const rowRefs = useRef<Array<HTMLElement | null>>([]);
 
   useEffect(() => {
     if (!open) {
@@ -238,7 +239,45 @@ export const JumpAnywhereModal: React.FC = () => {
     rowRefs.current[activeIndex]?.scrollIntoView?.({ block: 'nearest' });
   }, [open, activeIndex]);
 
-  // Capture Escape above Quick Look so Esc closes only Jump Anywhere (respecting IME popup)
+  const copyAssetPrimary = async (match: QuickJumpMatch) => {
+    if (match.kind !== 'asset' || !match.targetUUID) return;
+    const assetId = match.targetUUID;
+    const lib = useLibraryStore.getState();
+    const record =
+      lib.allAssets.find((a) => a.id === assetId) ??
+      lib.assets.find((a) => a.id === assetId) ??
+      null;
+    const gid = record?.richMetadata?.versionStack?.groupID;
+    const isVersionStacked = Boolean(gid && (lib.versionStacksByGroupId[gid]?.length ?? 0) >= 2);
+    const displayTitle = match.title || record?.title || '素材';
+
+    setOpen(false);
+    try {
+      await getTransport().copyAssetsToClipboard([assetId]);
+      pushToast({
+        message: isVersionStacked
+          ? `已拷贝「${displayTitle}」主版本到剪贴板`
+          : `已拷贝「${displayTitle}」到剪贴板`,
+        tone: 'success',
+      });
+    } catch (err) {
+      pushToast({
+        message: err instanceof Error ? err.message : '无法拷贝该素材文件',
+        tone: 'error',
+      });
+    }
+  };
+
+  const activeRow = selectableRows[activeIndex];
+  const activeAssetMatch =
+    activeRow?.kind === 'match' && activeRow.match.kind === 'asset' && activeRow.match.targetUUID
+      ? activeRow.match
+      : null;
+
+  const activeAssetMatchRef = useRef<QuickJumpMatch | null>(null);
+  activeAssetMatchRef.current = activeAssetMatch;
+
+  // Capture Escape and Ctrl+C (when no search text is selected) above Quick Look
   useEffect(() => {
     if (!open) return;
     const handleKey = (e: KeyboardEvent) => {
@@ -248,6 +287,34 @@ export const JumpAnywhereModal: React.FC = () => {
         e.stopPropagation();
         e.stopImmediatePropagation();
         setOpen(false);
+        return;
+      }
+      const isCtrlC =
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === 'c';
+      if (isCtrlC) {
+        const currentAsset = activeAssetMatchRef.current;
+        if (!currentAsset) return;
+        const inputEl = inputRef.current;
+        if (
+          inputEl &&
+          document.activeElement === inputEl &&
+          inputEl.selectionStart !== null &&
+          inputEl.selectionEnd !== null &&
+          inputEl.selectionStart !== inputEl.selectionEnd
+        ) {
+          return;
+        }
+        const domSelection = window.getSelection?.()?.toString() ?? '';
+        if (domSelection.length > 0 && document.activeElement !== inputEl) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        void copyAssetPrimary(currentAsset);
       }
     };
     window.addEventListener('keydown', handleKey, true);
@@ -490,17 +557,17 @@ export const JumpAnywhereModal: React.FC = () => {
                   {matches.slice(0, 8).map((match, mIdx) => {
                     const idx = commandCount + mIdx;
                     const active = idx === activeIndex;
+                    const isAssetRow = match.kind === 'asset' && Boolean(match.targetUUID);
                     return (
-                      <button
+                      <div
                         key={match.id}
                         ref={(el) => {
                           rowRefs.current[idx] = el;
                         }}
-                        type="button"
+                        data-testid={isAssetRow ? `jump-asset-row-${match.targetUUID}` : undefined}
                         onMouseEnter={() => setActiveIndex(idx)}
-                        onClick={() => executeMatch(match)}
                         className={[
-                          'relative w-full flex items-center gap-2.5 px-3 py-2 rounded-[var(--win-radius-control)] text-left cursor-pointer',
+                          'group/jump-row relative w-full flex items-center gap-1.5 rounded-[var(--win-radius-control)]',
                           active
                             ? 'bg-[var(--win-subtle-active)] text-[var(--text-primary)] font-medium'
                             : 'text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)]',
@@ -512,19 +579,46 @@ export const JumpAnywhereModal: React.FC = () => {
                             className="pointer-events-none absolute left-0 inset-y-0 my-auto w-[3px] h-4 rounded-full bg-[var(--accent)]"
                           />
                         )}
-                        <KindIcon kind={match.kind} active={active} />
-                        <div className="flex-1 min-w-0">
-                          <div className="text-[13px] leading-[18px] truncate">{match.title}</div>
-                          {match.subtitle && (
-                            <div className="text-[11.5px] text-[var(--text-secondary)] truncate">
-                              {match.subtitle}
-                            </div>
+                        <button
+                          type="button"
+                          onClick={() => executeMatch(match)}
+                          className="flex-1 min-w-0 flex items-center gap-2.5 pl-3 pr-2 py-2 text-left cursor-pointer"
+                        >
+                          <KindIcon kind={match.kind} active={active} />
+                          <div className="flex-1 min-w-0">
+                            <div className="text-[13px] leading-[18px] truncate">{match.title}</div>
+                            {match.subtitle && (
+                              <div className="text-[11.5px] text-[var(--text-secondary)] truncate">
+                                {match.subtitle}
+                              </div>
+                            )}
+                          </div>
+                        </button>
+                        <div className="flex items-center gap-1.5 pr-3 shrink-0">
+                          {isAssetRow && (
+                            <Tooltip content="拷贝主版本" shortcut="Ctrl+C" side="top">
+                              <button
+                                type="button"
+                                aria-label={`拷贝 ${match.title} 主版本`}
+                                data-testid={`jump-copy-primary-${match.targetUUID}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void copyAssetPrimary(match);
+                                }}
+                                className={[
+                                  'charkle-pressable h-6 w-6 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer transition-opacity duration-[83ms]',
+                                  active ? 'opacity-100' : 'opacity-0 group-hover/jump-row:opacity-100',
+                                ].join(' ')}
+                              >
+                                <Copy16Regular className="w-3.5 h-3.5" />
+                              </button>
+                            </Tooltip>
                           )}
+                          <span className="text-[11px] font-medium px-2 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] border border-[var(--win-stroke-control)] text-[var(--text-secondary)] shrink-0">
+                            {KIND_LABEL[match.kind]}
+                          </span>
                         </div>
-                        <span className="text-[11px] font-medium px-2 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] border border-[var(--win-stroke-control)] text-[var(--text-secondary)] shrink-0">
-                          {KIND_LABEL[match.kind]}
-                        </span>
-                      </button>
+                      </div>
                     );
                   })}
                 </>
@@ -583,17 +677,17 @@ export const JumpAnywhereModal: React.FC = () => {
                 );
               }
               const match = row.match;
+              const isAssetRow = match.kind === 'asset' && Boolean(match.targetUUID);
               return (
-                <button
+                <div
                   key={match.id}
                   ref={(el) => {
                     rowRefs.current[idx] = el;
                   }}
-                  type="button"
+                  data-testid={isAssetRow ? `jump-asset-row-${match.targetUUID}` : undefined}
                   onMouseEnter={() => setActiveIndex(idx)}
-                  onClick={() => executeMatch(match)}
                   className={[
-                    'relative w-full flex items-center gap-2.5 px-3 py-2 rounded-[var(--win-radius-control)] text-left cursor-pointer',
+                    'group/jump-row relative w-full flex items-center gap-1.5 rounded-[var(--win-radius-control)]',
                     active
                       ? 'bg-[var(--win-subtle-active)] text-[var(--text-primary)] font-medium'
                       : 'text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)]',
@@ -605,25 +699,85 @@ export const JumpAnywhereModal: React.FC = () => {
                       className="pointer-events-none absolute left-0 inset-y-0 my-auto w-[3px] h-4 rounded-full bg-[var(--accent)]"
                     />
                   )}
-                  <KindIcon kind={match.kind} active={active} />
-                  <div className="flex-1 min-w-0">
-                    <div className="text-[13px] leading-[18px] truncate">{match.title}</div>
-                    {match.subtitle && (
-                      <div className="text-[11.5px] text-[var(--text-secondary)] truncate">
-                        {match.subtitle}
-                      </div>
+                  <button
+                    type="button"
+                    onClick={() => executeMatch(match)}
+                    className="flex-1 min-w-0 flex items-center gap-2.5 pl-3 pr-2 py-2 text-left cursor-pointer"
+                  >
+                    <KindIcon kind={match.kind} active={active} />
+                    <div className="flex-1 min-w-0">
+                      <div className="text-[13px] leading-[18px] truncate">{match.title}</div>
+                      {match.subtitle && (
+                        <div className="text-[11.5px] text-[var(--text-secondary)] truncate">
+                          {match.subtitle}
+                        </div>
+                      )}
+                    </div>
+                  </button>
+                  <div className="flex items-center gap-1.5 pr-3 shrink-0">
+                    {isAssetRow && (
+                      <Tooltip content="拷贝主版本" shortcut="Ctrl+C" side="top">
+                        <button
+                          type="button"
+                          aria-label={`拷贝 ${match.title} 主版本`}
+                          data-testid={`jump-copy-primary-${match.targetUUID}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void copyAssetPrimary(match);
+                          }}
+                          className={[
+                            'charkle-pressable h-6 w-6 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer transition-opacity duration-[83ms]',
+                            active ? 'opacity-100' : 'opacity-0 group-hover/jump-row:opacity-100',
+                          ].join(' ')}
+                        >
+                          <Copy16Regular className="w-3.5 h-3.5" />
+                        </button>
+                      </Tooltip>
+                    )}
+                    <span className="text-[11px] font-medium px-2 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] border border-[var(--win-stroke-control)] text-[var(--text-secondary)] shrink-0">
+                      {KIND_LABEL[match.kind]}
+                    </span>
+                    {active && (
+                      <ArrowEnter16Regular className="w-3.5 h-3.5 shrink-0 text-[var(--accent)] opacity-90" />
                     )}
                   </div>
-                  <span className="text-[11px] font-medium px-2 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] border border-[var(--win-stroke-control)] text-[var(--text-secondary)] shrink-0">
-                    {KIND_LABEL[match.kind]}
-                  </span>
-                  {active && (
-                    <ArrowEnter16Regular className="w-3.5 h-3.5 shrink-0 text-[var(--accent)] opacity-90" />
-                  )}
-                </button>
+                </div>
               );
             })
           )}
+        </div>
+
+        {/* Fluent 2 Contextual Keyboard Hints Bar */}
+        <div
+          data-testid="jump-keyboard-hints"
+          className="px-3.5 py-2 border-t border-[var(--win-stroke-divider)] bg-[var(--bg-subtle)]/35 flex items-center justify-between gap-3 text-[11px] text-[var(--text-tertiary)] select-none shrink-0"
+        >
+          <div className="flex items-center gap-3">
+            <span className="inline-flex items-center gap-1">
+              <kbd className="charkle-mono px-1 py-0.5 rounded-[4px] bg-[var(--win-control-fill)] border border-[var(--win-stroke-control)] text-[10px] text-[var(--text-secondary)]">
+                ↑↓
+              </kbd>
+              <span>选择</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <kbd className="charkle-mono px-1 py-0.5 rounded-[4px] bg-[var(--win-control-fill)] border border-[var(--win-stroke-control)] text-[10px] text-[var(--text-secondary)]">
+                Enter
+              </kbd>
+              <span>打开</span>
+            </span>
+          </div>
+          <span
+            data-testid="jump-copy-shortcut-hint"
+            className={[
+              'inline-flex items-center gap-1 transition-colors duration-[83ms]',
+              activeAssetMatch ? 'text-[var(--accent)] font-medium' : 'text-[var(--text-tertiary)]',
+            ].join(' ')}
+          >
+            <kbd className="charkle-mono px-1 py-0.5 rounded-[4px] bg-[var(--win-control-fill)] border border-[var(--win-stroke-control)] text-[10px] text-[var(--text-secondary)]">
+              Ctrl+C
+            </kbd>
+            <span>拷贝主版本</span>
+          </span>
         </div>
       </div>
     </div>,

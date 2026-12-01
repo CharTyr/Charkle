@@ -1,6 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { ArrowSync16Regular } from '@fluentui/react-icons';
-import { Button, Popover } from '../../design-system';
+import { Button, Popover, Tooltip } from '../../design-system';
 import { useCoordinatorStore, useLibraryStore, useSyncAIStore } from '../../stores';
 import { wireDateToMs, type DriveTransportMode, type SyncStatus } from '../../types/domain';
 
@@ -35,12 +34,21 @@ function syncModeLabel(mode: DriveTransportMode): string {
   }
 }
 
-function syncPhaseLabel(status: SyncStatus | null, syncing: boolean, mode: DriveTransportMode): string {
+/**
+ * Compact single-line status label designed for the fixed-width status bar slot.
+ * Never uses middle-dot separators or variable multi-segment strings that cause jitter.
+ */
+function compactSyncSlotLabel(
+  status: SyncStatus | null,
+  syncing: boolean,
+  mode: DriveTransportMode,
+): string {
   if (!status) {
     if (syncing) return '同步中…';
-    return mode === 'localOnly' ? '本地保存' : `${syncModeLabel(mode)} · 尚未同步`;
+    return mode === 'localOnly' ? '本地保存' : '尚未同步';
   }
-  const percent = status.progressFraction != null ? ` ${Math.round(status.progressFraction * 100)}%` : '';
+  const percent =
+    status.progressFraction != null ? ` ${Math.round(status.progressFraction * 100)}%` : '';
   if (status.phase === 'scanning') return `扫描中${percent}`;
   if (status.phase === 'merging') return `整理中${percent}`;
   if (typeof status.phase === 'object') {
@@ -56,10 +64,88 @@ function syncPhaseLabel(status: SyncStatus | null, syncing: boolean, mode: Drive
   }
   if (syncing) return '同步中…';
   const backendCount = status.backendStatuses?.filter((backend) => backend.isEnabled).length ?? 0;
-  const label = backendCount > 1 ? `多后端同步（${backendCount}）` : syncModeLabel(mode);
-  if (backendCount <= 1 && mode === 'localOnly') return label;
-  return status.pendingOpCount > 0 ? `${label} · 待传 ${status.pendingOpCount}` : `${label} · 已同步`;
+  if (backendCount <= 1 && mode === 'localOnly') return '本地保存';
+  if (status.pendingOpCount > 0) return `待传 ${status.pendingOpCount} 项`;
+  return status.lastSyncedAt ? '已同步' : '尚未同步';
 }
+
+function detailedSyncHeadline(
+  status: SyncStatus | null,
+  syncing: boolean,
+  mode: DriveTransportMode,
+): string {
+  const compact = compactSyncSlotLabel(status, syncing, mode);
+  if (mode === 'localOnly') return '本地存储模式';
+  const backendCount = status?.backendStatuses?.filter((backend) => backend.isEnabled).length ?? 0;
+  const backendName = backendCount > 1 ? `多后端同步（${backendCount}）` : syncModeLabel(mode);
+  if (compact === '已同步' || compact === '尚未同步' || compact.startsWith('待传')) {
+    return `${backendName} — ${compact}`;
+  }
+  return compact;
+}
+
+const SyncRingGlyph: React.FC<{
+  busy: boolean;
+  syncError: boolean;
+  pending: number;
+  localOnly: boolean;
+  hasStatus: boolean;
+  fraction: number | null | undefined;
+}> = ({ busy, syncError, pending, localOnly, hasStatus, fraction }) => {
+  if (busy) {
+    const r = 5.5;
+    const circumference = 2 * Math.PI * r;
+    const determinate = fraction != null && Number.isFinite(fraction);
+    const clamped = determinate ? Math.max(0.08, Math.min(1, fraction!)) : 0.3;
+    const dashOffset = circumference * (1 - clamped);
+    return (
+      <svg
+        aria-hidden="true"
+        viewBox="0 0 16 16"
+        className={[
+          'w-3.5 h-3.5 shrink-0',
+          determinate ? '-rotate-90' : 'animate-spin motion-reduce:animate-none',
+        ].join(' ')}
+      >
+        <circle
+          cx="8"
+          cy="8"
+          r={r}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.75"
+          className="text-[var(--win-stroke-control)]"
+        />
+        <circle
+          cx="8"
+          cy="8"
+          r={r}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.75"
+          strokeLinecap="round"
+          strokeDasharray={circumference}
+          strokeDashoffset={dashOffset}
+          className="text-[var(--accent)] transition-[stroke-dashoffset] duration-150"
+        />
+      </svg>
+    );
+  }
+
+  const dotColor = syncError
+    ? 'bg-[var(--danger)]'
+    : pending > 0
+      ? 'bg-[var(--warning)]'
+      : localOnly || !hasStatus
+        ? 'bg-[var(--text-tertiary)]'
+        : 'bg-[var(--success)]';
+
+  return (
+    <span aria-hidden="true" className="w-3.5 h-3.5 shrink-0 inline-flex items-center justify-center">
+      <span className={`w-2 h-2 rounded-full ${dotColor}`} />
+    </span>
+  );
+};
 
 export const WorkspaceStatusBar: React.FC<{ showGalleryCounts: boolean }> = ({ showGalleryCounts }) => {
   const openSettings = useCoordinatorStore((state) => state.openSettings);
@@ -81,50 +167,73 @@ export const WorkspaceStatusBar: React.FC<{ showGalleryCounts: boolean }> = ({ s
   const busy = syncing || (phase != null && phase !== 'idle' && !syncError);
   const pending = syncStatus?.pendingOpCount ?? 0;
   const fraction = syncStatus?.progressFraction;
-  const summary = syncPhaseLabel(syncStatus, syncing, mode);
-  const dotColor = syncError ? 'bg-[var(--danger)]' : pending > 0
-    ? 'bg-[var(--warning)]'
-    : localOnly || !syncStatus ? 'bg-[var(--text-tertiary)]' : 'bg-[var(--success)]';
-  const count = selectionCount > 0
-    ? `已选 ${selectionCount.toLocaleString()} 项`
-    : `${assetCount.toLocaleString()} 项素材`;
+  const compactLabel = compactSyncSlotLabel(syncStatus, syncing, mode);
+  const headline = detailedSyncHeadline(syncStatus, syncing, mode);
+  const backendCount = syncStatus?.backendStatuses?.filter((b) => b.isEnabled).length ?? 0;
+  const modeSummary = backendCount > 1 ? `多后端同步（${backendCount}）` : syncModeLabel(mode);
+  const tooltipSummary = (() => {
+    if (localOnly) return '本地存储模式（点击配置云端同步）';
+    if (syncError) return `${modeSummary}：${syncStatus?.lastError || '同步异常，点击查看详情'}`;
+    if (busy) {
+      const detail = syncStatus?.currentDetail ? `（${syncStatus.currentDetail}）` : '';
+      return `${modeSummary}：${compactLabel}${detail}`;
+    }
+    const lastTime = formatRelativeSyncTime(syncStatus?.lastSyncedAt);
+    if (pending > 0) return `${modeSummary}：待传 ${pending} 项，上次同步 ${lastTime}`;
+    return `${modeSummary}：${compactLabel}，上次同步 ${lastTime}`;
+  })();
+
+  const count =
+    selectionCount > 0
+      ? `已选 ${selectionCount.toLocaleString()} 项`
+      : `${assetCount.toLocaleString()} 项素材`;
 
   return (
     <footer
       aria-label="工作区状态栏"
       className="charkle-workspace-status col-span-full row-start-2 flex h-10 min-w-0 items-center justify-between gap-3 border-t border-[var(--win-stroke-divider)] px-4 text-[12px] text-[var(--text-secondary)]"
     >
-      <span className="charkle-tabular">{showGalleryCounts && !loading ? count : null}</span>
-      <button
-        ref={anchorRef}
-        type="button"
-        aria-label="同步状态"
-        aria-expanded={open}
-        onClick={() => {
-          setOpen(!open);
-          if (!open) void refreshSyncAndCache();
-        }}
-        className={[
-          'charkle-pressable inline-flex h-7 min-w-0 items-center gap-2 rounded-[var(--win-radius-control)] px-2.5 cursor-pointer',
-          'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]',
-          open ? 'bg-[var(--win-subtle-active)]' : 'hover:bg-[var(--win-subtle-hover)]',
-          syncError ? 'text-[var(--danger)]' : 'hover:text-[var(--text-primary)]',
-        ].join(' ')}
-      >
-        {busy ? (
-          <ArrowSync16Regular aria-hidden="true" className="w-3.5 h-3.5 shrink-0 animate-spin motion-reduce:animate-none text-[var(--accent)]" />
-        ) : (
-          <span aria-hidden="true" className={`w-2 h-2 shrink-0 rounded-full ${dotColor}`} />
-        )}
-        <span className="min-w-0 truncate charkle-tabular">{summary}</span>
-      </button>
+      <span className="min-w-0 truncate charkle-tabular">
+        {showGalleryCounts && !loading ? count : null}
+      </span>
+
+      <Tooltip content={tooltipSummary} side="top" disabled={open}>
+        <button
+          ref={anchorRef}
+          type="button"
+          data-testid="workspace-sync-status-btn"
+          data-sync-busy={busy ? 'true' : 'false'}
+          aria-label="同步状态"
+          aria-expanded={open}
+          onClick={() => {
+            setOpen(!open);
+            if (!open) void refreshSyncAndCache();
+          }}
+          className={[
+            'charkle-pressable inline-flex h-7 w-[124px] shrink-0 items-center justify-start gap-2 rounded-[var(--win-radius-control)] px-2.5 cursor-pointer',
+            'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]',
+            open ? 'bg-[var(--win-subtle-active)]' : 'hover:bg-[var(--win-subtle-hover)]',
+            syncError ? 'text-[var(--danger)]' : 'hover:text-[var(--text-primary)]',
+          ].join(' ')}
+        >
+          <SyncRingGlyph
+            busy={busy}
+            syncError={syncError}
+            pending={pending}
+            localOnly={localOnly}
+            hasStatus={syncStatus != null}
+            fraction={fraction}
+          />
+          <span className="min-w-0 flex-1 truncate text-left charkle-tabular">{compactLabel}</span>
+        </button>
+      </Tooltip>
 
       <Popover open={open} onOpenChange={setOpen} anchorEl={anchorRef.current} placement="top-end" className="w-[296px] p-3.5">
         <div className="flex flex-col gap-3 text-[12px]">
           <div>
             <div className="flex items-center justify-between gap-2">
               <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
-                {localOnly ? '本地存储模式' : summary}
+                {headline}
               </span>
               {busy && fraction != null && (
                 <span className="text-[11px] font-semibold charkle-tabular text-[var(--accent)]">
@@ -132,7 +241,7 @@ export const WorkspaceStatusBar: React.FC<{ showGalleryCounts: boolean }> = ({ s
                 </span>
               )}
             </div>
-            <div className="text-[11px] text-[var(--text-secondary)]">{syncModeLabel(mode)}</div>
+            <div className="text-[11px] text-[var(--text-secondary)]">{modeSummary}</div>
           </div>
 
           {busy && (

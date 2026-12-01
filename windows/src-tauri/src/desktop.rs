@@ -22,11 +22,13 @@ use charkle_platform_win::mount::detect_gdirect_binary;
 use charkle_platform_win::ocr::{probe_ocr_diagnostics, OcrDiagnostics};
 use charkle_platform_win::shelf_win::{
     active_shelf_screen_rect, apply_shelf_no_activate_style, configure_shelf_window_for_edge,
-    default_compact_capsule_rect_for_edge, hide_shelf_native, install_shelf_drop_target,
-    install_shelf_subclass, is_external_drag_active, is_shelf_window_visible,
-    refresh_shelf_drop_targets, reposition_shelf_to_cursor_monitor_for_edge,
-    set_shelf_allow_activate_state_only, set_shelf_hit_rect, show_shelf_no_activate,
-    sync_shelf_drop_catcher, ShelfDockEdge, ShelfDropEvent, ShelfDropPayload,
+    default_compact_capsule_rect_for_edge, default_drop_only_capsule_rect_for_edge,
+    hide_shelf_native, install_shelf_drop_target, install_shelf_subclass, is_external_drag_active,
+    is_shelf_window_visible, refresh_shelf_drop_targets,
+    reposition_shelf_to_cursor_monitor_for_edge, set_shelf_allow_activate_state_only,
+    set_shelf_hit_rect, should_show_recent_strip_on_expand, show_shelf_no_activate,
+    sync_shelf_drop_catcher, ShelfDockEdge, ShelfDropEvent, ShelfDropPayload, ShelfExpandTrigger,
+    ShelfPresentationMode,
 };
 use charkle_platform_win::windowing::{
     apply_window_chrome, install_snap_layout_subclass, BackdropKind,
@@ -118,6 +120,10 @@ fn default_dock_edge() -> String {
     "top".to_string()
 }
 
+fn default_presentation_mode() -> String {
+    ShelfPresentationMode::AlwaysShowRecent.as_str().to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShelfSettings {
@@ -130,6 +136,8 @@ pub struct ShelfSettings {
     pub minimal_mode: bool,
     #[serde(default = "default_dock_edge")]
     pub dock_edge: String,
+    #[serde(default = "default_presentation_mode")]
+    pub presentation_mode: String,
 }
 
 impl Default for ShelfSettings {
@@ -141,6 +149,7 @@ impl Default for ShelfSettings {
             default_folder_id: None,
             minimal_mode: false,
             dock_edge: default_dock_edge(),
+            presentation_mode: default_presentation_mode(),
         }
     }
 }
@@ -430,12 +439,32 @@ pub fn current_shelf_dock_edge(state: &AppState) -> ShelfDockEdge {
     ShelfDockEdge::from_u8(state.shelf_dock_edge.load(Ordering::SeqCst))
 }
 
-fn emit_shelf_minimal_state(app: &AppHandle, state: &AppState) {
-    let default_target = state
+pub fn current_shelf_presentation_mode(state: &AppState) -> ShelfPresentationMode {
+    state
         .shelf_settings
         .lock()
-        .map(|g| g.default_target_mode.clone())
-        .unwrap_or_else(|_| "inbox".to_string());
+        .map(|g| ShelfPresentationMode::from_str_lossy(&g.presentation_mode))
+        .unwrap_or_default()
+}
+
+fn emit_shelf_minimal_state(app: &AppHandle, state: &AppState) {
+    let (default_target, presentation_mode) = state
+        .shelf_settings
+        .lock()
+        .map(|g| {
+            (
+                g.default_target_mode.clone(),
+                ShelfPresentationMode::from_str_lossy(&g.presentation_mode)
+                    .as_str()
+                    .to_string(),
+            )
+        })
+        .unwrap_or_else(|_| {
+            (
+                "inbox".to_string(),
+                ShelfPresentationMode::AlwaysShowRecent.as_str().to_string(),
+            )
+        });
     let edge = current_shelf_dock_edge(state);
     let payload = serde_json::json!({
         "expanded": state.shelf_expanded.load(Ordering::SeqCst),
@@ -443,6 +472,7 @@ fn emit_shelf_minimal_state(app: &AppHandle, state: &AppState) {
         "defaultTargetMode": default_target,
         "minimalMode": state.shelf_minimal_mode.load(Ordering::SeqCst),
         "dockEdge": edge.as_str(),
+        "presentationMode": presentation_mode,
     });
     // `app.emit` already broadcasts to all webviews ("main" + "shelf"); avoid emitting twice!
     let _ = app.emit("shelf:state", payload);
@@ -1090,25 +1120,57 @@ pub async fn ensure_shelf_window_async(app: &AppHandle) -> Result<bool, String> 
     Ok(true)
 }
 
-fn shelf_state_payload(app: &AppHandle, expanded: bool) -> serde_json::Value {
+fn shelf_state_payload(
+    app: &AppHandle,
+    expanded: bool,
+    trigger: Option<ShelfExpandTrigger>,
+) -> serde_json::Value {
     let state = app.state::<AppState>();
-    let default_target = state
+    let (default_target, presentation_mode) = state
         .shelf_settings
         .lock()
-        .map(|g| g.default_target_mode.clone())
-        .unwrap_or_else(|_| "inbox".to_string());
+        .map(|g| {
+            (
+                g.default_target_mode.clone(),
+                ShelfPresentationMode::from_str_lossy(&g.presentation_mode)
+                    .as_str()
+                    .to_string(),
+            )
+        })
+        .unwrap_or_else(|_| {
+            (
+                "inbox".to_string(),
+                ShelfPresentationMode::AlwaysShowRecent.as_str().to_string(),
+            )
+        });
     let edge = current_shelf_dock_edge(&state);
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "expanded": expanded,
         "pinned": if expanded { state.shelf_pinned.load(Ordering::SeqCst) } else { false },
         "defaultTargetMode": default_target,
         "minimalMode": state.shelf_minimal_mode.load(Ordering::SeqCst),
         "dockEdge": edge.as_str(),
-    })
+        "presentationMode": presentation_mode,
+    });
+    if let (Some(t), Some(obj)) = (trigger, payload.as_object_mut()) {
+        obj.insert(
+            "trigger".to_string(),
+            serde_json::Value::String(t.as_str().to_string()),
+        );
+    }
+    payload
 }
 
 pub fn emit_shelf_state_all(app: &AppHandle, expanded: bool) {
-    let payload = shelf_state_payload(app, expanded);
+    emit_shelf_state_all_with_trigger(app, expanded, None);
+}
+
+pub fn emit_shelf_state_all_with_trigger(
+    app: &AppHandle,
+    expanded: bool,
+    trigger: Option<ShelfExpandTrigger>,
+) {
+    let payload = shelf_state_payload(app, expanded, trigger);
     // `app.emit` broadcasts to every open webview ("main" and "shelf") once — no duplicate delivery!
     let _ = app.emit("shelf:state", payload);
 }
@@ -1124,7 +1186,7 @@ fn spawn_delayed_shelf_drop_target_refreshes(app: &AppHandle, raw: isize) {
     });
 }
 
-fn spawn_cold_start_shelf_reemit(app: &AppHandle, my_gen: u64) {
+fn spawn_cold_start_shelf_reemit(app: &AppHandle, my_gen: u64, trigger: ShelfExpandTrigger) {
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(90)).await;
@@ -1132,7 +1194,7 @@ fn spawn_cold_start_shelf_reemit(app: &AppHandle, my_gen: u64) {
         if st.shelf_anim_gen.load(Ordering::SeqCst) == my_gen
             && st.shelf_expanded.load(Ordering::SeqCst)
         {
-            emit_shelf_state_all(&handle, true);
+            emit_shelf_state_all_with_trigger(&handle, true, Some(trigger));
         }
     });
 }
@@ -1141,10 +1203,26 @@ fn spawn_cold_start_shelf_reemit(app: &AppHandle, my_gen: u64) {
 /// top-edge drag/hover monitor). If `"shelf"` has not been created yet, hands off creation to an
 /// async Tokio task so the main event loop never deadlocks on `WebviewWindowBuilder::build()`.
 pub fn show_shelf_window(app: &AppHandle, pinned: bool) -> Result<(), String> {
+    show_shelf_window_with_trigger(
+        app,
+        pinned,
+        if pinned {
+            ShelfExpandTrigger::Manual
+        } else {
+            ShelfExpandTrigger::Hover
+        },
+    )
+}
+
+pub fn show_shelf_window_with_trigger(
+    app: &AppHandle,
+    pinned: bool,
+    trigger: ShelfExpandTrigger,
+) -> Result<(), String> {
     if app.get_webview_window("shelf").is_none() {
         let handle = app.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = show_shelf_window_async(&handle, pinned).await;
+            let _ = show_shelf_window_async_with_trigger(&handle, pinned, trigger).await;
         });
         return Ok(());
     }
@@ -1164,13 +1242,19 @@ pub fn show_shelf_window(app: &AppHandle, pinned: bool) -> Result<(), String> {
         if let Ok(hwnd) = win.hwnd() {
             let raw = hwnd.0 as isize;
             let edge = current_shelf_dock_edge(&state);
+            let show_recent = should_show_recent_strip_on_expand(
+                current_shelf_presentation_mode(&state),
+                trigger,
+            );
             state.shelf_hwnd.store(raw, Ordering::SeqCst);
             let _ = app.run_on_main_thread(move || {
                 if let Ok(placement) = reposition_shelf_to_cursor_monitor_for_edge(raw, edge) {
-                    set_shelf_hit_rect(
-                        raw,
-                        Some(default_compact_capsule_rect_for_edge(placement, edge)),
-                    );
+                    let initial_rect = if show_recent {
+                        default_compact_capsule_rect_for_edge(placement, edge)
+                    } else {
+                        default_drop_only_capsule_rect_for_edge(placement, edge)
+                    };
+                    set_shelf_hit_rect(raw, Some(initial_rect));
                 }
                 show_shelf_no_activate(raw);
                 let _ = refresh_shelf_drop_targets(raw);
@@ -1183,7 +1267,7 @@ pub fn show_shelf_window(app: &AppHandle, pinned: bool) -> Result<(), String> {
         #[cfg(not(target_os = "windows"))]
         let _ = win.show();
 
-        emit_shelf_state_all(app, true);
+        emit_shelf_state_all_with_trigger(app, true, Some(trigger));
     }
     Ok(())
 }
@@ -1192,6 +1276,7 @@ async fn show_shelf_window_inner_async(
     app: &AppHandle,
     pinned: bool,
     freshly_created: bool,
+    trigger: ShelfExpandTrigger,
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
     let my_gen = state.shelf_anim_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1209,16 +1294,22 @@ async fn show_shelf_window_inner_async(
             let raw_opt = win.hwnd().ok().map(|h| h.0 as isize);
             if let Some(raw) = raw_opt {
                 let edge = current_shelf_dock_edge(&state);
+                let show_recent = should_show_recent_strip_on_expand(
+                    current_shelf_presentation_mode(&state),
+                    trigger,
+                );
                 state.shelf_hwnd.store(raw, Ordering::SeqCst);
                 let (tx, rx) = tokio::sync::oneshot::channel::<()>();
                 let _ = app.run_on_main_thread(move || {
                     if let Ok(placement) = reposition_shelf_to_cursor_monitor_for_edge(raw, edge) {
-                        // Seed the settled compact capsule hit-rect synchronously BEFORE showing so
+                        // Seed the settled capsule hit-rect synchronously BEFORE showing so
                         // OS file drags immediately hit the drop well on frame 0 (never HTTRANSPARENT).
-                        set_shelf_hit_rect(
-                            raw,
-                            Some(default_compact_capsule_rect_for_edge(placement, edge)),
-                        );
+                        let initial_rect = if show_recent {
+                            default_compact_capsule_rect_for_edge(placement, edge)
+                        } else {
+                            default_drop_only_capsule_rect_for_edge(placement, edge)
+                        };
+                        set_shelf_hit_rect(raw, Some(initial_rect));
                     }
                     show_shelf_no_activate(raw);
                     let _ = refresh_shelf_drop_targets(raw);
@@ -1236,17 +1327,34 @@ async fn show_shelf_window_inner_async(
         #[cfg(not(target_os = "windows"))]
         let _ = win.show();
 
-        emit_shelf_state_all(app, true);
+        emit_shelf_state_all_with_trigger(app, true, Some(trigger));
         if freshly_created {
-            spawn_cold_start_shelf_reemit(app, my_gen);
+            spawn_cold_start_shelf_reemit(app, my_gen, trigger);
         }
     }
     Ok(())
 }
 
 pub async fn show_shelf_window_async(app: &AppHandle, pinned: bool) -> Result<(), String> {
+    show_shelf_window_async_with_trigger(
+        app,
+        pinned,
+        if pinned {
+            ShelfExpandTrigger::Manual
+        } else {
+            ShelfExpandTrigger::Hover
+        },
+    )
+    .await
+}
+
+pub async fn show_shelf_window_async_with_trigger(
+    app: &AppHandle,
+    pinned: bool,
+    trigger: ShelfExpandTrigger,
+) -> Result<(), String> {
     let freshly_created = ensure_shelf_window_async(app).await?;
-    show_shelf_window_inner_async(app, pinned, freshly_created).await
+    show_shelf_window_inner_async(app, pinned, freshly_created, trigger).await
 }
 
 pub fn hide_shelf_window_immediate(app: &AppHandle) {
@@ -1359,7 +1467,7 @@ pub async fn toggle_shelf_window_async(app: &AppHandle) -> Result<bool, String> 
         hide_shelf_window(app);
         return Ok(false);
     }
-    show_shelf_window_inner_async(app, true, freshly_created).await?;
+    show_shelf_window_inner_async(app, true, freshly_created, ShelfExpandTrigger::Manual).await?;
     Ok(true)
 }
 
@@ -1922,6 +2030,7 @@ mod tests {
         let decoded: ShelfSettings = serde_json::from_str(legacy_json).expect("decode legacy");
         assert!(!decoded.minimal_mode);
         assert_eq!(decoded.dock_edge, "top");
+        assert_eq!(decoded.presentation_mode, "alwaysShowRecent");
 
         for (edge, expected_enum) in [
             ("top", ShelfDockEdge::Top),
@@ -2037,11 +2146,13 @@ mod tests {
             default_folder_id: Some("10000000-0000-4000-8000-000000000001".to_string()),
             minimal_mode: true,
             dock_edge: "right".to_string(),
+            presentation_mode: "dropOnlyOnDrag".to_string(),
         };
         shelf.save(tmp.path());
         let loaded_shelf = ShelfSettings::load(tmp.path());
         assert!(loaded_shelf.minimal_mode);
         assert_eq!(loaded_shelf.dock_edge, "right");
+        assert_eq!(loaded_shelf.presentation_mode, "dropOnlyOnDrag");
         assert_eq!(
             loaded_shelf.default_folder_id.as_deref(),
             Some("10000000-0000-4000-8000-000000000001")

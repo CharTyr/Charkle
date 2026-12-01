@@ -22,6 +22,7 @@ import {
   isLightHex,
   ModalShell,
   Popconfirm,
+  Tooltip,
   useDelayedFlag,
 } from '../../design-system';
 import { useCoordinatorStore, useLibraryStore, useMoodboardStore } from '../../stores';
@@ -467,61 +468,67 @@ export const MoodboardsHome: React.FC = () => {
                       </div>
 
                       <div className="flex items-center gap-0.5 shrink-0">
-                        <button
-                          type="button"
-                          title="重命名情绪板"
-                          aria-label={`重命名情绪板 ${board.title}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openRenameModal(board);
-                          }}
-                          className="charkle-pressable h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-tertiary)] hover:bg-[var(--win-subtle-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                        <Tooltip content="重命名情绪板" side="top">
+                          <button
+                            type="button"
+                            aria-label={`重命名情绪板 ${board.title}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openRenameModal(board);
+                            }}
+                            className="charkle-pressable h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-tertiary)] hover:bg-[var(--win-subtle-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                          >
+                            <Edit16Regular className="w-3.5 h-3.5" />
+                          </button>
+                        </Tooltip>
+                        <Tooltip content={isActiveTarget ? '当前活跃情绪板' : '设为活跃板'} side="top">
+                          <button
+                            type="button"
+                            aria-label={`设 ${board.title} 为活跃情绪板`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setActiveMoodboardId(board.id);
+                              pushToast({
+                                message: `已将「${board.title}」设为活跃情绪板`,
+                                tone: 'info',
+                                durationMs: 2200,
+                              });
+                            }}
+                            className={[
+                              'charkle-pressable h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] cursor-pointer',
+                              isActiveTarget
+                                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                                : 'text-[var(--text-tertiary)] hover:bg-[var(--win-subtle-hover)] hover:text-[var(--text-primary)]',
+                            ].join(' ')}
+                          >
+                            {isActiveTarget ? (
+                              <Star16Filled className="w-3.5 h-3.5" />
+                            ) : (
+                              <Star16Regular className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </Tooltip>
+                        <Tooltip
+                          content={board.pinnedOffline ? '已始终保留在本地' : '始终保留在本地'}
+                          side="top"
                         >
-                          <Edit16Regular className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          title={isActiveTarget ? '当前活跃情绪板' : '设为活跃板'}
-                          aria-label={`设 ${board.title} 为活跃情绪板`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setActiveMoodboardId(board.id);
-                            pushToast({
-                              message: `已将「${board.title}」设为活跃情绪板`,
-                              tone: 'info',
-                              durationMs: 2200,
-                            });
-                          }}
-                          className={[
-                            'charkle-pressable h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] cursor-pointer',
-                            isActiveTarget
-                              ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                              : 'text-[var(--text-tertiary)] hover:bg-[var(--win-subtle-hover)] hover:text-[var(--text-primary)]',
-                          ].join(' ')}
-                        >
-                          {isActiveTarget ? (
-                            <Star16Filled className="w-3.5 h-3.5" />
-                          ) : (
-                            <Star16Regular className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          aria-label="切换始终保留本地"
-                          title={board.pinnedOffline ? '已始终保留在本地' : '始终保留在本地'}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void setBoardPinnedOffline(board.id, !board.pinnedOffline);
-                          }}
-                          className={[
-                            'charkle-pressable h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] cursor-pointer',
-                            board.pinnedOffline
-                              ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                              : 'text-[var(--text-tertiary)] hover:bg-[var(--win-subtle-hover)] hover:text-[var(--text-primary)]',
-                          ].join(' ')}
-                        >
-                          <ArrowCircleDown16Regular className="w-3.5 h-3.5" />
-                        </button>
+                          <button
+                            type="button"
+                            aria-label="切换始终保留本地"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void setBoardPinnedOffline(board.id, !board.pinnedOffline);
+                            }}
+                            className={[
+                              'charkle-pressable h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] cursor-pointer',
+                              board.pinnedOffline
+                                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                                : 'text-[var(--text-tertiary)] hover:bg-[var(--win-subtle-hover)] hover:text-[var(--text-primary)]',
+                            ].join(' ')}
+                          >
+                            <ArrowCircleDown16Regular className="w-3.5 h-3.5" />
+                          </button>
+                        </Tooltip>
                         <button
                           type="button"
                           aria-label={`删除情绪板 ${board.title}`}

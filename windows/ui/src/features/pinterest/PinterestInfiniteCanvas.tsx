@@ -7,6 +7,7 @@ import {
   VideoClip16Filled,
 } from '@fluentui/react-icons';
 import { isTauriRuntime } from '../../api/transport';
+import { Tooltip } from '../../design-system';
 import { usePinterestStore } from '../../stores/pinterestStore';
 import { resolveSocialMediaUrl, type PinterestPin } from '../../types/domain';
 import {
@@ -485,13 +486,15 @@ export const PinterestInfiniteCanvas: React.FC<PinterestInfiniteCanvasProps> = (
                     </span>
                   )}
                   {isImported && !isCollected && (
-                    <span
-                      title="已在 Charkle 素材库中"
-                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-600/90 text-white text-[10px] font-medium shadow-sm"
-                    >
-                      <CheckmarkCircle16Filled className="w-3 h-3" />
-                      <span>已入库</span>
-                    </span>
+                    <Tooltip content="已在 Charkle 素材库中" side="top">
+                      <span
+                        aria-label="已在 Charkle 素材库中"
+                        className="pointer-events-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-600/90 text-white text-[10px] font-medium shadow-sm"
+                      >
+                        <CheckmarkCircle16Filled className="w-3 h-3" />
+                        <span>已入库</span>
+                      </span>
+                    </Tooltip>
                   )}
                 </div>
               )}

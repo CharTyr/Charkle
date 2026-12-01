@@ -54,7 +54,8 @@ export type GalleryLayoutMode =
   | 'verticalMasonry'
   | 'horizontalJustified'
   | 'galleryFilmstrip'
-  | 'ringGallery';
+  | 'ringGallery'
+  | 'compactList';
 
 export type KnownSocialPlatform =
   | 'x'
@@ -2315,6 +2316,47 @@ export interface RebuildIndexResultDto {
 
 export type ShelfDockEdge = 'top' | 'left' | 'right';
 
+export type ShelfPresentationMode =
+  | 'alwaysShowRecent'
+  | 'dropOnlyOnDrag'
+  | 'alwaysDropOnlyUntilExpanded';
+
+export type ShelfExpandTrigger = 'drag' | 'hover' | 'manual' | 'statusBanner';
+
+export function normalizeShelfPresentationMode(
+  raw?: string | null,
+): ShelfPresentationMode {
+  if (raw === 'dropOnlyOnDrag' || raw === 'alwaysDropOnlyUntilExpanded') {
+    return raw;
+  }
+  return 'alwaysShowRecent';
+}
+
+export function shouldShowRecentStripOnExpand(
+  mode: ShelfPresentationMode,
+  trigger: ShelfExpandTrigger,
+): boolean {
+  switch (mode) {
+    case 'alwaysShowRecent':
+      return true;
+    case 'dropOnlyOnDrag':
+      return trigger === 'hover' || trigger === 'manual';
+    case 'alwaysDropOnlyUntilExpanded':
+      return false;
+  }
+}
+
+export function shelfPresentationModeSubtitle(mode: ShelfPresentationMode): string {
+  switch (mode) {
+    case 'alwaysShowRecent':
+      return '展开时始终显示收集区与最近素材';
+    case 'dropOnlyOnDrag':
+      return '拖放靠近边缘时仅展精简收集窗，悬停或快捷键打开时显示最近素材';
+    case 'alwaysDropOnlyUntilExpanded':
+      return '始终先展开精简收集窗，点击「展开最近素材」后再展开列表';
+  }
+}
+
 export interface ShelfSettings {
   enabled: boolean;
   hoverTriggerEnabled: boolean;
@@ -2322,6 +2364,7 @@ export interface ShelfSettings {
   defaultFolderId?: string | null;
   minimalMode?: boolean;
   dockEdge?: ShelfDockEdge;
+  presentationMode?: ShelfPresentationMode;
 }
 
 export interface ExtensionBridgeStateDto {
