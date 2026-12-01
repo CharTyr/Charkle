@@ -970,6 +970,8 @@ struct MasonryGalleryView: View {
     @State private var singleMoveAsset: AssetRecord?
     @State private var isBatchBoardSheetPresented = false
     @State private var confirmPermanentDelete = false
+    /// Set while a batch trash / restore / delete is in flight so repeated taps cannot submit it twice.
+    @State private var isBatchWriteInFlight = false
     @State private var singleDeleteAssetID: UUID?
     @State private var shareAssetURL: URL?
     @State private var mergeStackSourceAssets: [AssetRecord]? = nil
@@ -1806,8 +1808,11 @@ struct MasonryGalleryView: View {
             titleVisibility: .visible
         ) {
             Button("永久删除", role: .destructive) {
+                guard !isBatchWriteInFlight else { return }
+                isBatchWriteInFlight = true
                 let ids = Array(store.selectedAssetIDs)
                 Task {
+                    defer { isBatchWriteInFlight = false }
                     if await store.permanentlyDelete(ids: ids) {
                         store.isMultiSelectMode = false
                         store.selectedAssetIDs.removeAll()
@@ -2679,8 +2684,11 @@ struct MasonryGalleryView: View {
 
                 if store.scope == .trash {
                     Button {
+                        guard !isBatchWriteInFlight else { return }
+                        isBatchWriteInFlight = true
                         let ids = Array(store.selectedAssetIDs)
                         Task {
+                            defer { isBatchWriteInFlight = false }
                             let outcome = await store.patchAssets(
                                 AssetBatchPatch(assetIDs: ids, isTrashed: false),
                                 successMessage: { "已恢复 \($0.matchedRequestedCount) 项素材" }
@@ -2700,8 +2708,11 @@ struct MasonryGalleryView: View {
                     }
                 } else {
                     Button(role: .destructive) {
+                        guard !isBatchWriteInFlight else { return }
+                        isBatchWriteInFlight = true
                         let ids = Array(store.selectedAssetIDs)
                         Task {
+                            defer { isBatchWriteInFlight = false }
                             let outcome = await store.patchAssets(
                                 AssetBatchPatch(assetIDs: ids, isTrashed: true),
                                 successMessage: { "已将 \($0.matchedRequestedCount) 项移入回收站" },
@@ -2730,7 +2741,7 @@ struct MasonryGalleryView: View {
                 Image(systemName: "ellipsis.circle")
                     .font(.system(size: 16, weight: .medium))
             }
-            .disabled(store.selectedAssetIDs.isEmpty)
+            .disabled(store.selectedAssetIDs.isEmpty || isBatchWriteInFlight)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

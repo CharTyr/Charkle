@@ -131,6 +131,14 @@ struct MobileLibraryOutcomesFilterSortTests {
         #expect(versions.contains("if created { onDone() }"))
         #expect(versions.contains("if saved && editingVersionID == id {"))
         #expect(moodboard.contains("guard await flushPendingSaveAsync() else {"))
+
+        // One write at a time: repeated taps cannot submit the same action twice.
+        #expect(detail.contains("guard !isSavingNotes else { return }"))
+        #expect(detail.contains(".disabled(isSavingNotes)"))
+        #expect(inbox.contains("guard !isFilingAsset else { return }"))
+        #expect(inbox.contains(".disabled(isFilingAsset)"))
+        #expect(gallery.contains("guard !isBatchWriteInFlight else { return }"))
+        #expect(gallery.contains(".disabled(store.selectedAssetIDs.isEmpty || isBatchWriteInFlight)"))
     }
 
     @Test("Folding reuses Core rules and the inbox grid follows the filters")
@@ -161,6 +169,10 @@ struct MobileLibraryOutcomesFilterSortTests {
         #expect(order.contains("func restoreCustomSortState(order: [UUID], sortBy: CharkleCore.SortOrder) async"))
         #expect(order.contains("func removeFromCustomOrder(_ ids: Set<UUID>)"))
         #expect(order.contains("func replaceInCustomOrder(_ oldID: UUID, with newID: UUID)"))
+        // A stack's new representative inherits the old one's slot (delete, trash, other devices).
+        #expect(order.contains("func handOffCustomOrderSlots(from previous: [AssetRecord], to current: [AssetRecord])"))
+        #expect(store.contains("handOffCustomOrderSlots(from: allActiveRepresentatives, to: globalFolded)"))
+        #expect(store.contains("await reloadAll()\n        removeFromCustomOrder(Set(existingIDs))"))
         #expect(order.contains("showToast(\"已切换为自定义排序\", tone: .info, actionTitle: \"撤销\")"))
         for source in [gallery, filterBar] {
             #expect(!source.contains("store.criteria.sortBy = "))

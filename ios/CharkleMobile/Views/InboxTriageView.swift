@@ -21,6 +21,8 @@ struct InboxTriageView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var mode: Mode = .triage
     @State private var currentIndex: Int = 0
+    /// Set while a filing write is in flight so repeated taps or swipes cannot file the same asset twice.
+    @State private var isFilingAsset = false
     @State private var previewImage: UIImage?
     @State private var suggestion: FolderSuggestion?
     @State private var stackCandidate: VersionStackCandidate?
@@ -333,6 +335,7 @@ struct InboxTriageView: View {
                         )
                     }
                     .buttonStyle(MobileTactileButtonStyle())
+                    .disabled(isFilingAsset)
                 }
 
                 // 1-tap root folders + hierarchical picker for nested subfolders
@@ -392,6 +395,7 @@ struct InboxTriageView: View {
                                     )
                                 }
                                 .buttonStyle(MobileTactileButtonStyle())
+                                .disabled(isFilingAsset)
                             }
                         }
                     }
@@ -467,8 +471,11 @@ struct InboxTriageView: View {
     }
 
     private func fileAsset(_ asset: AssetRecord, to folderID: UUID, folderName: String) {
+        guard !isFilingAsset else { return }
+        isFilingAsset = true
         let targetID = asset.id
         Task {
+            defer { isFilingAsset = false }
             let outcome = await store.patchAssets(
                 AssetBatchPatch(assetIDs: [targetID], folderAssignment: .folder(folderID)),
                 successToast: "已归档到「\(folderName)」",

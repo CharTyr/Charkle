@@ -4400,6 +4400,7 @@ private struct DetailInspectorPanel: View {
     @State private var loadedAssetID: UUID? = nil
     @State private var loadedTitleBaseline: String = ""
     @State private var loadedNotesBaseline: String = ""
+    @State private var isSavingNotes = false
     @State private var newTagText: String = ""
     @State private var isTagAutocompleteFocused: Bool = false
     @State private var isInspectorFolderPickerPresented: Bool = false
@@ -5314,10 +5315,13 @@ private struct DetailInspectorPanel: View {
                 )
 
             if notesDraft != asset.notes {
-                Button("保存备注") {
+                Button(isSavingNotes ? "保存中…" : "保存备注") {
+                    guard !isSavingNotes else { return }
+                    isSavingNotes = true
                     let targetID = asset.id
                     let draft = notesDraft
                     Task {
+                        defer { isSavingNotes = false }
                         // Move the baseline only after the save, so a failure keeps「保存备注」available.
                         let outcome = await store.patchAssets(
                             AssetBatchPatch(assetIDs: [targetID], notes: draft),
@@ -5329,6 +5333,7 @@ private struct DetailInspectorPanel: View {
                     }
                 }
                 .buttonStyle(MobileButtonStyle(.accent, size: .xs))
+                .disabled(isSavingNotes)
             }
 
             if let ocr = asset.ocrText, !ocr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

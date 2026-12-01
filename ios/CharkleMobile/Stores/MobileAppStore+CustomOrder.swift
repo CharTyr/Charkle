@@ -101,13 +101,44 @@ extension MobileAppStore {
         persistCustomAssetOrder(customAssetOrder)
     }
 
-    /// A new stack primary takes over its stack's slot, so the card does not jump to the top.
+    /// A new stack primary takes over its stack's slot, so the card does not move. When the old primary had no
+    /// saved slot (it sat with the unranked items on top), a stale slot of the new primary is dropped so the
+    /// card stays on top instead of jumping to wherever that version was ranked before it joined the stack.
     func replaceInCustomOrder(_ oldID: UUID, with newID: UUID) {
-        guard let index = customAssetOrder.firstIndex(of: oldID) else { return }
+        guard oldID != newID, customAssetOrder.contains(oldID) || customAssetOrder.contains(newID) else { return }
         customAssetOrder.removeAll { $0 == newID }
-        let target = customAssetOrder.firstIndex(of: oldID) ?? index
-        customAssetOrder[target] = newID
+        if let target = customAssetOrder.firstIndex(of: oldID) {
+            customAssetOrder[target] = newID
+        }
         persistCustomAssetOrder(customAssetOrder)
+    }
+
+    /// When a stack's representative changes outside `setPrimaryVersion` (its primary was deleted or trashed,
+    /// or another device changed it), the new representative inherits the old one's slot instead of being
+    /// treated as a new item on top. The old ID stays in place so a restore from the trash returns there too.
+    func handOffCustomOrderSlots(from previous: [AssetRecord], to current: [AssetRecord]) {
+        guard !customAssetOrder.isEmpty, !previous.isEmpty else { return }
+        var previousByGroup: [UUID: UUID] = [:]
+        for asset in previous {
+            if let groupID = asset.richMetadata?.versionStack?.groupID {
+                previousByGroup[groupID] = asset.id
+            }
+        }
+        guard !previousByGroup.isEmpty else { return }
+        var order = customAssetOrder
+        var changed = false
+        for asset in current {
+            guard let groupID = asset.richMetadata?.versionStack?.groupID,
+                  let oldID = previousByGroup[groupID],
+                  oldID != asset.id,
+                  !order.contains(asset.id),
+                  let slot = order.firstIndex(of: oldID) else { continue }
+            order.insert(asset.id, at: slot)
+            changed = true
+        }
+        guard changed else { return }
+        customAssetOrder = order
+        persistCustomAssetOrder(order)
     }
 
     func persistCustomAssetOrder(_ order: [UUID]) {

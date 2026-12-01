@@ -1356,6 +1356,7 @@ final class MobileAppStore {
         let allActive = await fetchedAllForStacks
         let (globalFolded, globalGroups) = Self.foldVersionStacks(allActive)
         stackMembersByGroupID = globalGroups
+        handOffCustomOrderSlots(from: allActiveRepresentatives, to: globalFolded)
         allActiveRepresentatives = globalFolded
         let rawInbox = await fetchedInboxItems
         applyUnfoldedInboxAssets(rawInbox)
@@ -2498,8 +2499,9 @@ final class MobileAppStore {
         if let sel = selectedAssetID, uniqueIDs.contains(sel) {
             selectedAssetID = nil
         }
-        removeFromCustomOrder(Set(existingIDs))
+        // Reload first so a deleted stack primary hands its slot to the surviving version, then drop the dead IDs.
         await reloadAll()
+        removeFromCustomOrder(Set(existingIDs))
         MobileHaptics.warning()
         showToast("已永久删除 \(existingIDs.count) 项素材", tone: .info)
         if hasConnectedCloudBackend {
