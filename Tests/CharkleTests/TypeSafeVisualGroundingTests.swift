@@ -944,3 +944,77 @@ struct TypeSafeVisualGroundingTests {
         #expect(suggestions[inboxAsset.id]?.folderID == folder.id)
     }
 }
+
+@Suite("iOS AI 闭集打标: settings, gating, progress and cancel")
+struct MobileJevClosedSetTaggingSourceTests {
+    private static let repoRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+
+    private func readSource(_ relativePath: String) throws -> String {
+        try String(contentsOf: Self.repoRoot.appending(path: relativePath), encoding: .utf8)
+    }
+
+    @Test("Settings keep the key in the Keychain, validate HTTPS and clamp thresholds")
+    func settingsContract() throws {
+        let view = try readSource("ios/CharkleMobile/Views/MobileAITaggingSettingsView.swift")
+        let settings = try readSource("ios/CharkleMobile/Views/MobileSettingsView.swift")
+        let tagging = try readSource("ios/CharkleMobile/Stores/MobileAppStore+AITagging.swift")
+        let project = try readSource("ios/CharkleMobile.xcodeproj/project.pbxproj")
+
+        #expect(settings.contains("case aiTagging"))
+        #expect(settings.contains("MobileAITaggingSettingsView(store: store)"))
+        #expect(view.contains("SecureField("))
+        #expect(view.contains("let key: String? = trimmedKey.isEmpty ? nil : trimmedKey"))
+        #expect(view.contains("if scheme == \"https\" { return true }"))
+        #expect(view.contains("range: 0.70...0.95"))
+        #expect(view.contains("if draft.suggestedTagThreshold > next {"))
+        #expect(view.contains("Slider(value: value, in: range, step: 0.02)"))
+        #expect(view.contains("confirmationDialog(\"清除本机保存的 TypeSafe 密钥？\""))
+        #expect(tagging.contains("func saveTypeSafeConfig(_ config: TypeSafeExperimentalConfig, apiKey: String?) async -> Bool"))
+        #expect(tagging.contains("func clearTypeSafeKey() async"))
+        #expect(project.contains("/* MobileAITaggingSettingsView.swift in Sources */"))
+        #expect(project.contains("/* MobileAppStore+AITagging.swift in Sources */"))
+    }
+
+    @Test("Retagging is gated, bounded, cancellable and reports a real outcome")
+    func retagContract() throws {
+        let tagging = try readSource("ios/CharkleMobile/Stores/MobileAppStore+AITagging.swift")
+        let store = try readSource("ios/CharkleMobile/Stores/MobileAppStore.swift")
+        #expect(tagging.contains("enum MobileRetagOutcome"))
+        #expect(tagging.contains("case needsSeedTags"))
+        #expect(tagging.contains("isCloudAIProviderEnabled || useJev"))
+        #expect(tagging.contains("min(useJev ? 4 : 2, total)"))
+        #expect(tagging.contains("beginBackgroundTask(withName: \"charkle.retag\")"))
+        #expect(tagging.contains("func cancelRetagging()"))
+        #expect(tagging.contains("requestedSettingsRoute = .aiTagging"))
+        #expect(tagging.contains("enrichAssetsWithCloudAI(ids: [assetID])"))
+        #expect(!tagging.contains("try? await engine.enrichAssetsWithCloudAI"))
+        #expect(tagging.contains("typeSafeConfig.enabled && typeSafeConfig.enableClosedSetTagging && hasStoredTypeSafeKey"))
+        // Only the explicit, confirmed clear passes an empty key; saving with an empty field keeps it.
+        #expect(tagging.contains("try await engine.saveTypeSafeConfig(typeSafeConfig, apiKey: \"\")"))
+        #expect(!store.contains("func retagAssets("))
+        #expect(store.contains("var requestedSettingsRoute: MobileSettingsRoute?"))
+    }
+
+    @Test("Inspector, multi-select and the shell expose tagging with progress and 停止")
+    func entryPointsContract() throws {
+        let detail = try readSource("ios/CharkleMobile/Views/AssetDetailView.swift")
+        let gallery = try readSource("ios/CharkleMobile/Views/MasonryGalleryView.swift")
+        let shell = try readSource("ios/CharkleMobile/Views/RootShellView.swift")
+
+        #expect(detail.contains("Label(\"AI 闭集打标\", systemImage: \"sparkles\")"))
+        #expect(detail.contains("store.cancelRetagging()"))
+        #expect(detail.contains("\\(store.enrichEngineLabel) \\(store.enrichCompletedCount)/\\(store.enrichTotalCount)"))
+
+        #expect(gallery.contains("private func startBatchAITagging()"))
+        #expect(gallery.contains("Label(\"AI 打标\", systemImage: \"sparkles\")"))
+        #expect(gallery.contains("Label(\"AI 闭集打标（\\(store.selectedAssetIDs.count) 项）\", systemImage: \"sparkles\")"))
+
+        #expect(shell.contains("private var retagProgressCapsule: some View"))
+        #expect(shell.contains(".onChange(of: store.requestedSettingsRoute)"))
+        #expect(shell.contains("private func openSettings(at route: MobileSettingsRoute)"))
+        #expect(shell.contains("store.cancelRetagging()"))
+    }
+}

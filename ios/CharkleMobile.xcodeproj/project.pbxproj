@@ -53,6 +53,8 @@
 		A100002E0000000000000001 /* MobileVideoDownloadSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100002E0000000000000001 /* MobileVideoDownloadSheet.swift */; };
 		A100002F0000000000000001 /* MobileAppStore+CustomOrder.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100002F0000000000000001 /* MobileAppStore+CustomOrder.swift */; };
 		A10000300000000000000001 /* MobileGalleryReorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000300000000000000001 /* MobileGalleryReorder.swift */; };
+		A10000310000000000000001 /* MobileAppStore+AITagging.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000310000000000000001 /* MobileAppStore+AITagging.swift */; };
+		A10000320000000000000001 /* MobileAITaggingSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000320000000000000001 /* MobileAITaggingSettingsView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -129,6 +131,8 @@
 		B100002E0000000000000001 /* MobileVideoDownloadSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileVideoDownloadSheet.swift; sourceTree = "<group>"; };
 		B100002F0000000000000001 /* MobileAppStore+CustomOrder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileAppStore+CustomOrder.swift"; sourceTree = "<group>"; };
 		B10000300000000000000001 /* MobileGalleryReorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileGalleryReorder.swift; sourceTree = "<group>"; };
+		B10000310000000000000001 /* MobileAppStore+AITagging.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileAppStore+AITagging.swift"; sourceTree = "<group>"; };
+		B10000320000000000000001 /* MobileAITaggingSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileAITaggingSettingsView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -198,6 +202,7 @@
 		G10000040000000000000001 /* Stores */ = {
 			isa = PBXGroup;
 			children = (
+				B10000310000000000000001 /* MobileAppStore+AITagging.swift */,
 				B100002F0000000000000001 /* MobileAppStore+CustomOrder.swift */,
 				B100002B0000000000000001 /* MobileAppStore+VideoStudio.swift */,
 				B10000290000000000000001 /* MobileAppStore+InspectorLayout.swift */,
@@ -212,6 +217,7 @@
 		G10000050000000000000001 /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				B10000320000000000000001 /* MobileAITaggingSettingsView.swift */,
 				B10000300000000000000001 /* MobileGalleryReorder.swift */,
 				B100002E0000000000000001 /* MobileVideoDownloadSheet.swift */,
 				B100002D0000000000000001 /* MobileVideoClipStudioView.swift */,
@@ -376,6 +382,8 @@
 				A10000050000000000000001 /* MobileEmptyStateView.swift in Sources */,
 				A10000060000000000000001 /* MobileThumbnailCache.swift in Sources */,
 				A10000070000000000000001 /* MobileAppStore.swift in Sources */,
+				A10000320000000000000001 /* MobileAITaggingSettingsView.swift in Sources */,
+				A10000310000000000000001 /* MobileAppStore+AITagging.swift in Sources */,
 				A10000300000000000000001 /* MobileGalleryReorder.swift in Sources */,
 				A100002F0000000000000001 /* MobileAppStore+CustomOrder.swift in Sources */,
 				A100002E0000000000000001 /* MobileVideoDownloadSheet.swift in Sources */,

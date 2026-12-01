@@ -5,6 +5,7 @@ enum MobileSettingsRoute: Hashable, Sendable {
     case sync
     case quickLookFormatRules
     case downloadedVideos
+    case aiTagging
 }
 
 extension QuickLookPreviewMode {
@@ -170,7 +171,33 @@ struct MobileSettingsView: View {
                 Text("管理 iCloud Drive、Google Drive、WebDAV 与本地目录的多后端并行同步与授权凭据。")
             }
 
-            // 2. Appearance, Accent Source & Gallery Layout Preferences
+            // 2. AI Tagging (TypeSafe closed-set)
+            Section {
+                NavigationLink(value: MobileSettingsRoute.aiTagging) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(activeAccent)
+                            .frame(width: 32, height: 32)
+                            .background(activeAccent.opacity(colorScheme == .dark ? 0.22 : 0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("AI 与自动打标")
+                                .font(.system(size: 15.5, weight: .semibold))
+                            Text(store.aiTaggingSettingsSummary)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(
+                                    store.typeSafeConfig.enabled && !store.hasStoredTypeSafeKey
+                                        ? MobileTheme.warning(for: colorScheme)
+                                        : MobileTheme.secondaryInk(for: colorScheme)
+                                )
+                                .lineLimit(2)
+                        }
+                    }
+                    .padding(.vertical, 3)
+                }
+            }
+
+            // 3. Appearance, Accent Source & Gallery Layout Preferences
             Section {
                 Picker(
                     "强调色",
@@ -412,6 +439,8 @@ struct MobileSettingsView: View {
                 MobileQuickLookFormatRulesView(store: store)
             case .downloadedVideos:
                 MobileDownloadedVideosView(store: store)
+            case .aiTagging:
+                MobileAITaggingSettingsView(store: store)
             }
         }
         .toolbar {

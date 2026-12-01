@@ -49,12 +49,12 @@ iOS/iPadOS 提供 TypeSafe 闭集自动打标（Jev）的配置入口，以及�
 
 ## Acceptance Criteria
 
-- [ ] 源码断言：
-  - [ ] 设置路由 `aiTagging` 与 `MobileAITaggingSettingsView` 存在。
-  - [ ] `retagAssets` 的门控包含 `enableClosedSetTagging`，存在 `cancelRetagging`，不再 `try? await engine.enrichAssetsWithCloudAI`。
-  - [ ] 多选浮栏有批量入口；有全局进度胶囊。
-- [ ] 保存时，空密钥传 `nil`（保留）；只有点击清除才传 `""`（有断言或单测）。
-- [ ] macOS 严格构建与全量测试通过；iOS 模拟器构建成功；新文件已登记到 pbxproj，并通过 iOS 设计规范扫描。
+- [x] 源码断言：
+  - [x] 设置路由 `aiTagging` 与 `MobileAITaggingSettingsView` 存在。
+  - [x] `retagAssets` 的门控包含 `enableClosedSetTagging`，存在 `cancelRetagging`，不再 `try? await engine.enrichAssetsWithCloudAI`。
+  - [x] 多选浮栏有批量入口；有全局进度胶囊。
+- [x] 保存时，空密钥传 `nil`（保留）；只有点击清除才传 `""`（有断言或单测）。
+- [x] macOS 严格构建与全量测试通过；iOS 模拟器构建成功；新文件已登记到 pbxproj，并通过 iOS 设计规范扫描。
 
 ## Out of Scope
 

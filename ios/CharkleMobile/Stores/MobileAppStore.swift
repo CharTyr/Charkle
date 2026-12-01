@@ -215,6 +215,24 @@ final class MobileAppStore {
     /// Video platform sign-in state (cookies live only in this device's Keychain).
     var videoAuthStatuses: [VideoPlatformAccountStatus] = []
     var isUpdatingVideoAuth: Bool = false
+
+    // MARK: - AI Tagging (TypeSafe Jev Closed-Set)
+    var typeSafeConfig: TypeSafeExperimentalConfig = TypeSafeExperimentalConfig()
+    var hasStoredTypeSafeKey: Bool = false
+    var typeSafeModels: [TypeSafeModelInfo] = []
+    var isTestingTypeSafe: Bool = false
+    /// Whether a cloud vision provider is configured (the other path that can tag).
+    var isCloudAIProviderEnabled: Bool = false
+    var enrichingAssetIDs: Set<UUID> = []
+    var enrichCompletedCount: Int = 0
+    var enrichTotalCount: Int = 0
+    var enrichEngineLabel: String = ""
+    /// Set to ask the shell to open Settings at a route (e.g. a「去设置」toast action).
+    var requestedSettingsRoute: MobileSettingsRoute?
+    @ObservationIgnored
+    var retagTask: Task<MobileRetagOutcome, Never>?
+    @ObservationIgnored
+    var activeRetagBatchID: UUID?
     static let quickLookPreferencesDefaultsKey = "com.charkle.mobile.quickLookPreviewPreferences"
 
     // MARK: - Capture & UI Feedback
@@ -2873,23 +2891,6 @@ final class MobileAppStore {
         return true
     }
 
-    func retagAssets(_ ids: [UUID]) async {
-        guard !ids.isEmpty else { return }
-        showToast("正在重新提取视觉特征与标签…", tone: .info)
-        do {
-            _ = try await engine.analyzeAssetsLocally(ids: ids)
-            let ai = await engine.aiConfig()
-            if ai.provider != .disabled {
-                _ = try? await engine.enrichAssetsWithCloudAI(ids: ids)
-            }
-            await reloadAll()
-            MobileHaptics.success()
-            showToast("已完成 \(ids.count) 项素材重新打标", tone: .success)
-        } catch {
-            showToast("重新打标失败：\(error.localizedDescription)", tone: .error)
-        }
-    }
-
     struct RevealResult {
         let asset: AssetRecord
         let scope: MobileScope
@@ -3345,6 +3346,7 @@ final class MobileAppStore {
         hasWebDAVPassword = await engine.hasWebDAVPassword()
         await refreshVideoCacheState()
         await refreshVideoAuthStatuses()
+        await loadTypeSafeState()
     }
 
     func refreshSyncStatus() async {

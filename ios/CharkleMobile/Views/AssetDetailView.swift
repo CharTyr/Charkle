@@ -5240,6 +5240,10 @@ private struct DetailInspectorPanel: View {
                 }
             }
 
+            if !asset.isTrashed {
+                inspectorAITaggingControl
+            }
+
             MobileTagAutocompleteField(
                 placeholder: "添加标签…",
                 text: $newTagText,
@@ -5255,6 +5259,36 @@ private struct DetailInspectorPanel: View {
                     }
                 }
             )
+        }
+    }
+
+    /// AI 闭集打标 for this asset; while a batch runs it shows the engine, progress and「停止」.
+    @ViewBuilder
+    private var inspectorAITaggingControl: some View {
+        if store.isEnrichingTags {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("\(store.enrichEngineLabel) \(store.enrichCompletedCount)/\(store.enrichTotalCount)")
+                    .font(MobileTheme.text(.caption, weight: .medium).monospacedDigit())
+                    .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button("停止") {
+                    MobileHaptics.light()
+                    store.cancelRetagging()
+                }
+                .font(MobileTheme.text(.caption, weight: .semibold))
+                .foregroundStyle(MobileTheme.destructive(for: colorScheme))
+            }
+        } else {
+            Button {
+                MobileHaptics.light()
+                let id = asset.id
+                Task { await store.retagAssets([id]) }
+            } label: {
+                Label("AI 闭集打标", systemImage: "sparkles")
+            }
+            .buttonStyle(MobileButtonStyle(.standard, size: .xs, fullWidth: true))
         }
     }
 

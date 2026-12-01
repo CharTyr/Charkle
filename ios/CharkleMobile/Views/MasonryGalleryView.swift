@@ -1838,6 +1838,16 @@ struct MasonryGalleryView: View {
         }
     }
 
+    /// Starts batch tagging and leaves multi-select; the shell's progress capsule shows progress and「停止」.
+    private func startBatchAITagging() {
+        let ids = displayedAssets.filter { store.selectedAssetIDs.contains($0.id) }.map(\.id)
+        guard !ids.isEmpty else { return }
+        MobileHaptics.light()
+        store.isMultiSelectMode = false
+        store.selectedAssetIDs.removeAll()
+        Task { await store.retagAssets(ids) }
+    }
+
     /// The lifted card that follows the finger (slightly enlarged, with a soft shadow).
     @ViewBuilder
     private func reorderProxyCard(session: GalleryReorderSession, cornerRadius: CGFloat) -> some View {
@@ -2592,6 +2602,16 @@ struct MasonryGalleryView: View {
                 .disabled(store.isExtractingSocialMedia)
             }
 
+            if !isCompact && store.scope != .trash {
+                Button {
+                    startBatchAITagging()
+                } label: {
+                    Label("AI 打标", systemImage: "sparkles")
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+                .disabled(store.selectedAssetIDs.isEmpty || store.isEnrichingTags)
+            }
+
             Button {
                 isBatchBoardSheetPresented = true
             } label: {
@@ -2609,6 +2629,16 @@ struct MasonryGalleryView: View {
             .disabled(store.selectedAssetIDs.isEmpty)
 
             Menu {
+                if isCompact && store.scope != .trash {
+                    Button {
+                        startBatchAITagging()
+                    } label: {
+                        Label("AI 闭集打标（\(store.selectedAssetIDs.count) 项）", systemImage: "sparkles")
+                    }
+                    .disabled(store.selectedAssetIDs.isEmpty || store.isEnrichingTags)
+                    Divider()
+                }
+
                 if store.selectedAssetIDs.count >= 2 {
                     Button {
                         let picked = displayedAssets.filter { store.selectedAssetIDs.contains($0.id) }
