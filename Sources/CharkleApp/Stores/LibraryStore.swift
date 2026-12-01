@@ -243,6 +243,7 @@ public final class LibraryStore {
             hasBootstrapped = true
             Task { [weak self] in
                 guard let self else { return }
+                _ = await self.engine.migrateOriginalsToReadableLayoutIfNeeded()
                 let upgradedXHS = await self.engine.upgradeLegacyXiaohongshuCoversIfNeeded()
                 let upgradedDocs = await self.engine.upgradeLegacyOfficeDocumentThumbnailsIfNeeded()
                 let upgradedIDs = upgradedXHS + upgradedDocs

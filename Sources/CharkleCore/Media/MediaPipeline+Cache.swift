@@ -58,7 +58,7 @@ extension MediaPipeline {
     ) async throws -> CacheStats {
         try await database.removeDeletedMedia(using: self)
         // Enumerate Originals/ outside SQLite write lock so filesystem I/O never holds BEGIN IMMEDIATE.
-        let files = originalEntries()
+        let files = try await originalEntries(in: database)
         let totalSize = files.reduce(Int64(0)) { $0 + $1.bytes }
 
         let plan = try await database.transaction { store -> EvictionPlan in
@@ -136,7 +136,7 @@ extension MediaPipeline {
                 do {
                     // A lease can begin while the database builds the eviction plan.
                     let removed = try playbackLeases.evictIfUnleased(entry.id) {
-                        try FileManager.default.removeItem(at: entry.url)
+                        try removeOriginalEntry(at: entry.url)
                         return true
                     }
                     if removed { removedCloudIDs.append(entry.id) }
@@ -149,20 +149,22 @@ extension MediaPipeline {
 
             let finalizedCloudIDs = removedCloudIDs
             if !finalizedCloudIDs.isEmpty {
-                invalidateOriginalIndex()
                 try await database.transaction { store in
-                    for id in finalizedCloudIDs {
+                    var uncachedIDs: [UUID] = []
+                    for id in Set(finalizedCloudIDs) {
                         if var asset = try store.asset(id: id) {
+                            guard cachedOriginal(for: asset) == nil else { continue }
                             asset.isLocalOriginalCached = false
                             try store.put(asset)
                         }
+                        uncachedIDs.append(id)
                     }
-                    try store.removeOriginalCacheEntries(finalizedCloudIDs)
+                    try store.removeOriginalCacheEntries(uncachedIDs)
                 }
             }
         }
 
-        let liveFiles = plan.candidatesToRemove.isEmpty ? files : originalEntries()
+        let liveFiles = plan.candidatesToRemove.isEmpty ? files : try await originalEntries(in: database)
         let liveTotalBytes = liveFiles.reduce(Int64(0)) { $0 + $1.bytes }
         let livePinnedBytes = liveFiles
             .filter { plan.pinnedIDs.contains($0.id) }

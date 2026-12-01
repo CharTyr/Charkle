@@ -30,6 +30,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     private var cachedClosedSetFunnel: (funnel: ClosedSetTagFunnel, builtAt: ContinuousClock.Instant)?
     private var seeding = false
     private var isMigrating = false
+    private var isMigratingReadableOriginals = false
     private var isUpgradingXHSCovers = false
     var isUpgradingOfficeThumbnails = false
     var attemptedOfficeThumbnailUpgradeIDs: Set<UUID> = []
@@ -703,6 +704,37 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         return merged
     }
 
+    public func migrateOriginalsToReadableLayoutIfNeeded() async -> Int {
+        guard !isMigratingReadableOriginals else { return 0 }
+        isMigratingReadableOriginals = true
+        defer { isMigratingReadableOriginals = false }
+
+        let key = "migration.readableOriginalsV1"
+        var moved = 0
+        do {
+            if try await database.state(key, as: Bool.self) == true { return 0 }
+            let assets = try await database.fetchAssets(matching: FilterCriteria(includeTrashed: true))
+            let result = await Self.migrateOriginalsOffActor(media: media, assets: assets.map { ($0.id, $0.fileName) })
+            moved = result.moved
+            if result.failed == 0, !Task.isCancelled {
+                try await database.setState(key, true)
+            } else if result.failed > 0 {
+                engineLogger.error("Readable originals migration failed for \(result.failed, privacy: .public) entries")
+            }
+        } catch {
+            engineLogger.error("Readable originals migration could not access its database state: \(error.localizedDescription, privacy: .private)")
+        }
+        return moved
+    }
+
+    @concurrent
+    private static func migrateOriginalsOffActor(
+        media: MediaPipeline,
+        assets: [(id: UUID, fileName: String)]
+    ) async -> (moved: Int, failed: Int) {
+        media.migrateLegacyOriginals(assets)
+    }
+
     /// Automatically migrates previously imported Xiaohongshu social-bookmark assets whose covers
     /// were rendered with legacy dimensions (`800x920`, `800x620`, or footer-less `900x1200`) to the
     /// native Xiaohongshu feed card (`900x1440`: vertical 3:4 `900x1200` cover + bold title/author footer).
@@ -783,15 +815,12 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             }
 
             // 2. Fallback to cached local video/image original if present.
-            if embeddedPoster == nil {
-                let originalFile = media.originalPath(for: asset)
-                if FileManager.default.fileExists(atPath: originalFile.path) {
-                    let ext = originalFile.pathExtension.lowercased()
-                    if ["mp4", "mov", "m4v", "webm"].contains(ext) {
-                        embeddedPoster = await MediaPipeline.videoPosterFrame(originalFile)
-                    } else if ["jpg", "jpeg", "png", "webp", "heic"].contains(ext) {
-                        embeddedPoster = MediaPipeline.raster(originalFile)?.poster
-                    }
+            if embeddedPoster == nil, let originalFile = media.cachedOriginal(for: asset) {
+                let ext = originalFile.pathExtension.lowercased()
+                if ["mp4", "mov", "m4v", "webm"].contains(ext) {
+                    embeddedPoster = await MediaPipeline.videoPosterFrame(originalFile)
+                } else if ["jpg", "jpeg", "png", "webp", "heic"].contains(ext) {
+                    embeddedPoster = MediaPipeline.raster(originalFile)?.poster
                 }
             }
 
@@ -5026,11 +5055,10 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         guard let asset = try await database.asset(id: assetID) else {
             throw DriveTransportError.fileNotFound(assetID.uuidString)
         }
-        let originalURL = media.originalPath(for: asset)
         let candidateURLs: [URL] = [
             media.thumbnailURL(for: assetID, tier: targetLongSide > 520 ? .preview1400 : .grid520),
             media.thumbnailURL(for: assetID, tier: .grid520),
-            FileManager.default.fileExists(atPath: originalURL.path) ? originalURL : nil
+            media.cachedOriginal(for: asset)
         ].compactMap { $0 }
 
         if let payload = await Self.loadVisualGroundingPayloadOffActor(

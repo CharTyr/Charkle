@@ -96,11 +96,10 @@ public nonisolated struct CharkleAgentTools: Sendable {
 
     /// Loads a compact upright JPEG strictly compliant with TypeSafe's `280...1568` pixel bounds.
     func preparedTypeSafeJPEG(for asset: AssetRecord, targetLongSide: Int = 448) -> Data? {
-        let originalURL = media.originalPath(for: asset)
         let candidateURLs: [URL] = [
             media.thumbnailURL(for: asset.id, tier: targetLongSide > 520 ? .preview1400 : .grid520),
             media.thumbnailURL(for: asset.id, tier: .grid520),
-            FileManager.default.fileExists(atPath: originalURL.path) ? originalURL : nil
+            media.cachedOriginal(for: asset)
         ].compactMap { $0 }
 
         for url in candidateURLs {

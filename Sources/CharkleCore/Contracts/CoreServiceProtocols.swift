@@ -100,6 +100,7 @@ public protocol CharkleEngineProtocol: Sendable {
         option: VideoQualityOption?,
         storagePolicy: VideoBookmarkStoragePolicy
     ) async throws -> AssetRecord
+    func migrateOriginalsToReadableLayoutIfNeeded() async -> Int
     func upgradeLegacyXiaohongshuCoversIfNeeded() async -> [UUID]
     func upgradeLegacyOfficeDocumentThumbnailsIfNeeded() async -> [UUID]
 
@@ -432,6 +433,7 @@ public extension CharkleEngineProtocol {
         throw LibraryDatabaseError("当前存储模式不支持下载并原位绑定视频。")
     }
 
+    func migrateOriginalsToReadableLayoutIfNeeded() async -> Int { 0 }
     func upgradeLegacyXiaohongshuCoversIfNeeded() async -> [UUID] { [] }
     func upgradeLegacyOfficeDocumentThumbnailsIfNeeded() async -> [UUID] { [] }
 

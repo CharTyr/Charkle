@@ -468,6 +468,8 @@ public actor PlaceholderCharkleEngine: CharkleEngineProtocol {
     public func listGoogleDriveSharedFolders() async throws -> [RemoteDriveFile] { [] }
     public func syncNow() async throws -> SyncReport { SyncReport() }
 
+    public func migrateOriginalsToReadableLayoutIfNeeded() async -> Int { 0 }
+
     public func seedSampleLibraryIfEmpty() async throws -> Bool { false }
 
     public func manageVersionStack(_ mutation: VersionStackMutation) async throws -> [AssetRecord] {

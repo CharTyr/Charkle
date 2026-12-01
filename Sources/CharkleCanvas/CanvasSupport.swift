@@ -167,11 +167,16 @@ public enum CharkleDragIdentifiers {
     }
 
     /// Extracts an asset UUID candidate when a file URL points inside Charkle's own cache directories
-    /// (`Originals/<UUID>.<ext>`, `Thumbnails/<UUID>.jpg`, `Previews/<UUID>.jpg`).
+    /// (`Originals/<UUID>/<name>`, `Originals/<UUID>.<ext>`, `Thumbnails/<UUID>.jpg`, `Previews/<UUID>.jpg`).
     public static func decodeInternalCacheAssetID(from fileURL: URL) -> UUID? {
         guard fileURL.isFileURL else { return nil }
         let standardized = fileURL.standardizedFileURL
-        let parentName = standardized.deletingLastPathComponent().lastPathComponent
+        let parent = standardized.deletingLastPathComponent()
+        let parentName = parent.lastPathComponent
+        if parent.deletingLastPathComponent().lastPathComponent == "Originals",
+           let id = UUID(uuidString: parentName) {
+            return id
+        }
         guard parentName == "Originals" || parentName == "Thumbnails" || parentName == "Previews" else {
             return nil
         }

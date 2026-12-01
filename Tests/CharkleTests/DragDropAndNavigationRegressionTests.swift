@@ -119,6 +119,20 @@ struct DragDropAndNavigationRegressionTests {
         #expect(resolvedCached.externalFileURLs.isEmpty)
     }
 
+    @Test("Readable originals resolve to their owning asset ID")
+    @MainActor
+    func decodesReadableOriginalDragPath() {
+        let parent = FileManager.default.temporaryDirectory
+        let originals = parent.appending(path: "Originals", directoryHint: .isDirectory)
+        let id = UUID()
+        let file = originals.appending(path: id.uuidString, directoryHint: .isDirectory)
+            .appending(path: "Design Draft.pdf")
+        let unrelated = parent.appending(path: id.uuidString, directoryHint: .isDirectory)
+            .appending(path: "Design Draft.pdf")
+        #expect(CharkleDragIdentifiers.decodeInternalCacheAssetID(from: file) == id)
+        #expect(CharkleDragIdentifiers.decodeInternalCacheAssetID(from: unrelated) == nil)
+    }
+
     @Test("Live SwiftUI .onDrop(of: [.plainText, .fileURL, .url, .image]) recovers internal drag via synchronous drag pasteboard resolution")
     @MainActor
     func liveSwiftUIDropWithImageTypeRecoversInternalAssetID() throws {
