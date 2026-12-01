@@ -626,6 +626,25 @@ public nonisolated struct VideoAuthVaultStore: Sendable {
         return VideoAuthCookieCodec.buildHTTPCookieHeader(cookies: session.cookies, host: host)
     }
 
+    func cookieHeader(for platform: VideoAuthPlatform, requestURL: URL) -> String? {
+        Self.cookieHeader(for: platform, requestURL: requestURL) {
+            loadSession(for: platform)?.cookies ?? []
+        }
+    }
+
+    static func cookieHeader(
+        for platform: VideoAuthPlatform, requestURL: URL, loadCookies: () -> [VideoCookieEntry]
+    ) -> String? {
+        guard requestURL.scheme?.lowercased() == "https", let host = requestURL.host(),
+              platform.cookieDomains.contains(where: { VideoAuthCookieCodec.cookieDomainMatchesHost($0, host: host) }) else {
+            return nil
+        }
+        return VideoAuthCookieCodec.buildHTTPCookieHeader(
+            cookies: VideoAuthCookieCodec.filterCookies(loadCookies(), for: platform),
+            host: host, requestPath: requestURL.path(percentEncoded: true)
+        )
+    }
+
     public func makeEphemeralCookieFile(for platform: VideoAuthPlatform, in stagingDir: URL) throws -> EphemeralCookieFile? {
         guard let session = loadSession(for: platform),
               VideoAuthCookieCodec.hasAuthenticatedCookies(for: platform, cookies: session.cookies) else {

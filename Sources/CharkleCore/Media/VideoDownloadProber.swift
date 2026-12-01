@@ -1,3 +1,4 @@
+import AVFoundation
 import CryptoKit
 import Foundation
 
@@ -26,6 +27,7 @@ public nonisolated struct VideoQualityOption: Codable, Hashable, Identifiable, S
     public var isAudioVideoMuxed: Bool
     public var directVideoURL: String?
     public var directAudioURL: String?
+    var directVideoUserAgent: String?
 
     public init(
         id: String,
@@ -483,7 +485,8 @@ public nonisolated enum VideoDownloadProber {
 
     static func buildYouTubeInnerTubeQualityOptions(
         playerResponse: [String: Any],
-        nativeOnly: Bool
+        nativeOnly: Bool,
+        userAgent: String? = nil
     ) -> [VideoQualityOption] {
         guard let streaming = playerResponse["streamingData"] as? [String: Any] else { return [] }
         let progressive = streaming["formats"] as? [[String: Any]] ?? []
@@ -556,7 +559,7 @@ public nonisolated enum VideoDownloadProber {
             let label = youtubeQualityLabel(bucket)
             let detail = [codecLabel, fps.map { "\($0)fps" }, directURL != nil ? "直连 MP4" : (muxed ? "音视频合并" : "自适应高清")].compactMap { $0 }.joined(separator: " / ")
 
-            let opt = VideoQualityOption(
+            var opt = VideoQualityOption(
                 id: muxed ? "yt-it-prog-\(bucket)p" : "yt-it-\(bucket)p",
                 label: label,
                 detail: detail,
@@ -573,6 +576,7 @@ public nonisolated enum VideoDownloadProber {
                 isAudioVideoMuxed: muxed,
                 directVideoURL: directURL
             )
+            if nativeOnly { opt.directVideoUserAgent = userAgent }
             if bestByBucket[bucket] == nil || score > bestByBucket[bucket]!.score {
                 bestByBucket[bucket] = (opt, score)
             }
@@ -711,8 +715,9 @@ public nonisolated enum VideoDownloadProber {
         asset: AssetRecord, watchURL: String
     ) async -> (bvid: String, cid: Int64)? {
         let post = asset.richMetadata?.socialPost
+        // The metadata resolver records the canonical video URL for the part that supplied the CID.
         return await VideoPlatformResolver.resolveBilibiliProgressiveIDs(
-            bvid: post?.videoID, cid: post?.videoCID, watchURL: watchURL
+            bvid: post?.videoID, cid: post?.videoCID, storedWatchURL: post?.videoURL, watchURL: watchURL
         )
     }
 
@@ -726,7 +731,8 @@ public nonisolated enum VideoDownloadProber {
 
     private static func probeNativeWebVideo(
         asset: AssetRecord, platform: VideoAuthPlatform?, watchURL: String, title: String,
-        duration: Double?, accountStatus: VideoPlatformAccountStatus?, toolchain: VideoDownloadToolchainStatus
+        duration: Double?, accountStatus: VideoPlatformAccountStatus?, toolchain: VideoDownloadToolchainStatus,
+        authStore: VideoAuthVaultStore
     ) async -> VideoDownloadProbeResult {
         let metadata = asset.richMetadata
         var urls = (metadata?.webPage?.attachments ?? []).filter { $0.kind == .video }.map(\.url)
@@ -742,65 +748,92 @@ public nonisolated enum VideoDownloadProber {
         urls.append(watchURL)
 
         let referer = platform == .douyin ? DouyinURLParser.referer : watchURL
-        var options: [VideoQualityOption] = []
-        for raw in urls {
-            if Task.isCancelled { break }
-            guard let url = URL(string: raw), VideoNetworkSafety.isAllowedPublicURL(url),
-                  !raw.lowercased().contains(".m3u8") else { continue }
-            if platform == .douyin, raw.lowercased().contains("playwm") || DouyinURLParser.isStreamURLExpired(url) {
-                continue
-            }
-            let ext = url.pathExtension.lowercased()
-            if nativeVideoContainers.contains(ext) {
-                options = [nativeWebOption(url: url, container: ext, estimatedBytes: nil)]
-                break
-            }
-            // Douyin CDN URLs are often extensionless. Require a video MIME type before offering one.
-            if platform == .douyin, ext.isEmpty, DouyinURLParser.parse(url) == nil,
-               let option = await probeNativeWebContentType(url: url, referer: referer) {
-                options = [option]
-                break
-            }
+        let option = await probeNativeWebCandidates(urls, platform: platform, referer: referer) { platform, url in
+            authStore.cookieHeader(for: platform, requestURL: url)
         }
-
         return VideoDownloadProbeResult(
             platform: platform, platformLabel: platform == .douyin ? "抖音" : (asset.sourceDomain ?? "网页视频"),
             watchURL: watchURL, title: title, durationSeconds: duration, accountStatus: accountStatus,
-            toolchain: toolchain, options: options, recommendedOptionID: options.first?.id,
-            note: options.isEmpty ? "该视频暂未提供可直接下载的 MP4、MOV 或 M4V，可在 Mac 下载后同步到此设备。" : nil
-        )
-    }
-
-    private static func nativeWebOption(url: URL, container: String, estimatedBytes: Int64?) -> VideoQualityOption {
-        VideoQualityOption(
-            id: "web-direct", label: "原画质", detail: "\(container.uppercased()) 直链", height: 0,
-            container: container, estimatedBytes: estimatedBytes, directVideoURL: url.absoluteString
-        )
-    }
-
-    private static func probeNativeWebContentType(url: URL, referer: String) async -> VideoQualityOption? {
-        guard VideoNetworkSafety.validatePublicURL(url) else { return nil }
-        var request = URLRequest(url: url)
-        request.httpMethod = "HEAD"
-        request.setValue(browserUA, forHTTPHeaderField: "User-Agent")
-        request.setValue(referer, forHTTPHeaderField: "Referer")
-        guard let (_, response) = try? await probeSession.data(for: request),
-              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              let resolvedURL = response.url,
-              !resolvedURL.absoluteString.lowercased().contains(".m3u8") else { return nil }
-        let container: String? = switch response.mimeType?.lowercased() {
-        case "video/mp4", "application/mp4": "mp4"
-        case "video/quicktime": "mov"
-        case "video/x-m4v": "m4v"
-        default: nil
-        }
-        guard let container else { return nil }
-        return nativeWebOption(
-            url: resolvedURL, container: container,
-            estimatedBytes: response.expectedContentLength > 0 ? response.expectedContentLength : nil
+            toolchain: toolchain, options: option.map { [$0] } ?? [], recommendedOptionID: option?.id,
+            note: option == nil ? "该视频暂未提供可直接下载的 MP4、MOV 或 M4V，可在 Mac 下载后同步到此设备。" : nil
         )
     }
     #endif
+
+    private static let nativeProbeByteCount = 64
+
+    static func probeNativeWebCandidates(
+        _ candidates: [String], platform: VideoAuthPlatform?, referer: String,
+        cookieHeader: (VideoAuthPlatform, URL) -> String? = { _, _ in nil },
+        validateURL: (URL) -> Bool = VideoNetworkSafety.validatePublicURL,
+        fetchPrefix: (URLRequest) async throws -> (Data, HTTPURLResponse?) = fetchNativeWebPrefix
+    ) async -> VideoQualityOption? {
+        var seen = Set<URL>()
+        for raw in candidates {
+            if Task.isCancelled { return nil }
+            guard let url = URL(string: raw), isNativeWebCandidate(url, platform: platform),
+                  seen.insert(url).inserted, validateURL(url) else { continue }
+
+            var request = nativeVideoRequest(url: url, platform: platform, referer: referer, cookieHeader: cookieHeader)
+            request.timeoutInterval = 8
+            request.setValue("bytes=0-\(nativeProbeByteCount - 1)", forHTTPHeaderField: "Range")
+            guard let (prefix, http) = try? await fetchPrefix(request),
+                  !Task.isCancelled, let http, let resolvedURL = http.url,
+                  VideoNetworkSafety.isAllowedPublicURL(resolvedURL),
+                  isNativeWebCandidate(resolvedURL, platform: platform),
+                  isNativeVideoMIME(http),
+                  prefix.count >= 16,
+                  prefix.prefix(4).reduce(0, { ($0 << 8) | Int($1) }) >= 16,
+                  let container = DouyinURLParser.sniffMediaExtension(from: prefix),
+                  nativeVideoContainers.contains(container) else { continue }
+
+            let estimatedBytes: Int64?
+            let probeLength = Int64(nativeProbeByteCount)
+            switch http.statusCode {
+            case 200:
+                estimatedBytes = nativeExpectedContentLength(http)
+                guard estimatedBytes.map({ min($0, probeLength) == Int64(prefix.count) }) != false else { continue }
+            case 206:
+                guard let range = http.value(forHTTPHeaderField: "Content-Range")?.lowercased(),
+                      let match = range.wholeMatch(of: /bytes 0-([0-9]+)\/([0-9]+|\*)/),
+                      let end = Int64(match.1), Int64(prefix.count) == min(end, probeLength - 1) + 1 else { continue }
+                estimatedBytes = Int64(match.2)
+                guard estimatedBytes.map({ $0 > end }) != false else { continue }
+            default:
+                continue
+            }
+            let ext = container == "mp4" && resolvedURL.pathExtension.lowercased() == "m4v" ? "m4v" : container
+            return VideoQualityOption(
+                id: "web-direct", label: "原画质", detail: "\(ext.uppercased()) 直链", height: 0,
+                container: ext, estimatedBytes: estimatedBytes, directVideoURL: url.absoluteString
+            )
+        }
+        return nil
+    }
+
+    private static func isNativeWebCandidate(_ url: URL, platform: VideoAuthPlatform?) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        let lower = url.absoluteString.lowercased()
+        guard !lower.contains(".m3u8"), ext.isEmpty || nativeVideoContainers.contains(ext) else { return false }
+        if platform == .douyin {
+            return !lower.contains("playwm") && !DouyinURLParser.isStreamURLExpired(url) && DouyinURLParser.parse(url) == nil
+        }
+        return true
+    }
+
+    private static func fetchNativeWebPrefix(_ request: URLRequest) async throws -> (Data, HTTPURLResponse?) {
+        let (bytes, response) = try await probeSession.bytes(for: request)
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse, [200, 206].contains(http.statusCode),
+              isNativeVideoMIME(http) else { return (Data(), nil) }
+        var prefix = Data()
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            prefix.append(byte)
+            if prefix.count == nativeProbeByteCount { break }
+        }
+        return (prefix, http)
+    }
 
     public static func probeDownloadOptions(
         for asset: AssetRecord,
@@ -874,7 +907,7 @@ public nonisolated enum VideoDownloadProber {
             #else
             return await probeNativeWebVideo(
                 asset: asset, platform: .douyin, watchURL: watchURLStr, title: title,
-                duration: duration, accountStatus: accountStatus, toolchain: toolchain
+                duration: duration, accountStatus: accountStatus, toolchain: toolchain, authStore: authStore
             )
             #endif
         case nil:
@@ -904,7 +937,7 @@ public nonisolated enum VideoDownloadProber {
             #else
             return await probeNativeWebVideo(
                 asset: asset, platform: nil, watchURL: watchURLStr, title: title,
-                duration: duration, accountStatus: nil, toolchain: toolchain
+                duration: duration, accountStatus: nil, toolchain: toolchain, authStore: authStore
             )
             #endif
         }
@@ -1066,12 +1099,13 @@ public nonisolated enum VideoDownloadProber {
 
         if options.isEmpty,
            let parsedURL = URL(string: watchURLStr),
-           case .youtube(let videoID, _) = VideoPlatformURLParser.parse(parsedURL),
-           let innerTube = await VideoPlatformResolver.fetchYouTubeInnerTubePlayerPayload(videoID: videoID) {
+           case .youtube(let videoID, _) = VideoPlatformURLParser.parse(parsedURL) {
             #if os(macOS)
-            options = buildYouTubeInnerTubeQualityOptions(playerResponse: innerTube)
+            if let innerTube = await VideoPlatformResolver.fetchYouTubeInnerTubePlayerPayload(videoID: videoID) {
+                options = buildYouTubeInnerTubeQualityOptions(playerResponse: innerTube)
+            }
             #else
-            options = buildYouTubeInnerTubeQualityOptions(playerResponse: innerTube, nativeOnly: true)
+            options = await VideoPlatformResolver.fetchNativeYouTubeQualityOptions(videoID: videoID)
             #endif
         }
 
@@ -1295,29 +1329,124 @@ public nonisolated enum VideoDownloadProber {
         let ext = selected.container.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let container = nativeVideoContainers.contains(ext) ? ext : "mp4"
         let outURL = directory.appending(path: "direct-\(UUID().uuidString).\(container)")
-        let cookie = platform.flatMap {
-            $0 == .bilibili ? nil : authStore.cookieHeader(for: $0, host: url.host() ?? "")
+        let request = nativeVideoRequest(
+            url: url, platform: platform, referer: referer, userAgent: selected.directVideoUserAgent
+        ) { platform, url in
+            authStore.cookieHeader(for: platform, requestURL: url)
         }
-        do {
-            try await downloadBinary(from: url, to: outURL, referer: referer, cookie: cookie, nativeOnly: true)
-            return outURL
-        } catch {
-            try? FileManager.default.removeItem(at: outURL)
-            throw error
-        }
+        try await downloadNativeFile(request, to: outURL)
+        return outURL
     }
     #endif
 
-    private static func downloadBinary(
-        from url: URL, to dest: URL, referer: String, cookie: String?, nativeOnly: Bool = false
+    static func nativeVideoRequest(
+        url: URL, platform: VideoAuthPlatform?, referer: String, userAgent: String? = nil,
+        cookieHeader: (VideoAuthPlatform, URL) -> String?
+    ) -> URLRequest {
+        var request = URLRequest(url: url, timeoutInterval: 30)
+        request.httpShouldHandleCookies = false
+        request.setValue(userAgent ?? browserUA, forHTTPHeaderField: "User-Agent")
+        request.setValue(referer, forHTTPHeaderField: "Referer")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if let platform, platform != .bilibili, let url = request.url,
+           let cookie = cookieHeader(platform, url), !cookie.isEmpty {
+            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+        return request
+    }
+
+    static func downloadNativeFile(
+        _ request: URLRequest, to destination: URL,
+        fetch: (URLRequest) async throws -> (URL, URLResponse) = { try await transferSession.download(for: $0) }
     ) async throws {
+        try Task.checkCancellation()
+        guard let url = request.url, VideoNetworkSafety.validatePublicURL(url) else {
+            throw VideoPlatformDownloadError.downloadFailed("已拦截非公网或无效的视频流地址。")
+        }
+
+        let transfer: (URL, URLResponse)
+        do {
+            transfer = try await fetch(request)
+        } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
+            throw VideoPlatformDownloadError.downloadFailed("视频传输失败，请检查网络连接后重试。")
+        }
+        let (temporaryURL, response) = transfer
+        defer { try? FileManager.default.removeItem(at: temporaryURL) }
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse else {
+            throw VideoPlatformDownloadError.downloadFailed("视频服务器返回了无效响应。")
+        }
+        if [403, 410].contains(http.statusCode) {
+            throw VideoPlatformDownloadError.downloadFailed("视频链接可能已过期，请重新探测后重试。")
+        }
+        if http.statusCode == 206 || http.value(forHTTPHeaderField: "Content-Range") != nil {
+            throw VideoPlatformDownloadError.downloadFailed("服务器只返回了部分视频内容，请重新探测后重试。")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw VideoPlatformDownloadError.downloadFailed("视频服务器暂时无法提供下载，请重新探测后重试。")
+        }
+        // Empty or truncated bodies are reported first: a 204 carries no content type at all.
+        // Read the size from the file system: URL resource values are cached per URL and can be stale.
+        let byteCount = (try? FileManager.default.attributesOfItem(atPath: temporaryURL.path)[.size] as? NSNumber)?.intValue
+        let expectedLength = nativeExpectedContentLength(http)
+        guard http.statusCode != 204, http.statusCode != 205, let byteCount, byteCount > 0,
+              expectedLength.map({ $0 == Int64(byteCount) }) != false else {
+            throw VideoPlatformDownloadError.downloadFailed("服务器返回的视频为空或下载不完整，请重新探测后重试。")
+        }
+        guard isNativeVideoMIME(http), http.url?.absoluteString.lowercased().contains(".m3u8") != true else {
+            throw VideoPlatformDownloadError.downloadFailed("远端未返回可直接播放的 MP4、MOV 或 M4V 文件。")
+        }
+
+        // Give AVFoundation the expected container extension while the file is still temporary.
+        let validationURL = temporaryURL.deletingLastPathComponent()
+            .appending(path: UUID().uuidString).appendingPathExtension(destination.pathExtension)
+        defer { try? FileManager.default.removeItem(at: validationURL) }
+        try FileManager.default.moveItem(at: temporaryURL, to: validationURL)
+        let asset = AVURLAsset(url: validationURL)
+        let isPlayable: Bool
+        do {
+            let playable = try await asset.load(.isPlayable)
+            let videoTracks = try await asset.loadTracks(withMediaType: .video)
+            isPlayable = playable && !videoTracks.isEmpty
+        } catch {
+            try Task.checkCancellation()
+            if error is CancellationError { throw CancellationError() }
+            throw VideoPlatformDownloadError.downloadFailed("下载的文件无法播放或没有视频轨道，请重新探测后重试。")
+        }
+        try Task.checkCancellation()
+        guard isPlayable else {
+            throw VideoPlatformDownloadError.downloadFailed("下载的文件无法播放或没有视频轨道，请重新探测后重试。")
+        }
+        try DriveFiles.installDownloadedFile(validationURL, at: destination)
+    }
+
+    private static func nativeExpectedContentLength(_ response: HTTPURLResponse) -> Int64? {
+        if let header = response.value(forHTTPHeaderField: "Content-Length"), let length = Int64(header), length >= 0 {
+            return length
+        }
+        return response.expectedContentLength > 0 ? response.expectedContentLength : nil
+    }
+
+    private static func isNativeVideoMIME(_ response: HTTPURLResponse) -> Bool {
+        // A missing or generic binary MIME type still requires byte-level validation.
+        let progressiveMIMEs: Set<String> = [
+            "video/mp4", "application/mp4", "video/quicktime", "video/x-m4v",
+            "application/octet-stream", "binary/octet-stream"
+        ]
+        return response.mimeType.map { progressiveMIMEs.contains($0.lowercased()) } ?? true
+    }
+
+    #if os(macOS)
+    private static func downloadBinary(from url: URL, to dest: URL, referer: String, cookie: String?) async throws {
         guard VideoNetworkSafety.validatePublicURL(url) else {
             throw VideoPlatformDownloadError.downloadFailed("已拦截非公网或无效的视频流地址。")
         }
         var req = URLRequest(url: url, timeoutInterval: 30)
         req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
         req.setValue(referer, forHTTPHeaderField: "Referer")
-        if nativeOnly { req.httpShouldHandleCookies = false }
         if let cookie, !cookie.isEmpty {
             req.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
@@ -1329,22 +1458,9 @@ public nonisolated enum VideoDownloadProber {
         guard isAllowedVideoStreamContentType(http.value(forHTTPHeaderField: "Content-Type")) else {
             throw VideoPlatformDownloadError.downloadFailed("远端返回了非视频内容（可能是防盗链或错误页），已中止保存。")
         }
-        if nativeOnly {
-            try Task.checkCancellation()
-            let mime = http.mimeType?.lowercased()
-            let progressiveMIMEs: Set<String> = [
-                "video/mp4", "application/mp4", "video/quicktime", "video/x-m4v",
-                "application/octet-stream", "binary/octet-stream"
-            ]
-            guard http.url?.absoluteString.lowercased().contains(".m3u8") != true,
-                  mime.map(progressiveMIMEs.contains) != false else {
-                throw VideoPlatformDownloadError.downloadFailed("远端未返回可直接播放的 MP4、MOV 或 M4V 文件。")
-            }
-        }
         try DriveFiles.installDownloadedFile(tmpURL, at: dest)
     }
 
-    #if os(macOS)
     private static func runFFmpegMux(ffmpegURL: URL, videoPath: URL, audioPath: URL, outputPath: URL) async throws {
         let result = try await runProcess(ffmpegURL, arguments: [
             "-y", "-hide_banner", "-loglevel", "error",
