@@ -973,6 +973,8 @@ struct MasonryGalleryView: View {
     @State private var singleDeleteAssetID: UUID?
     @State private var shareAssetURL: URL?
     @State private var mergeStackSourceAssets: [AssetRecord]? = nil
+    /// Active drag-to-reorder gesture (reorder mode or the iPad pointer handle).
+    @State private var reorderSession: GalleryReorderSession?
 
     // Deterministic Scroll + Coarse Viewport Bucketing + O(1) Layout Snapshot Cache
     @State private var scrollPosition = ScrollPosition(edge: .top)
@@ -1000,6 +1002,89 @@ struct MasonryGalleryView: View {
     private var isActivelySweepingSelection: Bool {
         store.isMultiSelectMode && dragDecision == .sweepSelect
     }
+
+    /// Reordering is offered outside the trash for 2+ items, never together with multi-select.
+    private var canReorderGallery: Bool {
+        store.canReorder(displayedAssets) && !store.isMultiSelectMode
+    }
+
+    private var isReorderModeActive: Bool {
+        store.isReorderMode && canReorderGallery
+    }
+
+    private func enterReorderMode() {
+        guard store.canReorder(displayedAssets) else { return }
+        MobileHaptics.light()
+        store.isMultiSelectMode = false
+        store.selectedAssetIDs.removeAll()
+        store.isReorderMode = true
+    }
+
+    // MARK: Reorder Session
+
+    private func beginReorder(at point: CGPoint, snapshot: VirtualizedMasonrySnapshot?) -> Bool {
+        guard canReorderGallery, reorderSession == nil, let snapshot,
+              let id = snapshot.hitAssetID(at: point, tolerance: 0),
+              let rect = snapshot.rectByID[id] else { return false }
+        MobileHaptics.medium()
+        reorderSession = GalleryReorderSession(
+            draggedID: id,
+            contentPoint: point,
+            grabOffset: CGSize(width: point.x - rect.minX, height: point.y - rect.minY),
+            cardSize: rect.size
+        )
+        return true
+    }
+
+    private func updateReorder(to point: CGPoint, snapshot: VirtualizedMasonrySnapshot?) {
+        guard var session = reorderSession, let snapshot else { return }
+        session.contentPoint = point
+        if let targetID = snapshot.closestAssetID(to: point), targetID != session.draggedID,
+           let rect = snapshot.rectByID[targetID] {
+            let ids = displayedAssets.map(\.id)
+            let sourceIndex = ids.firstIndex(of: session.draggedID) ?? -1
+            let targetIndex = ids.firstIndex(of: targetID) ?? -1
+            // One column stacks cards vertically: judge before / after along Y.
+            let zone = snapshot.colCount == 1
+                ? CustomAssetOrderEngine.resolveReorderZone(
+                    point: CGPoint(x: point.y, y: point.x),
+                    rect: CGRect(x: rect.minY, y: rect.minX, width: rect.height, height: rect.width),
+                    axis: .horizontal,
+                    sourceIndex: sourceIndex,
+                    targetIndex: targetIndex
+                )
+                : CustomAssetOrderEngine.resolveReorderZone(
+                    point: point,
+                    rect: rect,
+                    axis: .masonry,
+                    sourceIndex: sourceIndex,
+                    targetIndex: targetIndex
+                )
+            if session.targetID != targetID || session.zone != zone {
+                MobileHaptics.selection()
+            }
+            session.targetID = targetID
+            session.zone = zone
+        } else {
+            session.targetID = nil
+            session.zone = nil
+        }
+        reorderSession = session
+    }
+
+    private func endReorder(committed: Bool) {
+        guard let session = reorderSession else { return }
+        reorderSession = nil
+        guard committed, let targetID = session.targetID, let zone = session.zone else { return }
+        let outcome = store.reorderCustomAssets(
+            draggedIDs: [session.draggedID],
+            targetAssetID: targetID,
+            zone: zone,
+            visibleAssets: displayedAssets
+        )
+        store.announceReorder(outcome)
+    }
+
 
     private var isInlineSearchActive: Bool {
         !isCompact && (isInlineSearchExpanded || isInlineSearchFocused)
@@ -1269,6 +1354,7 @@ struct MasonryGalleryView: View {
                                                 singleDeleteAssetID = card.id
                                             },
                                             onSelectMultiple: {
+                                                store.isReorderMode = false
                                                 store.isMultiSelectMode = true
                                                 store.selectedAssetIDs.insert(card.id)
                                             },
@@ -1284,17 +1370,57 @@ struct MasonryGalleryView: View {
                                             },
                                             onRequestMergeStack: {
                                                 mergeStackSourceAssets = [card.asset]
+                                            },
+                                            isReorderMode: isReorderModeActive,
+                                            offersPointerReorderHandle: !isCompact && canReorderGallery && !isMorphing,
+                                            onEnterReorderMode: canReorderGallery ? { enterReorderMode() } : nil,
+                                            onHandleDrag: { phase in
+                                                switch phase {
+                                                case .began(let point):
+                                                    _ = beginReorder(at: point, snapshot: snapshot)
+                                                case .changed(let point):
+                                                    updateReorder(to: point, snapshot: snapshot)
+                                                case .ended(let committed):
+                                                    endReorder(committed: committed)
+                                                }
                                             }
                                         )
                                         .frame(width: card.width, height: card.height)
                                         .position(x: card.midX, y: card.midY)
-                                        .opacity(card.opacity)
+                                        .opacity(reorderSession?.draggedID == card.id ? 0.28 : card.opacity)
                                         .zIndex(card.zIndex)
                                     }
+
+                                    // Drag-to-reorder: insertion marker and the lifted card following the finger.
+                                    if let session = reorderSession, let snapshot {
+                                        if let targetID = session.targetID, let zone = session.zone,
+                                           let targetRect = snapshot.rectByID[targetID] {
+                                            GalleryReorderIndicator(
+                                                rect: targetRect,
+                                                zone: zone,
+                                                isSingleColumn: snapshot.colCount == 1,
+                                                spacing: MobileMasonryLayout.adaptiveSpacing(for: snapshot.colCount, isCompact: isCompact),
+                                                color: MobileTheme.accent(for: colorScheme)
+                                            )
+                                            .zIndex(900)
+                                        }
+                                        reorderProxyCard(session: session, cornerRadius: cardCornerRadius)
+                                            .zIndex(1_000)
+                                    }
                                 }
+                                .coordinateSpace(name: "galleryContent")
+                                .background(
+                                    GalleryReorderBridge(
+                                        isEnabled: isTabActive && isReorderModeActive && !isMorphing,
+                                        onBegan: { point in beginReorder(at: point, snapshot: snapshot) },
+                                        onChanged: { point in updateReorder(to: point, snapshot: snapshot) },
+                                        onEnded: { _, committed in endReorder(committed: committed) }
+                                    )
+                                )
                                 .background(
                                     GalleryScrollPinchBridge(
-                                        isEnabled: isTabActive && !displayedAssets.isEmpty && !isActivelySweepingSelection,
+                                        isEnabled: isTabActive && !displayedAssets.isEmpty && !isActivelySweepingSelection
+                                            && reorderSession == nil,
                                         onAttachScrollView: { scrollView in
                                             pinchController.attach(scrollView: scrollView)
                                         },
@@ -1430,7 +1556,7 @@ struct MasonryGalleryView: View {
                             }
                             .charkleScrollEdgeSoft(for: showPhotosFloatingHeader ? [.top, .bottom] : .bottom)
                             .coordinateSpace(name: "galleryViewport")
-                            .scrollDisabled(isActivelySweepingSelection)
+                            .scrollDisabled(isActivelySweepingSelection || reorderSession != nil)
                             .refreshable {
                                 if store.hasConnectedCloudBackend {
                                     await store.syncNow(quiet: false)
@@ -1439,7 +1565,8 @@ struct MasonryGalleryView: View {
                                 }
                             }
                             .dropDestination(for: URL.self) { urls, _ in
-                                guard !urls.isEmpty else { return false }
+                                // Internal reordering never goes through URL drops; reject while one is active.
+                                guard !urls.isEmpty, reorderSession == nil else { return false }
                                 Task { await store.importDroppedURLs(urls) }
                                 return true
                             }
@@ -1458,6 +1585,16 @@ struct MasonryGalleryView: View {
                                     MobileMotion.accessible(MobileMotion.drawerEase, reduced: reduceMotion),
                                     value: effectiveHeaderRetracted
                                 )
+                        }
+
+                        if isReorderModeActive {
+                            GalleryReorderModeBanner {
+                                MobileHaptics.light()
+                                reorderSession = nil
+                                store.isReorderMode = false
+                            }
+                            .padding(.top, showPhotosFloatingHeader && !effectiveHeaderRetracted ? (isCompact ? 78 : 84) : 12)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
                         }
 
                         if let badgeLabel = pinchController.activeBadgeLabel {
@@ -1485,9 +1622,11 @@ struct MasonryGalleryView: View {
                     }
                     .onDisappear {
                         pinchController.cancelIfNeeded()
+                        reorderSession = nil
                     }
                     .onChange(of: isTabActive) { _, active in
                         if !active {
+                            reorderSession = nil
                             if let snapshot {
                                 lastKnownContentHeight = snapshot.contentHeight
                             }
@@ -1498,7 +1637,11 @@ struct MasonryGalleryView: View {
                             prefetchAroundBucket(viewportBucket, snapshot: snapshot)
                         }
                     }
-                    .onChange(of: store.scope) { _, _ in
+                    .onChange(of: store.scope) { _, next in
+                        reorderSession = nil
+                        if next == .trash {
+                            store.isReorderMode = false
+                        }
                         guard assetsOverride == nil else { return }
                         pinchController.cancelIfNeeded()
                         if store.pendingRevealAssetID == nil {
@@ -1517,6 +1660,8 @@ struct MasonryGalleryView: View {
                     }
                     .onChange(of: proxy.size.width) { _, w in
                         lastKnownWidth = w
+                        // Rotation or a split-view resize invalidates the lifted card's geometry.
+                        reorderSession = nil
                     }
                     .onChange(of: store.pendingRevealAssetID) { _, _ in
                         if let snapshot {
@@ -1563,18 +1708,23 @@ struct MasonryGalleryView: View {
                     onPick: { folderID, folderName in
                         let ids = Array(store.selectedAssetIDs)
                         isBatchFolderSheetPresented = false
-                        store.isMultiSelectMode = false
-                        store.selectedAssetIDs.removeAll()
                         Task {
-                            await store.patchAssets(
+                            // Selection is kept on failure so the move can be retried.
+                            let outcome = await store.patchAssets(
                                 AssetBatchPatch(
                                     assetIDs: ids,
                                     folderAssignment: folderID.map { .folder($0) } ?? .inbox
                                 ),
-                                successToast: folderID == nil
-                                    ? "已将 \(ids.count) 项移回收件箱"
-                                    : "已将 \(ids.count) 项归档到「\(folderName)」"
+                                successMessage: { outcome in
+                                    folderID == nil
+                                        ? "已将 \(outcome.matchedRequestedCount) 项移回收件箱"
+                                        : "已将 \(outcome.matchedRequestedCount) 项归档到「\(folderName)」"
+                                }
                             )
+                            if outcome != nil {
+                                store.isMultiSelectMode = false
+                                store.selectedAssetIDs.removeAll()
+                            }
                         }
                     }
                 )
@@ -1613,6 +1763,9 @@ struct MasonryGalleryView: View {
                         isBatchBoardSheetPresented = false
                         store.isMultiSelectMode = false
                         store.selectedAssetIDs.removeAll()
+                    },
+                    onCancel: {
+                        isBatchBoardSheetPresented = false
                     }
                 )
             }
@@ -1654,9 +1807,12 @@ struct MasonryGalleryView: View {
         ) {
             Button("永久删除", role: .destructive) {
                 let ids = Array(store.selectedAssetIDs)
-                store.isMultiSelectMode = false
-                store.selectedAssetIDs.removeAll()
-                Task { await store.permanentlyDelete(ids: ids) }
+                Task {
+                    if await store.permanentlyDelete(ids: ids) {
+                        store.isMultiSelectMode = false
+                        store.selectedAssetIDs.removeAll()
+                    }
+                }
             }
             Button("取消", role: .cancel) {}
         } message: {
@@ -1680,6 +1836,29 @@ struct MasonryGalleryView: View {
         } message: {
             Text("彻底删除后将无法从回收站恢复。")
         }
+    }
+
+    /// The lifted card that follows the finger (slightly enlarged, with a soft shadow).
+    @ViewBuilder
+    private func reorderProxyCard(session: GalleryReorderSession, cornerRadius: CGFloat) -> some View {
+        let image = store.thumbnails.cachedImage(for: session.draggedID, tier: .grid520)
+        ZStack {
+            MobileTheme.surfaceElevated(for: colorScheme)
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            }
+        }
+        .frame(width: session.cardSize.width, height: session.cardSize.height)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .shadow(color: .black.opacity(0.28), radius: 14, y: 6)
+        .scaleEffect(1.04)
+        .position(
+            x: session.contentPoint.x - session.grabOffset.width + session.cardSize.width / 2,
+            y: session.contentPoint.y - session.grabOffset.height + session.cardSize.height / 2
+        )
+        .allowsHitTesting(false)
     }
 
     // MARK: - Exact Reveal-in-Library Scroll Compensation
@@ -2045,12 +2224,24 @@ struct MasonryGalleryView: View {
                                     Picker("排序方式", selection: Binding(
                                         get: { store.criteria.sortBy },
                                         set: { next in
-                                            store.criteria.sortBy = next
-                                            Task { await store.reloadAssets() }
+                                            Task { await store.setSortOrder(next) }
                                         }
                                     )) {
                                         ForEach(SortOrder.allCases, id: \.self) { order in
                                             Text(order.localizedLabel).tag(order)
+                                        }
+                                    }
+
+                                    if store.canReorder(displayedAssets) {
+                                        Button(
+                                            store.isReorderMode ? "结束调整顺序" : "调整顺序",
+                                            systemImage: "arrow.up.arrow.down"
+                                        ) {
+                                            if store.isReorderMode {
+                                                store.isReorderMode = false
+                                            } else {
+                                                enterReorderMode()
+                                            }
                                         }
                                     }
 
@@ -2459,13 +2650,15 @@ struct MasonryGalleryView: View {
                 if store.scope == .trash {
                     Button {
                         let ids = Array(store.selectedAssetIDs)
-                        store.isMultiSelectMode = false
-                        store.selectedAssetIDs.removeAll()
                         Task {
-                            await store.patchAssets(
+                            let outcome = await store.patchAssets(
                                 AssetBatchPatch(assetIDs: ids, isTrashed: false),
-                                successToast: "已恢复 \(ids.count) 项素材"
+                                successMessage: { "已恢复 \($0.matchedRequestedCount) 项素材" }
                             )
+                            if outcome != nil {
+                                store.isMultiSelectMode = false
+                                store.selectedAssetIDs.removeAll()
+                            }
                         }
                     } label: {
                         Label("恢复素材", systemImage: "arrow.uturn.backward")
@@ -2478,22 +2671,26 @@ struct MasonryGalleryView: View {
                 } else {
                     Button(role: .destructive) {
                         let ids = Array(store.selectedAssetIDs)
-                        store.isMultiSelectMode = false
-                        store.selectedAssetIDs.removeAll()
                         Task {
-                            await store.patchAssets(
+                            let outcome = await store.patchAssets(
                                 AssetBatchPatch(assetIDs: ids, isTrashed: true),
-                                successToast: "已将 \(ids.count) 项移入回收站",
+                                successMessage: { "已将 \($0.matchedRequestedCount) 项移入回收站" },
                                 actionTitle: "撤销",
-                                onAction: {
+                                undo: { outcome in
+                                    // Undo only what was actually moved.
+                                    let moved = outcome.matchedRequestedIDs
                                     Task {
                                         await store.patchAssets(
-                                            AssetBatchPatch(assetIDs: ids, isTrashed: false),
-                                            successToast: "已恢复 \(ids.count) 项素材"
+                                            AssetBatchPatch(assetIDs: moved, isTrashed: false),
+                                            successToast: "已恢复 \(moved.count) 项素材"
                                         )
                                     }
                                 }
                             )
+                            if outcome != nil {
+                                store.isMultiSelectMode = false
+                                store.selectedAssetIDs.removeAll()
+                            }
                         }
                     } label: {
                         Label("移入回收站", systemImage: "trash")
@@ -2576,10 +2773,24 @@ struct GalleryCardView: View {
     var onOpenFolderPicker: (() -> Void)? = nil
     var onOpenDiff: ((UUID, UUID) -> Void)? = nil
     var onRequestMergeStack: (() -> Void)? = nil
+    /// Reorder mode: no context menu (a long press lifts the card instead).
+    var isReorderMode: Bool = false
+    /// iPad pointer: hovering shows a drag handle that reorders without entering reorder mode.
+    var offersPointerReorderHandle: Bool = false
+    var onEnterReorderMode: (() -> Void)? = nil
+    var onHandleDrag: ((ReorderHandlePhase) -> Void)? = nil
+
+    enum ReorderHandlePhase {
+        case began(CGPoint)
+        case changed(CGPoint)
+        case ended(committed: Bool)
+    }
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var image: UIImage?
     @State private var isDropTargeted: Bool = false
+    @State private var isPointerHovering = false
+    @State private var isHandleDragging = false
 
     private var stackSiblings: [AssetRecord] {
         store.stackMembers(for: asset)
@@ -2724,12 +2935,20 @@ struct GalleryCardView: View {
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }
         .contextMenu {
-            if !isMorphing {
+            if !isMorphing && !isReorderMode {
                 desktopParityContextMenu
             }
         }
+        .overlay(alignment: .topTrailing) {
+            if (offersPointerReorderHandle && !isMultiSelect && (isPointerHovering || isHandleDragging)) || isReorderMode {
+                reorderHandle
+            }
+        }
+        .onHover { hovering in
+            isPointerHovering = hovering
+        }
         .dropDestination(for: URL.self) { urls, _ in
-            guard !urls.isEmpty else { return false }
+            guard !urls.isEmpty, !isReorderMode else { return false }
             let targetKey = primaryAsset.richMetadata?.versionStack?.groupID ?? primaryAsset.id
             Task {
                 await store.importDroppedURLs(urls, ontoStackTargetID: targetKey, targetFolderID: primaryAsset.folderID)
@@ -2747,6 +2966,38 @@ struct GalleryCardView: View {
                 image = loaded
             }
         }
+    }
+
+    /// Drag handle (reorder mode badge on every card; on iPad it also appears under the pointer).
+    private var reorderHandle: some View {
+        Image(systemName: "line.3.horizontal")
+            .font(.system(size: 13, weight: .bold))
+            .foregroundStyle(.white)
+            .frame(width: 28, height: 28)
+            .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(6)
+            .contentShape(Rectangle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 2, coordinateSpace: .named("galleryContent"))
+                    .onChanged { value in
+                        if !isHandleDragging {
+                            isHandleDragging = true
+                            onHandleDrag?(.began(value.startLocation))
+                        }
+                        onHandleDrag?(.changed(value.location))
+                    }
+                    .onEnded { _ in
+                        isHandleDragging = false
+                        onHandleDrag?(.ended(committed: true))
+                    }
+            )
+            .onDisappear {
+                if isHandleDragging {
+                    isHandleDragging = false
+                    onHandleDrag?(.ended(committed: false))
+                }
+            }
+            .accessibilityLabel("拖动调整顺序")
     }
 
     // MARK: - Unified Desktop-Parity Context Menu (DESIGN.md §7.7)
@@ -3005,6 +3256,11 @@ struct GalleryCardView: View {
                 }
 
                 Divider()
+                if let onEnterReorderMode {
+                    Button(action: onEnterReorderMode) {
+                        Label("调整顺序", systemImage: "arrow.up.arrow.down")
+                    }
+                }
                 Button(action: onSelectMultiple) {
                     Label("多选批处理", systemImage: "checkmark.circle")
                 }
@@ -3085,6 +3341,8 @@ private struct BatchBoardPickerSheet: View {
     @Bindable var store: MobileAppStore
     let assetIDs: [UUID]
     let onDone: () -> Void
+    var onCancel: (() -> Void)? = nil
+    @State private var isSubmitting = false
     @State private var newBoardTitle = ""
 
     var body: some View {
@@ -3096,9 +3354,13 @@ private struct BatchBoardPickerSheet: View {
                 } else {
                     ForEach(store.boards) { board in
                         Button {
+                            guard !isSubmitting else { return }
+                            isSubmitting = true
                             Task {
-                                await store.addAssets(assetIDs, toBoard: board.id)
-                                onDone()
+                                // Close and clear the selection only after the board was saved.
+                                let added = await store.addAssets(assetIDs, toBoard: board.id)
+                                isSubmitting = false
+                                if added { onDone() }
                             }
                         } label: {
                             HStack {
@@ -3116,25 +3378,31 @@ private struct BatchBoardPickerSheet: View {
             Section("新建情绪板并加入（\(assetIDs.count) 项）") {
                 TextField("输入新情绪板名称…", text: $newBoardTitle)
                 Button("创建并加入") {
+                    guard !isSubmitting else { return }
+                    isSubmitting = true
                     let title = newBoardTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {
-                        _ = await store.createMoodboard(
+                        let created = await store.createMoodboard(
                             title: title.isEmpty ? "新建情绪板" : title,
                             seedAssetIDs: assetIDs
                         )
-                        onDone()
+                        isSubmitting = false
+                        if created != nil { onDone() }
                     }
                 }
                 .fontWeight(.semibold)
+                .disabled(isSubmitting)
             }
         }
         .navigationTitle("加入情绪板")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("取消", action: onDone)
+                Button("取消", action: onCancel ?? onDone)
+                    .disabled(isSubmitting)
             }
         }
+        .disabled(isSubmitting)
     }
 }
 

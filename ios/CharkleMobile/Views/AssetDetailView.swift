@@ -559,8 +559,12 @@ struct AssetDetailView: View {
         ) {
             Button("永久删除", role: .destructive) {
                 let id = currentAsset.id
-                dismiss()
-                Task { await store.permanentlyDelete(ids: [id]) }
+                Task {
+                    // Close the detail only once the asset is really gone.
+                    if await store.permanentlyDelete(ids: [id]) {
+                        dismiss()
+                    }
+                }
             }
             Button("取消", role: .cancel) {}
         } message: {
@@ -1234,9 +1238,8 @@ struct AssetDetailView: View {
             } else {
                 Button {
                     let id = currentAsset.id
-                    dismiss()
                     Task {
-                        await store.patchAssets(
+                        let outcome = await store.patchAssets(
                             AssetBatchPatch(assetIDs: [id], isTrashed: true),
                             successToast: "已移入回收站",
                             actionTitle: "撤销",
@@ -1249,6 +1252,9 @@ struct AssetDetailView: View {
                                 }
                             }
                         )
+                        if outcome != nil {
+                            dismiss()
+                        }
                     }
                 } label: {
                     Image(systemName: "trash")
@@ -4858,13 +4864,14 @@ private struct DetailInspectorPanel: View {
                         let targetID = asset.id
                         let wasTrashed = asset.isTrashed
                         Task {
+                            let outcome: AssetPatchOutcome?
                             if wasTrashed {
-                                await store.patchAssets(
+                                outcome = await store.patchAssets(
                                     AssetBatchPatch(assetIDs: [targetID], isTrashed: false),
                                     successToast: "已恢复素材"
                                 )
                             } else {
-                                await store.patchAssets(
+                                outcome = await store.patchAssets(
                                     AssetBatchPatch(assetIDs: [targetID], isTrashed: true),
                                     successToast: "已移入回收站",
                                     actionTitle: "撤销",
@@ -4878,7 +4885,9 @@ private struct DetailInspectorPanel: View {
                                     }
                                 )
                             }
-                            onDismissDetail()
+                            if outcome != nil {
+                                onDismissDetail()
+                            }
                         }
                     } label: {
                         Label(
@@ -5274,12 +5283,15 @@ private struct DetailInspectorPanel: View {
                 Button("保存备注") {
                     let targetID = asset.id
                     let draft = notesDraft
-                    loadedNotesBaseline = draft
                     Task {
-                        await store.patchAssets(
+                        // Move the baseline only after the save, so a failure keeps「保存备注」available.
+                        let outcome = await store.patchAssets(
                             AssetBatchPatch(assetIDs: [targetID], notes: draft),
                             successToast: "备注已保存"
                         )
+                        if outcome != nil, loadedAssetID == targetID {
+                            loadedNotesBaseline = draft
+                        }
                     }
                 }
                 .buttonStyle(MobileButtonStyle(.accent, size: .xs))

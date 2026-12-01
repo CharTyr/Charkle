@@ -355,14 +355,15 @@ struct MergeIntoVersionStackSheet: View {
                         let editor = editorDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                         let note = changeNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                         Task {
-                            await store.createVersionStack(
+                            // Close (and clear any multi-selection) only when the stack was created.
+                            let created = await store.createVersionStack(
                                 assetIDs: ids,
                                 primaryAssetID: pinAsPrimary ? ids.last : nil,
                                 editorName: (editor.isEmpty || editor == "本机") ? nil : editor,
                                 changeNote: note.isEmpty ? nil : note
                             )
                             isSubmitting = false
-                            onDone()
+                            if created { onDone() }
                         }
                     } label: {
                         HStack(spacing: 10) {
@@ -400,18 +401,29 @@ struct MergeIntoVersionStackSheet: View {
                             let note = changeNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                             let pin = pinAsPrimary
                             Task {
+                                var joinedCount = 0
                                 for (idx, item) in sourceAssets.enumerated() {
-                                    await store.joinVersionStack(
+                                    let joined = await store.joinVersionStack(
                                         assetID: item.id,
                                         targetAssetOrGroupID: targetKey,
                                         editorName: (editor.isEmpty || editor == "本机") ? nil : editor,
                                         changeNote: note.isEmpty ? nil : note,
                                         pinAsPrimary: pin && (idx == sourceAssets.count - 1),
-                                        adoptTargetFolder: true
+                                        adoptTargetFolder: true,
+                                        showSuccessToast: sourceAssets.count == 1
                                     )
+                                    if joined { joinedCount += 1 }
                                 }
                                 isSubmitting = false
-                                onDone()
+                                if sourceAssets.count > 1 && joinedCount > 0 {
+                                    MobileHaptics.success()
+                                    let missed = sourceAssets.count - joinedCount
+                                    store.showToast(
+                                        "已将 \(joinedCount) 项归入历史版本" + (missed > 0 ? "（\(missed) 项失败）" : ""),
+                                        tone: missed > 0 ? .warning : .success
+                                    )
+                                }
+                                if joinedCount == sourceAssets.count { onDone() }
                             }
                         } label: {
                             HStack(spacing: 10) {
@@ -551,7 +563,7 @@ struct InspectorVersionStackCard: View {
 
                         if asset.id != primaryAsset.id {
                             Button {
-                                MobileHaptics.success()
+                                // Feedback comes from the store once the change really succeeded.
                                 Task { await store.setPrimaryVersion(assetID: asset.id) }
                             } label: {
                                 Label("设为主版", systemImage: "pin")
@@ -707,7 +719,6 @@ struct InspectorVersionStackCard: View {
 
                                             if !isPrimary {
                                                 Button {
-                                                    MobileHaptics.success()
                                                     Task { await store.setPrimaryVersion(assetID: member.id) }
                                                 } label: {
                                                     Image(systemName: "pin")
@@ -802,14 +813,17 @@ struct InspectorVersionStackCard: View {
                                                     let ed = editorDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                                                     let nt = noteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                                                     let lb = labelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                                    editingVersionID = nil
                                                     Task {
-                                                        await store.updateVersionStackMetadata(
+                                                        // Keep the editor (and the typed text) open if saving fails.
+                                                        let saved = await store.updateVersionStackMetadata(
                                                             assetID: id,
                                                             versionLabel: lb.isEmpty ? nil : lb,
                                                             editorName: (ed.isEmpty || ed == "本机") ? nil : ed,
                                                             changeNote: nt.isEmpty ? nil : nt
                                                         )
+                                                        if saved && editingVersionID == id {
+                                                            editingVersionID = nil
+                                                        }
                                                     }
                                                 }
                                                 .font(.system(size: 12, weight: .semibold))

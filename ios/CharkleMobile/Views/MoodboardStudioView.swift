@@ -883,7 +883,10 @@ struct MoodboardStudioView: View {
             try? await Task.sleep(for: .milliseconds(320))
             guard !Task.isCancelled else { return }
             hasPendingSave = false
-            _ = await store.saveBoardDocument(current, quiet: true)
+            if await store.saveBoardDocument(current, quiet: true) == nil {
+                // Keep the edit marked as unsaved so the next flush retries instead of dropping it.
+                hasPendingSave = true
+            }
         }
     }
 
@@ -893,16 +896,24 @@ struct MoodboardStudioView: View {
         saveDebounceTask?.cancel()
         saveDebounceTask = nil
         Task {
-            _ = await store.saveBoardDocument(current, quiet: true)
+            if await store.saveBoardDocument(current, quiet: true) == nil {
+                hasPendingSave = true
+            }
         }
     }
 
-    private func flushPendingSaveAsync() async {
-        guard hasPendingSave, let current = document else { return }
+    /// Saves pending canvas edits; `false` means they are still unsaved.
+    @discardableResult
+    private func flushPendingSaveAsync() async -> Bool {
+        guard hasPendingSave, let current = document else { return true }
         hasPendingSave = false
         saveDebounceTask?.cancel()
         saveDebounceTask = nil
-        _ = await store.saveBoardDocument(current, quiet: true)
+        guard await store.saveBoardDocument(current, quiet: true) != nil else {
+            hasPendingSave = true
+            return false
+        }
+        return true
     }
 
     private func handleNodeDoubleTap(_ node: BoardNode) {
@@ -1062,8 +1073,12 @@ struct MoodboardStudioView: View {
 
     private func appendAssetsToBoard(_ ids: [UUID]) async {
         guard !ids.isEmpty else { return }
-        await flushPendingSaveAsync()
-        await store.addAssets(ids, toBoard: boardID)
+        // Reloading the board after adding would drop canvas edits that failed to save, so stop here.
+        guard await flushPendingSaveAsync() else {
+            store.showToast("情绪板上的修改尚未保存，请稍后重试添加素材", tone: .warning)
+            return
+        }
+        guard await store.addAssets(ids, toBoard: boardID) else { return }
         await loadBoard()
     }
 

@@ -53,15 +53,15 @@ iOS/iPadOS 的写操作按真实结果反馈，「视频」筛选在所有内存
 
 ## Acceptance Criteria
 
-- [ ] 源码断言（新增 `MobileLibraryOutcomesFilterSortTests`）：
-  - [ ] Store 写操作返回结果；`MobileDocumentReaderAndDiffView` 中不再有 `try? await store.engine.manageVersionStack`。
-  - [ ] 批量操作在 `await` 成功后才清空选择。
-  - [ ] 折叠复用 `foldVersionStacks`，收件箱瀑布流使用 `matchesMediaKindFilter`。
-  - [ ] 排序持久化键与 `reorderCustomAssets` 存在；URL 拖入在重排态被隔离。
-- [ ] Core 单测（扩展 `VisualCompareAndCustomReorderTests`）：
-  - [ ] 筛选目录内重排后，范围外顺序不变。
-  - [ ] 版本栈混合视频书签时，视频筛选结果正确。
-- [ ] macOS 严格构建与全量测试通过；iOS 模拟器构建成功；新文件已登记到 pbxproj，并通过 iOS 设计规范扫描。
+- [x] 源码断言（新增 `MobileLibraryOutcomesFilterSortTests`）：
+  - [x] Store 写操作返回结果；`MobileDocumentReaderAndDiffView` 中不再有 `try? await store.engine.manageVersionStack`。
+  - [x] 批量操作在 `await` 成功后才清空选择。
+  - [x] 折叠复用 `foldVersionStacks`，收件箱瀑布流使用 `matchesMediaKindFilter`。
+  - [x] 排序持久化键与 `reorderCustomAssets` 存在；URL 拖入在重排态被隔离。
+- [x] Core 单测（扩展 `VisualCompareAndCustomReorderTests`）：
+  - [x] 筛选目录内重排后，范围外顺序不变。
+  - [x] 版本栈混合视频书签时，视频筛选结果正确。
+- [x] macOS 严格构建与全量测试通过；iOS 模拟器构建成功；新文件已登记到 pbxproj，并通过 iOS 设计规范扫描。
 
 ## Out of Scope
 

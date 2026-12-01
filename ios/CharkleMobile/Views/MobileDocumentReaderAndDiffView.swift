@@ -2407,12 +2407,17 @@ struct MobileDocumentStageView: View {
                     editorName: (ed.isEmpty || ed == "本机") ? nil : ed,
                     changeNote: noteRaw.isEmpty ? nil : noteRaw
                 )
-                _ = try? await store.engine.manageVersionStack(.setPrimary(assetID: created.id))
-                await store.reloadAll()
-                MobileHaptics.success()
+                // The merged version becomes primary; a failure is reported instead of swallowed.
+                let pinned = await store.setPrimaryVersion(assetID: created.id, showSuccessToast: false)
                 mergeNoteDraft = ""
                 let resolvedCreated = store.liveAsset(id: created.id) ?? created
-                store.showToast("已生成 v\(createdVer)", tone: .success)
+                if pinned {
+                    MobileHaptics.success()
+                    store.showToast("已生成 v\(createdVer) 并设为主版本", tone: .success)
+                } else {
+                    MobileHaptics.warning()
+                    store.showToast("已生成 v\(createdVer)，但设为主版本失败，可稍后在版本栏重试", tone: .warning)
+                }
                 if store.hasConnectedCloudBackend {
                     Task { await store.syncNow(quiet: true) }
                 }
@@ -3472,11 +3477,15 @@ struct DocumentTwoWayMergeSheet: View {
                     editorName: (ed.isEmpty || ed == "本机") ? nil : ed,
                     changeNote: noteRaw.isEmpty ? nil : noteRaw
                 )
-                _ = try? await store.engine.manageVersionStack(.setPrimary(assetID: created.id))
-                await store.reloadAll()
-                MobileHaptics.success()
+                let pinned = await store.setPrimaryVersion(assetID: created.id, showSuccessToast: false)
                 createdAsset = store.liveAsset(id: created.id) ?? created
-                store.showToast("已生成 v\(nextVersionNumber)", tone: .success)
+                if pinned {
+                    MobileHaptics.success()
+                    store.showToast("已生成 v\(nextVersionNumber) 并设为主版本", tone: .success)
+                } else {
+                    MobileHaptics.warning()
+                    store.showToast("已生成 v\(nextVersionNumber)，但设为主版本失败，可稍后在版本栏重试", tone: .warning)
+                }
                 if store.hasConnectedCloudBackend {
                     Task { await store.syncNow(quiet: true) }
                 }

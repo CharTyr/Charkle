@@ -522,12 +522,25 @@ struct FilterBarView: View {
                     Picker("排序方式", selection: Binding(
                         get: { store.criteria.sortBy },
                         set: { next in
-                            store.criteria.sortBy = next
-                            Task { await store.reloadAssets() }
+                            Task { await store.setSortOrder(next) }
                         }
                     )) {
                         ForEach(SortOrder.allCases, id: \.self) { order in
                             Text(order.localizedLabel).tag(order)
+                        }
+                    }
+
+                    if store.canReorder(store.assets) {
+                        Button(
+                            store.isReorderMode ? "结束调整顺序" : "调整顺序",
+                            systemImage: "arrow.up.arrow.down"
+                        ) {
+                            MobileHaptics.light()
+                            if !store.isReorderMode {
+                                store.isMultiSelectMode = false
+                                store.selectedAssetIDs.removeAll()
+                            }
+                            store.isReorderMode.toggle()
                         }
                     }
 
@@ -706,8 +719,7 @@ struct FilterOptionsSheet: View {
                 Picker("排序", selection: Binding(
                     get: { store.criteria.sortBy },
                     set: { next in
-                        store.criteria.sortBy = next
-                        Task { await store.reloadAssets() }
+                        Task { await store.setSortOrder(next) }
                     }
                 )) {
                     ForEach(SortOrder.allCases, id: \.self) { order in
@@ -1260,8 +1272,7 @@ struct VisualSearchTabView: View {
                     ForEach(SortOrder.allCases, id: \.self) { order in
                         Button {
                             MobileKeyboard.dismiss()
-                            store.criteria.sortBy = order
-                            Task { await store.reloadAssets() }
+                            Task { await store.setSortOrder(order) }
                         } label: {
                             if store.criteria.sortBy == order {
                                 Label(order.localizedLabel, systemImage: "checkmark")

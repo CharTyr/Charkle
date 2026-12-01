@@ -355,6 +355,8 @@ struct InboxStackRegressionTests {
         #expect(macStore.contains("selectedAssetIDs.subtract(allAffected)"))
         #expect(macStore.contains("cutAssetIDs.subtract(allAffected)"))
         #expect(macStore.contains("copiedAssetIDs.removeAll { allAffected.contains($0) }"))
-        #expect(iosStore.contains("isCompatibleWithActiveScope(primary)"))
+        // iOS folds through Core's `foldVersionStacks`, still gated by the active scope.
+        #expect(iosStore.contains("AssetRecord.foldVersionStacks("))
+        #expect(iosStore.contains("self.isCompatibleWithActiveScope(candidate)"))
     }
 }

@@ -58,6 +58,9 @@ struct MobileCompactIndexGalleryView: View {
     @State private var quickCategory: QuickCategoryFilter = .all
     @State private var popoverAnchorAssetID: UUID? = nil
     @State private var hoveredRowAssetID: UUID? = nil
+    /// Reorder mode: row frames in the list's coordinate space and the active drag.
+    @State private var cellFrames: [UUID: CGRect] = [:]
+    @State private var reorderDrag: (draggedID: UUID, targetID: UUID?, zone: AssetReorderZone?)?
 
     private func isAssetSelected(_ item: AssetRecord) -> Bool {
         store.isMultiSelectMode
@@ -136,6 +139,15 @@ struct MobileCompactIndexGalleryView: View {
 
                     studioSubToolbar(columns: columns, canToggleBento: !isCompact && proxy.size.width >= 620)
 
+                    if isReorderModeActive(items) {
+                        GalleryReorderModeBanner {
+                            MobileHaptics.light()
+                            reorderDrag = nil
+                            store.isReorderMode = false
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+
                     if items.isEmpty {
                         VStack(spacing: 8) {
                             Image(systemName: "doc.text.magnifyingglass")
@@ -167,7 +179,10 @@ struct MobileCompactIndexGalleryView: View {
                                     onSharePrimary: onSharePrimary,
                                     onRequestMergeStack: onRequestMergeStack,
                                     onRequestMoveFolder: onRequestMoveFolder,
-                                    onRequestPermanentDelete: onRequestPermanentDelete
+                                    onRequestPermanentDelete: onRequestPermanentDelete,
+                                    isReorderMode: isReorderModeActive(items),
+                                    isBeingDragged: reorderDrag?.draggedID == item.id,
+                                    onReorderDrag: { phase in handleReorder(phase, assetID: item.id, items: items, columns: columns) }
                                 )
 
                                 if idx < items.count - 1 {
@@ -216,7 +231,10 @@ struct MobileCompactIndexGalleryView: View {
                                             onSharePrimary: onSharePrimary,
                                             onRequestMergeStack: onRequestMergeStack,
                                             onRequestMoveFolder: onRequestMoveFolder,
-                                            onRequestPermanentDelete: onRequestPermanentDelete
+                                            onRequestPermanentDelete: onRequestPermanentDelete,
+                                            isReorderMode: isReorderModeActive(items),
+                                            isBeingDragged: reorderDrag?.draggedID == left.id,
+                                            onReorderDrag: { phase in handleReorder(phase, assetID: left.id, items: items, columns: columns) }
                                         )
                                         .frame(maxWidth: .infinity)
 
@@ -235,7 +253,10 @@ struct MobileCompactIndexGalleryView: View {
                                             onSharePrimary: onSharePrimary,
                                             onRequestMergeStack: onRequestMergeStack,
                                             onRequestMoveFolder: onRequestMoveFolder,
-                                            onRequestPermanentDelete: onRequestPermanentDelete
+                                            onRequestPermanentDelete: onRequestPermanentDelete,
+                                            isReorderMode: isReorderModeActive(items),
+                                            isBeingDragged: reorderDrag?.draggedID == right.id,
+                                            onReorderDrag: { phase in handleReorder(phase, assetID: right.id, items: items, columns: columns) }
                                         )
                                         .frame(maxWidth: .infinity)
                                     }
@@ -257,7 +278,10 @@ struct MobileCompactIndexGalleryView: View {
                                             onSharePrimary: onSharePrimary,
                                             onRequestMergeStack: onRequestMergeStack,
                                             onRequestMoveFolder: onRequestMoveFolder,
-                                            onRequestPermanentDelete: onRequestPermanentDelete
+                                            onRequestPermanentDelete: onRequestPermanentDelete,
+                                            isReorderMode: isReorderModeActive(items),
+                                            isBeingDragged: reorderDrag?.draggedID == lone.id,
+                                            onReorderDrag: { phase in handleReorder(phase, assetID: lone.id, items: items, columns: columns) }
                                         )
                                         .frame(maxWidth: .infinity)
 
@@ -273,6 +297,29 @@ struct MobileCompactIndexGalleryView: View {
                         .frame(height: bottomInset)
                 }
                 .padding(.horizontal, horizontalPad)
+                .coordinateSpace(name: "compactContent")
+                .onPreferenceChange(CompactCellFramesKey.self) { frames in
+                    cellFrames = frames
+                }
+                .overlay(alignment: .topLeading) {
+                    if let drag = reorderDrag, let targetID = drag.targetID, let zone = drag.zone,
+                       let rect = cellFrames[targetID] {
+                        GalleryReorderIndicator(
+                            rect: rect,
+                            zone: zone,
+                            isSingleColumn: columns == 1,
+                            spacing: columns == 1 ? 1 : 8,
+                            color: MobileTheme.accent(for: colorScheme)
+                        )
+                    }
+                }
+            }
+            .scrollDisabled(reorderDrag != nil)
+            .onChange(of: proxy.size.width) { _, _ in
+                reorderDrag = nil
+            }
+            .onDisappear {
+                reorderDrag = nil
             }
             .charkleDismissKeyboardOnScroll()
             .charkleMinimizeDockOnScroll(enabled: isCompact)
@@ -290,10 +337,78 @@ struct MobileCompactIndexGalleryView: View {
                 }
             }
             .dropDestination(for: URL.self) { urls, _ in
-                guard !urls.isEmpty else { return false }
+                guard !urls.isEmpty, reorderDrag == nil else { return false }
                 Task { await store.importDroppedURLs(urls) }
                 return true
             }
+        }
+    }
+
+    // MARK: - Reorder (handle at the row end)
+
+    private func isReorderModeActive(_ items: [AssetRecord]) -> Bool {
+        store.isReorderMode && store.canReorder(items) && !store.isMultiSelectMode
+    }
+
+    private func handleReorder(
+        _ phase: GalleryCardView.ReorderHandlePhase,
+        assetID: UUID,
+        items: [AssetRecord],
+        columns: Int
+    ) {
+        switch phase {
+        case .began:
+            MobileHaptics.medium()
+            reorderDrag = (assetID, nil, nil)
+        case .changed(let point):
+            guard var drag = reorderDrag else { return }
+            let candidates = cellFrames.filter { $0.key != drag.draggedID }
+            let hit = candidates.first(where: { $0.value.contains(point) })
+                ?? candidates.min(by: { lhs, rhs in
+                    hypot(lhs.value.midX - point.x, lhs.value.midY - point.y)
+                        < hypot(rhs.value.midX - point.x, rhs.value.midY - point.y)
+                })
+            guard let (targetID, rect) = hit else {
+                drag.targetID = nil
+                drag.zone = nil
+                reorderDrag = drag
+                return
+            }
+            let ids = items.map(\.id)
+            let sourceIndex = ids.firstIndex(of: drag.draggedID) ?? -1
+            let targetIndex = ids.firstIndex(of: targetID) ?? -1
+            let zone = columns == 1
+                ? CustomAssetOrderEngine.resolveReorderZone(
+                    point: CGPoint(x: point.y, y: point.x),
+                    rect: CGRect(x: rect.minY, y: rect.minX, width: rect.height, height: rect.width),
+                    axis: .horizontal,
+                    sourceIndex: sourceIndex,
+                    targetIndex: targetIndex
+                )
+                : CustomAssetOrderEngine.resolveReorderZone(
+                    point: point,
+                    rect: rect,
+                    axis: .horizontal,
+                    sourceIndex: sourceIndex,
+                    targetIndex: targetIndex
+                )
+            if drag.targetID != targetID || drag.zone != zone {
+                MobileHaptics.selection()
+            }
+            drag.targetID = targetID
+            drag.zone = zone
+            reorderDrag = drag
+        case .ended(let committed):
+            guard let drag = reorderDrag else { return }
+            reorderDrag = nil
+            guard committed, let targetID = drag.targetID, let zone = drag.zone else { return }
+            let outcome = store.reorderCustomAssets(
+                draggedIDs: [drag.draggedID],
+                targetAssetID: targetID,
+                zone: zone,
+                visibleAssets: items
+            )
+            store.announceReorder(outcome)
         }
     }
 
@@ -452,10 +567,14 @@ private struct CompactItemCellView: View {
     let onRequestMergeStack: (AssetRecord) -> Void
     let onRequestMoveFolder: (AssetRecord) -> Void
     let onRequestPermanentDelete: (UUID) -> Void
+    var isReorderMode: Bool = false
+    var isBeingDragged: Bool = false
+    var onReorderDrag: ((GalleryCardView.ReorderHandlePhase) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var isHandleDragging = false
     @State private var isHovered: Bool = false
     @State private var isBadgeHovered: Bool = false
     @State private var isDropTargeted: Bool = false
@@ -697,7 +816,7 @@ private struct CompactItemCellView: View {
         ) { configuration in
             configuration.clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
         }
-        .onDrag {
+        .compactExportDrag(enabled: !isReorderMode) {
             let target = primaryAsset
             if let cachedURL = store.engine.cachedOriginalURL(for: target),
                let staged = MobileAppStore.stageHumanReadableExportURL(sourceURL: cachedURL, desiredFileName: target.fileName),
@@ -707,8 +826,24 @@ private struct CompactItemCellView: View {
             }
             return NSItemProvider(object: target.title as NSString)
         }
+        .opacity(isBeingDragged ? 0.4 : 1)
+        .overlay(alignment: .trailing) {
+            if isReorderMode {
+                compactReorderHandle
+            }
+        }
+        .background {
+            if isReorderMode {
+                GeometryReader { geo in
+                    Color.clear.preference(
+                        key: CompactCellFramesKey.self,
+                        value: [asset.id: geo.frame(in: .named("compactContent"))]
+                    )
+                }
+            }
+        }
         .dropDestination(for: URL.self) { urls, _ in
-            guard !urls.isEmpty else { return false }
+            guard !urls.isEmpty, !isReorderMode else { return false }
             let targetKey = stackGroupID ?? primaryAsset.id
             Task {
                 await store.importDroppedURLs(urls, ontoStackTargetID: targetKey, targetFolderID: primaryAsset.folderID)
@@ -718,7 +853,9 @@ private struct CompactItemCellView: View {
             isDropTargeted = targeted
         }
         .contextMenu {
-            compactCardContextMenu
+            if !isReorderMode {
+                compactCardContextMenu
+            }
         }
         .task(id: "\(primaryAsset.id.uuidString)-\(store.thumbnails.revision)") {
             if primaryAsset.mediaKind == .audio { return }
@@ -905,6 +1042,36 @@ private struct CompactItemCellView: View {
     }
 
     // MARK: - Unified Desktop-Parity Context Menu (DESIGN.md §7.7)
+
+    private var compactReorderHandle: some View {
+        Image(systemName: "line.3.horizontal")
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+            .frame(width: 44, height: 44)
+            .background(MobileTheme.surfaceElevated(for: colorScheme).opacity(0.92))
+            .contentShape(Rectangle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 2, coordinateSpace: .named("compactContent"))
+                    .onChanged { value in
+                        if !isHandleDragging {
+                            isHandleDragging = true
+                            onReorderDrag?(.began(value.startLocation))
+                        }
+                        onReorderDrag?(.changed(value.location))
+                    }
+                    .onEnded { _ in
+                        isHandleDragging = false
+                        onReorderDrag?(.ended(committed: true))
+                    }
+            )
+            .onDisappear {
+                if isHandleDragging {
+                    isHandleDragging = false
+                    onReorderDrag?(.ended(committed: false))
+                }
+            }
+            .accessibilityLabel("拖动调整顺序")
+    }
 
     @ViewBuilder
     private var compactCardContextMenu: some View {
@@ -1128,7 +1295,18 @@ private struct CompactItemCellView: View {
 
                 Divider()
 
+                if store.scope != .trash {
+                    Button {
+                        store.isMultiSelectMode = false
+                        store.selectedAssetIDs.removeAll()
+                        store.isReorderMode = true
+                    } label: {
+                        Label("调整顺序", systemImage: "arrow.up.arrow.down")
+                    }
+                }
+
                 Button {
+                    store.isReorderMode = false
                     store.isMultiSelectMode = true
                     store.selectedAssetIDs.insert(asset.id)
                 } label: {
@@ -1540,5 +1718,26 @@ private struct CompactMiniatureSheetThumb: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(paperSurface)
+    }
+}
+
+/// Row frames (in the compact list's coordinate space) used to hit-test reorder drags.
+private struct CompactCellFramesKey: PreferenceKey {
+    static let defaultValue: [UUID: CGRect] = [:]
+
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
+private extension View {
+    /// Exporting a row by dragging it out is off in reorder mode, where the handle drag reorders instead.
+    @ViewBuilder
+    func compactExportDrag(enabled: Bool, provider: @escaping () -> NSItemProvider) -> some View {
+        if enabled {
+            onDrag(provider)
+        } else {
+            self
+        }
     }
 }

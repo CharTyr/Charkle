@@ -51,6 +51,17 @@ struct MobileToast: Identifiable, Equatable {
     }
 }
 
+/// What a batch edit actually changed. `matchedRequestedIDs` are the requested IDs that still existed
+/// (a version stack representative counts once even when its siblings moved with it).
+struct AssetPatchOutcome {
+    let updatedAssets: [AssetRecord]
+    let requestedCount: Int
+    let matchedRequestedIDs: [UUID]
+
+    var matchedRequestedCount: Int { matchedRequestedIDs.count }
+    var missingCount: Int { max(0, requestedCount - matchedRequestedCount) }
+}
+
 /// Unified `@MainActor` store powering both iPadOS (`NavigationSplitView`) and iOS (`TabView`)
 /// for Charkle's Capture + Browse/Search + Google Drive Bidirectional Sync MVP.
 @Observable
@@ -92,6 +103,16 @@ final class MobileAppStore {
     var inspectorPreviewHeight: CGFloat? = nil
     /// iPad sidebar group order (local to this device).
     var sidebarSectionOrder: [SidebarSectionID] = SidebarSectionID.defaultOrder
+    /// Local custom gallery order (never synced, like macOS / Windows); new imports stay on top.
+    var customAssetOrder: [UUID] = []
+    /// Drag-to-reorder mode for the gallery and compact list.
+    var isReorderMode: Bool = false
+    /// Folded, non-trashed library used as the baseline when reordering inside a filtered view.
+    @ObservationIgnored
+    var allActiveRepresentatives: [AssetRecord] = []
+    /// Criteria the current `assets` were folded with, reused when lists are recomputed after hydration.
+    @ObservationIgnored
+    private var lastAppliedCriteria: FilterCriteria?
     @ObservationIgnored
     var videoMetadataHydrationAttemptedKeys: Set<String> = []
     @ObservationIgnored
@@ -134,6 +155,8 @@ final class MobileAppStore {
     static let inspectorSectionOrderDefaultsKey = "com.charkle.mobile.inspectorInfoSectionOrder"
     static let inspectorPreviewHeightDefaultsKey = "com.charkle.mobile.inspectorPreviewHeight"
     static let sidebarSectionOrderDefaultsKey = "com.charkle.mobile.sidebarSectionOrder"
+    static let customAssetOrderDefaultsKey = "com.charkle.mobile.customAssetOrder.v1"
+    static let gallerySortOrderDefaultsKey = "com.charkle.mobile.gallerySortOrder.v1"
 
     // MARK: - Search & Filter State
     var criteria: FilterCriteria = FilterCriteria(includeSubfolders: true)
@@ -260,6 +283,13 @@ final class MobileAppStore {
         }
         if let savedHeight = defaults.object(forKey: Self.inspectorPreviewHeightDefaultsKey) as? Double {
             self.inspectorPreviewHeight = Self.clampedInspectorPreviewHeight(CGFloat(savedHeight))
+        }
+        if let savedOrder = defaults.stringArray(forKey: Self.customAssetOrderDefaultsKey) {
+            self.customAssetOrder = CustomAssetOrderEngine.normalize(savedOrder.compactMap(UUID.init(uuidString:)))
+        }
+        if let rawSort = defaults.string(forKey: Self.gallerySortOrderDefaultsKey),
+           let savedSort = CharkleCore.SortOrder(rawValue: rawSort), savedSort != .relevance {
+            self.criteria.sortBy = savedSort
         }
         if let savedSidebar = defaults.stringArray(forKey: Self.sidebarSectionOrderDefaultsKey) {
             self.sidebarSectionOrder = SidebarSectionID.normalizedOrder(from: savedSidebar)
@@ -503,8 +533,18 @@ final class MobileAppStore {
         }
     }
 
-    private func applyUnfoldedAssets(_ raw: [AssetRecord], mergeIntoStackLookup: Bool = true) {
+    /// Folds version stacks for display through Core's `AssetRecord.foldVersionStacks`, so a stack's global
+    /// primary replaces the in-list version only when it also satisfies the active filters (a 视频 filter
+    /// keeps the video-bookmark version instead of swapping in an image primary), then applies custom order.
+    private func applyUnfoldedAssets(
+        _ raw: [AssetRecord],
+        criteria activeCriteria: FilterCriteria? = nil,
+        appliesCustomOrder: Bool = true,
+        mergeIntoStackLookup: Bool = true
+    ) {
         unfoldedAssets = raw
+        let effective = activeCriteria ?? lastAppliedCriteria ?? effectiveCriteria()
+        lastAppliedCriteria = effective
         let (folded, groups) = Self.foldVersionStacks(raw)
         if mergeIntoStackLookup {
             for (gid, members) in groups {
@@ -518,20 +558,81 @@ final class MobileAppStore {
                 }
             }
         }
-        // Substitute global stack primary ONLY when compatible with active scope; otherwise preserve `item`
-        // (resolved via `AssetVersionStackMetadata.resolvePrimaryAsset(in: inListGroupMembers)`).
-        let resolvedFolded: [AssetRecord] = folded.map { item in
-            guard !item.isTrashed,
-                  let gid = item.richMetadata?.versionStack?.groupID,
-                  let fullMembers = stackMembersByGroupID[gid],
-                  let primary = AssetVersionStackMetadata.resolvePrimaryAsset(in: fullMembers),
-                  isCompatibleWithActiveScope(primary) else {
-                return item
+        let resolvedFolded: [AssetRecord]
+        if scope == .trash {
+            resolvedFolded = folded
+        } else {
+            var cachedPrimaryByGroupID: [UUID: AssetRecord] = [:]
+            for (gid, members) in stackMembersByGroupID {
+                if let primary = AssetVersionStackMetadata.resolvePrimaryAsset(in: members) {
+                    cachedPrimaryByGroupID[gid] = primary
+                }
             }
-            return primary
+            let subtree: Set<UUID>? = {
+                if case .folder(let rootID) = scope { return folderSubtreeIDSet(rootID: rootID) }
+                return nil
+            }()
+            resolvedFolded = AssetRecord.foldVersionStacks(
+                raw,
+                criteria: effective,
+                cachedPrimaryByGroupID: cachedPrimaryByGroupID,
+                allowedFolderSubtreeIDs: subtree,
+                additionalCompatibilityPredicate: { [weak self] candidate in
+                    guard let self else { return true }
+                    return self.isCompatibleWithActiveScope(candidate)
+                        && Self.matchesInMemoryFilters(candidate, criteria: effective)
+                }
+            )
         }
-        if assets != resolvedFolded {
-            assets = resolvedFolded
+        let ordered = appliesCustomOrder ? applyCustomOrderIfNeeded(resolvedFolded, sortBy: effective.sortBy) : resolvedFolded
+        if assets != ordered {
+            assets = ordered
+        }
+    }
+
+    /// Filters Core's folded-primary check does not cover (rating, shape, tags, recency, pinned).
+    static func matchesInMemoryFilters(_ candidate: AssetRecord, criteria: FilterCriteria) -> Bool {
+        if criteria.minRating > 0 && candidate.rating < criteria.minRating { return false }
+        if let shape = criteria.shape, candidate.aspectShape != shape { return false }
+        if !criteria.tags.isEmpty && !criteria.tags.isSubset(of: Set(candidate.tags)) { return false }
+        if criteria.onlyPinnedOffline && !candidate.pinnedOffline { return false }
+        if let days = criteria.onlyRecentDays,
+           candidate.createdAt < Date().addingTimeInterval(-Double(days) * 86_400) {
+            return false
+        }
+        return true
+    }
+
+    /// Inbox grid: the unfiltered inbox narrowed by the current filters and sort (triage mode keeps the
+    /// full inbox so the remaining count stays stable). Media kinds use `matchesMediaKindFilter`, so
+    /// video bookmarks count as video exactly like the database query.
+    var filteredInboxAssets: [AssetRecord] {
+        let filter = criteria
+        let query = filter.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let colorTarget = filter.selectedColorHex.flatMap { hex -> LabColor? in
+            let trimmed = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : LabColor.fromHex(trimmed)
+        }
+        let tolerance = max(4.0, filter.colorTolerance)
+        let narrowed = inboxAssets.filter { asset in
+            if !filter.kinds.isEmpty && !asset.matchesMediaKindFilter(filter.kinds) { return false }
+            guard Self.matchesInMemoryFilters(asset, criteria: filter) else { return false }
+            if let colorTarget, !asset.dominantColors.contains(where: { $0.deltaE(to: colorTarget) <= tolerance }) {
+                return false
+            }
+            if !query.isEmpty {
+                let haystacks = [asset.title, asset.fileName, asset.notes, asset.ocrText ?? ""] + asset.tags
+                guard haystacks.contains(where: { $0.localizedCaseInsensitiveContains(query) }) else { return false }
+            }
+            return true
+        }
+        switch filter.sortBy {
+        case .custom:
+            return applyCustomOrderIfNeeded(narrowed, sortBy: .custom)
+        case .newest, .relevance:
+            return narrowed
+        default:
+            return CustomAssetOrderEngine.sortByBuiltInOrder(narrowed, sortBy: filter.sortBy)
         }
     }
 
@@ -1106,7 +1207,7 @@ final class MobileAppStore {
                         semantic: scopedSemantic,
                         prioritizeSemantic: report.usedTypeSafeJev || report.usedCloudEmbedding
                     )
-                    self.applyUnfoldedAssets(merged)
+                    self.applyUnfoldedAssets(merged, criteria: snapshotCriteria, appliesCustomOrder: false)
                     return report
                 } catch {
                     return nil
@@ -1179,7 +1280,7 @@ final class MobileAppStore {
                     semantic: scopedSemantic,
                     prioritizeSemantic: report.usedTypeSafeJev || report.usedCloudEmbedding
                 )
-                self.applyUnfoldedAssets(merged)
+                self.applyUnfoldedAssets(merged, criteria: snapshotCriteria, appliesCustomOrder: false)
                 return report
             } catch {
                 return nil
@@ -1235,8 +1336,9 @@ final class MobileAppStore {
         boards = await fetchedBoards
         tagCounts = await fetchedTags
         let allActive = await fetchedAllForStacks
-        let (_, globalGroups) = Self.foldVersionStacks(allActive)
+        let (globalFolded, globalGroups) = Self.foldVersionStacks(allActive)
         stackMembersByGroupID = globalGroups
+        allActiveRepresentatives = globalFolded
         let rawInbox = await fetchedInboxItems
         applyUnfoldedInboxAssets(rawInbox)
         inboxCount = (try? await engine.inboxCount()) ?? inboxAssets.count
@@ -1276,7 +1378,7 @@ final class MobileAppStore {
             loaded = (try? await engine.fetchAssets(matching: query)) ?? []
         }
         guard gen == reloadAssetsGeneration else { return }
-        applyUnfoldedAssets(loaded)
+        applyUnfoldedAssets(loaded, criteria: query)
 
         let trimmedQuery = query.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedQuery.isEmpty, let delayMs = semanticEnhancementDelayMs {
@@ -2236,51 +2338,102 @@ final class MobileAppStore {
 
     // MARK: - Organize & Edit
 
+    /// Static-message variant; see `patchAssets(_:successMessage:actionTitle:undo:)`.
+    @discardableResult
     func patchAssets(
         _ patch: AssetBatchPatch,
         successToast: String? = nil,
         actionTitle: String? = nil,
         onAction: (() -> Void)? = nil
-    ) async {
+    ) async -> AssetPatchOutcome? {
+        await patchAssets(
+            patch,
+            successMessage: successToast.map { message in { _ in message } },
+            actionTitle: actionTitle,
+            undo: onAction.map { action in { _ in action() } }
+        )
+    }
+
+    /// Applies a batch edit and reports what really happened (macOS `applyPatch` parity): an empty request
+    /// or a result with none of the requested assets (deleted on another device) is a failure that refreshes
+    /// the library; partial results are reported with the missing count, and undo receives only the IDs that
+    /// were actually changed. Counts are per requested item, so moving one version stack counts as one.
+    @discardableResult
+    func patchAssets(
+        _ patch: AssetBatchPatch,
+        successMessage: ((AssetPatchOutcome) -> String)?,
+        actionTitle: String? = nil,
+        undo: ((AssetPatchOutcome) -> Void)? = nil
+    ) async -> AssetPatchOutcome? {
+        guard !patch.assetIDs.isEmpty else {
+            showToast("没有可操作的素材", tone: .warning)
+            return nil
+        }
+        let updated: [AssetRecord]
         do {
-            let updated = try await engine.updateAssets(patch)
-            if !patch.addTags.isEmpty {
-                recordManualTagUsage(patch.addTags)
-            }
-            let updatedByID = Dictionary(uniqueKeysWithValues: updated.map { ($0.id, $0) })
-            if patch.isTrashed != nil {
-                let affectedIDs = Set(updated.map(\.id)).union(patch.assetIDs)
-                selectedAssetIDs.subtract(affectedIDs)
-                if patch.isTrashed == true, let sel = selectedAssetID, affectedIDs.contains(sel) {
-                    selectedAssetID = nil
-                }
-            }
-            for idx in assets.indices {
-                if let fresh = updatedByID[assets[idx].id] {
-                    assets[idx] = fresh
-                }
-            }
-            for idx in inboxAssets.indices {
-                if let fresh = updatedByID[inboxAssets[idx].id] {
-                    inboxAssets[idx] = fresh
-                }
-            }
-            if requiresFullReload(for: patch) {
-                await reloadAll()
-            } else if patch.pinnedOffline != nil {
-                cacheStats = await engine.cacheStats()
-            }
-            if let successToast {
-                MobileHaptics.light()
-                showToast(successToast, tone: .success, actionTitle: actionTitle, onAction: onAction)
-            }
-            if hasConnectedCloudBackend {
-                Task { await self.syncNow(quiet: true) }
-            }
+            updated = try await engine.updateAssets(patch)
         } catch {
             MobileHaptics.error()
             showToast("更新失败：\(error.localizedDescription)", tone: .error)
+            return nil
         }
+        let updatedByID = Dictionary(updated.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        var seenRequested = Set<UUID>()
+        let matchedRequestedIDs = patch.assetIDs.filter { updatedByID[$0] != nil && seenRequested.insert($0).inserted }
+        let outcome = AssetPatchOutcome(
+            updatedAssets: updated,
+            requestedCount: Set(patch.assetIDs).count,
+            matchedRequestedIDs: matchedRequestedIDs
+        )
+        guard !matchedRequestedIDs.isEmpty else {
+            MobileHaptics.error()
+            showToast("素材已不存在，可能已在其他设备上删除", tone: .warning)
+            await reloadAll()
+            return nil
+        }
+
+        if !patch.addTags.isEmpty {
+            recordManualTagUsage(patch.addTags)
+        }
+        if patch.isTrashed != nil {
+            let affectedIDs = Set(updated.map(\.id)).union(patch.assetIDs)
+            selectedAssetIDs.subtract(affectedIDs)
+            if patch.isTrashed == true, let sel = selectedAssetID, affectedIDs.contains(sel) {
+                selectedAssetID = nil
+            }
+        }
+        for idx in assets.indices {
+            if let fresh = updatedByID[assets[idx].id] {
+                assets[idx] = fresh
+            }
+        }
+        for idx in inboxAssets.indices {
+            if let fresh = updatedByID[inboxAssets[idx].id] {
+                inboxAssets[idx] = fresh
+            }
+        }
+        if requiresFullReload(for: patch) || outcome.missingCount > 0 {
+            await reloadAll()
+        } else if patch.pinnedOffline != nil {
+            cacheStats = await engine.cacheStats()
+        }
+        if let successMessage {
+            var message = successMessage(outcome)
+            if outcome.missingCount > 0 {
+                message += "（另有 \(outcome.missingCount) 项已不存在）"
+            }
+            MobileHaptics.light()
+            showToast(
+                message,
+                tone: .success,
+                actionTitle: undo == nil ? nil : actionTitle,
+                onAction: undo.map { handler in { handler(outcome) } }
+            )
+        }
+        if hasConnectedCloudBackend {
+            Task { await self.syncNow(quiet: true) }
+        }
+        return outcome
     }
 
     private func requiresFullReload(for patch: AssetBatchPatch) -> Bool {
@@ -2299,23 +2452,42 @@ final class MobileAppStore {
         return false
     }
 
-    func permanentlyDelete(ids: [UUID]) async {
-        guard !ids.isEmpty else { return }
-        do {
-            try await engine.permanentlyDeleteAssets(ids: ids)
-            selectedAssetIDs.subtract(ids)
-            if let sel = selectedAssetID, ids.contains(sel) {
-                selectedAssetID = nil
-            }
-            await reloadAll()
-            MobileHaptics.warning()
-            showToast("已永久删除 \(ids.count) 项素材", tone: .info)
-            if hasConnectedCloudBackend {
-                Task { await self.syncNow(quiet: true) }
-            }
-        } catch {
-            showToast("删除失败：\(error.localizedDescription)", tone: .error)
+    /// Deletes for good and reports the number that actually existed (others may be gone already).
+    @discardableResult
+    func permanentlyDelete(ids: [UUID]) async -> Bool {
+        let uniqueIDs = Array(Set(ids))
+        guard !uniqueIDs.isEmpty else {
+            showToast("没有可删除的素材", tone: .warning)
+            return false
         }
+        var existingIDs: [UUID] = []
+        for id in uniqueIDs where (try? await engine.fetchAsset(id: id)) != nil {
+            existingIDs.append(id)
+        }
+        guard !existingIDs.isEmpty else {
+            showToast("素材已不存在，可能已在其他设备上删除", tone: .warning)
+            await reloadAll()
+            return false
+        }
+        do {
+            try await engine.permanentlyDeleteAssets(ids: existingIDs)
+        } catch {
+            MobileHaptics.error()
+            showToast("删除失败：\(error.localizedDescription)", tone: .error)
+            return false
+        }
+        selectedAssetIDs.subtract(uniqueIDs)
+        if let sel = selectedAssetID, uniqueIDs.contains(sel) {
+            selectedAssetID = nil
+        }
+        removeFromCustomOrder(Set(existingIDs))
+        await reloadAll()
+        MobileHaptics.warning()
+        showToast("已永久删除 \(existingIDs.count) 项素材", tone: .info)
+        if hasConnectedCloudBackend {
+            Task { await self.syncNow(quiet: true) }
+        }
+        return true
     }
 
     func createFolder(name: String, parentID: UUID? = nil, colorHex: String? = nil) async {
@@ -2335,20 +2507,26 @@ final class MobileAppStore {
         }
     }
 
-    func deleteFolder(id: UUID) async {
+    /// Leaves the deleted folder (or any of its subfolders) only after the delete succeeded.
+    @discardableResult
+    func deleteFolder(id: UUID) async -> Bool {
+        let removedSubtree = folderSubtreeIDSet(rootID: id)
         do {
             try await engine.deleteFolder(id: id)
-            if case .folder(let current) = scope, current == id {
-                scope = .allItems
-            }
-            await reloadAll()
-            showToast("已删除文件夹，素材已移回收件箱", tone: .info)
-            if hasConnectedCloudBackend {
-                Task { await self.syncNow(quiet: true) }
-            }
         } catch {
+            MobileHaptics.error()
             showToast("删除文件夹失败：\(error.localizedDescription)", tone: .error)
+            return false
         }
+        if case .folder(let current) = scope, removedSubtree.contains(current) {
+            scope = .allItems
+        }
+        await reloadAll()
+        showToast("已删除文件夹，素材已移回收件箱", tone: .info)
+        if hasConnectedCloudBackend {
+            Task { await self.syncNow(quiet: true) }
+        }
+        return true
     }
 
     func analyzeLocally(assetID: UUID) async {
@@ -2501,19 +2679,32 @@ final class MobileAppStore {
                 isIngesting = true
                 defer { isIngesting = false }
                 let created = try await engine.ingest(inputs, targetFolderID: effectiveFolder, targetBoardID: nil)
+                guard !created.isEmpty else {
+                    showToast("没有可导入的文件", tone: .warning)
+                    return
+                }
+                var joinedCount = 0
                 for item in created {
                     dismissedStackPromptAssetIDs.insert(item.id)
-                    _ = try await engine.manageVersionStack(
+                    let joined = try await engine.manageVersionStack(
                         .join(
                             assetID: item.id,
                             targetAssetOrGroupID: ontoStackTargetID,
                             adoptTargetFolder: true
                         )
                     )
+                    if joined.contains(where: { $0.id == item.id }) {
+                        joinedCount += 1
+                    }
                 }
                 await reloadAll()
+                guard joinedCount > 0 else {
+                    MobileHaptics.error()
+                    showToast("已导入 \(created.count) 项，但目标版本栈已不存在", tone: .warning)
+                    return
+                }
                 MobileHaptics.success()
-                showToast("已将 \(created.count) 项归入历史版本", tone: .success)
+                showToast("已将 \(joinedCount) 项归入历史版本", tone: .success)
                 if hasConnectedCloudBackend {
                     Task { await self.syncNow(quiet: true) }
                 }
@@ -2526,26 +2717,59 @@ final class MobileAppStore {
         }
     }
 
+    /// Runs a version stack change; an empty result (targets deleted elsewhere) counts as a failure.
+    private func performVersionStackMutation(
+        _ mutation: VersionStackMutation,
+        failurePrefix: String
+    ) async -> [AssetRecord]? {
+        do {
+            let updated = try await engine.manageVersionStack(mutation)
+            guard !updated.isEmpty else {
+                MobileHaptics.error()
+                showToast("\(failurePrefix)：目标素材已不存在", tone: .warning)
+                await reloadAll()
+                return nil
+            }
+            return updated
+        } catch {
+            MobileHaptics.error()
+            showToast("\(failurePrefix)：\(error.localizedDescription)", tone: .error)
+            await reloadAll()
+            return nil
+        }
+    }
+
+    private func syncAfterVersionStackChange() {
+        if hasConnectedCloudBackend {
+            Task { await self.syncNow(quiet: true) }
+        }
+    }
+
+    @discardableResult
     func joinVersionStack(
         assetID: UUID,
         targetAssetOrGroupID: UUID,
         editorName: String? = nil,
         changeNote: String? = nil,
         pinAsPrimary: Bool = false,
-        adoptTargetFolder: Bool = true
-    ) async {
-        do {
-            let updated = try await engine.manageVersionStack(
-                .join(
-                    assetID: assetID,
-                    targetAssetOrGroupID: targetAssetOrGroupID,
-                    editorName: editorName,
-                    changeNote: changeNote,
-                    pinAsPrimary: pinAsPrimary,
-                    adoptTargetFolder: adoptTargetFolder
-                )
-            )
-            await reloadAll()
+        adoptTargetFolder: Bool = true,
+        showSuccessToast: Bool = true
+    ) async -> Bool {
+        guard let updated = await performVersionStackMutation(
+            .join(
+                assetID: assetID,
+                targetAssetOrGroupID: targetAssetOrGroupID,
+                editorName: editorName,
+                changeNote: changeNote,
+                pinAsPrimary: pinAsPrimary,
+                adoptTargetFolder: adoptTargetFolder
+            ),
+            failurePrefix: "合并版本失败"
+        ), updated.contains(where: { $0.id == assetID }) else {
+            return false
+        }
+        await reloadAll()
+        if showSuccessToast {
             MobileHaptics.success()
             let joinedVer = updated.first(where: { $0.id == assetID })?.richMetadata?.versionStack?.displayVersionTag ?? "新版"
             showToast(
@@ -2554,99 +2778,99 @@ final class MobileAppStore {
                     : "已归入历史版本 (\(joinedVer))（原主版本锁定不变）",
                 tone: .success
             )
-            if hasConnectedCloudBackend {
-                Task { await self.syncNow(quiet: true) }
-            }
-        } catch {
-            MobileHaptics.error()
-            showToast("合并版本失败：\(error.localizedDescription)", tone: .error)
         }
+        syncAfterVersionStackChange()
+        return true
     }
 
+    @discardableResult
     func createVersionStack(
         assetIDs: [UUID],
         primaryAssetID: UUID? = nil,
         editorName: String? = nil,
         changeNote: String? = nil
-    ) async {
-        guard assetIDs.count >= 2 else { return }
-        do {
-            _ = try await engine.manageVersionStack(
-                .create(
-                    assetIDs: assetIDs,
-                    primaryAssetID: primaryAssetID,
-                    editorName: editorName,
-                    changeNote: changeNote
-                )
-            )
-            await reloadAll()
-            MobileHaptics.success()
-            showToast("已将 \(assetIDs.count) 项合并为历史版本", tone: .success)
-            if hasConnectedCloudBackend {
-                Task { await self.syncNow(quiet: true) }
-            }
-        } catch {
-            MobileHaptics.error()
-            showToast("合并版本失败：\(error.localizedDescription)", tone: .error)
+    ) async -> Bool {
+        guard assetIDs.count >= 2 else {
+            showToast("至少需要 2 项素材才能合并版本", tone: .warning)
+            return false
         }
+        guard let updated = await performVersionStackMutation(
+            .create(
+                assetIDs: assetIDs,
+                primaryAssetID: primaryAssetID,
+                editorName: editorName,
+                changeNote: changeNote
+            ),
+            failurePrefix: "合并版本失败"
+        ) else {
+            return false
+        }
+        await reloadAll()
+        let merged = Set(assetIDs).intersection(updated.map(\.id)).count
+        MobileHaptics.success()
+        showToast("已将 \(merged) 项合并为历史版本", tone: .success)
+        syncAfterVersionStackChange()
+        return true
     }
 
-    func setPrimaryVersion(assetID: UUID) async {
-        do {
-            let updated = try await engine.manageVersionStack(.setPrimary(assetID: assetID))
-            await reloadAll()
+    /// `showSuccessToast: false` lets callers (document merge) report a combined outcome themselves.
+    @discardableResult
+    func setPrimaryVersion(assetID: UUID, showSuccessToast: Bool = true) async -> Bool {
+        let previousPrimaryID = liveAsset(id: assetID).map { primaryVersionAsset(for: $0).id }
+        guard let updated = await performVersionStackMutation(
+            .setPrimary(assetID: assetID),
+            failurePrefix: "设置主版本失败"
+        ), updated.contains(where: { $0.id == assetID }) else {
+            return false
+        }
+        if let previousPrimaryID, previousPrimaryID != assetID {
+            replaceInCustomOrder(previousPrimaryID, with: assetID)
+        }
+        await reloadAll()
+        if showSuccessToast {
             MobileHaptics.success()
             let verTag = updated.first(where: { $0.id == assetID })?.richMetadata?.versionStack?.displayVersionTag ?? "当前版"
             showToast("已将 \(verTag) 锁定为对外主版本（分享与导出均指向此版）", tone: .success)
-            if hasConnectedCloudBackend {
-                Task { await self.syncNow(quiet: true) }
-            }
-        } catch {
-            MobileHaptics.error()
-            showToast("设置主版本失败：\(error.localizedDescription)", tone: .error)
         }
+        syncAfterVersionStackChange()
+        return true
     }
 
-    func unstackAsset(assetID: UUID) async {
-        do {
-            _ = try await engine.manageVersionStack(.unstack(assetID: assetID))
-            await reloadAll()
-            MobileHaptics.light()
-            showToast("已拆分为独立素材", tone: .info)
-            if hasConnectedCloudBackend {
-                Task { await self.syncNow(quiet: true) }
-            }
-        } catch {
-            MobileHaptics.error()
-            showToast("拆分为独立素材失败：\(error.localizedDescription)", tone: .error)
+    @discardableResult
+    func unstackAsset(assetID: UUID) async -> Bool {
+        guard await performVersionStackMutation(.unstack(assetID: assetID), failurePrefix: "拆分为独立素材失败") != nil else {
+            return false
         }
+        await reloadAll()
+        MobileHaptics.light()
+        showToast("已拆分为独立素材", tone: .info)
+        syncAfterVersionStackChange()
+        return true
     }
 
+    @discardableResult
     func updateVersionStackMetadata(
         assetID: UUID,
         versionLabel: String?,
         editorName: String?,
         changeNote: String?
-    ) async {
-        do {
-            _ = try await engine.manageVersionStack(
-                .updateMeta(
-                    assetID: assetID,
-                    versionLabel: versionLabel,
-                    editorName: editorName,
-                    changeNote: changeNote
-                )
-            )
-            await reloadAll()
-            MobileHaptics.success()
-            showToast("已更新版本信息", tone: .success)
-            if hasConnectedCloudBackend {
-                Task { await self.syncNow(quiet: true) }
-            }
-        } catch {
-            MobileHaptics.error()
-            showToast("更新版本信息失败：\(error.localizedDescription)", tone: .error)
+    ) async -> Bool {
+        guard await performVersionStackMutation(
+            .updateMeta(
+                assetID: assetID,
+                versionLabel: versionLabel,
+                editorName: editorName,
+                changeNote: changeNote
+            ),
+            failurePrefix: "更新版本信息失败"
+        ) != nil else {
+            return false
         }
+        await reloadAll()
+        MobileHaptics.success()
+        showToast("已更新版本信息", tone: .success)
+        syncAfterVersionStackChange()
+        return true
     }
 
     func retagAssets(_ ids: [UUID]) async {
@@ -2905,17 +3129,33 @@ final class MobileAppStore {
         }
     }
 
-    func addAssets(_ assetIDs: [UUID], toBoard boardID: UUID) async {
-        guard !assetIDs.isEmpty else { return }
-        guard var doc = try? await engine.fetchBoard(id: boardID) else {
-            showToast("未找到目标情绪板", tone: .error)
-            return
+    /// Adds assets to a board and reports the real outcome: read failure, board gone, already present
+    /// (still `true`, nothing to do) or saved. Success feedback only after the board was saved.
+    @discardableResult
+    func addAssets(_ assetIDs: [UUID], toBoard boardID: UUID) async -> Bool {
+        guard !assetIDs.isEmpty else {
+            showToast("没有可加入的素材", tone: .warning)
+            return false
+        }
+        let fetched: MoodboardDocument?
+        do {
+            fetched = try await engine.fetchBoard(id: boardID)
+        } catch {
+            MobileHaptics.error()
+            showToast("读取情绪板失败：\(error.localizedDescription)", tone: .error)
+            return false
+        }
+        guard var doc = fetched else {
+            MobileHaptics.error()
+            showToast("情绪板已不存在，可能已在其他设备上删除", tone: .warning)
+            boards = (try? await engine.fetchBoards()) ?? boards
+            return false
         }
         let existingIDs = Set(doc.referencedAssetIDs)
         let toAdd = assetIDs.filter { !existingIDs.contains($0) }
         guard !toAdd.isEmpty else {
             showToast("所选素材已在该情绪板中", tone: .info)
-            return
+            return true
         }
 
         let assetMap = await fetchAssetsByID(toAdd)
@@ -2946,9 +3186,13 @@ final class MobileAppStore {
             rowMaxH = max(rowMaxH, h)
         }
 
-        _ = await saveBoardDocument(doc, quiet: true)
+        guard await saveBoardDocument(doc, quiet: true) != nil else {
+            MobileHaptics.error()
+            return false
+        }
         MobileHaptics.success()
-        showToast("已加入情绪板「\(doc.title)」(\(toAdd.count) 项)", tone: .success)
+        showToast("已加入情绪板「\(doc.title)」（\(toAdd.count) 项）", tone: .success)
+        return true
     }
 
     func exportBoardPNGURL(document: MoodboardDocument, darkAppearance: Bool) async -> URL? {
