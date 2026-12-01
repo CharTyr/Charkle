@@ -30,9 +30,9 @@ public struct SidebarView: View {
     public let onRequestEmptyTrash: (() -> Void)?
     public let onSelectDestination: (SidebarDestination) -> Void
     public let onDropAssetsOntoFolder: ([UUID], UUID?) -> Void
-    public let onDropExternalOntoFolder: ([CaptureInput], UUID?) -> Void
+    public let onDropExternalOntoFolder: ([CaptureInput], UUID?, LocalImportMode?) -> Void
     public let onDropAssetsOntoBoard: ([UUID], UUID) -> Void
-    public let onDropExternalOntoBoard: ([CaptureInput], UUID) -> Void
+    public let onDropExternalOntoBoard: ([CaptureInput], UUID, LocalImportMode?) -> Void
 
     @Namespace private var expandedSelectionNamespace
     @Namespace private var collapsedSelectionNamespace
@@ -144,9 +144,9 @@ public struct SidebarView: View {
         onRequestEmptyTrash: (() -> Void)? = nil,
         onSelectDestination: @escaping (SidebarDestination) -> Void,
         onDropAssetsOntoFolder: @escaping ([UUID], UUID?) -> Void,
-        onDropExternalOntoFolder: @escaping ([CaptureInput], UUID?) -> Void,
+        onDropExternalOntoFolder: @escaping ([CaptureInput], UUID?, LocalImportMode?) -> Void,
         onDropAssetsOntoBoard: @escaping ([UUID], UUID) -> Void,
-        onDropExternalOntoBoard: @escaping ([CaptureInput], UUID) -> Void
+        onDropExternalOntoBoard: @escaping ([CaptureInput], UUID, LocalImportMode?) -> Void
     ) {
         self.coordinator = coordinator
         self.library = library
@@ -2399,6 +2399,7 @@ extension SidebarView {
     private func handleFolderHeaderDrop(providers: [NSItemProvider]) -> Bool {
         guard draggingSidebarSection == nil else { return false }
         guard !providers.isEmpty else { return false }
+        let override = LocalFileImportCoordinator.modifierOverride()
         let syncPayload = CharkleDragPasteboardResolver.resolveSynchronously(
             from: NSPasteboard(name: .drag),
             resolveCachedAssetID: { library.resolveInternalCachedAssetID(for: $0) }
@@ -2442,6 +2443,9 @@ extension SidebarView {
             } else if !internalAssetIDs.isEmpty {
                 return
             } else if !externalInputs.isEmpty {
+                guard let plan = await LocalFileImportCoordinator.prepare(
+                    externalInputs, surface: .mainWindow, override: override, coordinator: coordinator, library: library
+                ) else { return }
                 let beforeIDs = Set(library.folders.map(\.id))
                 let imported = await library.ingest(externalInputs, targetFolderID: nil)
                 let newRootFolders = library.folders.filter { !beforeIDs.contains($0.id) && $0.parentID == nil }
@@ -2450,9 +2454,10 @@ extension SidebarView {
                 }
                 if imported.isEmpty && newRootFolders.isEmpty {
                     coordinator.showToast(library.lastError ?? "导入文件夹失败", icon: "exclamationmark.triangle", tone: .warning)
-                } else {
+                } else if plan.mode == .copy || imported.isEmpty {
                     coordinator.showToast("已导入文件夹并整理 \(imported.count) 项素材", icon: "folder.badge.plus", tone: .success)
                 }
+                await LocalFileImportCoordinator.finish(plan, created: imported, coordinator: coordinator)
             }
         }
         return true
@@ -2460,6 +2465,7 @@ extension SidebarView {
 
     private func handleFolderSlotDrop(providers: [NSItemProvider], parentID: UUID?, insertIndex: Int) -> Bool {
         guard !providers.isEmpty else { return false }
+        let override = LocalFileImportCoordinator.modifierOverride()
         let syncPayload = CharkleDragPasteboardResolver.resolveSynchronously(
             from: NSPasteboard(name: .drag),
             resolveCachedAssetID: { library.resolveInternalCachedAssetID(for: $0) }
@@ -2524,6 +2530,9 @@ extension SidebarView {
                 }
                 return
             } else if !externalInputs.isEmpty {
+                guard let plan = await LocalFileImportCoordinator.prepare(
+                    externalInputs, surface: .mainWindow, override: override, coordinator: coordinator, library: library
+                ) else { return }
                 let beforeIDs = Set(library.folders.map(\.id))
                 let imported = await library.ingest(externalInputs, targetFolderID: parentID)
                 let newFolders = library.folders
@@ -2535,9 +2544,10 @@ extension SidebarView {
                 if let parentID { expandedFolderIDs.insert(parentID) }
                 if imported.isEmpty && newFolders.isEmpty {
                     coordinator.showToast(library.lastError ?? "导入目录失败", icon: "exclamationmark.triangle", tone: .warning)
-                } else {
+                } else if plan.mode == .copy || imported.isEmpty {
                     coordinator.showToast("已按序导入目录（\(imported.count) 项素材）", icon: "folder.badge.plus", tone: .success)
                 }
+                await LocalFileImportCoordinator.finish(plan, created: imported, coordinator: coordinator)
             }
         }
         return true
@@ -2545,6 +2555,7 @@ extension SidebarView {
 
     private func handleDrop(providers: [NSItemProvider], folderID: UUID?, boardID: UUID?) -> Bool {
         guard !providers.isEmpty else { return false }
+        let override = LocalFileImportCoordinator.modifierOverride()
         let syncPayload = CharkleDragPasteboardResolver.resolveSynchronously(
             from: NSPasteboard(name: .drag),
             resolveCachedAssetID: { library.resolveInternalCachedAssetID(for: $0) }
@@ -2629,13 +2640,13 @@ extension SidebarView {
                 if !internalIDs.isEmpty {
                     onDropAssetsOntoBoard(internalIDs, boardID)
                 } else if !externalInputs.isEmpty {
-                    onDropExternalOntoBoard(externalInputs, boardID)
+                    onDropExternalOntoBoard(externalInputs, boardID, override)
                 }
             } else {
                 if !internalIDs.isEmpty {
                     onDropAssetsOntoFolder(internalIDs, folderID)
                 } else if !externalInputs.isEmpty {
-                    onDropExternalOntoFolder(externalInputs, folderID)
+                    onDropExternalOntoFolder(externalInputs, folderID, override)
                 }
             }
         }

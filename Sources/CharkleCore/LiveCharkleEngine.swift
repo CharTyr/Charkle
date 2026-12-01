@@ -13,6 +13,7 @@ private let engineLogger = Logger(subsystem: "com.charkle.core", category: "Live
 public final actor LiveCharkleEngine: CharkleEngineProtocol {
     let database: LibraryDatabase
     let media: MediaPipeline
+    public nonisolated var libraryDataDirectory: URL { media.directory }
     let intelligence: IntelligenceEngine
     let curator: MoodboardCurator
     let driveSync: DriveSyncEngine
@@ -1922,7 +1923,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         )
     }
 
-    private static let skippedDirectoryNames: Set<String> = [
+    static let skippedDirectoryNames: Set<String> = [
         ".git", ".svn", ".hg", "node_modules", "__MACOSX", ".Trash", ".build", "DerivedData"
     ]
 

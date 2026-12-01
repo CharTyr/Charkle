@@ -723,6 +723,16 @@ public struct OnboardingView: View {
                     }
                 }
 
+                SettingsRow(title: "拖入本地文件时") {
+                    LocalImportModePicker(coordinator: coordinator)
+                        .accessibilityLabel("拖入本地文件时")
+                }
+                .background(cardBackground, in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous)
+                        .strokeBorder(SettingsPalette.border(for: colorScheme), lineWidth: CharkleTheme.hairlineWidth)
+                )
+
                 inlineFeedbackPill
             }
         )

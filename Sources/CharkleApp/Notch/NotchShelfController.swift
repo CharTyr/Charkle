@@ -727,6 +727,9 @@ public final class NotchShelfController {
             onCollectClipboard: { [weak self] in
                 self?.onCollectClipboard()
             },
+            onShowImportStatus: { [weak self] message in
+                self?.flashConfirmation(message)
+            },
             onOpenMainWindow: { [weak self] in
                 self?.collapse(force: true)
                 self?.onOpenMainWindow()
@@ -1511,6 +1514,7 @@ public final class NotchShelfController {
     }
 
     private func handleAppKitDrop(pasteboard: NSPasteboard, promiseReceivers: [NSFilePromiseReceiver]) -> Bool {
+        let override = LocalFileImportCoordinator.modifierOverride()
         let (targetFolderID, targetBoardID, destLabel) = resolvedDropTargets()
 
         // 1. Standard synchronous pasteboard payloads (files, images, URLs, X posts, hex colors, text)
@@ -1539,6 +1543,9 @@ public final class NotchShelfController {
                 showProcessing("正在解析网页缩略图…")
             }
             Task { @MainActor in
+                guard let plan = await LocalFileImportCoordinator.prepare(
+                    directInputs, surface: .background, override: override, coordinator: coordinator, library: library
+                ) else { return }
                 let created = await library.ingestAndDetectStackPrompt(
                     directInputs,
                     targetFolderID: targetFolderID,
@@ -1554,7 +1561,9 @@ public final class NotchShelfController {
                     flashConfirmation(library.lastError ?? "未能收入内容或素材已存在")
                     return
                 }
+                let moveSummary = await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator)
                 if coordinator.pendingVersionStackPrompt?.source == .notchShelf {
+                    if let moveSummary { flashConfirmation(moveSummary) }
                     expand(trigger: .statusBanner, pinOpen: true)
                     panel?.makeKey()
                     return
@@ -1570,7 +1579,7 @@ public final class NotchShelfController {
                 } else {
                     message = "已收入「\(destLabel)」(\(count) 项)"
                 }
-                flashConfirmation(message)
+                flashConfirmation(moveSummary ?? message)
             }
             return true
         }

@@ -470,8 +470,13 @@ public final class AppCoordinatorStore {
         didSet { defaults.set(renameFileWithTitle.rawValue, forKey: Keys.renameFileWithTitle) }
     }
 
+    public var localImportMode: LocalImportMode {
+        didSet { defaults.set(localImportMode.rawValue, forKey: Keys.localImportMode) }
+    }
+
     private enum Keys {
         static let renameFileWithTitle = "charkle.renameFileWithTitle"
+        static let localImportMode = "charkle.localImportMode"
         static let notchShelfEnabled = "charkle.notchShelfEnabled"
         static let notchHoverTriggerEnabled = "charkle.notchHoverTriggerEnabled"
         static let notchPresentationMode = "charkle.notchPresentationMode"
@@ -502,6 +507,8 @@ public final class AppCoordinatorStore {
         self.defaults = defaults
         self.renameFileWithTitle = defaults.string(forKey: Keys.renameFileWithTitle)
             .flatMap(RenameFileWithTitle.init(rawValue:)) ?? .ask
+        self.localImportMode = defaults.string(forKey: Keys.localImportMode)
+            .flatMap(LocalImportMode.init(rawValue:)) ?? .ask
         self.notchShelfEnabled = defaults.object(forKey: Keys.notchShelfEnabled) as? Bool ?? true
         self.notchHoverTriggerEnabled = defaults.object(forKey: Keys.notchHoverTriggerEnabled) as? Bool ?? true
         self.notchPresentationMode = defaults.string(forKey: Keys.notchPresentationMode)

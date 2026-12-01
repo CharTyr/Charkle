@@ -2025,6 +2025,49 @@ public final class LibraryStore {
 
     // MARK: - Ingestion (Single Source of Truth)
 
+    public func localImportProtectedRoots() async -> [URL] {
+        let dataDirectory = (engine as? LiveCharkleEngine)?.libraryDataDirectory
+        return await Self.resolveLocalImportProtectedRoots(dataDirectory: dataDirectory, config: engine.syncConfig())
+    }
+
+    @concurrent
+    private nonisolated static func resolveLocalImportProtectedRoots(dataDirectory: URL?, config: DriveSyncConfig) async -> [URL] {
+        let fileManager = FileManager.default
+        var roots = [
+            fileManager.temporaryDirectory,
+            URL(fileURLWithPath: "/private/var/folders", isDirectory: true),
+            URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+        ]
+        roots += fileManager.urls(for: .cachesDirectory, in: .userDomainMask)
+        if let dataDirectory {
+            roots.append(dataDirectory)
+        }
+
+        let profiles = config.resolvedBackends
+        var configuredPaths = [config.localLibraryPath, config.iCloudCustomFolderPath, config.mountPath]
+        for profile in profiles {
+            configuredPaths += [profile.localLibraryPath, profile.iCloudCustomFolderPath, profile.mountPath]
+        }
+        for rawPath in configuredPaths {
+            let path = (rawPath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+            if path.hasPrefix("/") { roots.append(URL(fileURLWithPath: path, isDirectory: true)) }
+        }
+        let cloudDocs = ICloudDriveTransport.macOSCloudDocsURL()
+        for profile in profiles {
+            let container = profile.iCloudContainerIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            let base = cloudDocs ?? (profile.mode == .iCloudDrive
+                ? fileManager.url(forUbiquityContainerIdentifier: container.isEmpty ? nil : container)?
+                    .appending(path: "Documents", directoryHint: .isDirectory)
+                : nil)
+            guard let base else { continue }
+            let segments = profile.iCloudFolderName.split(separator: "/")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && $0 != "." && $0 != ".." }
+            roots.append(base.appending(path: segments.isEmpty ? "Charkle" : segments.joined(separator: "/"), directoryHint: .isDirectory))
+        }
+        return roots
+    }
+
     @discardableResult
     public func ingest(
         _ inputs: [CaptureInput],

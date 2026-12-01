@@ -118,6 +118,16 @@ public struct LibrarySettingsPane: View {
             }
 
             SettingsSection("导入与整理") {
+                SettingsRow(
+                    title: "本地文件导入方式",
+                    subtitle: "移动：导入成功后原文件移到废纸篓"
+                ) {
+                    LocalImportModePicker(coordinator: coordinator)
+                        .accessibilityLabel("本地文件导入方式")
+                }
+
+                SettingsCardDivider()
+
                 SettingsRow(title: "改标题时同时重命名文件") {
                     Picker("改标题时同时重命名文件", selection: Binding(
                         get: { coordinator.renameFileWithTitle },
@@ -688,5 +698,17 @@ public struct LibrarySettingsPane: View {
         case .directAPIWithGDirect, .gdirectMount:
             return !draftTargetConfig.rootFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
+    }
+}
+
+struct LocalImportModePicker: View {
+    @Bindable var coordinator: AppCoordinatorStore
+
+    var body: some View {
+        CharkleSegmentedControl(
+            selection: $coordinator.localImportMode,
+            items: LocalImportMode.allCases.map { .init($0, title: $0.localizedTitle) },
+            fullWidth: false
+        )
     }
 }

@@ -613,6 +613,7 @@ public final class CharkleRuntime {
             coordinator.showToast("剪贴板暂无可收藏的图片、链接或文本", icon: "doc.on.clipboard", tone: .warning)
             return
         }
+        let override: LocalImportMode? = library.internalPasteboardAssets() == nil ? nil : .copy
         let hasSocialPost = inputs.contains { input in
             if case .webURL(let url, _, _) = input { return SocialPostURLParser.parse(url) != nil }
             return false
@@ -637,6 +638,9 @@ public final class CharkleRuntime {
             coordinator.showToast("正在解析网页缩略图…", icon: "safari")
         }
         Task {
+            guard let plan = await LocalFileImportCoordinator.prepare(
+                inputs, surface: .background, override: override, coordinator: coordinator, library: library
+            ) else { return }
             let created = await library.ingest(inputs, targetFolderID: folderID, targetBoardID: boardID)
             if let boardID, !created.isEmpty {
                 if !coordinator.isMinimalCaptureMode {
@@ -666,8 +670,12 @@ public final class CharkleRuntime {
                 msg = "剪贴板已收入「\(destLabel)」(\(count) 项)"
                 icon = "doc.on.clipboard.fill"
             }
-            coordinator.showToast(msg, icon: icon, tone: .success)
-            notchController?.flashConfirmation(msg)
+            if let moveSummary = await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator) {
+                notchController?.flashConfirmation(moveSummary)
+            } else {
+                coordinator.showToast(msg, icon: icon, tone: .success)
+                notchController?.flashConfirmation(msg)
+            }
         }
     }
 
@@ -1046,9 +1054,21 @@ private struct CharkleMenuBarContentView: View {
     }
 }
 
+private nonisolated struct PasteAndMoveKey: FocusedValueKey {
+    typealias Value = @MainActor () -> Void
+}
+
+extension FocusedValues {
+    var pasteAndMove: (@MainActor () -> Void)? {
+        get { self[PasteAndMoveKey.self] }
+        set { self[PasteAndMoveKey.self] = newValue }
+    }
+}
+
 @main
 struct CharkleApp: App {
     @NSApplicationDelegateAdaptor(CharkleAppDelegate.self) private var appDelegate
+    @FocusedValue(\.pasteAndMove) private var pasteAndMove
     private let runtime = CharkleRuntime.shared
 
     var body: some Scene {
@@ -1154,6 +1174,12 @@ struct CharkleApp: App {
             }
 
             CommandGroup(after: .pasteboard) {
+                Button("粘贴并移动") {
+                    pasteAndMove?()
+                }
+                .keyboardShortcut("v", modifiers: [.command, .option])
+                .disabled(pasteAndMove == nil || Self.isEditingTextInKeyWindow())
+
                 Button("移至废纸篓") {
                     if Self.isEditingTextInKeyWindow() {
                         _ = NSApp?.sendAction(#selector(NSResponder.deleteToBeginningOfLine(_:)), to: nil, from: nil)
