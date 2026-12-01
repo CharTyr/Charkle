@@ -991,6 +991,7 @@ public struct InspectorView: View {
                                         .scaleEffect(star == asset.rating && !reduceMotion ? 1.08 : 1.0)
                                         .animation(CharkleMotion.accessible(CharkleMotion.microOvershoot, reduced: reduceMotion), value: asset.rating)
                                 }
+                                .accessibilityLabel("\(star) 星")
                                 .buttonStyle(CharkleTactileButtonStyle())
                             }
                         }
@@ -1145,7 +1146,10 @@ public struct InspectorView: View {
                             ForEach(moodboards.boards) { board in
                                 Button(board.title) {
                                     Task {
-                                        await moodboards.addAssetsToSpecificBoard(boardID: board.id, assets: [asset])
+                                        guard await moodboards.addAssetsToSpecificBoard(boardID: board.id, assets: [asset]) else {
+                                            coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                            return
+                                        }
                                         coordinator.showToast("已加入情绪板「\(board.title)」", icon: "rectangle.3.group")
                                     }
                                 }
@@ -2489,6 +2493,7 @@ public struct InspectorView: View {
                                                 .font(.system(size: 14))
                                                 .foregroundStyle(Color(charkleHex: "#E5B243"))
                                         }
+                                        .accessibilityLabel("设为 \(star) 星")
                                         .buttonStyle(CharkleTactileButtonStyle())
                                     }
                                 }
@@ -3420,12 +3425,15 @@ public struct InspectorView: View {
                             if asset.id != resolvedPrimary.id {
                                 Button {
                                     Task {
-                                        _ = await library.setPrimaryVersion(asset.id)
+                                        guard await library.setPrimaryVersion(asset.id) else {
+                                            coordinator.showToast("设为主版本失败：\(library.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                            return
+                                        }
                                         let vNum = asset.richMetadata?.versionStack?.versionNumber ?? 1
                                         coordinator.showToast("已将 v\(vNum) 设为主版本", icon: "pin.fill", tone: .success)
                                     }
                                 } label: {
-                                    Label("设为主版", systemImage: "pin.fill")
+                                    Label("设为主版本", systemImage: "pin.fill")
                                 }
                                 .buttonStyle(.charkle(.standard, size: .xs))
                                 .fixedSize()
@@ -3576,7 +3584,10 @@ public struct InspectorView: View {
                                     if !isPrimary {
                                         Button {
                                             Task {
-                                                _ = await library.setPrimaryVersion(ver.id)
+                                                guard await library.setPrimaryVersion(ver.id) else {
+                                                    coordinator.showToast("设为主版本失败：\(library.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                                    return
+                                                }
                                                 coordinator.showToast("已将 v\(vNum) 设为主版本", icon: "pin.fill", tone: .success)
                                             }
                                         } label: {
@@ -3636,7 +3647,10 @@ public struct InspectorView: View {
                     if siblings.count > 1 {
                         Button {
                             Task {
-                                _ = await library.unstackVersion(asset.id)
+                                guard await library.unstackVersion(asset.id) else {
+                                    coordinator.showToast("拆分为独立素材失败：\(library.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                    return
+                                }
                                 coordinator.showToast("已拆分为独立素材", icon: "rectangle.portrait.and.arrow.right")
                             }
                         } label: {

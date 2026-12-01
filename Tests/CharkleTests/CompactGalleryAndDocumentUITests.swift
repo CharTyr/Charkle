@@ -545,7 +545,7 @@ struct CompactGalleryAndDocumentUITests {
         #expect(inspector.contains("CharkleDisclosureGroup(isExpanded: $isVersionStackExpanded"))
         #expect(inspector.contains("siblings.enumerated()).reversed()"))
         #expect(inspector.contains("Label(\"对比差异\""))
-        #expect(inspector.contains("Label(\"设为主版\""))
+        #expect(inspector.contains("Label(\"设为主版本\""))
         #expect(inspector.contains("Label(\"拆分为独立素材\""))
         #expect(inspector.contains("CharkleColorSwatchStrip("))
         #expect(inspector.contains("isExpanded: $isOCRExpanded"))

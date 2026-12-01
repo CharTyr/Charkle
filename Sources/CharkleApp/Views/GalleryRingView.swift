@@ -603,7 +603,7 @@ public struct GalleryRingView: View {
                 }
                 if let onSetPrimaryVersion {
                     if stack.isPinnedPrimary {
-                        let primaryItem = NSMenuItem(title: "设为主版本", action: nil, keyEquivalent: "")
+                        let primaryItem = NSMenuItem(title: "当前主版本", action: nil, keyEquivalent: "")
                         primaryItem.state = .on
                         primaryItem.isEnabled = false
                         versionSub.addItem(primaryItem)

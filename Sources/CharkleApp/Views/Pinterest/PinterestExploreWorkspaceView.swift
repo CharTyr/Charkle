@@ -392,6 +392,7 @@ public struct PinterestExploreWorkspaceView: View {
                                 .font(.system(size: 12))
                                 .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme).opacity(0.72))
                         }
+                        .accessibilityLabel("清除搜索")
                         .buttonStyle(.plain)
                     }
                 }
@@ -693,6 +694,7 @@ public struct PinterestExploreWorkspaceView: View {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 12, weight: .semibold))
                 }
+                .accessibilityLabel("收起托盘")
                 .buttonStyle(CharkleButtonStyle(.subtle, size: .icon, iconDimension: 26))
             }
             .padding(.horizontal, 16)
@@ -947,7 +949,7 @@ public struct PinterestExploreWorkspaceView: View {
                         .foregroundStyle(activeAccent)
                 }
 
-                Text("Pinterest 灵感空间")
+                Text("Pinterest 空间")
                     .font(CharkleTheme.text(.title, weight: .semibold))
 
                 Button {
@@ -1054,6 +1056,7 @@ public struct PinterestExploreWorkspaceView: View {
 
 private struct PinterestPinDetailOverlayMac: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var controller: PinterestExploreController
     let pin: PinterestPin
     let isSingleImporting: Bool
@@ -1174,7 +1177,7 @@ private struct PinterestPinDetailOverlayMac: View {
                             ZStack(alignment: .topTrailing) {
                                 Color.black.opacity(0.84)
                                     .onTapGesture {
-                                        withAnimation(.easeOut(duration: 0.16)) { isImageExpanded = false }
+                                        withAnimation(CharkleMotion.accessible(.easeOut(duration: 0.16), reduced: reduceMotion)) { isImageExpanded = false }
                                     }
                                 PinterestRemoteThumbMac(
                                     url: pin.originalURL,
@@ -1185,10 +1188,10 @@ private struct PinterestPinDetailOverlayMac: View {
                                 )
                                 .padding(24)
                                 .onTapGesture {
-                                    withAnimation(.easeOut(duration: 0.16)) { isImageExpanded = false }
+                                    withAnimation(CharkleMotion.accessible(.easeOut(duration: 0.16), reduced: reduceMotion)) { isImageExpanded = false }
                                 }
                                 Button {
-                                    withAnimation(.easeOut(duration: 0.16)) { isImageExpanded = false }
+                                    withAnimation(CharkleMotion.accessible(.easeOut(duration: 0.16), reduced: reduceMotion)) { isImageExpanded = false }
                                 } label: {
                                     Image(systemName: "xmark")
                                         .font(.system(size: 13, weight: .bold))
@@ -1196,6 +1199,7 @@ private struct PinterestPinDetailOverlayMac: View {
                                         .frame(width: 32, height: 32)
                                         .background(Color.white.opacity(0.18), in: Circle())
                                 }
+                                .accessibilityLabel("关闭大图")
                                 .buttonStyle(.plain)
                                 .padding(16)
                             }
@@ -1238,7 +1242,7 @@ private struct PinterestPinDetailOverlayMac: View {
         return HStack(alignment: .top, spacing: 20) {
             // Left: Exact-aspect high-res Pin Visual (zero pillarbox dead space; click to expand)
             Button {
-                withAnimation(.easeOut(duration: 0.16)) { isImageExpanded = true }
+                withAnimation(CharkleMotion.accessible(.easeOut(duration: 0.16), reduced: reduceMotion)) { isImageExpanded = true }
             } label: {
                 ZStack(alignment: .topLeading) {
                     PinterestRemoteThumbMac(
@@ -1567,6 +1571,7 @@ private struct PinterestBoardImportSheetMac: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 12, weight: .semibold))
                 }
+                .accessibilityLabel("关闭")
                 .buttonStyle(CharkleButtonStyle(.subtle, size: .icon, iconDimension: 28))
                 .disabled(controller.isImportingBoards)
             }

@@ -801,7 +801,10 @@ public struct CompactIndexGalleryView: View {
                     parentSelfPrefix: "放入"
                 ) { folderID in
                     Task {
-                        await library.moveAssets(targets, toFolderID: folderID)
+                        guard await library.moveAssets(targets, toFolderID: folderID) else {
+                            coordinator.showToast("移动失败：\(library.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                            return
+                        }
                         let destName = folderID.flatMap { library.folder(byID: $0)?.name } ?? "收件箱"
                         coordinator.showToast("已归档至「\(destName)」", icon: "folder")
                     }
@@ -819,7 +822,10 @@ public struct CompactIndexGalleryView: View {
                     Button {
                         let resolved = targets.compactMap { library.allAssetsByID[$0] }
                         Task {
-                            await moodboards.addAssetsToSpecificBoard(boardID: activeBoard.id, assets: resolved)
+                            guard await moodboards.addAssetsToSpecificBoard(boardID: activeBoard.id, assets: resolved) else {
+                                coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                return
+                            }
                             coordinator.showToast("已加入情绪板「\(activeBoard.title)」", icon: "rectangle.3.group")
                         }
                     } label: {
@@ -830,7 +836,10 @@ public struct CompactIndexGalleryView: View {
                     Button(board.title) {
                         let resolved = targets.compactMap { library.allAssetsByID[$0] }
                         Task {
-                            await moodboards.addAssetsToSpecificBoard(boardID: board.id, assets: resolved)
+                            guard await moodboards.addAssetsToSpecificBoard(boardID: board.id, assets: resolved) else {
+                                coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                return
+                            }
                             coordinator.showToast("已加入情绪板「\(board.title)」", icon: "rectangle.3.group")
                         }
                     }

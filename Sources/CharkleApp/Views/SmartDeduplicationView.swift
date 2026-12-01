@@ -499,6 +499,7 @@ public struct SmartDeduplicationView: View {
                     .frame(width: 22, height: 22)
                     .contentShape(Rectangle())
             }
+            .accessibilityLabel(isEnabled ? "取消选择此组" : "选择此组")
             .buttonStyle(.plain)
 
             if let keeperAsset = keeper?.asset {

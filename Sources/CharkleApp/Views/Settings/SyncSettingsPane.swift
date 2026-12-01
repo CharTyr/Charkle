@@ -299,6 +299,7 @@ public struct SyncSettingsPane: View {
                     .font(.system(size: 15))
                     .foregroundStyle(.secondary)
             }
+            .accessibilityLabel("更多操作")
             .menuStyle(.button)
             .buttonStyle(CharkleMenuTriggerButtonStyle())
             .menuIndicator(.hidden)

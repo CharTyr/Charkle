@@ -21,6 +21,8 @@ public struct VideoDownloadModal: View {
     @State private var selectedOptionID: String? = nil
     @State private var storagePolicy: VideoBookmarkStoragePolicy = .temporaryCache
     @State private var isProbing: Bool = true
+    /// Monotonic probe generation: a slower, older probe response never overwrites a newer one.
+    @State private var probeGeneration: Int = 0
     @State private var isDownloading: Bool = false
     @State private var errorMessage: String? = nil
     @State private var loginPlatformSheet: VideoAuthPlatform? = nil
@@ -117,6 +119,7 @@ public struct VideoDownloadModal: View {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11.5, weight: .medium))
                 }
+                .accessibilityLabel("重新探测清晰度")
                 .buttonStyle(SettingsSecondaryButtonStyle())
                 .disabled(isProbing || isDownloading)
                 .charkleTooltip("重新探测清晰度", group: "video-dl", edge: .bottom)
@@ -453,11 +456,19 @@ public struct VideoDownloadModal: View {
     }
 
     private func runProbe() async {
+        probeGeneration += 1
+        let generation = probeGeneration
         isProbing = true
         errorMessage = nil
-        defer { isProbing = false }
+        // A new probe supersedes the old options: never let a stale choice be downloaded after it fails.
+        probeResult = nil
+        selectedOptionID = nil
+        defer {
+            if generation == probeGeneration { isProbing = false }
+        }
         do {
             let result = try await library.probeBookmarkVideoDownloadOptions(assetID: asset.id)
+            guard generation == probeGeneration else { return }
             probeResult = result
             if let rec = result.recommendedOptionID,
                result.options.contains(where: { $0.id == rec }) {
@@ -468,6 +479,7 @@ public struct VideoDownloadModal: View {
                 selectedOptionID = result.options.first?.id
             }
         } catch {
+            guard generation == probeGeneration else { return }
             errorMessage = error.localizedDescription
         }
     }

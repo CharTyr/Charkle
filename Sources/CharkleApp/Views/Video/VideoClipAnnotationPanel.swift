@@ -83,6 +83,7 @@ struct VideoClipAnnotationPanel: View {
                         .frame(width: 24, height: 24)
                         .background(Color.white.opacity(0.14), in: Circle())
                 }
+                .accessibilityLabel(bridge.isPlaying ? "暂停" : "播放")
                 .buttonStyle(CharkleTactileButtonStyle())
                 .disabled(!bridge.isSeekable)
                 .charkleTooltip(bridge.isPlaying ? "暂停" : "播放", group: "clip-studio", edge: .top)
@@ -498,6 +499,7 @@ struct VideoClipAnnotationPanel: View {
                             in: Circle()
                         )
                 }
+                .accessibilityLabel(isLooping ? "取消区间循环" : "区间循环播放")
                 .buttonStyle(.plain)
                 .charkleTooltip(isLooping ? "取消区间循环" : "A-B 区间循环播放", group: "clip-card", edge: .top)
 
@@ -510,6 +512,7 @@ struct VideoClipAnnotationPanel: View {
                         .frame(width: 22, height: 22)
                         .background(Color.white.opacity(0.08), in: Circle())
                 }
+                .accessibilityLabel("编辑片段")
                 .buttonStyle(.plain)
                 .charkleTooltip("编辑片段", group: "clip-card", edge: .top)
 
@@ -522,6 +525,7 @@ struct VideoClipAnnotationPanel: View {
                         .frame(width: 22, height: 22)
                         .background(Color.white.opacity(0.08), in: Circle())
                 }
+                .accessibilityLabel("删除片段")
                 .buttonStyle(.plain)
                 .charkleTooltip("删除片段", group: "clip-card", edge: .top)
             }

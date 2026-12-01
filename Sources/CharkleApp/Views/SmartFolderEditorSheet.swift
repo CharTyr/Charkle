@@ -137,6 +137,7 @@ public struct SmartFolderEditorSheet: View {
                                                 Image(systemName: "xmark")
                                                     .font(.system(size: 8.5, weight: .bold))
                                             }
+                                            .accessibilityLabel("移除标签 \(tag)")
                                             .buttonStyle(.plain)
                                         }
                                         .foregroundStyle(.white)
@@ -256,6 +257,7 @@ public struct SmartFolderEditorSheet: View {
                                                 Image(systemName: "xmark")
                                                     .font(.system(size: 8, weight: .bold))
                                             }
+                                            .accessibilityLabel("移除颜色 \(hex)")
                                             .buttonStyle(.plain)
                                         }
                                         .padding(.horizontal, 7)

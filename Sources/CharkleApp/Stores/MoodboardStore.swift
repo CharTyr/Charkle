@@ -604,6 +604,20 @@ public final class MoodboardStore {
         await refreshCandidates(for: nil)
     }
 
+    /// Appends to the active board and immediately flushes the debounced save, returning whether the
+    /// write actually reached disk so callers only report success for persisted placements.
+    public func appendAssetsAndPersist(_ assets: [AssetRecord], at worldPoint: BoardPoint? = nil) async -> Bool {
+        guard !assets.isEmpty else { return true }
+        guard activeBoard != nil else {
+            lastError = "当前没有打开的情绪板"
+            return false
+        }
+        await appendAssets(assets, at: worldPoint)
+        lastError = nil
+        await flushPendingSave()
+        return lastError == nil
+    }
+
     public func appendAssets(_ assets: [AssetRecord], at worldPoint: BoardPoint? = nil) async {
         guard var board = activeBoard, !assets.isEmpty else { return }
         let existingMaxZ = board.nodes.map(\.zIndex).max() ?? 0
@@ -641,13 +655,26 @@ public final class MoodboardStore {
         await refreshCandidates(for: swappingNodeID)
     }
 
-    public func addAssetsToSpecificBoard(boardID: UUID, assets: [AssetRecord]) async {
-        guard !assets.isEmpty else { return }
+    /// Returns `false` (with `lastError` populated) when the target board could not be read or saved,
+    /// so callers never surface a success toast for assets that never reached the board.
+    @discardableResult
+    public func addAssetsToSpecificBoard(boardID: UUID, assets: [AssetRecord]) async -> Bool {
+        guard !assets.isEmpty else { return true }
         if activeBoard?.id == boardID {
-            await appendAssets(assets, at: nil)
-            return
+            return await appendAssetsAndPersist(assets, at: nil)
         }
-        guard var doc = try? await engine.fetchBoard(id: boardID) else { return }
+        lastError = nil
+        let fetched: MoodboardDocument?
+        do {
+            fetched = try await engine.fetchBoard(id: boardID)
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+        guard var doc = fetched else {
+            lastError = "目标情绪板已不存在"
+            return false
+        }
         let baseZ = doc.nodes.map(\.zIndex).max() ?? 0
         for (idx, asset) in assets.enumerated() {
             let n = doc.nodes.count
@@ -670,8 +697,14 @@ public final class MoodboardStore {
         if let palette = try? await engine.extractBoardPalette(assetIDs: doc.referencedAssetIDs, count: 6), !palette.isEmpty {
             doc.extractedPalette = palette
         }
-        _ = try? await engine.saveBoard(doc)
+        do {
+            _ = try await engine.saveBoard(doc)
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
         await refreshBoards()
+        return true
     }
 
     public func syncBoardPalette() async {

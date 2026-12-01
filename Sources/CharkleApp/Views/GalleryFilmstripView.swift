@@ -24,6 +24,9 @@ public struct GalleryFilmstripView: View {
     @Binding public var selectedAssetIDs: Set<UUID>
     public let topContentInset: CGFloat
     public let resolveOriginalURL: (UUID) async -> URL?
+    /// Cache-eviction lease hooks so a playing original is never evicted underneath the preview.
+    public let beginPlaybackLease: (UUID) async -> UUID?
+    public let endPlaybackLease: (UUID) async -> Void
     public let onOpenQuickLook: (AssetRecord) -> Void
     public let onMarkOpened: (UUID) -> Void
     public let onSetRating: ([UUID], Int) -> Void
@@ -57,6 +60,7 @@ public struct GalleryFilmstripView: View {
     @State private var previewImageAssetID: UUID?
     @State private var activeOriginalURL: URL?
     @State private var previewLoadTask: Task<Void, Never>?
+    @State private var playbackLeaseToken: UUID?
 
     // Interactive Preview Transform State (1:1 parity with QuickLookOverlayView)
     @State private var zoomScale: CGFloat = 1.0
@@ -79,6 +83,8 @@ public struct GalleryFilmstripView: View {
         selectedAssetIDs: Binding<Set<UUID>>,
         topContentInset: CGFloat = 76,
         resolveOriginalURL: @escaping (UUID) async -> URL? = { _ in nil },
+        beginPlaybackLease: @escaping (UUID) async -> UUID? = { _ in nil },
+        endPlaybackLease: @escaping (UUID) async -> Void = { _ in },
         onOpenQuickLook: @escaping (AssetRecord) -> Void,
         onMarkOpened: @escaping (UUID) -> Void,
         onSetRating: @escaping ([UUID], Int) -> Void,
@@ -117,6 +123,8 @@ public struct GalleryFilmstripView: View {
         self._selectedAssetIDs = selectedAssetIDs
         self.topContentInset = topContentInset
         self.resolveOriginalURL = resolveOriginalURL
+        self.beginPlaybackLease = beginPlaybackLease
+        self.endPlaybackLease = endPlaybackLease
         self.onOpenQuickLook = onOpenQuickLook
         self.onMarkOpened = onMarkOpened
         self.onSetRating = onSetRating
@@ -280,6 +288,7 @@ public struct GalleryFilmstripView: View {
                                     .frame(width: 34, height: 34)
                                     .charkleLiquidGlass(.regular, in: Circle(), interactive: true)
                             }
+                            .accessibilityLabel("上一张")
                             .buttonStyle(CharkleTactileButtonStyle())
                             .opacity((currentIndex ?? 0) > 0 ? 1 : 0.25)
                             .disabled((currentIndex ?? 0) == 0)
@@ -295,6 +304,7 @@ public struct GalleryFilmstripView: View {
                                     .frame(width: 34, height: 34)
                                     .charkleLiquidGlass(.regular, in: Circle(), interactive: true)
                             }
+                            .accessibilityLabel("下一张")
                             .buttonStyle(CharkleTactileButtonStyle())
                             .opacity((currentIndex ?? assets.count) < assets.count - 1 ? 1 : 0.25)
                             .disabled((currentIndex ?? assets.count) >= assets.count - 1)
@@ -339,6 +349,7 @@ public struct GalleryFilmstripView: View {
                 } else {
                     previewLoadTask?.cancel()
                     previewLoadTask = nil
+                    releasePlaybackLease()
                     previewImage = nil
                     previewImageAssetID = nil
                     activeOriginalURL = nil
@@ -357,6 +368,7 @@ public struct GalleryFilmstripView: View {
             .onDisappear {
                 previewLoadTask?.cancel()
                 previewLoadTask = nil
+                releasePlaybackLease()
                 previewImage = nil
                 previewImageAssetID = nil
                 activeOriginalURL = nil
@@ -827,6 +839,7 @@ public struct GalleryFilmstripView: View {
                                 .scaleEffect(star == asset.rating && !reduceMotion ? 1.08 : 1.0)
                                 .animation(CharkleMotion.accessible(CharkleMotion.microOvershoot, reduced: reduceMotion), value: asset.rating)
                         }
+                        .accessibilityLabel("\(star) 星")
                         .buttonStyle(.plain)
                     }
                 }
@@ -1044,10 +1057,8 @@ public struct GalleryFilmstripView: View {
                     }
                     if let onSetPrimaryVersion {
                         if stack.isPinnedPrimary {
-                            Button {} label: {
-                                Label("设为主版本", systemImage: "checkmark")
-                            }
-                            .disabled(true)
+                            // Status row (not a disabled command) so "already primary" never reads as "unavailable".
+                            Label("当前主版本", systemImage: "checkmark")
                         } else {
                             Button {
                                 onSetPrimaryVersion(item.id)
@@ -1305,8 +1316,16 @@ public struct GalleryFilmstripView: View {
         selectedAssetIDs = [target.id]
     }
 
+    private func releasePlaybackLease() {
+        guard let token = playbackLeaseToken else { return }
+        playbackLeaseToken = nil
+        let end = endPlaybackLease
+        Task { await end(token) }
+    }
+
     private func loadPreview(for id: UUID) {
         previewLoadTask?.cancel()
+        releasePlaybackLease()
         activeOriginalURL = nil
         if let cachedOrig = loader.cachedOriginalImage(for: id) {
             previewImageAssetID = id
@@ -1333,7 +1352,17 @@ public struct GalleryFilmstripView: View {
                 }
             }
         }
+        let wantsPlaybackLease = targetAsset.map {
+            $0.mediaKind == .video || $0.mediaKind == .audio || $0.mediaKind == .webBookmark
+        } ?? false
         previewLoadTask = Task {
+            if wantsPlaybackLease, let token = await beginPlaybackLease(id) {
+                guard !Task.isCancelled else {
+                    await endPlaybackLease(token)
+                    return
+                }
+                playbackLeaseToken = token
+            }
             let orig = await resolveOriginalURL(id)
             guard !Task.isCancelled else { return }
             activeOriginalURL = orig

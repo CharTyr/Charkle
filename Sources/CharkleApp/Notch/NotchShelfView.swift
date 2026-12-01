@@ -680,7 +680,10 @@ public struct NotchShelfView: View {
                         if let activeID = coordinator.activeMoodboardID ?? moodboards.boards.first?.id {
                             let items = ids.compactMap { library.allAssetsByID[$0] }
                             Task {
-                                await moodboards.addAssetsToSpecificBoard(boardID: activeID, assets: items)
+                                guard await moodboards.addAssetsToSpecificBoard(boardID: activeID, assets: items) else {
+                                    coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                    return
+                                }
                                 let title = moodboards.boards.first(where: { $0.id == activeID })?.title ?? "情绪板"
                                 coordinator.showToast("已加入「\(title)」(\(items.count) 项)", icon: "rectangle.3.group")
                             }
@@ -692,7 +695,10 @@ public struct NotchShelfView: View {
                     },
                     onMoveToFolder: { ids, folderID in
                         Task {
-                            await library.moveAssets(ids, toFolderID: folderID)
+                            guard await library.moveAssets(ids, toFolderID: folderID) else {
+                                coordinator.showToast("移动失败：\(library.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                return
+                            }
                             coordinator.showToast("已移动 \(ids.count) 项素材", icon: "folder")
                         }
                     },
@@ -769,7 +775,10 @@ public struct NotchShelfView: View {
                         guard !items.isEmpty else { return }
                         let title = moodboards.boards.first(where: { $0.id == boardID })?.title ?? "情绪板"
                         Task {
-                            await moodboards.addAssetsToSpecificBoard(boardID: boardID, assets: items)
+                            guard await moodboards.addAssetsToSpecificBoard(boardID: boardID, assets: items) else {
+                                coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                return
+                            }
                             coordinator.showToast("已加入「\(title)」(\(items.count) 项)", icon: "rectangle.3.group")
                         }
                     },
