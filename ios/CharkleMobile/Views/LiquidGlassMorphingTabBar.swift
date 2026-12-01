@@ -183,18 +183,19 @@ struct LiquidGlassMorphingTabBar: View {
                         .charkleMorphGlassID("companionDock", in: morphNamespace)
                 }
             } else {
-                HStack(spacing: isMinimized ? 0 : 8) {
+                HStack(spacing: 8) {
                     collapsedReturnCircle(isMinimized: isMinimized)
                         .charkleMorphGlassID("primaryTabs", in: morphNamespace)
 
-                    detachedSettingsCircle
-                        .charkleMorphGlassID("settingsSlot", in: morphNamespace)
-                        .frame(width: isMinimized ? 0 : 56, height: isMinimized ? 48 : 56)
-                        .opacity(isMinimized ? 0 : 1)
-                        .scaleEffect(isMinimized && !reduceMotion ? 0.45 : 1.0)
-                        .allowsHitTesting(!isMinimized)
-                        .accessibilityHidden(isMinimized)
-                        .clipped()
+                    if !isMinimized {
+                        detachedSettingsCircle
+                            .charkleMorphGlassID("settingsSlot", in: morphNamespace)
+                            .transition(
+                                reduceMotion
+                                    ? .opacity
+                                    : .scale(scale: 0.35, anchor: .leading).combined(with: .opacity)
+                            )
+                    }
 
                     morphingExpandedSearchCapsule(isMinimized: isMinimized)
                         .charkleMorphGlassID("companionDock", in: morphNamespace)

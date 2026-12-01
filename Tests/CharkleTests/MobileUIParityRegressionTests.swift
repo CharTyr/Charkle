@@ -206,6 +206,7 @@ struct MobileUIParityRegressionTests {
         #expect(tabBar.contains("func morphingPrimaryTabCapsule("))
         #expect(tabBar.contains("func morphingRightCompanionCapsule("))
         #expect(tabBar.contains("func morphingExpandedSearchCapsule("))
+        #expect(tabBar.contains("if !isMinimized {\n                        detachedSettingsCircle"))
         #expect(tabBar.contains("isMinimized && !reduceMotion"))
         #expect(tabBar.contains("minimizedLeftCornerCircle"))
         #expect(tabBar.contains("minimizedRightSearchCircle"))
