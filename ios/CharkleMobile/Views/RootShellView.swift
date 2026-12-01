@@ -108,7 +108,7 @@ struct RootShellView: View {
             }
 
             if store.isEnrichingTags {
-                retagProgressCapsule
+                ShellRetagProgressCapsule(store: store)
                     .padding(.horizontal, MobileTheme.Space.lg)
                     .padding(.bottom, floatingBaseBottomPadding + (store.toast != nil ? 58 : 0))
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -116,7 +116,7 @@ struct RootShellView: View {
             }
 
             if let toast = store.toast {
-                toastBanner(toast)
+                ShellToastBanner(store: store, toast: toast)
                     .padding(.horizontal, MobileTheme.Space.lg)
                     .padding(.bottom, floatingBaseBottomPadding)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -699,33 +699,6 @@ struct RootShellView: View {
         horizontalSizeClass == .regular ? 24 : (showsCompactBottomBar ? 82 : 24)
     }
 
-    /// Batch AI tagging progress, visible from every page, with「停止」.
-    private var retagProgressCapsule: some View {
-        HStack(spacing: MobileTheme.Space.sm) {
-            ProgressView()
-                .controlSize(.small)
-            Text("\(store.enrichEngineLabel) \(store.enrichCompletedCount)/\(store.enrichTotalCount)")
-                .font(.system(size: 13.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-            Button("停止") {
-                MobileHaptics.light()
-                store.cancelRetagging()
-            }
-            .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(MobileTheme.destructive(for: colorScheme))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(MobileTheme.destructive(for: colorScheme).opacity(0.12), in: Capsule())
-            .buttonStyle(.plain)
-            .accessibilityLabel("停止 AI 打标")
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .charkleFloatingCapsule(interactive: true)
-        .accessibilityElement(children: .contain)
-    }
-
     private func applySearchScopeMode(_ mode: MobileSearchScopeMode) {
         searchScopeMode = mode
         switch mode {
@@ -871,10 +844,19 @@ struct RootShellView: View {
             diffComparePair: (baseID: baseID, targetID: targetID)
         )
     }
+}
 
-    // MARK: - Toast Overlay
+// MARK: - Shared Feedback Overlays
 
-    private func toastBanner(_ toast: MobileToast) -> some View {
+/// The store's toast. Rendered by the shell and again inside the full-screen preview, which would otherwise
+/// cover it (and its action, e.g.「撤销」or「去设置」).
+private struct ShellToastBanner: View {
+    @Bindable var store: MobileAppStore
+    let toast: MobileToast
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
         let iconName: String
         let iconColor: Color
         switch toast.tone {
@@ -917,6 +899,63 @@ struct RootShellView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .charkleFloatingCapsule(interactive: toast.actionTitle != nil)
+    }
+}
+
+/// Batch AI tagging progress with「停止」, visible from every page and inside the full-screen preview.
+private struct ShellRetagProgressCapsule: View {
+    @Bindable var store: MobileAppStore
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HStack(spacing: MobileTheme.Space.sm) {
+            ProgressView()
+                .controlSize(.small)
+            Text("\(store.enrichEngineLabel) \(store.enrichCompletedCount)/\(store.enrichTotalCount)")
+                .font(.system(size: 13.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Button("停止") {
+                MobileHaptics.light()
+                store.cancelRetagging()
+            }
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(MobileTheme.destructive(for: colorScheme))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(MobileTheme.destructive(for: colorScheme).opacity(0.12), in: Capsule())
+            .buttonStyle(.plain)
+            .accessibilityLabel("停止 AI 打标")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .charkleFloatingCapsule(interactive: true)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Toast and AI progress for the full-screen preview, below its top bar so the bottom controls stay free.
+private struct DetailFeedbackOverlay: View {
+    @Bindable var store: MobileAppStore
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(spacing: MobileTheme.Space.sm) {
+            if let toast = store.toast {
+                ShellToastBanner(store: store, toast: toast)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            if store.isEnrichingTags {
+                ShellRetagProgressCapsule(store: store)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .padding(.horizontal, MobileTheme.Space.lg)
+        .padding(.top, 60)
+        .animation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion), value: store.toast?.id)
+        .animation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion), value: store.isEnrichingTags)
     }
 }
 
@@ -999,6 +1038,9 @@ private struct DetailCoverTransitionHost: View {
                 in: zoomNamespace
             )
         )
+        .overlay(alignment: .top) {
+            DetailFeedbackOverlay(store: store)
+        }
     }
 }
 

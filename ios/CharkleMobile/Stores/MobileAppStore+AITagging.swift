@@ -92,8 +92,9 @@ extension MobileAppStore {
     /// Tags assets with the configured engine. Gating matches macOS: a cloud vision provider, or TypeSafe +
     /// closed-set tagging + a stored key. Each asset is a separate request (4 at a time for Jev closed-set,
     /// 2 for cloud vision); the library updates as each finishes; a new batch cancels the previous one.
+    /// `onStarted` runs only when the request passed validation and the batch is running.
     @discardableResult
-    func retagAssets(_ ids: [UUID]) async -> MobileRetagOutcome {
+    func retagAssets(_ ids: [UUID], onStarted: (() -> Void)? = nil) async -> MobileRetagOutcome {
         var seen = Set<UUID>()
         let targets = ids.filter { id in
             guard seen.insert(id).inserted else { return false }
@@ -216,6 +217,7 @@ extension MobileAppStore {
             return .finished(succeeded: succeeded, unchanged: unchanged, failed: failed, total: total, firstError: firstError)
         }
         retagTask = task
+        onStarted?()
         let outcome = await task.value
         presentRetagOutcome(outcome)
         return outcome

@@ -393,6 +393,9 @@ final class MobileAppStore {
             members[mIdx] = updated
             stackMembersByGroupID[gid] = AssetVersionStackMetadata.sortedVersions(members)
         }
+        if let idx = allActiveRepresentatives.firstIndex(where: { $0.id == updated.id }) {
+            allActiveRepresentatives[idx] = updated
+        }
         if touchedUnfolded {
             recomputeFoldedLists()
         } else {

@@ -1843,14 +1843,18 @@ struct MasonryGalleryView: View {
         }
     }
 
-    /// Starts batch tagging and leaves multi-select; the shell's progress capsule shows progress and「停止」.
+    /// Starts batch tagging and leaves multi-select once it is running (a rejected request, such as AI not
+    /// configured, keeps the selection); the shell's progress capsule shows progress and「停止」.
     private func startBatchAITagging() {
         let ids = displayedAssets.filter { store.selectedAssetIDs.contains($0.id) }.map(\.id)
         guard !ids.isEmpty else { return }
         MobileHaptics.light()
-        store.isMultiSelectMode = false
-        store.selectedAssetIDs.removeAll()
-        Task { await store.retagAssets(ids) }
+        Task {
+            await store.retagAssets(ids) {
+                store.isMultiSelectMode = false
+                store.selectedAssetIDs.removeAll()
+            }
+        }
     }
 
     /// The lifted card that follows the finger (slightly enlarged, with a soft shadow).

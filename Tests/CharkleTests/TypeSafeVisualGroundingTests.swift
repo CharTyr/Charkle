@@ -988,6 +988,8 @@ struct MobileJevClosedSetTaggingSourceTests {
         #expect(tagging.contains("min(useJev ? 4 : 2, total)"))
         #expect(tagging.contains("beginBackgroundTask(withName: \"charkle.retag\")"))
         #expect(tagging.contains("func cancelRetagging()"))
+        #expect(tagging.contains("func retagAssets(_ ids: [UUID], onStarted: (() -> Void)? = nil) async -> MobileRetagOutcome"))
+        #expect(tagging.contains("retagTask = task\n        onStarted?()"))
         #expect(tagging.contains("requestedSettingsRoute = .aiTagging"))
         #expect(tagging.contains("enrichAssetsWithCloudAI(ids: [assetID])"))
         #expect(!tagging.contains("try? await engine.enrichAssetsWithCloudAI"))
@@ -1009,10 +1011,15 @@ struct MobileJevClosedSetTaggingSourceTests {
         #expect(detail.contains("\\(store.enrichEngineLabel) \\(store.enrichCompletedCount)/\\(store.enrichTotalCount)"))
 
         #expect(gallery.contains("private func startBatchAITagging()"))
+        // A rejected request (AI not configured) keeps the selection; it is cleared once the batch runs.
+        #expect(gallery.contains("await store.retagAssets(ids) {\n                store.isMultiSelectMode = false"))
         #expect(gallery.contains("Label(\"AI 打标\", systemImage: \"sparkles\")"))
         #expect(gallery.contains("Label(\"AI 闭集打标（\\(store.selectedAssetIDs.count) 项）\", systemImage: \"sparkles\")"))
 
-        #expect(shell.contains("private var retagProgressCapsule: some View"))
+        #expect(shell.contains("private struct ShellRetagProgressCapsule: View"))
+        // The full-screen preview covers the shell, so it shows the toast (with「去设置」) and progress itself.
+        #expect(shell.contains("private struct DetailFeedbackOverlay: View"))
+        #expect(shell.contains(".overlay(alignment: .top) {\n            DetailFeedbackOverlay(store: store)"))
         #expect(shell.contains(".onChange(of: store.requestedSettingsRoute)"))
         #expect(shell.contains("private func openSettings(at route: MobileSettingsRoute)"))
         #expect(shell.contains("store.cancelRetagging()"))

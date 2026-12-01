@@ -149,6 +149,11 @@ struct MobileVideoPlaybackReliabilityTests {
         #expect(ext.contains("engine.listDownloadedVideoCache()"))
         #expect(ext.contains("report.skippedPlayingCount"))
         #expect(ext.contains("个视频正在播放，稍后再释放"))
+        // Offline-pinned items that were intentionally kept are named in the receipt too.
+        #expect(ext.contains("个离线保留项未改动"))
+        #expect(ext.contains("report.skippedPinnedCount > 0"))
+        // Hydrated records also refresh the global representatives used by custom order.
+        #expect(store.contains("if let idx = allActiveRepresentatives.firstIndex(where: { $0.id == updated.id }) {"))
         #expect(store.contains("await refreshVideoCacheState()"))
 
         #expect(masonry.contains("struct MobileBookmarkVideoCacheMenuItems"))

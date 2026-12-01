@@ -160,7 +160,7 @@ extension MobileAppStore {
                 MobileHaptics.success()
                 showToast(
                     "已释放 \(report.releasedCount) 个视频本地缓存（\(freed)），已还原为在线书签"
-                        + Self.skippedPlayingSuffix(report),
+                        + Self.skippedSuffix(report),
                     tone: .success
                 )
             } else if report.skippedPlayingCount > 0 {
@@ -188,11 +188,16 @@ extension MobileAppStore {
                 let freed = ByteCountFormatter.string(fromByteCount: report.freedBytes, countStyle: .file)
                 MobileHaptics.success()
                 showToast(
-                    "已释放 \(report.releasedCount) 个已下载视频缓存（共 \(freed)）" + Self.skippedPlayingSuffix(report),
+                    "已释放 \(report.releasedCount) 个已下载视频缓存（共 \(freed)）" + Self.skippedSuffix(report),
                     tone: .success
                 )
             } else if report.skippedPlayingCount > 0 {
-                showToast("\(report.skippedPlayingCount) 个视频正在播放，稍后再释放", tone: .warning)
+                showToast(
+                    "\(report.skippedPlayingCount) 个视频正在播放，稍后再释放" + Self.skippedPinnedSuffix(report),
+                    tone: .warning
+                )
+            } else if report.skippedPinnedCount > 0 {
+                showToast("当前没有可回收的已下载视频缓存（\(report.skippedPinnedCount) 个离线保留项未改动）", tone: .info)
             } else {
                 showToast("当前没有可回收的已下载视频缓存", tone: .info)
             }
@@ -223,8 +228,13 @@ extension MobileAppStore {
         thumbnails.invalidate(assetIDs: ids)
     }
 
-    private static func skippedPlayingSuffix(_ report: ReleaseLocalVideoReport) -> String {
-        report.skippedPlayingCount > 0 ? "；\(report.skippedPlayingCount) 个正在播放的视频已跳过" : ""
+    private static func skippedSuffix(_ report: ReleaseLocalVideoReport) -> String {
+        (report.skippedPlayingCount > 0 ? "；\(report.skippedPlayingCount) 个正在播放的视频已跳过" : "")
+            + skippedPinnedSuffix(report)
+    }
+
+    private static func skippedPinnedSuffix(_ report: ReleaseLocalVideoReport) -> String {
+        report.skippedPinnedCount > 0 ? "；\(report.skippedPinnedCount) 个离线保留项未改动" : ""
     }
 }
 
