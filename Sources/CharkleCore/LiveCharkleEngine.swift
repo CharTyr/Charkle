@@ -3314,6 +3314,23 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         throw DriveTransportError.fileNotFound(assetID.uuidString)
     }
 
+    public func renameOriginalFile(assetID: UUID, toTitle title: String) async throws -> AssetRecord {
+        try await database.transaction { [media] store in
+            guard var asset = try store.asset(id: assetID) else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            guard asset.mediaKind != .webBookmark else { return asset }
+            let fileName = asset.originalFileName(forTitle: title)
+            guard fileName != asset.fileName else { return asset }
+
+            let before = asset
+            asset.fileName = fileName
+            let updated = try store.saveAssetLocally(asset)
+            try media.renameCachedOriginal(from: before, to: updated)
+            return updated
+        }
+    }
+
     public func beginPlaybackLease(for assetID: UUID) async -> UUID {
         playbackLeases.begin(for: assetID)
     }

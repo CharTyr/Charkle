@@ -28,11 +28,13 @@ public struct GalleryFilmstripView: View {
     public let beginPlaybackLease: (UUID) async -> UUID?
     public let endPlaybackLease: (UUID) async -> Void
     public let onOpenQuickLook: (AssetRecord) -> Void
+    public let onDoubleClickAsset: (AssetRecord) -> Void
     public let onMarkOpened: (UUID) -> Void
     public let onSetRating: ([UUID], Int) -> Void
     public let onCopyAssets: ([UUID]) -> Void
     public let onCutAssets: ([UUID]) -> Void
     public let onRevealInFinder: (UUID) -> Void
+    public let onOpenWithDefaultApp: ([UUID]) -> Void
     public let onAddToMoodboard: ([UUID], UUID?) -> Void
     public let onMoveToFolder: ([UUID], UUID?) -> Void
     public let onTogglePinOffline: ([UUID], Bool) -> Void
@@ -86,11 +88,13 @@ public struct GalleryFilmstripView: View {
         beginPlaybackLease: @escaping (UUID) async -> UUID? = { _ in nil },
         endPlaybackLease: @escaping (UUID) async -> Void = { _ in },
         onOpenQuickLook: @escaping (AssetRecord) -> Void,
+        onDoubleClickAsset: ((AssetRecord) -> Void)? = nil,
         onMarkOpened: @escaping (UUID) -> Void,
         onSetRating: @escaping ([UUID], Int) -> Void,
         onCopyAssets: @escaping ([UUID]) -> Void = { _ in },
         onCutAssets: @escaping ([UUID]) -> Void = { _ in },
         onRevealInFinder: @escaping (UUID) -> Void = { _ in },
+        onOpenWithDefaultApp: @escaping ([UUID]) -> Void = { _ in },
         onAddToMoodboard: @escaping ([UUID], UUID?) -> Void = { _, _ in },
         onMoveToFolder: @escaping ([UUID], UUID?) -> Void = { _, _ in },
         onTogglePinOffline: @escaping ([UUID], Bool) -> Void = { _, _ in },
@@ -126,11 +130,13 @@ public struct GalleryFilmstripView: View {
         self.beginPlaybackLease = beginPlaybackLease
         self.endPlaybackLease = endPlaybackLease
         self.onOpenQuickLook = onOpenQuickLook
+        self.onDoubleClickAsset = onDoubleClickAsset ?? onOpenQuickLook
         self.onMarkOpened = onMarkOpened
         self.onSetRating = onSetRating
         self.onCopyAssets = onCopyAssets
         self.onCutAssets = onCutAssets
         self.onRevealInFinder = onRevealInFinder
+        self.onOpenWithDefaultApp = onOpenWithDefaultApp
         self.onAddToMoodboard = onAddToMoodboard
         self.onMoveToFolder = onMoveToFolder
         self.onTogglePinOffline = onTogglePinOffline
@@ -327,6 +333,12 @@ public struct GalleryFilmstripView: View {
                 onSelectItem: { item in
                     selectFilmstripItem(item)
                 },
+                onDoubleClickItem: { item in
+                    selectFilmstripItem(item)
+                    if item.prefersExternalOpenOnDoubleClick {
+                        onDoubleClickAsset(item)
+                    }
+                },
                 effectiveTargetIDs: { item in
                     effectiveTargetIDs(for: item)
                 },
@@ -462,10 +474,12 @@ public struct GalleryFilmstripView: View {
                         .frame(width: 380, height: 380)
                         .clipShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.popoverOuter, style: .continuous))
                         .shadow(color: .black.opacity(colorScheme == .dark ? 0.38 : 0.12), radius: 22, y: 8)
+                        .onTapGesture(count: 2) { onDoubleClickAsset(asset) }
                 } else {
                     QuickLookMarkdownReaderCard(asset: asset, originalURL: activeOriginalURL)
                         .id(asset.id)
                         .padding(.vertical, 6)
+                        .simultaneousGesture(TapGesture(count: 2).onEnded { onDoubleClickAsset(asset) })
                 }
             case .webBookmark:
                 webBookmarkStageCard(for: asset)
@@ -546,6 +560,10 @@ public struct GalleryFilmstripView: View {
                     }
             )
             .onTapGesture(count: 2) {
+                if asset.prefersExternalOpenOnDoubleClick {
+                    onDoubleClickAsset(asset)
+                    return
+                }
                 withAnimation(CharkleMotion.accessible(CharkleMotion.uiSpring, reduced: reduceMotion)) {
                     if zoomScale > 1.1 {
                         zoomScale = 1.0
@@ -945,6 +963,12 @@ public struct GalleryFilmstripView: View {
             onRevealInFinder(item.id)
         } label: {
             Label("在访达中显示", systemImage: "folder")
+        }
+
+        Button {
+            onOpenWithDefaultApp(targetIDs)
+        } label: {
+            Label("用默认应用打开", systemImage: "arrow.up.right.square")
         }
 
         // 2. Trashed vs Active Operations
@@ -1400,6 +1424,7 @@ private struct FilmstripScrubberBar<ContextMenuContent: View>: View {
     let loader: ThumbnailImageLoader
     let isQuickLookPresented: Bool
     let onSelectItem: (AssetRecord) -> Void
+    let onDoubleClickItem: (AssetRecord) -> Void
     let effectiveTargetIDs: (AssetRecord) -> [UUID]
     let onReorderAssets: (([UUID], UUID, AssetReorderZone) -> Void)?
     @ViewBuilder let contextMenuBuilder: (AssetRecord) -> ContextMenuContent
@@ -1483,6 +1508,9 @@ private struct FilmstripScrubberBar<ContextMenuContent: View>: View {
         .scaleEffect(isFocused && !reduceMotion ? 1.04 : 1.0)
         .animation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion), value: isFocused)
         .contentShape(RoundedRectangle(cornerRadius: thumbRadius, style: .continuous))
+        .onTapGesture(count: 2) {
+            onDoubleClickItem(item)
+        }
         .onTapGesture {
             onSelectItem(item)
         }

@@ -713,6 +713,7 @@ public struct MainWindowView: View {
                     onOpenQuickLook: { asset in
                         openQuickLook(asset)
                     },
+                    onDoubleClickAsset: { asset in activateAssetFromDoubleClick(asset) },
                     onMarkOpened: { id in
                         library.markAssetOpened(id)
                     },
@@ -730,6 +731,7 @@ public struct MainWindowView: View {
                             }
                         }
                     },
+                    onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } },
                     onAddToMoodboard: { ids, boardID in
                         let items = ids.compactMap { library.allAssetsByID[$0] }
                         guard !items.isEmpty else { return }
@@ -842,6 +844,7 @@ public struct MainWindowView: View {
                     beginPlaybackLease: { id in await library.beginPlaybackLease(for: id) },
                     endPlaybackLease: { token in await library.endPlaybackLease(token) },
                     onOpenQuickLook: { asset in openQuickLook(asset) },
+                    onDoubleClickAsset: { asset in activateAssetFromDoubleClick(asset) },
                     onMarkOpened: { id in library.markAssetOpened(id) },
                     onSetRating: { ids, rating in
                         Task { await library.setRating(rating, for: ids) }
@@ -866,6 +869,7 @@ public struct MainWindowView: View {
                             }
                         }
                     },
+                    onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } },
                     onAddToMoodboard: { ids, boardID in
                         let items = ids.compactMap { library.allAssetsByID[$0] }
                         guard !items.isEmpty else { return }
@@ -1080,6 +1084,7 @@ public struct MainWindowView: View {
                     },
                     callbacks: MasonryCallbacks(
                         onOpenQuickLook: { asset in openQuickLook(asset) },
+                        onDoubleClickAsset: { asset in activateAssetFromDoubleClick(asset) },
                         onDropExternalInputs: { inputs in
                             let folderID: UUID? = if case .folder(let id) = coordinator.selectedDestination { id } else { nil }
                             handleExternalDrop(inputs, targetFolderID: folderID)
@@ -1127,6 +1132,7 @@ public struct MainWindowView: View {
                                 }
                             }
                         },
+                        onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } },
                         onCopyAssets: { ids in
                             Task {
                                 let count = await library.copyAssetsToPasteboard(ids)
@@ -3468,26 +3474,10 @@ public struct MainWindowView: View {
                         }
                         Task { await moodboards.selectSwapTarget(nodeID) }
                     },
-                    onOpenQuickLook: { asset in
-                        if asset.isExternalWebLink, let url = asset.externalWebURL {
-                            library.markAssetOpened(asset.id)
-                            NSWorkspace.shared.open(url)
-                            coordinator.showToast(
-                                "已在默认浏览器中打开 \(asset.sourceDomain ?? url.host() ?? "网页")",
-                                icon: "safari"
-                            )
-                            return
-                        }
-                        if coordinator.quickLookAssetID != nil {
-                            withAnimation(CharkleMotion.accessible(CharkleMotion.exitSm, reduced: reduceMotion)) {
-                                coordinator.closeQuickLook()
-                            }
-                        } else {
-                            resignTextFocusIfNeeded()
-                            let playlist = board.referencedAssetIDs
-                            withAnimation(CharkleMotion.accessible(CharkleMotion.enterMd, reduced: reduceMotion)) {
-                                coordinator.openQuickLook(assetID: asset.id, playlist: playlist.isEmpty ? [asset.id] : playlist)
-                            }
+                    onOpenQuickLook: { asset in openMoodboardQuickLook(asset, board: board) },
+                    onDoubleClickAsset: { asset in
+                        Task {
+                            await library.activateAssetFromDoubleClick(asset) { openMoodboardQuickLook($0, board: board) }
                         }
                     },
                     onRevealInLibrary: { assetID in
@@ -3501,6 +3491,7 @@ public struct MainWindowView: View {
                             }
                         }
                     },
+                    onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } },
                     onCopyAssets: { ids in
                         Task {
                             let count = await library.copyAssetsToPasteboard(ids)
@@ -4298,6 +4289,33 @@ public struct MainWindowView: View {
             return "tiff"
         }
         return "png"
+    }
+
+    private func activateAssetFromDoubleClick(_ asset: AssetRecord) {
+        Task { await library.activateAssetFromDoubleClick(asset, quickLook: openQuickLook) }
+    }
+
+    private func openMoodboardQuickLook(_ asset: AssetRecord, board: MoodboardDocument) {
+        if asset.isExternalWebLink, let url = asset.externalWebURL {
+            library.markAssetOpened(asset.id)
+            NSWorkspace.shared.open(url)
+            coordinator.showToast(
+                "已在默认浏览器中打开 \(asset.sourceDomain ?? url.host() ?? "网页")",
+                icon: "safari"
+            )
+            return
+        }
+        if coordinator.quickLookAssetID != nil {
+            withAnimation(CharkleMotion.accessible(CharkleMotion.exitSm, reduced: reduceMotion)) {
+                coordinator.closeQuickLook()
+            }
+        } else {
+            resignTextFocusIfNeeded()
+            let playlist = board.referencedAssetIDs
+            withAnimation(CharkleMotion.accessible(CharkleMotion.enterMd, reduced: reduceMotion)) {
+                coordinator.openQuickLook(assetID: asset.id, playlist: playlist.isEmpty ? [asset.id] : playlist)
+            }
+        }
     }
 
     private func openQuickLook(_ asset: AssetRecord) {

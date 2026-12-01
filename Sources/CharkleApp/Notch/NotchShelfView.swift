@@ -554,6 +554,9 @@ public struct NotchShelfView: View {
                     _ = await library.copyAssetsToPasteboard([asset.id])
                 }
             },
+            onOpenWithDefaultApp: {
+                Task { await library.openWithDefaultApp([asset.id]) }
+            },
             onOpenAssetInQuickLook: {
                 onOpenAssetInQuickLook(asset)
             },
@@ -660,6 +663,9 @@ public struct NotchShelfView: View {
                     onOpenQuickLook: { asset in
                         onOpenAssetInQuickLook(asset)
                     },
+                    onDoubleClickAsset: { asset in
+                        Task { await library.activateAssetFromDoubleClick(asset, quickLook: onOpenAssetInQuickLook) }
+                    },
                     onDropExternalInputs: { inputs in
                         let folderID: UUID? = shelfState.targetMode == .folder
                             ? (shelfState.selectedFolderID ?? library.folders.first?.id)
@@ -725,6 +731,7 @@ public struct NotchShelfView: View {
                             }
                         }
                     },
+                    onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } },
                     onCopyAssets: { ids in
                         Task {
                             let count = await library.copyAssetsToPasteboard(ids)
@@ -1148,6 +1155,7 @@ private struct NotchRecentFilmstripCard: View {
     let loader: ThumbnailImageLoader
     let isMinimalCaptureOnly: Bool
     let onCopyAsset: () -> Void
+    let onOpenWithDefaultApp: () -> Void
     let onOpenAssetInQuickLook: () -> Void
     let onToggleFullGallery: () -> Void
     let makeDragProvider: () -> NSItemProvider
@@ -1220,6 +1228,13 @@ private struct NotchRecentFilmstripCard: View {
                 }
             }
             .onDrag(makeDragProvider)
+            .contextMenu {
+                Button {
+                    onOpenWithDefaultApp()
+                } label: {
+                    Label("用默认应用打开", systemImage: "arrow.up.right.square")
+                }
+            }
 
             Text(asset.title)
                 .font(CharkleTheme.text(.caption, weight: .medium))

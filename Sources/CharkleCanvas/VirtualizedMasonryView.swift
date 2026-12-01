@@ -709,12 +709,14 @@ public struct ContextMenuMoodboardItem: Identifiable, Sendable, Equatable {
 
 public struct MasonryCallbacks {
     public var onOpenQuickLook: (AssetRecord) -> Void
+    public var onDoubleClickAsset: (AssetRecord) -> Void
     public var onDropExternalInputs: ([CaptureInput]) -> Void
     public var onAddToMoodboard: ([UUID]) -> Void
     public var onMoveToFolder: ([UUID], UUID?) -> Void
     public var onTogglePinOffline: ([UUID], Bool) -> Void
     public var onCopyColorHex: (String) -> Void
     public var onRevealInFinder: (UUID) -> Void
+    public var onOpenWithDefaultApp: ([UUID]) -> Void
     public var onCopyAssets: ([UUID]) -> Void
     public var onCutAssets: ([UUID]) -> Void
     public var onPasteIntoCurrentFolder: () -> Void
@@ -737,12 +739,14 @@ public struct MasonryCallbacks {
 
     public init(
         onOpenQuickLook: @escaping (AssetRecord) -> Void = { _ in },
+        onDoubleClickAsset: ((AssetRecord) -> Void)? = nil,
         onDropExternalInputs: @escaping ([CaptureInput]) -> Void = { _ in },
         onAddToMoodboard: @escaping ([UUID]) -> Void = { _ in },
         onMoveToFolder: @escaping ([UUID], UUID?) -> Void = { _, _ in },
         onTogglePinOffline: @escaping ([UUID], Bool) -> Void = { _, _ in },
         onCopyColorHex: @escaping (String) -> Void = { _ in },
         onRevealInFinder: @escaping (UUID) -> Void = { _ in },
+        onOpenWithDefaultApp: @escaping ([UUID]) -> Void = { _ in },
         onCopyAssets: @escaping ([UUID]) -> Void = { _ in },
         onCutAssets: @escaping ([UUID]) -> Void = { _ in },
         onPasteIntoCurrentFolder: @escaping () -> Void = {},
@@ -764,12 +768,14 @@ public struct MasonryCallbacks {
         onReorderAssets: (([UUID], UUID, AssetReorderZone) -> Void)? = nil
     ) {
         self.onOpenQuickLook = onOpenQuickLook
+        self.onDoubleClickAsset = onDoubleClickAsset ?? onOpenQuickLook
         self.onDropExternalInputs = onDropExternalInputs
         self.onAddToMoodboard = onAddToMoodboard
         self.onMoveToFolder = onMoveToFolder
         self.onTogglePinOffline = onTogglePinOffline
         self.onCopyColorHex = onCopyColorHex
         self.onRevealInFinder = onRevealInFinder
+        self.onOpenWithDefaultApp = onOpenWithDefaultApp
         self.onCopyAssets = onCopyAssets
         self.onCutAssets = onCutAssets
         self.onPasteIntoCurrentFolder = onPasteIntoCurrentFolder
@@ -4506,7 +4512,7 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
             }
 
             if event.clickCount == 2 {
-                callbacks.onOpenQuickLook(hit.asset)
+                callbacks.onDoubleClickAsset(hit.asset)
                 pointerMode = .none
                 return
             }
@@ -4980,6 +4986,9 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
         }
         menu.addItem(makeMenuItem(title: "在访达中显示", symbol: "folder") { [weak self] in
             self?.callbacks.onRevealInFinder(asset.id)
+        })
+        menu.addItem(makeMenuItem(title: "用默认应用打开", symbol: "arrow.up.right.square") { [weak self] in
+            self?.callbacks.onOpenWithDefaultApp(targets)
         })
 
         // 2. Trashed vs Active Operations

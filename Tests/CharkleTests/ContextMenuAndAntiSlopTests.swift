@@ -25,7 +25,7 @@ struct ContextMenuAndAntiSlopTests {
             "Sources/CharkleApp/Views/GalleryRingView.swift"
         ]
 
-        let requiredLabels = ["快速预览", "移动到", "加入情绪板", "更多操作", "发送到 PureRef"]
+        let requiredLabels = ["快速预览", "在访达中显示", "用默认应用打开", "移动到", "加入情绪板", "更多操作", "发送到 PureRef"]
         let retiredLabels = ["沉浸预览", "设为主版本（锁定对外发送）"]
 
         for path in galleryFiles {
@@ -42,6 +42,7 @@ struct ContextMenuAndAntiSlopTests {
     @Test("Moodboard node and Sidebar context menus preserve compact submenu groupings and retire bloated labels")
     func moodboardAndSidebarContextMenusContracts() throws {
         let moodboardNodes = try readSource("Sources/CharkleCanvas/MoodboardNodeViews.swift")
+        #expect(moodboardNodes.contains("用默认应用打开"))
         #expect(moodboardNodes.contains("变换"))
         #expect(moodboardNodes.contains("智能取景与标注"))
         #expect(!moodboardNodes.contains("以图找局部（按参考图裁切）"))
@@ -52,6 +53,32 @@ struct ContextMenuAndAntiSlopTests {
         #expect(sidebar.contains("仅删除文件夹"))
         #expect(sidebar.contains("清空废纸篓…"))
         #expect(!sidebar.contains("设为当前活跃情绪板（刘海直投目标）"))
+    }
+
+    @Test("Inspector and both notch surfaces expose default-app opening")
+    func inspectorAndNotchDefaultAppActions() throws {
+        let inspector = try readSource("Sources/CharkleApp/Views/InspectorView.swift")
+        #expect(inspector.contains("用默认应用打开"))
+        #expect(inspector.contains("openWithDefaultApp([asset.id])"))
+
+        let notch = try readSource("Sources/CharkleApp/Notch/NotchShelfView.swift")
+        #expect(notch.contains("onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } }"))
+        #expect(notch.contains("Label(\"用默认应用打开\""))
+    }
+
+    @Test("External open resolves the primary once per stack, and explicit version activation bypasses it")
+    func defaultAppVersionRoutingContract() throws {
+        let store = try readSource("Sources/CharkleApp/Stores/LibraryStore.swift")
+        let open = try #require(store.range(of: "public func openWithDefaultApp("))
+        let activate = try #require(store.range(of: "public func activateAssetFromDoubleClick("))
+        let implementation = store[open.lowerBound..<activate.lowerBound]
+        #expect(implementation.contains("preferStackPrimary ? deduplicatedPrimaryAssetIDs(for: ids)"))
+        #expect(implementation.contains("resolveOriginalURL(for: id)"))
+        #expect(implementation.contains("NSWorkspace.shared.open(url)"))
+        #expect(!implementation.contains("Thumbnail"))
+
+        let compact = try readSource("Sources/CharkleApp/Views/CompactIndexGalleryView.swift")
+        #expect(compact.contains("activateAssetFromDoubleClick(version, preferStackPrimary: false"))
     }
 
     @Test("CharkleApp contains zero stale tab references, leaked build commands, or marketing/jargon copy")

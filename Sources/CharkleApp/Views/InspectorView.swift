@@ -39,6 +39,9 @@ public struct InspectorView: View {
     @State private var quickAddQuery: String = ""
     @State private var notesDraft: String = ""
     @State private var titleDraft: String = ""
+    @State private var titleSavesInFlight: [UUID: String] = [:]
+    @State private var pendingFileRename: TitleFileRename?
+    @State private var alwaysRenameFile = false
     @State private var notesSaveTask: Task<Void, Never>?
     @State private var pendingNotesAssetID: UUID?
     @State private var pendingNotesValue: String?
@@ -69,6 +72,12 @@ public struct InspectorView: View {
     @FocusState private var isBoardTitleFocused: Bool
     @FocusState private var isBoardSubtitleFocused: Bool
     @FocusState private var isBoardRefinementFocused: Bool
+
+    private struct TitleFileRename: Identifiable {
+        let id: UUID
+        let title: String
+        let fileName: String
+    }
 
     private static let heroTitleFont: Font = .system(size: 13.5, weight: .semibold)
 
@@ -277,6 +286,7 @@ public struct InspectorView: View {
             }
         }
         .onChange(of: asset.id) { oldID, newID in
+            pendingFileRename = nil
             if let oldAsset = library.allAssetsByID[oldID] {
                 commitSingleAssetTitle(oldAsset)
             }
@@ -326,6 +336,7 @@ public struct InspectorView: View {
             }
         }
         .onDisappear {
+            pendingFileRename = nil
             commitSingleAssetTitle(asset)
             flushPendingNotesSave()
         }
@@ -372,7 +383,7 @@ public struct InspectorView: View {
                             .contentShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsInner, style: .continuous))
                             .onTapGesture(count: 2) {
                                 library.selectedAssetIDs = [scored.asset.id]
-                                onOpenQuickLook(scored.asset)
+                                Task { await library.activateAssetFromDoubleClick(scored.asset, quickLook: onOpenQuickLook) }
                             }
                             .onTapGesture {
                                 library.selectedAssetIDs = [scored.asset.id]
@@ -961,7 +972,10 @@ public struct InspectorView: View {
                         .textFieldStyle(.plain)
                         .font(Self.heroTitleFont)
                         .focused($isTitleFocused)
-                        .onSubmit { commitSingleAssetTitle(asset) }
+                        .onSubmit {
+                            commitSingleAssetTitle(asset)
+                            isTitleFocused = false
+                        }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .background(
@@ -980,6 +994,23 @@ public struct InspectorView: View {
                         )
                         .padding(.horizontal, -8)
                         .onHover { isTitleHovered = $0 }
+                        .popover(item: $pendingFileRename, arrowEdge: .trailing) { rename in
+                            CharklePopconfirmCard(
+                                title: "把文件也改名为「\(rename.fileName)」？",
+                                message: "",
+                                confirmTitle: "重命名文件",
+                                tone: .accent,
+                                cancelTitle: "保持原文件名",
+                                toggle: ("以后都这样", $alwaysRenameFile),
+                                onCancel: { pendingFileRename = nil },
+                                onConfirm: {
+                                    pendingFileRename = nil
+                                    guard library.allAssetsByID[rename.id]?.title == rename.title else { return }
+                                    if alwaysRenameFile { coordinator.renameFileWithTitle = .always }
+                                    Task { await renameOriginalFile(rename) }
+                                }
+                            )
+                        }
 
                     HStack(spacing: 8) {
                         HStack(spacing: 3) {
@@ -1192,6 +1223,16 @@ public struct InspectorView: View {
                         .buttonStyle(InspectorQuickActionButtonStyle(isDestructive: false))
                         .accessibilityLabel("在访达中显示")
                         .charkleTooltip("在访达中显示", group: "inspector-quick-actions", edge: .top)
+
+                        Button {
+                            Task { await library.openWithDefaultApp([asset.id]) }
+                        } label: {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.system(size: 13, weight: .medium))
+                        }
+                        .buttonStyle(InspectorQuickActionButtonStyle(isDestructive: false))
+                        .accessibilityLabel("用默认应用打开")
+                        .charkleTooltip("用默认应用打开", group: "inspector-quick-actions", edge: .top)
 
                         Button {
                             Task {
@@ -3366,9 +3407,35 @@ public struct InspectorView: View {
 
     private func commitSingleAssetTitle(_ asset: AssetRecord) {
         let trimmed = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != asset.title else { return }
+        guard !trimmed.isEmpty, trimmed != asset.title, titleSavesInFlight[asset.id] != trimmed else { return }
+        titleSavesInFlight[asset.id] = trimmed
+        pendingFileRename = nil
         Task {
-            await library.applyPatch(AssetBatchPatch(assetIDs: [asset.id], title: trimmed))
+            let updated = await library.applyPatch(AssetBatchPatch(assetIDs: [asset.id], title: trimmed))
+            guard titleSavesInFlight[asset.id] == trimmed else { return }
+            titleSavesInFlight[asset.id] = nil
+            guard updated, let current = library.allAssetsByID[asset.id],
+                  current.title == trimmed, current.mediaKind != .webBookmark else { return }
+            let name = current.originalFileName(forTitle: trimmed)
+            guard name != current.fileName else { return }
+
+            let rename = TitleFileRename(id: asset.id, title: trimmed, fileName: name)
+            if coordinator.renameFileWithTitle == .always {
+                await renameOriginalFile(rename)
+            } else if titleDraft.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
+                      (pinnedAsset?.id == asset.id || library.selectedAssetIDs == [asset.id]) {
+                alwaysRenameFile = false
+                pendingFileRename = rename
+            }
+        }
+    }
+
+    private func renameOriginalFile(_ rename: TitleFileRename) async {
+        do {
+            _ = try await library.engine.renameOriginalFile(assetID: rename.id, toTitle: rename.title)
+            await library.refreshAll()
+        } catch {
+            coordinator.showToast("无法重命名文件：\(error.localizedDescription)", icon: "exclamationmark.triangle", tone: .warning)
         }
     }
 

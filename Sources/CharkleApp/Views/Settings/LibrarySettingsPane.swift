@@ -117,35 +117,49 @@ public struct LibrarySettingsPane: View {
                 }
             }
 
-            if onImportMaterialPackage != nil || onOpenSmartDeduplication != nil {
-                SettingsSection("导入与整理") {
-                    if let onImportMaterialPackage {
-                        SettingsRow(
-                            title: "导入素材包",
-                            subtitle: ".eaglepack / .library / .pur"
-                        ) {
-                            Button("选择文件…") {
-                                onImportMaterialPackage()
-                            }
-                            .buttonStyle(SettingsSecondaryButtonStyle())
-                            .fixedSize()
-                        }
+            SettingsSection("导入与整理") {
+                SettingsRow(title: "改标题时同时重命名文件") {
+                    Picker("改标题时同时重命名文件", selection: Binding(
+                        get: { coordinator.renameFileWithTitle },
+                        set: { coordinator.renameFileWithTitle = $0 }
+                    )) {
+                        Text("每次询问").tag(AppCoordinatorStore.RenameFileWithTitle.ask)
+                        Text("总是").tag(AppCoordinatorStore.RenameFileWithTitle.always)
                     }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                }
 
-                    if onImportMaterialPackage != nil && onOpenSmartDeduplication != nil {
-                        SettingsCardDivider()
-                    }
-
-                    if let onOpenSmartDeduplication {
-                        SettingsRow(
-                            title: "智能去重"
-                        ) {
-                            Button("扫描重复…") {
-                                onOpenSmartDeduplication()
-                            }
-                            .buttonStyle(SettingsSecondaryButtonStyle())
-                            .fixedSize()
+                if onImportMaterialPackage != nil || onOpenSmartDeduplication != nil {
+                    SettingsCardDivider()
+                }
+                if let onImportMaterialPackage {
+                    SettingsRow(
+                        title: "导入素材包",
+                        subtitle: ".eaglepack / .library / .pur"
+                    ) {
+                        Button("选择文件…") {
+                            onImportMaterialPackage()
                         }
+                        .buttonStyle(SettingsSecondaryButtonStyle())
+                        .fixedSize()
+                    }
+                }
+
+                if onImportMaterialPackage != nil && onOpenSmartDeduplication != nil {
+                    SettingsCardDivider()
+                }
+
+                if let onOpenSmartDeduplication {
+                    SettingsRow(
+                        title: "智能去重"
+                    ) {
+                        Button("扫描重复…") {
+                            onOpenSmartDeduplication()
+                        }
+                        .buttonStyle(SettingsSecondaryButtonStyle())
+                        .fixedSize()
                     }
                 }
             }

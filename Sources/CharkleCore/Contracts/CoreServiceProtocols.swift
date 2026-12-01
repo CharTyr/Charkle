@@ -114,6 +114,7 @@ public protocol CharkleEngineProtocol: Sendable {
     nonisolated func cachedOriginalURL(for asset: AssetRecord) -> URL?
     func thumbnailURL(for assetID: UUID, tier: ThumbnailTier) async -> URL?
     func originalURL(for assetID: UUID) async throws -> URL
+    func renameOriginalFile(assetID: UUID, toTitle: String) async throws -> AssetRecord
     func beginPlaybackLease(for assetID: UUID) async -> UUID
     func endPlaybackLease(_ token: UUID) async
     func cacheStats() async -> CacheStats
@@ -227,6 +228,10 @@ public protocol CharkleEngineProtocol: Sendable {
 }
 
 public extension CharkleEngineProtocol {
+    func renameOriginalFile(assetID: UUID, toTitle: String) async throws -> AssetRecord {
+        throw CocoaError(.featureUnsupported)
+    }
+
     func beginPlaybackLease(for assetID: UUID) async -> UUID { UUID() }
     func endPlaybackLease(_ token: UUID) async {}
 

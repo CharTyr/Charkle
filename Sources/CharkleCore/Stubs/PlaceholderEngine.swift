@@ -276,6 +276,10 @@ public actor PlaceholderCharkleEngine: CharkleEngineProtocol {
         throw DriveTransportError.fileNotFound(assetID.uuidString)
     }
 
+    public func renameOriginalFile(assetID: UUID, toTitle: String) async throws -> AssetRecord {
+        throw CocoaError(.featureUnsupported)
+    }
+
     public func cacheStats() async -> CacheStats { CacheStats(budgetBytes: cacheBudgetBytes) }
     public func setCacheBudgetBytes(_ bytes: Int64) async { cacheBudgetBytes = bytes }
     public func evictCacheNow() async throws -> CacheStats { CacheStats(budgetBytes: cacheBudgetBytes) }

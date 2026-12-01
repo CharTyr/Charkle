@@ -461,7 +461,17 @@ public final class AppCoordinatorStore {
     @ObservationIgnored private var toastActions: [UUID: @MainActor () -> Void] = [:]
     @ObservationIgnored private var isToastStackPaused: Bool = false
 
+    public enum RenameFileWithTitle: String, Sendable {
+        case ask
+        case always
+    }
+
+    public var renameFileWithTitle: RenameFileWithTitle {
+        didSet { defaults.set(renameFileWithTitle.rawValue, forKey: Keys.renameFileWithTitle) }
+    }
+
     private enum Keys {
+        static let renameFileWithTitle = "charkle.renameFileWithTitle"
         static let notchShelfEnabled = "charkle.notchShelfEnabled"
         static let notchHoverTriggerEnabled = "charkle.notchHoverTriggerEnabled"
         static let notchPresentationMode = "charkle.notchPresentationMode"
@@ -490,6 +500,8 @@ public final class AppCoordinatorStore {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.renameFileWithTitle = defaults.string(forKey: Keys.renameFileWithTitle)
+            .flatMap(RenameFileWithTitle.init(rawValue:)) ?? .ask
         self.notchShelfEnabled = defaults.object(forKey: Keys.notchShelfEnabled) as? Bool ?? true
         self.notchHoverTriggerEnabled = defaults.object(forKey: Keys.notchHoverTriggerEnabled) as? Bool ?? true
         self.notchPresentationMode = defaults.string(forKey: Keys.notchPresentationMode)

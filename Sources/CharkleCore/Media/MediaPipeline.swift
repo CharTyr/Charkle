@@ -556,6 +556,29 @@ public nonisolated struct MediaPipeline: Sendable {
         return originalFile(forID: asset.id)
     }
 
+    func originalSiblingNames(for asset: AssetRecord) -> Set<String> {
+        originalMutations.withLock {
+            let originalName = cachedOriginal(for: asset)?.lastPathComponent
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: originalDirectory(for: asset.id).path)) ?? []
+            return Set(names.lazy.filter { $0 != originalName }.map { $0.lowercased() })
+        }
+    }
+
+    func renameCachedOriginal(from asset: AssetRecord, to renamed: AssetRecord) throws {
+        try originalMutations.withLock {
+            guard let source = cachedOriginal(for: asset) else { return }
+            let destination = originalPath(for: renamed)
+            guard source != destination else { return }
+
+            let directory = originalDirectory(for: asset.id)
+            let displaced = try prepareOriginalDirectory(directory)
+            recentInternalWrites.stamp(asset.id)
+            defer { originalIndex.invalidate() }
+            // If an extensionless legacy file occupied the directory path, its backup is the source.
+            try FileManager.default.moveItem(at: displaced ?? source, to: destination)
+        }
+    }
+
     func installOriginal(_ source: URL, for asset: AssetRecord, moveSource: Bool = false) throws -> URL {
         let destination = originalPath(for: asset)
         if source == destination ||

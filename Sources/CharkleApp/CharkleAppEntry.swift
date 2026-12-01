@@ -72,7 +72,7 @@ public final class CharkleRuntime {
         self.engine = resolvedEngine
         self.coordinator = AppCoordinatorStore()
         self.coordinator.engineStartupError = startupError
-        let libraryStore = LibraryStore(engine: resolvedEngine)
+        let libraryStore = LibraryStore(engine: resolvedEngine, coordinator: self.coordinator)
         let moodboardStore = MoodboardStore(engine: resolvedEngine)
         let syncStore = SyncAndAIStore(engine: resolvedEngine)
         self.library = libraryStore
@@ -1076,6 +1076,15 @@ struct CharkleApp: App {
                 .keyboardShortcut("n", modifiers: [.command, .shift])
 
                 Divider()
+
+                Button("用默认应用打开") {
+                    let selection = runtime.library.selectedAssetIDs
+                    let ordered = runtime.library.assets.compactMap { selection.contains($0.id) ? $0.id : nil }
+                    let ids = ordered.count == selection.count ? ordered : Array(selection)
+                    Task { await runtime.library.openWithDefaultApp(ids) }
+                }
+                .keyboardShortcut("o", modifiers: .command)
+                .disabled(runtime.library.selectedAssetIDs.isEmpty)
 
                 Button("导入素材包（.eaglepack / .library / .pur）…") {
                     runtime.presentMaterialPackageImportPanel()

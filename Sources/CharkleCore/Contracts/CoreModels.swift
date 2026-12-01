@@ -2772,6 +2772,15 @@ public struct FilterCriteria: Codable, Hashable, Sendable {
 }
 
 public extension AssetRecord {
+    var prefersExternalOpenOnDoubleClick: Bool {
+        mediaKind == .designFile || (mediaKind == .document && (fileName as NSString).pathExtension.lowercased() != "pdf")
+    }
+
+    func originalFileName(forTitle title: String) -> String {
+        let ext = (fileName as NSString).pathExtension
+        return MediaPipeline.storageFileName(for: ext.isEmpty ? title : "\(title).\(ext)")
+    }
+
     /// Matches the video bookmark conditions used by the library's SQL media-kind filter.
     var isVideoBookmark: Bool {
         guard mediaKind == .webBookmark else { return false }

@@ -372,6 +372,11 @@ public final actor DriveSyncEngine {
                     savedFiles = Self.applyingRenamedPrefixes(uploadResult.renamedPrefixes, to: savedFiles)
                     inventoryMutated = true
                 }
+                for (oldID, file) in uploadResult.movedFiles {
+                    savedFiles.removeValue(forKey: oldID)
+                    savedFiles[file.id] = file
+                    inventoryMutated = true
+                }
                 if inventoryMutated {
                     state.files = savedFiles
                     try await database.setState(scope + ".inventory", state)
@@ -3415,8 +3420,14 @@ extension DriveSyncEngine {
         }
     }
 
-    private func uploadPhysical(for operations: [SyncOperation], layout: Layout, transport: any DriveTransport,
-                                scope: String) async throws -> (removedFiles: Set<String>, removedFolders: Set<String>, renamedPrefixes: [(old: String, new: String)]) {
+    private func uploadPhysical(
+        for operations: [SyncOperation], layout: Layout, transport: any DriveTransport, scope: String
+    ) async throws -> (
+        removedFiles: Set<String>,
+        removedFolders: Set<String>,
+        renamedPrefixes: [(old: String, new: String)],
+        movedFiles: [(oldID: String, file: RemoteDriveFile)]
+    ) {
         var changedFolders = Set<UUID>()
         var movedAssets = Set<UUID>()
         var changedContent = Set<UUID>()
@@ -3424,6 +3435,7 @@ extension DriveSyncEngine {
         var removedFiles = Set<String>()
         var removedFolders = Set<String>()
         var renamedPrefixes: [(old: String, new: String)] = []
+        var movedFiles: [(oldID: String, file: RemoteDriveFile)] = []
         for operation in operations where operation.projectLocation != false {
             switch operation.change {
             case .folder(let value): changedFolders.insert(value.id)
@@ -3457,11 +3469,11 @@ extension DriveSyncEngine {
         let orderedAssets = visitedAssets.sorted(by: { $0.uuidString < $1.uuidString })
 
         struct MoveJob: Sendable {
-            let assetID: UUID
+            let asset: AssetRecord
             let remoteID: String
             let oldParent: String?
             let newParent: String
-            let newName: String?
+            let preferredName: String
         }
         struct PendingUploadAsset: Sendable {
             let asset: AssetRecord
@@ -3491,11 +3503,11 @@ extension DriveSyncEngine {
                 let rename = Self.originalName(remote) == asset.fileName ? nil : asset.fileName
                 if remote.parents.first != parent || rename != nil {
                     moveJobs.append(MoveJob(
-                        assetID: id,
+                        asset: asset,
                         remoteID: remote.id,
                         oldParent: remote.parents.first,
                         newParent: parent,
-                        newName: rename
+                        preferredName: rename ?? remote.name
                     ))
                 }
                 continue
@@ -3504,11 +3516,11 @@ extension DriveSyncEngine {
                let remoteID = asset.driveFileID,
                Self.isRemoteIDCompatible(remoteID, with: transport) {
                 moveJobs.append(MoveJob(
-                    assetID: id,
+                    asset: asset,
                     remoteID: remoteID,
                     oldParent: nil,
                     newParent: parent,
-                    newName: asset.fileName
+                    preferredName: asset.fileName
                 ))
                 continue
             }
@@ -3522,33 +3534,72 @@ extension DriveSyncEngine {
 
         let apiConcurrency = Self.concurrencyLimit(for: transport, directDefault: 6)
 
-        // 1. Execute remote renames/moves in bounded parallel
+        // Reserve names before starting parallel moves so jobs targeting one parent cannot collide.
         if !moveJobs.isEmpty {
-            let movedResults = try await Self.runBounded(items: moveJobs, maxConcurrent: apiConcurrency) { job -> (UUID, String)? in
+            let targetParents = Set(moveJobs.map(\.newParent))
+            let listingPairs = try await Self.runBounded(items: Array(targetParents), maxConcurrent: apiConcurrency) { parentID in
+                (parentID, try await transport.listFiles(inFolderID: parentID))
+            }
+            let listings = Dictionary(uniqueKeysWithValues: listingPairs)
+            var takenNamesByParent = listings.mapValues { Set($0.map { $0.name.lowercased() }) }
+            let uniqueNamesByID = listings.mapValues { files in
+                let byName = Dictionary(grouping: files) { $0.name.lowercased() }
+                return Dictionary(uniqueKeysWithValues: byName.compactMap { name, entries in
+                    entries.count == 1 ? (entries[0].id, name) : nil
+                })
+            }
+            let plannedMoves = moveJobs.map { job in
+                // The source may keep its own name, including when only its case changes.
+                let ownName = uniqueNamesByID[job.newParent]?[job.remoteID]
+                if let ownName { takenNamesByParent[job.newParent, default: []].remove(ownName) }
+                let name = Self.nextAvailableFileName(
+                    preferred: job.preferredName,
+                    shortID: String(job.asset.id.uuidString.lowercased().prefix(8)),
+                    takenLowercasedNames: takenNamesByParent[job.newParent, default: []]
+                        .union(media.originalSiblingNames(for: job.asset)),
+                    startIndex: 0
+                )
+                if let ownName { takenNamesByParent[job.newParent, default: []].insert(ownName) }
+                takenNamesByParent[job.newParent, default: []].insert(name.lowercased())
+                return (job, name)
+            }
+            let movedResults = try await Self.runBounded(items: plannedMoves, maxConcurrent: apiConcurrency) {
+                (job, name) -> (MoveJob, Result<RemoteDriveFile?, any Error>) in
                 do {
                     let moved = try await transport.moveFile(
                         fileID: job.remoteID,
                         fromParentID: job.oldParent,
                         toParentID: job.newParent,
-                        newName: job.newName
+                        newName: name
                     )
-                    return moved.id != job.remoteID ? (job.assetID, moved.id) : nil
+                    return (job, .success(moved))
                 } catch DriveTransportError.fileNotFound {
-                    return nil
+                    return (job, .success(nil))
                 } catch DriveTransportError.httpError(statusCode: 404, message: _) {
-                    return nil
+                    return (job, .success(nil))
+                } catch {
+                    return (job, .failure(error))
                 }
             }
-            let updatedIDs = movedResults.compactMap { $0 }
-            if !updatedIDs.isEmpty {
-                try await database.transaction { store in
-                    for (assetID, newRemoteID) in updatedIDs {
-                        guard var current = try store.asset(id: assetID) else { continue }
-                        current.driveFileID = newRemoteID
-                        _ = try store.saveAssetLocally(current, projectLocation: false)
+            var moveError: (any Error)?
+            for (job, result) in movedResults {
+                switch result {
+                case .success(let file?):
+                    do {
+                        let deleted = try await bindUploadedAsset(
+                            asset: job.asset, uploaded: file, transport: transport, renameCachedOriginal: true
+                        )
+                        if !deleted { movedFiles.append((job.remoteID, file)) }
+                    } catch {
+                        if moveError == nil { moveError = error }
                     }
+                case .success(nil):
+                    break
+                case .failure(let error):
+                    if moveError == nil { moveError = error }
                 }
             }
+            if let moveError { throw moveError }
         }
 
         // 2. Fetch distinct parent listings + hash local files in parallel, then upload concurrently
@@ -3690,7 +3741,7 @@ extension DriveSyncEngine {
             inventoryFiles: effectiveInventoryFiles,
             transport: transport
         )
-        return (compatibleRemovedFiles, trashedFolders, renamedPrefixes)
+        return (compatibleRemovedFiles, trashedFolders, renamedPrefixes, movedFiles)
     }
 
     private func replaceOriginal(
@@ -3721,23 +3772,39 @@ extension DriveSyncEngine {
     private func bindUploadedAsset(
         asset: AssetRecord,
         uploaded: RemoteDriveFile,
-        transport: any DriveTransport
+        transport: any DriveTransport,
+        renameCachedOriginal: Bool = false
     ) async throws -> Bool {
-        let deletedInFlight: Bool = try await database.transaction { store in
+        let (deletedInFlight, cacheRenameError): (Bool, (any Error)?) = try await database.transaction { [media] store in
             guard var current = try store.asset(id: asset.id) else {
                 // An in-flight deletion must trash the uploaded original and prevent resurrection.
                 try store.setState("deleted.drive." + uploaded.id, true)
                 try store.record(.deleteAsset(asset.id, driveID: uploaded.id))
-                return true
+                return (true, nil)
             }
+            let before = current
             current.driveFileID = uploaded.id
-            if current.fileName == asset.fileName { current.fileName = uploaded.name }
+            if current.fileName == asset.fileName {
+                current.fileName = renameCachedOriginal ? Self.originalName(uploaded) : uploaded.name
+            }
+            guard current != before else { return (false, nil) }
+            var cacheRenameError: (any Error)?
+            if renameCachedOriginal, current.fileName != before.fileName {
+                do {
+                    try media.renameCachedOriginal(from: before, to: current)
+                } catch {
+                    // Keep the new remote identity and old local name so another push can retry.
+                    current.fileName = before.fileName
+                    cacheRenameError = error
+                }
+            }
             _ = try store.saveAssetLocally(current, projectLocation: false)
-            return false
+            return (false, cacheRenameError)
         }
         if deletedInFlight, Self.isRemoteIDCompatible(uploaded.id, with: transport) {
             try? await Self.trashIfPresentStatic(uploaded.id, transport: transport)
         }
+        if let cacheRenameError { throw cacheRenameError }
         return deletedInFlight
     }
 
@@ -3874,19 +3941,27 @@ extension DriveSyncEngine {
         if startIndex == 0 && !takenLowercasedNames.contains(preferred.lowercased()) {
             return preferred
         }
-        let firstAlt = "\(stem)-\(shortID)\(suffix)"
+        func addingSuffix(_ collisionSuffix: String) -> String {
+            var remaining = 255 - collisionSuffix.utf8.count - suffix.utf8.count
+            let boundedStem = stem.prefix { character in
+                remaining -= String(character).utf8.count
+                return remaining >= 0
+            }
+            return boundedStem + collisionSuffix + suffix
+        }
+        let firstAlt = addingSuffix("-" + shortID)
         if startIndex <= 1 && !takenLowercasedNames.contains(firstAlt.lowercased()) {
             return firstAlt
         }
         var counter = max(2, startIndex)
         while counter < 10_000 {
-            let candidate = "\(stem)-\(shortID)-\(counter)\(suffix)"
+            let candidate = addingSuffix("-\(shortID)-\(counter)")
             if !takenLowercasedNames.contains(candidate.lowercased()) {
                 return candidate
             }
             counter += 1
         }
-        return "\(stem)-\(UUID().uuidString.prefix(8).lowercased())\(suffix)"
+        return addingSuffix("-" + UUID().uuidString.prefix(8).lowercased())
     }
 }
 

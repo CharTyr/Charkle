@@ -40,8 +40,10 @@ public struct MoodboardCanvasCallbacks {
     public var onRedo: () -> Void
     public var onSelectSwapTarget: (UUID?) -> Void
     public var onOpenQuickLook: (AssetRecord) -> Void
+    public var onDoubleClickAsset: (AssetRecord) -> Void
     public var onRevealInLibrary: (UUID) -> Void
     public var onRevealInFinder: (UUID) -> Void
+    public var onOpenWithDefaultApp: ([UUID]) -> Void
     public var onCopyAssets: ([UUID]) -> Void
     public var onCutAssets: ([UUID]) -> Void
     public var onPasteIntoBoard: (BoardPoint?) -> Void
@@ -67,8 +69,10 @@ public struct MoodboardCanvasCallbacks {
         onRedo: @escaping () -> Void = {},
         onSelectSwapTarget: @escaping (UUID?) -> Void = { _ in },
         onOpenQuickLook: @escaping (AssetRecord) -> Void = { _ in },
+        onDoubleClickAsset: ((AssetRecord) -> Void)? = nil,
         onRevealInLibrary: @escaping (UUID) -> Void = { _ in },
         onRevealInFinder: @escaping (UUID) -> Void = { _ in },
+        onOpenWithDefaultApp: @escaping ([UUID]) -> Void = { _ in },
         onCopyAssets: @escaping ([UUID]) -> Void = { _ in },
         onCutAssets: @escaping ([UUID]) -> Void = { _ in },
         onPasteIntoBoard: @escaping (BoardPoint?) -> Void = { _ in },
@@ -93,8 +97,10 @@ public struct MoodboardCanvasCallbacks {
         self.onRedo = onRedo
         self.onSelectSwapTarget = onSelectSwapTarget
         self.onOpenQuickLook = onOpenQuickLook
+        self.onDoubleClickAsset = onDoubleClickAsset ?? onOpenQuickLook
         self.onRevealInLibrary = onRevealInLibrary
         self.onRevealInFinder = onRevealInFinder
+        self.onOpenWithDefaultApp = onOpenWithDefaultApp
         self.onCopyAssets = onCopyAssets
         self.onCutAssets = onCutAssets
         self.onPasteIntoBoard = onPasteIntoBoard
@@ -1802,11 +1808,19 @@ public struct MoodboardCanvasView: View {
                         callbacks.onOpenQuickLook(asset)
                     }
                 },
+                onDoubleClick: {
+                    guard activeTool == .select, !isSpaceKeyPanning,
+                          let asset = assetsByID[assetID] else { return }
+                    callbacks.onDoubleClickAsset(asset)
+                },
                 onRevealInLibrary: {
                     callbacks.onRevealInLibrary(assetID)
                 },
                 onRevealInFinder: {
                     callbacks.onRevealInFinder(assetID)
+                },
+                onOpenWithDefaultApp: {
+                    callbacks.onOpenWithDefaultApp(effectiveAssetIDs(including: node.id, fallbackAssetID: assetID))
                 },
                 onCopy: {
                     callbacks.onCopyAssets(effectiveAssetIDs(including: node.id, fallbackAssetID: assetID))

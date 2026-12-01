@@ -14,6 +14,7 @@ private let libraryStoreLogger = Logger(subsystem: "com.charkle.app", category: 
 public final class LibraryStore {
     public let engine: any CharkleEngineProtocol
     public let thumbnailLoader: ThumbnailImageLoader
+    @ObservationIgnored private weak var coordinator: AppCoordinatorStore?
 
     public var assets: [AssetRecord] = [] {
         didSet {
@@ -152,7 +153,8 @@ public final class LibraryStore {
     /// Accumulated manual/accepted tag usage frequency keyed by lowercased tag name.
     public var tagUsageFrequencies: [String: Int] { tagUsageFrequency }
 
-    public init(engine: any CharkleEngineProtocol) {
+    public init(engine: any CharkleEngineProtocol, coordinator: AppCoordinatorStore? = nil) {
+        self.coordinator = coordinator
         self.engine = engine
         self.thumbnailLoader = ThumbnailImageLoader(engine: engine)
         self.recentlyTouchedTags = UserDefaults.standard.stringArray(forKey: Self.recentTagsDefaultsKey) ?? []
@@ -1483,6 +1485,35 @@ public final class LibraryStore {
         guard let url = await resolveFinderFileURL(for: assetID) else { return false }
         NSWorkspace.shared.activateFileViewerSelecting([url])
         return true
+    }
+
+    @discardableResult
+    public func openWithDefaultApp(_ ids: [UUID], preferStackPrimary: Bool = true) async -> (opened: Int, failed: Int) {
+        var seen = Set<UUID>()
+        let resolvedIDs = preferStackPrimary ? deduplicatedPrimaryAssetIDs(for: ids) : ids.filter { seen.insert($0).inserted }
+        var opened = 0
+        for id in resolvedIDs {
+            if let url = await resolveOriginalURL(for: id), NSWorkspace.shared.open(url) {
+                opened += 1
+            }
+        }
+        let failed = resolvedIDs.count - opened
+        if failed > 0 {
+            coordinator?.showToast("无法打开：原文件不可用", icon: "exclamationmark.triangle", tone: .warning)
+        }
+        return (opened, failed)
+    }
+
+    public func activateAssetFromDoubleClick(
+        _ asset: AssetRecord,
+        preferStackPrimary: Bool = true,
+        quickLook: (AssetRecord) -> Void
+    ) async {
+        if asset.prefersExternalOpenOnDoubleClick {
+            let result = await openWithDefaultApp([asset.id], preferStackPrimary: preferStackPrimary)
+            if result.opened > 0 { return }
+        }
+        quickLook(asset)
     }
 
     @discardableResult
