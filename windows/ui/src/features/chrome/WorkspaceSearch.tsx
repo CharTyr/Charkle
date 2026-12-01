@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Dismiss12Regular, Search16Regular } from '@fluentui/react-icons';
+import { Tooltip } from '../../design-system';
 import { useCoordinatorStore, useLibraryStore } from '../../stores';
 
 export const WorkspaceSearch: React.FC = () => {
@@ -86,15 +87,16 @@ export const WorkspaceSearch: React.FC = () => {
           <Dismiss12Regular className="w-3 h-3" />
         </button>
       ) : (
-        <button
-          type="button"
-          title="打开快速跳转与全局命令面板 (Ctrl+J)"
-          aria-label="打开命令面板"
-          onClick={() => setJumpOpen(true)}
-          className="charkle-pressable px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--win-subtle-hover)] hover:bg-[var(--win-subtle-active)] text-[10.5px] font-medium charkle-mono text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0 cursor-pointer"
-        >
-          Ctrl+J
-        </button>
+        <Tooltip content="快速跳转与命令面板" shortcut="Ctrl+J" side="bottom">
+          <button
+            type="button"
+            aria-label="打开命令面板"
+            onClick={() => setJumpOpen(true)}
+            className="charkle-pressable px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--win-subtle-hover)] hover:bg-[var(--win-subtle-active)] text-[10.5px] font-medium charkle-mono text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0 cursor-pointer"
+          >
+            Ctrl+J
+          </button>
+        </Tooltip>
       )}
     </div>
   );

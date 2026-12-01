@@ -1701,13 +1701,14 @@ export const QuickLookOverlay: React.FC = () => {
                     抖音
                   </span>
                 )}
-                <h2
-                  data-tauri-drag-region
-                  title={asset.title}
-                  className="text-[13px] font-semibold text-[var(--text-primary)] truncate min-w-0"
-                >
-                  {asset.title}
-                </h2>
+                <Tooltip content={asset.title} side="bottom">
+                  <h2
+                    data-tauri-drag-region
+                    className="text-[13px] font-semibold text-[var(--text-primary)] truncate min-w-0"
+                  >
+                    {asset.title}
+                  </h2>
+                </Tooltip>
                 {activeVersionSiblings.length >= 2 && (
                   <span
                     data-testid="quicklook-titlebar-version-badge"
@@ -1973,135 +1974,144 @@ export const QuickLookOverlay: React.FC = () => {
                     <>
                       {isTallStrip && (
                         <>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setLongStripMode((v) => !v);
-                              setZoom(1);
-                            }}
-                            title="切换长图按宽滚动阅读 / 适应窗口缩放查看"
-                            className={[
-                              'charkle-pressable h-7 px-2.5 rounded-[var(--win-radius-control)] inline-flex items-center gap-1.5 text-[11.5px] font-medium cursor-pointer',
-                              longStripMode
-                                ? 'bg-[var(--accent)] text-[var(--accent-text)]'
-                                : 'bg-white/10 text-white/90 hover:bg-white/16',
-                            ].join(' ')}
-                          >
-                            {longStripMode ? (
-                              <DocumentBulletList16Regular className="w-3.5 h-3.5" />
-                            ) : (
-                              <ScaleFit16Regular className="w-3.5 h-3.5" />
-                            )}
-                            <span>{longStripMode ? '长图滚动' : '适应窗口'}</span>
-                          </button>
+                          <Tooltip content="切换长图滚动 / 适应窗口" side="top">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setLongStripMode((v) => !v);
+                                setZoom(1);
+                              }}
+                              className={[
+                                'charkle-pressable h-7 px-2.5 rounded-[var(--win-radius-control)] inline-flex items-center gap-1.5 text-[11.5px] font-medium cursor-pointer',
+                                longStripMode
+                                  ? 'bg-[var(--accent)] text-[var(--accent-text)]'
+                                  : 'bg-white/10 text-white/90 hover:bg-white/16',
+                              ].join(' ')}
+                            >
+                              {longStripMode ? (
+                                <DocumentBulletList16Regular className="w-3.5 h-3.5" />
+                              ) : (
+                                <ScaleFit16Regular className="w-3.5 h-3.5" />
+                              )}
+                              <span>{longStripMode ? '长图滚动' : '适应窗口'}</span>
+                            </button>
+                          </Tooltip>
                           <span className="w-px h-4 bg-white/15" />
                         </>
                       )}
 
                       <div className="flex items-center gap-0.5">
-                        <button
-                          type="button"
-                          aria-label="缩小"
-                          title="缩小 (-)"
-                          onClick={() => {
-                            setLongStripMode(false);
-                            setZoom((z) => Math.max(0.5, Number((z * 0.8).toFixed(2))));
-                          }}
-                          className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/88 hover:bg-white/12 cursor-pointer"
-                        >
-                          <ZoomOut16Regular className="w-4 h-4" />
-                        </button>
+                        <Tooltip content="缩小" shortcut="-" side="top">
+                          <button
+                            type="button"
+                            aria-label="缩小"
+                            onClick={() => {
+                              setLongStripMode(false);
+                              setZoom((z) => Math.max(0.5, Number((z * 0.8).toFixed(2))));
+                            }}
+                            className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/88 hover:bg-white/12 cursor-pointer"
+                          >
+                            <ZoomOut16Regular className="w-4 h-4" />
+                          </button>
+                        </Tooltip>
                         <span className="min-w-[42px] text-center text-[11.5px] charkle-mono font-semibold text-white/90 charkle-tabular">
                           {Math.round(zoom * 100)}%
                         </span>
-                        <button
-                          type="button"
-                          aria-label="放大"
-                          title="放大 (+)"
-                          onClick={() => {
-                            setLongStripMode(false);
-                            setZoom((z) => Math.min(maxZoomLimit, Number((z * 1.25).toFixed(2))));
-                          }}
-                          className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/88 hover:bg-white/12 cursor-pointer"
-                        >
-                          <ZoomIn16Regular className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          aria-label="重置缩放与变换"
-                          title="重置缩放与变换 (0)"
-                          onClick={() => resetTransforms(true)}
-                          className="charkle-pressable h-7 px-1.5 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[11px] charkle-mono text-white/80 hover:bg-white/12 cursor-pointer"
-                        >
-                          1:1
-                        </button>
+                        <Tooltip content="放大" shortcut="+" side="top">
+                          <button
+                            type="button"
+                            aria-label="放大"
+                            onClick={() => {
+                              setLongStripMode(false);
+                              setZoom((z) => Math.min(maxZoomLimit, Number((z * 1.25).toFixed(2))));
+                            }}
+                            className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/88 hover:bg-white/12 cursor-pointer"
+                          >
+                            <ZoomIn16Regular className="w-4 h-4" />
+                          </button>
+                        </Tooltip>
+                        <Tooltip content="重置缩放与变换" shortcut="0" side="top">
+                          <button
+                            type="button"
+                            aria-label="重置缩放与变换"
+                            onClick={() => resetTransforms(true)}
+                            className="charkle-pressable h-7 px-1.5 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[11px] charkle-mono text-white/80 hover:bg-white/12 cursor-pointer"
+                          >
+                            1:1
+                          </button>
+                        </Tooltip>
                       </div>
 
                       <span className="w-px h-4 bg-white/15" />
 
                       <div className="flex items-center gap-0.5">
-                        <button
-                          type="button"
-                          title="逆时针旋转 90° (Shift+R)"
-                          aria-label="逆时针旋转"
-                          onClick={() => rotateBy(-90)}
-                          className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/88 hover:bg-white/12 cursor-pointer"
-                        >
-                          <ArrowCounterclockwise16Regular className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          title="顺时针旋转 90° (R)"
-                          aria-label="顺时针旋转"
-                          onClick={() => rotateBy(90)}
-                          className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/88 hover:bg-white/12 cursor-pointer"
-                        >
-                          <ArrowClockwise16Regular className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          title="水平翻转 (Shift+H)"
-                          aria-label="水平翻转"
-                          onClick={() => {
-                            setLongStripMode(false);
-                            setFlipHorizontal((v) => !v);
-                          }}
-                          className={[
-                            'charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
-                            flipHorizontal
-                              ? 'bg-[var(--accent)] text-[var(--accent-text)]'
-                              : 'text-white/88 hover:bg-white/12',
-                          ].join(' ')}
-                        >
-                          <FlipHorizontal16Regular className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          title="上下翻转 (Shift+V)"
-                          aria-label="上下翻转"
-                          onClick={() => {
-                            setLongStripMode(false);
-                            setFlipVertical((v) => !v);
-                          }}
-                          className={[
-                            'charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
-                            flipVertical
-                              ? 'bg-[var(--accent)] text-[var(--accent-text)]'
-                              : 'text-white/88 hover:bg-white/12',
-                          ].join(' ')}
-                        >
-                          <FlipVertical16Regular className="w-4 h-4" />
-                        </button>
-                        {hasActiveTransform && (
+                        <Tooltip content="逆时针旋转 90°" shortcut="Shift+R" side="top">
                           <button
                             type="button"
-                            title="还原旋转与翻转"
-                            onClick={() => resetTransforms(false)}
-                            className="charkle-pressable ml-0.5 h-6 px-2 rounded-[var(--win-radius-control)] bg-[var(--accent)] text-[var(--accent-text)] text-[11px] charkle-mono inline-flex items-center gap-1 cursor-pointer"
+                            aria-label="逆时针旋转"
+                            onClick={() => rotateBy(-90)}
+                            className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/88 hover:bg-white/12 cursor-pointer"
                           >
-                            {normalizedRot !== 0 && <span>{normalizedRot}°</span>}
-                            <ArrowCounterclockwise16Regular className="w-3 h-3" />
+                            <ArrowCounterclockwise16Regular className="w-4 h-4" />
                           </button>
+                        </Tooltip>
+                        <Tooltip content="顺时针旋转 90°" shortcut="R" side="top">
+                          <button
+                            type="button"
+                            aria-label="顺时针旋转"
+                            onClick={() => rotateBy(90)}
+                            className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/88 hover:bg-white/12 cursor-pointer"
+                          >
+                            <ArrowClockwise16Regular className="w-4 h-4" />
+                          </button>
+                        </Tooltip>
+                        <Tooltip content="水平翻转" shortcut="Shift+H" side="top">
+                          <button
+                            type="button"
+                            aria-label="水平翻转"
+                            onClick={() => {
+                              setLongStripMode(false);
+                              setFlipHorizontal((v) => !v);
+                            }}
+                            className={[
+                              'charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
+                              flipHorizontal
+                                ? 'bg-[var(--accent)] text-[var(--accent-text)]'
+                                : 'text-white/88 hover:bg-white/12',
+                            ].join(' ')}
+                          >
+                            <FlipHorizontal16Regular className="w-4 h-4" />
+                          </button>
+                        </Tooltip>
+                        <Tooltip content="上下翻转" shortcut="Shift+V" side="top">
+                          <button
+                            type="button"
+                            aria-label="上下翻转"
+                            onClick={() => {
+                              setLongStripMode(false);
+                              setFlipVertical((v) => !v);
+                            }}
+                            className={[
+                              'charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
+                              flipVertical
+                                ? 'bg-[var(--accent)] text-[var(--accent-text)]'
+                                : 'text-white/88 hover:bg-white/12',
+                            ].join(' ')}
+                          >
+                            <FlipVertical16Regular className="w-4 h-4" />
+                          </button>
+                        </Tooltip>
+                        {hasActiveTransform && (
+                          <Tooltip content="还原旋转与翻转" side="top">
+                            <button
+                              type="button"
+                              onClick={() => resetTransforms(false)}
+                              className="charkle-pressable ml-0.5 h-6 px-2 rounded-[var(--win-radius-control)] bg-[var(--accent)] text-[var(--accent-text)] text-[11px] charkle-mono inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              {normalizedRot !== 0 && <span>{normalizedRot}°</span>}
+                              <ArrowCounterclockwise16Regular className="w-3 h-3" />
+                            </button>
+                          </Tooltip>
                         )}
                       </div>
 
@@ -2129,12 +2139,12 @@ export const QuickLookOverlay: React.FC = () => {
                   )}
 
                   {asset.mediaKind === 'video' && !asset.richMetadata?.socialPost && (
-                    <button
-                      type="button"
-                      data-testid="quicklook-set-cover-frame-btn"
-                      disabled={isCapturingCoverFrame}
-                      title="将当前播放位置的视频画面设为素材封面"
-                      onClick={() => {
+                    <Tooltip content="将当前播放画面设为素材封面" side="top">
+                      <button
+                        type="button"
+                        data-testid="quicklook-set-cover-frame-btn"
+                        disabled={isCapturingCoverFrame}
+                        onClick={() => {
                         if (isCapturingCoverFrame) return;
                         setIsCapturingCoverFrame(true);
                         void (async () => {
@@ -2162,6 +2172,7 @@ export const QuickLookOverlay: React.FC = () => {
                       <Camera16Regular className="w-3.5 h-3.5" />
                       <span>{isCapturingCoverFrame ? '截取中…' : '设当前帧为封面'}</span>
                     </button>
+                    </Tooltip>
                   )}
 
                   {!effectiveInspectorOpen && (
@@ -2235,7 +2246,6 @@ export const QuickLookOverlay: React.FC = () => {
                             ref={boardBtnRef}
                             type="button"
                             aria-label="加入情绪板"
-                            title="加入情绪板"
                             onClick={() => setBoardMenuOpen((v) => !v)}
                             className="charkle-pressable h-7 px-2 rounded-[var(--win-radius-control)] inline-flex items-center gap-1 text-[11.5px] font-medium text-white/88 hover:bg-white/12 cursor-pointer"
                           >
@@ -2243,21 +2253,22 @@ export const QuickLookOverlay: React.FC = () => {
                             <span>加入情绪板</span>
                           </button>
 
-                          <DropdownMenu
-                            side="top"
-                            align="end"
-                            trigger={
-                              <button
-                                type="button"
-                                data-testid="quicklook-cinema-more-btn"
-                                aria-label="更多文件操作"
-                                title="更多操作"
-                                className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/85 hover:bg-white/12 cursor-pointer"
+                          <Tooltip content="更多操作" side="top">
+                            <span className="inline-flex shrink-0">
+                              <DropdownMenu
+                                side="top"
+                                align="end"
+                                trigger={
+                                  <button
+                                    type="button"
+                                    data-testid="quicklook-cinema-more-btn"
+                                    aria-label="更多文件操作"
+                                    className="charkle-pressable w-7 h-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-white/85 hover:bg-white/12 cursor-pointer"
+                                  >
+                                    <MoreHorizontal16Regular className="w-4 h-4" />
+                                  </button>
+                                }
                               >
-                                <MoreHorizontal16Regular className="w-4 h-4" />
-                              </button>
-                            }
-                          >
                             <MenuItem
                               checked={asset.pinnedOffline}
                               onSelect={() => {
@@ -2334,7 +2345,9 @@ export const QuickLookOverlay: React.FC = () => {
                             >
                               移至回收站
                             </MenuItem>
-                          </DropdownMenu>
+                              </DropdownMenu>
+                            </span>
+                          </Tooltip>
                         </>
                       )}
                     </>

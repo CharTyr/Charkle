@@ -11,11 +11,14 @@ import {
   DEFAULT_INSPECTOR_CARD_ORDER,
   DEFAULT_INSPECTOR_EXPANDED_GROUPS,
   DEFAULT_INSPECTOR_GROUP_ORDER,
+  DEFAULT_INSPECTOR_HIDDEN_GROUPS,
   persistInspectorExpandedGroups,
   persistInspectorGroupOrder,
+  persistInspectorHiddenGroups,
   persistInspectorOpen,
   readStoredInspectorExpandedGroups,
   readStoredInspectorGroupOrder,
+  readStoredInspectorHiddenGroups,
   readStoredInspectorOpen,
   type InspectorCardId,
   type InspectorGroupId,
@@ -127,6 +130,9 @@ const THEME_STORAGE_KEY = 'charkle.win.theme';
 const ACCENT_SOURCE_STORAGE_KEY = 'charkle.win.accentSource';
 const WORKSPACE_TINT_SOURCE_STORAGE_KEY = 'charkle.win.workspaceTintSource';
 const LAYOUT_STORAGE_KEY = 'charkle.win.layout';
+const COMPACT_COLUMNS_STORAGE_KEY = 'charkle.win.compactListColumns';
+const RECENT_FOLDERS_STORAGE_KEY = 'charkle.win.recentFolders';
+const RECENT_FOLDERS_CAPACITY = 16;
 const SCALE_STORAGE_KEY = 'charkle.win.cardScale';
 const ONBOARDING_DONE_KEY = 'charkle.win.onboardingDone.v2';
 const SIDEBAR_COLLAPSED_KEY = 'charkle.win.sidebarCollapsed';
@@ -232,11 +238,84 @@ function readStoredLayout(): GalleryLayoutMode {
     raw === 'verticalMasonry' ||
     raw === 'horizontalJustified' ||
     raw === 'galleryFilmstrip' ||
-    raw === 'ringGallery'
+    raw === 'ringGallery' ||
+    raw === 'compactList'
   ) {
     return raw;
   }
   return 'verticalMasonry';
+}
+
+function readStoredCompactListColumns(): 1 | 2 {
+  if (typeof localStorage === 'undefined') return 2;
+  const raw = Number(localStorage.getItem(COMPACT_COLUMNS_STORAGE_KEY));
+  return raw === 1 ? 1 : 2;
+}
+
+export function normalizeRecentFolderIds(raw: unknown, capacity = RECENT_FOLDERS_CAPACITY): string[] {
+  const cap = Math.max(2, capacity);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item !== 'string') continue;
+      const clean = item.trim();
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= cap) break;
+    }
+  }
+  return out;
+}
+
+export function recordRecentFolderVisit(
+  history: readonly string[],
+  folderId: string,
+  capacity = RECENT_FOLDERS_CAPACITY,
+): string[] {
+  const clean = folderId.trim();
+  if (!clean) return [...history];
+  if (history[0] === clean) return [...history];
+  const cap = Math.max(2, capacity);
+  return [clean, ...history.filter((id) => id !== clean)].slice(0, cap);
+}
+
+/**
+ * Resolves the target folder for `Ctrl+Tab`:
+ * - When currently inside `activeFolderId`, returns the other most recently opened valid folder.
+ * - When outside folders (`activeFolderId === null`), returns the most recently opened valid folder.
+ */
+export function resolveNextRecentFolderTarget(
+  history: readonly string[],
+  activeFolderId: string | null,
+  validFolderIds: ReadonlySet<string>,
+): string | null {
+  const validHistory = history.filter((id) => validFolderIds.has(id));
+  if (activeFolderId) {
+    return validHistory.find((id) => id !== activeFolderId) ?? null;
+  }
+  return validHistory[0] ?? null;
+}
+
+function readStoredRecentFolderIds(): string[] {
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(RECENT_FOLDERS_STORAGE_KEY);
+    if (!raw) return [];
+    return normalizeRecentFolderIds(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+function persistRecentFolderIds(ids: readonly string[]): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(RECENT_FOLDERS_STORAGE_KEY, JSON.stringify(ids));
+  } catch {
+    // Ignore quota errors
+  }
 }
 
 function readStoredScale(): number {
@@ -293,6 +372,9 @@ export interface CoordinatorState {
   sidebarCollapsed: boolean;
   sidebarWidth: number;
   sidebarSectionOrder: SidebarSectionId[];
+  sidebarExpandedFolderIds: string[];
+  hasSeededSidebarExpandedFolders: boolean;
+  recentFolderIds: string[];
   searchFocusNonce: number;
   inspectorOpen: boolean;
   inspectorWidth: number;
@@ -301,8 +383,10 @@ export interface CoordinatorState {
   inspectorCardOrder: InspectorCardId[];
   inspectorGroupOrder: InspectorGroupId[];
   inspectorExpandedGroups: InspectorGroupId[];
+  inspectorHiddenGroups: InspectorGroupId[];
   visualFilterBarOpen: boolean;
   layoutMode: GalleryLayoutMode;
+  compactListColumns: 1 | 2;
   cardScale: number;
   assetCardFrameOverrides: AssetCardFrameOverridesMap;
   galleryLayoutMetrics: GalleryLayoutMetrics;
@@ -359,6 +443,11 @@ export interface CoordinatorState {
     visibleIds: readonly SidebarSectionId[],
   ) => void;
   resetSidebarSectionOrder: () => void;
+  toggleSidebarExpandedFolder: (folderId: string) => void;
+  ensureSidebarExpandedFolders: (folderIds: readonly string[]) => void;
+  seedSidebarExpandedFolders: (folderIds: readonly string[]) => void;
+  recordFolderVisit: (folderId: string) => void;
+  nextRecentFolderTarget: (validFolderIds: ReadonlySet<string>) => string | null;
   requestSearchFocus: () => void;
   setInspectorOpen: (open: boolean) => void;
   toggleInspector: () => void;
@@ -372,6 +461,9 @@ export interface CoordinatorState {
   toggleInspectorGroup: (id: InspectorGroupId) => void;
   setAllInspectorGroupsExpanded: (expanded: boolean) => void;
   resetInspectorExpandedGroups: () => void;
+  setInspectorGroupHidden: (id: InspectorGroupId, hidden: boolean) => void;
+  toggleInspectorGroupHidden: (id: InspectorGroupId) => void;
+  showAllInspectorGroups: () => void;
   moveInspectorGroup: (dragged: InspectorGroupId, target: InspectorGroupId) => void;
   moveInspectorGroupToTop: (id: InspectorGroupId) => void;
   moveInspectorGroupToBottom: (id: InspectorGroupId) => void;
@@ -386,6 +478,7 @@ export interface CoordinatorState {
   setVisualFilterBarOpen: (open: boolean) => void;
   toggleVisualFilterBar: () => void;
   setLayoutMode: (mode: GalleryLayoutMode) => void;
+  setCompactListColumns: (columns: 1 | 2) => void;
   setCardScale: (scale: number) => void;
   setAssetCardFrameOverride: (assetId: string, override: AssetCardFrameOverride) => void;
   commitAssetCardFrameOverride: (assetId: string, override?: AssetCardFrameOverride) => void;
@@ -465,6 +558,9 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
   sidebarCollapsed: readStoredSidebarCollapsed(),
   sidebarWidth: readStoredSidebarWidth(),
   sidebarSectionOrder: readStoredSidebarSectionOrder(),
+  sidebarExpandedFolderIds: [],
+  hasSeededSidebarExpandedFolders: false,
+  recentFolderIds: readStoredRecentFolderIds(),
   searchFocusNonce: 0,
   inspectorOpen: readStoredInspectorOpen(),
   inspectorWidth: readStoredInspectorWidth(),
@@ -473,8 +569,10 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
   inspectorCardOrder: readStoredInspectorCardOrder(),
   inspectorGroupOrder: readStoredInspectorGroupOrder(),
   inspectorExpandedGroups: readStoredInspectorExpandedGroups(),
+  inspectorHiddenGroups: readStoredInspectorHiddenGroups(),
   visualFilterBarOpen: false,
   layoutMode: readStoredLayout(),
+  compactListColumns: readStoredCompactListColumns(),
   cardScale: readStoredScale(),
   assetCardFrameOverrides: loadStoredCardFrameOverrides(),
   galleryLayoutMetrics: DEFAULT_GALLERY_LAYOUT_METRICS,
@@ -744,6 +842,62 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
     set({ sidebarSectionOrder: next });
   },
 
+  toggleSidebarExpandedFolder(folderId) {
+    if (!folderId) return;
+    set((s) => {
+      const exists = s.sidebarExpandedFolderIds.includes(folderId);
+      return {
+        sidebarExpandedFolderIds: exists
+          ? s.sidebarExpandedFolderIds.filter((id) => id !== folderId)
+          : [...s.sidebarExpandedFolderIds, folderId],
+      };
+    });
+  },
+
+  ensureSidebarExpandedFolders(folderIds) {
+    if (folderIds.length === 0) return;
+    set((s) => {
+      const existing = new Set(s.sidebarExpandedFolderIds);
+      let changed = false;
+      const next = [...s.sidebarExpandedFolderIds];
+      for (const id of folderIds) {
+        if (id && !existing.has(id)) {
+          existing.add(id);
+          next.push(id);
+          changed = true;
+        }
+      }
+      return changed ? { sidebarExpandedFolderIds: next } : s;
+    });
+  },
+
+  seedSidebarExpandedFolders(folderIds) {
+    if (get().hasSeededSidebarExpandedFolders) return;
+    set((s) => {
+      const merged = Array.from(new Set([...s.sidebarExpandedFolderIds, ...folderIds]));
+      return {
+        hasSeededSidebarExpandedFolders: true,
+        sidebarExpandedFolderIds: merged,
+      };
+    });
+  },
+
+  recordFolderVisit(folderId) {
+    const current = get().recentFolderIds;
+    const next = recordRecentFolderVisit(current, folderId);
+    if (next.length === current.length && next.every((id, idx) => id === current[idx])) {
+      return;
+    }
+    persistRecentFolderIds(next);
+    set({ recentFolderIds: next });
+  },
+
+  nextRecentFolderTarget(validFolderIds) {
+    const dest = get().destination;
+    const activeFolderId = dest.type === 'folder' ? dest.id : null;
+    return resolveNextRecentFolderTarget(get().recentFolderIds, activeFolderId, validFolderIds);
+  },
+
   requestSearchFocus() {
     set((state) => ({ searchFocusNonce: state.searchFocusNonce + 1 }));
   },
@@ -812,6 +966,26 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
     set({ inspectorExpandedGroups: next });
   },
 
+  setInspectorGroupHidden(id, hidden) {
+    const current = get().inspectorHiddenGroups;
+    const exists = current.includes(id);
+    if (hidden === exists) return;
+    const next = hidden ? [...current, id] : current.filter((item) => item !== id);
+    persistInspectorHiddenGroups(next);
+    set({ inspectorHiddenGroups: next });
+  },
+
+  toggleInspectorGroupHidden(id) {
+    const hidden = !get().inspectorHiddenGroups.includes(id);
+    get().setInspectorGroupHidden(id, hidden);
+  },
+
+  showAllInspectorGroups() {
+    const next = [...DEFAULT_INSPECTOR_HIDDEN_GROUPS];
+    persistInspectorHiddenGroups(next);
+    set({ inspectorHiddenGroups: next });
+  },
+
   moveInspectorGroup(dragged, target) {
     if (dragged === target) return;
     const current = get().inspectorGroupOrder;
@@ -865,11 +1039,14 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
   resetInspectorGroupLayout() {
     const nextOrder = [...DEFAULT_INSPECTOR_GROUP_ORDER];
     const nextExpanded = [...DEFAULT_INSPECTOR_EXPANDED_GROUPS];
+    const nextHidden = [...DEFAULT_INSPECTOR_HIDDEN_GROUPS];
     persistInspectorGroupOrder(nextOrder);
     persistInspectorExpandedGroups(nextExpanded);
+    persistInspectorHiddenGroups(nextHidden);
     set({
       inspectorGroupOrder: nextOrder,
       inspectorExpandedGroups: nextExpanded,
+      inspectorHiddenGroups: nextHidden,
     });
   },
 
@@ -935,6 +1112,19 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
     set({ layoutMode: mode });
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(LAYOUT_STORAGE_KEY, mode);
+    }
+  },
+
+  setCompactListColumns(columns) {
+    const normalized: 1 | 2 = columns === 1 ? 1 : 2;
+    if (get().compactListColumns === normalized) return;
+    set({ compactListColumns: normalized });
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(COMPACT_COLUMNS_STORAGE_KEY, String(normalized));
+      } catch {
+        // Ignore quota errors
+      }
     }
   },
 
@@ -1059,6 +1249,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
   },
 
   setDestination(dest, opts) {
+    let nextRecentToPersist: string[] | null = null;
     set((s) => {
       const sameDest =
         s.destination.type === dest.type &&
@@ -1067,8 +1258,20 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
         (('name' in s.destination ? s.destination.name : undefined) ===
           ('name' in dest ? dest.name : undefined));
       const shouldClearSearch = !sameDest && !opts?.preserveSearch;
+      let recentFolderIds = s.recentFolderIds;
+      if (dest.type === 'folder') {
+        const updated = recordRecentFolderVisit(s.recentFolderIds, dest.id);
+        if (
+          updated.length !== s.recentFolderIds.length ||
+          updated.some((id, idx) => id !== s.recentFolderIds[idx])
+        ) {
+          recentFolderIds = updated;
+          nextRecentToPersist = updated;
+        }
+      }
       return {
         destination: dest,
+        recentFolderIds,
         selectedAssetIds: opts?.preserveSelection ? s.selectedAssetIds : [],
         lastSelectedAssetId: opts?.preserveSelection ? s.lastSelectedAssetId : null,
         activeMoodboardId: dest.type === 'moodboard' ? dest.id : s.activeMoodboardId,
@@ -1077,6 +1280,9 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
           : s.destinationClearSearchNonce,
       };
     });
+    if (nextRecentToPersist) {
+      persistRecentFolderIds(nextRecentToPersist);
+    }
   },
 
   selectAsset(id, orderedIds, opts) {

@@ -2,20 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowClockwise16Regular,
   ArrowCounterclockwise16Regular,
-  ArrowDownload16Regular,
-  ArrowUndo16Regular,
-  Board16Regular,
   ChevronLeft20Regular,
-  ChevronRight16Regular,
   ChevronRight20Regular,
-  Cloud16Regular,
-  Copy16Regular,
-  Delete16Regular,
-  Eye16Regular,
   FlipHorizontal16Regular,
   FlipVertical16Regular,
-  FolderArrowRight16Regular,
-  FolderOpen16Regular,
   Open16Regular,
   Star16Filled,
   Star16Regular,
@@ -27,17 +17,15 @@ import {
   Button,
   CharkleIcon,
   ModalShell,
-  Popover,
+  Tooltip,
   computeAmbientTintStyle,
   isLightHex,
   useResolvedIsDark,
 } from '../../design-system';
 import {
   isPlainWebBookmark,
-  moveAssetsToFolderWithUndo,
   useCoordinatorStore,
   useLibraryStore,
-  useMoodboardStore,
 } from '../../stores';
 import {
   documentFormatLabel,
@@ -55,7 +43,7 @@ import { GitHubRepoViewer } from '../quicklook/GitHubRepoViewer';
 import { Model3DViewer } from '../quicklook/Model3DViewer';
 import { PdfDocumentViewer } from '../quicklook/PdfDocumentViewer';
 import { SocialPostViewer } from '../quicklook/SocialPostViewer';
-import { FolderMoveMenu } from '../sidebar/FolderMoveMenu';
+import { GalleryAssetContextMenu } from './GalleryAssetContextMenu';
 import {
   isAlphaCapableMediaAsset,
   isInlineDocumentCardAsset,
@@ -247,19 +235,14 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
   const setSelection = useCoordinatorStore((s) => s.setSelection);
   const clearSelection = useCoordinatorStore((s) => s.clearSelection);
   const openQuickLook = useCoordinatorStore((s) => s.openQuickLook);
-  const activeMoodboardId = useCoordinatorStore((s) => s.activeMoodboardId);
-  const setMoodboardGeneratorOpen = useCoordinatorStore((s) => s.setMoodboardGeneratorOpen);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
 
-  const folders = useLibraryStore((s) => s.folders);
   const thumbnailRevisions = useLibraryStore((s) => s.thumbnailRevisions);
   const updateAssets = useLibraryStore((s) => s.updateAssets);
   const permanentlyDeleteAssets = useLibraryStore((s) => s.permanentlyDeleteAssets);
   const markAssetOpened = useLibraryStore((s) => s.markAssetOpened);
 
-  const boards = useMoodboardStore((s) => s.boards);
-  const addAssetsToBoard = useMoodboardStore((s) => s.addAssetsToBoard);
-  const canReorder = destination.type === 'allItems';
+  const canReorder = destination.type !== 'trash';
   const reorderTargetAssetId = useDndStore((s) =>
     s.pointerTarget?.kind === 'assetReorder' ? s.pointerTarget.assetId : null,
   );
@@ -294,7 +277,6 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
     point: { x: number; y: number };
     targetIds: string[];
   } | null>(null);
-  const [moveSubOpen, setMoveSubOpen] = useState(false);
   const [permDeleteIds, setPermDeleteIds] = useState<string[] | null>(null);
 
   const pruneSelectionIds = useCallback(
@@ -829,25 +811,29 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
         if (!fallbackThumb) {
           return (
             <div className="w-full h-full flex flex-col items-center justify-center gap-3 py-1">
-              <div
-                onDoubleClick={() => openExternalBookmark(activeAsset)}
-                title={activeAsset.sourceURL ? '双击在默认浏览器中打开' : activeAsset.title}
-                className="relative flex-1 min-h-0 max-w-full flex items-center justify-center cursor-pointer"
+              <Tooltip
+                content={activeAsset.sourceURL ? '双击在默认浏览器中打开' : activeAsset.title}
+                side="top"
               >
-                <img
-                  key={`${activeAsset.id}:${webThumbVer}`}
-                  src={cacheBustedUrl(
-                    transport.thumbnailUrl(activeAsset.id, 'preview1400'),
-                    webThumbVer,
-                  )}
-                  alt={activeAsset.title}
-                  draggable={false}
-                  onError={() => setFallbackThumb(true)}
-                  data-asset-hex={stageAssetHex}
-                  data-asset-colors={stageAssetColors}
-                  className="max-w-full max-h-full object-contain rounded-[var(--radius-card-outer)] shadow-[0_14px_38px_rgba(0,0,0,0.16)]"
-                />
-              </div>
+                <div
+                  onDoubleClick={() => openExternalBookmark(activeAsset)}
+                  className="relative flex-1 min-h-0 max-w-full flex items-center justify-center cursor-pointer"
+                >
+                  <img
+                    key={`${activeAsset.id}:${webThumbVer}`}
+                    src={cacheBustedUrl(
+                      transport.thumbnailUrl(activeAsset.id, 'preview1400'),
+                      webThumbVer,
+                    )}
+                    alt={activeAsset.title}
+                    draggable={false}
+                    onError={() => setFallbackThumb(true)}
+                    data-asset-hex={stageAssetHex}
+                    data-asset-colors={stageAssetColors}
+                    className="max-w-full max-h-full object-contain rounded-[var(--radius-card-outer)] shadow-[0_14px_38px_rgba(0,0,0,0.16)]"
+                  />
+                </div>
+              </Tooltip>
               {activeAsset.sourceURL && (
                 <button
                   type="button"
@@ -1000,10 +986,6 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
     }
   };
 
-  const contextTargetIds = contextTarget?.targetIds ?? [];
-  const contextCountSuffix =
-    contextTargetIds.length > 1 ? ` (${contextTargetIds.length} 项)` : '';
-
   return (
     <div
       data-testid="gallery-filmstrip-view"
@@ -1025,7 +1007,6 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
               latestSel.includes(activeAsset.id) && latestSel.length > 1
                 ? [...latestSel]
                 : [activeAsset.id];
-            setMoveSubOpen(false);
             setContextTarget({
               asset: activeAsset,
               point: { x: e.clientX, y: e.clientY },
@@ -1068,111 +1049,120 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
             <div className="win-acrylic rounded-[var(--win-radius-overlay)] px-2 py-1 flex items-center gap-1.5 text-[12px]">
               {/* Zoom controls */}
               <div className="flex items-center gap-0.5">
-                <button
-                  type="button"
-                  title="缩小 (-)"
-                  aria-label="缩小"
-                  onClick={() => stepZoom(0.8)}
-                  className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-                >
-                  <ZoomOut16Regular className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  title="点击复位到 100% (0)"
-                  onClick={resetViewTransform}
-                  className="px-1.5 min-w-[42px] text-center text-[11.5px] font-semibold charkle-mono charkle-tabular text-[var(--text-primary)] cursor-pointer"
-                >
-                  {Math.round(zoomScale * 100)}%
-                </button>
-                <button
-                  type="button"
-                  title="放大 (+)"
-                  aria-label="放大"
-                  onClick={() => stepZoom(1.25)}
-                  className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-                >
-                  <ZoomIn16Regular className="w-4 h-4" />
-                </button>
+                <Tooltip content="缩小" shortcut="-" side="top">
+                  <button
+                    type="button"
+                    aria-label="缩小"
+                    onClick={() => stepZoom(0.8)}
+                    className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
+                  >
+                    <ZoomOut16Regular className="w-4 h-4" />
+                  </button>
+                </Tooltip>
+                <Tooltip content="复位到 100%" shortcut="0" side="top">
+                  <button
+                    type="button"
+                    onClick={resetViewTransform}
+                    className="px-1.5 min-w-[42px] text-center text-[11.5px] font-semibold charkle-mono charkle-tabular text-[var(--text-primary)] cursor-pointer"
+                  >
+                    {Math.round(zoomScale * 100)}%
+                  </button>
+                </Tooltip>
+                <Tooltip content="放大" shortcut="+" side="top">
+                  <button
+                    type="button"
+                    aria-label="放大"
+                    onClick={() => stepZoom(1.25)}
+                    className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
+                  >
+                    <ZoomIn16Regular className="w-4 h-4" />
+                  </button>
+                </Tooltip>
               </div>
 
               <div className="h-4 w-px bg-[var(--win-stroke-divider)]" />
 
               {/* Rotate & Flip controls */}
               <div className="flex items-center gap-0.5">
-                <button
-                  type="button"
-                  title="逆时针旋转 90° (Shift+R)"
-                  aria-label="逆时针旋转 90°"
-                  onClick={() => rotatePreview(-90)}
-                  className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-                >
-                  <ArrowCounterclockwise16Regular className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  title="顺时针旋转 90° (R)"
-                  aria-label="顺时针旋转 90°"
-                  onClick={() => rotatePreview(90)}
-                  className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-                >
-                  <ArrowClockwise16Regular className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  title="水平翻转 (Shift+H)"
-                  aria-label="水平翻转"
-                  aria-pressed={flipHorizontal}
-                  onClick={() => setFlipHorizontal((v) => !v)}
-                  className={[
-                    'charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
-                    flipHorizontal
-                      ? 'bg-[var(--accent)] text-[var(--accent-text)]'
-                      : 'text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)]',
-                  ].join(' ')}
-                >
-                  <FlipHorizontal16Regular className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  title="上下翻转 (Shift+V)"
-                  aria-label="上下翻转"
-                  aria-pressed={flipVertical}
-                  onClick={() => setFlipVertical((v) => !v)}
-                  className={[
-                    'charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
-                    flipVertical
-                      ? 'bg-[var(--accent)] text-[var(--accent-text)]'
-                      : 'text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)]',
-                  ].join(' ')}
-                >
-                  <FlipVertical16Regular className="w-4 h-4" />
-                </button>
-
-                {hasAnyTransformOrZoom && (
+                <Tooltip content="逆时针旋转 90°" shortcut="Shift+R" side="top">
                   <button
                     type="button"
-                    title="还原全部视图变换 (0)"
-                    onClick={resetViewTransform}
-                    className="charkle-pressable ml-0.5 h-6 px-2 rounded-[var(--win-radius-control)] bg-[var(--accent)] text-[var(--accent-text)] inline-flex items-center gap-1 text-[11px] font-semibold charkle-mono cursor-pointer"
+                    aria-label="逆时针旋转 90°"
+                    onClick={() => rotatePreview(-90)}
+                    className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
                   >
-                    {displayRotationDegrees !== 0 && <span>{displayRotationDegrees}°</span>}
-                    <ArrowCounterclockwise16Regular className="w-3 h-3" />
+                    <ArrowCounterclockwise16Regular className="w-4 h-4" />
                   </button>
+                </Tooltip>
+                <Tooltip content="顺时针旋转 90°" shortcut="R" side="top">
+                  <button
+                    type="button"
+                    aria-label="顺时针旋转 90°"
+                    onClick={() => rotatePreview(90)}
+                    className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
+                  >
+                    <ArrowClockwise16Regular className="w-4 h-4" />
+                  </button>
+                </Tooltip>
+                <Tooltip content="水平翻转" shortcut="Shift+H" side="top">
+                  <button
+                    type="button"
+                    aria-label="水平翻转"
+                    aria-pressed={flipHorizontal}
+                    onClick={() => setFlipHorizontal((v) => !v)}
+                    className={[
+                      'charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
+                      flipHorizontal
+                        ? 'bg-[var(--accent)] text-[var(--accent-text)]'
+                        : 'text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)]',
+                    ].join(' ')}
+                  >
+                    <FlipHorizontal16Regular className="w-4 h-4" />
+                  </button>
+                </Tooltip>
+                <Tooltip content="上下翻转" shortcut="Shift+V" side="top">
+                  <button
+                    type="button"
+                    aria-label="上下翻转"
+                    aria-pressed={flipVertical}
+                    onClick={() => setFlipVertical((v) => !v)}
+                    className={[
+                      'charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer',
+                      flipVertical
+                        ? 'bg-[var(--accent)] text-[var(--accent-text)]'
+                        : 'text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)]',
+                    ].join(' ')}
+                  >
+                    <FlipVertical16Regular className="w-4 h-4" />
+                  </button>
+                </Tooltip>
+
+                {hasAnyTransformOrZoom && (
+                  <Tooltip content="还原全部视图变换" shortcut="0" side="top">
+                    <button
+                      type="button"
+                      onClick={resetViewTransform}
+                      className="charkle-pressable ml-0.5 h-6 px-2 rounded-[var(--win-radius-control)] bg-[var(--accent)] text-[var(--accent-text)] inline-flex items-center gap-1 text-[11px] font-semibold charkle-mono cursor-pointer"
+                    >
+                      {displayRotationDegrees !== 0 && <span>{displayRotationDegrees}°</span>}
+                      <ArrowCounterclockwise16Regular className="w-3 h-3" />
+                    </button>
+                  </Tooltip>
                 )}
               </div>
 
               <div className="h-4 w-px bg-[var(--win-stroke-divider)]" />
 
-              <button
-                type="button"
-                title="全屏沉浸预览 (Space)"
-                onClick={() => launchQuickLook()}
-                className="charkle-pressable h-7 px-2.5 rounded-[var(--win-radius-control)] inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-              >
-                <CharkleIcon name="quicklook" style="duotone" size={14} />
-                <span>沉浸预览</span>
-              </button>
+              <Tooltip content="全屏沉浸预览" shortcut="Space" side="top">
+                <button
+                  type="button"
+                  onClick={() => launchQuickLook()}
+                  className="charkle-pressable h-7 px-2.5 rounded-[var(--win-radius-control)] inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
+                >
+                  <CharkleIcon name="quicklook" style="duotone" size={14} />
+                  <span>沉浸预览</span>
+                </button>
+              </Tooltip>
             </div>
           )}
 
@@ -1278,10 +1268,11 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
               canReorder && reorderTargetAssetId === item.id ? reorderTargetZone : null;
 
             return (
-              <button
-                key={item.id}
-                type="button"
-                data-strip-id={item.id}
+              <Tooltip key={item.id} content={item.title} side="top">
+                <button
+                  type="button"
+                  aria-label={item.title}
+                  data-strip-id={item.id}
                 data-active={isFocused ? 'true' : undefined}
                 data-reorder-asset-id={canReorder ? item.id : undefined}
                 data-reorder-axis={canReorder ? 'horizontal' : undefined}
@@ -1328,14 +1319,12 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
                     }
                     snapshotIds = [item.id];
                   }
-                  setMoveSubOpen(false);
                   setContextTarget({
                     asset: item,
                     point: { x: e.clientX, y: e.clientY },
                     targetIds: snapshotIds,
                   });
                 }}
-                title={item.title}
                 className={[
                   'charkle-filmstrip-thumb shrink-0 rounded-[var(--win-radius-control)] overflow-hidden cursor-pointer bg-[var(--bg-subtle)]',
                   isFocused
@@ -1365,244 +1354,37 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
                     ].join(' ')}
                   />
                 )}
-              </button>
+                </button>
+              </Tooltip>
             );
           })}
         </div>
       </div>
 
-      {/* Stage & Filmstrip Shared Fluent Acrylic Right-Click Context Menu */}
-      <Popover
-        open={contextTarget !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setContextTarget(null);
-            setMoveSubOpen(false);
-          }
-        }}
-        anchorPoint={contextTarget?.point ?? null}
-        className="w-[236px] p-1"
-      >
-        {contextTarget && (
-          <div className="flex flex-col gap-0.5 text-[13px] leading-[18px]">
-            <button
-              type="button"
-              onClick={() => {
-                const target = contextTarget.asset;
-                setContextTarget(null);
-                if (isPlainWebBookmarkAsset(target) && target.sourceURL) {
-                  openExternalBookmark(target);
-                } else {
-                  openQuickLook(target.id, null);
-                }
-              }}
-              className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-            >
-              <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
-                {isPlainWebBookmarkAsset(contextTarget.asset) && contextTarget.asset.sourceURL ? (
-                  <Open16Regular className="w-4 h-4" />
-                ) : (
-                  <Eye16Regular className="w-4 h-4" />
-                )}
-              </span>
-              <span className="flex-1 text-left truncate">
-                {isPlainWebBookmarkAsset(contextTarget.asset) && contextTarget.asset.sourceURL
-                  ? '在默认浏览器中打开'
-                  : '沉浸预览'}
-              </span>
-            </button>
-
-            {contextTarget.asset.sourceURL && !isPlainWebBookmarkAsset(contextTarget.asset) && (
-              <button
-                type="button"
-                onClick={() => {
-                  const url = contextTarget.asset.sourceURL;
-                  setContextTarget(null);
-                  if (url) void transport.openExternalUrl(url);
-                }}
-                className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-              >
-                <Open16Regular className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
-                <span className="flex-1 text-left truncate">打开来源网页</span>
-              </button>
-            )}
-
-            <div className="my-1 mx-2 h-px bg-[var(--win-stroke-divider)]" />
-
-            <button
-              type="button"
-              onClick={() => {
-                const ids = [...contextTargetIds];
-                setContextTarget(null);
-                void transport.copyAssetsToClipboard(ids).then((n) =>
-                  pushToast({ message: `已拷贝 ${n} 项素材到剪贴板`, tone: 'success' }),
-                );
-              }}
-              className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-            >
-              <Copy16Regular className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
-              <span className="flex-1 text-left truncate">拷贝{contextCountSuffix}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                const id = contextTarget.asset.id;
-                setContextTarget(null);
-                void transport.revealInExplorer(id);
-              }}
-              className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-            >
-              <FolderOpen16Regular className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
-              <span className="flex-1 text-left truncate">在资源管理器中显示</span>
-            </button>
-
-            <div className="my-1 mx-2 h-px bg-[var(--win-stroke-divider)]" />
-
-            {!(contextTarget.asset.isTrashed || destination.type === 'trash') ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const ids = [...contextTargetIds];
-                    setContextTarget(null);
-                    const boardId = activeMoodboardId ?? boards[0]?.id;
-                    if (boardId) {
-                      void addAssetsToBoard(boardId, ids);
-                    } else {
-                      setMoodboardGeneratorOpen(true);
-                    }
-                  }}
-                  className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-                >
-                  <Board16Regular className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
-                  <span className="flex-1 text-left truncate">
-                    加入活跃情绪板{contextCountSuffix}
-                  </span>
-                </button>
-
-                <div className="relative">
-                  <button
-                    type="button"
-                    onClick={() => setMoveSubOpen((v) => !v)}
-                    className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-                  >
-                    <FolderArrowRight16Regular className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
-                    <span className="flex-1 text-left truncate">
-                      移动到文件夹{contextCountSuffix}
-                    </span>
-                    <ChevronRight16Regular className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
-                  </button>
-                  {moveSubOpen && (
-                    <div className="mt-1 pl-1 border-t border-[var(--win-stroke-divider)] pt-1">
-                      <FolderMoveMenu
-                        folders={folders}
-                        currentFolderId={
-                          contextTargetIds.length === 1
-                            ? (contextTarget.asset.folderID ?? null)
-                            : undefined
-                        }
-                        onSelectFolder={(folderId) => {
-                          const ids = [...contextTargetIds];
-                          setContextTarget(null);
-                          setMoveSubOpen(false);
-                          const destName = folderId
-                            ? folders.find((f) => f.id === folderId)?.name ?? '文件夹'
-                            : '收件箱';
-                          void moveAssetsToFolderWithUndo(ids, folderId, destName, destination);
-                        }}
-                      />
-                    </div>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const ids = [...contextTargetIds];
-                    const nextPinned = !contextTarget.asset.pinnedOffline;
-                    setContextTarget(null);
-                    void updateAssets(
-                      { assetIDs: ids, pinnedOffline: nextPinned },
-                      destination,
-                    ).then(() =>
-                      pushToast({
-                        message: nextPinned
-                          ? '已设为始终保留在本地'
-                          : '已取消始终保留，将按需管理空间',
-                        tone: 'info',
-                      }),
-                    );
-                  }}
-                  className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-                >
-                  <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
-                    {contextTarget.asset.pinnedOffline ? (
-                      <Cloud16Regular className="w-4 h-4" />
-                    ) : (
-                      <ArrowDownload16Regular className="w-4 h-4" />
-                    )}
-                  </span>
-                  <span className="flex-1 text-left truncate">
-                    {contextTarget.asset.pinnedOffline
-                      ? `取消始终保留在本地${contextCountSuffix}`
-                      : `始终保留在本地${contextCountSuffix}`}
-                  </span>
-                </button>
-
-                <div className="my-1 mx-2 h-px bg-[var(--win-stroke-divider)]" />
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const ids = [...contextTargetIds];
-                    setContextTarget(null);
-                    pruneSelectionIds(ids);
-                    void updateAssets({ assetIDs: ids, isTrashed: true }, destination, {
-                      undoMessage: `已移至回收站 (${ids.length} 项)`,
-                      undoPatch: { assetIDs: ids, isTrashed: false },
-                    });
-                  }}
-                  className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
-                >
-                  <Delete16Regular className="w-4 h-4 shrink-0" />
-                  <span className="flex-1 text-left truncate">移至回收站{contextCountSuffix}</span>
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const ids = [...contextTargetIds];
-                    setContextTarget(null);
-                    pruneSelectionIds(ids);
-                    void updateAssets({ assetIDs: ids, isTrashed: false }, destination).then(() =>
-                      pushToast({ message: `已将 ${ids.length} 项放回原处`, tone: 'success' }),
-                    );
-                  }}
-                  className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-                >
-                  <ArrowUndo16Regular className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
-                  <span className="flex-1 text-left truncate">放回原处{contextCountSuffix}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const ids = [...contextTargetIds];
-                    setContextTarget(null);
-                    setPermDeleteIds(ids);
-                  }}
-                  className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
-                >
-                  <Delete16Regular className="w-4 h-4 shrink-0" />
-                  <span className="flex-1 text-left truncate">彻底删除{contextCountSuffix}</span>
-                </button>
-              </>
-            )}
-          </div>
-        )}
-      </Popover>
+      {/* Stage & Filmstrip Shared Fluent 2 Right-Click Context Menu */}
+      {contextTarget && (
+        <GalleryAssetContextMenu
+          asset={contextTarget.asset}
+          menuState={{
+            x: contextTarget.point.x,
+            y: contextTarget.point.y,
+            targetIds: contextTarget.targetIds,
+          }}
+          isPlainWebBookmark={isPlainWebBookmarkAsset(contextTarget.asset)}
+          primaryHex={contextTarget.asset.dominantColors[0]?.hex ?? null}
+          previewLabel="沉浸预览"
+          onClose={() => setContextTarget(null)}
+          onOpenQuickLook={() => {
+            const target = contextTarget.asset;
+            if (isPlainWebBookmarkAsset(target) && target.sourceURL) {
+              openExternalBookmark(target);
+            } else {
+              openQuickLook(target.id, null);
+            }
+          }}
+          onRequestPermDelete={(ids) => setPermDeleteIds(ids)}
+        />
+      )}
 
       <ModalShell
         open={permDeleteIds !== null}

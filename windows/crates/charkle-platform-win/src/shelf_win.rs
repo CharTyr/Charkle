@@ -22,6 +22,7 @@ pub const SHELF_LOGICAL_WIDTH: i32 = 1040;
 pub const SHELF_LOGICAL_HEIGHT: i32 = 620;
 pub const SHELF_COMPACT_LOGICAL_WIDTH: i32 = 668;
 pub const SHELF_COMPACT_LOGICAL_HEIGHT: i32 = 330;
+pub const SHELF_DROP_ONLY_LOGICAL_HEIGHT: i32 = 200;
 pub const TOP_HOTSTRIP_LOGICAL_WIDTH: i32 = 320;
 pub const TOP_HOTSTRIP_LOGICAL_HEIGHT: i32 = 4;
 
@@ -29,8 +30,76 @@ pub const SIDE_SHELF_LOGICAL_WIDTH: i32 = 560;
 pub const SIDE_SHELF_LOGICAL_HEIGHT: i32 = 760;
 pub const SIDE_COMPACT_LOGICAL_WIDTH: i32 = 344;
 pub const SIDE_COMPACT_LOGICAL_HEIGHT: i32 = 560;
+pub const SIDE_DROP_ONLY_LOGICAL_HEIGHT: i32 = 296;
 pub const SIDE_HOTSTRIP_LOGICAL_THICKNESS: i32 = 4;
 pub const SIDE_HOTSTRIP_LOGICAL_LENGTH: i32 = 240;
+
+/// Controls whether the Edge Drop Shelf opens directly with Recent Assets or as a slim
+/// Collection Capsule (matching macOS `NotchShelfPresentationMode` across top/left/right edges).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ShelfPresentationMode {
+    #[default]
+    AlwaysShowRecent,
+    DropOnlyOnDrag,
+    AlwaysDropOnlyUntilExpanded,
+}
+
+impl ShelfPresentationMode {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim() {
+            "dropOnlyOnDrag" => Self::DropOnlyOnDrag,
+            "alwaysDropOnlyUntilExpanded" => Self::AlwaysDropOnlyUntilExpanded,
+            _ => Self::AlwaysShowRecent,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AlwaysShowRecent => "alwaysShowRecent",
+            Self::DropOnlyOnDrag => "dropOnlyOnDrag",
+            Self::AlwaysDropOnlyUntilExpanded => "alwaysDropOnlyUntilExpanded",
+        }
+    }
+}
+
+/// How the Edge Drop Shelf was triggered to expand from its collapsed state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ShelfExpandTrigger {
+    Drag,
+    Hover,
+    Manual,
+    StatusBanner,
+}
+
+impl ShelfExpandTrigger {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Drag => "drag",
+            Self::Hover => "hover",
+            Self::Manual => "manual",
+            Self::StatusBanner => "statusBanner",
+        }
+    }
+}
+
+/// Pure decision helper matching macOS `NotchShelfState.shouldShowRecentStripOnExpand`.
+pub const fn should_show_recent_strip_on_expand(
+    mode: ShelfPresentationMode,
+    trigger: ShelfExpandTrigger,
+) -> bool {
+    match mode {
+        ShelfPresentationMode::AlwaysShowRecent => true,
+        ShelfPresentationMode::DropOnlyOnDrag => {
+            matches!(
+                trigger,
+                ShelfExpandTrigger::Hover | ShelfExpandTrigger::Manual
+            )
+        }
+        ShelfPresentationMode::AlwaysDropOnlyUntilExpanded => false,
+    }
+}
 
 /// Screen edge where the floating Drop Shelf docks (`"top"` | `"left"` | `"right"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -206,6 +275,59 @@ pub fn default_compact_capsule_rect_for_edge(
             let max_h = (placement.height - margin).max(200);
             let width = ((SIDE_COMPACT_LOGICAL_WIDTH as f64 * scale).round() as i32).min(max_w);
             let height = ((SIDE_COMPACT_LOGICAL_HEIGHT as f64 * scale).round() as i32).min(max_h);
+            let x = (placement.width - width).max(0);
+            let y = ((placement.height - height) / 2).max(0);
+            ClientRect {
+                x,
+                y,
+                width,
+                height,
+            }
+        }
+    }
+}
+
+/// Computes the initial physical-pixel interactive rect for the slim drop-only Collection Capsule
+/// anchored to `edge`, seeded synchronously before showing the shelf window when the Recent Assets
+/// strip starts collapsed.
+pub fn default_drop_only_capsule_rect_for_edge(
+    placement: ShelfWindowPlacement,
+    edge: ShelfDockEdge,
+) -> ClientRect {
+    let scale = (placement.dpi_scale_percent as f64 / 100.0).clamp(1.0, 4.0);
+    let margin = (16.0 * scale).round() as i32;
+    match edge {
+        ShelfDockEdge::Top => {
+            let max_w = (placement.width - margin).max(200);
+            let width = ((SHELF_COMPACT_LOGICAL_WIDTH as f64 * scale).round() as i32).min(max_w);
+            let height = ((SHELF_DROP_ONLY_LOGICAL_HEIGHT as f64 * scale).round() as i32)
+                .min(placement.height.max(160));
+            let x = ((placement.width - width) / 2).max(0);
+            ClientRect {
+                x,
+                y: 0,
+                width,
+                height,
+            }
+        }
+        ShelfDockEdge::Left => {
+            let max_w = (placement.width - margin).max(160);
+            let max_h = (placement.height - margin).max(200);
+            let width = ((SIDE_COMPACT_LOGICAL_WIDTH as f64 * scale).round() as i32).min(max_w);
+            let height = ((SIDE_DROP_ONLY_LOGICAL_HEIGHT as f64 * scale).round() as i32).min(max_h);
+            let y = ((placement.height - height) / 2).max(0);
+            ClientRect {
+                x: 0,
+                y,
+                width,
+                height,
+            }
+        }
+        ShelfDockEdge::Right => {
+            let max_w = (placement.width - margin).max(160);
+            let max_h = (placement.height - margin).max(200);
+            let width = ((SIDE_COMPACT_LOGICAL_WIDTH as f64 * scale).round() as i32).min(max_w);
+            let height = ((SIDE_DROP_ONLY_LOGICAL_HEIGHT as f64 * scale).round() as i32).min(max_h);
             let x = (placement.width - width).max(0);
             let y = ((placement.height - height) / 2).max(0);
             ClientRect {
@@ -1034,6 +1156,18 @@ impl ShelfDropGeometry {
     pub const APPROACH_GRACE_SECS: f64 = 0.45;
     pub const APPROACH_GRACE_MARGIN_DIP: f64 = 48.0;
     pub const APPROACH_GRACE_REVERSAL_SPEED_DIP: f64 = -80.0;
+    /// Tier-3A Preview hover dwell for empty-cursor bezel activation (500ms).
+    pub const HOVER_TRIGGER_DWELL_MS: u64 = 500;
+    /// Trailing rolling velocity window (90ms) matching cross-platform hover intent spec.
+    pub const HOVER_VELOCITY_WINDOW_SECS: f64 = 0.090;
+    /// Maximum cursor rest speed in DIP/ms (`<= 0.10 DIP/ms` = `100 DIP/s`); faster sweeps ignored.
+    pub const HOVER_MAX_REST_SPEED_DIP_PER_MS: f64 = 0.10;
+    /// Unpinned shelf leave grace before auto-collapse (400ms).
+    pub const UNPINNED_LEAVE_GRACE_MS: u64 = 400;
+    /// Outward bridge margin around expanded capsule (24 DIP).
+    pub const UNPINNED_BRIDGE_MARGIN_DIP: f64 = 24.0;
+    /// Bezel edge grace along the docked screen border (8 DIP).
+    pub const UNPINNED_BEZEL_GRACE_DIP: f64 = 8.0;
 
     /// Computes `(vx_dip_per_sec, upward_vy_dip_per_sec)` where positive `upward_vy` means
     /// moving UP toward the top monitor bezel (decreasing Windows screen Y).
@@ -1290,16 +1424,149 @@ fn is_system_overlay_or_fullscreen_blocking(active_monitor: MonitorRect) -> bool
     )
 }
 
+/// Pure, DPI-independent hover-intent and unpinned-leave state machine for the Drop Shelf.
+/// Enforces the cross-platform Tier-3A contract:
+/// - Empty-cursor docked-edge hover requires `500ms` calm rest (`<= 0.10 DIP/ms` over trailing `90ms`)
+/// - Fast bezel sweeps reset dwell and never trigger accidental opens
+/// - Unpinned leave waits `400ms` grace outside the capsule + `24 DIP` bridge + `8 DIP` bezel grace
+#[derive(Debug, Default, Clone)]
+pub struct ShelfHoverIntentTracker {
+    samples: Vec<ShelfDragMotionSample>,
+    hover_started_secs: Option<f64>,
+    outside_started_secs: Option<f64>,
+}
+
+impl ShelfHoverIntentTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_cursor_dip(&mut self, pt_dip: (f64, f64), now_secs: f64) {
+        if !now_secs.is_finite() || !pt_dip.0.is_finite() || !pt_dip.1.is_finite() {
+            return;
+        }
+        self.samples.push(ShelfDragMotionSample {
+            x: pt_dip.0,
+            y: pt_dip.1,
+            timestamp_secs: now_secs,
+        });
+        let cutoff = now_secs - ShelfDropGeometry::HOVER_VELOCITY_WINDOW_SECS;
+        while self.samples.len() > 16
+            || (self.samples.len() > 1
+                && self
+                    .samples
+                    .first()
+                    .is_some_and(|s| s.timestamp_secs < cutoff))
+        {
+            self.samples.remove(0);
+        }
+    }
+
+    pub fn recent_speed_dip_per_ms(&self, now_secs: f64) -> f64 {
+        let Some(&latest) = self.samples.last() else {
+            return 0.0;
+        };
+        if !now_secs.is_finite()
+            || now_secs - latest.timestamp_secs > ShelfDropGeometry::HOVER_VELOCITY_WINDOW_SECS
+        {
+            return 0.0;
+        }
+        if self.samples.len() < 2 {
+            return 0.0;
+        }
+        let cutoff = now_secs - ShelfDropGeometry::HOVER_VELOCITY_WINDOW_SECS;
+        let earliest = self
+            .samples
+            .iter()
+            .find(|s| s.timestamp_secs >= cutoff)
+            .copied()
+            .unwrap_or(self.samples[0]);
+        let dt_ms = ((latest.timestamp_secs - earliest.timestamp_secs) * 1000.0).max(1.0);
+        let dist_dip = (latest.x - earliest.x).hypot(latest.y - earliest.y);
+        dist_dip / dt_ms
+    }
+
+    pub fn is_hover_dwelling(&self) -> bool {
+        self.hover_started_secs.is_some()
+    }
+
+    pub fn reset_hover(&mut self) {
+        self.hover_started_secs = None;
+    }
+
+    pub fn reset_leave(&mut self) {
+        self.outside_started_secs = None;
+    }
+
+    pub fn reset(&mut self) {
+        self.samples.clear();
+        self.hover_started_secs = None;
+        self.outside_started_secs = None;
+    }
+
+    /// Evaluates whether empty-cursor docked-edge hover should expand the shelf.
+    /// Returns `true` only after `>= 500ms` of calm rest (`<= 0.10 DIP/ms`) inside the hotstrip.
+    pub fn evaluate_hover_open(
+        &mut self,
+        in_hover_strip: bool,
+        pt_dip: (f64, f64),
+        now_secs: f64,
+    ) -> bool {
+        self.record_cursor_dip(pt_dip, now_secs);
+        if !in_hover_strip {
+            self.hover_started_secs = None;
+            return false;
+        }
+        if self.recent_speed_dip_per_ms(now_secs)
+            > ShelfDropGeometry::HOVER_MAX_REST_SPEED_DIP_PER_MS
+        {
+            self.hover_started_secs = None;
+            return false;
+        }
+        let started = *self.hover_started_secs.get_or_insert(now_secs);
+        let elapsed_ms = (now_secs - started) * 1000.0;
+        if elapsed_ms + 1e-6 >= ShelfDropGeometry::HOVER_TRIGGER_DWELL_MS as f64 {
+            self.hover_started_secs = None;
+            return true;
+        }
+        false
+    }
+
+    /// Evaluates whether an unpinned expanded shelf should auto-collapse after `400ms` outside
+    /// the capsule + outward bridge + bezel grace zone.
+    pub fn evaluate_unpinned_leave(
+        &mut self,
+        inside_capsule_with_bridge: bool,
+        now_secs: f64,
+    ) -> bool {
+        if inside_capsule_with_bridge {
+            self.outside_started_secs = None;
+            return false;
+        }
+        let started = *self.outside_started_secs.get_or_insert(now_secs);
+        let elapsed_ms = (now_secs - started) * 1000.0;
+        if elapsed_ms + 1e-6 >= ShelfDropGeometry::UNPINNED_LEAVE_GRACE_MS as f64 {
+            self.outside_started_secs = None;
+            return true;
+        }
+        false
+    }
+}
+
 /// Starts a lightweight background cursor monitor that:
 /// 1. Predictively springs the Top-Edge Drop Shelf open via 3-tier low-altitude upward drag
-///    approach (DPI-independent DIPs) or side-edge bezel drag.
-/// 2. Optionally springs the Drop Shelf open when hovering at the docked bezel for ~180ms.
-/// 3. Smoothly auto-collapses an unpinned Drop Shelf after the cursor leaves the active capsule
-///    (respecting a `0.45s` predictive approach grace window).
+///    approach (DPI-independent DIPs) or side-edge bezel drag (instant 0ms).
+/// 2. Optionally springs the Drop Shelf open when resting calmly (`<= 0.10 DIP/ms`) at the
+///    docked bezel for `500ms`.
+/// 3. Smoothly auto-collapses an unpinned Drop Shelf after `400ms` outside the active capsule
+///    (+ `24 DIP` bridge / `8 DIP` bezel grace, respecting the `0.45s` predictive approach grace).
 /// 4. Auto-yields immediately when Windows Task View / Virtual Desktops or an exclusive fullscreen
 ///    app/video is active.
 /// 5. Coordinates the own-thread Win32 Drop Catcher overlay via `on_sync_catcher` during external drags.
-pub fn start_top_edge_monitor_with_yield<FOpen, FClose, FYield, FSyncCatcher>(
+///
+/// Delivers the exact [`ShelfExpandTrigger`] (`Drag` vs `Hover`) to `on_open` so 3-mode shelf
+/// presentation (`dropOnlyOnDrag`) distinguishes drag approaches from empty-cursor bezel hovers.
+pub fn start_top_edge_monitor_with_trigger<FOpen, FClose, FYield, FSyncCatcher>(
     config: ShelfMonitorConfig,
     on_open: FOpen,
     on_auto_collapse: FClose,
@@ -1307,7 +1574,7 @@ pub fn start_top_edge_monitor_with_yield<FOpen, FClose, FYield, FSyncCatcher>(
     on_sync_catcher: FSyncCatcher,
 ) -> TopEdgeDragMonitorHandle
 where
-    FOpen: Fn() + Send + 'static,
+    FOpen: Fn(ShelfExpandTrigger) + Send + 'static,
     FClose: Fn() + Send + 'static,
     FYield: Fn() + Send + 'static,
     FSyncCatcher: Fn(Option<ClientRect>) + Send + 'static,
@@ -1337,8 +1604,8 @@ where
             let mut prev_drag_button_down = false;
             let mut external_drag_active = false;
             let mut last_catcher_rect: Option<ClientRect> = None;
-            let mut hover_since: Option<Instant> = None;
-            let mut outside_since: Option<Instant> = None;
+            let mut hover_tracker = ShelfHoverIntentTracker::new();
+            let mut hover_strip_active = false;
             let mut stale_drag_since: Option<Instant> = None;
             let mut open_cooldown_until: Option<Instant> = None;
             let mut early_expand_at: Option<Instant> = None;
@@ -1351,7 +1618,8 @@ where
             while !stop_clone.load(Ordering::Relaxed) {
                 let active_sampling = external_drag_active
                     || config.shelf_expanded.load(Ordering::Relaxed)
-                    || hover_since.is_some();
+                    || hover_strip_active
+                    || hover_tracker.is_hover_dwelling();
                 std::thread::sleep(Duration::from_millis(if active_sampling { 16 } else { 45 }));
 
                 if !config.enabled.load(Ordering::Relaxed) {
@@ -1365,8 +1633,8 @@ where
                     if last_catcher_rect.take().is_some() {
                         on_sync_catcher(None);
                     }
-                    hover_since = None;
-                    outside_since = None;
+                    hover_strip_active = false;
+                    hover_tracker.reset();
                     continue;
                 }
 
@@ -1413,9 +1681,11 @@ where
                         GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
                     };
                     cached_dpi_scale = (dpi_x as f64 / 96.0).clamp(1.0, 4.0);
-                    // Reset predictive drag history cleanly on cross-monitor transitions.
+                    // Reset predictive drag & hover history cleanly on cross-monitor transitions.
                     drag_start_dip = None;
                     motion_samples.clear();
+                    hover_strip_active = false;
+                    hover_tracker.reset();
                 }
 
                 let mut info = MONITORINFO {
@@ -1489,11 +1759,12 @@ where
                 idle_ticks = idle_ticks.wrapping_add(1);
                 let should_probe_system_ui = external_drag_active
                     || is_expanded
-                    || hover_since.is_some()
+                    || hover_strip_active
+                    || hover_tracker.is_hover_dwelling()
                     || idle_ticks % 6 == 0;
                 if should_probe_system_ui && is_system_overlay_or_fullscreen_blocking(mon_rect) {
-                    hover_since = None;
-                    outside_since = None;
+                    hover_strip_active = false;
+                    hover_tracker.reset();
                     early_expand_at = None;
                     if last_catcher_rect.take().is_some() {
                         on_sync_catcher(None);
@@ -1524,9 +1795,11 @@ where
                 let is_pinned = config.shelf_pinned.load(Ordering::Relaxed);
 
                 if !is_expanded {
-                    outside_since = None;
+                    hover_tracker.reset_leave();
                     early_expand_at = None;
                     if external_drag_active {
+                        hover_strip_active = false;
+                        hover_tracker.reset_hover();
                         let triggered = match edge {
                             ShelfDockEdge::Top => {
                                 ShelfDropGeometry::should_trigger_upward_drag_approach(
@@ -1557,19 +1830,20 @@ where
                                 && open_cooldown_until.is_none_or(|t| Instant::now() >= t)
                             {
                                 drag_triggered = true;
-                                hover_since = None;
+                                hover_strip_active = false;
+                                hover_tracker.reset();
                                 let now = Instant::now();
                                 open_cooldown_until = Some(now + Duration::from_millis(450));
                                 if edge == ShelfDockEdge::Top && (pt_dip.1 - mon_dip.top) > 12.0 {
                                     early_expand_at = Some(now);
                                 }
-                                on_open();
+                                on_open(ShelfExpandTrigger::Drag);
                             }
                             continue;
                         }
                     }
 
-                    // Optional docked-edge hover dwell trigger (~180ms) matching macOS NotchShelfController
+                    // Tier-3A Preview hover dwell trigger: 500ms calm rest (<= 0.10 DIP/ms over 90ms)
                     if !any_drag_button_down && config.hover_trigger_enabled.load(Ordering::Relaxed)
                     {
                         let strip_h = (3.0 * cached_dpi_scale).round().max(3.0) as i32;
@@ -1591,23 +1865,22 @@ where
                                     && (pt.y - work_center_y).abs() <= strip_half
                             }
                         };
-                        if in_hover_strip && open_cooldown_until.is_none_or(|t| Instant::now() >= t)
-                        {
-                            let started = hover_since.get_or_insert_with(Instant::now);
-                            if started.elapsed() >= Duration::from_millis(180) {
-                                hover_since = None;
-                                open_cooldown_until =
-                                    Some(Instant::now() + Duration::from_millis(500));
-                                on_open();
-                            }
-                        } else {
-                            hover_since = None;
+                        let cooldown_clear =
+                            open_cooldown_until.is_none_or(|t| Instant::now() >= t);
+                        hover_strip_active = in_hover_strip && cooldown_clear;
+                        if hover_tracker.evaluate_hover_open(hover_strip_active, pt_dip, now_secs) {
+                            hover_strip_active = false;
+                            hover_tracker.reset();
+                            open_cooldown_until = Some(Instant::now() + Duration::from_millis(500));
+                            on_open(ShelfExpandTrigger::Hover);
                         }
                     } else {
-                        hover_since = None;
+                        hover_strip_active = false;
+                        hover_tracker.reset_hover();
                     }
                 } else {
-                    hover_since = None;
+                    hover_strip_active = false;
+                    hover_tracker.reset_hover();
                     // Guard against a missed `DragLeave` (e.g. drag cancelled off-screen):
                     // if mouse button is released for >= 150ms, clear stale `shelf_drag_hovering`
                     // so an unpinned shelf can NEVER wedge open permanently (Pitfall 5).
@@ -1628,7 +1901,7 @@ where
                         || hold_active
                         || is_shelf_outbound_dragging(hwnd_raw)
                     {
-                        outside_since = None;
+                        hover_tracker.reset_leave();
                         continue;
                     }
 
@@ -1647,17 +1920,21 @@ where
                                 early_started.elapsed().as_secs_f64(),
                             )
                         {
-                            outside_since = None;
+                            hover_tracker.reset_leave();
                             continue;
                         }
                         early_expand_at = None;
                     }
 
                     // Auto-collapse unpinned shelf once cursor leaves the active capsule rect
-                    // (+24 DIP outward grace, +8 DIP bezel grace on the docked edge).
+                    // (+24 DIP outward bridge, +8 DIP bezel grace on the docked edge) for 400ms.
                     let inside_capsule = if let Some(rc) = active_rc {
-                        let margin = (24.0 * cached_dpi_scale).round() as i32;
-                        let edge_grace = (8.0 * cached_dpi_scale).round() as i32;
+                        let margin = (ShelfDropGeometry::UNPINNED_BRIDGE_MARGIN_DIP
+                            * cached_dpi_scale)
+                            .round() as i32;
+                        let edge_grace = (ShelfDropGeometry::UNPINNED_BEZEL_GRACE_DIP
+                            * cached_dpi_scale)
+                            .round() as i32;
                         match edge {
                             ShelfDockEdge::Top => {
                                 pt.x >= rc.x - margin
@@ -1684,13 +1961,12 @@ where
                     };
 
                     if inside_capsule {
-                        outside_since = None;
+                        hover_tracker.reset_leave();
                     } else if !any_drag_button_down
                         || upward_vy < ShelfDropGeometry::APPROACH_GRACE_REVERSAL_SPEED_DIP
                     {
-                        let started = outside_since.get_or_insert_with(Instant::now);
-                        if started.elapsed() >= Duration::from_millis(320) {
-                            outside_since = None;
+                        if hover_tracker.evaluate_unpinned_leave(false, now_secs) {
+                            hover_tracker.reset();
                             on_auto_collapse();
                         }
                     }
@@ -1709,6 +1985,29 @@ where
     );
 
     TopEdgeDragMonitorHandle { stop }
+}
+
+/// Backward-compatible wrapper starting the top-edge monitor without distinguishing trigger kinds.
+pub fn start_top_edge_monitor_with_yield<FOpen, FClose, FYield, FSyncCatcher>(
+    config: ShelfMonitorConfig,
+    on_open: FOpen,
+    on_auto_collapse: FClose,
+    on_system_yield: FYield,
+    on_sync_catcher: FSyncCatcher,
+) -> TopEdgeDragMonitorHandle
+where
+    FOpen: Fn() + Send + 'static,
+    FClose: Fn() + Send + 'static,
+    FYield: Fn() + Send + 'static,
+    FSyncCatcher: Fn(Option<ClientRect>) + Send + 'static,
+{
+    start_top_edge_monitor_with_trigger(
+        config,
+        move |_| on_open(),
+        on_auto_collapse,
+        on_system_yield,
+        on_sync_catcher,
+    )
 }
 
 /// Backward-compatible wrapper starting the top-edge monitor with catcher sync.
@@ -3317,5 +3616,126 @@ mod tests {
             normal_rect,
             mon,
         ));
+    }
+
+    #[test]
+    fn shelf_hover_intent_enforces_500ms_dwell_velocity_gate_and_400ms_leave_grace() {
+        assert_eq!(ShelfDropGeometry::HOVER_TRIGGER_DWELL_MS, 500);
+        assert_eq!(ShelfDropGeometry::UNPINNED_LEAVE_GRACE_MS, 400);
+        assert!((ShelfDropGeometry::HOVER_VELOCITY_WINDOW_SECS - 0.090).abs() < 1e-9);
+        assert!((ShelfDropGeometry::HOVER_MAX_REST_SPEED_DIP_PER_MS - 0.10).abs() < 1e-9);
+
+        let mut tracker = ShelfHoverIntentTracker::new();
+
+        // 1. Fast sweep across top bezel (> 0.10 DIP/ms) never starts or triggers dwell
+        assert!(!tracker.evaluate_hover_open(true, (600.0, 1.0), 1.000));
+        assert!(!tracker.evaluate_hover_open(true, (630.0, 1.0), 1.050)); // 0.6 DIP/ms
+        assert!(!tracker.is_hover_dwelling());
+        assert!(!tracker.evaluate_hover_open(true, (680.0, 1.0), 1.100)); // fast sweep
+        assert!(!tracker.is_hover_dwelling());
+
+        // 2. Calm rest inside hotstrip starts dwell and fires strictly at >= 500ms (not 499ms)
+        tracker.reset();
+        assert!(!tracker.evaluate_hover_open(true, (960.0, 1.0), 2.000));
+        assert!(tracker.is_hover_dwelling());
+        assert!(!tracker.evaluate_hover_open(true, (961.0, 1.0), 2.180)); // old 180ms must NOT fire
+        assert!(!tracker.evaluate_hover_open(true, (962.0, 1.0), 2.499)); // 499ms must NOT fire
+        assert!(tracker.evaluate_hover_open(true, (962.0, 1.0), 2.500)); // 500ms fires cleanly
+
+        // 3. Leaving strip resets dwell timer
+        assert!(!tracker.evaluate_hover_open(true, (960.0, 1.0), 3.000));
+        assert!(!tracker.evaluate_hover_open(false, (960.0, 40.0), 3.300));
+        assert!(!tracker.is_hover_dwelling());
+        assert!(!tracker.evaluate_hover_open(true, (960.0, 1.0), 3.550)); // fresh 500ms dwell
+
+        // 4. Unpinned leave grace holds at 320ms / 399ms and collapses at 400ms
+        assert!(!tracker.evaluate_unpinned_leave(false, 4.000));
+        assert!(!tracker.evaluate_unpinned_leave(false, 4.320)); // old 320ms must NOT collapse
+        assert!(!tracker.evaluate_unpinned_leave(false, 4.399));
+        assert!(tracker.evaluate_unpinned_leave(false, 4.400)); // 400ms collapses cleanly
+
+        // 5. Re-entering capsule/bridge cancels pending collapse grace
+        assert!(!tracker.evaluate_unpinned_leave(false, 5.000));
+        assert!(!tracker.evaluate_unpinned_leave(true, 5.350));
+        assert!(!tracker.evaluate_unpinned_leave(false, 5.450));
+        assert!(!tracker.evaluate_unpinned_leave(false, 5.840)); // only 390ms since 5.450
+        assert!(tracker.evaluate_unpinned_leave(false, 5.850)); // 400ms since 5.450
+    }
+
+    #[test]
+    fn shelf_presentation_mode_truth_table_and_slim_capsule_rects() {
+        assert_eq!(
+            ShelfPresentationMode::from_str_lossy("alwaysShowRecent"),
+            ShelfPresentationMode::AlwaysShowRecent
+        );
+        assert_eq!(
+            ShelfPresentationMode::from_str_lossy("dropOnlyOnDrag"),
+            ShelfPresentationMode::DropOnlyOnDrag
+        );
+        assert_eq!(
+            ShelfPresentationMode::from_str_lossy("alwaysDropOnlyUntilExpanded"),
+            ShelfPresentationMode::AlwaysDropOnlyUntilExpanded
+        );
+        assert_eq!(
+            ShelfPresentationMode::from_str_lossy("unknown-legacy"),
+            ShelfPresentationMode::AlwaysShowRecent
+        );
+
+        // AlwaysShowRecent: always expands Recent Assets strip
+        for trigger in [
+            ShelfExpandTrigger::Drag,
+            ShelfExpandTrigger::Hover,
+            ShelfExpandTrigger::Manual,
+            ShelfExpandTrigger::StatusBanner,
+        ] {
+            assert!(should_show_recent_strip_on_expand(
+                ShelfPresentationMode::AlwaysShowRecent,
+                trigger
+            ));
+            assert!(!should_show_recent_strip_on_expand(
+                ShelfPresentationMode::AlwaysDropOnlyUntilExpanded,
+                trigger
+            ));
+        }
+
+        // DropOnlyOnDrag: slim on drag/statusBanner, full compact on hover/manual
+        assert!(!should_show_recent_strip_on_expand(
+            ShelfPresentationMode::DropOnlyOnDrag,
+            ShelfExpandTrigger::Drag
+        ));
+        assert!(!should_show_recent_strip_on_expand(
+            ShelfPresentationMode::DropOnlyOnDrag,
+            ShelfExpandTrigger::StatusBanner
+        ));
+        assert!(should_show_recent_strip_on_expand(
+            ShelfPresentationMode::DropOnlyOnDrag,
+            ShelfExpandTrigger::Hover
+        ));
+        assert!(should_show_recent_strip_on_expand(
+            ShelfPresentationMode::DropOnlyOnDrag,
+            ShelfExpandTrigger::Manual
+        ));
+
+        // Slim drop-only capsule hit rects stay strictly slimmer than compact rects across edges
+        let mon = MonitorRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        for edge in [
+            ShelfDockEdge::Top,
+            ShelfDockEdge::Left,
+            ShelfDockEdge::Right,
+        ] {
+            let placement = compute_shelf_window_rect_for_edge(mon, mon, 1.5, edge);
+            let compact = default_compact_capsule_rect_for_edge(placement, edge);
+            let slim = default_drop_only_capsule_rect_for_edge(placement, edge);
+            assert_eq!(slim.width, compact.width);
+            assert!(slim.height < compact.height);
+            assert!(slim.x >= 0 && slim.y >= 0);
+            assert!(slim.x + slim.width <= placement.width);
+            assert!(slim.y + slim.height <= placement.height);
+        }
     }
 }

@@ -1,10 +1,18 @@
 import React, { useId } from 'react';
 import { m, WIN_SPRING_SNAPPY } from './MotionPrimitives';
+import { Tooltip } from './Tooltip';
 
 export interface SegmentedOption<T extends string> {
   value: T;
   label: string;
   icon?: React.ReactNode;
+  /** Preferred Tier-1 tooltip text rendered through `<Tooltip>` (zero native HTML `title`). */
+  tooltip?: string;
+  /** Optional keyboard shortcut badge rendered inside `<Tooltip>`. */
+  shortcut?: string;
+  /** Accessible label for icon-only segments. */
+  ariaLabel?: string;
+  /** @deprecated Legacy alias routed to `<Tooltip>` — never emitted as native HTML `title=`. */
   title?: string;
 }
 
@@ -15,6 +23,9 @@ export interface SegmentedControlProps<T extends string> {
   size?: 'xs' | 'sm';
   /** Stretch control to 100% width with equal-width centered segments. */
   fullWidth?: boolean;
+  /** Set `false` inside floating Acrylic capsules to avoid nesting an opaque gray tray. */
+  showsTrack?: boolean;
+  tooltipSide?: 'top' | 'bottom' | 'left' | 'right';
   ariaLabel?: string;
   /** Optional explicit Motion `layoutId` for shared-pill transitions. */
   layoutId?: string;
@@ -24,8 +35,9 @@ export interface SegmentedControlProps<T extends string> {
 
 /**
  * Fluent 2 Segmented Control for 2-5 short mutually-exclusive choices:
- * - 4px control radius container with subtle border
+ * - 4px control radius container with optional subtle track (`showsTrack={false}` for Acrylic bars)
  * - Smooth `motion` `layoutId` sliding highlight pill using `WIN_SPRING_SNAPPY`
+ * - Zero raw HTML `title=` tooltips; uses `<Tooltip>` when `opt.tooltip` is provided
  */
 export function SegmentedControl<T extends string>({
   value,
@@ -33,6 +45,8 @@ export function SegmentedControl<T extends string>({
   onChange,
   size = 'xs',
   fullWidth = false,
+  showsTrack = true,
+  tooltipSide = 'bottom',
   ariaLabel,
   layoutId,
   disabled = false,
@@ -54,7 +68,9 @@ export function SegmentedControl<T extends string>({
       aria-label={ariaLabel}
       className={[
         containerDisplay,
-        'p-[2px] gap-0.5 bg-[var(--bg-subtle)] border border-[var(--win-stroke-control)]',
+        showsTrack
+          ? 'p-[2px] gap-0.5 bg-[var(--bg-subtle)] border border-[var(--win-stroke-control)]'
+          : 'p-0 gap-0.5 bg-transparent border border-transparent',
         'rounded-[var(--win-radius-control)] select-none',
         disabled ? 'opacity-60 pointer-events-none' : '',
         className,
@@ -64,14 +80,14 @@ export function SegmentedControl<T extends string>({
     >
       {options.map((opt) => {
         const selected = opt.value === value;
-        return (
+        const tooltipText = opt.tooltip ?? opt.title;
+        const buttonEl = (
           <button
-            key={opt.value}
             type="button"
             role="radio"
             aria-checked={selected}
+            aria-label={opt.ariaLabel || (!opt.label ? tooltipText : undefined)}
             disabled={disabled}
-            title={opt.title ?? opt.label}
             onClick={() => {
               if (!disabled) onChange(opt.value);
             }}
@@ -102,6 +118,21 @@ export function SegmentedControl<T extends string>({
             </span>
           </button>
         );
+
+        if (tooltipText) {
+          return (
+            <Tooltip
+              key={opt.value}
+              content={tooltipText}
+              shortcut={opt.shortcut}
+              side={tooltipSide}
+            >
+              {buttonEl}
+            </Tooltip>
+          );
+        }
+
+        return <React.Fragment key={opt.value}>{buttonEl}</React.Fragment>;
       })}
     </div>
   );

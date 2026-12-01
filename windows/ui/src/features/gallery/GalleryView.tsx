@@ -31,6 +31,7 @@ import {
 import { useDndStore } from '../dnd/dndStore';
 import { registerPointerDragHandlers } from '../dnd/PointerDragContext';
 import { BatchActionPill } from './BatchActionPill';
+import { CompactIndexGalleryView } from './CompactIndexGalleryView';
 import { GalleryFilmstripView } from './GalleryFilmstripView';
 import { GalleryRingView } from './GalleryRingView';
 import { HorizontalJustifiedView } from './HorizontalJustifiedView';
@@ -98,12 +99,12 @@ export const GalleryView: React.FC = () => {
     setScrollElement(el);
   }, []);
 
-  // Register gallery asset drag-to-reorder commit handler (active exclusively in "全部素材")
+  // Register gallery asset drag-to-reorder commit handler (active in all non-Trash destinations)
   useEffect(() => {
     return registerPointerDragHandlers({
       onReorderAssets: (assetIds, targetAssetId, zone) => {
         const coord = useCoordinatorStore.getState();
-        if (coord.destination.type !== 'allItems') return;
+        if (coord.destination.type === 'trash') return;
         const lib = useLibraryStore.getState();
         const result = lib.reorderCustomAssets(assetIds, targetAssetId, zone);
         if (!result.changed) return;
@@ -466,6 +467,13 @@ export const GalleryView: React.FC = () => {
           />
         ) : layoutMode === 'ringGallery' ? (
           <GalleryRingView assets={assets} topInset={topInset} />
+        ) : layoutMode === 'compactList' ? (
+          <CompactIndexGalleryView
+            assets={assets}
+            topInset={topInset}
+            bottomInset={bottomInset}
+            onScrollElementChange={handleScrollElementChange}
+          />
         ) : (
           <GalleryFilmstripView assets={assets} topInset={topInset} />
         )}

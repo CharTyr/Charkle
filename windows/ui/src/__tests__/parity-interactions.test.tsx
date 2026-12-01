@@ -143,7 +143,7 @@ describe('macOS Native Parity: Quick Look Inspector Sync, Moodboard Reveal-in-Li
       expect(screen.getByTestId('moodboard-node-context-menu')).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole('button', { name: '在素材库中定位' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: '在素材库中定位' }));
 
     await waitFor(() => {
       expect(screen.getByTestId('gallery-stage')).toBeInTheDocument();

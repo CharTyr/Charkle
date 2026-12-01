@@ -1178,15 +1178,15 @@ describe('Full macOS Parity Regressions (Inspector, Onboarding, Gallery Glass, M
     expect(movedPal.frame.x).toBeGreaterThan(prePalFrame.x);
     expect(movedPal.frame.y).toBeGreaterThan(prePalFrame.y);
 
-    // Right-click swatch opens portaled <Popover> context menu with copy, auto-sync & remove
+    // Right-click swatch opens portaled Fluent 2 <ContextMenu> with copy, auto-sync & remove
     fireEvent.contextMenu(firstSwatch, { clientX: 360, clientY: 250 });
     const ctxMenu = await screen.findByTestId('moodboard-node-context-menu');
-    const popoverDialog = ctxMenu.closest('[role="dialog"]');
-    expect(popoverDialog).toHaveClass('win-flyout-popup');
-    expect(popoverDialog).toHaveClass('win-acrylic');
-    expect(screen.getByRole('button', { name: /复制色值 #/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /自动同步板内色板/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /从情绪板移除/ })).toBeInTheDocument();
+    const menuPopup = ctxMenu.closest('[role="menu"]');
+    expect(menuPopup).toHaveClass('win-flyout-popup');
+    expect(menuPopup).toHaveClass('win-acrylic');
+    expect(screen.getByRole('menuitem', { name: /复制色值 #/ })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /自动同步板内色板/ })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /从情绪板移除/ })).toBeInTheDocument();
 
     // Close menu and press Delete -> removes paletteStrip cleanly
     fireEvent.keyDown(window, { key: 'Escape' });
@@ -1247,7 +1247,7 @@ describe('Full macOS Parity Regressions (Inspector, Onboarding, Gallery Glass, M
     expect(groupEl.querySelector('input')).toBeNull(); // title renders as non-blocking span
 
     const preGroupFrame = { ...groupNode.frame };
-    const titleSpan = groupEl.querySelector('span[title="双击重命名分组"]') as HTMLElement;
+    const titleSpan = groupEl.querySelector('[data-testid="group-frame-title"]') as HTMLElement;
     expect(titleSpan).not.toBeNull();
     fireEvent.mouseDown(titleSpan, { button: 0, clientX: 350, clientY: 220 });
     expect(useMoodboardStore.getState().selectedNodeIds).toContain(groupNode.id);

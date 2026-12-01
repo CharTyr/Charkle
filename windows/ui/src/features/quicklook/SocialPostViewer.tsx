@@ -15,7 +15,7 @@ import {
   VideoClip24Regular,
 } from '@fluentui/react-icons';
 import { getTransport, isTauriRuntime } from '../../api/transport';
-import { DropdownMenu, MenuItem, MenuSeparator, formatBytes } from '../../design-system';
+import { DropdownMenu, MenuItem, MenuSeparator, Tooltip, formatBytes } from '../../design-system';
 import {
   getEffectiveSocialAttachments,
   useCoordinatorStore,
@@ -535,15 +535,17 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({
             )}
           </div>
 
-          <button
-            type="button"
-            title={platform.openLabel}
-            onClick={openOriginalPost}
-            style={{ backgroundColor: platform.badgeBg }}
-            className="charkle-pressable px-2.5 py-0.5 rounded-full text-[11px] font-bold text-white border border-white/15 shrink-0 cursor-pointer hover:brightness-105"
-          >
-            {platform.name}
-          </button>
+          <Tooltip content={platform.openLabel} side="bottom">
+            <button
+              type="button"
+              data-testid="social-platform-badge-btn"
+              onClick={openOriginalPost}
+              style={{ backgroundColor: platform.badgeBg }}
+              className="charkle-pressable px-2.5 py-0.5 rounded-full text-[11px] font-bold text-white border border-white/15 shrink-0 cursor-pointer hover:brightness-105"
+            >
+              {platform.name}
+            </button>
+          </Tooltip>
         </div>
 
         {/* Article / Note Headline (kept for long-form social notes; omitted on video bookmarks since top bar displays full title) */}
@@ -1034,16 +1036,20 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({
                         }
                       />
                     )}
-                    <button
-                      type="button"
-                      disabled={extractingKey !== null}
-                      title={`将此媒体提取为独立素材，并自动在备注和来源链接中保留原${platform.noun}出处`}
-                      onClick={() => void handleExtractOne(att, idx)}
-                      className="charkle-pressable absolute bottom-2.5 right-2.5 inline-flex items-center gap-1 px-2.5 py-1 rounded-[var(--win-radius-control)] bg-black/75 hover:bg-black/88 text-white text-[11.5px] font-medium disabled:opacity-50 cursor-pointer"
+                    <Tooltip
+                      content={`提取为独立素材并保留原${platform.noun}出处`}
+                      side="top"
                     >
-                      <ImageAdd20Regular className="w-3.5 h-3.5" />
-                      <span>{extractingKey === key ? '提取中…' : extractLabel}</span>
-                    </button>
+                      <button
+                        type="button"
+                        disabled={extractingKey !== null}
+                        onClick={() => void handleExtractOne(att, idx)}
+                        className="charkle-pressable absolute bottom-2.5 right-2.5 inline-flex items-center gap-1 px-2.5 py-1 rounded-[var(--win-radius-control)] bg-black/75 hover:bg-black/88 text-white text-[11.5px] font-medium disabled:opacity-50 cursor-pointer"
+                      >
+                        <ImageAdd20Regular className="w-3.5 h-3.5" />
+                        <span>{extractingKey === key ? '提取中…' : extractLabel}</span>
+                      </button>
+                    </Tooltip>
                   </div>
                 );
               })}
@@ -1123,16 +1129,17 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({
                 <>
                   <span className="flex-1" />
 
-                  <button
-                    type="button"
-                    disabled={retrying}
-                    title={`重新解析${platform.noun}正文与图片`}
-                    onClick={() => void handleRefreshPost()}
-                    className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50 cursor-pointer"
-                  >
-                    <ArrowSync16Regular className={`w-3.5 h-3.5 ${retrying ? 'animate-spin motion-reduce:animate-none' : ''}`} />
-                    <span>{retrying ? '解析中…' : '刷新解析'}</span>
-                  </button>
+                  <Tooltip content={`重新解析${platform.noun}正文与图片`} side="top">
+                    <button
+                      type="button"
+                      disabled={retrying}
+                      onClick={() => void handleRefreshPost()}
+                      className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50 cursor-pointer"
+                    >
+                      <ArrowSync16Regular className={`w-3.5 h-3.5 ${retrying ? 'animate-spin motion-reduce:animate-none' : ''}`} />
+                      <span>{retrying ? '解析中…' : '刷新解析'}</span>
+                    </button>
+                  </Tooltip>
 
                   <button
                     type="button"

@@ -30,13 +30,16 @@ import {
   useLibraryStore,
   useSyncAIStore,
 } from '../../stores';
-import type {
-  DriveSyncConfig,
-  DriveTransportMode,
-  ExtensionBridgeStateDto,
-  HotkeyConfig,
-  ShelfDockEdge,
-  ShelfSettings,
+import {
+  normalizeShelfPresentationMode,
+  shelfPresentationModeSubtitle,
+  type DriveSyncConfig,
+  type DriveTransportMode,
+  type ExtensionBridgeStateDto,
+  type HotkeyConfig,
+  type ShelfDockEdge,
+  type ShelfPresentationMode,
+  type ShelfSettings,
 } from '../../types/domain';
 import {
   InlineGuideDisclosure,
@@ -102,6 +105,7 @@ export const DropShelfSettingsPane: React.FC = () => {
     defaultFolderId: null,
     minimalMode: false,
     dockEdge: 'top',
+    presentationMode: 'alwaysShowRecent',
   });
   const [pinned, setPinned] = useState(false);
   const [toggleShortcut, setToggleShortcut] = useState('Alt+Shift+S');
@@ -110,7 +114,13 @@ export const DropShelfSettingsPane: React.FC = () => {
   useEffect(() => {
     void getTransport()
       .getShelfSettings()
-      .then((cfg) => setSettings({ ...cfg, dockEdge: cfg.dockEdge ?? 'top' }))
+      .then((cfg) =>
+        setSettings({
+          ...cfg,
+          dockEdge: cfg.dockEdge ?? 'top',
+          presentationMode: normalizeShelfPresentationMode(cfg.presentationMode),
+        }),
+      )
       .catch(() => {});
     void getTransport()
       .getDesktopIntegrationStatus()
@@ -127,7 +137,13 @@ export const DropShelfSettingsPane: React.FC = () => {
     setSettings(next);
     try {
       const saved = await getTransport().saveShelfSettings(next);
-      setSettings({ ...saved, dockEdge: saved.dockEdge ?? next.dockEdge ?? 'top' });
+      setSettings({
+        ...saved,
+        dockEdge: saved.dockEdge ?? next.dockEdge ?? 'top',
+        presentationMode: normalizeShelfPresentationMode(
+          saved.presentationMode ?? next.presentationMode,
+        ),
+      });
     } catch (err) {
       setSettings(prev);
       pushToast({
@@ -138,6 +154,9 @@ export const DropShelfSettingsPane: React.FC = () => {
   };
 
   const dockEdge: ShelfDockEdge = settings.dockEdge ?? 'top';
+  const presentationMode: ShelfPresentationMode = normalizeShelfPresentationMode(
+    settings.presentationMode,
+  );
   const activeEdgeZone = edgeZoneLabel(dockEdge);
   const activeEdgeName = edgeNameLabel(dockEdge);
 
@@ -189,6 +208,28 @@ export const DropShelfSettingsPane: React.FC = () => {
             disabled={!settings.enabled}
             ariaLabel={`鼠标悬停屏幕${activeEdgeZone}自动唤出`}
             onChange={(hoverTriggerEnabled) => void persistSettings({ hoverTriggerEnabled })}
+          />
+        </SettingsRow>
+
+        <SettingsCardDivider />
+
+        <SettingsRow
+          title="托盘展开形态"
+          subtitle={shelfPresentationModeSubtitle(presentationMode)}
+          disabled={!settings.enabled}
+        >
+          <SegmentedControl<ShelfPresentationMode>
+            value={presentationMode}
+            onChange={(nextMode) => {
+              if (!settings.enabled) return;
+              void persistSettings({ presentationMode: nextMode });
+            }}
+            ariaLabel="托盘展开形态"
+            options={[
+              { value: 'alwaysShowRecent', label: '始终完整' },
+              { value: 'dropOnlyOnDrag', label: '拖放极简' },
+              { value: 'alwaysDropOnlyUntilExpanded', label: '默认仅收集' },
+            ]}
           />
         </SettingsRow>
 
@@ -562,7 +603,9 @@ export const CaptureShortcutsSettingsPane: React.FC = () => {
         <SettingsCardDivider />
         <ShortcutRow description="收起 / 展开侧边栏为仅图标" keys="Ctrl + \" />
         <SettingsCardDivider />
-        <ShortcutRow description="切换瀑布流 / 等高行 / 画廊 / 环形画廊" keys="Ctrl + 1 / 2 / 3 / 4" />
+        <ShortcutRow description="在最近两个文件夹间来回切换" keys="Ctrl + Tab" />
+        <SettingsCardDivider />
+        <ShortcutRow description="切换瀑布流 / 等高行 / 画廊 / 环形 / 紧凑索引" keys="Ctrl + 1 – 5" />
         <SettingsCardDivider />
         <ShortcutRow description="收件箱快速归档到对应文件夹" keys="1 – 9" />
         <SettingsCardDivider />

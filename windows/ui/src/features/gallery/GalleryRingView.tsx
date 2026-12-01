@@ -1,21 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDownload16Regular,
-  ArrowUndo16Regular,
-  Board16Regular,
-  ChevronDown16Regular,
   ChevronLeft16Regular,
   ChevronRight16Regular,
-  Cloud16Regular,
-  Copy16Regular,
-  Delete16Regular,
-  Eye16Regular,
-  FolderArrowRight16Regular,
-  FolderOpen16Regular,
   Globe16Regular,
-  Open16Regular,
   Options16Regular,
-  Sparkle16Regular,
 } from '@fluentui/react-icons';
 import { getTransport } from '../../api/transport';
 import {
@@ -23,7 +11,7 @@ import {
   CharkleIcon,
   CharkleSlider,
   ModalShell,
-  Popover,
+  Tooltip,
   isSystemMotionReduced,
   useResolvedIsDark,
 } from '../../design-system';
@@ -31,10 +19,9 @@ import {
   isPlainWebBookmark as isPlainWebBookmarkHelper,
   useCoordinatorStore,
   useLibraryStore,
-  useMoodboardStore,
 } from '../../stores';
 import type { AssetRecord } from '../../types/domain';
-import { FolderMoveMenu } from '../sidebar/FolderMoveMenu';
+import { GalleryAssetContextMenu } from './GalleryAssetContextMenu';
 import {
   isAlphaCapableMediaAsset,
   isInlineDocumentCardAsset,
@@ -129,7 +116,6 @@ export const GalleryRingView: React.FC<GalleryRingViewProps> = ({
   const setSelection = useCoordinatorStore((s) => s.setSelection);
   const clearSelection = useCoordinatorStore((s) => s.clearSelection);
   const openQuickLook = useCoordinatorStore((s) => s.openQuickLook);
-  const setMoodboardGeneratorOpen = useCoordinatorStore((s) => s.setMoodboardGeneratorOpen);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
 
   const isOverlayPresented = useCoordinatorStore(
@@ -142,11 +128,7 @@ export const GalleryRingView: React.FC<GalleryRingViewProps> = ({
       s.moodboardGeneratorOpen,
   );
 
-  const folders = useLibraryStore((s) => s.folders);
-  const updateAssets = useLibraryStore((s) => s.updateAssets);
   const permanentlyDeleteAssets = useLibraryStore((s) => s.permanentlyDeleteAssets);
-  const boards = useMoodboardStore((s) => s.boards);
-  const addAssetsToBoard = useMoodboardStore((s) => s.addAssetsToBoard);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -167,8 +149,6 @@ export const GalleryRingView: React.FC<GalleryRingViewProps> = ({
     point: { x: number; y: number };
     targetIds: string[];
   } | null>(null);
-  const [moveSubOpen, setMoveSubOpen] = useState(false);
-  const [boardSubOpen, setBoardSubOpen] = useState(false);
   const [permDeleteIds, setPermDeleteIds] = useState<string[] | null>(null);
 
   const pruneSelectionIds = useCallback(
@@ -278,8 +258,6 @@ export const GalleryRingView: React.FC<GalleryRingViewProps> = ({
         setSelection([asset.id], asset.id);
         snapshotIds = [asset.id];
       }
-      setMoveSubOpen(false);
-      setBoardSubOpen(false);
       setContextTarget({ asset, point: { x: clientX, y: clientY }, targetIds: snapshotIds });
     },
     [setSelection],
@@ -396,9 +374,6 @@ export const GalleryRingView: React.FC<GalleryRingViewProps> = ({
 
   const isParamsModified = !areRingParamsEqual(params, DEFAULT_RING_GALLERY_PARAMS);
   const activeIsWebLink = activeAsset ? isPlainWebBookmark(activeAsset) : false;
-  const contextTargetIds = contextTarget?.targetIds ?? [];
-  const contextCountSuffix =
-    contextTargetIds.length > 1 ? ` (${contextTargetIds.length} 项)` : '';
 
   return (
     <div
@@ -563,16 +538,17 @@ export const GalleryRingView: React.FC<GalleryRingViewProps> = ({
             data-testid="ring-gallery-nav-pill"
             className="pointer-events-auto win-acrylic rounded-[var(--win-radius-overlay)] px-2 py-1.5 inline-flex items-center gap-2 max-w-[calc(100%-120px)]"
           >
-            <button
-              type="button"
-              aria-label="上一张"
-              title="上一张 (←)"
-              disabled={assets.length <= 1}
-              onClick={() => engineRef.current?.step(-1)}
-              className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer disabled:opacity-30 disabled:cursor-default shrink-0"
-            >
-              <ChevronLeft16Regular className="w-4 h-4" />
-            </button>
+            <Tooltip content="上一张" shortcut="←" side="top">
+              <button
+                type="button"
+                aria-label="上一张"
+                disabled={assets.length <= 1}
+                onClick={() => engineRef.current?.step(-1)}
+                className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer disabled:opacity-30 disabled:cursor-default shrink-0"
+              >
+                <ChevronLeft16Regular className="w-4 h-4" />
+              </button>
+            </Tooltip>
 
             <div className="flex flex-col items-center min-w-0 max-w-[200px] leading-tight">
               <span className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate w-full text-center">
@@ -585,25 +561,30 @@ export const GalleryRingView: React.FC<GalleryRingViewProps> = ({
               )}
             </div>
 
-            <button
-              type="button"
-              aria-label="下一张"
-              title="下一张 (→)"
-              disabled={assets.length <= 1}
-              onClick={() => engineRef.current?.step(1)}
-              className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer disabled:opacity-30 disabled:cursor-default shrink-0"
-            >
-              <ChevronRight16Regular className="w-4 h-4" />
-            </button>
+            <Tooltip content="下一张" shortcut="→" side="top">
+              <button
+                type="button"
+                aria-label="下一张"
+                disabled={assets.length <= 1}
+                onClick={() => engineRef.current?.step(1)}
+                className="charkle-pressable h-7 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer disabled:opacity-30 disabled:cursor-default shrink-0"
+              >
+                <ChevronRight16Regular className="w-4 h-4" />
+              </button>
+            </Tooltip>
 
             <div className="h-4 w-px bg-[var(--win-stroke-divider)] shrink-0" />
 
-            <button
-              type="button"
-              title={activeIsWebLink ? '在默认浏览器中打开 (Space)' : '全屏沉浸预览 (Space)'}
-              onClick={() => handleOpenAsset(activeAsset)}
-              className="charkle-pressable h-7 px-2.5 rounded-[var(--win-radius-control)] inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer whitespace-nowrap shrink-0"
+            <Tooltip
+              content={activeIsWebLink ? '在默认浏览器中打开' : '全屏沉浸预览'}
+              shortcut="Space"
+              side="top"
             >
+              <button
+                type="button"
+                onClick={() => handleOpenAsset(activeAsset)}
+                className="charkle-pressable h-7 px-2.5 rounded-[var(--win-radius-control)] inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer whitespace-nowrap shrink-0"
+              >
               {activeIsWebLink ? (
                 <>
                   <Globe16Regular className="w-3.5 h-3.5 text-[var(--accent)]" />
@@ -615,7 +596,8 @@ export const GalleryRingView: React.FC<GalleryRingViewProps> = ({
                   <span>沉浸预览</span>
                 </>
               )}
-            </button>
+              </button>
+            </Tooltip>
           </div>
         )}
 
@@ -737,306 +719,44 @@ export const GalleryRingView: React.FC<GalleryRingViewProps> = ({
             </div>
           )}
 
-          <button
-            type="button"
-            data-testid="ring-tuning-toggle"
-            aria-expanded={tuningOpen}
-            aria-label="环形画廊参数"
-            title="调整环形透视、景深模糊、远端淡出与圆角参数"
-            onClick={() => setTuningOpen((v) => !v)}
-            className={[
-              'pointer-events-auto charkle-pressable win-acrylic rounded-[var(--win-radius-overlay)] h-8 inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0',
-              tuningOpen
-                ? 'px-3 text-[var(--accent)]'
-                : 'w-8 text-[var(--text-primary)]',
-            ].join(' ')}
-          >
-            <Options16Regular className="w-4 h-4" />
-            {tuningOpen && <span className="text-[12px] font-medium">收起</span>}
-          </button>
+          <Tooltip content="调整环形画廊参数" side="top">
+            <button
+              type="button"
+              data-testid="ring-tuning-toggle"
+              aria-expanded={tuningOpen}
+              aria-label="环形画廊参数"
+              onClick={() => setTuningOpen((v) => !v)}
+              className={[
+                'pointer-events-auto charkle-pressable win-acrylic rounded-[var(--win-radius-overlay)] h-8 inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0',
+                tuningOpen
+                  ? 'px-3 text-[var(--accent)]'
+                  : 'w-8 text-[var(--text-primary)]',
+              ].join(' ')}
+            >
+              <Options16Regular className="w-4 h-4" />
+              {tuningOpen && <span className="text-[12px] font-medium">收起</span>}
+            </button>
+          </Tooltip>
         </div>
       </div>
 
-      {/* Right-Click Fluent Acrylic Context Menu for Any Card in the Ring */}
-      <Popover
-        open={contextTarget !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setContextTarget(null);
-            setMoveSubOpen(false);
-            setBoardSubOpen(false);
-          }
-        }}
-        anchorPoint={contextTarget?.point ?? null}
-        className="w-[236px] p-1"
-      >
-        {contextTarget && (
-          <div className="flex flex-col gap-0.5 text-[13px] leading-[18px]">
-            <button
-              type="button"
-              onClick={() => {
-                const target = contextTarget.asset;
-                setContextTarget(null);
-                handleOpenAsset(target);
-              }}
-              className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-            >
-              <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
-                {isPlainWebBookmark(contextTarget.asset) ? (
-                  <Open16Regular className="w-4 h-4" />
-                ) : (
-                  <Eye16Regular className="w-4 h-4" />
-                )}
-              </span>
-              <span className="flex-1 text-left truncate">
-                {isPlainWebBookmark(contextTarget.asset) ? '在默认浏览器中打开' : '沉浸预览'}
-              </span>
-              <kbd className="ml-auto pl-3 text-[11px] text-[var(--text-tertiary)] charkle-mono shrink-0">
-                Space
-              </kbd>
-            </button>
-
-            <div className="my-1 mx-2 h-px bg-[var(--win-stroke-divider)]" />
-
-            {contextTarget.asset.isTrashed || destination.type === 'trash' ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const ids = [...contextTargetIds];
-                    setContextTarget(null);
-                    pruneSelectionIds(ids);
-                    void updateAssets({ assetIDs: ids, isTrashed: false }, destination).then(() =>
-                      pushToast({
-                        message:
-                          ids.length > 1 ? `已将 ${ids.length} 项放回原处` : '已放回原处',
-                        tone: 'success',
-                      }),
-                    );
-                  }}
-                  className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-                >
-                  <ArrowUndo16Regular className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
-                  <span className="flex-1 text-left truncate">放回原处{contextCountSuffix}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const ids = [...contextTargetIds];
-                    setContextTarget(null);
-                    setPermDeleteIds(ids);
-                  }}
-                  className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
-                >
-                  <Delete16Regular className="w-4 h-4 shrink-0" />
-                  <span className="flex-1 text-left truncate">彻底删除…{contextCountSuffix}</span>
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setBoardSubOpen((v) => !v);
-                    setMoveSubOpen(false);
-                  }}
-                  className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-                >
-                  <Board16Regular className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
-                  <span className="flex-1 text-left truncate">
-                    加入情绪板{contextCountSuffix}
-                  </span>
-                  {boardSubOpen ? (
-                    <ChevronDown16Regular className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
-                  ) : (
-                    <ChevronRight16Regular className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
-                  )}
-                </button>
-
-                {boardSubOpen && (
-                  <div className="pl-2 pr-1 py-1 border-l border-[var(--win-stroke-divider)] ml-2 flex flex-col gap-0.5 max-h-[180px] overflow-y-auto charkle-scroll">
-                    {boards.map((board) => (
-                      <button
-                        key={board.id}
-                        type="button"
-                        onClick={() => {
-                          const ids = [...contextTargetIds];
-                          setContextTarget(null);
-                          void addAssetsToBoard(board.id, ids).then(() =>
-                            pushToast({
-                              message:
-                                ids.length > 1
-                                  ? `已将 ${ids.length} 项加入情绪板「${board.title}」`
-                                  : `已加入情绪板「${board.title}」`,
-                              tone: 'success',
-                            }),
-                          );
-                        }}
-                        className="w-full min-h-[30px] text-left px-2 py-1 rounded-[var(--win-radius-control)] text-[12.5px] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] truncate cursor-pointer"
-                      >
-                        {board.title}
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const ids = [...contextTargetIds];
-                        setContextTarget(null);
-                        if (ids.length > 0) setSelection(ids, ids[0]);
-                        setMoodboardGeneratorOpen(true);
-                      }}
-                      className="w-full min-h-[30px] flex items-center gap-1.5 px-2 py-1 rounded-[var(--win-radius-control)] text-[12.5px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer"
-                    >
-                      <Sparkle16Regular className="w-3.5 h-3.5 shrink-0" />
-                      用此素材创建新情绪板…
-                    </button>
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMoveSubOpen((v) => !v);
-                    setBoardSubOpen(false);
-                  }}
-                  className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-                >
-                  <FolderArrowRight16Regular className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
-                  <span className="flex-1 text-left truncate">
-                    移动到文件夹{contextCountSuffix}
-                  </span>
-                  {moveSubOpen ? (
-                    <ChevronDown16Regular className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
-                  ) : (
-                    <ChevronRight16Regular className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
-                  )}
-                </button>
-
-                {moveSubOpen && (
-                  <div className="pl-2 pr-1 py-1 border-l border-[var(--win-stroke-divider)] ml-2">
-                    <FolderMoveMenu
-                      folders={folders}
-                      currentFolderId={
-                        contextTargetIds.length === 1
-                          ? (contextTarget.asset.folderID ?? null)
-                          : undefined
-                      }
-                      onSelectFolder={(folderId) => {
-                        const ids = [...contextTargetIds];
-                        setContextTarget(null);
-                        const assignment = folderId ? { folder: folderId } : 'inbox';
-                        const targetName = folderId
-                          ? folders.find((f) => f.id === folderId)?.name ?? '文件夹'
-                          : '收件箱';
-                        void updateAssets(
-                          { assetIDs: ids, folderAssignment: assignment },
-                          destination,
-                        ).then(() =>
-                          pushToast({
-                            message:
-                              ids.length > 1
-                                ? `已移动 ${ids.length} 项至「${targetName}」`
-                                : `已移动至「${targetName}」`,
-                            tone: 'success',
-                          }),
-                        );
-                      }}
-                    />
-                  </div>
-                )}
-
-                <div className="my-1 mx-2 h-px bg-[var(--win-stroke-divider)]" />
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const ids = [...contextTargetIds];
-                    setContextTarget(null);
-                    void transport.copyAssetsToClipboard(ids).then((n) =>
-                      pushToast({ message: `已拷贝 ${n} 项素材到剪贴板`, tone: 'success' }),
-                    );
-                  }}
-                  className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-                >
-                  <Copy16Regular className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
-                  <span className="flex-1 text-left truncate">拷贝素材{contextCountSuffix}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const id = contextTarget.asset.id;
-                    setContextTarget(null);
-                    void transport.revealInExplorer(id);
-                  }}
-                  className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-                >
-                  <FolderOpen16Regular className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
-                  <span className="flex-1 text-left truncate">在资源管理器中显示</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const ids = [...contextTargetIds];
-                    const nextPinned = !contextTarget.asset.pinnedOffline;
-                    setContextTarget(null);
-                    void updateAssets(
-                      { assetIDs: ids, pinnedOffline: nextPinned },
-                      destination,
-                    ).then(() =>
-                      pushToast({
-                        message: nextPinned
-                          ? ids.length > 1
-                            ? `已将 ${ids.length} 项设为始终保留在本地`
-                            : '已始终保留在本地'
-                          : ids.length > 1
-                            ? `已取消 ${ids.length} 项的始终保留`
-                            : '已取消始终保留在本地',
-                        tone: 'info',
-                      }),
-                    );
-                  }}
-                  className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--text-primary)] hover:bg-[var(--win-subtle-hover)] cursor-pointer"
-                >
-                  <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--text-secondary)]">
-                    {contextTarget.asset.pinnedOffline ? (
-                      <Cloud16Regular className="w-4 h-4" />
-                    ) : (
-                      <ArrowDownload16Regular className="w-4 h-4" />
-                    )}
-                  </span>
-                  <span className="flex-1 text-left truncate">
-                    {contextTarget.asset.pinnedOffline
-                      ? `取消始终保留在本地${contextCountSuffix}`
-                      : `始终保留在本地${contextCountSuffix}`}
-                  </span>
-                </button>
-
-                <div className="my-1 mx-2 h-px bg-[var(--win-stroke-divider)]" />
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const ids = [...contextTargetIds];
-                    setContextTarget(null);
-                    pruneSelectionIds(ids);
-                    void updateAssets({ assetIDs: ids, isTrashed: true }, destination, {
-                      undoMessage:
-                        ids.length > 1 ? `已移至回收站 (${ids.length} 项)` : '已移至回收站',
-                      undoPatch: { assetIDs: ids, isTrashed: false },
-                    });
-                  }}
-                  className="w-full min-h-[32px] flex items-center gap-2.5 px-2.5 py-1.5 rounded-[var(--win-radius-control)] text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
-                >
-                  <Delete16Regular className="w-4 h-4 shrink-0" />
-                  <span className="flex-1 text-left truncate">移至回收站{contextCountSuffix}</span>
-                </button>
-              </>
-            )}
-          </div>
-        )}
-      </Popover>
+      {/* Right-Click Fluent 2 Context Menu for Any Card in the Ring */}
+      {contextTarget && (
+        <GalleryAssetContextMenu
+          asset={contextTarget.asset}
+          menuState={{
+            x: contextTarget.point.x,
+            y: contextTarget.point.y,
+            targetIds: contextTarget.targetIds,
+          }}
+          isPlainWebBookmark={isPlainWebBookmark(contextTarget.asset)}
+          primaryHex={contextTarget.asset.dominantColors[0]?.hex ?? null}
+          previewLabel="沉浸预览"
+          onClose={() => setContextTarget(null)}
+          onOpenQuickLook={() => handleOpenAsset(contextTarget.asset)}
+          onRequestPermDelete={(ids) => setPermDeleteIds(ids)}
+        />
+      )}
 
       <ModalShell
         open={permDeleteIds !== null}

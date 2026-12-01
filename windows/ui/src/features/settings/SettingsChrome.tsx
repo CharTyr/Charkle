@@ -303,43 +303,53 @@ function resolveSettingsButtonVariant(variant: SettingsButtonVariant): FluentBut
   }
 }
 
-export const SettingsButton: React.FC<{
+export interface SettingsButtonProps {
   variant?: SettingsButtonVariant;
   size?: ButtonSize;
   disabled?: boolean;
   loading?: boolean;
   onClick?: () => void;
   type?: 'button' | 'submit';
-  title?: string;
   className?: string;
+  'aria-label'?: string;
   'data-testid'?: string;
   children: React.ReactNode;
-}> = ({
-  variant = 'standard',
-  size = 'sm',
-  disabled = false,
-  loading = false,
-  onClick,
-  type = 'button',
-  title,
-  className = '',
-  'data-testid': dataTestId,
-  children,
-}) => (
-  <Button
-    variant={resolveSettingsButtonVariant(variant)}
-    size={size}
-    type={type}
-    disabled={disabled}
-    loading={loading}
-    onClick={onClick}
-    title={title}
-    data-testid={dataTestId}
-    className={className}
-  >
-    {children}
-  </Button>
+}
+
+export const SettingsButton = React.forwardRef<HTMLButtonElement, SettingsButtonProps>(
+  (
+    {
+      variant = 'standard',
+      size = 'sm',
+      disabled = false,
+      loading = false,
+      onClick,
+      type = 'button',
+      className = '',
+      'aria-label': ariaLabel,
+      'data-testid': dataTestId,
+      children,
+    },
+    ref,
+  ) => (
+    <Button
+      ref={ref}
+      variant={resolveSettingsButtonVariant(variant)}
+      size={size}
+      type={type}
+      disabled={disabled}
+      loading={loading}
+      onClick={onClick}
+      aria-label={ariaLabel}
+      data-testid={dataTestId}
+      className={className}
+    >
+      {children}
+    </Button>
+  ),
 );
+
+SettingsButton.displayName = 'SettingsButton';
 
 export const SettingsStatusBadge: React.FC<{
   text: string;

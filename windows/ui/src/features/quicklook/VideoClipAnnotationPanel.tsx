@@ -1556,38 +1556,38 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
                     clip.colorHex,
                     CLIP_MARKER_COLORS[0].hex,
                   );
-                  const label = `${formatVideoClipRange(clip.startSeconds, clip.endSeconds)}${clip.title ? ` · ${clip.title}` : clip.note ? ` · ${clip.note.slice(0, 28)}` : ''}`;
+                  const label = `${formatVideoClipRange(clip.startSeconds, clip.endSeconds)}${clip.title ? ` ${clip.title}` : clip.note ? ` ${clip.note.slice(0, 28)}` : ''}`;
 
                   return (
-                    <button
-                      key={clip.id}
-                      type="button"
-                      title={label}
-                      aria-label={`跳转到片段 ${label}`}
-                      data-testid={`timeline-marker-${clip.id}`}
-                      tabIndex={editorOpen ? -1 : 0}
-                      onPointerDown={(e) => {
-                        if (!editorOpen) e.stopPropagation();
-                      }}
-                      onClick={(e) => {
-                        if (editorOpen) return;
-                        e.stopPropagation();
-                        seekAndPlayRange(clip.id, clip.startSeconds, clip.endSeconds, false, true);
-                      }}
-                      style={{
-                        left: `${clipLeftPct}%`,
-                        width: `${clipWidthPct}%`,
-                        backgroundColor: markerColor,
-                      }}
-                      className={[
-                        'absolute top-1 bottom-1 rounded-[3px] transition-opacity duration-120',
-                        editorOpen
-                          ? 'opacity-28 pointer-events-none'
-                          : isActive
-                            ? 'opacity-100 ring-1 ring-white/90 cursor-pointer'
-                            : 'opacity-76 hover:opacity-100 cursor-pointer',
-                      ].join(' ')}
-                    />
+                    <Tooltip key={clip.id} content={label} side="top">
+                      <button
+                        type="button"
+                        aria-label={`跳转到片段 ${label}`}
+                        data-testid={`timeline-marker-${clip.id}`}
+                        tabIndex={editorOpen ? -1 : 0}
+                        onPointerDown={(e) => {
+                          if (!editorOpen) e.stopPropagation();
+                        }}
+                        onClick={(e) => {
+                          if (editorOpen) return;
+                          e.stopPropagation();
+                          seekAndPlayRange(clip.id, clip.startSeconds, clip.endSeconds, false, true);
+                        }}
+                        style={{
+                          left: `${clipLeftPct}%`,
+                          width: `${clipWidthPct}%`,
+                          backgroundColor: markerColor,
+                        }}
+                        className={[
+                          'absolute top-1 bottom-1 rounded-[3px] transition-opacity duration-120',
+                          editorOpen
+                            ? 'opacity-28 pointer-events-none'
+                            : isActive
+                              ? 'opacity-100 ring-1 ring-white/90 cursor-pointer'
+                              : 'opacity-76 hover:opacity-100 cursor-pointer',
+                        ].join(' ')}
+                      />
+                    </Tooltip>
                   );
                 })}
 
@@ -1620,10 +1620,10 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
                   className="absolute inset-y-0 z-10 overflow-visible"
                 >
                   {/* Draggable Center Window (slides entire clip preserving duration) */}
-                  <div
-                    data-testid="clip-range-move-body"
-                    title="拖动选区整体平移片段，双击试播"
-                    onPointerDown={(e) => startTrimDrag('move', e)}
+                  <Tooltip content="拖动选区平移片段，双击试播" side="top">
+                    <div
+                      data-testid="clip-range-move-body"
+                      onPointerDown={(e) => startTrimDrag('move', e)}
                     onClick={(e) => e.stopPropagation()}
                     onDoubleClick={(e) => {
                       e.stopPropagation();
@@ -1653,7 +1653,8 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
                         {formatClipSpanSeconds(activeTrimRange.start, activeTrimRange.end)}
                       </span>
                     )}
-                  </div>
+                    </div>
+                  </Tooltip>
 
                   {/* Left Trim Handle ("起点拉手") — anchored cleanly to outer left edge of selection */}
                   <div
@@ -1672,7 +1673,6 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
                       aria-valuemax={Math.round(activeTrimRange.end)}
                       aria-valuenow={Math.round(activeTrimRange.start)}
                       aria-valuetext={formatVideoTimestamp(activeTrimRange.start)}
-                      title="拖动调整起点（方向键 ←/→ 微调）"
                       onPointerDown={(e) => startTrimDrag('start', e)}
                       onClick={(e) => e.stopPropagation()}
                       onKeyDown={(e) => nudgeTrimHandleByKey('start', e)}
@@ -1717,7 +1717,6 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
                       aria-valuemax={Math.round(effectiveDuration)}
                       aria-valuenow={Math.round(activeTrimRange.end)}
                       aria-valuetext={formatVideoTimestamp(activeTrimRange.end)}
-                      title="拖动调整终点（方向键 ←/→ 微调）"
                       onPointerDown={(e) => startTrimDrag('end', e)}
                       onClick={(e) => e.stopPropagation()}
                       onKeyDown={(e) => nudgeTrimHandleByKey('end', e)}
@@ -1929,22 +1928,22 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
                 {CLIP_MARKER_COLORS.map((swatch) => {
                   const selected = colorHex.toUpperCase() === swatch.hex.toUpperCase();
                   return (
-                    <button
-                      key={swatch.hex}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      aria-label={`标记颜色 ${swatch.label}`}
-                      title={swatch.label}
-                      onClick={() => setColorHex(swatch.hex)}
-                      style={{ backgroundColor: swatch.hex }}
-                      className={[
-                        'w-4 h-4 rounded-full cursor-pointer transition-transform duration-120',
-                        selected
-                          ? 'scale-110 ring-2 ring-offset-2 ring-offset-[var(--bg-elevated)] ring-[var(--text-primary)]'
-                          : 'opacity-75 hover:opacity-100',
-                      ].join(' ')}
-                    />
+                    <Tooltip key={swatch.hex} content={swatch.label} side="top">
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        aria-label={`标记颜色 ${swatch.label}`}
+                        onClick={() => setColorHex(swatch.hex)}
+                        style={{ backgroundColor: swatch.hex }}
+                        className={[
+                          'w-4 h-4 rounded-full cursor-pointer transition-transform duration-120',
+                          selected
+                            ? 'scale-110 ring-2 ring-offset-2 ring-offset-[var(--bg-elevated)] ring-[var(--text-primary)]'
+                            : 'opacity-75 hover:opacity-100',
+                        ].join(' ')}
+                      />
+                    </Tooltip>
                   );
                 })}
               </div>
@@ -2009,42 +2008,43 @@ export const VideoClipAnnotationPanel: React.FC<VideoClipAnnotationPanelProps> =
                 ].join(' ')}
               >
                 {/* Keyframe Preview Thumbnail (click to seek & play) */}
-                <button
-                  type="button"
-                  data-testid={`clip-thumb-btn-${clip.id}`}
-                  aria-label={canCaptureClips ? `跳转到片段 ${rangeText} 播放` : `片段 ${rangeText}`}
-                  title={canCaptureClips ? `跳转到 ${rangeText} 播放` : rangeText}
-                  onClick={() => handleTogglePlayClip(clip)}
-                  className="relative w-[96px] h-[54px] rounded-[var(--win-radius-control)] overflow-hidden bg-black/85 border border-[var(--win-stroke-control)] shrink-0 flex items-center justify-center cursor-pointer"
-                >
-                  {thumbSrc ? (
-                    <img
-                      src={thumbSrc}
-                      alt={clip.title || `片段 ${rangeText}`}
-                      onError={() =>
-                        setFailedThumbIds((prev) => ({ ...prev, [clip.id]: true }))
-                      }
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <VideoClip16Regular className="w-5 h-5 text-white/45" />
-                  )}
-                  <span
-                    className={[
-                      'absolute inset-0 bg-black/35 flex items-center justify-center text-white transition-opacity duration-120',
-                      isPlayingThis ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
-                    ].join(' ')}
+                <Tooltip content={canCaptureClips ? `跳转到 ${rangeText} 播放` : rangeText} side="top">
+                  <button
+                    type="button"
+                    data-testid={`clip-thumb-btn-${clip.id}`}
+                    aria-label={canCaptureClips ? `跳转到片段 ${rangeText} 播放` : `片段 ${rangeText}`}
+                    onClick={() => handleTogglePlayClip(clip)}
+                    className="relative w-[96px] h-[54px] rounded-[var(--win-radius-control)] overflow-hidden bg-black/85 border border-[var(--win-stroke-control)] shrink-0 flex items-center justify-center cursor-pointer"
                   >
-                    {isPlayingThis ? (
-                      <Pause16Filled className="w-4 h-4" />
+                    {thumbSrc ? (
+                      <img
+                        src={thumbSrc}
+                        alt={clip.title || `片段 ${rangeText}`}
+                        onError={() =>
+                          setFailedThumbIds((prev) => ({ ...prev, [clip.id]: true }))
+                        }
+                        className="w-full h-full object-cover"
+                      />
                     ) : (
-                      <Play16Filled className="w-4 h-4" />
+                      <VideoClip16Regular className="w-5 h-5 text-white/45" />
                     )}
-                  </span>
-                  <span className="absolute bottom-1 right-1 px-1 py-[1px] rounded-[2px] bg-black/78 text-white text-[10px] charkle-mono charkle-tabular leading-tight">
-                    {spanText}
-                  </span>
-                </button>
+                    <span
+                      className={[
+                        'absolute inset-0 bg-black/35 flex items-center justify-center text-white transition-opacity duration-120',
+                        isPlayingThis ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+                      ].join(' ')}
+                    >
+                      {isPlayingThis ? (
+                        <Pause16Filled className="w-4 h-4" />
+                      ) : (
+                        <Play16Filled className="w-4 h-4" />
+                      )}
+                    </span>
+                    <span className="absolute bottom-1 right-1 px-1 py-[1px] rounded-[2px] bg-black/78 text-white text-[10px] charkle-mono charkle-tabular leading-tight">
+                      {spanText}
+                    </span>
+                  </button>
+                </Tooltip>
 
                 {/* Timestamp + Title + Annotation Body */}
                 <div className="flex-1 min-w-0 flex flex-col gap-1">

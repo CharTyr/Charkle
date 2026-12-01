@@ -6,6 +6,7 @@ import {
   CharkleSlider,
   ModalShell,
   SegmentedControl,
+  Tooltip,
 } from '../../design-system';
 import {
   getSmartFolderMatchCount,
@@ -13,6 +14,8 @@ import {
   useCoordinatorStore,
   useLibraryStore,
 } from '../../stores';
+import { TagAutocompleteInput } from '../../components/TagAutocompleteInput';
+import { commitAutocompleteTags } from '../../utils/tagAutocomplete';
 import {
   mediaKindLabel,
   msToCocoaSeconds,
@@ -171,18 +174,19 @@ export const SmartFolderEditorModal: React.FC<SmartFolderEditorModalProps> = ({
     );
   }, [availableTags, selectedTags]);
 
-  const addCustomTag = () => {
-    const cleaned = customTagInput
-      .split(/[,，]/)
-      .map((t) => t.replace(/^[#＃]+/, '').trim())
-      .filter(Boolean);
-    setCustomTagInput('');
-    if (cleaned.length === 0) return;
+  const appendRuleTags = (tags: string[]) => {
+    if (tags.length === 0) return;
     setSelectedTags((prev) => {
       const existingLower = new Set(prev.map((t) => t.toLowerCase()));
-      const additions = cleaned.filter((t) => !existingLower.has(t.toLowerCase()));
+      const additions = tags.filter((t) => !existingLower.has(t.toLowerCase()));
       return [...prev, ...additions];
     });
+  };
+
+  const addCustomTag = () => {
+    const cleaned = commitAutocompleteTags(null, customTagInput, availableTags);
+    setCustomTagInput('');
+    appendRuleTags(cleaned);
   };
 
   const toggleColor = (hex: string) => {
@@ -343,21 +347,18 @@ export const SmartFolderEditorModal: React.FC<SmartFolderEditorModalProps> = ({
             </div>
           )}
 
-          <div className="flex items-center gap-2">
-            <input
-              type="text"
+          <div className="flex items-start gap-2">
+            <TagAutocompleteInput
               value={customTagInput}
-              onChange={(e) => setCustomTagInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  addCustomTag();
-                }
-              }}
-              placeholder="输入标签后回车添加…"
-              aria-label="输入标签"
-              className="win-input-elevation flex-1 min-w-0 h-8 px-2.5 rounded-[var(--win-radius-control)] text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none"
+              onChange={setCustomTagInput}
+              onCommitTags={appendRuleTags}
+              libraryTags={availableTags}
+              excludedTags={selectedTags}
+              density="standard"
+              placeholder="输入标签（支持拼音或首字母）后回车添加…"
+              ariaLabel="输入标签"
+              data-testid="smart-folder-tag-input"
+              className="flex-1 min-w-0"
             />
             <Button
               type="button"
@@ -419,27 +420,27 @@ export const SmartFolderEditorModal: React.FC<SmartFolderEditorModalProps> = ({
             {QUICK_PALETTE.map((hex) => {
               const active = colorHexes.some((c) => c.toUpperCase() === hex.toUpperCase());
               return (
-                <button
-                  key={hex}
-                  type="button"
-                  title={hex}
-                  aria-label={`选择颜色 ${hex}`}
-                  onClick={() => toggleColor(hex)}
-                  style={{ backgroundColor: hex }}
-                  className={[
-                    'charkle-pressable w-[22px] h-[22px] rounded-full inline-flex items-center justify-center cursor-pointer',
-                    'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]',
-                    active
-                      ? 'ring-2 ring-offset-1 ring-[var(--accent)]'
-                      : 'border border-black/15',
-                  ].join(' ')}
-                >
-                  {active && (
-                    <Checkmark12Regular
-                      className={`w-3 h-3 ${isLightHex(hex) ? 'text-black' : 'text-white'}`}
-                    />
-                  )}
-                </button>
+                <Tooltip key={hex} content={hex} side="top">
+                  <button
+                    type="button"
+                    aria-label={`选择颜色 ${hex}`}
+                    onClick={() => toggleColor(hex)}
+                    style={{ backgroundColor: hex }}
+                    className={[
+                      'charkle-pressable w-[22px] h-[22px] rounded-full inline-flex items-center justify-center cursor-pointer',
+                      'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]',
+                      active
+                        ? 'ring-2 ring-offset-1 ring-[var(--accent)]'
+                        : 'border border-black/15',
+                    ].join(' ')}
+                  >
+                    {active && (
+                      <Checkmark12Regular
+                        className={`w-3 h-3 ${isLightHex(hex) ? 'text-black' : 'text-white'}`}
+                      />
+                    )}
+                  </button>
+                </Tooltip>
               );
             })}
 

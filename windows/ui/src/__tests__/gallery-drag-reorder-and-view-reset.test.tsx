@@ -371,7 +371,7 @@ describe('Gallery drag-to-reorder (全部素材 -> 自定义排序) & View popov
     expect(useLibraryStore.getState().criteria.sortBy).toBe('custom');
   });
 
-  it('does not enable gallery reorder outside 全部素材, and sidebar folder drops never mutate sort order', () => {
+  it('enables gallery reorder in folders, disables reorder in Trash, and ensures sidebar folder drops never mutate sort order', () => {
     const assets = makeSampleAssets();
     useLibraryStore.setState({
       assets,
@@ -379,13 +379,21 @@ describe('Gallery drag-to-reorder (全部素材 -> 自定义排序) & View popov
       criteria: createDefaultFilterCriteria({ sortBy: 'newest' }),
     });
 
-    // 1. Inside a folder destination, cards do not advertise reorder drop targets
+    // 1. Inside a folder destination, cards DO advertise reorder drop targets
     useCoordinatorStore.setState({ destination: { type: 'folder', id: 'folder-1' } });
     const { container, rerender } = render(<GalleryView />);
     const folderCard1 = container.querySelector('[data-asset-id="asset-1"]') as HTMLDivElement;
-    expect(folderCard1.getAttribute('data-reorder-asset-id')).toBeNull();
+    expect(folderCard1.getAttribute('data-reorder-asset-id')).toBe('asset-1');
 
-    // 2. Back in 全部素材: dropping onto a sidebar folder takes priority over reorder and keeps sortBy = newest
+    // 2. Inside Trash destination, cards do NOT advertise reorder drop targets
+    act(() => {
+      useCoordinatorStore.setState({ destination: { type: 'trash' } });
+    });
+    rerender(<GalleryView />);
+    const trashCard1 = container.querySelector('[data-asset-id="asset-1"]') as HTMLDivElement;
+    expect(trashCard1.getAttribute('data-reorder-asset-id')).toBeNull();
+
+    // 3. Back in 全部素材: dropping onto a sidebar folder takes priority over reorder and keeps sortBy = newest
     act(() => {
       useCoordinatorStore.setState({ destination: { type: 'allItems' } });
     });

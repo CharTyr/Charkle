@@ -25,6 +25,7 @@ import {
   isLightHex,
   ModalShell,
   SegmentedControl,
+  Tooltip,
 } from '../../design-system';
 import {
   getSubtreeFolderIds,
@@ -119,12 +120,12 @@ const PickerAssetTile: React.FC<PickerAssetTileProps> = ({ asset, selected, onTo
         : {};
 
   return (
-    <button
-      type="button"
-      aria-pressed={selected}
-      data-picker-asset-id={asset.id}
-      title={displayTitle}
-      onClick={onToggle}
+    <Tooltip content={displayTitle} side="top">
+      <button
+        type="button"
+        aria-pressed={selected}
+        data-picker-asset-id={asset.id}
+        onClick={onToggle}
       style={backdropStyle}
       className={[
         'group relative w-full h-[92px] rounded-[var(--radius-card-inner)] overflow-hidden bg-[var(--bg-elevated)] border cursor-pointer text-left select-none transition-colors duration-150',
@@ -176,7 +177,8 @@ const PickerAssetTile: React.FC<PickerAssetTileProps> = ({ asset, selected, onTo
       >
         <Checkmark16Regular className="w-3 h-3" />
       </span>
-    </button>
+      </button>
+    </Tooltip>
   );
 };
 
@@ -718,22 +720,28 @@ export const MoodboardGeneratorModal: React.FC<MoodboardGeneratorModalProps> = (
             />
             附带视觉策展便签与分区标题
           </label>
-          <label
-            className={[
-              'inline-flex items-center gap-1.5',
-              isTypeSafeReady ? 'cursor-pointer' : 'opacity-50 cursor-not-allowed',
-            ].join(' ')}
-            title={isTypeSafeReady ? '入选主图会自动按灵感词定位局部细节' : '需在设置中开启视觉定位增强'}
+          <Tooltip
+            content={
+              isTypeSafeReady ? '入选主图会自动按灵感词定位局部细节' : '需在设置中开启视觉定位增强'
+            }
+            side="top"
           >
-            <input
-              type="checkbox"
-              disabled={!isTypeSafeReady}
-              checked={autoFocusDetailCrop && isTypeSafeReady}
-              onChange={(e) => setAutoFocusDetailCrop(e.target.checked)}
-              className="accent-[var(--accent)]"
-            />
-            细节特写模式
-          </label>
+            <label
+              className={[
+                'inline-flex items-center gap-1.5',
+                isTypeSafeReady ? 'cursor-pointer' : 'opacity-50 cursor-not-allowed',
+              ].join(' ')}
+            >
+              <input
+                type="checkbox"
+                disabled={!isTypeSafeReady}
+                checked={autoFocusDetailCrop && isTypeSafeReady}
+                onChange={(e) => setAutoFocusDetailCrop(e.target.checked)}
+                className="accent-[var(--accent)]"
+              />
+              细节特写模式
+            </label>
+          </Tooltip>
         </div>
 
         {localError && (

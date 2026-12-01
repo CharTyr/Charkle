@@ -1337,19 +1337,22 @@ export const GeneralSettingsPane: React.FC = () => {
 
         <SettingsRow
           title="画廊默认排布"
-          subtitle="打开全部素材或文件夹时默认采用的浏览视图（Ctrl+1 / 2 / 3 / 4）"
+          subtitle="打开全部素材或文件夹时默认采用的浏览视图（Ctrl+1 / 2 / 3 / 4 / 5）"
         >
-          <SegmentedControl<GalleryLayoutMode>
-            value={layoutMode}
-            onChange={setLayoutMode}
-            ariaLabel="默认画廊布局"
-            options={[
-              { value: 'verticalMasonry', label: '纵向瀑布流' },
-              { value: 'horizontalJustified', label: '横向等高行' },
-              { value: 'galleryFilmstrip', label: '画廊视图' },
-              { value: 'ringGallery', label: '环形画廊' },
-            ]}
-          />
+          <div className="w-[188px]">
+            <CustomSelect<GalleryLayoutMode>
+              value={layoutMode}
+              onChange={setLayoutMode}
+              ariaLabel="默认画廊布局"
+              options={[
+                { value: 'verticalMasonry', label: '纵向瀑布流 (Ctrl+1)' },
+                { value: 'horizontalJustified', label: '横向等高行 (Ctrl+2)' },
+                { value: 'galleryFilmstrip', label: '画廊视图 (Ctrl+3)' },
+                { value: 'ringGallery', label: '环形画廊 (Ctrl+4)' },
+                { value: 'compactList', label: '紧凑索引 (Ctrl+5)' },
+              ]}
+            />
+          </div>
         </SettingsRow>
 
         <SettingsCardDivider />

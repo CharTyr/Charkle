@@ -23,7 +23,9 @@ import {
   FOLDER_PRESET_COLORS,
   MenuItem,
   MenuSeparator,
+  MenuSub,
   ModalShell,
+  Tooltip,
   WIN_SPRING_SNAPPY,
   m,
 } from '../../design-system';
@@ -367,15 +369,17 @@ const FolderRow: React.FC<FolderRowProps> = ({
         {!renaming && (
           <>
             {isPinnedOffline && (
-              <span
-                title="文件夹素材始终保留在本地"
-                className={[
-                  'text-[var(--text-tertiary)] shrink-0',
-                  menuOpen || customOpen ? 'hidden' : 'group-hover:hidden',
-                ].join(' ')}
-              >
-                <ArrowDownload16Regular className="w-3 h-3" />
-              </span>
+              <Tooltip content="文件夹素材始终保留在本地" side="right">
+                <span
+                  aria-label="文件夹素材始终保留在本地"
+                  className={[
+                    'text-[var(--text-tertiary)] shrink-0',
+                    menuOpen || customOpen ? 'hidden' : 'group-hover:hidden',
+                  ].join(' ')}
+                >
+                  <ArrowDownload16Regular className="w-3 h-3" />
+                </span>
+              </Tooltip>
             )}
             {liveCount > 0 && (
               <span
@@ -393,18 +397,19 @@ const FolderRow: React.FC<FolderRowProps> = ({
                 menuOpen || customOpen ? 'flex' : 'hidden group-hover:flex',
               ].join(' ')}
             >
-              <button
-                type="button"
-                title={`在「${folder.name}」内新建子文件夹`}
-                aria-label={`在 ${folder.name} 内新建子文件夹`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  startCreateChild();
-                }}
-                className="h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-secondary)] hover:bg-[var(--win-subtle-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                <Add16Regular className="w-3.5 h-3.5" />
-              </button>
+              <Tooltip content={`在「${folder.name}」内新建子文件夹`} side="top">
+                <button
+                  type="button"
+                  aria-label={`在 ${folder.name} 内新建子文件夹`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    startCreateChild();
+                  }}
+                  className="h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-secondary)] hover:bg-[var(--win-subtle-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <Add16Regular className="w-3.5 h-3.5" />
+                </button>
+              </Tooltip>
               <button
                 ref={moreBtnRef}
                 type="button"
@@ -482,28 +487,6 @@ const FolderRow: React.FC<FolderRowProps> = ({
             >
               重命名…
             </MenuItem>
-            <MenuItem
-              icon={<FolderOpen16Regular className="w-4 h-4" />}
-              onSelect={() => {
-                setMenuOpen(false);
-                void runMaterialPackageImport('files', folder.id);
-              }}
-            >
-              导入外部素材包至此…
-            </MenuItem>
-            <MenuItem
-              icon={<DocumentCopy16Regular className="w-4 h-4" />}
-              onSelect={() => {
-                setMenuOpen(false);
-                openDeduplication({
-                  type: 'folder',
-                  folderID: folder.id,
-                  includeSubfolders: true,
-                });
-              }}
-            >
-              在此文件夹中智能去重…
-            </MenuItem>
           </>
         )}
 
@@ -521,93 +504,131 @@ const FolderRow: React.FC<FolderRowProps> = ({
 
         <MenuSeparator />
 
-        <MenuItem
-          icon={<ArrowDownload16Regular className="w-4 h-4" />}
-          onSelect={() => {
-            setMenuOpen(false);
-            void setFoldersPinnedOffline(targetFolderIds, true, destination).then((count) =>
-              pushToast({
-                message:
-                  count > 0
-                    ? `已将 ${count} 项素材设为始终保留在本地`
-                    : '该文件夹暂无素材',
-                tone: 'info',
-              }),
-            );
-          }}
-        >
-          始终保留在本地{batchSuffix}
-        </MenuItem>
-
-        <MenuItem
-          icon={<CloudOff16Regular className="w-4 h-4" />}
-          onSelect={() => {
-            setMenuOpen(false);
-            void setFoldersPinnedOffline(targetFolderIds, false, destination).then((count) =>
-              pushToast({
-                message:
-                  count > 0
-                    ? `已清理 ${count} 项素材的离线缓存锁定`
-                    : '该文件夹暂无离线锁定素材',
-                tone: 'info',
-              }),
-            );
-          }}
-        >
-          清理离线缓存{batchSuffix}
-        </MenuItem>
-
-        <MenuSeparator />
-
-        {/* Quick Color Dot Strip */}
-        <div className="px-2.5 py-1.5 flex flex-col gap-1.5">
-          <span className="text-[11px] font-medium text-[var(--text-tertiary)]">
-            更改文件夹颜色{batchSuffix}
-          </span>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              title="恢复默认颜色"
-              aria-label="恢复默认颜色"
-              onClick={() => {
-                setMenuOpen(false);
-                void onUpdateAppearanceBatch(targetFolderIds, null, undefined);
-              }}
-              className="charkle-pressable w-[18px] h-[18px] rounded-full bg-[var(--bg-subtle)] border border-[var(--win-stroke-control)] inline-flex items-center justify-center text-[var(--text-secondary)] cursor-pointer"
-            >
-              <Prohibited12Regular className="w-2.5 h-2.5" />
-            </button>
-            {FOLDER_PRESET_COLORS.map((preset) => (
-              <button
-                key={preset.hex}
-                type="button"
-                title={preset.name}
-                aria-label={preset.name}
-                onClick={() => {
-                  setMenuOpen(false);
-                  void onUpdateAppearanceBatch(targetFolderIds, preset.hex, undefined);
-                }}
-                style={{ backgroundColor: preset.hex }}
-                className={[
-                  'charkle-pressable w-[18px] h-[18px] rounded-full border border-black/10 cursor-pointer',
-                  folder.colorHex?.toUpperCase() === preset.hex.toUpperCase()
-                    ? 'ring-2 ring-offset-1 ring-[var(--accent)]'
-                    : '',
-                ].join(' ')}
-              />
-            ))}
-          </div>
-        </div>
-
-        <MenuItem
+        <MenuSub
           icon={<Color16Regular className="w-4 h-4" />}
-          onSelect={() => {
-            setMenuOpen(false);
-            setCustomOpen(true);
-          }}
+          label={`外观与颜色${batchSuffix}`}
+          popupClassName="min-w-[208px]"
         >
-          自定义文件夹…
-        </MenuItem>
+          <div className="px-2.5 py-1.5 flex flex-col gap-1.5">
+            <span className="text-[11px] font-medium text-[var(--text-tertiary)]">
+              快速切换颜色
+            </span>
+            <div className="flex items-center gap-1.5">
+              <Tooltip content="恢复默认颜色" side="top">
+                <button
+                  type="button"
+                  aria-label="恢复默认颜色"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void onUpdateAppearanceBatch(targetFolderIds, null, undefined);
+                  }}
+                  className="charkle-pressable w-[18px] h-[18px] rounded-full bg-[var(--bg-subtle)] border border-[var(--win-stroke-control)] inline-flex items-center justify-center text-[var(--text-secondary)] cursor-pointer"
+                >
+                  <Prohibited12Regular className="w-2.5 h-2.5" />
+                </button>
+              </Tooltip>
+              {FOLDER_PRESET_COLORS.map((preset) => (
+                <Tooltip key={preset.hex} content={preset.name} side="top">
+                  <button
+                    type="button"
+                    aria-label={preset.name}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void onUpdateAppearanceBatch(targetFolderIds, preset.hex, undefined);
+                    }}
+                    style={{ backgroundColor: preset.hex }}
+                    className={[
+                      'charkle-pressable w-[18px] h-[18px] rounded-full border border-black/10 cursor-pointer',
+                      folder.colorHex?.toUpperCase() === preset.hex.toUpperCase()
+                        ? 'ring-2 ring-offset-1 ring-[var(--accent)]'
+                        : '',
+                    ].join(' ')}
+                  />
+                </Tooltip>
+              ))}
+            </div>
+          </div>
+          <MenuSeparator />
+          <MenuItem
+            icon={<Color16Regular className="w-4 h-4" />}
+            onSelect={() => {
+              setMenuOpen(false);
+              setCustomOpen(true);
+            }}
+          >
+            自定义文件夹图标与颜色…
+          </MenuItem>
+        </MenuSub>
+
+        <MenuSub
+          icon={<MoreHorizontal16Regular className="w-4 h-4" />}
+          label="离线与工具"
+          popupClassName="min-w-[216px]"
+        >
+          <MenuItem
+            icon={<ArrowDownload16Regular className="w-4 h-4" />}
+            onSelect={() => {
+              setMenuOpen(false);
+              void setFoldersPinnedOffline(targetFolderIds, true, destination).then((count) =>
+                pushToast({
+                  message:
+                    count > 0
+                      ? `已将 ${count} 项素材设为始终保留在本地`
+                      : '该文件夹暂无素材',
+                  tone: 'info',
+                }),
+              );
+            }}
+          >
+            始终保留在本地{batchSuffix}
+          </MenuItem>
+
+          <MenuItem
+            icon={<CloudOff16Regular className="w-4 h-4" />}
+            onSelect={() => {
+              setMenuOpen(false);
+              void setFoldersPinnedOffline(targetFolderIds, false, destination).then((count) =>
+                pushToast({
+                  message:
+                    count > 0
+                      ? `已清理 ${count} 项素材的离线缓存锁定`
+                      : '该文件夹暂无离线锁定素材',
+                  tone: 'info',
+                }),
+              );
+            }}
+          >
+            清理离线缓存{batchSuffix}
+          </MenuItem>
+
+          {!isBatch && (
+            <>
+              <MenuSeparator />
+              <MenuItem
+                icon={<FolderOpen16Regular className="w-4 h-4" />}
+                onSelect={() => {
+                  setMenuOpen(false);
+                  void runMaterialPackageImport('files', folder.id);
+                }}
+              >
+                导入外部素材包至此…
+              </MenuItem>
+              <MenuItem
+                icon={<DocumentCopy16Regular className="w-4 h-4" />}
+                onSelect={() => {
+                  setMenuOpen(false);
+                  openDeduplication({
+                    type: 'folder',
+                    folderID: folder.id,
+                    includeSubfolders: true,
+                  });
+                }}
+              >
+                在此文件夹中智能去重…
+              </MenuItem>
+            </>
+          )}
+        </MenuSub>
 
         <MenuSeparator />
 
@@ -719,12 +740,26 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
   onDropAssets: _onDropAssets,
 }) => {
   const pushToast = useCoordinatorStore((s) => s.pushToast);
+  const sidebarExpandedFolderIds = useCoordinatorStore((s) => s.sidebarExpandedFolderIds);
+  const hasSeededSidebarExpandedFolders = useCoordinatorStore(
+    (s) => s.hasSeededSidebarExpandedFolders,
+  );
+  const toggleSidebarExpandedFolder = useCoordinatorStore(
+    (s) => s.toggleSidebarExpandedFolder,
+  );
+  const ensureSidebarExpandedFolders = useCoordinatorStore(
+    (s) => s.ensureSidebarExpandedFolders,
+  );
+  const seedSidebarExpandedFolders = useCoordinatorStore(
+    (s) => s.seedSidebarExpandedFolders,
+  );
   const allAssets = useLibraryStore((s) => s.allAssets);
 
   const tree = useMemo(() => buildFolderTree(folders), [folders]);
 
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(
-    () => new Set(folders.filter((f) => !f.parentID).map((f) => f.id)),
+  const expandedIds = useMemo(
+    () => new Set(sidebarExpandedFolderIds),
+    [sidebarExpandedFolderIds],
   );
   // Only include visible (not hidden beneath a collapsed ancestor) rows for Shift+click range selection
   const flatVisibleIds = useMemo(() => {
@@ -743,19 +778,15 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
   const [selectedFolderIds, setSelectedFolderIds] = useState<Set<string>>(new Set());
   const [lastClickedId, setLastClickedId] = useState<string | null>(null);
   const [pendingDeleteWithContents, setPendingDeleteWithContents] = useState<FolderRecord[]>([]);
-  const seededRef = useRef(false);
 
-  // Seed initial expansion once folders arrive
+  // Seed initial expansion once folders arrive (shared with collapsed-rail folder peek)
   useEffect(() => {
-    if (seededRef.current || folders.length === 0) return;
-    seededRef.current = true;
-    const parents = new Set(
-      folders.map((f) => f.parentID).filter((id): id is string => Boolean(id)),
-    );
-    if (parents.size > 0) {
-      setExpandedIds((prev) => new Set([...prev, ...parents]));
-    }
-  }, [folders]);
+    if (hasSeededSidebarExpandedFolders || folders.length === 0) return;
+    const parents = folders
+      .map((f) => f.parentID)
+      .filter((id): id is string => Boolean(id));
+    seedSidebarExpandedFolders(parents);
+  }, [folders, hasSeededSidebarExpandedFolders, seedSidebarExpandedFolders]);
 
   // Auto-expand ancestors whenever activeFolderId jumps to a nested folder
   useEffect(() => {
@@ -769,21 +800,12 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
       cursor = folders.find((f) => f.id === cursor!.parentID);
     }
     if (ancestors.length > 0) {
-      setExpandedIds((prev) => {
-        const next = new Set(prev);
-        for (const id of ancestors) next.add(id);
-        return next;
-      });
+      ensureSidebarExpandedFolders(ancestors);
     }
-  }, [activeFolderId, folders]);
+  }, [activeFolderId, folders, ensureSidebarExpandedFolders]);
 
   const ensureExpanded = (id: string) => {
-    setExpandedIds((prev) => {
-      if (prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.add(id);
-      return next;
-    });
+    ensureSidebarExpandedFolders([id]);
   };
 
   const handleRowClick = (folder: FolderRecord, e: React.MouseEvent) => {
@@ -854,12 +876,7 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
   }, []);
 
   const toggleExpand = (id: string) => {
-    setExpandedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+    toggleSidebarExpandedFolder(id);
   };
 
   const handleMoveToRoot = async (ids: string[]) => {
