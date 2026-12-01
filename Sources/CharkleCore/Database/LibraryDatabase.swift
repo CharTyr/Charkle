@@ -1000,6 +1000,18 @@ public final actor LibraryDatabase {
         }
     }
 
+    func pendingContentAssetIDs(afterSeq: Int64 = 0, matching assetID: UUID? = nil) throws -> Set<UUID> {
+        let rows = try connection.query("""
+            SELECT DISTINCT json_extract(CAST(payload AS TEXT), '$.change.asset._0.id')
+            FROM sync_ops
+            WHERE seq > ?1
+              AND (?2 IS NULL OR json_extract(CAST(payload AS TEXT), '$.change.asset._0.id') = ?2)
+              AND COALESCE(json_extract(CAST(payload AS TEXT), '$.projectLocation'), 1) != 0
+              AND json_type(CAST(payload AS TEXT), '$.change.asset._0.fields.contentHash') IS NOT NULL
+            """, [.integer(afterSeq), assetID.map { .text($0.uuidString) } ?? .null]) { $0.text(0) }
+        return Set(rows.compactMap(UUID.init(uuidString:)))
+    }
+
     func acknowledgeOps(through seq: Int64) throws {
         try connection.execute("DELETE FROM sync_ops WHERE seq<=?", [.integer(seq)])
     }

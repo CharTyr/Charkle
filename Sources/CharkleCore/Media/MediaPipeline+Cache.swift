@@ -49,6 +49,17 @@ extension MediaPipeline {
         let pinnedIDs: Set<UUID>
     }
 
+    private static func contentProtectedFromEviction(
+        in store: isolated LibraryDatabase, config: DriveSyncConfig?, bound: Set<UUID>
+    ) throws -> Set<UUID> {
+        let pending = try store.pendingContentAssetIDs()
+        let hasSyncDestination = config?.enabledBackends.contains {
+            $0.mode != .localOnly || !$0.localLibraryPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        } ?? false
+        // Local-only bookmark videos without a remote binding can still revert to their online stub.
+        return hasSyncDestination ? pending : pending.intersection(bound)
+    }
+
     func cache(
         in database: LibraryDatabase,
         evict: Bool,
@@ -78,12 +89,13 @@ extension MediaPipeline {
             let cloudEvictionAllowed = canEvictCloudOriginals && hasCloudBackend
             var toRemove: [EvictionCandidate] = []
             if evict && totalSize > budget {
-                let recoverable: Set<UUID> = cloudEvictionAllowed
-                    ? Set(try store.assetDriveBindings().map { $0.1 })
-                    : []
+                let bound = Set(try store.assetDriveBindings().map { $0.1 })
+                let pendingContent = try Self.contentProtectedFromEviction(in: store, config: syncCfg, bound: bound)
+                let recoverable = cloudEvictionAllowed ? bound : []
                 let access = try store.originalAccessTimes()
                 let candidates = files.filter { entry in
-                    guard !pinned.contains(entry.id), !keeping.contains(entry.id) else { return false }
+                    guard !pinned.contains(entry.id), !keeping.contains(entry.id),
+                          !pendingContent.contains(entry.id) else { return false }
                     return recoverable.contains(entry.id) || bookmarkVideoIDs.contains(entry.id)
                 }
                 .sorted { (access[$0.id] ?? .distantPast, $0.id.uuidString) < (access[$1.id] ?? .distantPast, $1.id.uuidString) }
@@ -115,53 +127,41 @@ extension MediaPipeline {
         var remainingBookmarkVideoIDs = plan.bookmarkVideoIDs
 
         if !plan.candidatesToRemove.isEmpty {
-            var removedCloudIDs: [UUID] = []
-            for entry in plan.candidatesToRemove {
-                if entry.isBookmarkVideo {
-                    let reverted = try? await database.transaction { store -> Bool in
-                        guard let asset = try store.asset(id: entry.id), !asset.isTrashed,
-                              asset.hasAttachedVideoFile, try !store.isProtectedAsset(entry.id),
-                              let current = cachedOriginal(for: asset),
-                              current.resolvingSymlinksInPath().path == entry.url.resolvingSymlinksInPath().path else {
-                            return false
-                        }
-                        return try playbackLeases.evictIfUnleased(entry.id) {
+            let revertedBookmarks = try await database.transaction { store -> Set<UUID> in
+                // Keep the pending-content check and removal in the same transaction as writeback.
+                let pendingContent = try Self.contentProtectedFromEviction(
+                    in: store, config: store.state("driveConfig"), bound: Set(store.assetDriveBindings().map { $0.1 })
+                )
+                var reverted = Set<UUID>()
+                var uncached: [UUID] = []
+                for entry in plan.candidatesToRemove {
+                    guard !pendingContent.contains(entry.id), var asset = try store.asset(id: entry.id),
+                          try !store.isProtectedAsset(entry.id),
+                          let current = cachedOriginal(for: asset),
+                          current.resolvingSymlinksInPath().path == entry.url.resolvingSymlinksInPath().path else { continue }
+                    if entry.isBookmarkVideo {
+                        guard !asset.isTrashed, asset.hasAttachedVideoFile else { continue }
+                        let didRevert = try? playbackLeases.evictIfUnleased(entry.id) {
                             _ = try revertBookmarkVideoOriginalToStub(for: asset) { _ = try store.saveAssetLocally($0) }
                             return true
                         }
-                    }
-                    if reverted == true { remainingBookmarkVideoIDs.remove(entry.id) }
-                    continue
-                }
-                do {
-                    // A lease can begin while the database builds the eviction plan.
-                    let removed = try playbackLeases.evictIfUnleased(entry.id) {
-                        try removeOriginalEntry(at: entry.url)
-                        return true
-                    }
-                    if removed { removedCloudIDs.append(entry.id) }
-                } catch let error as CocoaError where error.code == .fileNoSuchFile {
-                    removedCloudIDs.append(entry.id)
-                } catch {
-                    continue
-                }
-            }
-
-            let finalizedCloudIDs = removedCloudIDs
-            if !finalizedCloudIDs.isEmpty {
-                try await database.transaction { store in
-                    var uncachedIDs: [UUID] = []
-                    for id in Set(finalizedCloudIDs) {
-                        if var asset = try store.asset(id: id) {
-                            guard cachedOriginal(for: asset) == nil else { continue }
-                            asset.isLocalOriginalCached = false
-                            try store.put(asset)
+                        if didRevert == true { reverted.insert(entry.id) }
+                    } else {
+                        guard asset.driveFileID != nil else { continue }
+                        let removed = try? playbackLeases.evictIfUnleased(entry.id) {
+                            try removeOriginalEntry(at: entry.url)
+                            return true
                         }
-                        uncachedIDs.append(id)
+                        guard removed == true || cachedOriginal(for: asset) == nil else { continue }
+                        asset.isLocalOriginalCached = false
+                        try store.put(asset)
+                        uncached.append(entry.id)
                     }
-                    try store.removeOriginalCacheEntries(uncachedIDs)
                 }
+                try store.removeOriginalCacheEntries(uncached)
+                return reverted
             }
+            remainingBookmarkVideoIDs.subtract(revertedBookmarks)
         }
 
         let liveFiles = plan.candidatesToRemove.isEmpty ? files : try await originalEntries(in: database)

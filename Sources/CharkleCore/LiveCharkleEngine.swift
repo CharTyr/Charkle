@@ -36,6 +36,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     var attemptedOfficeThumbnailUpgradeIDs: Set<UUID> = []
     private var didHealSplitVersionStacks = false
     private var healSplitVersionStacksTask: Task<[AssetRecord], Error>?
+    private var resolveContentConflictsTask: Task<[SyncContentConflict], Never>?
     private var cachedWebDAVPassword: String?
     private var hasLoadedWebDAVPassword = false
 
@@ -702,6 +703,81 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             merged.attachments = existing.attachments
         }
         return merged
+    }
+
+    func resolvePendingContentConflicts() async -> [SyncContentConflict] {
+        if let resolveContentConflictsTask { return await resolveContentConflictsTask.value }
+        let task = Task { await self.drainPendingContentConflicts() }
+        resolveContentConflictsTask = task
+        defer { resolveContentConflictsTask = nil }
+        return await task.value
+    }
+
+    private func drainPendingContentConflicts() async -> [SyncContentConflict] {
+        let key = SyncContentConflict.pendingStateKey
+        let pending: [SyncContentConflict]
+        do {
+            pending = try await database.state(key) ?? []
+        } catch {
+            engineLogger.error("Unable to read pending sync conflicts: \(error.localizedDescription, privacy: .private)")
+            return []
+        }
+        guard !pending.isEmpty else { return [] }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        var resolved: [SyncContentConflict] = []
+        for conflict in pending {
+            do {
+                let existing = try await database.asset(id: conflict.existingID)
+                let copy = try await database.asset(id: conflict.conflictID)
+                if let existing, let copy {
+                    // Joining again after a partial drain would renumber a version already in the stack.
+                    if existing.versionGroupID == nil || existing.versionGroupID != copy.versionGroupID {
+                        let joined = try await manageVersionStack(.join(
+                            assetID: copy.id, targetAssetOrGroupID: existing.versionGroupID ?? existing.id,
+                            adoptTargetFolder: false
+                        ))
+                        guard joined.contains(where: { $0.id == copy.id }),
+                              joined.contains(where: { $0.id == existing.id }) else { continue }
+                    }
+                    let remoteIsNewer = conflict.remoteModifiedAt.map { $0 > conflict.localModifiedAt } ?? false
+                    let primary = remoteIsNewer ? copy.id : existing.id
+                    let other = remoteIsNewer ? existing.id : copy.id
+                    let stack = try await manageVersionStack(.init(action: .setPrimary, assetIDs: [primary]))
+                    guard stack.contains(where: { $0.id == other }) else { continue }
+
+                    let note: String
+                    if remoteIsNewer {
+                        note = "同步冲突 · 本机于 \(formatter.string(from: conflict.localModifiedAt)) 保存"
+                    } else if let remoteModifiedAt = conflict.remoteModifiedAt {
+                        note = "同步冲突 · 另一台设备于 \(formatter.string(from: remoteModifiedAt)) 保存"
+                    } else {
+                        note = "同步冲突 · 另一台设备保存（时间未知）"
+                    }
+                    let updated = try await manageVersionStack(.init(action: .updateMeta, assetIDs: [other], changeNote: note))
+                    guard updated.contains(where: { $0.id == other }) else { continue }
+                }
+                try await database.transaction { store in
+                    let remaining: [SyncContentConflict] = try store.state(key) ?? []
+                    let filtered = remaining.filter { $0.conflictID != conflict.conflictID }
+                    try store.setState(key, filtered.isEmpty ? nil : filtered)
+                }
+                if existing != nil, copy != nil { resolved.append(conflict) }
+            } catch {
+                engineLogger.error("Unable to resolve a pending sync conflict: \(error.localizedDescription, privacy: .private)")
+            }
+        }
+        if !resolved.isEmpty {
+            NotificationCenter.default.post(name: CharkleCoreNotifications.libraryDidEnrichInBackground, object: nil)
+            NotificationCenter.default.post(
+                name: CharkleSyncNotifications.didResolveContentConflicts, object: nil,
+                userInfo: [CharkleSyncNotifications.resolvedContentConflictCountKey: resolved.count]
+            )
+        }
+        return resolved
     }
 
     public func migrateOriginalsToReadableLayoutIfNeeded() async -> Int {
@@ -5481,7 +5557,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         var previousPending = Int.max
         for _ in 0..<maxDrainPasses {
             try Task.checkCancellation()
-            _ = try await driveSync.sync(using: targetTransport, config: targetConfig, allowLocalFolderSync: true)
+            _ = try await syncAndResolveContentConflicts(using: targetTransport, config: targetConfig, allowLocalFolderSync: true)
             let remaining = try await database.pendingOpCount()
             if remaining == 0 || remaining >= previousPending {
                 break
@@ -5696,6 +5772,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             var statuses = await self.mergedBackendStatuses(for: config)
             var aggregated = SyncReport()
             var discoveredIDSet = Set<UUID>()
+            var reportedConflictIDs = Set<UUID>()
             var firstError: Error?
             var failedBackendNames: [String] = []
             var anyPassSucceeded = false
@@ -5758,6 +5835,9 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                         }
                         aggregated.updatedBoards += report.updatedBoards
                         aggregated.reconciledRenames += report.reconciledRenames
+                        for conflict in report.contentConflicts where reportedConflictIDs.insert(conflict.conflictID).inserted {
+                            aggregated.contentConflicts.append(conflict)
+                        }
 
                         let latestStatus = await driveSync.status()
                         if let sIdx = statuses.firstIndex(where: { $0.backendID == profile.id }) {
@@ -6008,7 +6088,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             baseConfig: baseConfig,
             allowLocalFolder: true
         )
-        let report = try await driveSync.sync(
+        let report = try await syncAndResolveContentConflicts(
             using: backendTransport,
             config: singleConfig,
             allowLocalFolderSync: profile.mode == .localOnly,
@@ -6027,6 +6107,28 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             try? await database.setState("googleDirectAccount", account)
         }
         return report
+    }
+
+    private func syncAndResolveContentConflicts(
+        using transport: any DriveTransport,
+        config: DriveSyncConfig,
+        allowLocalFolderSync: Bool,
+        quietErrors: Bool = false,
+        options: SyncExecutionOptions = .init()
+    ) async throws -> SyncReport {
+        do {
+            var report = try await driveSync.sync(
+                using: transport, config: config, allowLocalFolderSync: allowLocalFolderSync,
+                quietErrors: quietErrors, options: options
+            )
+            let resolved = await resolvePendingContentConflicts()
+            let reported = Set(report.contentConflicts.map(\.conflictID))
+            report.contentConflicts += resolved.filter { !reported.contains($0.conflictID) }
+            return report
+        } catch {
+            _ = await resolvePendingContentConflicts()
+            throw error
+        }
     }
 
     private func transport(
@@ -6317,6 +6419,7 @@ public extension LiveCharkleEngine {
         Task { [weak engine] in
             guard let engine else { return }
             await engine.healSplitVersionStacksIfNeeded()
+            _ = await engine.resolvePendingContentConflicts()
             if startAutoSync {
                 await engine.refreshAutoSync(config: engine.syncConfig())
             }

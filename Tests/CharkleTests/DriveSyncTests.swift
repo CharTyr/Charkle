@@ -431,6 +431,251 @@ struct DriveSyncTests {
         #expect(trashedB.first?.isTrashed == true)
     }
 
+    @Test("Pending document bytes survive pull and eviction, then replace the same remote file")
+    func pendingContentReplacesOriginal() async throws {
+        let pair = try await Pair.make()
+        defer { pair.cleanup() }
+        let asset = try await syncedDocument(on: pair.a)
+        let driveID = try #require(asset.driveFileID)
+        let original = try await pair.a.originalURL(for: asset.id)
+        #expect(original.deletingLastPathComponent().lastPathComponent == asset.id.uuidString)
+        let edit = Data("local content after editing".utf8)
+        let pending = try await writeContent(edit, at: original, assetID: asset.id, on: pair.a)
+
+        let inbox = try await pair.folders().inbox
+        // Changed location metadata forces reconcile to inspect the file even though its bytes are unchanged.
+        _ = try await pair.transport.moveFile(fileID: driveID, fromParentID: inbox.id, toParentID: inbox.id, newName: "Remote rename.md")
+        await pair.a.setCacheBudgetBytes(0)
+        #expect(try Data(contentsOf: original) == edit)
+        let report = try await pair.a.syncNow()
+        #expect(report.contentConflicts.isEmpty)
+        #expect(try await pair.transport.downloadData(fileID: driveID) == edit)
+        #expect(try await pair.transport.listFiles(inFolderID: inbox.id).map(\.id) == [driveID])
+        let saved = try #require(try await pair.a.database.asset(id: asset.id))
+        #expect(try await pair.a.database.pendingContentAssetIDs().isEmpty)
+        #expect(saved.driveFileID == driveID)
+        #expect(saved.fileName == asset.fileName)
+        #expect(saved.contentHash == pending.contentHash)
+        #expect(!FileManager.default.fileExists(atPath: original.path))
+    }
+
+    @Test("Secondary mirror replaces an edited document in place")
+    func secondaryContentReplacement() async throws {
+        let directory = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let engine = try BackendFixture.makeEngine(directory.appending(path: "Library"))
+        let primaryRoot = directory.appending(path: "Primary")
+        let secondaryRoot = directory.appending(path: "Secondary")
+        let primary = SyncBackendProfile(
+            id: SyncBackendProfile.legacyPrimaryID, name: "Primary", mode: .localOnly,
+            isPrimary: true, localLibraryPath: primaryRoot.path
+        )
+        let mirror = SyncBackendProfile(name: "Mirror", mode: .localOnly, localLibraryPath: secondaryRoot.path)
+        var config = BackendFixture.syncConfig()
+        config.backends = [primary, mirror]
+        try await engine.saveSyncConfig(config)
+        let asset = try await syncedDocument(on: engine)
+        let mirrorInbox = secondaryRoot.appending(path: "Inbox")
+        let mirrorFile = mirrorInbox.appending(path: asset.fileName)
+        let original = try await engine.originalURL(for: asset.id)
+        #expect(try Data(contentsOf: mirrorFile) == Data(contentsOf: original))
+        let edit = Data("new document contents in both backends".utf8)
+        _ = try await writeContent(edit, at: original, assetID: asset.id, on: engine)
+
+        let report = try await engine.syncNow()
+        #expect(report.failedBackendNames.isEmpty)
+        #expect(try Data(contentsOf: mirrorFile) == edit)
+        #expect(try Data(contentsOf: primaryRoot.appending(path: "Inbox").appending(path: asset.fileName)) == edit)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: mirrorInbox.path) == [asset.fileName])
+    }
+
+    @Test("A newer remote operation preserves both content versions and only the newer save becomes primary", arguments: [false, true])
+    func concurrentContentVersions(localIsNewer: Bool) async throws {
+        let pair = try await Pair.make()
+        defer { pair.cleanup() }
+        let folder = try await pair.a.createFolder(name: "Drafts", parentID: nil)
+        let asset = try await syncedDocument(on: pair.a, folderID: folder.id)
+        let driveID = try #require(asset.driveFileID)
+        _ = try await pair.b.syncNow()
+        let original = try await pair.a.originalURL(for: asset.id)
+        let peerOriginal = try await pair.b.originalURL(for: asset.id)
+        let localBytes = Data("locally edited draft".utf8)
+        let remoteBytes = Data("independently edited draft on the other device".utf8)
+        let pending = try await writeContent(localBytes, at: original, assetID: asset.id, on: pair.a)
+        try await pair.b.database.setState("hlc", pending.updatedHLC + 1_024)
+        _ = try await writeContent(remoteBytes, at: peerOriginal, assetID: asset.id, on: pair.b)
+        _ = try await pair.b.syncNow()
+        let root = try await pair.folders().root
+        let folders = try await pair.transport.listFiles(inFolderID: root.id)
+        let remoteFolder = try #require(folders.first { $0.name == "Drafts" })
+        let remoteFiles = try await pair.transport.listFiles(inFolderID: remoteFolder.id)
+        let remoteFile = try #require(remoteFiles.first { $0.id == driveID })
+        let remoteDate = try #require(remoteFile.modifiedTime)
+        let localDate = remoteDate.addingTimeInterval(localIsNewer ? 120 : -120)
+        try FileManager.default.setAttributes([.modificationDate: localDate], ofItemAtPath: original.path)
+
+        let report = try await pair.a.driveSync.sync(using: pair.transport, config: BackendFixture.syncConfig())
+        let conflict = try #require(report.contentConflicts.first)
+        #expect(report.contentConflicts.count == 1)
+        #expect(conflict.existingID == asset.id)
+        #expect(conflict.conflictID != asset.id)
+        #expect(abs(conflict.localModifiedAt.timeIntervalSince(localDate)) < 1)
+        #expect(conflict.remoteModifiedAt == remoteDate)
+        #expect(try await pair.a.database.state(SyncContentConflict.pendingStateKey, as: [SyncContentConflict].self) == [conflict])
+
+        let copy = try #require(try await pair.a.database.asset(id: conflict.conflictID))
+        #expect(copy.folderID == folder.id)
+        #expect(copy.driveFileID == nil)
+        #expect(copy.title == asset.title)
+        #expect(copy.fileName == asset.fileName)
+        #expect(copy.versionStack == nil)
+        let media = await pair.a.media
+        let copyURL = try #require(media.cachedOriginal(for: copy))
+        #expect(try Data(contentsOf: copyURL) == remoteBytes)
+        #expect(media.thumbnailURL(for: copy.id, tier: .grid520) != nil)
+        #expect(try Data(contentsOf: original) == localBytes)
+        #expect(try await pair.a.database.asset(id: asset.id)?.contentHash == pending.contentHash)
+        #expect(try await pair.transport.downloadData(fileID: driveID) == localBytes)
+        #expect(try await pair.transport.listFiles(inFolderID: remoteFolder.id).count == 1)
+
+        // The drain triggered by syncNow also handles conflicts left by a prior low-level sync.
+        let resolution = try await pair.a.syncNow()
+        #expect(resolution.contentConflicts == [conflict])
+        #expect(try await pair.a.database.state(SyncContentConflict.pendingStateKey, as: [SyncContentConflict].self) == nil)
+        let savedOriginal = try #require(try await pair.a.database.asset(id: asset.id))
+        let savedCopy = try #require(try await pair.a.database.asset(id: copy.id))
+        let group = try #require(savedOriginal.versionGroupID)
+        #expect(savedCopy.versionGroupID == group)
+        #expect(savedOriginal.versionStack?.isPinnedPrimary == localIsNewer)
+        #expect(savedCopy.versionStack?.isPinnedPrimary == !localIsNewer)
+        let primary = localIsNewer ? savedOriginal : savedCopy
+        let older = localIsNewer ? savedCopy : savedOriginal
+        let source = localIsNewer ? "另一台设备" : "本机"
+        let savedAt = localIsNewer ? remoteDate : conflict.localModifiedAt
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        #expect(primary.versionStack?.changeNote == nil)
+        #expect(older.versionStack?.changeNote == "同步冲突 · \(source)于 \(formatter.string(from: savedAt)) 保存")
+        #expect(savedOriginal.driveFileID == driveID)
+        let copyDriveID = try #require(savedCopy.driveFileID)
+        #expect(copyDriveID != driveID)
+        #expect(try await pair.transport.downloadData(fileID: copyDriveID) == remoteBytes)
+        let uploaded = try await pair.transport.listFiles(inFolderID: remoteFolder.id)
+        #expect(uploaded.count == 2)
+        #expect(Set(uploaded.map(\.name)).count == 2)
+
+        _ = try await pair.b.syncNow()
+        let peer = try await pair.b.database.fetchAssets(matching: FilterCriteria(folderID: folder.id))
+        #expect(peer.count == 2)
+        #expect(peer.allSatisfy { $0.versionGroupID == group })
+        #expect(peer.first { $0.id == asset.id }?.contentHash == pending.contentHash)
+    }
+
+    @Test("An unuploaded conflict original survives eviction and its persisted stack is drained at launch")
+    func conflictRecoveryAtLaunch() async throws {
+        let directory = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let transport = InMemoryDriveTransport()
+        let database = try LibraryDatabase(url: directory.appending(path: "Library.sqlite3"))
+        let media = try MediaPipeline(directory: directory)
+        let engine = LiveCharkleEngine(database: database, media: media, transport: transport)
+        let config = BackendFixture.syncConfig()
+        try await engine.saveSyncConfig(config)
+        let asset = try await syncedDocument(on: engine)
+        let driveID = try #require(asset.driveFileID)
+        let root = try await transport.findOrCreateFolder(named: "Charkle", parentID: "root")
+        let inbox = try await transport.findOrCreateFolder(named: "Inbox", parentID: root.id)
+        let original = try await engine.originalURL(for: asset.id)
+        _ = try await writeContent(Data("local edit".utf8), at: original, assetID: asset.id, on: engine)
+        let remoteBytes = Data("cloud edit".utf8)
+        _ = try await transport.uploadData(
+            remoteBytes, name: asset.fileName, mimeType: asset.mimeType, parentID: inbox.id, existingFileID: driveID
+        )
+        let report = try await engine.driveSync.sync(using: transport, config: config)
+        let conflict = try #require(report.contentConflicts.first)
+        let copy = try #require(try await database.asset(id: conflict.conflictID))
+        let copyURL = try #require(media.cachedOriginal(for: copy))
+        // Launch-time document comparison can use both cached files without authenticating.
+        _ = try await engine.updateAssets(AssetBatchPatch(assetIDs: [asset.id], pinnedOffline: true))
+        await engine.setCacheBudgetBytes(0)
+        #expect(copy.driveFileID == nil)
+        #expect(try Data(contentsOf: copyURL) == remoteBytes)
+
+        let restarted = try LiveCharkleEngine.make(appSupportDirectory: directory, startAutoSync: false)
+        for _ in 0..<100 {
+            if try await restarted.database.state(SyncContentConflict.pendingStateKey, as: [SyncContentConflict].self) == nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(try await restarted.database.state(SyncContentConflict.pendingStateKey, as: [SyncContentConflict].self) == nil)
+        let restartedOriginal = try #require(try await restarted.database.asset(id: asset.id))
+        let restartedCopy = try #require(try await restarted.database.asset(id: copy.id))
+        #expect(restartedOriginal.versionGroupID != nil)
+        #expect(restartedCopy.versionGroupID == restartedOriginal.versionGroupID)
+        #expect(try Data(contentsOf: copyURL) == remoteBytes)
+    }
+
+    @Test("A pending content edit whose original disappeared is skipped without failing sync")
+    func missingPendingContent() async throws {
+        let pair = try await Pair.make()
+        defer { pair.cleanup() }
+        let asset = try await syncedDocument(on: pair.a)
+        let driveID = try #require(asset.driveFileID)
+        let original = try await pair.a.originalURL(for: asset.id)
+        let remoteBytes = try await pair.transport.downloadData(fileID: driveID)
+        _ = try await writeContent(Data("local changes".utf8), at: original, assetID: asset.id, on: pair.a)
+        let media = await pair.a.media
+        try media.removeOriginalEntry(at: original)
+
+        // Nothing valid is left to upload: the push must neither fail nor upload a thumbnail or stale bytes.
+        let report = try await pair.a.syncNow()
+        #expect(report.contentConflicts.isEmpty)
+        #expect(try await pair.transport.downloadData(fileID: driveID) == remoteBytes)
+        #expect(media.thumbnailURL(for: asset.id, tier: .grid520) != nil)
+    }
+
+    @Test("A pending content edit whose file changed again waits for the newer content op")
+    func changedAgainPendingContent() async throws {
+        let pair = try await Pair.make()
+        defer { pair.cleanup() }
+        let asset = try await syncedDocument(on: pair.a)
+        let driveID = try #require(asset.driveFileID)
+        let original = try await pair.a.originalURL(for: asset.id)
+        let remoteBytes = try await pair.transport.downloadData(fileID: driveID)
+        _ = try await writeContent(Data("first edit".utf8), at: original, assetID: asset.id, on: pair.a)
+        // A second save lands before its refresh records a content op.
+        let secondEdit = Data("second edit".utf8)
+        try secondEdit.write(to: original)
+
+        _ = try await pair.a.syncNow()
+        #expect(try await pair.transport.downloadData(fileID: driveID) == remoteBytes)
+
+        _ = try await writeContent(secondEdit, at: original, assetID: asset.id, on: pair.a)
+        #expect(try await pair.a.syncNow().contentConflicts.isEmpty)
+        #expect(try await pair.transport.downloadData(fileID: driveID) == secondEdit)
+    }
+
+    private func syncedDocument(on engine: LiveCharkleEngine, folderID: UUID? = nil) async throws -> AssetRecord {
+        let asset = try #require(try await engine.ingest(
+            [.textSnippet(title: "Draft", text: "Before both edits", sourceURL: nil)],
+            targetFolderID: folderID, targetBoardID: nil
+        ).first)
+        _ = try await engine.syncNow()
+        return try #require(try await engine.database.asset(id: asset.id))
+    }
+
+    private func writeContent(_ data: Data, at url: URL, assetID: UUID, on engine: LiveCharkleEngine) async throws -> AssetRecord {
+        try data.write(to: url)
+        let digest = try MediaPipeline.digests(url)
+        return try await engine.database.transaction { store in
+            var asset = try #require(try store.asset(id: assetID))
+            asset.contentHash = digest.sha256
+            asset.fileSizeBytes = digest.bytes
+            return try store.saveAssetLocally(asset, projectLocation: true)
+        }
+    }
+
     private struct Pair {
         let directory: URL
         let a: LiveCharkleEngine

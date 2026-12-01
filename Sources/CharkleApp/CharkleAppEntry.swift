@@ -30,6 +30,8 @@ public final class CharkleRuntime {
     @ObservationIgnored
     private nonisolated(unsafe) var syncCompletedObserver: NSObjectProtocol?
     @ObservationIgnored
+    private nonisolated(unsafe) var syncConflictObserver: NSObjectProtocol?
+    @ObservationIgnored
     private nonisolated(unsafe) var syncProgressiveObserver: NSObjectProtocol?
     @ObservationIgnored
     private nonisolated(unsafe) var progressiveMetadataRefreshTask: Task<Void, Never>?
@@ -111,6 +113,9 @@ public final class CharkleRuntime {
             DistributedNotificationCenter.default().removeObserver(observer)
         }
         if let observer = syncCompletedObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = syncConflictObserver {
             NotificationCenter.default.removeObserver(observer)
         }
         if let observer = syncProgressiveObserver {
@@ -400,6 +405,23 @@ public final class CharkleRuntime {
                 } else if downloaded > 0 || boards > 0 || renames > 0 {
                     self.coordinator.showToast("已同步云端最新变更", icon: "checkmark.icloud.fill")
                 }
+            }
+        }
+
+        syncConflictObserver = NotificationCenter.default.addObserver(
+            forName: CharkleSyncNotifications.didResolveContentConflicts,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.coordinator.isMinimalCaptureMode else { return }
+                await self.library.refreshAll()
+                self.coordinator.showToast(
+                    "发现同步冲突，已把两个版本都保留在「历史版本」里",
+                    icon: "square.stack.3d.up.fill",
+                    tone: .warning,
+                    duration: 4.8
+                )
             }
         }
 
