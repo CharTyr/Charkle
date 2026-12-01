@@ -2950,6 +2950,61 @@ impl LiveCharkleEngine {
         Ok(Some(saved))
     }
 
+    /// Lazily extracts technical video container/codec/bitrate/fps/audio metadata from the cached
+    /// local original for standalone `.video` assets or downloaded video bookmarks when absent.
+    pub fn hydrate_video_metadata(&self, id: Uuid) -> CoreResult<Option<AssetRecord>> {
+        let Some(mut asset) = self.db.asset(id)? else {
+            return Ok(None);
+        };
+        let is_local_video = asset.media_kind == MediaKind::Video
+            || (asset.media_kind == MediaKind::WebBookmark && asset.has_attached_video_file());
+        if !is_local_video {
+            return Ok(None);
+        }
+        let already_detailed = asset
+            .rich_metadata
+            .as_ref()
+            .and_then(|r| r.video_metadata.as_ref())
+            .is_some_and(crate::models::core::VideoTechnicalMetadata::has_detailed_specs);
+        if already_detailed {
+            return Ok(Some(asset));
+        }
+        let Some(orig) = self.media.cached_original(&asset) else {
+            return Ok(None);
+        };
+        let Some(extracted) = crate::media::VideoMetadataExtractor::extract_from_path(&orig) else {
+            return Ok(None);
+        };
+        let mut rich = asset.rich_metadata.clone().unwrap_or_default();
+        match rich.video_metadata.as_mut() {
+            Some(existing) => {
+                let mut merged = extracted.clone();
+                merged.merge_missing(existing);
+                *existing = merged;
+            }
+            None => {
+                rich.video_metadata = Some(extracted.clone());
+            }
+        }
+        if asset.duration_seconds.is_none() {
+            asset.duration_seconds = extracted.duration_seconds;
+        }
+        // Only backfill pixel dimensions for standalone local videos — never overwrite a
+        // WebBookmark's cover card dimensions used by gallery Masonry layout.
+        if asset.media_kind == MediaKind::Video {
+            if let (Some(w), Some(h)) = (extracted.width, extracted.height) {
+                if w > 0 && h > 0 {
+                    asset.pixel_width = w as i32;
+                    asset.pixel_height = h as i32;
+                }
+            }
+        }
+        asset.rich_metadata = Some(rich);
+        let saved = self.db.save_asset_locally(&asset, false)?;
+        self.emit(EngineEvent::AssetEnriched(saved.id));
+        Ok(Some(saved))
+    }
+
     /// Re-resolves rich GitHub repository or Social Post metadata and regenerates its poster card.
     pub async fn refresh_rich_asset(&self, id: Uuid) -> CoreResult<AssetRecord> {
         let Some(mut current) = self.db.asset(id)? else {
@@ -3253,7 +3308,8 @@ impl LiveCharkleEngine {
     }
 
     /// Resolves an inline zero-download streaming playback plan for a bookmarked video post or
-    /// rich webpage asset (Tier 1 native HTTP Range MP4 / HLS -> Tier 2 official embed player).
+    /// rich webpage asset (Tier 1 adaptive DASH / HLS / multi-quality HTTP Range MP4 using
+    /// encrypted DPAPI session cookies for API probing -> Tier 2 official embed player).
     pub async fn resolve_video_playback_plan(
         &self,
         asset_id: Uuid,
@@ -3262,12 +3318,40 @@ impl LiveCharkleEngine {
             return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
         };
 
+        let staging_dir = self.media.staging.as_path();
+
         if let Some(post) = asset
             .rich_metadata
             .as_ref()
             .and_then(|r| r.social_post.as_ref())
         {
-            return Ok(VideoPlatformResolver::resolve_playback_plan(post).await);
+            let detected_platform = crate::media::VideoAuthPlatform::from_social_platform(
+                &post.platform,
+            )
+            .or_else(|| {
+                Url::parse(post.original_url.trim())
+                    .ok()
+                    .as_ref()
+                    .and_then(crate::media::VideoAuthPlatform::detect_from_url)
+            });
+            let (account, cookies) = if let Some(plat) = detected_platform {
+                match self.video_auth_store().load_session(plat).await {
+                    Ok(Some(sess)) => (Some(sess.status), sess.cookies),
+                    _ => (
+                        Some(crate::media::VideoPlatformAccountStatus::signed_out(plat)),
+                        Vec::new(),
+                    ),
+                }
+            } else {
+                (None, Vec::new())
+            };
+            return Ok(VideoPlatformResolver::resolve_playback_plan_with_auth(
+                post,
+                account,
+                &cookies,
+                Some(staging_dir),
+            )
+            .await);
         }
 
         let source_url = asset
@@ -3321,7 +3405,26 @@ impl LiveCharkleEngine {
                     },
                     video_cid: None,
                 };
-                return Ok(VideoPlatformResolver::resolve_playback_plan(&synthetic).await);
+                let detected_platform =
+                    crate::media::VideoAuthPlatform::from_social_platform(&synthetic.platform);
+                let (account, cookies) = if let Some(plat) = detected_platform {
+                    match self.video_auth_store().load_session(plat).await {
+                        Ok(Some(sess)) => (Some(sess.status), sess.cookies),
+                        _ => (
+                            Some(crate::media::VideoPlatformAccountStatus::signed_out(plat)),
+                            Vec::new(),
+                        ),
+                    }
+                } else {
+                    (None, Vec::new())
+                };
+                return Ok(VideoPlatformResolver::resolve_playback_plan_with_auth(
+                    &synthetic,
+                    account,
+                    &cookies,
+                    Some(staging_dir),
+                )
+                .await);
             }
 
             let mut direct_streams = Vec::new();
@@ -3335,17 +3438,26 @@ impl LiveCharkleEngine {
                 );
                 headers.insert("Referer".to_string(), url.to_string());
                 let is_hls = url.as_str().to_ascii_lowercase().contains(".m3u8");
-                direct_streams.push(crate::media::VideoDirectStream {
-                    url: url.to_string(),
-                    http_headers: headers,
+                direct_streams.push(crate::media::VideoDirectStream::simple(
+                    url.to_string(),
+                    headers,
                     is_hls,
-                });
+                ));
+            } else {
+                direct_streams.extend(
+                    VideoPlatformResolver::resolve_third_party_video_site_streams(url).await,
+                );
             }
             let embed_player = VideoPlatformResolver::embed_player(url, None, None);
             return Ok(crate::media::VideoStreamPlaybackPlan {
                 direct_streams,
+                dash_manifest: None,
+                locked_qualities: Vec::new(),
+                platform: None,
+                account: None,
                 embed_player,
                 watch_url: Some(url.to_string()),
+                video_metadata: None,
             });
         }
 
@@ -5803,11 +5915,12 @@ impl LiveCharkleEngine {
         let media_for_io = self.media.clone();
         let mut target_for_install = initial_asset.clone();
         target_for_install.file_name = new_file_name.clone();
-        let (digests, installed_path) = tokio::task::spawn_blocking(move || {
+        let (digests, installed_path, probed_video_meta) = tokio::task::spawn_blocking(move || {
             let digests = MediaPipeline::digests(&src_for_io)?;
             let installed =
                 media_for_io.install_original(&src_for_io, &target_for_install, false)?;
-            Ok::<_, CoreError>((digests, installed))
+            let probed = crate::media::VideoMetadataExtractor::extract_from_path(&installed);
+            Ok::<_, CoreError>((digests, installed, probed))
         })
         .await
         .map_err(|e| CoreError::Media(format!("绑定本地视频任务异常终止：{e}")))??;
@@ -5854,6 +5967,12 @@ impl LiveCharkleEngine {
         }
 
         let mut rich = asset.rich_metadata.clone().unwrap_or_default();
+        if let Some(ref video_meta) = probed_video_meta {
+            if asset.duration_seconds.is_none() {
+                asset.duration_seconds = video_meta.duration_seconds;
+            }
+            rich.video_metadata = Some(video_meta.clone());
+        }
         if let Some(ref mut post) = rich.social_post {
             post.has_video = true;
             post.media_fetch_failed = false;

@@ -16,11 +16,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::douyin::{DouyinURLParser, DOUYIN_REFERER};
+use crate::douyin::{DouyinPostResolver, DouyinURLParser, DOUYIN_REFERER};
 use crate::error::{CoreError, CoreResult};
 use crate::models::core::{
     SocialMediaAttachment, SocialMediaAttachmentKind, SocialPlatform, SocialPostMetadata,
-    WebPageRichMetadata,
+    VideoTechnicalMetadata, WebPageRichMetadata,
 };
 use crate::resolvers::{ResolvedSocialPost, SocialPostResolver};
 use crate::video_auth::{
@@ -43,7 +43,7 @@ const IOS_YOUTUBE_UA: &str = STREAM_IOS_YOUTUBE_UA;
 const ANDROID_YOUTUBE_UA: &str = STREAM_ANDROID_YOUTUBE_UA;
 
 /// Direct streaming media candidate (progressive HTTP Range MP4 or adaptive HLS `.m3u8`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoDirectStream {
     pub url: String,
@@ -51,6 +51,125 @@ pub struct VideoDirectStream {
     pub http_headers: BTreeMap<String, String>,
     #[serde(default)]
     pub is_hls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_info: Option<VideoTechnicalMetadata>,
+}
+
+impl VideoDirectStream {
+    pub fn simple(url: String, http_headers: BTreeMap<String, String>, is_hls: bool) -> Self {
+        Self {
+            url,
+            http_headers,
+            is_hls,
+            id: None,
+            label: None,
+            height: None,
+            width: None,
+            fps: None,
+            codec: None,
+            bitrate: None,
+            badge: None,
+            stream_info: None,
+        }
+    }
+}
+
+/// Single MPEG-DASH video representation (`SegmentBase` fMP4/WebM) for zero-download MSE playback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoDashVideoTrack {
+    pub id: String,
+    pub label: String,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
+    pub bandwidth: u64,
+    pub mime_type: String,
+    pub codecs: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec_label: Option<String>,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_urls: Vec<String>,
+    pub init_range: String,
+    pub index_range: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_rate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sar: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bilibili_qn: Option<u32>,
+}
+
+/// Single MPEG-DASH audio representation paired with `VideoDashVideoTrack`s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoDashAudioTrack {
+    pub id: String,
+    pub bandwidth: u64,
+    pub mime_type: String,
+    pub codecs: String,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_urls: Vec<String>,
+    pub init_range: String,
+    pub index_range: String,
+}
+
+/// Structured MPEG-DASH descriptor synthesized into an in-memory static `<MPD>` XML on the client
+/// after filtering codecs against live `MediaSource.isTypeSupported(...)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoDashManifest {
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub min_buffer_time_ms: u64,
+    #[serde(default)]
+    pub http_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub video_tracks: Vec<VideoDashVideoTrack>,
+    #[serde(default)]
+    pub audio_tracks: Vec<VideoDashAudioTrack>,
+}
+
+/// Higher quality tier advertised by the platform that requires sign-in or VIP (`大会员`), surfaced
+/// inside the player's quality picker so users can unlock it in place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoLockedQualityOption {
+    pub id: String,
+    pub label: String,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub requires_login: bool,
+    #[serde(default)]
+    pub requires_vip: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bilibili_qn: Option<u32>,
 }
 
 /// Official embedded HTML5 player fallback (zero disk download).
@@ -65,19 +184,34 @@ pub struct VideoEmbedPlayer {
 }
 
 /// Zero-download streaming playback descriptor for bookmarked video-site items
-/// (YouTube, Bilibili, Vimeo, Dailymotion, and generic rich webpages with discovered video streams).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// (YouTube, Bilibili, Vimeo, Dailymotion, Douyin, and generic rich webpages with discovered video streams).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoStreamPlaybackPlan {
     #[serde(default)]
     pub direct_streams: Vec<VideoDirectStream>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash_manifest: Option<VideoDashManifest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locked_qualities: Vec<VideoLockedQualityOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<VideoAuthPlatform>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<VideoPlatformAccountStatus>,
     pub embed_player: Option<VideoEmbedPlayer>,
     pub watch_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_metadata: Option<VideoTechnicalMetadata>,
 }
 
 impl VideoStreamPlaybackPlan {
     pub fn has_playable_source(&self) -> bool {
-        !self.direct_streams.is_empty() || self.embed_player.is_some()
+        !self.direct_streams.is_empty()
+            || self
+                .dash_manifest
+                .as_ref()
+                .is_some_and(|m| !m.video_tracks.is_empty())
+            || self.embed_player.is_some()
     }
 }
 
@@ -578,6 +712,7 @@ pub struct BilibiliViewInfo {
     pub desc: String,
     pub cover_url: Option<Url>,
     pub duration_seconds: f64,
+    pub dimension: Option<(u32, u32)>,
     pub published_date_text: Option<String>,
     pub owner_name: String,
     pub owner_mid: i64,
@@ -1235,6 +1370,7 @@ impl VideoPlatformResolver {
             desc,
             cover_url,
             duration_seconds: 0.0,
+            dimension: None,
             published_date_text: None,
             owner_name,
             owner_mid: 0,
@@ -1302,6 +1438,24 @@ impl VideoPlatformResolver {
         let mut resolved_cid = parse_i64(info.get("cid")).unwrap_or(0);
         let mut resolved_dur = parse_i64(info.get("duration")).unwrap_or(0) as f64;
 
+        let parse_dim = |obj: Option<&Value>| -> Option<(u32, u32)> {
+            let dim = obj?.as_object()?;
+            let w = parse_i64(dim.get("width"))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)?;
+            let h = parse_i64(dim.get("height"))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)?;
+            let rotate = parse_i64(dim.get("rotate")).unwrap_or(0);
+            if rotate == 1 {
+                Some((h, w))
+            } else {
+                Some((w, h))
+            }
+        };
+
+        let mut resolved_dimension = parse_dim(info.get("dimension"));
+
         if let Some(target_page) = page.filter(|&p| p > 1) {
             if let Some(pages) = info.get("pages").and_then(Value::as_array) {
                 if let Some(matched) = pages
@@ -1313,6 +1467,9 @@ impl VideoPlatformResolver {
                     }
                     if let Some(pdur) = parse_i64(matched.get("duration")).filter(|&d| d > 0) {
                         resolved_dur = pdur as f64;
+                    }
+                    if let Some(pdim) = parse_dim(matched.get("dimension")) {
+                        resolved_dimension = Some(pdim);
                     }
                 }
             }
@@ -1371,6 +1528,7 @@ impl VideoPlatformResolver {
             desc: clean_desc,
             cover_url,
             duration_seconds: resolved_dur,
+            dimension: resolved_dimension,
             published_date_text: pub_date_text,
             owner_name,
             owner_mid,
@@ -1623,11 +1781,54 @@ impl VideoPlatformResolver {
     // MARK: - YouTube Metadata + Chapters + Caption Digest
 
     async fn resolve_youtube(video_id: &str, canonical_url: &Url) -> Option<ResolvedSocialPost> {
-        let mut player =
-            Self::fetch_youtube_player_response(video_id, YouTubeClientProfile::Android).await;
-        if player.is_none() {
-            player = Self::fetch_youtube_player_response(video_id, YouTubeClientProfile::Ios).await;
+        let has_usable_details = |payload: &Value| -> bool {
+            payload
+                .get("videoDetails")
+                .and_then(|d| d.get("title"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        let has_description = |payload: &Value| -> bool {
+            payload
+                .get("videoDetails")
+                .and_then(|d| d.get("shortDescription"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+
+        let mut player: Option<Value> = None;
+        for profile in [
+            YouTubeClientProfile::Android,
+            YouTubeClientProfile::Ios,
+            YouTubeClientProfile::TvEmbedded,
+        ] {
+            if let Some(candidate) = Self::fetch_youtube_player_response(video_id, profile).await {
+                if has_usable_details(&candidate) {
+                    let rich_enough = has_description(&candidate);
+                    if player.is_none() || rich_enough {
+                        player = Some(candidate);
+                    }
+                    if rich_enough {
+                        break;
+                    }
+                }
+            }
         }
+
+        // Tier 2: Desktop watch page HTML (`ytInitialPlayerResponse`) whenever InnerTube fails or
+        // omits `shortDescription` (keeps video description, chapters, duration, and views intact).
+        if player.as_ref().is_none_or(|p| !has_description(p)) {
+            if let Some(html_player) =
+                Self::fetch_youtube_watch_html_player_response(video_id).await
+            {
+                if has_usable_details(&html_player)
+                    && (player.is_none() || has_description(&html_player))
+                {
+                    player = Some(html_player);
+                }
+            }
+        }
+
         let oembed = if player.is_none() {
             Self::fetch_youtube_oembed(canonical_url).await
         } else {
@@ -1836,6 +2037,51 @@ impl VideoPlatformResolver {
             .ok()
     }
 
+    async fn fetch_youtube_watch_html_player_response(video_id: &str) -> Option<Value> {
+        if !VideoPlatformURLParser::is_valid_youtube_id(video_id) {
+            return None;
+        }
+        let url = Url::parse(&format!(
+            "https://www.youtube.com/watch?v={video_id}&hl=zh-CN&bpctr=9999999999&has_verified=1"
+        ))
+        .ok()?;
+        let mut resp = Self::api_client()?
+            .get(url)
+            .header("User-Agent", BROWSER_UA)
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+            .header("Cookie", "CONSENT=YES+cb.20240101-01-p0.en+FX+001")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = crate::net_safety::read_bounded_bytes(&mut resp, 3 * 1024 * 1024)
+            .await
+            .ok()?;
+        let html = String::from_utf8_lossy(&bytes);
+        Self::parse_youtube_watch_html_player_response(&html)
+    }
+
+    /// Parses the embedded `ytInitialPlayerResponse = {...}` JSON payload from a YouTube watch
+    /// page HTML document so descriptions, durations, publish dates, chapters, and captions stay
+    /// available even when InnerTube API clients are restricted.
+    pub fn parse_youtube_watch_html_player_response(html: &str) -> Option<Value> {
+        for marker in [
+            "var ytInitialPlayerResponse",
+            "window[\"ytInitialPlayerResponse\"]",
+            "window['ytInitialPlayerResponse']",
+            "ytInitialPlayerResponse",
+        ] {
+            if let Some(val) = extract_assigned_json_object(html, marker) {
+                if val.get("videoDetails").is_some() || val.get("streamingData").is_some() {
+                    return Some(val);
+                }
+            }
+        }
+        None
+    }
+
     async fn fetch_youtube_caption_summary(player_payload: Option<&Value>) -> Option<String> {
         let tracks = player_payload?
             .get("captions")?
@@ -1928,23 +2174,54 @@ impl VideoPlatformResolver {
 
     // MARK: - 1.5 Zero-Download Inline Streaming Playback Plan (Preview-Time Only)
 
-    /// Resolves an inline zero-download streaming plan for a bookmarked social/video post:
-    /// - Tier 1: Direct progressive HTTP Range MP4 / HLS `.m3u8` streams with required site headers
-    ///   (`Referer`, `User-Agent`), proxied via `charkle-media://localhost/proxy-video-stream`.
-    /// - Tier 2: Official embedded HTML5 player fallback (YouTube embed with valid origin &
-    ///   `strict-origin-when-cross-origin` Referer to prevent Error 153, Bilibili HTML5 player,
-    ///   Vimeo, Dailymotion, or explicit `/embed/` player URLs).
+    /// Resolves an inline zero-download streaming plan for a bookmarked social/video post without
+    /// auth cookies (delegates to [`Self::resolve_playback_plan_with_auth`]).
     pub async fn resolve_playback_plan(post: &SocialPostMetadata) -> VideoStreamPlaybackPlan {
+        Self::resolve_playback_plan_with_auth(post, None, &[], None).await
+    }
+
+    /// Resolves an inline zero-download streaming plan with optional DPAPI-stored platform cookies
+    /// and a staging directory for ephemeral cookie files when probing via `yt-dlp`.
+    /// - Tier 1: Adaptive DASH (`VideoDashManifest`) / HLS `.m3u8` / multi-quality HTTP Range MP4
+    ///   proxied via `charkle-media://localhost/proxy-video-stream` with site-required `Referer`
+    ///   and `User-Agent` (NEVER forwarding session cookies to third-party CDN hosts).
+    /// - Tier 2: Official embedded HTML5 player fallback.
+    pub async fn resolve_playback_plan_with_auth(
+        post: &SocialPostMetadata,
+        account: Option<VideoPlatformAccountStatus>,
+        cookies: &[VideoCookieEntry],
+        staging_dir: Option<&Path>,
+    ) -> VideoStreamPlaybackPlan {
         let watch_url = Url::parse(post.original_url.trim()).ok();
         match post.platform {
             SocialPlatform::Bilibili => {
-                Self::resolve_bilibili_playback_plan(post, watch_url.as_ref()).await
+                Self::resolve_bilibili_playback_plan_with_auth(
+                    post,
+                    watch_url.as_ref(),
+                    account,
+                    cookies,
+                )
+                .await
             }
             SocialPlatform::Youtube => {
-                Self::resolve_youtube_playback_plan(post, watch_url.as_ref()).await
+                Self::resolve_youtube_playback_plan_with_auth(
+                    post,
+                    watch_url.as_ref(),
+                    account,
+                    cookies,
+                    staging_dir,
+                )
+                .await
             }
             SocialPlatform::Douyin => {
-                Self::resolve_douyin_playback_plan(post, watch_url.as_ref()).await
+                Self::resolve_douyin_playback_plan_with_auth(
+                    post,
+                    watch_url.as_ref(),
+                    account,
+                    cookies,
+                    staging_dir,
+                )
+                .await
             }
             _ => {
                 let mut direct_streams = Vec::new();
@@ -1974,20 +2251,51 @@ impl VideoPlatformResolver {
                     }
                     if seen.insert(u.as_str().to_string()) {
                         let is_hls = is_hls_url(&u);
-                        direct_streams.push(VideoDirectStream {
-                            url: u.to_string(),
-                            http_headers: headers.clone(),
+                        let mut stream =
+                            VideoDirectStream::simple(u.to_string(), headers.clone(), is_hls);
+                        if is_hls {
+                            stream.label = Some("自适应流 (HLS)".to_string());
+                        } else if let Some((w, h)) = infer_stream_dimensions_from_url(&u) {
+                            let bucket_h = canonical_resolution_bucket(h);
+                            stream.width = Some(w);
+                            stream.height = Some(bucket_h);
+                            stream.label = Some(quality_label_for_height(bucket_h, None));
+                            stream.badge = quality_badge_for_height(bucket_h, None);
+                        }
+                        stream.stream_info = build_basic_stream_metadata(
+                            None,
+                            Some(u.as_str()),
                             is_hls,
-                        });
+                            post.video_duration_seconds,
+                            stream.label.as_deref(),
+                        );
+                        direct_streams.push(stream);
                     }
                 }
                 let embed_player = watch_url
                     .as_ref()
                     .and_then(|u| Self::embed_player(u, None, None));
+                let video_metadata = direct_streams
+                    .first()
+                    .and_then(|s| s.stream_info.clone())
+                    .or_else(|| {
+                        build_basic_stream_metadata(
+                            None,
+                            None,
+                            false,
+                            post.video_duration_seconds,
+                            None,
+                        )
+                    });
                 VideoStreamPlaybackPlan {
                     direct_streams,
+                    dash_manifest: None,
+                    locked_qualities: Vec::new(),
+                    platform: None,
+                    account: None,
                     embed_player,
                     watch_url: watch_url.map(|u| u.to_string()),
+                    video_metadata,
                 }
             }
         }
@@ -1995,11 +2303,14 @@ impl VideoPlatformResolver {
 
     /// Resolves an inline zero-download streaming plan for Douyin video bookmarks:
     /// prefers fresh direct CDN streams captured by the extension (with Douyin `Referer`),
-    /// and automatically falls back to `yt-dlp -g` when the stored stream is missing or its
-    /// signed `x-expires` timestamp has expired.
-    async fn resolve_douyin_playback_plan(
+    /// and automatically falls back to `yt-dlp` (with multi-resolution parsing when available)
+    /// when the stored stream is missing or its signed `x-expires` timestamp has expired.
+    async fn resolve_douyin_playback_plan_with_auth(
         post: &SocialPostMetadata,
         watch_url: Option<&Url>,
+        account: Option<VideoPlatformAccountStatus>,
+        cookies: &[VideoCookieEntry],
+        staging_dir: Option<&Path>,
     ) -> VideoStreamPlaybackPlan {
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_string(), BROWSER_UA.to_string());
@@ -2032,11 +2343,20 @@ impl VideoPlatformResolver {
             if !seen.insert(u.as_str().to_string()) {
                 continue;
             }
-            let stream = VideoDirectStream {
-                url: u.to_string(),
-                http_headers: headers.clone(),
-                is_hls: is_hls_url(&u),
-            };
+            let mut stream =
+                VideoDirectStream::simple(u.to_string(), headers.clone(), is_hls_url(&u));
+            stream.label = Some(if stream.is_hls {
+                "自适应流 (HLS)".to_string()
+            } else {
+                "高清直链".to_string()
+            });
+            stream.stream_info = build_basic_stream_metadata(
+                None,
+                Some(u.as_str()),
+                stream.is_hls,
+                post.video_duration_seconds,
+                stream.label.as_deref(),
+            );
             if DouyinURLParser::is_stream_url_expired(&u, now_unix) {
                 expired_streams.push(stream);
             } else {
@@ -2047,19 +2367,91 @@ impl VideoPlatformResolver {
         let mut direct_streams = fresh_streams;
         if direct_streams.is_empty() {
             if let Some(page_url) = watch_url {
-                if let Some(mut ytdlp_stream) =
-                    Self::resolve_direct_stream_via_yt_dlp_if_available(page_url.as_str()).await
-                {
-                    ytdlp_stream
-                        .http_headers
-                        .entry("Referer".to_string())
-                        .or_insert_with(|| DOUYIN_REFERER.to_string());
-                    ytdlp_stream
-                        .http_headers
-                        .entry("User-Agent".to_string())
-                        .or_insert_with(|| BROWSER_UA.to_string());
-                    if seen.insert(ytdlp_stream.url.clone()) {
-                        direct_streams.push(ytdlp_stream);
+                let mut probed_any = false;
+                if let Some(stage_dir) = staging_dir {
+                    if let Some(json) = Self::probe_formats_via_yt_dlp_json_bounded(
+                        page_url.as_str(),
+                        cookies,
+                        stage_dir,
+                        Duration::from_secs(9),
+                    )
+                    .await
+                    {
+                        let parsed = parse_yt_dlp_playback_streams(&json, Some(DOUYIN_REFERER));
+                        for mut s in parsed {
+                            s.http_headers
+                                .entry("Referer".to_string())
+                                .or_insert_with(|| DOUYIN_REFERER.to_string());
+                            s.http_headers
+                                .entry("User-Agent".to_string())
+                                .or_insert_with(|| BROWSER_UA.to_string());
+                            if seen.insert(s.url.clone()) {
+                                direct_streams.push(s);
+                                probed_any = true;
+                            }
+                        }
+                    }
+                }
+                if !probed_any {
+                    if let Some(mut ytdlp_stream) =
+                        Self::resolve_direct_stream_via_yt_dlp_if_available(page_url.as_str()).await
+                    {
+                        ytdlp_stream
+                            .http_headers
+                            .entry("Referer".to_string())
+                            .or_insert_with(|| DOUYIN_REFERER.to_string());
+                        ytdlp_stream
+                            .http_headers
+                            .entry("User-Agent".to_string())
+                            .or_insert_with(|| BROWSER_UA.to_string());
+                        if seen.insert(ytdlp_stream.url.clone()) {
+                            direct_streams.push(ytdlp_stream);
+                            probed_any = true;
+                        }
+                    }
+                }
+                // Mobile / zero-yt-dlp fallback: re-resolve fresh Douyin CDN stream via native parser
+                if !probed_any {
+                    if let Some(douyin_ref) = DouyinURLParser::parse(page_url) {
+                        if let Some(fresh_post) = DouyinPostResolver::resolve(&douyin_ref).await {
+                            for att in fresh_post.metadata.effective_attachments() {
+                                if !matches!(
+                                    att.kind,
+                                    SocialMediaAttachmentKind::Video | SocialMediaAttachmentKind::Gif
+                                ) {
+                                    continue;
+                                }
+                                let Ok(u) = Url::parse(att.url.trim()) else {
+                                    continue;
+                                };
+                                if !SocialPostResolver::is_safe_public_media_url(&u) {
+                                    continue;
+                                }
+                                if DouyinURLParser::parse(&u).is_some()
+                                    && !u.path().to_ascii_lowercase().contains("/aweme/v1/play")
+                                {
+                                    continue;
+                                }
+                                if seen.insert(u.as_str().to_string()) {
+                                    let is_hls = is_hls_url(&u);
+                                    let mut stream =
+                                        VideoDirectStream::simple(u.to_string(), headers.clone(), is_hls);
+                                    stream.label = Some(if is_hls {
+                                        "自适应流 (HLS)".to_string()
+                                    } else {
+                                        "高清直链".to_string()
+                                    });
+                                    stream.stream_info = build_basic_stream_metadata(
+                                        None,
+                                        Some(u.as_str()),
+                                        is_hls,
+                                        post.video_duration_seconds,
+                                        stream.label.as_deref(),
+                                    );
+                                    direct_streams.push(stream);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2067,10 +2459,22 @@ impl VideoPlatformResolver {
         // Keep any expired URL at the tail as a last-resort fallback in case of local clock skew.
         direct_streams.extend(expired_streams);
 
+        let video_metadata = direct_streams
+            .first()
+            .and_then(|s| s.stream_info.clone())
+            .or_else(|| {
+                build_basic_stream_metadata(None, None, false, post.video_duration_seconds, None)
+            });
+
         VideoStreamPlaybackPlan {
             direct_streams,
+            dash_manifest: None,
+            locked_qualities: Vec::new(),
+            platform: Some(VideoAuthPlatform::Douyin),
+            account,
             embed_player: None,
             watch_url: watch_url.map(|u| u.to_string()),
+            video_metadata,
         }
     }
 
@@ -2111,11 +2515,19 @@ impl VideoPlatformResolver {
             if Self::looks_like_direct_video_stream_url(&u) {
                 if seen.insert(u.as_str().to_string()) {
                     let is_hls = is_hls_url(&u);
-                    direct_streams.push(VideoDirectStream {
-                        url: u.to_string(),
-                        http_headers: headers.clone(),
+                    let mut stream =
+                        VideoDirectStream::simple(u.to_string(), headers.clone(), is_hls);
+                    if is_hls {
+                        stream.label = Some("自适应流 (HLS)".to_string());
+                    }
+                    stream.stream_info = build_basic_stream_metadata(
+                        None,
+                        Some(u.as_str()),
                         is_hls,
-                    });
+                        web.duration_seconds,
+                        stream.label.as_deref(),
+                    );
+                    direct_streams.push(stream);
                 }
             } else if embed_candidate.is_none() {
                 embed_candidate = Self::embed_player(&u, None, None);
@@ -2124,19 +2536,132 @@ impl VideoPlatformResolver {
 
         if direct_streams.is_empty() && web.has_video {
             if let Some(ref page_url) = canonical {
-                if let Some(ytdlp_stream) =
-                    Self::resolve_direct_stream_via_yt_dlp_if_available(page_url.as_str()).await
-                {
-                    direct_streams.push(ytdlp_stream);
+                for stream in Self::resolve_third_party_video_site_streams(page_url).await {
+                    if seen.insert(stream.url.clone()) {
+                        direct_streams.push(stream);
+                    }
+                }
+                if direct_streams.is_empty() {
+                    if let Some(ytdlp_stream) =
+                        Self::resolve_direct_stream_via_yt_dlp_if_available(page_url.as_str()).await
+                    {
+                        direct_streams.push(ytdlp_stream);
+                    }
                 }
             }
         }
 
+        let video_metadata = direct_streams
+            .first()
+            .and_then(|s| s.stream_info.clone())
+            .or_else(|| build_basic_stream_metadata(None, None, false, web.duration_seconds, None));
+
         VideoStreamPlaybackPlan {
             direct_streams,
+            dash_manifest: None,
+            locked_qualities: Vec::new(),
+            platform: None,
+            account: None,
             embed_player: embed_candidate,
             watch_url: canonical.map(|u| u.to_string()),
+            video_metadata,
         }
+    }
+
+    /// Zero-`yt-dlp` native multi-resolution stream resolver for mainstream embedded streaming
+    /// platforms (`Vimeo` player config JSON and `Dailymotion` metadata JSON), enabling native
+    /// ExoPlayer / AVPlayer quality switching on mobile and desktop without external binaries.
+    pub async fn resolve_third_party_video_site_streams(url: &Url) -> Vec<VideoDirectStream> {
+        if !SocialPostResolver::is_safe_public_media_url(url) {
+            return Vec::new();
+        }
+        let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+            return Vec::new();
+        };
+        let segments: Vec<&str> = url
+            .path_segments()
+            .map(|segs| segs.filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+
+        // 1. Vimeo (`vimeo.com/<digits>` or `player.vimeo.com/video/<digits>`)
+        if matches!(
+            host.as_str(),
+            "vimeo.com" | "www.vimeo.com" | "player.vimeo.com"
+        ) {
+            if let Some(numeric_id) = segments
+                .iter()
+                .rev()
+                .copied()
+                .find(|s| s.len() >= 5 && s.bytes().all(|b| b.is_ascii_digit()))
+            {
+                let config_url = format!("https://player.vimeo.com/video/{numeric_id}/config");
+                if let (Ok(parsed), Some(client)) = (Url::parse(&config_url), Self::api_client()) {
+                    if let Ok(mut resp) = client
+                        .get(parsed)
+                        .header("User-Agent", BROWSER_UA)
+                        .header("Referer", "https://vimeo.com/")
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(payload) =
+                                crate::net_safety::read_bounded_json::<Value>(&mut resp, 2 * 1024 * 1024).await
+                            {
+                                let streams = parse_vimeo_player_config_streams(&payload, url);
+                                if !streams.is_empty() {
+                                    return streams;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Dailymotion (`dailymotion.com/video/<code>`, `dai.ly/<code>`, `geo.dailymotion.com`)
+        if matches!(
+            host.as_str(),
+            "dailymotion.com" | "www.dailymotion.com" | "m.dailymotion.com" | "dai.ly" | "geo.dailymotion.com"
+        ) {
+            let video_code: Option<String> = if host == "dai.ly" {
+                segments.first().copied().map(str::to_string)
+            } else if let Some(idx) = segments.iter().position(|s| *s == "video") {
+                segments.get(idx + 1).copied().map(str::to_string)
+            } else {
+                url.query_pairs()
+                    .find(|(k, _)| k == "video")
+                    .map(|(_, v)| v.into_owned())
+            };
+            if let Some(code) = video_code.filter(|c| {
+                !c.is_empty()
+                    && c.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            }) {
+                let meta_url = format!("https://www.dailymotion.com/player/metadata/video/{code}");
+                if let (Ok(parsed), Some(client)) = (Url::parse(&meta_url), Self::api_client()) {
+                    if let Ok(mut resp) = client
+                        .get(parsed)
+                        .header("User-Agent", BROWSER_UA)
+                        .header("Referer", "https://www.dailymotion.com/")
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(payload) =
+                                crate::net_safety::read_bounded_json::<Value>(&mut resp, 2 * 1024 * 1024).await
+                            {
+                                let streams = parse_dailymotion_metadata_streams(&payload, url);
+                                if !streams.is_empty() {
+                                    return streams;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Vec::new()
     }
 
     /// Pure URL recognizer returning a clean embed player descriptor for major video platforms
@@ -2391,10 +2916,16 @@ impl VideoPlatformResolver {
         format_timestamp(seconds.round() as i64)
     }
 
-    async fn resolve_bilibili_playback_plan(
+    async fn resolve_bilibili_playback_plan_with_auth(
         post: &SocialPostMetadata,
         watch_url: Option<&Url>,
+        account: Option<VideoPlatformAccountStatus>,
+        cookies: &[VideoCookieEntry],
     ) -> VideoStreamPlaybackPlan {
+        let cookie_header = build_http_cookie_header(cookies, "api.bilibili.com");
+        let signed_in = account.as_ref().is_some_and(|a| a.signed_in) || cookie_header.is_some();
+        let is_vip = account.as_ref().is_some_and(|a| a.is_vip);
+
         let mut bvid = post
             .video_id
             .as_deref()
@@ -2439,30 +2970,86 @@ impl VideoPlatformResolver {
             }
         }
 
+        let mut view_dimension: Option<(u32, u32)> = None;
         if cid.unwrap_or(0) <= 0 || bvid.is_none() {
             if let Some(fresh) =
-                Self::fetch_bilibili_view_info(bvid.as_deref(), aid, page, None).await
+                Self::fetch_bilibili_view_info(bvid.as_deref(), aid, page, cookie_header.as_deref())
+                    .await
             {
                 bvid = Some(fresh.bvid);
                 cid = Some(fresh.cid);
+                view_dimension = fresh.dimension;
             }
         }
 
         let mut direct_streams = Vec::new();
+        let mut dash_manifest: Option<VideoDashManifest> = None;
+        let mut locked_qualities: Vec<VideoLockedQualityOption> = Vec::new();
+
         if let (Some(ref resolved_bvid), Some(resolved_cid)) = (&bvid, cid.filter(|&c| c > 0)) {
             let referer = format!("https://www.bilibili.com/video/{resolved_bvid}");
             let mut headers = BTreeMap::new();
             headers.insert("Referer".to_string(), referer);
             headers.insert("User-Agent".to_string(), BROWSER_UA.to_string());
-            let urls = Self::fetch_bilibili_progressive_streams(resolved_bvid, resolved_cid).await;
-            for u in urls {
-                if SocialPostResolver::is_safe_public_media_url(&u) {
-                    direct_streams.push(VideoDirectStream {
-                        url: u.to_string(),
-                        http_headers: headers.clone(),
-                        is_hls: false,
-                    });
+
+            // Fetch full multi-resolution DASH manifest (`fnval=4048&fourk=1`) and progressive
+            // MP4 fallback concurrently so MSE gets 1080P/1080P60/4K immediately while progressive
+            // MP4 stays ready as a zero-latency fallback.
+            let dash_fut = Self::fetch_bilibili_playurl_payload(
+                resolved_bvid,
+                resolved_cid,
+                127,
+                true,
+                cookie_header.as_deref(),
+            );
+            let prog_fut = Self::fetch_bilibili_progressive_streams_detailed(
+                resolved_bvid,
+                resolved_cid,
+                None,
+                cookie_header.as_deref(),
+                &headers,
+                signed_in,
+            );
+            let (dash_payload, prog_streams) = tokio::join!(dash_fut, prog_fut);
+
+            if let Some(payload) = dash_payload {
+                let (manifest, locked) =
+                    parse_bilibili_dash_playback(&payload, &headers, signed_in, is_vip);
+                dash_manifest = manifest;
+                locked_qualities = locked;
+            }
+
+            let dash_audio_meta = dash_manifest
+                .as_ref()
+                .and_then(video_metadata_from_dash_manifest);
+            for mut stream in prog_streams {
+                if let Some(ref mut info) = stream.stream_info {
+                    if info.width.is_none() || info.height.is_none() {
+                        if let Some((w, h)) = view_dimension {
+                            if info.height.is_none() {
+                                info.width = Some(w);
+                                info.height = Some(h);
+                            } else if let Some(sh) = info.height {
+                                if h > 0 {
+                                    let scaled_w = ((u64::from(w) * u64::from(sh)) / u64::from(h))
+                                        .max(1)
+                                        as u32;
+                                    info.width = Some(scaled_w + (scaled_w % 2));
+                                }
+                            }
+                        }
+                    }
+                    if info.duration_seconds.is_none() {
+                        info.duration_seconds = post.video_duration_seconds;
+                    }
+                    if info.audio_codec.is_none() {
+                        if let Some(ref dash_meta) = dash_audio_meta {
+                            info.audio_codec = dash_meta.audio_codec.clone();
+                        }
+                    }
+                    info.sanitize();
                 }
+                direct_streams.push(stream);
             }
         }
 
@@ -2482,18 +3069,55 @@ impl VideoPlatformResolver {
             .as_ref()
             .and_then(|u| Self::embed_player(u, bvid.as_deref(), cid));
 
+        let mut video_metadata = dash_manifest
+            .as_ref()
+            .and_then(video_metadata_from_dash_manifest);
+        if let Some(prog_info) = direct_streams.first().and_then(|s| s.stream_info.as_ref()) {
+            match video_metadata.as_mut() {
+                Some(meta) => meta.merge_missing(prog_info),
+                None => video_metadata = Some(prog_info.clone()),
+            }
+        }
+        if let Some((w, h)) = view_dimension {
+            let meta = video_metadata.get_or_insert_with(VideoTechnicalMetadata::default);
+            if meta.width.is_none() && meta.height.is_none() {
+                meta.width = Some(w);
+                meta.height = Some(h);
+            }
+        }
+        if let Some(dur) = post.video_duration_seconds.filter(|&d| d > 0.0) {
+            let meta = video_metadata.get_or_insert_with(VideoTechnicalMetadata::default);
+            if meta.duration_seconds.is_none() {
+                meta.duration_seconds = Some(dur);
+            }
+        }
+        let video_metadata = video_metadata
+            .map(|mut m| {
+                m.sanitize();
+                m
+            })
+            .filter(|m| !m.is_empty());
+
         VideoStreamPlaybackPlan {
             direct_streams,
+            dash_manifest,
+            locked_qualities,
+            platform: Some(VideoAuthPlatform::Bilibili),
+            account,
             embed_player,
             watch_url: canonical_for_embed
                 .or_else(|| watch_url.cloned())
                 .map(|u| u.to_string()),
+            video_metadata,
         }
     }
 
-    async fn resolve_youtube_playback_plan(
+    async fn resolve_youtube_playback_plan_with_auth(
         post: &SocialPostMetadata,
         watch_url: Option<&Url>,
+        account: Option<VideoPlatformAccountStatus>,
+        cookies: &[VideoCookieEntry],
+        staging_dir: Option<&Path>,
     ) -> VideoStreamPlaybackPlan {
         let video_id = post
             .video_id
@@ -2519,13 +3143,25 @@ impl VideoPlatformResolver {
         let Some(video_id) = video_id else {
             return VideoStreamPlaybackPlan {
                 direct_streams: Vec::new(),
+                dash_manifest: None,
+                locked_qualities: Vec::new(),
+                platform: Some(VideoAuthPlatform::Youtube),
+                account,
                 embed_player,
                 watch_url: canonical_url.map(|u| u.to_string()),
+                video_metadata: build_basic_stream_metadata(
+                    None,
+                    None,
+                    false,
+                    post.video_duration_seconds,
+                    None,
+                ),
             };
         };
 
         let mut direct_streams = Vec::new();
         let mut hls_streams = Vec::new();
+        let mut dash_manifest: Option<VideoDashManifest> = None;
         let mut seen = HashSet::new();
 
         for profile in [
@@ -2548,8 +3184,15 @@ impl VideoPlatformResolver {
                 "https://www.youtube.com/".to_string(),
             );
 
+            if dash_manifest.is_none() {
+                if let Some(parsed_dash) = parse_youtube_innertube_dash_manifest(&payload, &headers)
+                {
+                    dash_manifest = Some(parsed_dash);
+                }
+            }
+
             if let Some(formats) = streaming_data.get("formats").and_then(Value::as_array) {
-                let mut progressive: Vec<(Url, i64)> = formats
+                let mut progressive: Vec<(VideoDirectStream, i64)> = formats
                     .iter()
                     .filter_map(|entry| {
                         let url_str = entry.get("url")?.as_str()?;
@@ -2565,20 +3208,93 @@ impl VideoPlatformResolver {
                         if !mime.contains("video/mp4") {
                             return None;
                         }
-                        let height = parse_i64(entry.get("height")).unwrap_or(0);
-                        let bitrate = parse_i64(entry.get("bitrate")).unwrap_or(0);
-                        Some((u, height * 10_000 + bitrate / 1_000))
+                        let height = parse_i64(entry.get("height"))
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|&h| h >= 144);
+                        let width = parse_i64(entry.get("width"))
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|&w| w > 0);
+                        let fps = parse_i64(entry.get("fps"))
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|&f| f > 0);
+                        let avg_bitrate = parse_i64(entry.get("averageBitrate"))
+                            .and_then(|v| u64::try_from(v).ok())
+                            .filter(|&b| b > 0);
+                        let bitrate = avg_bitrate.or_else(|| {
+                            parse_i64(entry.get("bitrate"))
+                                .and_then(|v| u64::try_from(v).ok())
+                                .filter(|&b| b > 0)
+                        });
+                        let content_length = parse_i64(entry.get("contentLength"))
+                            .and_then(|v| u64::try_from(v).ok())
+                            .filter(|&b| b > 0);
+                        let approx_dur_s = parse_f64(entry.get("approxDurationMs"))
+                            .filter(|&ms| ms > 0.0)
+                            .map(|ms| ms / 1000.0);
+                        let audio_sample_rate = parse_i64(entry.get("audioSampleRate"))
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|&sr| sr > 0);
+                        let audio_channels = parse_i64(entry.get("audioChannels"))
+                            .and_then(|v| u8::try_from(v).ok())
+                            .filter(|&ch| ch > 0);
+                        let codec =
+                            extract_codec_from_mime(&mime).or_else(|| Some("H.264".to_string()));
+                        let audio_codec = extract_audio_codec_from_mime(&mime);
+                        let bucket_h = height.map(canonical_resolution_bucket);
+                        let label = bucket_h.map(|h| quality_label_for_height(h, fps));
+                        let quality_label = entry
+                            .get("qualityLabel")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| label.clone());
+                        let badge = bucket_h.and_then(|h| quality_badge_for_height(h, fps));
+                        let rank = i64::from(height.unwrap_or(0)) * 10_000
+                            + (bitrate.unwrap_or(0) / 1_000) as i64;
+                        let mut stream_info = VideoTechnicalMetadata {
+                            container_format: container_format_from_mime_or_url(
+                                Some(&mime),
+                                Some(u.as_str()),
+                                false,
+                            ),
+                            mime_type: Some("video/mp4".to_string()),
+                            width,
+                            height,
+                            duration_seconds: approx_dur_s.or(post.video_duration_seconds),
+                            file_size_bytes: content_length,
+                            overall_bitrate_bps: bitrate,
+                            video_codec: codec.clone(),
+                            frame_rate: fps.map(f64::from),
+                            audio_codec,
+                            audio_sample_rate,
+                            audio_channels,
+                            quality_label,
+                            ..Default::default()
+                        };
+                        stream_info.sanitize();
+                        let stream = VideoDirectStream {
+                            url: u.to_string(),
+                            http_headers: headers.clone(),
+                            is_hls: false,
+                            id: bucket_h.map(|h| format!("yt:prog:{h}")),
+                            label,
+                            height: bucket_h,
+                            width,
+                            fps,
+                            codec,
+                            bitrate,
+                            badge,
+                            stream_info: (!stream_info.is_empty()).then_some(stream_info),
+                        };
+                        Some((stream, rank))
                     })
                     .collect();
                 progressive.sort_by_key(|(_, rank)| std::cmp::Reverse(*rank));
 
-                for (stream_url, _) in progressive {
-                    if seen.insert(stream_url.as_str().to_string()) {
-                        direct_streams.push(VideoDirectStream {
-                            url: stream_url.to_string(),
-                            http_headers: headers.clone(),
-                            is_hls: false,
-                        });
+                for (stream, _) in progressive {
+                    if seen.insert(stream.url.clone()) {
+                        direct_streams.push(stream);
                     }
                 }
             }
@@ -2588,22 +3304,54 @@ impl VideoPlatformResolver {
                     if SocialPostResolver::is_safe_public_media_url(&hls_url)
                         && seen.insert(hls_url.as_str().to_string())
                     {
-                        hls_streams.push(VideoDirectStream {
-                            url: hls_url.to_string(),
-                            http_headers: headers.clone(),
-                            is_hls: true,
-                        });
+                        let mut stream =
+                            VideoDirectStream::simple(hls_url.to_string(), headers.clone(), true);
+                        stream.id = Some("yt:hls:auto".to_string());
+                        stream.label = Some("自适应高清 (HLS)".to_string());
+                        stream.badge = Some("自适应".to_string());
+                        hls_streams.push(stream);
                     }
                 }
             }
 
-            if !direct_streams.is_empty() {
+            if dash_manifest.is_some() || !hls_streams.is_empty() || !direct_streams.is_empty() {
                 break;
             }
         }
 
-        // Optional zero-download `yt-dlp -g` fallback when progressive MP4 wasn't returned by InnerTube
-        if direct_streams.is_empty() {
+        // When `yt-dlp` is installed and we lack high-res (>= 1080P) adaptive/HLS streams (or user
+        // signed in for cookie-backed HD streams), probe with bounded timeout so YouTube's
+        // signatureCipher / n-param throttling is cleanly resolved without downloading to disk.
+        let has_high_res_dash = dash_manifest
+            .as_ref()
+            .is_some_and(|m| m.video_tracks.iter().any(|t| t.height >= 1080));
+        if (!has_high_res_dash && hls_streams.is_empty()) || !cookies.is_empty() {
+            if let (Some(ref c), Some(stage_dir)) = (&canonical_url, staging_dir) {
+                if let Some(json) = Self::probe_formats_via_yt_dlp_json_bounded(
+                    c.as_str(),
+                    cookies,
+                    stage_dir,
+                    Duration::from_secs(10),
+                )
+                .await
+                {
+                    let parsed =
+                        parse_yt_dlp_playback_streams(&json, Some("https://www.youtube.com/"));
+                    for stream in parsed {
+                        if seen.insert(stream.url.clone()) {
+                            if stream.is_hls {
+                                hls_streams.insert(0, stream);
+                            } else {
+                                direct_streams.push(stream);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Last-resort zero-download `yt-dlp -g` fallback when no stream was resolved yet
+        if dash_manifest.is_none() && hls_streams.is_empty() && direct_streams.is_empty() {
             if let Some(ref c) = canonical_url {
                 if let Some(ytdlp_stream) =
                     Self::resolve_direct_stream_via_yt_dlp_if_available(c.as_str()).await
@@ -2619,14 +3367,50 @@ impl VideoPlatformResolver {
             }
         }
 
-        // Keep progressive muxed MP4 streams first (natively playable in WebView2 `<video>`),
-        // followed by any HLS manifests for native-HLS environments.
-        direct_streams.extend(hls_streams);
+        // Keep multi-resolution HLS manifests first when present (Shaka Player supports HLS
+        // multi-variant quality switching on Windows WebView2), followed by progressive MP4 streams
+        // sorted highest-resolution first.
+        direct_streams.sort_by(|a, b| {
+            b.height
+                .unwrap_or(0)
+                .cmp(&a.height.unwrap_or(0))
+                .then_with(|| b.bitrate.unwrap_or(0).cmp(&a.bitrate.unwrap_or(0)))
+        });
+        let mut ordered_streams = Vec::with_capacity(direct_streams.len() + hls_streams.len());
+        ordered_streams.extend(direct_streams);
+        ordered_streams.extend(hls_streams);
+
+        let mut video_metadata = dash_manifest
+            .as_ref()
+            .and_then(video_metadata_from_dash_manifest);
+        if let Some(first_info) = ordered_streams.iter().find_map(|s| s.stream_info.as_ref()) {
+            match video_metadata.as_mut() {
+                Some(meta) => meta.merge_missing(first_info),
+                None => video_metadata = Some(first_info.clone()),
+            }
+        }
+        if let Some(dur) = post.video_duration_seconds.filter(|&d| d > 0.0) {
+            let meta = video_metadata.get_or_insert_with(VideoTechnicalMetadata::default);
+            if meta.duration_seconds.is_none() {
+                meta.duration_seconds = Some(dur);
+            }
+        }
+        let video_metadata = video_metadata
+            .map(|mut m| {
+                m.sanitize();
+                m
+            })
+            .filter(|m| !m.is_empty());
 
         VideoStreamPlaybackPlan {
-            direct_streams,
+            direct_streams: ordered_streams,
+            dash_manifest,
+            locked_qualities: Vec::new(),
+            platform: Some(VideoAuthPlatform::Youtube),
+            account,
             embed_player,
             watch_url: canonical_url.map(|u| u.to_string()),
+            video_metadata,
         }
     }
 
@@ -2682,11 +3466,11 @@ impl VideoPlatformResolver {
         let mut headers = BTreeMap::new();
         headers.insert("Referer".to_string(), referer);
         headers.insert("User-Agent".to_string(), BROWSER_UA.to_string());
-        Some(VideoDirectStream {
-            url: stream_url.to_string(),
-            http_headers: headers,
-            is_hls,
-        })
+        let mut stream = VideoDirectStream::simple(stream_url.to_string(), headers, is_hls);
+        if is_hls {
+            stream.label = Some("自适应流 (HLS)".to_string());
+        }
+        Some(stream)
     }
 
     // MARK: - 2. Resolution Probing & Explicit On-Demand Video Download
@@ -3023,6 +3807,21 @@ impl VideoPlatformResolver {
         cookies: &[VideoCookieEntry],
         staging_dir: &Path,
     ) -> Option<Value> {
+        Self::probe_formats_via_yt_dlp_json_bounded(
+            page_url,
+            cookies,
+            staging_dir,
+            Duration::from_secs(18),
+        )
+        .await
+    }
+
+    async fn probe_formats_via_yt_dlp_json_bounded(
+        page_url: &str,
+        cookies: &[VideoCookieEntry],
+        staging_dir: &Path,
+        timeout: Duration,
+    ) -> Option<Value> {
         let parsed = Url::parse(page_url.trim()).ok()?;
         if crate::net_safety::validate_public_url_with_dns(&parsed, false)
             .await
@@ -3066,7 +3865,7 @@ impl VideoPlatformResolver {
         apply_yt_dlp_js_runtime(&mut cmd);
         cmd.args(["--", &url_owned]);
 
-        let output = run_command_bounded(cmd, Duration::from_secs(18), 16 * 1024 * 1024, 0)
+        let output = run_command_bounded(cmd, timeout, 16 * 1024 * 1024, 0)
             .await
             .ok()?;
         if !output.status.success() {
@@ -3107,6 +3906,258 @@ impl VideoPlatformResolver {
             }
             _ => Err(CoreError::InvalidOperation(
                 "无法识别该视频链接。".to_string(),
+            )),
+        }
+    }
+
+    /// Platform-agnostic helper for mobile runtimes (e.g., Android `MediaMuxer`) that lack desktop
+    /// `ffmpeg` / `yt-dlp` binaries: downloads separate DASH H.264/HEVC video and AAC audio tracks
+    /// into `directory` so the host platform can losslessly remux them into a single `.mp4`.
+    pub async fn download_dash_tracks_for_external_mux(
+        post: &SocialPostMetadata,
+        directory: &Path,
+        preference: Option<&VideoDownloadPreference>,
+        cookies: &[VideoCookieEntry],
+    ) -> CoreResult<(PathBuf, Option<PathBuf>)> {
+        match post.platform {
+            SocialPlatform::Bilibili => {
+                let cookie_header = build_http_cookie_header(cookies, "api.bilibili.com");
+                let Some((resolved_bvid, resolved_cid)) = Self::resolve_bilibili_bvid_cid(
+                    &post.original_url,
+                    Some(post),
+                    cookie_header.as_deref(),
+                )
+                .await
+                else {
+                    return Err(CoreError::Media(
+                        "无法解析 B 站视频 BV 号或分 P CID".to_string(),
+                    ));
+                };
+                let referer = format!("https://www.bilibili.com/video/{resolved_bvid}");
+                let requested_qn = preference.and_then(|p| p.bilibili_qn).or_else(|| {
+                    preference
+                        .and_then(|p| p.max_height)
+                        .map(height_to_bilibili_qn)
+                });
+                let target_qn = requested_qn.unwrap_or(120);
+                let Some(payload) = Self::fetch_bilibili_playurl_payload(
+                    &resolved_bvid,
+                    resolved_cid,
+                    target_qn,
+                    true,
+                    cookie_header.as_deref(),
+                )
+                .await
+                else {
+                    return Err(CoreError::Media(
+                        "无法获取 B 站 DASH 高清流信息，请检查网络或登录状态。".to_string(),
+                    ));
+                };
+                let Some((video_urls, audio_urls)) =
+                    select_bilibili_dash_pair(&payload, requested_qn)
+                else {
+                    return Err(CoreError::Media(
+                        "该 B 站视频暂未返回可用的 DASH 音视频轨道。".to_string(),
+                    ));
+                };
+
+                let token = uuid::Uuid::new_v4().simple().to_string();
+                let video_tmp = directory.join(format!("dash-v-{token}.m4s"));
+                let audio_tmp = directory.join(format!("dash-a-{token}.m4s"));
+                let has_audio = !audio_urls.is_empty();
+
+                let v_fut = async {
+                    for u in &video_urls {
+                        if Self::download_raw_file_to_path(
+                            u,
+                            &video_tmp,
+                            BROWSER_UA,
+                            Some(&referer),
+                            &[],
+                        )
+                        .await
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                };
+                let a_fut = async {
+                    if !has_audio {
+                        return true;
+                    }
+                    for u in &audio_urls {
+                        if Self::download_raw_file_to_path(
+                            u,
+                            &audio_tmp,
+                            BROWSER_UA,
+                            Some(&referer),
+                            &[],
+                        )
+                        .await
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                };
+
+                let (v_ok, a_ok) = tokio::join!(v_fut, a_fut);
+                if !v_ok || !a_ok {
+                    let _ = tokio::fs::remove_file(&video_tmp).await;
+                    let _ = tokio::fs::remove_file(&audio_tmp).await;
+                    return Err(CoreError::Media(
+                        "下载 B 站 DASH 音视频轨道失败，请稍后重试或切换其他清晰度。".to_string(),
+                    ));
+                }
+                Ok((video_tmp, has_audio.then_some(audio_tmp)))
+            }
+            SocialPlatform::Youtube => {
+                let video_id = post
+                    .video_id
+                    .as_deref()
+                    .filter(|id| VideoPlatformURLParser::is_valid_youtube_id(id))
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let u = Url::parse(&post.original_url).ok()?;
+                        match VideoPlatformURLParser::parse(&u)? {
+                            VideoPlatformReference::Youtube { video_id, .. } => Some(video_id),
+                            _ => None,
+                        }
+                    });
+                let Some(video_id) = video_id else {
+                    return Err(CoreError::Media("无法解析 YouTube 视频 ID".to_string()));
+                };
+                let target_max_height = preference.and_then(|p| p.max_height).map(i64::from);
+
+                for profile in [
+                    YouTubeClientProfile::Ios,
+                    YouTubeClientProfile::Android,
+                    YouTubeClientProfile::TvEmbedded,
+                ] {
+                    let Some(payload) =
+                        Self::fetch_youtube_player_response(&video_id, profile).await
+                    else {
+                        continue;
+                    };
+                    let Some(adaptive) = payload
+                        .get("streamingData")
+                        .and_then(|s| s.get("adaptiveFormats"))
+                        .and_then(Value::as_array)
+                    else {
+                        continue;
+                    };
+
+                    let mut video_candidates: Vec<(Url, i64, u8, i64)> = Vec::new();
+                    let mut audio_candidates: Vec<(Url, i64)> = Vec::new();
+
+                    for entry in adaptive {
+                        let Some(url_str) = entry.get("url").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Ok(u) = Url::parse(url_str) else {
+                            continue;
+                        };
+                        if !SocialPostResolver::is_safe_public_media_url(&u) {
+                            continue;
+                        }
+                        let mime = entry
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let bitrate = parse_i64(entry.get("bitrate")).unwrap_or(0);
+                        if mime.starts_with("video/mp4") {
+                            let height = parse_i64(entry.get("height")).unwrap_or(0);
+                            if height <= 0 {
+                                continue;
+                            }
+                            let codec_rank = if mime.contains("avc1") {
+                                3
+                            } else if mime.contains("hvc1") || mime.contains("hev1") {
+                                2
+                            } else {
+                                0
+                            };
+                            if codec_rank == 0 {
+                                continue;
+                            }
+                            video_candidates.push((u, height, codec_rank, bitrate));
+                        } else if mime.starts_with("audio/mp4") {
+                            audio_candidates.push((u, bitrate));
+                        }
+                    }
+
+                    if video_candidates.is_empty() || audio_candidates.is_empty() {
+                        continue;
+                    }
+
+                    if let Some(cap) = target_max_height {
+                        let bounded: Vec<_> = video_candidates
+                            .iter()
+                            .filter(|(_, h, _, _)| *h <= cap)
+                            .cloned()
+                            .collect();
+                        if !bounded.is_empty() {
+                            video_candidates = bounded;
+                        }
+                    }
+                    video_candidates
+                        .sort_by_key(|(_, h, c_rank, br)| std::cmp::Reverse((*h, *c_rank, *br)));
+                    audio_candidates.sort_by_key(|(_, br)| std::cmp::Reverse(*br));
+
+                    let token = uuid::Uuid::new_v4().simple().to_string();
+                    let video_tmp = directory.join(format!("yt-v-{token}.mp4"));
+                    let audio_tmp = directory.join(format!("yt-a-{token}.m4a"));
+                    let ua = profile.user_agent();
+                    let referer = Some("https://www.youtube.com/");
+
+                    let v_urls: Vec<Url> = video_candidates
+                        .into_iter()
+                        .take(3)
+                        .map(|(u, _, _, _)| u)
+                        .collect();
+                    let a_urls: Vec<Url> = audio_candidates
+                        .into_iter()
+                        .take(3)
+                        .map(|(u, _)| u)
+                        .collect();
+
+                    let v_fut = async {
+                        for u in &v_urls {
+                            if Self::download_raw_file_to_path(u, &video_tmp, ua, referer, &[])
+                                .await
+                            {
+                                return true;
+                            }
+                        }
+                        false
+                    };
+                    let a_fut = async {
+                        for u in &a_urls {
+                            if Self::download_raw_file_to_path(u, &audio_tmp, ua, referer, &[])
+                                .await
+                            {
+                                return true;
+                            }
+                        }
+                        false
+                    };
+
+                    let (v_ok, a_ok) = tokio::join!(v_fut, a_fut);
+                    if v_ok && a_ok {
+                        return Ok((video_tmp, Some(audio_tmp)));
+                    }
+                    let _ = tokio::fs::remove_file(&video_tmp).await;
+                    let _ = tokio::fs::remove_file(&audio_tmp).await;
+                }
+
+                Err(CoreError::Media(
+                    "YouTube 当前限制了该清晰度的直接轨道获取，建议尝试较低的免组件直下清晰度，或在桌面端下载后同步至手机。".to_string(),
+                ))
+            }
+            _ => Err(CoreError::InvalidOperation(
+                "当前平台不支持原生 DASH 轨道下载。".to_string(),
             )),
         }
     }
@@ -3559,16 +4610,14 @@ impl VideoPlatformResolver {
         Some(final_mp4)
     }
 
-    async fn fetch_bilibili_progressive_streams(bvid: &str, cid: i64) -> Vec<Url> {
-        Self::fetch_bilibili_progressive_streams_with_options(bvid, cid, None, None).await
-    }
-
-    async fn fetch_bilibili_progressive_streams_with_options(
+    async fn fetch_bilibili_progressive_streams_detailed(
         bvid: &str,
         cid: i64,
         preferred_qn: Option<u32>,
         cookie_header: Option<&str>,
-    ) -> Vec<Url> {
+        headers: &BTreeMap<String, String>,
+        signed_in: bool,
+    ) -> Vec<VideoDirectStream> {
         let mut qn_order: Vec<u32> = Vec::new();
         if let Some(qn) = preferred_qn {
             qn_order.push(qn);
@@ -3579,44 +4628,39 @@ impl VideoPlatformResolver {
             }
         }
 
-        let mut candidates = Vec::new();
-        let mut seen = HashSet::new();
-
         for qn in qn_order {
             let Some(root) =
                 Self::fetch_bilibili_playurl_payload(bvid, cid, qn, false, cookie_header).await
             else {
                 continue;
             };
-            let Some(first) = root
-                .get("data")
-                .and_then(|d| d.get("durl"))
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(Value::as_object)
-            else {
-                continue;
-            };
-
-            if let Some(u) = normalized_https_url(first.get("url").and_then(Value::as_str)) {
-                if seen.insert(u.as_str().to_string()) {
-                    candidates.push(u);
-                }
-            }
-            if let Some(backups) = first.get("backup_url").and_then(Value::as_array) {
-                for b in backups {
-                    if let Some(u) = normalized_https_url(b.as_str()) {
-                        if seen.insert(u.as_str().to_string()) {
-                            candidates.push(u);
-                        }
-                    }
-                }
-            }
-            if !candidates.is_empty() {
-                break;
+            let streams = parse_bilibili_progressive_response(&root, headers, signed_in);
+            if !streams.is_empty() {
+                return streams;
             }
         }
-        candidates
+        Vec::new()
+    }
+
+    async fn fetch_bilibili_progressive_streams_with_options(
+        bvid: &str,
+        cid: i64,
+        preferred_qn: Option<u32>,
+        cookie_header: Option<&str>,
+    ) -> Vec<Url> {
+        let headers = BTreeMap::new();
+        Self::fetch_bilibili_progressive_streams_detailed(
+            bvid,
+            cid,
+            preferred_qn,
+            cookie_header,
+            &headers,
+            cookie_header.is_some(),
+        )
+        .await
+        .into_iter()
+        .filter_map(|s| Url::parse(&s.url).ok())
+        .collect()
     }
 
     async fn download_youtube_video_with_options(
@@ -4476,6 +5520,1019 @@ pub fn parse_bilibili_quality_options(
     options
 }
 
+fn is_valid_dash_byte_range(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((start, end)) = trimmed.split_once('-') else {
+        return false;
+    };
+    let (Ok(s), Ok(e)) = (start.parse::<u64>(), end.parse::<u64>()) else {
+        return false;
+    };
+    e >= s
+}
+
+fn collect_bilibili_dash_urls(obj: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for key in ["baseUrl", "base_url", "url"] {
+        if let Some(u) = normalized_https_url(obj.get(key).and_then(Value::as_str)) {
+            if u.scheme() == "https"
+                && SocialPostResolver::is_safe_public_media_url(&u)
+                && seen.insert(u.as_str().to_string())
+            {
+                out.push(u.to_string());
+            }
+        }
+    }
+    for key in ["backupUrl", "backup_url"] {
+        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(u) = normalized_https_url(item.as_str()) {
+                    if u.scheme() == "https"
+                        && SocialPostResolver::is_safe_public_media_url(&u)
+                        && seen.insert(u.as_str().to_string())
+                    {
+                        out.push(u.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_dash_segment_ranges(obj: &Value) -> Option<(String, String)> {
+    let sb = obj
+        .get("SegmentBase")
+        .or_else(|| obj.get("segment_base"))
+        .and_then(Value::as_object)?;
+    let init = sb
+        .get("Initialization")
+        .or_else(|| sb.get("initialization"))
+        .and_then(Value::as_str)
+        .map(str::trim)?;
+    let index = sb
+        .get("indexRange")
+        .or_else(|| sb.get("index_range"))
+        .and_then(Value::as_str)
+        .map(str::trim)?;
+    if is_valid_dash_byte_range(init) && is_valid_dash_byte_range(index) {
+        Some((init.to_string(), index.to_string()))
+    } else {
+        None
+    }
+}
+
+fn bilibili_dash_audio_codec_rank(codecs: &str) -> u8 {
+    let lower = codecs.trim().to_ascii_lowercase();
+    if lower.starts_with("mp4a") {
+        3
+    } else if lower.starts_with("opus") {
+        2
+    } else if lower.contains("flac") || lower.contains("ec-3") || lower.contains("ac-3") {
+        0
+    } else {
+        1
+    }
+}
+
+/// Parses Bilibili `/x/player/wbi/playurl?fnval=4048&fourk=1` JSON into a full multi-resolution
+/// `VideoDashManifest` (preserving all codec variants per unlocked `qn` so the browser can select
+/// the best hardware-supported codec via `MediaSource.isTypeSupported`) plus `locked_qualities`
+/// for higher tiers gated by login or VIP (`大会员`).
+pub fn parse_bilibili_dash_playback(
+    playurl_root: &Value,
+    headers: &BTreeMap<String, String>,
+    signed_in: bool,
+    is_vip: bool,
+) -> (Option<VideoDashManifest>, Vec<VideoLockedQualityOption>) {
+    let Some(data) = playurl_root.get("data").and_then(Value::as_object) else {
+        return (None, Vec::new());
+    };
+
+    let mut qn_descriptions: BTreeMap<u32, String> = BTreeMap::new();
+    if let (Some(qns), Some(descs)) = (
+        data.get("accept_quality").and_then(Value::as_array),
+        data.get("accept_description").and_then(Value::as_array),
+    ) {
+        for (q, d) in qns.iter().zip(descs.iter()) {
+            if let (Some(qn), Some(desc)) = (
+                parse_i64(Some(q)).and_then(|n| u32::try_from(n).ok()),
+                d.as_str().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                qn_descriptions.insert(qn, desc.to_string());
+            }
+        }
+    }
+
+    let mut video_tracks: Vec<VideoDashVideoTrack> = Vec::new();
+    let mut audio_tracks: Vec<VideoDashAudioTrack> = Vec::new();
+    let mut unlocked_qns: HashSet<u32> = HashSet::new();
+    let mut duration_ms: u64 = parse_f64(data.get("timelength"))
+        .filter(|&ms| ms > 0.0)
+        .map(|ms| ms.round() as u64)
+        .unwrap_or(0);
+    let mut min_buffer_time_ms: u64 = 1500;
+
+    if let Some(dash) = data.get("dash").and_then(Value::as_object) {
+        if let Some(d_sec) = parse_f64(dash.get("duration")).filter(|&d| d > 0.0) {
+            duration_ms = (d_sec * 1000.0).round() as u64;
+        }
+        if let Some(mbt) = parse_f64(dash.get("minBufferTime")).filter(|&v| v > 0.0) {
+            min_buffer_time_ms = ((mbt * 1000.0).round() as u64).clamp(1500, 10_000);
+        }
+
+        if let Some(videos) = dash.get("video").and_then(Value::as_array) {
+            for (idx, v) in videos.iter().enumerate() {
+                let Some(qn) = parse_i64(v.get("id")).and_then(|n| u32::try_from(n).ok()) else {
+                    continue;
+                };
+                let Some((init_range, index_range)) = extract_dash_segment_ranges(v) else {
+                    continue;
+                };
+                let urls = collect_bilibili_dash_urls(v);
+                let Some((base_url, backup_slice)) = urls.split_first() else {
+                    continue;
+                };
+                let (default_height, default_label, default_badge) = bilibili_qn_meta(qn);
+                let width = parse_i64(v.get("width"))
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&w| w > 0);
+                let height = parse_i64(v.get("height"))
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&h| h > 0)
+                    .unwrap_or(default_height);
+                let bandwidth = parse_i64(v.get("bandwidth"))
+                    .and_then(|n| u64::try_from(n).ok())
+                    .filter(|&b| b > 0)
+                    .unwrap_or(1_500_000);
+                let mime_type = v
+                    .get("mimeType")
+                    .or_else(|| v.get("mime_type"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("video/"))
+                    .unwrap_or("video/mp4")
+                    .to_string();
+                let codecid = parse_i64(v.get("codecid")).unwrap_or(0);
+                let codecs = v
+                    .get("codecs")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| match codecid {
+                        12 => "hev1.1.6.L150.90".to_string(),
+                        13 => "av01.0.08M.08".to_string(),
+                        _ => "avc1.640028".to_string(),
+                    });
+                let codec_label = normalize_video_codec_label(&codecs)
+                    .or_else(|| bilibili_codecid_label(codecid));
+                let frame_rate_str = v
+                    .get("frameRate")
+                    .filter(|&x| !x.is_null())
+                    .or_else(|| v.get("frame_rate"))
+                    .and_then(|val| {
+                        val.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                val.as_f64().filter(|&f| f > 0.0).map(|f| format!("{f:.3}"))
+                            })
+                    });
+                let fps = frame_rate_str
+                    .as_deref()
+                    .and_then(|s| {
+                        if let Some((num, den)) = s.split_once('/') {
+                            let n = num.trim().parse::<f64>().ok()?;
+                            let d = den.trim().parse::<f64>().ok()?;
+                            (d > 0.0).then_some(n / d)
+                        } else {
+                            s.parse::<f64>().ok()
+                        }
+                    })
+                    .map(|f| f.round() as u32)
+                    .filter(|&f| f > 0)
+                    .or(if qn == 116 { Some(60) } else { None });
+                let sar = v
+                    .get("sar")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let label = qn_descriptions
+                    .get(&qn)
+                    .cloned()
+                    .unwrap_or_else(|| default_label.to_string());
+
+                unlocked_qns.insert(qn);
+                video_tracks.push(VideoDashVideoTrack {
+                    id: format!("bili-v-{qn}-c{codecid}-{idx}"),
+                    label,
+                    height,
+                    width,
+                    fps,
+                    bandwidth,
+                    mime_type,
+                    codecs,
+                    codec_label,
+                    base_url: base_url.clone(),
+                    backup_urls: backup_slice.to_vec(),
+                    init_range,
+                    index_range,
+                    frame_rate: frame_rate_str,
+                    sar,
+                    badge: default_badge.map(str::to_string),
+                    bilibili_qn: Some(qn),
+                });
+            }
+        }
+
+        if let Some(audios) = dash.get("audio").and_then(Value::as_array) {
+            for (idx, a) in audios.iter().enumerate() {
+                let Some((init_range, index_range)) = extract_dash_segment_ranges(a) else {
+                    continue;
+                };
+                let urls = collect_bilibili_dash_urls(a);
+                let Some((base_url, backup_slice)) = urls.split_first() else {
+                    continue;
+                };
+                let aid = parse_i64(a.get("id")).unwrap_or(idx as i64);
+                let bandwidth = parse_i64(a.get("bandwidth"))
+                    .and_then(|n| u64::try_from(n).ok())
+                    .filter(|&b| b > 0)
+                    .unwrap_or(128_000);
+                let mime_type = a
+                    .get("mimeType")
+                    .or_else(|| a.get("mime_type"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("audio/"))
+                    .unwrap_or("audio/mp4")
+                    .to_string();
+                let codecs = a
+                    .get("codecs")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("mp4a.40.2")
+                    .to_string();
+                if bilibili_dash_audio_codec_rank(&codecs) == 0 {
+                    continue;
+                }
+                audio_tracks.push(VideoDashAudioTrack {
+                    id: format!("bili-a-{aid}-{idx}"),
+                    bandwidth,
+                    mime_type,
+                    codecs,
+                    base_url: base_url.clone(),
+                    backup_urls: backup_slice.to_vec(),
+                    init_range,
+                    index_range,
+                });
+            }
+        }
+    }
+
+    video_tracks.sort_by(|a, b| {
+        b.bilibili_qn
+            .unwrap_or(0)
+            .cmp(&a.bilibili_qn.unwrap_or(0))
+            .then_with(|| {
+                let rank_of = |label: Option<&str>| match label {
+                    Some("H.264") => 3u8,
+                    Some("AV1") => 2u8,
+                    Some("HEVC") => 1u8,
+                    _ => 0u8,
+                };
+                rank_of(b.codec_label.as_deref()).cmp(&rank_of(a.codec_label.as_deref()))
+            })
+            .then_with(|| b.bandwidth.cmp(&a.bandwidth))
+    });
+    audio_tracks.sort_by(|a, b| {
+        bilibili_dash_audio_codec_rank(&b.codecs)
+            .cmp(&bilibili_dash_audio_codec_rank(&a.codecs))
+            .then_with(|| b.bandwidth.cmp(&a.bandwidth))
+    });
+
+    let mut locked_qualities = Vec::new();
+    for (&qn, desc) in qn_descriptions.iter().rev() {
+        if unlocked_qns.contains(&qn) || qn < 80 {
+            continue;
+        }
+        let (default_height, _, default_badge) = bilibili_qn_meta(qn);
+        let is_vip_tier = qn >= 112;
+        let requires_login = !signed_in || !is_vip_tier;
+        let requires_vip = is_vip_tier && !is_vip;
+        if !requires_login && !requires_vip {
+            continue;
+        }
+        let badge = if !signed_in {
+            Some("需登录".to_string())
+        } else if requires_vip {
+            Some("需大会员".to_string())
+        } else {
+            default_badge.map(str::to_string)
+        };
+        locked_qualities.push(VideoLockedQualityOption {
+            id: format!("bili:locked:{qn}"),
+            label: desc.clone(),
+            height: default_height,
+            fps: if qn == 116 { Some(60) } else { None },
+            badge,
+            requires_login: !signed_in,
+            requires_vip,
+            bilibili_qn: Some(qn),
+        });
+    }
+
+    let manifest = if !video_tracks.is_empty() && duration_ms > 0 {
+        Some(VideoDashManifest {
+            duration_ms,
+            min_buffer_time_ms,
+            http_headers: headers.clone(),
+            video_tracks,
+            audio_tracks,
+        })
+    } else {
+        None
+    };
+
+    (manifest, locked_qualities)
+}
+
+fn split_mime_and_codecs(raw_mime: &str) -> Option<(String, String)> {
+    let base = raw_mime.split(';').next()?.trim().to_ascii_lowercase();
+    if base.is_empty() {
+        return None;
+    }
+    let start = raw_mime.find("codecs=\"")? + "codecs=\"".len();
+    let rest = &raw_mime[start..];
+    let end = rest.find('"')?;
+    let codecs = rest[..end].trim();
+    if codecs.is_empty() {
+        return None;
+    }
+    Some((base, codecs.to_string()))
+}
+
+fn extract_youtube_range_pair(obj: &Value, field: &str) -> Option<String> {
+    let range = obj.get(field)?.as_object()?;
+    let start = parse_i64(range.get("start")).and_then(|v| u64::try_from(v).ok())?;
+    let end = parse_i64(range.get("end")).and_then(|v| u64::try_from(v).ok())?;
+    (end >= start).then(|| format!("{start}-{end}"))
+}
+
+/// Parses YouTube InnerTube `/youtubei/v1/player` `streamingData.adaptiveFormats` into a
+/// `VideoDashManifest` (`SegmentBase` fMP4/WebM) for zero-download MSE playback with full
+/// resolution selection (`360P`–`4K`).
+pub fn parse_youtube_innertube_dash_manifest(
+    payload: &Value,
+    headers: &BTreeMap<String, String>,
+) -> Option<VideoDashManifest> {
+    let adaptive = payload
+        .get("streamingData")?
+        .get("adaptiveFormats")?
+        .as_array()?;
+
+    let mut duration_ms: u64 = payload
+        .get("videoDetails")
+        .and_then(|v| parse_f64(v.get("lengthSeconds")))
+        .filter(|&s| s > 0.0)
+        .map(|s| (s * 1000.0).round() as u64)
+        .unwrap_or(0);
+
+    let mut video_tracks: Vec<VideoDashVideoTrack> = Vec::new();
+    let mut audio_tracks: Vec<VideoDashAudioTrack> = Vec::new();
+
+    for (idx, entry) in adaptive.iter().enumerate() {
+        let Some(url_str) = entry.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(u) = Url::parse(url_str) else {
+            continue;
+        };
+        if u.scheme() != "https" || !SocialPostResolver::is_safe_public_media_url(&u) {
+            continue;
+        }
+        let Some(init_range) = extract_youtube_range_pair(entry, "initRange") else {
+            continue;
+        };
+        let Some(index_range) = extract_youtube_range_pair(entry, "indexRange") else {
+            continue;
+        };
+        let raw_mime = entry.get("mimeType").and_then(Value::as_str).unwrap_or("");
+        let Some((mime_type, codecs)) = split_mime_and_codecs(raw_mime) else {
+            continue;
+        };
+        if duration_ms == 0 {
+            if let Some(approx) = parse_i64(entry.get("approxDurationMs"))
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|&v| v > 0)
+            {
+                duration_ms = approx;
+            }
+        }
+        let itag = parse_i64(entry.get("itag")).unwrap_or(idx as i64);
+        let bandwidth = parse_i64(entry.get("bitrate"))
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|&b| b > 0)
+            .unwrap_or(1_000_000);
+
+        if mime_type == "video/mp4" || mime_type == "video/webm" {
+            let Some(raw_height) = parse_i64(entry.get("height"))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&h| h >= 240)
+            else {
+                continue;
+            };
+            let width = parse_i64(entry.get("width"))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&w| w > 0);
+            let fps = parse_i64(entry.get("fps"))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&f| f > 0);
+            let bucket_h = canonical_resolution_bucket(raw_height);
+            let codec_label = normalize_video_codec_label(&codecs);
+            video_tracks.push(VideoDashVideoTrack {
+                id: format!("yt-v-{itag}-{idx}"),
+                label: quality_label_for_height(bucket_h, fps),
+                height: bucket_h,
+                width,
+                fps,
+                bandwidth,
+                mime_type,
+                codecs,
+                codec_label,
+                base_url: u.to_string(),
+                backup_urls: Vec::new(),
+                init_range,
+                index_range,
+                frame_rate: fps.map(|f| f.to_string()),
+                sar: None,
+                badge: quality_badge_for_height(bucket_h, fps),
+                bilibili_qn: None,
+            });
+        } else if mime_type == "audio/mp4" || mime_type == "audio/webm" {
+            audio_tracks.push(VideoDashAudioTrack {
+                id: format!("yt-a-{itag}-{idx}"),
+                bandwidth,
+                mime_type,
+                codecs,
+                base_url: u.to_string(),
+                backup_urls: Vec::new(),
+                init_range,
+                index_range,
+            });
+        }
+    }
+
+    if video_tracks.is_empty() || audio_tracks.is_empty() || duration_ms == 0 {
+        return None;
+    }
+
+    video_tracks.sort_by(|a, b| {
+        let codec_rank = |label: Option<&str>| match label {
+            Some("H.264") => 3u8,
+            Some("VP9") => 2u8,
+            Some("AV1") => 1u8,
+            _ => 0u8,
+        };
+        b.height
+            .cmp(&a.height)
+            .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
+            .then_with(|| {
+                codec_rank(b.codec_label.as_deref()).cmp(&codec_rank(a.codec_label.as_deref()))
+            })
+            .then_with(|| b.bandwidth.cmp(&a.bandwidth))
+    });
+    audio_tracks.sort_by(|a, b| {
+        let rank = |mime: &str| if mime == "audio/mp4" { 2u8 } else { 1u8 };
+        rank(&b.mime_type)
+            .cmp(&rank(&a.mime_type))
+            .then_with(|| b.bandwidth.cmp(&a.bandwidth))
+    });
+
+    Some(VideoDashManifest {
+        duration_ms,
+        min_buffer_time_ms: 1500,
+        http_headers: headers.clone(),
+        video_tracks,
+        audio_tracks,
+    })
+}
+
+/// Parses `yt-dlp --dump-single-json` output into playable multi-resolution direct streams
+/// (deduplicated progressive MP4 streams sorted highest-first + adaptive HLS `.m3u8` manifests).
+pub fn parse_yt_dlp_playback_streams(
+    json: &Value,
+    default_referer: Option<&str>,
+) -> Vec<VideoDirectStream> {
+    let Some(formats) = json.get("formats").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    let mut best_progressive_by_height: BTreeMap<u32, (VideoDirectStream, (u32, u64))> =
+        BTreeMap::new();
+    let mut hls_manifests: Vec<(VideoDirectStream, u32)> = Vec::new();
+    let mut seen_hls = HashSet::new();
+
+    for f in formats {
+        let Some(url_str) = f.get("url").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let Ok(u) = Url::parse(url_str) else {
+            continue;
+        };
+        if u.scheme() != "https" || !SocialPostResolver::is_safe_public_media_url(&u) {
+            continue;
+        }
+        let vcodec = f
+            .get("vcodec")
+            .and_then(Value::as_str)
+            .unwrap_or("none")
+            .trim();
+        let acodec = f
+            .get("acodec")
+            .and_then(Value::as_str)
+            .unwrap_or("none")
+            .trim();
+        let has_video = !vcodec.is_empty() && !vcodec.eq_ignore_ascii_case("none");
+        let has_audio = !acodec.is_empty() && !acodec.eq_ignore_ascii_case("none");
+        let protocol = f
+            .get("protocol")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ext = f
+            .get("ext")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let mut headers = BTreeMap::new();
+        headers.insert("User-Agent".to_string(), BROWSER_UA.to_string());
+        if let Some(r) = default_referer {
+            headers.insert("Referer".to_string(), r.to_string());
+        }
+        if let Some(hobj) = f.get("http_headers").and_then(Value::as_object) {
+            if let Some(r) = hobj
+                .get("Referer")
+                .or_else(|| hobj.get("referer"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                headers.insert("Referer".to_string(), r.to_string());
+            }
+        }
+
+        let raw_h = parse_i64(f.get("height"))
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&h| h >= 144);
+        let raw_w = parse_i64(f.get("width"))
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&w| w > 0);
+        let short_edge = match (raw_w, raw_h) {
+            (Some(w), Some(h)) => Some(canonical_resolution_bucket(w.min(h))),
+            (None, Some(h)) => Some(canonical_resolution_bucket(h)),
+            _ => None,
+        };
+        let fps_f64 = parse_f64(f.get("fps")).filter(|&v| v > 0.0);
+        let fps = fps_f64.map(|v| v.round() as u32);
+        let bitrate = parse_f64(f.get("tbr"))
+            .filter(|&v| v > 0.0)
+            .map(|kbps| (kbps * 1000.0).round() as u64);
+        let video_bitrate_bps = parse_f64(f.get("vbr"))
+            .filter(|&v| v > 0.0)
+            .map(|kbps| (kbps * 1000.0).round() as u64);
+        let audio_bitrate_bps = parse_f64(f.get("abr"))
+            .filter(|&v| v > 0.0)
+            .map(|kbps| (kbps * 1000.0).round() as u64);
+        let file_size_bytes = parse_i64(f.get("filesize"))
+            .or_else(|| parse_i64(f.get("filesize_approx")))
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|&b| b > 0);
+        let duration_seconds = parse_f64(f.get("duration"))
+            .or_else(|| parse_f64(json.get("duration")))
+            .filter(|&d| d > 0.0);
+        let audio_sample_rate = parse_i64(f.get("asr"))
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&sr| sr > 0);
+        let audio_channels = parse_i64(f.get("audio_channels"))
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|&ch| ch > 0);
+        let audio_codec = normalize_audio_codec_label(acodec);
+        let format_note = f
+            .get("format_note")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        // Adaptive HLS manifest (`m3u8` / `m3u8_native`) carrying both video and audio
+        if (protocol.contains("m3u8") || is_hls_url(&u)) && has_video && has_audio {
+            if let Some(manifest_str) = f.get("manifest_url").and_then(Value::as_str) {
+                if let Ok(mu) = Url::parse(manifest_str.trim()) {
+                    if mu.scheme() == "https"
+                        && SocialPostResolver::is_safe_public_media_url(&mu)
+                        && seen_hls.insert(mu.as_str().to_string())
+                    {
+                        let mut master =
+                            VideoDirectStream::simple(mu.to_string(), headers.clone(), true);
+                        master.id = Some("ytdlp:hls:master".to_string());
+                        master.label = Some("自适应高清 (HLS)".to_string());
+                        master.badge = Some("自适应".to_string());
+                        master.stream_info = build_basic_stream_metadata(
+                            None,
+                            Some(mu.as_str()),
+                            true,
+                            duration_seconds,
+                            master.label.as_deref(),
+                        );
+                        hls_manifests.push((master, 10_000));
+                    }
+                }
+            }
+            if seen_hls.insert(u.as_str().to_string()) {
+                let h = short_edge.unwrap_or(0);
+                let vcodec_label = normalize_video_codec_label(vcodec);
+                let label = short_edge
+                    .map(|bh| quality_label_for_height(bh, fps))
+                    .or_else(|| Some("自适应流 (HLS)".to_string()));
+                let mut stream_info = VideoTechnicalMetadata {
+                    container_format: Some("HLS".to_string()),
+                    mime_type: Some("application/vnd.apple.mpegurl".to_string()),
+                    width: raw_w,
+                    height: raw_h,
+                    duration_seconds,
+                    file_size_bytes,
+                    overall_bitrate_bps: bitrate,
+                    video_codec: vcodec_label.clone(),
+                    video_bitrate_bps,
+                    frame_rate: fps_f64,
+                    audio_codec: audio_codec.clone(),
+                    audio_bitrate_bps,
+                    audio_sample_rate,
+                    audio_channels,
+                    quality_label: format_note.clone().or_else(|| label.clone()),
+                    ..Default::default()
+                };
+                stream_info.sanitize();
+                let stream = VideoDirectStream {
+                    url: u.to_string(),
+                    http_headers: headers,
+                    is_hls: true,
+                    id: Some(format!("ytdlp:hls:{h}")),
+                    label,
+                    height: short_edge,
+                    width: raw_w,
+                    fps,
+                    codec: vcodec_label,
+                    bitrate,
+                    badge: short_edge.and_then(|bh| quality_badge_for_height(bh, fps)),
+                    stream_info: (!stream_info.is_empty()).then_some(stream_info),
+                };
+                hls_manifests.push((stream, h));
+            }
+            continue;
+        }
+
+        // Progressive muxed MP4/WebM directly playable via HTTP Range `<video>`
+        if has_video
+            && has_audio
+            && matches!(protocol.as_str(), "" | "https" | "http")
+            && matches!(ext.as_str(), "" | "mp4" | "m4v" | "webm")
+        {
+            let Some(bucket_h) = short_edge else {
+                continue;
+            };
+            let codec = normalize_video_codec_label(vcodec);
+            let label = Some(quality_label_for_height(bucket_h, fps));
+            let container = match ext.as_str() {
+                "webm" => Some("WebM".to_string()),
+                "mp4" | "m4v" => Some("MP4".to_string()),
+                _ => container_format_from_mime_or_url(None, Some(u.as_str()), false),
+            };
+            let mime_type = match container.as_deref() {
+                Some("WebM") => Some("video/webm".to_string()),
+                Some("MP4") => Some("video/mp4".to_string()),
+                _ => None,
+            };
+            let mut stream_info = VideoTechnicalMetadata {
+                container_format: container,
+                mime_type,
+                width: raw_w,
+                height: raw_h,
+                duration_seconds,
+                file_size_bytes,
+                overall_bitrate_bps: bitrate,
+                video_codec: codec.clone(),
+                video_bitrate_bps,
+                frame_rate: fps_f64,
+                audio_codec,
+                audio_bitrate_bps,
+                audio_sample_rate,
+                audio_channels,
+                quality_label: format_note.or_else(|| label.clone()),
+                ..Default::default()
+            };
+            stream_info.sanitize();
+            let stream = VideoDirectStream {
+                url: u.to_string(),
+                http_headers: headers,
+                is_hls: false,
+                id: Some(format!("ytdlp:prog:{bucket_h}")),
+                label,
+                height: Some(bucket_h),
+                width: raw_w,
+                fps,
+                codec,
+                bitrate,
+                badge: quality_badge_for_height(bucket_h, fps),
+                stream_info: (!stream_info.is_empty()).then_some(stream_info),
+            };
+            let score = (fps.unwrap_or(0), bitrate.unwrap_or(0));
+            best_progressive_by_height
+                .entry(bucket_h)
+                .and_modify(|(existing, best)| {
+                    if score > *best {
+                        *existing = stream.clone();
+                        *best = score;
+                    }
+                })
+                .or_insert((stream, score));
+        }
+    }
+
+    let mut out: Vec<VideoDirectStream> = best_progressive_by_height
+        .into_values()
+        .rev()
+        .map(|(s, _)| s)
+        .collect();
+    hls_manifests.sort_by_key(|(_, h)| std::cmp::Reverse(*h));
+    if let Some((best_hls, _)) = hls_manifests.into_iter().next() {
+        out.push(best_hls);
+    }
+    out
+}
+
+/// Parses `https://player.vimeo.com/video/{id}/config` JSON into multi-resolution progressive MP4
+/// streams (sorted highest-first) plus adaptive HLS `.m3u8` manifests without requiring `yt-dlp`.
+pub fn parse_vimeo_player_config_streams(
+    config: &Value,
+    canonical_url: &Url,
+) -> Vec<VideoDirectStream> {
+    let Some(files) = config.get("request").and_then(|r| r.get("files")) else {
+        return Vec::new();
+    };
+    let duration_seconds = config
+        .get("video")
+        .and_then(|v| parse_f64(v.get("duration")))
+        .filter(|&d| d > 0.0);
+
+    let mut headers = BTreeMap::new();
+    headers.insert("User-Agent".to_string(), BROWSER_UA.to_string());
+    headers.insert("Referer".to_string(), canonical_url.to_string());
+
+    let mut progressive_by_height: BTreeMap<u32, (VideoDirectStream, u32)> = BTreeMap::new();
+    let mut seen = HashSet::new();
+
+    if let Some(list) = files.get("progressive").and_then(Value::as_array) {
+        for item in list {
+            let Some(url_str) = item.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(u) = Url::parse(url_str.trim()) else {
+                continue;
+            };
+            if u.scheme() != "https" || !SocialPostResolver::is_safe_public_media_url(&u) {
+                continue;
+            }
+            let raw_h = parse_i64(item.get("height"))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&h| h >= 144);
+            let raw_w = parse_i64(item.get("width"))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&w| w > 0);
+            let fps = parse_f64(item.get("fps"))
+                .filter(|&f| f > 0.0)
+                .map(|f| f.round() as u32);
+            let bucket_h = raw_h.map(canonical_resolution_bucket).unwrap_or(720);
+            let label = quality_label_for_height(bucket_h, fps);
+            let badge = quality_badge_for_height(bucket_h, fps);
+            let mut stream = VideoDirectStream::simple(u.to_string(), headers.clone(), false);
+            stream.id = Some(format!("vimeo:prog:{bucket_h}"));
+            stream.label = Some(label.clone());
+            stream.height = Some(bucket_h);
+            stream.width = raw_w;
+            stream.fps = fps;
+            stream.codec = Some("H.264".to_string());
+            stream.badge = badge;
+            stream.stream_info = build_basic_stream_metadata(
+                None,
+                Some(u.as_str()),
+                false,
+                duration_seconds,
+                Some(label.as_str()),
+            );
+            let score = fps.unwrap_or(0);
+            progressive_by_height
+                .entry(bucket_h)
+                .and_modify(|(existing, best_fps)| {
+                    if score > *best_fps {
+                        *existing = stream.clone();
+                        *best_fps = score;
+                    }
+                })
+                .or_insert((stream, score));
+        }
+    }
+
+    let mut out: Vec<VideoDirectStream> = Vec::new();
+    for (s, _) in progressive_by_height.into_values().rev() {
+        if seen.insert(s.url.clone()) {
+            out.push(s);
+        }
+    }
+
+    // Also include adaptive HLS master manifest from `request.files.hls.cdns`
+    if let Some(hls_obj) = files.get("hls").and_then(Value::as_object) {
+        let default_cdn = hls_obj.get("default_cdn").and_then(Value::as_str);
+        if let Some(cdns) = hls_obj.get("cdns").and_then(Value::as_object) {
+            let preferred = default_cdn
+                .and_then(|name| cdns.get(name))
+                .into_iter()
+                .chain(cdns.values());
+            for cdn in preferred {
+                let Some(url_str) = cdn.get("url").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Ok(u) = Url::parse(url_str.trim()) else {
+                    continue;
+                };
+                if u.scheme() != "https" || !SocialPostResolver::is_safe_public_media_url(&u) {
+                    continue;
+                }
+                if seen.insert(u.as_str().to_string()) {
+                    let mut stream =
+                        VideoDirectStream::simple(u.to_string(), headers.clone(), true);
+                    stream.id = Some("vimeo:hls:auto".to_string());
+                    stream.label = Some("自适应高清 (HLS)".to_string());
+                    stream.badge = Some("自适应".to_string());
+                    stream.stream_info = build_basic_stream_metadata(
+                        None,
+                        Some(u.as_str()),
+                        true,
+                        duration_seconds,
+                        stream.label.as_deref(),
+                    );
+                    out.push(stream);
+                    break;
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Parses `https://www.dailymotion.com/player/metadata/video/{code}` JSON into adaptive HLS `.m3u8`
+/// (and any direct progressive MP4 qualities) without requiring `yt-dlp`.
+pub fn parse_dailymotion_metadata_streams(
+    payload: &Value,
+    canonical_url: &Url,
+) -> Vec<VideoDirectStream> {
+    let Some(qualities) = payload.get("qualities").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let duration_seconds = parse_f64(payload.get("duration")).filter(|&d| d > 0.0);
+
+    let mut headers = BTreeMap::new();
+    headers.insert("User-Agent".to_string(), BROWSER_UA.to_string());
+    headers.insert("Referer".to_string(), canonical_url.to_string());
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    // Prioritize `auto` HLS master playlist (contains all resolutions natively in ExoPlayer)
+    if let Some(auto_entries) = qualities.get("auto").and_then(Value::as_array) {
+        for entry in auto_entries {
+            let Some(url_str) = entry.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(u) = Url::parse(url_str.trim()) else {
+                continue;
+            };
+            if u.scheme() != "https" || !SocialPostResolver::is_safe_public_media_url(&u) {
+                continue;
+            }
+            let mime = entry
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_hls = mime.contains("mpegurl") || is_hls_url(&u);
+            if seen.insert(u.as_str().to_string()) {
+                let mut stream = VideoDirectStream::simple(u.to_string(), headers.clone(), is_hls);
+                stream.id = Some("dm:hls:auto".to_string());
+                stream.label = Some(if is_hls {
+                    "自适应高清 (HLS)".to_string()
+                } else {
+                    "高清直链".to_string()
+                });
+                stream.badge = is_hls.then(|| "自适应".to_string());
+                stream.stream_info = build_basic_stream_metadata(
+                    None,
+                    Some(u.as_str()),
+                    is_hls,
+                    duration_seconds,
+                    stream.label.as_deref(),
+                );
+                out.push(stream);
+                break;
+            }
+        }
+    }
+
+    // Collect any explicit numeric progressive MP4 qualities (`1080`, `720`, `480`, `380`)
+    let mut progressive: Vec<(u32, VideoDirectStream)> = Vec::new();
+    for (key, val) in qualities {
+        if key == "auto" {
+            continue;
+        }
+        let Ok(raw_h) = key.trim().parse::<u32>() else {
+            continue;
+        };
+        if raw_h < 144 {
+            continue;
+        }
+        let Some(entries) = val.as_array() else {
+            continue;
+        };
+        for entry in entries {
+            let Some(url_str) = entry.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(u) = Url::parse(url_str.trim()) else {
+                continue;
+            };
+            if u.scheme() != "https" || !SocialPostResolver::is_safe_public_media_url(&u) {
+                continue;
+            }
+            let mime = entry
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if mime.contains("mpegurl") || is_hls_url(&u) {
+                continue;
+            }
+            if seen.insert(u.as_str().to_string()) {
+                let bucket_h = canonical_resolution_bucket(raw_h);
+                let label = quality_label_for_height(bucket_h, None);
+                let mut stream = VideoDirectStream::simple(u.to_string(), headers.clone(), false);
+                stream.id = Some(format!("dm:prog:{bucket_h}"));
+                stream.label = Some(label.clone());
+                stream.height = Some(bucket_h);
+                stream.codec = Some("H.264".to_string());
+                stream.badge = quality_badge_for_height(bucket_h, None);
+                stream.stream_info = build_basic_stream_metadata(
+                    None,
+                    Some(u.as_str()),
+                    false,
+                    duration_seconds,
+                    Some(label.as_str()),
+                );
+                progressive.push((bucket_h, stream));
+            }
+        }
+    }
+    progressive.sort_by_key(|(h, _)| std::cmp::Reverse(*h));
+    for (_, s) in progressive {
+        out.push(s);
+    }
+
+    out
+}
+
+/// Infers `(width, height)` hints embedded in direct CDN video URL paths (such as X/Twitter
+/// `video.twimg.com/.../vid/avc1/1280x720/...mp4`) so single-stream social players display real
+/// resolution tags cleanly.
+pub fn infer_stream_dimensions_from_url(url: &Url) -> Option<(u32, u32)> {
+    for seg in url.path_segments()? {
+        if let Some((w_raw, h_raw)) = seg.split_once('x').or_else(|| seg.split_once('X')) {
+            if let (Ok(w), Ok(h)) = (w_raw.parse::<u32>(), h_raw.parse::<u32>()) {
+                if (144..=7680).contains(&w) && (144..=7680).contains(&h) {
+                    return Some((w, h));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Parses YouTube InnerTube `/youtubei/v1/player` `streamingData` into quality options when
 /// `yt-dlp` is not yet installed (progressive streams are directly downloadable; adaptive 1080p+
 /// streams clearly indicate one-click high-res engine installation).
@@ -4906,7 +6963,320 @@ fn extract_codec_from_mime(mime: &str) -> Option<String> {
     let start = mime.find("codecs=\"")? + "codecs=\"".len();
     let rest = &mime[start..];
     let end = rest.find('"').unwrap_or(rest.len());
-    normalize_video_codec_label(&rest[..end])
+    let first = rest[..end].split(',').next()?.trim();
+    normalize_video_codec_label(first)
+}
+
+fn normalize_audio_codec_label(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "none" {
+        return None;
+    }
+    if lower.starts_with("mp4a") || lower.contains("aac") {
+        Some("AAC".to_string())
+    } else if lower.contains("opus") {
+        Some("Opus".to_string())
+    } else if lower.starts_with("ec-3") || lower.contains("eac3") || lower.contains("ec3") {
+        Some("E-AC-3".to_string())
+    } else if lower.starts_with("ac-3") || lower.contains("ac3") {
+        Some("AC-3".to_string())
+    } else if lower.contains("flac") {
+        Some("FLAC".to_string())
+    } else if lower.contains("vorbis") {
+        Some("Vorbis".to_string())
+    } else if lower.contains("mp3") {
+        Some("MP3".to_string())
+    } else {
+        Some(raw.split('.').next().unwrap_or(raw).to_ascii_uppercase())
+    }
+}
+
+fn extract_audio_codec_from_mime(mime: &str) -> Option<String> {
+    let start = mime.find("codecs=\"")? + "codecs=\"".len();
+    let rest = &mime[start..];
+    let end = rest.find('"').unwrap_or(rest.len());
+    for token in rest[..end].split(',').skip(1) {
+        if let Some(label) = normalize_audio_codec_label(token) {
+            return Some(label);
+        }
+    }
+    None
+}
+
+fn container_format_from_mime_or_url(
+    mime: Option<&str>,
+    url: Option<&str>,
+    is_hls: bool,
+) -> Option<String> {
+    if is_hls {
+        return Some("HLS".to_string());
+    }
+    if let Some(m) = mime.map(|s| s.to_ascii_lowercase()) {
+        if m.contains("mpegurl") {
+            return Some("HLS".to_string());
+        }
+        if m.contains("mp4") || m.contains("m4v") {
+            return Some("MP4".to_string());
+        }
+        if m.contains("webm") {
+            return Some("WebM".to_string());
+        }
+        if m.contains("quicktime") {
+            return Some("MOV".to_string());
+        }
+        if m.contains("matroska") {
+            return Some("MKV".to_string());
+        }
+        if m.contains("flv") {
+            return Some("FLV".to_string());
+        }
+        if m.contains("mp2t") {
+            return Some("MPEG-TS".to_string());
+        }
+    }
+    if let Some(u) = url {
+        let path_lower = Url::parse(u)
+            .ok()
+            .map(|parsed| parsed.path().to_ascii_lowercase())
+            .unwrap_or_else(|| u.to_ascii_lowercase());
+        if path_lower.ends_with(".m3u8") {
+            return Some("HLS".to_string());
+        }
+        if path_lower.ends_with(".mp4") || path_lower.ends_with(".m4v") {
+            return Some("MP4".to_string());
+        }
+        if path_lower.ends_with(".webm") {
+            return Some("WebM".to_string());
+        }
+        if path_lower.ends_with(".mov") {
+            return Some("MOV".to_string());
+        }
+        if path_lower.ends_with(".mkv") {
+            return Some("MKV".to_string());
+        }
+        if path_lower.ends_with(".flv") {
+            return Some("FLV".to_string());
+        }
+    }
+    None
+}
+
+fn build_basic_stream_metadata(
+    mime: Option<&str>,
+    url: Option<&str>,
+    is_hls: bool,
+    duration_seconds: Option<f64>,
+    quality_label: Option<&str>,
+) -> Option<VideoTechnicalMetadata> {
+    let container_format = container_format_from_mime_or_url(mime, url, is_hls);
+    let mut meta = VideoTechnicalMetadata {
+        container_format,
+        mime_type: mime
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        duration_seconds: duration_seconds.filter(|&d| d > 0.0),
+        quality_label: quality_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        ..Default::default()
+    };
+    meta.sanitize();
+    (!meta.is_empty()).then_some(meta)
+}
+
+fn parse_frame_rate_str(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val = if let Some((num, den)) = trimmed.split_once('/') {
+        let n = num.trim().parse::<f64>().ok()?;
+        let d = den.trim().parse::<f64>().ok()?;
+        (d > 0.0).then_some(n / d)?
+    } else {
+        trimmed.parse::<f64>().ok()?
+    };
+    (val.is_finite() && val > 0.0 && val <= 480.0).then_some(val)
+}
+
+pub fn video_metadata_from_dash_manifest(
+    manifest: &VideoDashManifest,
+) -> Option<VideoTechnicalMetadata> {
+    let video = manifest.video_tracks.first()?;
+    let audio = manifest.audio_tracks.first();
+    let duration_seconds =
+        (manifest.duration_ms > 0).then_some(manifest.duration_ms as f64 / 1000.0);
+    let frame_rate = video
+        .frame_rate
+        .as_deref()
+        .and_then(parse_frame_rate_str)
+        .or_else(|| video.fps.map(f64::from));
+    let video_bitrate_bps = (video.bandwidth > 0).then_some(video.bandwidth);
+    let audio_bitrate_bps = audio.and_then(|a| (a.bandwidth > 0).then_some(a.bandwidth));
+    let overall_bitrate_bps = match (video_bitrate_bps, audio_bitrate_bps) {
+        (Some(v), Some(a)) => Some(v.saturating_add(a)),
+        (Some(v), None) => Some(v),
+        _ => None,
+    };
+    let mut meta = VideoTechnicalMetadata {
+        container_format: container_format_from_mime_or_url(Some(&video.mime_type), None, false)
+            .or_else(|| Some("MP4".to_string())),
+        mime_type: Some(video.mime_type.clone()),
+        width: video.width,
+        height: (video.height > 0).then_some(video.height),
+        duration_seconds,
+        overall_bitrate_bps,
+        video_codec: video
+            .codec_label
+            .clone()
+            .or_else(|| normalize_video_codec_label(&video.codecs)),
+        video_bitrate_bps,
+        frame_rate,
+        audio_codec: audio.and_then(|a| normalize_audio_codec_label(&a.codecs)),
+        audio_bitrate_bps,
+        quality_label: Some(video.label.clone()),
+        ..Default::default()
+    };
+    meta.sanitize();
+    (!meta.is_empty()).then_some(meta)
+}
+
+/// Parses a Bilibili `/x/player/wbi/playurl` progressive (`durl`) JSON response into
+/// `VideoDirectStream` candidates enriched with container, codec, exact stream byte size,
+/// duration, derived bitrate, and quality description.
+pub fn parse_bilibili_progressive_response(
+    root: &Value,
+    headers: &BTreeMap<String, String>,
+    signed_in: bool,
+) -> Vec<VideoDirectStream> {
+    let Some(data) = root.get("data").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let Some(first) = data
+        .get("durl")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+
+    let actual_qn = parse_i64(data.get("quality"))
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    let mut qn_desc: Option<String> = None;
+    if let (Some(qn), Some(qns), Some(descs)) = (
+        actual_qn,
+        data.get("accept_quality").and_then(Value::as_array),
+        data.get("accept_description").and_then(Value::as_array),
+    ) {
+        for (q, d) in qns.iter().zip(descs.iter()) {
+            if parse_i64(Some(q)).and_then(|v| u32::try_from(v).ok()) == Some(qn) {
+                if let Some(label) = d.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    qn_desc = Some(label.to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    let (default_height, default_label, default_badge) = match actual_qn {
+        Some(qn) => bilibili_qn_meta(qn),
+        None => {
+            if signed_in {
+                (720, "720P 高清", None)
+            } else {
+                (480, "480P 清晰", None)
+            }
+        }
+    };
+    let quality_label = qn_desc.unwrap_or_else(|| default_label.to_string());
+
+    let raw_format = data
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let container_format = if raw_format.contains("flv") {
+        "FLV".to_string()
+    } else {
+        "MP4".to_string()
+    };
+    let mime_type = if container_format == "FLV" {
+        "video/x-flv".to_string()
+    } else {
+        "video/mp4".to_string()
+    };
+    let codecid = parse_i64(data.get("video_codecid")).unwrap_or(7);
+    let video_codec = bilibili_codecid_label(codecid).or_else(|| Some("H.264".to_string()));
+
+    let size_bytes = parse_i64(first.get("size"))
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|&b| b > 0);
+    let duration_ms = parse_f64(first.get("length"))
+        .or_else(|| parse_f64(data.get("timelength")))
+        .filter(|&ms| ms > 0.0);
+    let duration_seconds = duration_ms.map(|ms| ms / 1000.0);
+    let overall_bitrate_bps = match (size_bytes, duration_seconds) {
+        (Some(sz), Some(dur)) if dur > 0.25 => {
+            let bps = ((sz as f64) * 8.0 / dur).round();
+            (bps.is_finite() && bps > 0.0).then_some(bps as u64)
+        }
+        _ => None,
+    };
+
+    let mut info = VideoTechnicalMetadata {
+        container_format: Some(container_format),
+        mime_type: Some(mime_type),
+        width: None,
+        height: Some(default_height),
+        duration_seconds,
+        file_size_bytes: size_bytes,
+        overall_bitrate_bps,
+        video_codec: video_codec.clone(),
+        quality_label: Some(quality_label.clone()),
+        ..Default::default()
+    };
+    info.sanitize();
+
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(u) = normalized_https_url(first.get("url").and_then(Value::as_str)) {
+        if SocialPostResolver::is_safe_public_media_url(&u) && seen.insert(u.as_str().to_string()) {
+            urls.push(u);
+        }
+    }
+    if let Some(backups) = first.get("backup_url").and_then(Value::as_array) {
+        for b in backups {
+            if let Some(u) = normalized_https_url(b.as_str()) {
+                if SocialPostResolver::is_safe_public_media_url(&u)
+                    && seen.insert(u.as_str().to_string())
+                {
+                    urls.push(u);
+                }
+            }
+        }
+    }
+
+    urls.into_iter()
+        .enumerate()
+        .map(|(idx, u)| VideoDirectStream {
+            url: u.to_string(),
+            http_headers: headers.clone(),
+            is_hls: false,
+            id: Some(format!("bili:durl:{idx}")),
+            label: Some(quality_label.clone()),
+            height: Some(default_height),
+            width: None,
+            fps: None,
+            codec: video_codec.clone(),
+            bitrate: overall_bitrate_bps,
+            badge: default_badge.map(str::to_string),
+            stream_info: (!info.is_empty()).then(|| info.clone()),
+        })
+        .collect()
 }
 
 fn build_height_format_selector(height: u32, allow_dash_merge: bool) -> String {
@@ -5243,7 +7613,7 @@ fn parse_f64(value: Option<&Value>) -> Option<f64> {
 }
 
 const STREAM_PROXY_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
-const STREAM_PROXY_MAX_RANGE_BYTES: u64 = 4 * 1024 * 1024;
+const STREAM_PROXY_MAX_RANGE_BYTES: u64 = 16 * 1024 * 1024;
 const STREAM_PROXY_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -5387,11 +7757,12 @@ pub async fn fetch_video_stream_chunk(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    if !is_allowed_video_stream_content_type(raw_content_type.as_deref()) {
+    if !is_allowed_video_stream_content_type_for_url(raw_content_type.as_deref(), resp.url()) {
         return Err(VideoStreamProxyError::Forbidden(
             "Upstream returned disallowed non-media Content-Type",
         ));
     }
+    let final_url = resp.url().clone();
     let content_range = resp
         .headers()
         .get(reqwest::header::CONTENT_RANGE)
@@ -5407,7 +7778,7 @@ pub async fn fetch_video_stream_chunk(
 
     if is_head {
         let content_type =
-            normalize_video_stream_content_type(raw_content_type.as_deref(), resp.url(), &[]);
+            normalize_video_stream_content_type(raw_content_type.as_deref(), &final_url, &[]);
         return Ok(VideoStreamProxyResponse {
             status,
             content_type,
@@ -5438,17 +7809,170 @@ pub async fn fetch_video_stream_chunk(
         bytes.extend_from_slice(&chunk);
     }
 
-    let content_type =
-        normalize_video_stream_content_type(raw_content_type.as_deref(), resp.url(), &bytes);
+    let mut content_type =
+        normalize_video_stream_content_type(raw_content_type.as_deref(), &final_url, &bytes);
+    let is_hls_manifest = is_hls_content_type(&content_type)
+        || (bytes.len() <= 2 * 1024 * 1024
+            && std::str::from_utf8(&bytes).ok().is_some_and(|s| {
+                s.trim_start_matches('\u{feff}')
+                    .trim_start()
+                    .starts_with("#EXTM3U")
+            }));
+    let mut final_content_range = content_range;
+    if is_hls_manifest {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            let rewritten = rewrite_hls_playlist_for_proxy(
+                text,
+                &final_url,
+                safe_referer.as_deref(),
+                ua_preset,
+            );
+            bytes = rewritten.into_bytes();
+            content_type = "application/vnd.apple.mpegurl".to_string();
+            final_content_range = None;
+        }
+    }
 
     Ok(VideoStreamProxyResponse {
         status,
         content_type,
-        content_range,
+        content_range: final_content_range,
         content_length: Some(bytes.len() as u64),
         accept_ranges,
         bytes,
     })
+}
+
+fn is_hls_content_type(ct: &str) -> bool {
+    let base = ct
+        .split(';')
+        .next()
+        .unwrap_or(ct)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "application/vnd.apple.mpegurl" | "application/x-mpegurl" | "audio/mpegurl"
+    )
+}
+
+fn build_video_stream_proxy_url(
+    target: &Url,
+    referer: Option<&str>,
+    ua_preset: Option<&str>,
+) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair("url", target.as_str());
+    if let Some(r) = referer.map(str::trim).filter(|s| !s.is_empty()) {
+        serializer.append_pair("referer", r);
+    }
+    if let Some(ua) = ua_preset
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "browser")
+    {
+        serializer.append_pair("ua", ua);
+    }
+    format!(
+        "http://charkle-media.localhost/proxy-video-stream?{}",
+        serializer.finish()
+    )
+}
+
+fn resolve_and_proxy_hls_uri(
+    raw_uri: &str,
+    final_base_url: &Url,
+    referer: Option<&str>,
+    ua_preset: Option<&str>,
+) -> Option<String> {
+    let trimmed = raw_uri.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved = final_base_url.join(trimmed).ok()?;
+    if resolved.scheme() != "https" || !SocialPostResolver::is_safe_public_media_url(&resolved) {
+        return None;
+    }
+    Some(build_video_stream_proxy_url(&resolved, referer, ua_preset))
+}
+
+fn rewrite_hls_tag_uri_attributes(
+    line: &str,
+    final_base_url: &Url,
+    referer: Option<&str>,
+    ua_preset: Option<&str>,
+) -> Option<String> {
+    if !line.contains("URI=\"") {
+        return Some(line.to_string());
+    }
+    let mut out = String::with_capacity(line.len() + 96);
+    let mut rest = line;
+    while let Some(pos) = rest.find("URI=\"") {
+        out.push_str(&rest[..pos + 5]);
+        let after = &rest[pos + 5..];
+        let end_quote = after.find('"')?;
+        let raw_uri = &after[..end_quote];
+        let proxied = resolve_and_proxy_hls_uri(raw_uri, final_base_url, referer, ua_preset)?;
+        out.push_str(&proxied);
+        out.push('"');
+        rest = &after[end_quote + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Rewrites every media segment URI, variant playlist URI, and `#EXT-X-*` `URI="..."` attribute
+/// in an HLS `.m3u8` playlist against `final_base_url` (post-redirect) into strict-CSP
+/// `http://charkle-media.localhost/proxy-video-stream?...` URLs while rejecting any non-HTTPS or
+/// private-network SSRF targets.
+pub fn rewrite_hls_playlist_for_proxy(
+    playlist: &str,
+    final_base_url: &Url,
+    referer: Option<&str>,
+    ua_preset: Option<&str>,
+) -> String {
+    let cleaned = playlist.trim_start_matches('\u{feff}');
+    let mut lines_out: Vec<String> = Vec::new();
+    for raw_line in cleaned.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            lines_out.push(String::new());
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if let Some(rewritten_tag) =
+                rewrite_hls_tag_uri_attributes(trimmed, final_base_url, referer, ua_preset)
+            {
+                lines_out.push(rewritten_tag);
+            }
+            continue;
+        }
+        if let Some(proxied) =
+            resolve_and_proxy_hls_uri(trimmed, final_base_url, referer, ua_preset)
+        {
+            lines_out.push(proxied);
+        }
+    }
+    lines_out.join("\n")
+}
+
+fn is_allowed_video_stream_content_type_for_url(upstream_ct: Option<&str>, url: &Url) -> bool {
+    if is_allowed_video_stream_content_type(upstream_ct) {
+        return true;
+    }
+    if is_hls_url(url) {
+        if let Some(ct) = upstream_ct {
+            let base = ct
+                .split(';')
+                .next()
+                .unwrap_or(ct)
+                .trim()
+                .to_ascii_lowercase();
+            if base == "text/plain" || base == "application/octet-stream" {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_allowed_video_stream_content_type(upstream_ct: Option<&str>) -> bool {
@@ -5466,6 +7990,7 @@ fn is_allowed_video_stream_content_type(upstream_ct: Option<&str>) -> bool {
                 | "binary/octet-stream"
                 | "application/vnd.apple.mpegurl"
                 | "application/x-mpegurl"
+                | "audio/mpegurl"
                 | "application/dash+xml"
                 | "application/mp4"
         )
@@ -5645,10 +8170,9 @@ fn sanitized_file_name(raw: &str) -> String {
     }
 }
 
-/// Extracts and parses the balanced JSON object assigned to `window.__INITIAL_STATE__ = {...}`
-/// in a Bilibili desktop watch page HTML document.
-fn extract_bilibili_initial_state_json(html: &str) -> Option<Value> {
-    let marker = "window.__INITIAL_STATE__";
+/// Extracts and parses a balanced JSON object assigned after `<marker> = {...}` inside an HTML
+/// script tag (used by both Bilibili `window.__INITIAL_STATE__` and YouTube `ytInitialPlayerResponse`).
+fn extract_assigned_json_object(html: &str, marker: &str) -> Option<Value> {
     let pos = html.find(marker)?;
     let after = &html[pos + marker.len()..];
     let eq_pos = after.find('=')?;
@@ -5690,6 +8214,12 @@ fn extract_bilibili_initial_state_json(html: &str) -> Option<Value> {
     }
     let slice = &rest[..end_idx?];
     serde_json::from_str::<Value>(slice).ok()
+}
+
+/// Extracts and parses the balanced JSON object assigned to `window.__INITIAL_STATE__ = {...}`
+/// in a Bilibili desktop watch page HTML document.
+fn extract_bilibili_initial_state_json(html: &str) -> Option<Value> {
+    extract_assigned_json_object(html, "window.__INITIAL_STATE__")
 }
 
 #[cfg(test)]
@@ -5780,5 +8310,437 @@ mod security_regression_tests {
         assert!(out.status.success());
         // Output is capped at max_stdout_bytes while child completes cleanly.
         assert_eq!(out.stdout.len(), 16 * 1024);
+    }
+
+    #[test]
+    fn youtube_watch_html_parser_extracts_description_duration_and_chapters() {
+        let html = r#"
+            <html><head><title>Test</title></head><body>
+            <script>
+            var ytInitialPlayerResponse = {"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Sample MV","lengthSeconds":"213","channelId":"UCuAXFkgsw1L7xaCfnd5JJOw","shortDescription":"Official music video with {braces} inside string.\n00:00 Intro\n01:05 Chorus","viewCount":"123456","author":"Sample Artist"},"microformat":{"playerMicroformatRenderer":{"publishDate":"2026-05-01"}}};
+            </script>
+            </body></html>
+        "#;
+        let parsed = VideoPlatformResolver::parse_youtube_watch_html_player_response(html)
+            .expect("should parse ytInitialPlayerResponse");
+        assert_eq!(parsed["videoDetails"]["title"].as_str(), Some("Sample MV"));
+        assert_eq!(
+            parsed["videoDetails"]["lengthSeconds"].as_str(),
+            Some("213")
+        );
+        let desc = parsed["videoDetails"]["shortDescription"]
+            .as_str()
+            .unwrap_or("");
+        assert!(desc.contains("{braces}"));
+        let chapters = VideoPlatformResolver::extract_timestamp_chapters(desc);
+        assert_eq!(chapters, vec!["00:00 Intro", "01:05 Chorus"]);
+        assert!(
+            VideoPlatformResolver::parse_youtube_watch_html_player_response("<html></html>")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn bilibili_dash_parser_extracts_multi_codec_tracks_and_login_vip_locks() {
+        let playurl = json!({
+            "code": 0,
+            "data": {
+                "timelength": 185000,
+                "accept_quality": [120, 116, 80, 64, 32],
+                "accept_description": ["4K 超清", "1080P 60帧", "1080P 高清", "720P 高清", "480P 清晰"],
+                "dash": {
+                    "duration": 185,
+                    "minBufferTime": 1.5,
+                    "video": [
+                        {
+                            "id": 80,
+                            "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/v1080-avc.m4s?sig=1",
+                            "backupUrl": [
+                                "https://upos-hz-mirrorakam.akamaized.net/v1080-avc-bak.m4s?sig=1",
+                                "http://127.0.0.1/evil.m4s"
+                            ],
+                            "bandwidth": 3200000,
+                            "mimeType": "video/mp4",
+                            "codecs": "avc1.640032",
+                            "width": 1920,
+                            "height": 1080,
+                            "frameRate": "30.000",
+                            "sar": "1:1",
+                            "codecid": 7,
+                            "SegmentBase": { "Initialization": "0-991", "indexRange": "992-2100" }
+                        },
+                        {
+                            "id": 80,
+                            "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/v1080-hevc.m4s?sig=2",
+                            "bandwidth": 2400000,
+                            "mimeType": "video/mp4",
+                            "codecs": "hev1.1.6.L120.90",
+                            "width": 1920,
+                            "height": 1080,
+                            "frameRate": "30.000",
+                            "codecid": 12,
+                            "SegmentBase": { "Initialization": "0-1010", "indexRange": "1011-2200" }
+                        },
+                        {
+                            "id": 64,
+                            "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/v720-avc.m4s?sig=3",
+                            "bandwidth": 1400000,
+                            "mimeType": "video/mp4",
+                            "codecs": "avc1.64001F",
+                            "width": 1280,
+                            "height": 720,
+                            "frameRate": "30.000",
+                            "codecid": 7,
+                            "SegmentBase": { "Initialization": "0-980", "indexRange": "981-2000" }
+                        }
+                    ],
+                    "audio": [
+                        {
+                            "id": 30280,
+                            "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/a192.m4s?sig=a1",
+                            "bandwidth": 192000,
+                            "mimeType": "audio/mp4",
+                            "codecs": "mp4a.40.2",
+                            "SegmentBase": { "Initialization": "0-900", "indexRange": "901-1800" }
+                        },
+                        {
+                            "id": 30251,
+                            "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/aflac.m4s?sig=a2",
+                            "bandwidth": 900000,
+                            "mimeType": "audio/mp4",
+                            "codecs": "fLaC",
+                            "SegmentBase": { "Initialization": "0-900", "indexRange": "901-1800" }
+                        }
+                    ]
+                }
+            }
+        });
+
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Referer".to_string(),
+            "https://www.bilibili.com/video/BV1GJ411x7h7".to_string(),
+        );
+
+        // Signed-in regular member (non-VIP): 1080P & 720P unlocked with both AVC+HEVC preserved;
+        // 4K and 1080P60 surfaced as VIP-locked qualities; private backup URL and FLAC audio filtered.
+        let (manifest, locked) = parse_bilibili_dash_playback(&playurl, &headers, true, false);
+        let manifest = manifest.expect("DASH manifest should parse");
+        assert_eq!(manifest.duration_ms, 185_000);
+        assert_eq!(manifest.video_tracks.len(), 3);
+        assert_eq!(manifest.video_tracks[0].bilibili_qn, Some(80));
+        assert_eq!(
+            manifest.video_tracks[0].codec_label.as_deref(),
+            Some("H.264")
+        );
+        assert_eq!(manifest.video_tracks[0].backup_urls.len(), 1);
+        assert!(manifest.video_tracks[0].backup_urls[0].contains("akamaized.net"));
+        assert_eq!(manifest.audio_tracks.len(), 1);
+        assert_eq!(manifest.audio_tracks[0].codecs, "mp4a.40.2");
+
+        assert_eq!(locked.len(), 2);
+        assert_eq!(locked[0].bilibili_qn, Some(120));
+        assert!(locked[0].requires_vip);
+        assert!(!locked[0].requires_login);
+        assert_eq!(locked[1].bilibili_qn, Some(116));
+        assert!(locked[1].requires_vip);
+        assert_eq!(locked[1].fps, Some(60));
+    }
+
+    #[test]
+    fn youtube_innertube_dash_and_yt_dlp_stream_parsers_extract_adaptive_and_hls() {
+        let innertube = json!({
+            "videoDetails": { "lengthSeconds": "240" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 313,
+                        "url": "https://rr1---sn-demo.googlevideo.com/videoplayback?itag=313",
+                        "mimeType": "video/webm; codecs=\"vp09.00.51.08.01.01.01.01.00\"",
+                        "bitrate": 12000000,
+                        "width": 3840,
+                        "height": 2160,
+                        "fps": 30,
+                        "initRange": { "start": "0", "end": "219" },
+                        "indexRange": { "start": "220", "end": "1480" }
+                    },
+                    {
+                        "itag": 137,
+                        "url": "https://rr1---sn-demo.googlevideo.com/videoplayback?itag=137",
+                        "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                        "bitrate": 4500000,
+                        "width": 1920,
+                        "height": 1080,
+                        "fps": 30,
+                        "initRange": { "start": "0", "end": "740" },
+                        "indexRange": { "start": "741", "end": "1950" }
+                    },
+                    {
+                        "itag": 140,
+                        "url": "https://rr1---sn-demo.googlevideo.com/videoplayback?itag=140",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 130000,
+                        "initRange": { "start": "0", "end": "631" },
+                        "indexRange": { "start": "632", "end": "1520" }
+                    }
+                ]
+            }
+        });
+        let headers = BTreeMap::new();
+        let dash = parse_youtube_innertube_dash_manifest(&innertube, &headers)
+            .expect("YouTube DASH manifest should parse");
+        assert_eq!(dash.duration_ms, 240_000);
+        assert_eq!(dash.video_tracks.len(), 2);
+        assert_eq!(dash.video_tracks[0].height, 2160);
+        assert_eq!(dash.video_tracks[0].codec_label.as_deref(), Some("VP9"));
+        assert_eq!(dash.video_tracks[1].height, 1080);
+        assert_eq!(dash.video_tracks[1].codec_label.as_deref(), Some("H.264"));
+        assert_eq!(dash.audio_tracks.len(), 1);
+
+        let ytdlp_json = json!({
+            "formats": [
+                {
+                    "url": "https://cdn.example.com/v720.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1.64001F",
+                    "acodec": "mp4a.40.2",
+                    "width": 1280,
+                    "height": 720,
+                    "fps": 30.0,
+                    "tbr": 1800.0
+                },
+                {
+                    "url": "https://cdn.example.com/v1080.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1.640028",
+                    "acodec": "mp4a.40.2",
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 60.0,
+                    "tbr": 4200.0
+                },
+                {
+                    "url": "https://cdn.example.com/hls/v1080.m3u8",
+                    "manifest_url": "https://cdn.example.com/hls/master.m3u8",
+                    "ext": "mp4",
+                    "protocol": "m3u8_native",
+                    "vcodec": "avc1.640028",
+                    "acodec": "mp4a.40.2",
+                    "width": 1920,
+                    "height": 1080
+                }
+            ]
+        });
+        let streams = parse_yt_dlp_playback_streams(&ytdlp_json, Some("https://www.douyin.com/"));
+        assert_eq!(streams.len(), 3);
+        assert_eq!(streams[0].height, Some(1080));
+        assert_eq!(streams[0].fps, Some(60));
+        assert!(!streams[0].is_hls);
+        assert_eq!(streams[1].height, Some(720));
+        assert!(streams[2].is_hls);
+        assert!(streams[2].url.contains("master.m3u8"));
+    }
+
+    #[test]
+    fn hls_playlist_rewriter_resolves_relative_uris_attributes_and_blocks_ssrf() {
+        let base =
+            Url::parse("https://manifest.googlevideo.com/api/manifest/hls_variant/index.m3u8")
+                .unwrap();
+        let playlist = "\
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MAP:URI=\"init/header.mp4\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\",NAME=\"Main\",URI=\"audio/index.m3u8\"
+#EXT-X-KEY:METHOD=AES-128,URI=\"http://127.0.0.1:8080/key\"
+#EXTINF:4.0,
+segments/seg001.m4s?token=abc
+#EXTINF:4.0,
+http://169.254.169.254/latest/meta-data/
+#EXTINF:4.0,
+https://rr1---sn-demo.googlevideo.com/seg002.m4s
+#EXT-X-ENDLIST";
+
+        let rewritten = rewrite_hls_playlist_for_proxy(
+            playlist,
+            &base,
+            Some("https://www.youtube.com/"),
+            Some("ios-youtube"),
+        );
+
+        assert!(rewritten.contains(
+            "URI=\"http://charkle-media.localhost/proxy-video-stream?url=https%3A%2F%2Fmanifest.googlevideo.com%2Fapi%2Fmanifest%2Fhls_variant%2Finit%2Fheader.mp4"
+        ));
+        assert!(rewritten.contains("ua=ios-youtube"));
+        assert!(rewritten.contains(
+            "http://charkle-media.localhost/proxy-video-stream?url=https%3A%2F%2Fmanifest.googlevideo.com%2Fapi%2Fmanifest%2Fhls_variant%2Fsegments%2Fseg001.m4s%3Ftoken%3Dabc"
+        ));
+        assert!(rewritten.contains(
+            "http://charkle-media.localhost/proxy-video-stream?url=https%3A%2F%2Frr1---sn-demo.googlevideo.com%2Fseg002.m4s"
+        ));
+        // SSRF / non-HTTPS targets must be completely stripped
+        assert!(!rewritten.contains("127.0.0.1"));
+        assert!(!rewritten.contains("169.254.169.254"));
+    }
+
+    #[test]
+    fn compute_bounded_upstream_range_preserves_2mb_open_and_16mb_closed_dash_segments() {
+        assert_eq!(
+            compute_bounded_upstream_range(Some("bytes=0-")).as_deref(),
+            Some("bytes=0-2097151")
+        );
+        // 6 MiB closed 4K DASH segment passes through untruncated
+        assert_eq!(
+            compute_bounded_upstream_range(Some("bytes=0-6291455")).as_deref(),
+            Some("bytes=0-6291455")
+        );
+        // Oversized range is clamped to 16 MiB body cap
+        assert_eq!(
+            compute_bounded_upstream_range(Some("bytes=100-999999999")).as_deref(),
+            Some("bytes=100-16777315")
+        );
+    }
+
+    #[test]
+    fn vimeo_dailymotion_and_cdn_dimension_parsers_extract_multi_quality_streams() {
+        let vimeo_url = Url::parse("https://vimeo.com/123456789").unwrap();
+        let vimeo_cfg = json!({
+            "video": { "duration": 95.0 },
+            "request": {
+                "files": {
+                    "progressive": [
+                        { "url": "https://vod.vimeocdn.com/360.mp4", "width": 640, "height": 360, "fps": 30 },
+                        { "url": "https://vod.vimeocdn.com/1080.mp4", "width": 1920, "height": 1080, "fps": 60 },
+                        { "url": "http://127.0.0.1/evil.mp4", "width": 1920, "height": 1080 }
+                    ],
+                    "hls": {
+                        "default_cdn": "fastly",
+                        "cdns": {
+                            "fastly": { "url": "https://skyfire.vimeocdn.com/master.m3u8" }
+                        }
+                    }
+                }
+            }
+        });
+        let vimeo_streams = parse_vimeo_player_config_streams(&vimeo_cfg, &vimeo_url);
+        assert_eq!(vimeo_streams.len(), 3);
+        assert_eq!(vimeo_streams[0].height, Some(1080));
+        assert_eq!(vimeo_streams[0].fps, Some(60));
+        assert!(!vimeo_streams[0].is_hls);
+        assert_eq!(vimeo_streams[1].height, Some(360));
+        assert!(vimeo_streams[2].is_hls);
+        assert!(vimeo_streams[2].url.contains("master.m3u8"));
+
+        let dm_url = Url::parse("https://www.dailymotion.com/video/x8abcde").unwrap();
+        let dm_meta = json!({
+            "duration": 180,
+            "qualities": {
+                "auto": [
+                    { "type": "application/x-mpegURL", "url": "https://www.dailymotion.com/cdn/manifest/video/x8abcde.m3u8" }
+                ],
+                "720": [
+                    { "type": "video/mp4", "url": "https://vod.dmcdn.net/x8abcde_720.mp4" }
+                ]
+            }
+        });
+        let dm_streams = parse_dailymotion_metadata_streams(&dm_meta, &dm_url);
+        assert_eq!(dm_streams.len(), 2);
+        assert!(dm_streams[0].is_hls);
+        assert_eq!(dm_streams[1].height, Some(720));
+
+        let x_url = Url::parse("https://video.twimg.com/ext_tw_video/12345/pu/vid/avc1/1280x720/clip.mp4").unwrap();
+        assert_eq!(infer_stream_dimensions_from_url(&x_url), Some((1280, 720)));
+    }
+
+    #[test]
+    fn parse_bilibili_progressive_response_and_dash_manifest_populate_video_technical_metadata() {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Referer".to_string(),
+            "https://www.bilibili.com/video/BV1xx411c7mD".to_string(),
+        );
+        let prog_json = json!({
+            "code": 0,
+            "data": {
+                "quality": 64,
+                "format": "mp4720",
+                "timelength": 236000,
+                "video_codecid": 7,
+                "accept_quality": [80, 64, 32],
+                "accept_description": ["高清 1080P", "高清 720P", "清晰 480P"],
+                "durl": [
+                    {
+                        "length": 236000,
+                        "size": 44250000,
+                        "url": "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/demo.mp4",
+                        "backup_url": ["https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/demo.mp4"]
+                    }
+                ]
+            }
+        });
+
+        let streams = parse_bilibili_progressive_response(&prog_json, &headers, true);
+        assert_eq!(streams.len(), 2);
+        let info = streams[0]
+            .stream_info
+            .as_ref()
+            .expect("progressive stream should carry VideoTechnicalMetadata");
+        assert_eq!(info.container_format.as_deref(), Some("MP4"));
+        assert_eq!(info.video_codec.as_deref(), Some("H.264"));
+        assert_eq!(info.height, Some(720));
+        assert_eq!(info.file_size_bytes, Some(44_250_000));
+        assert_eq!(info.quality_label.as_deref(), Some("高清 720P"));
+        assert!((info.duration_seconds.unwrap() - 236.0).abs() < 0.01);
+        assert!(info.overall_bitrate_bps.unwrap() > 1_400_000);
+
+        let dash_json = json!({
+            "code": 0,
+            "data": {
+                "timelength": 236000,
+                "accept_quality": [80],
+                "accept_description": ["高清 1080P"],
+                "dash": {
+                    "duration": 236,
+                    "minBufferTime": 1.5,
+                    "video": [
+                        {
+                            "id": 80,
+                            "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/v1080.m4s",
+                            "bandwidth": 3200000,
+                            "mimeType": "video/mp4",
+                            "codecs": "avc1.640028",
+                            "width": 1920,
+                            "height": 1080,
+                            "frameRate": "30000/1001",
+                            "codecid": 7,
+                            "SegmentBase": { "Initialization": "0-999", "indexRange": "1000-2000" }
+                        }
+                    ],
+                    "audio": [
+                        {
+                            "id": 30280,
+                            "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/a192.m4s",
+                            "bandwidth": 192000,
+                            "mimeType": "audio/mp4",
+                            "codecs": "mp4a.40.2",
+                            "SegmentBase": { "Initialization": "0-500", "indexRange": "501-1200" }
+                        }
+                    ]
+                }
+            }
+        });
+        let (manifest, _locked) = parse_bilibili_dash_playback(&dash_json, &headers, true, false);
+        let dash_meta = video_metadata_from_dash_manifest(manifest.as_ref().unwrap())
+            .expect("dash manifest metadata");
+        assert_eq!(dash_meta.container_format.as_deref(), Some("MP4"));
+        assert_eq!(dash_meta.width, Some(1920));
+        assert_eq!(dash_meta.height, Some(1080));
+        assert_eq!(dash_meta.video_codec.as_deref(), Some("H.264"));
+        assert_eq!(dash_meta.video_bitrate_bps, Some(3_200_000));
+        assert_eq!(dash_meta.audio_codec.as_deref(), Some("AAC"));
+        assert_eq!(dash_meta.audio_bitrate_bps, Some(192_000));
+        assert_eq!(dash_meta.overall_bitrate_bps, Some(3_392_000));
+        assert!((dash_meta.frame_rate.unwrap() - 29.97).abs() < 0.05);
     }
 }

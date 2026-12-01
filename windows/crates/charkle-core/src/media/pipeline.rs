@@ -1460,6 +1460,26 @@ impl MediaPipeline {
                 }
                 MediaKind::Video => {
                     poster = self.try_shell_thumbnail(file, 1400).await;
+                    let file_for_probe = file.to_path_buf();
+                    let probed = tokio::task::spawn_blocking(move || {
+                        crate::media::VideoMetadataExtractor::extract_from_path(&file_for_probe)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(meta) = probed {
+                        if let (Some(w), Some(h)) = (meta.width, meta.height) {
+                            if w > 0 && h > 0 {
+                                natural_dims = Some((w as i32, h as i32));
+                            }
+                        }
+                        if asset.duration_seconds.is_none() {
+                            asset.duration_seconds = meta.duration_seconds;
+                        }
+                        let mut rich = asset.rich_metadata.clone().unwrap_or_default();
+                        rich.video_metadata = Some(meta);
+                        asset.rich_metadata = Some(rich);
+                    }
                 }
                 MediaKind::WebBookmark => {
                     if let Some(social_post) = asset
@@ -2043,6 +2063,9 @@ impl MediaPipeline {
         asset.file_size_bytes = digests.bytes;
         asset.is_local_original_cached = true;
         asset.pinned_offline = false;
+        if let Some(ref mut rich) = asset.rich_metadata {
+            rich.video_metadata = None;
+        }
 
         Ok((old_bytes - digests.bytes).max(0))
     }

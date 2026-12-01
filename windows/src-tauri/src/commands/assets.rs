@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
@@ -212,6 +213,22 @@ pub fn hydrate_image_metadata(
     state
         .engine
         .hydrate_image_metadata(uuid)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn hydrate_video_metadata(
+    state: State<'_, AppState>,
+    id: String,
+) -> IpcResult<Option<AssetRecord>> {
+    let uuid = parse_uuid(&id)?;
+    let engine = Arc::clone(&state.engine);
+    tokio::task::spawn_blocking(move || engine.hydrate_video_metadata(uuid))
+        .await
+        .map_err(|e| IpcError {
+            code: "VIDEO_METADATA_HYDRATE_FAILED",
+            message: format!("提取视频元数据任务异常：{e}"),
+        })?
         .map_err(Into::into)
 }
 

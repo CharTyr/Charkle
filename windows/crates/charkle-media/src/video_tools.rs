@@ -126,6 +126,20 @@ fn find_ffmpeg_binary_in(preferred_dir: Option<&Path>) -> Option<PathBuf> {
     find_binary_in_dir_and_path(preferred_dir, names)
 }
 
+/// Locates `ffprobe` in `%LOCALAPPDATA%\Charkle\bin` first, falling back to `PATH`.
+pub fn find_ffprobe_binary() -> Option<PathBuf> {
+    find_ffprobe_binary_in(None)
+}
+
+fn find_ffprobe_binary_in(preferred_dir: Option<&Path>) -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(target_os = "windows") {
+        &["ffprobe.exe", "ffprobe"]
+    } else {
+        &["ffprobe"]
+    };
+    find_binary_in_dir_and_path(preferred_dir, names)
+}
+
 /// Detects a supported JavaScript runtime (`deno` preferred, then `node`) for `yt-dlp`
 /// YouTube challenge evaluation.
 pub fn find_js_runtime() -> Option<(&'static str, PathBuf)> {

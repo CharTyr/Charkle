@@ -50,9 +50,11 @@ import {
   createDefaultQuickLookPreviewPreferences,
   loadQuickLookPreviewPreferences,
   loadVideoDownloadStoragePolicy,
+  mergeVideoTechnicalMetadata,
   saveQuickLookPreviewPreferences,
   saveVideoDownloadStoragePolicy,
   type AccentSource,
+  type ActiveVideoPlaybackState,
   type DeduplicationScanScope,
   type GalleryLayoutMode,
   type QuickLookAssetFormatKey,
@@ -62,6 +64,7 @@ import {
   type SettingsTabId,
   type SidebarDestination,
   type VideoDownloadStoragePolicy,
+  type VideoTechnicalMetadata,
   type WindowSurfaceState,
   type WorkspaceTintSource,
 } from '../types/domain';
@@ -313,6 +316,9 @@ export interface CoordinatorState {
   quickLookPreviewPrefs: QuickLookPreviewPreferences;
   videoDownloadStoragePolicy: VideoDownloadStoragePolicy;
   pendingVideoClipSeek: VideoClipSeekRequest | null;
+  activeVideoPlayback: ActiveVideoPlaybackState | null;
+  streamVideoMetadataByUrl: Record<string, VideoTechnicalMetadata>;
+  cachedVideoMetadataByAssetId: Record<string, VideoTechnicalMetadata>;
   pendingGalleryReveal: GalleryRevealRequest | null;
   jumpOpen: boolean;
   captureOpen: boolean;
@@ -420,6 +426,9 @@ export interface CoordinatorState {
   setVideoDownloadStoragePolicy: (policy: VideoDownloadStoragePolicy) => void;
   requestVideoClipSeek: (req: Omit<VideoClipSeekRequest, 'nonce'>) => void;
   clearPendingVideoClipSeek: () => void;
+  setActiveVideoPlayback: (state: ActiveVideoPlaybackState | null) => void;
+  clearActiveVideoPlayback: (assetId?: string) => void;
+  recordStreamVideoMetadata: (streamUrl: string, metadata: VideoTechnicalMetadata) => void;
   requestGalleryReveal: (req: Omit<GalleryRevealRequest, 'nonce'>) => void;
   clearPendingGalleryReveal: () => void;
   setJumpOpen: (open: boolean) => void;
@@ -479,6 +488,9 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
   quickLookPreviewPrefs: loadQuickLookPreviewPreferences(),
   videoDownloadStoragePolicy: loadVideoDownloadStoragePolicy(),
   pendingVideoClipSeek: null,
+  activeVideoPlayback: null,
+  streamVideoMetadataByUrl: {},
+  cachedVideoMetadataByAssetId: {},
   pendingGalleryReveal: null,
   jumpOpen: false,
   captureOpen: false,
@@ -1109,10 +1121,12 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
     if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
+    const prevPlayback = get().activeVideoPlayback;
     set({
       quickLookAssetId: id,
       quickLookOriginRect: originRect,
       quickLookVersionDiffRequest: null,
+      activeVideoPlayback: prevPlayback?.assetId === id ? prevPlayback : null,
     });
   },
 
@@ -1121,6 +1135,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
       document.activeElement.blur();
     }
     const nonce = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const prevPlayback = get().activeVideoPlayback;
     set({
       quickLookAssetId: assetId,
       quickLookOriginRect: originRect,
@@ -1130,6 +1145,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
         baseAssetId,
         targetAssetId,
       },
+      activeVideoPlayback: prevPlayback?.assetId === assetId ? prevPlayback : null,
     });
   },
 
@@ -1143,6 +1159,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
       quickLookOriginRect: null,
       quickLookVersionDiffRequest: null,
       pendingVideoClipSeek: null,
+      activeVideoPlayback: null,
     });
   },
 
@@ -1203,6 +1220,109 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
 
   clearPendingVideoClipSeek() {
     set({ pendingVideoClipSeek: null });
+  },
+
+  setActiveVideoPlayback(next) {
+    if (!next) {
+      if (get().activeVideoPlayback !== null) {
+        set({ activeVideoPlayback: null });
+      }
+      return;
+    }
+    const state = get();
+    const sniffed = next.streamUrl ? state.streamVideoMetadataByUrl[next.streamUrl] : undefined;
+    const mergedMeta = mergeVideoTechnicalMetadata(next.metadata, sniffed);
+    const normalized: ActiveVideoPlaybackState = {
+      ...next,
+      metadata: mergedMeta,
+    };
+
+    const prev = state.activeVideoPlayback;
+    const samePlayback =
+      prev !== null &&
+      prev.assetId === normalized.assetId &&
+      prev.playbackMode === normalized.playbackMode &&
+      (prev.streamUrl ?? null) === (normalized.streamUrl ?? null) &&
+      (prev.attachmentIndex ?? null) === (normalized.attachmentIndex ?? null) &&
+      (prev.attachmentCount ?? null) === (normalized.attachmentCount ?? null) &&
+      Boolean(prev.isPlaying) === Boolean(normalized.isPlaying) &&
+      JSON.stringify(prev.metadata) === JSON.stringify(normalized.metadata);
+
+    let nextCachedByAsset = state.cachedVideoMetadataByAssetId;
+    if (
+      normalized.playbackMode !== 'socialAttachment' &&
+      Object.keys(mergedMeta).length > 0
+    ) {
+      const prevCached = state.cachedVideoMetadataByAssetId[normalized.assetId];
+      const combinedCached = mergeVideoTechnicalMetadata(mergedMeta, prevCached);
+      if (JSON.stringify(prevCached ?? {}) !== JSON.stringify(combinedCached)) {
+        const entries = Object.entries(state.cachedVideoMetadataByAssetId);
+        const trimmed = entries.length >= 128 ? Object.fromEntries(entries.slice(-96)) : { ...state.cachedVideoMetadataByAssetId };
+        trimmed[normalized.assetId] = combinedCached;
+        nextCachedByAsset = trimmed;
+      }
+    }
+
+    if (samePlayback && nextCachedByAsset === state.cachedVideoMetadataByAssetId) {
+      return;
+    }
+    set({
+      activeVideoPlayback: normalized,
+      cachedVideoMetadataByAssetId: nextCachedByAsset,
+    });
+  },
+
+  clearActiveVideoPlayback(assetId) {
+    const cur = get().activeVideoPlayback;
+    if (!cur) return;
+    if (assetId && cur.assetId !== assetId) return;
+    set({ activeVideoPlayback: null });
+  },
+
+  recordStreamVideoMetadata(streamUrl, metadata) {
+    const cleanUrl = streamUrl.trim();
+    if (!cleanUrl) return;
+    const state = get();
+    const existing = state.streamVideoMetadataByUrl[cleanUrl];
+    const merged = mergeVideoTechnicalMetadata(metadata, existing);
+    if (Object.keys(merged).length === 0) return;
+    if (existing && JSON.stringify(existing) === JSON.stringify(merged)) {
+      return;
+    }
+
+    const entries = Object.entries(state.streamVideoMetadataByUrl);
+    const nextByUrl =
+      entries.length >= 64
+        ? Object.fromEntries(entries.slice(-48))
+        : { ...state.streamVideoMetadataByUrl };
+    nextByUrl[cleanUrl] = merged;
+
+    let nextPlayback = state.activeVideoPlayback;
+    let nextCachedByAsset = state.cachedVideoMetadataByAssetId;
+    if (nextPlayback && nextPlayback.streamUrl === cleanUrl) {
+      const updatedMeta = mergeVideoTechnicalMetadata(nextPlayback.metadata, merged);
+      nextPlayback = {
+        ...nextPlayback,
+        metadata: updatedMeta,
+      };
+      if (nextPlayback.playbackMode !== 'socialAttachment') {
+        const prevCached = state.cachedVideoMetadataByAssetId[nextPlayback.assetId];
+        const combinedCached = mergeVideoTechnicalMetadata(updatedMeta, prevCached);
+        const cacheEntries = Object.entries(state.cachedVideoMetadataByAssetId);
+        const trimmed =
+          cacheEntries.length >= 128
+            ? Object.fromEntries(cacheEntries.slice(-96))
+            : { ...state.cachedVideoMetadataByAssetId };
+        trimmed[nextPlayback.assetId] = combinedCached;
+        nextCachedByAsset = trimmed;
+      }
+    }
+
+    set({
+      streamVideoMetadataByUrl: nextByUrl,
+      activeVideoPlayback: nextPlayback,
+      cachedVideoMetadataByAssetId: nextCachedByAsset,
+    });
   },
 
   requestGalleryReveal(req) {

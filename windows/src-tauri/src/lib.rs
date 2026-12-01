@@ -147,19 +147,36 @@ pub fn run() {
             let app = ctx.app_handle().clone();
             if protocol::is_xhs_proxy_route(&request) {
                 let data_dir = app.state::<AppState>().data_dir.clone();
+                let app_for_emit = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let response = protocol::handle_xhs_proxy_request(&data_dir, &request).await;
+                    let response = protocol::handle_xhs_proxy_request_with_app(
+                        &data_dir,
+                        &request,
+                        Some(&app_for_emit),
+                    )
+                    .await;
                     responder.respond(response);
                 });
             } else if protocol::is_social_proxy_route(&request) {
                 let data_dir = app.state::<AppState>().data_dir.clone();
+                let app_for_emit = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let response = protocol::handle_social_proxy_request(&data_dir, &request).await;
+                    let response = protocol::handle_social_proxy_request_with_app(
+                        &data_dir,
+                        &request,
+                        Some(&app_for_emit),
+                    )
+                    .await;
                     responder.respond(response);
                 });
             } else if protocol::is_video_stream_proxy_route(&request) {
+                let app_for_emit = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let response = protocol::handle_video_stream_proxy_request(&request).await;
+                    let response = protocol::handle_video_stream_proxy_request_with_app(
+                        &request,
+                        Some(&app_for_emit),
+                    )
+                    .await;
                     responder.respond(response);
                 });
             } else if request.method() == "OPTIONS" {
@@ -471,6 +488,7 @@ pub fn run() {
             commands::assets::similar_assets,
             commands::assets::suggest_folder,
             commands::assets::hydrate_image_metadata,
+            commands::assets::hydrate_video_metadata,
             commands::assets::refresh_rich_asset,
             commands::assets::import_material_packages,
             commands::assets::scan_duplicates,
