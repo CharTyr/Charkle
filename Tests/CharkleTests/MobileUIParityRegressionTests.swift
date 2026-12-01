@@ -221,4 +221,66 @@ struct MobileUIParityRegressionTests {
         #expect(filterBar.contains(".charkleMinimizeDockOnScroll()"))
         #expect(settings.contains(".charkleMinimizeDockOnScroll("))
     }
+
+    @Test("iOS video studio: clip editing via the playback bridge, Keychain-only sign-in and native quality picker")
+    func mobileVideoStudioContracts() throws {
+        let studio = try readSource("ios/CharkleMobile/Views/MobileVideoClipStudioView.swift")
+        let detail = try readSource("ios/CharkleMobile/Views/AssetDetailView.swift")
+        let login = try readSource("ios/CharkleMobile/Views/MobileVideoPlatformLoginSheet.swift")
+        let settings = try readSource("ios/CharkleMobile/Views/MobileSettingsView.swift")
+        let download = try readSource("ios/CharkleMobile/Views/MobileVideoDownloadSheet.swift")
+        let studioStore = try readSource("ios/CharkleMobile/Stores/MobileAppStore+VideoStudio.swift")
+        let project = try readSource("ios/CharkleMobile.xcodeproj/project.pbxproj")
+
+        // Clip studio: edits keep the clip id, range / loop playback through the bridge, keyframe tri-state.
+        #expect(studio.contains("private(set) var editingClipID: String?"))
+        #expect(studio.contains("id: editingClipID,"))
+        #expect(studio.contains("removeThumbnail: keyframeAction == .remove"))
+        #expect(studio.contains("bridge.playBoundedRange("))
+        #expect(studio.contains("bridge.setLoopRange("))
+        #expect(studio.contains("await bridge.captureCurrentFrame()"))
+        #expect(studio.contains("private let handleHitWidth: CGFloat = 44"))
+        #expect(studio.contains("static let nudgeStep: Double = 0.5"))
+        #expect(studio.contains("网页播放器不支持时间轴与区间播放"))
+        #expect(studioStore.contains("engine.clipThumbnailURL(assetID: assetID, clipID: clipID)"))
+        #expect(!detail.contains("private func saveClipDraft()"))
+        // Scrubbing locks paging; iPad keys I / O / L; iPhone half-height studio sheet keeps the video visible.
+        #expect(detail.contains("isCurrentAssetZoomed || isVisualComparing || clipStudio.isScrubbing"))
+        #expect(detail.contains(".keyboardShortcut(\"i\", modifiers: [])"))
+        #expect(detail.contains(".keyboardShortcut(\"o\", modifiers: [])"))
+        #expect(detail.contains(".keyboardShortcut(\"l\", modifiers: [])"))
+        #expect(detail.contains(".presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.5)))"))
+        #expect(detail.contains("case .edit(let clip):"))
+
+        // Sign-in: non-persistent store, allowlisted cookies, popup stack, deterministic teardown, no files.
+        #expect(login.contains("config.websiteDataStore = .nonPersistent()"))
+        #expect(login.contains("VideoAuthCookieCodec.filterCookies(mapped, for: platform)"))
+        #expect(login.contains("createWebViewWith configuration: WKWebViewConfiguration"))
+        #expect(login.contains("func webViewDidClose(_ webView: WKWebView)"))
+        #expect(login.contains("webView.loadHTMLString(\"\", baseURL: nil)"))
+        #expect(login.contains("pauseAllMediaPlayback"))
+        #expect(!login.contains("WKWebsiteDataStore.default()"))
+        #expect(!login.contains("EphemeralCookieFile"))
+        #expect(settings.contains("ForEach(VideoAuthPlatform.allCases)"))
+        #expect(settings.contains("store.signOutVideoPlatform(platform)"))
+        #expect(settings.contains("MobileVideoPlatformLoginSheet(store: store, platform: platform)"))
+        for desktopOnly in ["VideoToolchainManager", "installVideoToolchain", "yt-dlp", "FFmpeg"] {
+            #expect(!settings.contains(desktopOnly), "iOS settings must not expose \(desktopOnly)")
+            #expect(!download.contains(desktopOnly), "iOS download sheet must not expose \(desktopOnly)")
+        }
+
+        // Quality picker: probe generation, iOS capability filter, in-place bound download.
+        #expect(download.contains("probeGeneration += 1"))
+        #expect(download.contains("guard generation == probeGeneration else { return }"))
+        #expect(download.contains(".filter(\\.isNativelyDownloadableAndPlayableOnIOS)"))
+        #expect(download.contains("store.probeBookmarkVideoDownloadOptions(assetID: asset.id)"))
+        #expect(download.contains("store.downloadAndBindBookmarkVideo("))
+        #expect(download.contains("VideoBookmarkStoragePolicy.pinOffline"))
+        #expect(detail.contains("MobileVideoDownloadSheet(store: store, asset: target)"))
+
+        for file in ["MobileVideoClipStudioView.swift", "MobileVideoPlatformLoginSheet.swift",
+                     "MobileVideoDownloadSheet.swift", "MobileAppStore+VideoStudio.swift"] {
+            #expect(project.contains("/* \(file) in Sources */"), "\(file) must be registered in the iOS target")
+        }
+    }
 }

@@ -47,6 +47,10 @@
 		A10000280000000000000001 /* MobileAlphaBackdrop.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000280000000000000001 /* MobileAlphaBackdrop.swift */; };
 		A10000290000000000000001 /* MobileAppStore+InspectorLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000290000000000000001 /* MobileAppStore+InspectorLayout.swift */; };
 		A100002A0000000000000001 /* MobileVisualVersionCompareView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100002A0000000000000001 /* MobileVisualVersionCompareView.swift */; };
+		A100002B0000000000000001 /* MobileAppStore+VideoStudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100002B0000000000000001 /* MobileAppStore+VideoStudio.swift */; };
+		A100002C0000000000000001 /* MobileVideoPlatformLoginSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100002C0000000000000001 /* MobileVideoPlatformLoginSheet.swift */; };
+		A100002D0000000000000001 /* MobileVideoClipStudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100002D0000000000000001 /* MobileVideoClipStudioView.swift */; };
+		A100002E0000000000000001 /* MobileVideoDownloadSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100002E0000000000000001 /* MobileVideoDownloadSheet.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -117,6 +121,10 @@
 		B10000280000000000000001 /* MobileAlphaBackdrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileAlphaBackdrop.swift; sourceTree = "<group>"; };
 		B10000290000000000000001 /* MobileAppStore+InspectorLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileAppStore+InspectorLayout.swift"; sourceTree = "<group>"; };
 		B100002A0000000000000001 /* MobileVisualVersionCompareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileVisualVersionCompareView.swift; sourceTree = "<group>"; };
+		B100002B0000000000000001 /* MobileAppStore+VideoStudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileAppStore+VideoStudio.swift"; sourceTree = "<group>"; };
+		B100002C0000000000000001 /* MobileVideoPlatformLoginSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileVideoPlatformLoginSheet.swift; sourceTree = "<group>"; };
+		B100002D0000000000000001 /* MobileVideoClipStudioView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileVideoClipStudioView.swift; sourceTree = "<group>"; };
+		B100002E0000000000000001 /* MobileVideoDownloadSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileVideoDownloadSheet.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -186,6 +194,7 @@
 		G10000040000000000000001 /* Stores */ = {
 			isa = PBXGroup;
 			children = (
+				B100002B0000000000000001 /* MobileAppStore+VideoStudio.swift */,
 				B10000290000000000000001 /* MobileAppStore+InspectorLayout.swift */,
 				B10000270000000000000001 /* MobileAudioSessionCoordinator.swift */,
 				B10000250000000000000001 /* MobileAppStore+VideoPlayback.swift */,
@@ -198,6 +207,9 @@
 		G10000050000000000000001 /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				B100002E0000000000000001 /* MobileVideoDownloadSheet.swift */,
+				B100002D0000000000000001 /* MobileVideoClipStudioView.swift */,
+				B100002C0000000000000001 /* MobileVideoPlatformLoginSheet.swift */,
 				B100002A0000000000000001 /* MobileVisualVersionCompareView.swift */,
 				B10000260000000000000001 /* MobileVideoPlaybackBridge.swift */,
 				B10000080000000000000001 /* RootShellView.swift */,
@@ -358,6 +370,10 @@
 				A10000050000000000000001 /* MobileEmptyStateView.swift in Sources */,
 				A10000060000000000000001 /* MobileThumbnailCache.swift in Sources */,
 				A10000070000000000000001 /* MobileAppStore.swift in Sources */,
+				A100002E0000000000000001 /* MobileVideoDownloadSheet.swift in Sources */,
+				A100002D0000000000000001 /* MobileVideoClipStudioView.swift in Sources */,
+				A100002C0000000000000001 /* MobileVideoPlatformLoginSheet.swift in Sources */,
+				A100002B0000000000000001 /* MobileAppStore+VideoStudio.swift in Sources */,
 				A100002A0000000000000001 /* MobileVisualVersionCompareView.swift in Sources */,
 				A10000290000000000000001 /* MobileAppStore+InspectorLayout.swift in Sources */,
 				A10000280000000000000001 /* MobileAlphaBackdrop.swift in Sources */,

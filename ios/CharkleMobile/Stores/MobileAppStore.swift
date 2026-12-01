@@ -189,6 +189,9 @@ final class MobileAppStore {
     }
     var downloadedVideoCacheItems: [DownloadedVideoCacheItem] = []
     var isManagingVideoCache: Bool = false
+    /// Video platform sign-in state (cookies live only in this device's Keychain).
+    var videoAuthStatuses: [VideoPlatformAccountStatus] = []
+    var isUpdatingVideoAuth: Bool = false
     static let quickLookPreferencesDefaultsKey = "com.charkle.mobile.quickLookPreviewPreferences"
 
     // MARK: - Capture & UI Feedback
@@ -3097,6 +3100,7 @@ final class MobileAppStore {
         hasGoogleOAuthClient = await engine.hasGoogleOAuthClientConfig()
         hasWebDAVPassword = await engine.hasWebDAVPassword()
         await refreshVideoCacheState()
+        await refreshVideoAuthStatuses()
     }
 
     func refreshSyncStatus() async {

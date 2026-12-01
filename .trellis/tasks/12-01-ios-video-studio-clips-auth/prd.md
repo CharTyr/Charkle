@@ -49,20 +49,20 @@ iOS/iPadOS 补齐 macOS 视频工作台的三块能力：片段标注的完整�
 
 ## Acceptance Criteria
 
-- [ ] Core 单元测试：
-  - [ ] `isNativelyDownloadableAndPlayableOnIOS` 判定矩阵。
-  - [ ] B 站渐进式多档位探测（游客与已登录），请求带 Cookie。
-  - [ ] YouTube 只保留渐进式格式，不生成假选项。
-  - [ ] 片段编辑保留 `id` 与 `createdAt`；`removeThumbnail` 删除本地关键帧。
-- [ ] iOS 源码断言（`MobileUIParityRegressionTests`）：
-  - [ ] 桥接接口、`editingClipID`、`removeThumbnail`、翻页锁定。
-  - [ ] 登录页使用 `.nonPersistent()` 和 `filterCookies`，且不出现 `WKWebsiteDataStore.default()`、`EphemeralCookieFile`。
-  - [ ] 设置页不出现工具链入口。
-  - [ ] 下载面板使用 `probeGeneration` 和 iOS 能力过滤。
-  - [ ] 新文件已登记到 `project.pbxproj`。
-- [ ] 新增文件通过 iOS 设计规范扫描：不用 `·`、不用紫色或靛蓝、可读文字不小于 12pt、圆角符合网格。
-- [ ] macOS 严格构建与全量测试通过；iOS 模拟器构建成功。
-- [ ] macOS 下载与工具链行为不变。
+- [x] Core 单元测试：
+  - [x] `isNativelyDownloadableAndPlayableOnIOS` 判定矩阵。
+  - [x] B 站渐进式多档位探测（游客与已登录），请求带 Cookie。
+  - [x] YouTube 只保留渐进式格式，不生成假选项。
+  - [x] 片段编辑保留 `id` 与 `createdAt`；`removeThumbnail` 删除本地关键帧。
+- [x] iOS 源码断言（`MobileUIParityRegressionTests`）：
+  - [x] 桥接接口、`editingClipID`、`removeThumbnail`、翻页锁定。
+  - [x] 登录页使用 `.nonPersistent()` 和 `filterCookies`，且不出现 `WKWebsiteDataStore.default()`、`EphemeralCookieFile`。
+  - [x] 设置页不出现工具链入口。
+  - [x] 下载面板使用 `probeGeneration` 和 iOS 能力过滤。
+  - [x] 新文件已登记到 `project.pbxproj`。
+- [x] 新增文件通过 iOS 设计规范扫描：不用 `·`、不用紫色或靛蓝、可读文字不小于 12pt、圆角符合网格。
+- [x] macOS 严格构建与全量测试通过；iOS 模拟器构建成功。
+- [x] macOS 下载与工具链行为不变。
 
 ## Out of Scope
 

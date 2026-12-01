@@ -39,6 +39,8 @@ struct MobileSettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.mobileAccentSource) private var accentSource
     @State private var cacheBudgetGB: Double = 4.0
+    @State private var activeVideoLoginPlatform: VideoAuthPlatform?
+    @State private var pendingSignOutPlatform: VideoAuthPlatform?
 
     private var activeAccent: Color {
         MobileTheme.accent(for: colorScheme, source: accentSource)
@@ -320,7 +322,57 @@ struct MobileSettingsView: View {
                 Text("缩略图常驻本机实现瞬开翻找，高清原图按需拉取并自动按上限回收；已置顶离线原图永不自动清理。下载到书签的视频默认是临时缓存，释放后书签还原为在线播放，标签、备注与片段都会保留。")
             }
 
-            // 5. Quick Capture Tips
+            // 5. Video Platform Accounts (Keychain-only cookies; no desktop toolchain on iOS)
+            Section {
+                ForEach(VideoAuthPlatform.allCases) { platform in
+                    let status = store.videoAuthStatus(for: platform)
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(status.signedIn ? MobileTheme.positive(for: colorScheme) : MobileTheme.tertiaryInk(for: colorScheme))
+                            .frame(width: 8, height: 8)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(platform.displayName)
+                                .font(.system(size: 15, weight: .medium))
+                            Text(status.mobileSummary)
+                                .font(.system(size: 12))
+                                .foregroundStyle(
+                                    status.signedIn
+                                        ? MobileTheme.positive(for: colorScheme)
+                                        : MobileTheme.secondaryInk(for: colorScheme)
+                                )
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 6)
+                        if status.signedIn {
+                            Menu {
+                                Button("重新登录", systemImage: "arrow.clockwise") {
+                                    activeVideoLoginPlatform = platform
+                                }
+                                Button("退出登录", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
+                                    pendingSignOutPlatform = platform
+                                }
+                            } label: {
+                                Text("管理")
+                                    .font(.system(size: 13.5, weight: .medium))
+                            }
+                            .disabled(store.isUpdatingVideoAuth)
+                        } else {
+                            Button("登录") {
+                                activeVideoLoginPlatform = platform
+                            }
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .disabled(store.isUpdatingVideoAuth)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                Text("视频平台账号")
+            } footer: {
+                Text("在官方页面登录，凭据只加密保存在本机钥匙串，不随云盘同步。登录 Bilibili 可下载更高清晰度，不会绕过任何平台验证。")
+            }
+
+            // 6. Quick Capture Tips
             Section("采集与快捷使用") {
                 VStack(alignment: .leading, spacing: 6) {
                     Label("支持系统「分享面板」随手收藏", systemImage: "square.and.arrow.up.on.square")
@@ -338,7 +390,7 @@ struct MobileSettingsView: View {
                 }
             }
 
-            // 6. About Charkle
+            // 7. About Charkle
             Section("关于") {
                 metricRow("版本", appVersionSummary)
                 metricRow("文件夹 / 情绪板", "\(store.folders.count) 个文件夹 / \(store.boards.count) 个情绪板")
@@ -372,6 +424,25 @@ struct MobileSettingsView: View {
         .onAppear {
             cacheBudgetGB = max(1.0, min(16.0, Double(store.cacheStats.budgetBytes) / 1_073_741_824.0))
             Task { await store.loadSyncAndStorageState() }
+        }
+        .sheet(item: $activeVideoLoginPlatform) { platform in
+            MobileVideoPlatformLoginSheet(store: store, platform: platform)
+        }
+        .confirmationDialog(
+            "退出 \(pendingSignOutPlatform?.displayName ?? "") 登录？",
+            isPresented: Binding(
+                get: { pendingSignOutPlatform != nil },
+                set: { if !$0 { pendingSignOutPlatform = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("退出并清除本机凭据", role: .destructive) {
+                if let platform = pendingSignOutPlatform {
+                    pendingSignOutPlatform = nil
+                    Task { await store.signOutVideoPlatform(platform) }
+                }
+            }
+            Button("取消", role: .cancel) { pendingSignOutPlatform = nil }
         }
         .onChange(of: store.cacheStats.budgetBytes) { _, bytes in
             cacheBudgetGB = max(1.0, min(16.0, Double(bytes) / 1_073_741_824.0))

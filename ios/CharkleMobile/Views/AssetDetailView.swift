@@ -116,7 +116,56 @@ struct AssetDetailView: View {
 
     /// Paging stays locked while comparing versions so a drag on the curtain never flips the page.
     private var isPagingLocked: Bool {
-        isCurrentAssetZoomed || isVisualComparing
+        isCurrentAssetZoomed || isVisualComparing || clipStudio.isScrubbing
+    }
+
+    private var currentClipCount: Int {
+        currentAsset.videoClipAnnotations.count
+    }
+
+    /// The iPad workbench sits under the stage (never in cinema or compare, never over the video).
+    private var showsInlineClipStudio: Bool {
+        !isCompactLayout && currentAsset.supportsVideoClipStudio && !isVisualComparing && !isCinemaMode
+            && (clipStudioPreference ?? (currentClipCount > 0 || clipStudio.isEditing))
+    }
+
+    /// Opens the workbench: inline on iPad, as a half-height sheet on iPhone.
+    private func revealClipStudio() {
+        if isCompactLayout {
+            isClipStudioSheetPresented = true
+        } else {
+            withAnimation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion)) {
+                clipStudioPreference = true
+            }
+        }
+    }
+
+    private func handleInspectorClipAction(_ action: MobileInspectorClipAction) {
+        switch action {
+        case .play(let clip):
+            if isCompactLayout { isCompactInspectorPresented = false }
+            clipStudio.play(clip, bridge: playbackBridge)
+        case .toggleLoop(let clip):
+            if isCompactLayout { isCompactInspectorPresented = false }
+            clipStudio.toggleLoop(clip, bridge: playbackBridge)
+        case .edit(let clip):
+            clipStudio.beginEditing(clip)
+            presentClipStudioAfterInspector()
+        case .create:
+            clipStudio.beginNewClip(at: playbackBridge.currentTimeSeconds, duration: playbackBridge.durationSeconds)
+            presentClipStudioAfterInspector()
+        }
+    }
+
+    private func presentClipStudioAfterInspector() {
+        guard isCompactLayout, isCompactInspectorPresented else {
+            revealClipStudio()
+            return
+        }
+        isCompactInspectorPresented = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            isClipStudioSheetPresented = true
+        }
     }
     @State private var documentStageMode: MobileDocumentStageMode
     @State private var externalDiffTrigger: MobileDiffLaunchRequest? = nil
@@ -140,6 +189,13 @@ struct AssetDetailView: View {
     @State private var quickLookOverrideBaseline: QuickLookPreviewMode?
     /// Non-document version compare (并排 / 卷帘), kept apart from the document diff mode.
     @State private var visualComparePair: MobileVisualComparePair?
+    /// Clip studio state shared by the inline iPad workbench, the iPhone sheet, the inspector and I / O / L.
+    @State private var clipStudio = MobileClipStudioModel()
+    /// iPad inline workbench: `nil` follows the default (open when the video has clips).
+    @State private var clipStudioPreference: Bool?
+    @State private var isClipStudioSheetPresented = false
+    /// Bookmark whose video is being downloaded through the quality picker.
+    @State private var videoDownloadAsset: AssetRecord?
 
     init(
         store: MobileAppStore,
@@ -284,6 +340,26 @@ struct AssetDetailView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
 
+                    if showsInlineClipStudio {
+                        MobileVideoClipStudioView(
+                            store: store,
+                            asset: currentAsset,
+                            model: clipStudio,
+                            bridge: playbackBridge,
+                            layout: .inline,
+                            onClose: {
+                                withAnimation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion)) {
+                                    clipStudio.cancelEditing()
+                                    clipStudioPreference = false
+                                }
+                            }
+                        )
+                        .frame(maxWidth: 760)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 8)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    }
+
                     if showsChrome && !isCinemaMode {
                         VStack(spacing: 8) {
                             if let drawer = activeUtilityDrawer {
@@ -333,7 +409,10 @@ struct AssetDetailView: View {
                         onFilterByColor: onFilterByColor,
                         onFilterByTag: onFilterByTag,
                         onDismissDetail: { dismiss() },
-                        onReleaseLocalVideo: releaseCurrentVideoFromDetail
+                        onReleaseLocalVideo: releaseCurrentVideoFromDetail,
+                        clipStudio: clipStudio,
+                        onClipAction: handleInspectorClipAction,
+                        onRequestVideoDownload: { videoDownloadAsset = currentAsset }
                     )
                     .frame(width: 320)
                     .background(MobileTheme.inspectorBackground(for: colorScheme))
@@ -352,6 +431,29 @@ struct AssetDetailView: View {
         .statusBarHidden(!showsChrome)
         .interactiveDismissDisabled(isCurrentAssetZoomed)
         .background(ZoomDismissCoordinatorBridge(isZoomedOrZooming: isCurrentAssetZoomed))
+        .sheet(isPresented: $isClipStudioSheetPresented, onDismiss: {
+            if !clipStudio.isSaving { clipStudio.cancelEditing() }
+        }) {
+            ScrollView {
+                MobileVideoClipStudioView(
+                    store: store,
+                    asset: currentAsset,
+                    model: clipStudio,
+                    bridge: playbackBridge,
+                    layout: .sheet,
+                    onClose: { isClipStudioSheetPresented = false }
+                )
+            }
+            .scrollDismissesKeyboard(.interactively)
+            // The video stays visible and playable above the half-height sheet while editing.
+            .presentationDetents([.fraction(0.5), .large])
+            .presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.5)))
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $videoDownloadAsset) { target in
+            MobileVideoDownloadSheet(store: store, asset: target)
+                .presentationDetents([.medium, .large])
+        }
         .sheet(isPresented: $isMergeStackSheetPresented) {
             NavigationStack {
                 MergeIntoVersionStackSheet(
@@ -421,6 +523,15 @@ struct AssetDetailView: View {
                     onReleaseLocalVideo: {
                         isCompactInspectorPresented = false
                         releaseCurrentVideoFromDetail()
+                    },
+                    clipStudio: clipStudio,
+                    onClipAction: handleInspectorClipAction,
+                    onRequestVideoDownload: {
+                        isCompactInspectorPresented = false
+                        let target = currentAsset
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            videoDownloadAsset = target
+                        }
                     }
                 )
                 .navigationTitle("素材信息")
@@ -481,6 +592,7 @@ struct AssetDetailView: View {
             }
             preferLongStripFitWidth = true
             playbackBridge.cancelPendingCommands()
+            clipStudio.reset(for: nextID, bridge: playbackBridge)
             // A manual cinema / standard choice carries over only while the next format's rule agrees.
             if let baseline = quickLookOverrideBaseline, ruleQuickLookMode != baseline {
                 quickLookModeOverride = nil
@@ -496,6 +608,7 @@ struct AssetDetailView: View {
         }
         .onAppear {
             prefetchAdjacentPreviews(around: currentAssetID)
+            clipStudio.reset(for: currentAssetID, bridge: playbackBridge)
             isDetailOnScreen = true
             if playbackLeaseToken == nil {
                 let id = currentAssetID
@@ -794,16 +907,9 @@ struct AssetDetailView: View {
             }
             .disabled(store.isManagingVideoCache || releasingPlaybackAssetID != nil)
         } else if !currentAsset.hasPlayableBoundVideo {
-            Button("下载视频到本地", systemImage: "arrow.down.circle") {
-                let target = currentAsset
-                Task { await store.downloadBookmarkVideoInPlace(target, storagePolicy: .temporaryCache) }
+            Button("下载视频到本地…", systemImage: "arrow.down.circle") {
+                videoDownloadAsset = currentAsset
             }
-            .disabled(store.isExtractingSocialMedia)
-            Button("下载并离线保留", systemImage: "pin") {
-                let target = currentAsset
-                Task { await store.downloadBookmarkVideoInPlace(target, storagePolicy: .pinOffline) }
-            }
-            .disabled(store.isExtractingSocialMedia)
         }
     }
 
@@ -1047,6 +1153,37 @@ struct AssetDetailView: View {
                     }
                     .buttonStyle(MobileTactileButtonStyle())
                     .accessibilityLabel("旋转与翻转")
+                }
+
+                if currentAsset.supportsVideoClipStudio {
+                    Button {
+                        MobileHaptics.light()
+                        if isCompactLayout {
+                            isClipStudioSheetPresented = true
+                        } else {
+                            withAnimation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion)) {
+                                clipStudioPreference = !showsInlineClipStudio
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "film.stack")
+                                .font(.system(size: 16, weight: .medium))
+                            if currentClipCount > 0 {
+                                Text("\(currentClipCount)")
+                                    .font(.system(size: 12, weight: .bold).monospacedDigit())
+                            }
+                        }
+                        .foregroundStyle(showsInlineClipStudio ? MobileTheme.accent(for: colorScheme) : .primary)
+                        .frame(minWidth: 44, minHeight: 38)
+                        .padding(.horizontal, currentClipCount > 0 ? 4 : 0)
+                        .background(
+                            showsInlineClipStudio ? MobileTheme.accentSoft(for: colorScheme) : .clear,
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(MobileTactileButtonStyle())
+                    .accessibilityLabel("片段（\(currentClipCount)）")
                 }
 
                 if isCurrentAssetLongStrip {
@@ -1350,7 +1487,8 @@ struct AssetDetailView: View {
                         onExitVisualCompare: { visualComparePair = nil },
                         isCinema: isActive && isCinemaMode,
                         isPlaybackSuspended: releasingPlaybackAssetID == asset.id,
-                        onReleaseLocalVideo: releaseCurrentVideoFromDetail
+                        onReleaseLocalVideo: releaseCurrentVideoFromDetail,
+                        onRequestVideoDownload: { videoDownloadAsset = liveAsset }
                     )
                     .containerRelativeFrame([.horizontal, .vertical])
                     .id(asset.id)
@@ -1376,7 +1514,8 @@ struct AssetDetailView: View {
             }
             .keyboardShortcut(.escape, modifiers: [])
 
-            if !isInspectorTextFocused && !isCompactInspectorPresented && !isMoveFolderSheetPresented {
+            if !isInspectorTextFocused && !isCompactInspectorPresented && !isMoveFolderSheetPresented
+                && !clipStudio.isTextInputFocused && !isClipStudioSheetPresented {
                 Button("") { dismiss() }
                     .keyboardShortcut(.space, modifiers: [])
                 if !isVisualComparing {
@@ -1387,6 +1526,25 @@ struct AssetDetailView: View {
                 }
                 Button("") { toggleCinemaMode() }
                     .keyboardShortcut("c", modifiers: [])
+                if currentAsset.supportsVideoClipStudio {
+                    Button("") {
+                        revealClipStudio()
+                        clipStudio.markStart(bridge: playbackBridge)
+                    }
+                    .keyboardShortcut("i", modifiers: [])
+                    Button("") {
+                        revealClipStudio()
+                        clipStudio.markEnd(bridge: playbackBridge)
+                    }
+                    .keyboardShortcut("o", modifiers: [])
+                    Button("") {
+                        clipStudio.toggleLoopForShortcut(
+                            clips: VideoClipAnnotation.sortedCanonical(currentAsset.videoClipAnnotations),
+                            bridge: playbackBridge
+                        )
+                    }
+                    .keyboardShortcut("l", modifiers: [])
+                }
             }
             Button("") {
                 if isCinemaMode && horizontalSizeClass == .regular {
@@ -1622,6 +1780,8 @@ private struct AssetStageContentView: View {
     /// The detail page is releasing this asset's local video: unmount the player so the file is free.
     var isPlaybackSuspended: Bool = false
     var onReleaseLocalVideo: () -> Void = {}
+    /// Opens the quality picker (download back onto this bookmark).
+    var onRequestVideoDownload: () -> Void = {}
 
     private enum LocalVideoState: Equatable {
         case idle
@@ -1936,12 +2096,6 @@ private struct AssetStageContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func downloadBookmarkVideo(_ policy: VideoBookmarkStoragePolicy) {
-        MobileHaptics.light()
-        let target = asset
-        Task { await store.downloadBookmarkVideoInPlace(target, storagePolicy: policy) }
-    }
-
     /// Bookmark video status on the post / web card: download (temporary or kept offline) when it is not
     /// on this device, otherwise its storage state, size and「释放」.
     @ViewBuilder
@@ -1978,33 +2132,21 @@ private struct AssetStageContentView: View {
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
         } else if canDownload {
-            Menu {
-                Button("下载到本地（临时缓存）", systemImage: "arrow.down.circle") {
-                    downloadBookmarkVideo(.temporaryCache)
-                }
-                Button("下载并离线保留", systemImage: "pin") {
-                    downloadBookmarkVideo(.pinOffline)
-                }
+            Button {
+                MobileHaptics.light()
+                onRequestVideoDownload()
             } label: {
                 HStack(spacing: 6) {
-                    if store.isExtractingSocialMedia {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(.white)
-                    } else {
-                        Image(systemName: "arrow.down.circle")
-                    }
-                    Text(store.isExtractingSocialMedia ? "正在下载视频…" : "下载到本地")
+                    Image(systemName: "arrow.down.circle")
+                    Text("下载到本地…")
                         .font(.system(size: 13, weight: .semibold))
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
                 .background(MobileTheme.accentButtonFill(for: colorScheme), in: Capsule())
-            } primaryAction: {
-                downloadBookmarkVideo(.temporaryCache)
             }
-            .disabled(store.isExtractingSocialMedia)
+            .buttonStyle(MobileTactileButtonStyle())
         }
     }
 
@@ -2525,7 +2667,7 @@ private struct AssetStageContentView: View {
 
                     HStack(spacing: 10) {
                         if web.hasVideo || asset.hasPlayableBoundVideo {
-                            bookmarkVideoActions(canDownload: attachments.contains(where: { $0.kind == .video }))
+                            bookmarkVideoActions(canDownload: QuickLookFormatKey.classify(asset) == .videoBookmark)
                         } else if !attachments.isEmpty {
                             Button {
                                 MobileHaptics.light()
@@ -4238,6 +4380,9 @@ private struct DetailInspectorPanel: View {
     let onFilterByTag: (String) -> Void
     let onDismissDetail: () -> Void
     var onReleaseLocalVideo: (() -> Void)? = nil
+    var clipStudio: MobileClipStudioModel? = nil
+    var onClipAction: ((MobileInspectorClipAction) -> Void)? = nil
+    var onRequestVideoDownload: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -4252,12 +4397,6 @@ private struct DetailInspectorPanel: View {
     @State private var newTagText: String = ""
     @State private var isTagAutocompleteFocused: Bool = false
     @State private var isInspectorFolderPickerPresented: Bool = false
-    @State private var isClipComposerExpanded: Bool = false
-    @State private var clipStartDraft: String = "0:00"
-    @State private var clipEndDraft: String = "0:05"
-    @State private var clipTitleDraft: String = ""
-    @State private var clipNoteDraft: String = ""
-    @State private var clipColorHex: String = MobileTheme.clipMarkerPalette[0]
     @State private var isInspectorCustomizePresented: Bool = false
     /// Loaded preview with the asset and thumbnail revision it belongs to; never shown for another asset.
     @State private var inspectorPreviewImage: (assetID: UUID, revision: Int, image: UIImage)?
@@ -4341,42 +4480,21 @@ private struct DetailInspectorPanel: View {
         } else {
             Button {
                 MobileHaptics.light()
-                let target = asset
-                Task { await store.downloadBookmarkVideoInPlace(target, storagePolicy: .temporaryCache) }
-            } label: {
-                HStack(spacing: 6) {
-                    if store.isExtractingSocialMedia {
-                        ProgressView().controlSize(.mini).tint(.white)
-                    } else {
-                        Image(systemName: "arrow.down.circle")
-                    }
-                    Text(store.isExtractingSocialMedia ? "正在下载视频…" : "下载到本地（临时缓存）")
+                if let onRequestVideoDownload {
+                    onRequestVideoDownload()
+                } else {
+                    let target = asset
+                    Task { await store.downloadBookmarkVideoInPlace(target, storagePolicy: .temporaryCache) }
                 }
+            } label: {
+                Label("下载到本地…", systemImage: "arrow.down.circle")
             }
             .buttonStyle(MobileButtonStyle(.accent, size: .sm, fullWidth: true))
-            .disabled(store.isExtractingSocialMedia)
-
-            Button {
-                MobileHaptics.light()
-                let target = asset
-                Task { await store.downloadBookmarkVideoInPlace(target, storagePolicy: .pinOffline) }
-            } label: {
-                Label("下载并离线保留", systemImage: "pin")
-            }
-            .buttonStyle(MobileButtonStyle(.standard, size: .sm, fullWidth: true))
-            .disabled(store.isExtractingSocialMedia)
         }
     }
 
     private var supportsVideoClips: Bool {
-        if asset.mediaKind == .video || asset.hasAttachedVideoFile { return true }
-        if let post = asset.richMetadata?.socialPost, post.isZeroDownloadVideoBookmark || post.hasVideo {
-            return true
-        }
-        if let web = asset.richMetadata?.webPage, web.hasVideo {
-            return true
-        }
-        return !asset.videoClipAnnotations.isEmpty
+        asset.supportsVideoClipStudio
     }
 
     var body: some View {
@@ -4461,7 +4579,6 @@ private struct DetailInspectorPanel: View {
         .onChange(of: asset.id) { _, _ in
             flushPendingDrafts()
             syncDrafts()
-            isClipComposerExpanded = false
         }
         .onChange(of: asset.title) { _, newValue in
             if loadedAssetID == asset.id && titleDraft == loadedTitleBaseline {
@@ -5545,204 +5662,128 @@ private struct DetailInspectorPanel: View {
         }
     }
 
+    /// Clip list linked to the studio: tap plays the range, loop / edit / delete per row, keyframes shown
+    /// when this device has them. Editing happens in the workbench (inline on iPad, sheet on iPhone).
     @ViewBuilder
     private var videoClipAnnotationsSection: some View {
-        let clips = asset.videoClipAnnotations
-        let strokeWidth = MobileTheme.resolvedHairlineWidth(reduceTransparency: reduceTransparency)
+        let clips = VideoClipAnnotation.sortedCanonical(asset.videoClipAnnotations)
 
         MobileInspectorSection(
             clips.isEmpty ? "视频片段标注" : "视频片段标注（\(clips.count)）",
             headerTrailing: {
-                Button {
-                    MobileHaptics.light()
-                    isClipComposerExpanded.toggle()
-                } label: {
-                    Label(isClipComposerExpanded ? "收起" : "添加片段", systemImage: isClipComposerExpanded ? "chevron.up" : "plus")
-                        .font(MobileTheme.text(.caption, weight: .semibold))
-                        .foregroundStyle(activeAccent)
+                if onClipAction != nil {
+                    Button {
+                        MobileHaptics.light()
+                        onClipAction?(.create)
+                    } label: {
+                        Label("添加片段", systemImage: "plus")
+                            .font(MobileTheme.text(.caption, weight: .semibold))
+                            .foregroundStyle(activeAccent)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
         ) {
-            if isClipComposerExpanded {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        TextField("开始（如 0:12）", text: $clipStartDraft)
-                            .font(MobileTheme.text(.caption, design: .monospaced))
-                            .keyboardType(.numbersAndPunctuation)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 7)
-                            .background(
-                                MobileTheme.inspectorFieldSurface(for: colorScheme),
-                                in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: strokeWidth)
-                            )
-
-                        Text("—")
-                            .font(MobileTheme.text(.caption))
-                            .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
-
-                        TextField("结束（如 0:24）", text: $clipEndDraft)
-                            .font(MobileTheme.text(.caption, design: .monospaced))
-                            .keyboardType(.numbersAndPunctuation)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 7)
-                            .background(
-                                MobileTheme.inspectorFieldSurface(for: colorScheme),
-                                in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                                    .strokeBorder(MobileTheme.hairline(for: colorScheme), lineWidth: strokeWidth)
-                            )
-                    }
-
-                    TextField("片段标题（可选）", text: $clipTitleDraft)
-                        .font(MobileTheme.text(.body))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(
-                            MobileTheme.inspectorFieldSurface(for: colorScheme),
-                            in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                        )
-
-                    TextField("片段说明或镜头笔记…", text: $clipNoteDraft, axis: .vertical)
-                        .lineLimit(2...4)
-                        .font(MobileTheme.text(.body))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(
-                            MobileTheme.inspectorFieldSurface(for: colorScheme),
-                            in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                        )
-
-                    HStack(spacing: 8) {
-                        HStack(spacing: 6) {
-                            ForEach(MobileTheme.clipMarkerPalette, id: \.self) { hex in
-                                let selected = clipColorHex == hex
-                                Button {
-                                    clipColorHex = hex
-                                    MobileHaptics.selection()
-                                } label: {
-                                    Circle()
-                                        .fill(Color(charkleHex: hex))
-                                        .frame(width: 18, height: 18)
-                                        .overlay(
-                                            Circle()
-                                                .strokeBorder(
-                                                    selected ? Color.primary : Color.clear,
-                                                    lineWidth: selected ? 2 : 0
-                                                )
-                                                .padding(-2)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-
-                        Spacer()
-
-                        Button("保存片段") {
-                            saveClipDraft()
-                        }
-                        .buttonStyle(MobileButtonStyle(.accent, size: .xs))
-                        .disabled(
-                            clipTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                && clipNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        )
-                    }
-                }
-            }
-
-            if clips.isEmpty && !isClipComposerExpanded {
-                Text("暂无片段标注")
+            if clips.isEmpty {
+                Text("暂无片段标注，可在片段工作台播放到想要的位置后标记")
                     .font(MobileTheme.text(.caption))
                     .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(clips) { clip in
-                        HStack(alignment: .top, spacing: 8) {
-                            Circle()
-                                .fill(clip.colorHex.map { Color(charkleHex: $0) } ?? activeAccent)
-                                .frame(width: 8, height: 8)
-                                .padding(.top, 5)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text("\(formatClipTime(clip.startSeconds)) – \(formatClipTime(clip.endSeconds))")
-                                        .font(MobileTheme.text(.caption, weight: .semibold).monospacedDigit())
-                                        .foregroundStyle(activeAccent)
-                                    if let title = clip.title, !title.isEmpty {
-                                        Text(title)
-                                            .font(MobileTheme.text(.body, weight: .semibold))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                    }
-                                }
-                                if !clip.note.isEmpty {
-                                    Text(clip.note)
-                                        .font(MobileTheme.text(.caption))
-                                        .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
-                                }
-                            }
-
-                            Spacer(minLength: 4)
-
-                            if let clipUUID = UUID(uuidString: clip.id) {
-                                Button {
-                                    Task {
-                                        await store.deleteVideoClipAnnotation(assetID: asset.id, clipID: clipUUID)
-                                    }
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(MobileTheme.text(.caption))
-                                        .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
-                                        .frame(width: 26, height: 26)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("删除片段标注")
-                            }
-                        }
-                        .padding(10)
-                        .background(
-                            MobileTheme.inspectorFieldSurface(for: colorScheme),
-                            in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
-                        )
+                        inspectorClipRow(clip)
                     }
                 }
             }
         }
+        .task(id: "\(asset.id.uuidString)-\(asset.videoClipAnnotations.count)") {
+            clipStudio?.loadThumbnails(for: asset, store: store)
+        }
     }
 
-    private func saveClipDraft() {
-        guard let start = VideoClipAnnotation.parseTimestamp(clipStartDraft),
-              let end = VideoClipAnnotation.parseTimestamp(clipEndDraft),
-              end >= start else {
-            MobileHaptics.error()
-            store.showToast("请填写有效的起止时间（如 0:12 至 0:24）", tone: .warning)
-            return
-        }
-        let title = clipTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let note = clipNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let input = VideoClipAnnotationInput(
-            id: nil,
-            startSeconds: start,
-            endSeconds: end,
-            title: title.isEmpty ? nil : title,
-            note: note,
-            colorHex: clipColorHex
-        )
-        let targetID = asset.id
-        Task {
-            if await store.upsertVideoClipAnnotation(assetID: targetID, input: input) != nil {
-                clipTitleDraft = ""
-                clipNoteDraft = ""
-                isClipComposerExpanded = false
+    private func inspectorClipRow(_ clip: VideoClipAnnotation) -> some View {
+        let tint = clip.colorHex.map { Color(charkleHex: $0) } ?? activeAccent
+        let isLooping = clipStudio?.loopingClipID == clip.id
+        return HStack(alignment: .center, spacing: 8) {
+            ZStack {
+                MobileTheme.inspectorFieldSurface(for: colorScheme)
+                if let thumbnail = clipStudio?.thumbnails[clip.id] {
+                    Image(uiImage: thumbnail)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Circle()
+                        .fill(tint)
+                        .frame(width: 8, height: 8)
+                }
             }
+            .frame(width: 56, height: 36)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(formatClipTime(clip.startSeconds)) – \(formatClipTime(clip.endSeconds))")
+                    .font(MobileTheme.text(.caption, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(tint)
+                if let title = clip.title, !title.isEmpty {
+                    Text(title)
+                        .font(MobileTheme.text(.body, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                if !clip.note.isEmpty {
+                    Text(clip.note)
+                        .font(MobileTheme.text(.caption))
+                        .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
+                        .lineLimit(2)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if onClipAction != nil {
+                Button {
+                    onClipAction?(.toggleLoop(clip))
+                } label: {
+                    Image(systemName: "repeat")
+                        .font(MobileTheme.text(.caption, weight: .semibold))
+                        .foregroundStyle(isLooping ? .white : MobileTheme.secondaryInk(for: colorScheme))
+                        .frame(width: 28, height: 26)
+                        .background(isLooping ? tint : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isLooping ? "停止循环" : "循环播放片段")
+            }
+
+            Menu {
+                if onClipAction != nil {
+                    Button("编辑片段", systemImage: "pencil") {
+                        onClipAction?(.edit(clip))
+                    }
+                }
+                if let clipUUID = UUID(uuidString: clip.id) {
+                    Button("删除片段", systemImage: "trash", role: .destructive) {
+                        let assetID = asset.id
+                        Task { await store.deleteVideoClipAnnotation(assetID: assetID, clipID: clipUUID) }
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(MobileTheme.text(.caption, weight: .semibold))
+                    .foregroundStyle(MobileTheme.tertiaryInk(for: colorScheme))
+                    .frame(width: 28, height: 26)
+            }
+            .accessibilityLabel("片段操作")
         }
+        .padding(8)
+        .background(
+            MobileTheme.inspectorFieldSurface(for: colorScheme),
+            in: RoundedRectangle(cornerRadius: MobileTheme.Radius.chip, style: .continuous)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onClipAction?(.play(clip))
+        }
+        .accessibilityAddTraits(.isButton)
     }
 
     private func formatClipTime(_ seconds: Double) -> String {
@@ -5982,4 +6023,12 @@ private struct MobileSocialRemoteImageView: View {
         }
         return data
     }
+}
+
+/// Inspector clip row actions handled by the detail page (it owns the player bridge and the studio).
+enum MobileInspectorClipAction {
+    case play(VideoClipAnnotation)
+    case toggleLoop(VideoClipAnnotation)
+    case edit(VideoClipAnnotation)
+    case create
 }
