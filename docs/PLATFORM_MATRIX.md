@@ -21,7 +21,7 @@
 
 ## 2. 全平台核心功能对齐矩阵
 
-图例：`✅` 已合入 `main` | `🚧` 开发/对齐中 | `📋` 已出任务单待认领 | `—` 平台不适用
+图例：`✅` 已合入 `main` | `已实现（dev）` 实现已提交到 `dev` | `🚧` 开发/对齐中 | `📋` 已出任务单待认领 | `—` 平台不适用
 
 | 能力模块 | macOS (`main`) | iOS/iPadOS (`main`) | Windows (`main`) | Android (`alpha`) | Web / CF Workers |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -44,6 +44,10 @@
 | **无 AI 全媒体智能去重（8 类媒体、保最高质量、无损合并）** | ✅ | ✅（Core 能力） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **`.eaglepack` / `.library` 素材包无损导入** | ✅ | ✅（Core 能力） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **多后端 `/.charkle/` 同步（GDrive / iCloud / WebDAV / Local + 片段 HLC 合并）** | ✅（含 `gdirect`） | ✅（含 iCloud 原生容器） | ✅（含 Win iCloud / `gdirect`） | 🚧（GDrive / WebDAV / SAF） | ✅（GDrive / WebDAV / R2） |
+| **可读原文件、旧布局迁移与缓存保护** | 已实现（dev） | 已实现（dev，共享 Core） | 📋 | 📋 | — |
+| **原件内容替换与同步冲突入历史版本** | 已实现（dev） | 已实现（dev，共享 Core） | 📋 | 📋 | — |
+| **原位外部编辑检测与自动刷新** | 已实现（dev） | —（系统打开交接） | 📋 | —（私有原件只读交接） | — |
+| **系统打开原件、标题联动改名与本地导入复制/移动** | 已实现（dev） | 已实现（dev，系统打开方式与「文件」导入） | 📋 | 📋 | — |
 | **平台原生零摩擦采集** | ✅（3 档刘海浮窗 + 全局截图/剪贴板） | ✅（Share Extension + 相册/相机） | ✅（顶边抽屉 + OLE 拖出 + 全局截图） | 🚧（ShareActivity + 磁贴 + 微件） | ✅（浏览器扩展 / 拖拽） |
 | **同机免密浏览器扩展桥接（7 平台社媒批量采集，含抖音 `v1.4.0`）** | ✅（Safari + Chromium） | — | ✅（Chromium / Edge） | — | ✅（REST Token 连接） |
 | **Pure MCP v2（10 工具双通道 `stdio` + Streamable HTTP + `rollback_run`）** | ✅（`charkle-cli`） | — | ✅（`charkle-cli.exe`） | — | 🚧（见 Pure MCP v2 任务单） |
@@ -69,9 +73,11 @@
 
 以下任务单位于仓库 `.trellis/tasks/`，新成员可直接按需认领或查看历史交接背景：
 
-### 当前待推进 / 进行中重点任务（共 12 项）
+### 当前待推进 / 进行中重点任务（共 14 项）
 | 任务目录 | 目标平台 | 状态 | 核心内容 |
 | :--- | :--- | :--- | :--- |
+| [`12-01-windows-readable-originals-edit-sync-import-mode`](../.trellis/tasks/12-01-windows-readable-originals-edit-sync-import-mode/prd.md) | Windows | **规划待认领** | 可读原件、外改监听、冲突版本、系统打开、联动改名与回收导入 |
+| [`12-01-android-readable-originals-edit-sync-import-mode`](../.trellis/tasks/12-01-android-readable-originals-edit-sync-import-mode/prd.md) | Android | **规划待认领** | 复用 Rust Core，提供详情打开、联动改名及按权限和来源能力回收导入 |
 | [`11-30-windows-sidebar-inspector-calm-inbox-parity`](../.trellis/tasks/11-30-windows-sidebar-inspector-calm-inbox-parity/prd.md) | Windows | **已随 `5dfc475` 落地（低焦虑收件箱计数、标签单击复制、折叠文件夹悬停预览、`Ctrl+Tab`；待负责人验收归档）** | 收件箱弱焦虑中性计数（移除高饱和气泡与蓝点）、点击标签文字即复制、左侧边栏收起态悬停文件夹即时弹出目录名浮层（`160ms`/`110ms`）与 `Ctrl+Tab` 最近双文件夹来回跳转 |
 | [`11-29-windows-hover-tooltip-standard`](../.trellis/tasks/11-29-windows-hover-tooltip-standard/prd.md) | Windows | **已随 `5dfc475` 落地（`hoverIntent.ts` 统一悬停意图与速度门控、`HoverCard` 700/300ms、非原生 Tooltip；待负责人验收归档）** | 统一悬停与提示标准（Label `500/0/400/140/60`、Card `700/300`、边缘浮窗空指针 `500/400`、画廊视频/GIF 悬停预览 `500/60/250/140` + 速度门控）、检查器快捷行与 0 原生 `title=` |
 | [`11-29-windows-context-menu-tag-autocomplete-sync-fastpath`](../.trellis/tasks/11-29-windows-context-menu-tag-autocomplete-sync-fastpath/prd.md) | Windows | **已全部落地（§2.4 随 `fcf2e81`/`77ca01bc`；§2.1–2.3 右键菜单精简、固定宽同步指示与拼音标签联想随 `5dfc475`；待负责人验收归档）** | 全画廊/情绪板/侧栏右键菜单精简与去冗余文案、底部状态栏固定宽同步指示、手动打标中英/拼音/首字母/逗号多标签实时联想 |

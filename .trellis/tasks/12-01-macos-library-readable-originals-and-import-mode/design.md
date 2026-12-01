@@ -182,3 +182,14 @@ Render failure → throw, nothing saved (retried on the next event).
 
 - On-disk format change is local-only (sync wire, `.charkle/` remote layout, thumbnails unchanged). Older builds would not find migrated originals and would re-download them from cloud (or show missing for local-only libraries) → rollback = ship a build that keeps reading the new layout. No DB schema change; one new state key.
 - Windows / Android / Web code unaffected by this task (they follow later via `docs/ORIGINALS_AND_IMPORT_SYNC_SPEC.md`). iOS shares the Core code and runs the same migration.
+
+## As built (deviations from this design)
+
+The shipped behaviour is recorded in `docs/ORIGINALS_AND_IMPORT_SYNC_SPEC.md`; §7.4 there lists every place it differs from this design. The main ones:
+
+- Eviction removes only the resolved original and keeps Save As siblings (recorded in `.charkle-preserved-siblings` so they never resolve as the original); macOS asset deletion sends siblings to the Trash, iOS removes them (no in-place opening there).
+- Eviction also skips originals with a pending content op, un-uploaded conflict copies, and files whose size differs from the record or that changed after the last `original_cache` touch.
+- External-edit prefilter trusts only size/mtime verified in the current process (not `updatedAt`). A file that rendered before and now fails is left alone; a format that never had a preview records hash and size only.
+- A content op whose original is missing or changed again is skipped for that asset instead of failing the sync.
+- A conflict copy is persisted during pull and uploads on the next push; the original's remote file may be replaced in the current cycle.
+- Move import never touches ancestors of protected roots, rescans a folder before trashing it whole, and reports unverified and untrashable sources separately.
