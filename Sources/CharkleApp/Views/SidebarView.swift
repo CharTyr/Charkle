@@ -251,6 +251,7 @@ public struct SidebarView: View {
                 let targets = pendingDeleteWithContentsFolders
                 pendingDeleteWithContentsFolders = []
                 Task {
+                    leaveDestinationIfDeleting(targets.map(\.id), includeDescendants: true)
                     var totalTrashed = 0
                     for folder in targets {
                         totalTrashed += await library.deleteFolder(id: folder.id, trashContents: true)
@@ -424,6 +425,19 @@ public struct SidebarView: View {
         coordinator.sidebarSectionOrder.filter { section in
             section != .tags || !library.tagCounts.isEmpty
         }
+    }
+
+    /// Navigates to 全部素材 *before* deleting folders that contain the current destination, so the
+    /// gallery never renders an empty intermediate frame for a folder that is about to disappear.
+    /// `includeDescendants` is `true` only for recursive deletion; 「仅删除文件夹」 re-parents subfolders,
+    /// so the user must stay in a surviving child folder.
+    private func leaveDestinationIfDeleting(_ folderIDs: [UUID], includeDescendants: Bool) {
+        guard case .folder(let currentID) = coordinator.selectedDestination else { return }
+        let isDeleted = includeDescendants
+            ? library.folder(currentID, isWithinAnyOf: folderIDs)
+            : folderIDs.contains(currentID)
+        guard isDeleted else { return }
+        onSelectDestination(.allItems)
     }
 
     @ViewBuilder
@@ -1466,6 +1480,7 @@ public struct SidebarView: View {
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
+                    .accessibilityLabel("清除搜索")
                     .buttonStyle(.plain)
                 }
                 Button {
@@ -1918,6 +1933,7 @@ public struct SidebarView: View {
 
             Button {
                 Task {
+                    leaveDestinationIfDeleting(Array(targetFolderIDs), includeDescendants: false)
                     for fid in targetFolderIDs {
                         await library.deleteFolder(id: fid, trashContents: false)
                     }

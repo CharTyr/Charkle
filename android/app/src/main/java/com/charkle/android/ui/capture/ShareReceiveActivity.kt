@@ -6,9 +6,17 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -45,6 +53,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,16 +65,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.charkle.android.CharkleApplication
-import com.charkle.android.designsystem.CharkleFluentTheme
+import com.charkle.android.core.extensionFromMimeFallback
+import com.charkle.android.designsystem.CharkleM3Theme
 import com.charkle.android.designsystem.FluentBrandMark
 import com.charkle.android.designsystem.FluentButton
 import com.charkle.android.designsystem.FluentButtonSize
 import com.charkle.android.designsystem.FluentButtonVariant
 import com.charkle.android.designsystem.FluentFilterChip
-import com.charkle.android.designsystem.FluentProgressBar
 import com.charkle.android.designsystem.FluentRadii
 import com.charkle.android.designsystem.FluentSheetDragHandle
 import com.charkle.android.designsystem.LocalCharkleFluentColors
+import com.charkle.android.designsystem.LocalCharkleReduceMotion
+import com.charkle.android.designsystem.M3Motion
+import com.charkle.android.designsystem.M3Radii
 import com.charkle.android.designsystem.fluentCardBorder
 import com.charkle.android.designsystem.parseHexColor
 import kotlinx.coroutines.delay
@@ -73,10 +85,29 @@ import kotlinx.coroutines.launch
 
 private data class SharedMediaEntry(
     val uri: Uri,
-    val mimeType: String?
+    val mimeType: String?,
+    val displayName: String? = null
 ) {
+    val extBadge: String
+        get() {
+            val fromName = displayName?.substringAfterLast('.', "")
+                ?.takeIf { it.isNotBlank() && it.length <= 10 && displayName.contains('.') }
+            val ext = fromName ?: extensionFromMimeFallback(mimeType) ?: ""
+            return ext.uppercase().ifBlank { "FILE" }.take(6)
+        }
     val isImage: Boolean get() = mimeType?.startsWith("image/", ignoreCase = true) == true
     val isVideo: Boolean get() = mimeType?.startsWith("video/", ignoreCase = true) == true
+    val isAudio: Boolean get() = mimeType?.startsWith("audio/", ignoreCase = true) == true
+    val isDocument: Boolean
+        get() {
+            val ext = extBadge.lowercase()
+            return ext in setOf(
+                "pdf", "doc", "docx", "docm", "odt", "rtf", "wps",
+                "xls", "xlsx", "xlsm", "ods", "csv", "tsv",
+                "ppt", "pptx", "pptm", "odp", "md", "markdown", "txt", "epub", "ofd"
+            ) || mimeType?.startsWith("text/", ignoreCase = true) == true ||
+                mimeType?.equals("application/pdf", ignoreCase = true) == true
+        }
 }
 
 private data class ParsedSharePayload(
@@ -87,13 +118,21 @@ private data class ParsedSharePayload(
 ) {
     val hasMedia: Boolean get() = mediaItems.isNotEmpty()
     val hasLink: Boolean get() = extractedLink != null
-    val canImport: Boolean get() = hasMedia || hasLink
+    val hasTextNote: Boolean get() = !hasMedia && !hasLink && rawText.isNotBlank()
+    val canImport: Boolean get() = hasMedia || hasLink || hasTextNote
 }
 
 private sealed interface ShareOutcome {
     data object Idle : ShareOutcome
     data class Success(val message: String) : ShareOutcome
     data class Error(val message: String) : ShareOutcome
+}
+
+private sealed interface ShareFeedbackBanner {
+    data object None : ShareFeedbackBanner
+    data object Progress : ShareFeedbackBanner
+    data class Success(val message: String) : ShareFeedbackBanner
+    data class Error(val message: String) : ShareFeedbackBanner
 }
 
 /**
@@ -134,17 +173,28 @@ class ShareReceiveActivity : ComponentActivity() {
                 }
             }
 
-            CharkleFluentTheme(
+            CharkleM3Theme(
                 appearanceMode = state.appearanceMode,
                 followSystemAccentOnControls = state.followSystemAccentOnControls,
                 useWallpaperWorkspaceTint = state.useWallpaperWorkspaceTint
             ) {
                 val c = LocalCharkleFluentColors.current
+                val reduceMotion = LocalCharkleReduceMotion.current
+                val importPlayback = rememberImportProgressPlayback(
+                    ingestProgress = state.ingestProgress,
+                    onPlaybackCompleted = { successMessage ->
+                        outcome = ShareOutcome.Success(successMessage)
+                    },
+                    resetKey = payload
+                )
+                val isBusyImporting = state.isIngesting || importPlayback.isActive
+                val latestBusyImporting by rememberUpdatedState(isBusyImporting)
+
                 val sheetState = rememberBottomSheetState(
                     initialValue = SheetValue.Hidden,
                     enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
                     confirmValueChange = { target ->
-                        !(target == SheetValue.Hidden && state.isIngesting)
+                        !(target == SheetValue.Hidden && latestBusyImporting)
                     }
                 )
 
@@ -158,7 +208,7 @@ class ShareReceiveActivity : ComponentActivity() {
                 // Auto-dismiss smoothly after showing brief confirmation banner
                 LaunchedEffect(outcome) {
                     if (outcome is ShareOutcome.Success) {
-                        delay(700)
+                        delay(650)
                         closeGracefully()
                     }
                 }
@@ -176,16 +226,17 @@ class ShareReceiveActivity : ComponentActivity() {
                 ModalBottomSheet(
                     sheetState = sheetState,
                     onDismissRequest = {
-                        if (!state.isIngesting) finish()
+                        if (!latestBusyImporting) finish()
                     },
-                    shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
-                    containerColor = c.railSurface,
+                    shape = M3Radii.SheetTopShape,
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                     scrimColor = c.smokeScrim,
                     dragHandle = { FluentSheetDragHandle() }
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .animateContentSize(animationSpec = M3Motion.defaultSpatial(reduceMotion))
                             .navigationBarsPadding()
                             .padding(horizontal = 16.dp)
                             .padding(bottom = 22.dp),
@@ -233,12 +284,24 @@ class ShareReceiveActivity : ComponentActivity() {
                                                 modifier = Modifier.fillMaxSize()
                                             )
                                         } else {
-                                            Icon(
-                                                imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
-                                                contentDescription = null,
-                                                tint = c.textSecondary,
-                                                modifier = Modifier.size(22.dp)
-                                            )
+                                            Column(
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                                                modifier = Modifier.padding(4.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
+                                                    contentDescription = null,
+                                                    tint = c.accent,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                                Text(
+                                                    text = entry.extBadge,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = c.textPrimary,
+                                                    maxLines = 1
+                                                )
+                                            }
                                         }
                                         if (entry.isVideo) {
                                             Box(
@@ -332,6 +395,31 @@ class ShareReceiveActivity : ComponentActivity() {
                                     )
                                 }
                             }
+                        } else if (payload.hasTextNote) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(FluentRadii.CardShape)
+                                    .background(c.cardSolidSurface, FluentRadii.CardShape)
+                                    .fluentCardBorder(FluentRadii.CardShape)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = payload.subject ?: "存为 Markdown 文本笔记",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = c.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = payload.rawText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = c.textSecondary,
+                                    maxLines = 4,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         } else {
                             Row(
                                 modifier = Modifier
@@ -350,11 +438,7 @@ class ShareReceiveActivity : ComponentActivity() {
                                     modifier = Modifier.size(17.dp)
                                 )
                                 Text(
-                                    text = if (payload.rawText.isNotBlank()) {
-                                        "分享文案中未检测到有效网页链接（需包含 http://、https:// 或 www.）"
-                                    } else {
-                                        "未检测到可导入的媒体文件或网页链接"
-                                    },
+                                    text = "未检测到可导入的文件、文本或网页链接",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = c.danger
                                 )
@@ -367,31 +451,49 @@ class ShareReceiveActivity : ComponentActivity() {
                                 FluentFilterChip(
                                     label = "导入媒体 (${payload.mediaItems.size})",
                                     selected = importChoice == 0,
-                                    enabled = !state.isIngesting,
+                                    enabled = !isBusyImporting,
                                     onClick = { importChoice = 0 }
                                 )
                                 FluentFilterChip(
                                     label = "仅收藏链接",
                                     selected = importChoice == 1,
-                                    enabled = !state.isIngesting,
+                                    enabled = !isBusyImporting,
                                     onClick = { importChoice = 1 }
                                 )
                             }
                         }
 
-                        // Live progress / outcome feedback banners
-                        if (state.isIngesting) {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = "正在导入并解析内容…",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = c.accent
-                                )
-                                FluentProgressBar(progress = 0.72f)
-                            }
-                        } else {
-                            when (val current = outcome) {
-                                is ShareOutcome.Success -> {
+                        // Live progress / outcome feedback banners with smooth 0% -> 100% wavy playback
+                        val feedbackBanner = when {
+                            importPlayback.isActive -> ShareFeedbackBanner.Progress
+                            outcome is ShareOutcome.Success -> ShareFeedbackBanner.Success((outcome as ShareOutcome.Success).message)
+                            outcome is ShareOutcome.Error -> ShareFeedbackBanner.Error((outcome as ShareOutcome.Error).message)
+                            else -> ShareFeedbackBanner.None
+                        }
+                        AnimatedContent(
+                            targetState = feedbackBanner,
+                            transitionSpec = {
+                                (fadeIn(M3Motion.fastEffects(reduceMotion)) +
+                                    expandVertically(
+                                        animationSpec = M3Motion.defaultSpatial(reduceMotion),
+                                        expandFrom = Alignment.Top
+                                    )) togetherWith (fadeOut(M3Motion.fastEffects(reduceMotion)) +
+                                    shrinkVertically(
+                                        animationSpec = M3Motion.fastEffects(reduceMotion),
+                                        shrinkTowards = Alignment.Top
+                                    ))
+                            },
+                            contentKey = { it::class },
+                            label = "shareFeedbackBanner"
+                        ) { banner ->
+                            when (banner) {
+                                ShareFeedbackBanner.None -> Unit
+
+                                ShareFeedbackBanner.Progress -> {
+                                    M3ImportProgressCard(playback = importPlayback)
+                                }
+
+                                is ShareFeedbackBanner.Success -> {
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -409,14 +511,14 @@ class ShareReceiveActivity : ComponentActivity() {
                                             modifier = Modifier.size(18.dp)
                                         )
                                         Text(
-                                            text = current.message,
+                                            text = banner.message,
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = c.textPrimary
                                         )
                                     }
                                 }
 
-                                is ShareOutcome.Error -> {
+                                is ShareFeedbackBanner.Error -> {
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -434,14 +536,12 @@ class ShareReceiveActivity : ComponentActivity() {
                                             modifier = Modifier.size(17.dp)
                                         )
                                         Text(
-                                            text = current.message,
+                                            text = banner.message,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = c.danger
                                         )
                                     }
                                 }
-
-                                ShareOutcome.Idle -> Unit
                             }
                         }
 
@@ -460,7 +560,7 @@ class ShareReceiveActivity : ComponentActivity() {
                                     FluentFilterChip(
                                         label = "收件箱",
                                         selected = selectedFolderId == null,
-                                        enabled = !state.isIngesting,
+                                        enabled = !isBusyImporting,
                                         onClick = { selectedFolderId = null }
                                     )
                                 }
@@ -469,7 +569,7 @@ class ShareReceiveActivity : ComponentActivity() {
                                         label = folder.name,
                                         selected = selectedFolderId == folder.id,
                                         swatchColor = parseHexColor(folder.colorHex),
-                                        enabled = !state.isIngesting,
+                                        enabled = !isBusyImporting,
                                         onClick = { selectedFolderId = folder.id }
                                     )
                                 }
@@ -481,7 +581,7 @@ class ShareReceiveActivity : ComponentActivity() {
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             FluentButton(
-                                enabled = !state.isIngesting && outcome !is ShareOutcome.Success,
+                                enabled = !isBusyImporting && outcome !is ShareOutcome.Success,
                                 onClick = { closeGracefully() },
                                 variant = FluentButtonVariant.Standard,
                                 size = FluentButtonSize.Md,
@@ -490,35 +590,76 @@ class ShareReceiveActivity : ComponentActivity() {
                                 Text("取消", style = MaterialTheme.typography.labelLarge)
                             }
                             FluentButton(
-                                enabled = !state.isIngesting && outcome !is ShareOutcome.Success && payload.canImport,
+                                enabled = !isBusyImporting && outcome !is ShareOutcome.Success && payload.canImport,
                                 variant = FluentButtonVariant.Accent,
                                 size = FluentButtonSize.Md,
                                 onClick = {
                                     outcome = ShareOutcome.Idle
+                                    val destName = targetFolderName
                                     if (importMediaSelected) {
                                         val uris = payload.mediaItems.map { it.uri }
+                                        importPlayback.start(
+                                            initialLabel = if (uris.size > 1) {
+                                                "正在读取 ${uris.size} 项文件…"
+                                            } else {
+                                                "正在读取文件…"
+                                            },
+                                            midwayLabel = "正在解析并写入素材库…"
+                                        )
                                         store.ingestContentUris(
                                             uris = uris,
                                             targetFolderId = selectedFolderId,
                                             onError = { errMsg ->
+                                                importPlayback.markBackendFailed()
                                                 outcome = ShareOutcome.Error(errMsg)
                                             },
                                             onDone = {
-                                                outcome = ShareOutcome.Success("已存入「$targetFolderName」")
+                                                importPlayback.markBackendSucceeded(
+                                                    successPayload = "已存入「$destName」",
+                                                    completedLabel = "导入完成"
+                                                )
                                             }
                                         )
-                                    } else {
-                                        val link = payload.extractedLink ?: return@FluentButton
+                                    } else if (payload.extractedLink != null) {
+                                        val link = payload.extractedLink
+                                        importPlayback.start(
+                                            initialLabel = "正在连接并解析链接…",
+                                            midwayLabel = "正在写入素材库…"
+                                        )
                                         store.ingestWebUrl(
                                             rawText = link.url,
                                             targetFolderId = selectedFolderId,
                                             title = link.companionTitle,
                                             notes = link.companionNotes,
                                             onError = { errMsg ->
+                                                importPlayback.markBackendFailed()
                                                 outcome = ShareOutcome.Error(errMsg)
                                             },
                                             onDone = {
-                                                outcome = ShareOutcome.Success("已收藏到「$targetFolderName」")
+                                                importPlayback.markBackendSucceeded(
+                                                    successPayload = "已收藏到「$destName」",
+                                                    completedLabel = "收藏完成"
+                                                )
+                                            }
+                                        )
+                                    } else if (payload.hasTextNote) {
+                                        importPlayback.start(
+                                            initialLabel = "正在保存文本笔记…",
+                                            midwayLabel = "正在写入素材库…"
+                                        )
+                                        store.ingestTextNote(
+                                            text = payload.rawText,
+                                            title = payload.subject,
+                                            targetFolderId = selectedFolderId,
+                                            onError = { errMsg ->
+                                                importPlayback.markBackendFailed()
+                                                outcome = ShareOutcome.Error(errMsg)
+                                            },
+                                            onDone = {
+                                                importPlayback.markBackendSucceeded(
+                                                    successPayload = "已保存文本笔记到「$destName」",
+                                                    completedLabel = "保存完成"
+                                                )
                                             }
                                         )
                                     }
@@ -527,7 +668,7 @@ class ShareReceiveActivity : ComponentActivity() {
                             ) {
                                 Text(
                                     text = when {
-                                        state.isIngesting -> "正在存入…"
+                                        isBusyImporting -> "正在存入…"
                                         outcome is ShareOutcome.Success -> "已存入"
                                         outcome is ShareOutcome.Error -> "重试存入"
                                         else -> "存入素材库"
@@ -553,7 +694,12 @@ class ShareReceiveActivity : ComponentActivity() {
         val mediaItems = uris.map { uri ->
             val resolvedMime = runCatching { contentResolver.getType(uri) }.getOrNull()
                 ?: intent?.type?.takeUnless { it == "*/*" }
-            SharedMediaEntry(uri = uri, mimeType = resolvedMime)
+            val resolvedName = runCatching {
+                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull()
+            SharedMediaEntry(uri = uri, mimeType = resolvedMime, displayName = resolvedName)
         }
 
         val extraText = intent?.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
@@ -622,14 +768,18 @@ class ShareReceiveActivity : ComponentActivity() {
     private fun buildMediaSummary(items: List<SharedMediaEntry>): String {
         val imageCount = items.count { it.isImage }
         val videoCount = items.count { it.isVideo }
-        val otherCount = (items.size - imageCount - videoCount).coerceAtLeast(0)
+        val docCount = items.count { !it.isImage && !it.isVideo && it.isDocument }
+        val audioCount = items.count { !it.isImage && !it.isVideo && !it.isDocument && it.isAudio }
+        val otherCount = (items.size - imageCount - videoCount - docCount - audioCount).coerceAtLeast(0)
         val parts = buildList {
             if (imageCount > 0) add("$imageCount 张图片")
             if (videoCount > 0) add("$videoCount 个视频")
+            if (docCount > 0) add("$docCount 份文档")
+            if (audioCount > 0) add("$audioCount 个音频")
             if (otherCount > 0) add("$otherCount 个文件")
         }
         return if (parts.isEmpty()) {
-            "已接收 ${items.size} 个媒体文件"
+            "已接收 ${items.size} 个文件"
         } else {
             "已接收 ${parts.joinToString("、")}"
         }

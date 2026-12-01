@@ -1314,6 +1314,7 @@ public struct CharkleFilterTokenChip: View {
                     )
                     .contentShape(Circle())
             }
+            .accessibilityLabel("移除")
             .buttonStyle(.plain)
             .onHover { isRemoveHovered = $0 }
             .charkleTooltip("移除 \(token.label)", group: "search-filter-tokens", edge: .bottom)
@@ -1491,6 +1492,7 @@ public struct CharkleTokenSearchField<FilterTrigger: View>: View {
                         .frame(width: 18, height: 18)
                         .contentShape(Circle())
                 }
+                .accessibilityLabel("清除输入")
                 .buttonStyle(.plain)
                 .charkleTooltip("清除搜索", edge: .bottom)
             }

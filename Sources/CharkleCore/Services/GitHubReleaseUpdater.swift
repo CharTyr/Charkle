@@ -836,9 +836,6 @@ public struct GitHubReleaseUpdater: Sendable {
         let safeFilename = sanitizedAssetFilename(suggestedFilename)
         let destinationURL = directoryURL.appendingPathComponent(safeFilename, isDirectory: false)
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
-            try FileManager.default.removeItem(at: destinationURL)
-        }
 
         let delegate = DMGDownloadDelegate(
             destinationURL: destinationURL,
@@ -1385,10 +1382,7 @@ private final class DMGDownloadDelegate: NSObject, URLSessionDownloadDelegate, @
 
         do {
             let fileManager = FileManager.default
-            if fileManager.fileExists(atPath: destinationURL.path) {
-                try fileManager.removeItem(at: destinationURL)
-            }
-            try fileManager.moveItem(at: location, to: destinationURL)
+            try DriveFiles.installDownloadedFile(location, at: destinationURL)
             let attrs = try? fileManager.attributesOfItem(atPath: destinationURL.path)
             let finalSize = (attrs?[.size] as? NSNumber)?.int64Value ?? expectedSizeBytes
             onProgress(DownloadProgress(downloadedBytes: finalSize, totalBytes: max(finalSize, expectedSizeBytes), fraction: 1.0))

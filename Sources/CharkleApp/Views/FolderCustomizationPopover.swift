@@ -244,6 +244,7 @@ public struct FolderCustomizationPopover: View {
                                                     in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous)
                                                 )
                                         }
+                                        .accessibilityLabel("图标 \(sf)")
                                         .buttonStyle(.plain)
                                     }
                                 }

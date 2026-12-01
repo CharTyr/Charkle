@@ -105,8 +105,9 @@ Charkle 在 macOS、Web、Windows 三端共享同一创作工具灵魂，但 mac
 
 3. **右侧 `300pt` 精密检查器（`InspectorView`）**
    - 保持 `300pt` 宽度并在主工作区与 Quick Look 之间 1:1 同步显隐与当前 Tab（`信息` / `相似`）。
+   - **例外（按格式预览规则 / 全局影院模式）**：启用后 Quick Look 显隐由规则解析（`resolvedQuickLookMode == .fillLeft`）决定，不写回主工作区。用户手动切换写入会话内 `quickLookInspectorOverride` 并记录当时的规则默认值 `quickLookOverrideBaseline`；切换素材时，仅当新素材的规则默认值与 baseline 相同才沿用手动选择，否则恢复规则；关闭 Quick Look 即丢弃。未启用规则时仍严格 1:1 同步 `coordinator.isInspectorVisible`。
    - **去卡片套卡片重构**：废除每个信息块各自套白底圆角框 + 描边的视觉冗余，改为统一沉静底面（`CharkleTheme.inspectorBackground`）+ 顶部极淡单图环境微晕（`ambientTint` `0.06` / `0.10`）+ **`0.5pt` Hairline 水平分区**；仅可编辑文本框、缩略图预览与色板条保留柔和内嵌底面（`CharkleTheme.inspectorFieldSurface`，连续圆角 `8pt`）。
-   - 保留 `InspectorInfoSection` 拖拽排序、显隐与折叠自定义（默认折叠 `详细信息` `.mediaSpecs`）及上下微调菜单；预览卡底部提供 `NSCursor.resizeUpDown` 拖拽调高与双击复位（持久化 `inspectorPreviewHeight`，`104...440pt`）；标签芯片支持点击复制纯文字；透明 PNG/SVG/WebP/GIF 走保真 Alpha-PNG 旁路与 `AlphaTransparencyStage` / `CharkleAlphaBackdropView` 暗色安全棋盘格底纹；保留 `resolvedImageMetadata(for:)` 同步缓存与 `AssetThumbnailSurface.loadedAssetID` 零闪烁契约。
+   - 保留 `InspectorInfoSection` 拖拽排序、显隐与折叠自定义（默认折叠 `详细信息` `.mediaSpecs`；条件板块 `视频规格` `.videoSpecs` 仅在有 `videoMetadata` 或纯在线视频书签时出现，标题行以 `未下载` 文字徽标提示，不再套胶囊）及上下微调菜单；预览卡底部提供 `NSCursor.resizeUpDown` 拖拽调高与双击复位（持久化 `inspectorPreviewHeight`，`104...440pt`）；标签芯片支持点击复制纯文字；透明 PNG/SVG/WebP/GIF 走保真 Alpha-PNG 旁路与 `AlphaTransparencyStage` / `CharkleAlphaBackdropView` 暗色安全棋盘格底纹；保留 `resolvedImageMetadata(for:)` 同步缓存与 `AssetThumbnailSurface.loadedAssetID` 零闪烁契约。
 
 4. **居中设置浮窗（`SettingsOverlayView`）**
    - 保留居中独立浮窗形态（最大 `880 × 640pt`，连续圆角 `14pt`，柔光径向暗幕背板，无全屏毛玻璃卡顿）。

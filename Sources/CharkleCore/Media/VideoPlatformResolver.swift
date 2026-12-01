@@ -35,7 +35,7 @@ public nonisolated enum VideoPlatformReference: Equatable, Hashable, Sendable {
             if let aid {
                 return "bili:av\(aid)\(pageSuffix)"
             }
-            return "bili:short:\(shortURL?.lastPathComponent ?? canonicalURL.absoluteString)"
+            return "bili:short:\(shortURL?.lastPathComponent ?? canonicalURL.absoluteString)\(pageSuffix)"
         }
     }
 }
@@ -167,39 +167,143 @@ public nonisolated enum VideoPlatformURLParser {
             return nil
         }
 
-        if bilibiliHosts.contains(host) {
-            let page = comps?.queryItems?.first(where: { $0.name.lowercased() == "p" })?.value.flatMap(Int.init)
-            let normalizedPage = (page ?? 1) > 1 ? page : nil
+        let queryItems = comps?.queryItems ?? []
+        let page = queryItems.first { $0.name.lowercased() == "p" }?.value.flatMap(Int.init)
+        let normalizedPage = page.flatMap { $0 > 1 ? $0 : nil }
 
-            for seg in segments {
-                if let bvid = extractBVID(from: seg) {
-                    let suffix = normalizedPage.map { "?p=\($0)" } ?? ""
-                    let canonical = URL(string: "https://www.bilibili.com/video/\(bvid)\(suffix)") ?? url
-                    return .bilibili(bvid: bvid, aid: nil, shortURL: nil, page: normalizedPage, canonicalURL: canonical)
+        if bilibiliHosts.contains(host) || host == "player.bilibili.com" {
+            let path = segments.first?.lowercased()
+            let isVideo = path == "video" && segments.count == 2
+            let isCollectionOrEmbed = path == "list" || path == "medialist" || path == "player.html"
+            let identifiers = isVideo ? Array(segments.dropFirst()) : []
+            for segment in identifiers {
+                if let bvid = extractBVID(from: segment) {
+                    return bilibiliReference(bvid: bvid, page: normalizedPage, fallbackURL: url)
                 }
-                if let aid = extractAID(from: seg) {
-                    let suffix = normalizedPage.map { "?p=\($0)" } ?? ""
-                    let canonical = URL(string: "https://www.bilibili.com/video/av\(aid)\(suffix)") ?? url
-                    return .bilibili(bvid: nil, aid: aid, shortURL: nil, page: normalizedPage, canonicalURL: canonical)
+                if let aid = extractAID(from: segment), aid > 0 {
+                    return bilibiliReference(aid: aid, page: normalizedPage, fallbackURL: url)
+                }
+            }
+
+            // Collections and embeds can identify the video only in the query string.
+            guard isVideo || isCollectionOrEmbed else { return nil }
+            for item in queryItems {
+                guard let value = item.value?.trimmingCharacters(in: .whitespacesAndNewlines) else { continue }
+                switch item.name.lowercased() {
+                case "bvid":
+                    if let bvid = extractBVID(from: value) {
+                        return bilibiliReference(bvid: bvid, page: normalizedPage, fallbackURL: url)
+                    }
+                case "aid", "avid":
+                    if let aid = extractAID(from: value) ?? (isASCIINumber(value) ? Int64(value) : nil),
+                       aid > 0 {
+                        return bilibiliReference(aid: aid, page: normalizedPage, fallbackURL: url)
+                    }
+                default:
+                    break
                 }
             }
             return nil
         }
 
-        if bilibiliShortHosts.contains(host), let code = segments.first, !code.isEmpty {
-            if let bvid = extractBVID(from: code) {
-                let canonical = URL(string: "https://www.bilibili.com/video/\(bvid)") ?? url
-                return .bilibili(bvid: bvid, aid: nil, shortURL: url, page: nil, canonicalURL: canonical)
-            }
-            if let aid = extractAID(from: code) {
-                let canonical = URL(string: "https://www.bilibili.com/video/av\(aid)") ?? url
-                return .bilibili(bvid: nil, aid: aid, shortURL: url, page: nil, canonicalURL: canonical)
-            }
-            let canonical = URL(string: "https://b23.tv/\(code)") ?? url
-            return .bilibili(bvid: nil, aid: nil, shortURL: canonical, page: nil, canonicalURL: canonical)
+        if bilibiliShortHosts.contains(host), segments.count == 1, let code = segments.first,
+           code.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) {
+            var shortLink = URLComponents()
+            shortLink.scheme = "https"
+            shortLink.host = "b23.tv"
+            shortLink.path = "/\(code)"
+            shortLink.queryItems = normalizedPage.map { [URLQueryItem(name: "p", value: "\($0)")] }
+            let canonical = shortLink.url ?? url
+            return bilibiliReference(
+                bvid: extractBVID(from: code),
+                aid: extractAID(from: code),
+                shortURL: canonical,
+                page: normalizedPage,
+                fallbackURL: canonical
+            )
         }
 
         return nil
+    }
+
+    fileprivate static func bilibiliReference(
+        bvid: String? = nil,
+        aid: Int64? = nil,
+        shortURL: URL? = nil,
+        page: Int?,
+        fallbackURL: URL
+    ) -> VideoPlatformReference {
+        let videoID = bvid ?? aid.map { "av\($0)" }
+        let suffix = page.map { "?p=\($0)" } ?? ""
+        let canonicalURL = videoID.flatMap { URL(string: "https://www.bilibili.com/video/\($0)\(suffix)") } ?? fallbackURL
+        return .bilibili(bvid: bvid, aid: aid, shortURL: shortURL, page: page, canonicalURL: canonicalURL)
+    }
+
+    static func isKnownVideoSiteURL(_ url: URL) -> Bool {
+        guard WebBookmark.isWebURL(url), let host = url.host()?.lowercased() else { return false }
+        if parse(url) != nil { return true }
+
+        let segments = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }.map { $0.lowercased() }
+        let first = segments.first ?? ""
+        let second = segments.dropFirst().first ?? ""
+        let third = segments.dropFirst(2).first ?? ""
+        func matches(_ value: String, _ pattern: String) -> Bool {
+            value.range(of: pattern, options: .regularExpression) != nil
+        }
+        switch host {
+        case "bilibili.com", "www.bilibili.com", "m.bilibili.com":
+            return (first == "bangumi" || first == "cheese") && second == "play"
+                && segments.count == 3 && matches(third, #"^(ep|ss)[1-9][0-9]*$"#)
+        case "vimeo.com", "www.vimeo.com":
+            let videoID = switch segments.count {
+            case 1: first
+            case 2 where matches(second, #"^[a-f0-9]{10}$"#): first // Unlisted video privacy hash.
+            case 3 where first == "channels": third
+            case 4 where (first == "groups" && third == "videos") || (first == "showcase" && third == "video"):
+                segments[3]
+            default: ""
+            }
+            return matches(videoID, #"^[1-9][0-9]{0,13}$"#)
+        case "player.vimeo.com":
+            return first == "video" && segments.count == 2 && matches(second, #"^[1-9][0-9]{0,13}$"#)
+        case "dailymotion.com", "www.dailymotion.com", "m.dailymotion.com":
+            return first == "video" && segments.count == 2 && matches(second, #"^x[0-9a-z]+$"#)
+        case "dai.ly", "www.dai.ly":
+            return segments.count == 1 && matches(first, #"^x[0-9a-z]+$"#)
+        case "clips.twitch.tv":
+            let clip = first == "embed"
+                ? URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "clip" }?.value?.lowercased() ?? ""
+                : first
+            return segments.count == 1 && !["about", "embed", "directory", "privacy", "terms", "login"].contains(clip)
+                && matches(clip, #"^[a-z0-9_-]{5,100}$"#)
+        case "twitch.tv", "www.twitch.tv", "m.twitch.tv":
+            return (first == "videos" && segments.count == 2 && isASCIINumber(second))
+                || (second == "clip" && segments.count == 3 && matches(third, #"^[a-z0-9_-]{5,100}$"#))
+        case "nicovideo.jp", "www.nicovideo.jp", "sp.nicovideo.jp":
+            return first == "watch" && segments.count == 2 && matches(second, #"^(sm|nm|so)?[0-9]+$"#)
+        case "nico.ms":
+            return segments.count == 1 && matches(first, #"^(sm|nm|so)[0-9]+$"#)
+        case "acfun.cn", "www.acfun.cn", "m.acfun.cn":
+            return first == "v" && segments.count == 2 && matches(second, #"^ac[0-9]+$"#)
+        case "v.qq.com":
+            return first == "x" && (second == "cover" || second == "page")
+                && (segments.count == 3 || segments.count == 4) && segments.dropFirst(2).allSatisfy {
+                    matches($0, #"^[a-z0-9]+(?:\.html)?$"#)
+                }
+        case "iqiyi.com", "www.iqiyi.com", "m.iqiyi.com":
+            return segments.count == 1 && matches(first, #"^v_[a-z0-9]+\.html$"#)
+        case "v.youku.com":
+            return first == "v_show" && segments.count == 2 && matches(second, #"^id_[a-z0-9_=-]+\.html$"#)
+        case "tiktok.com", "www.tiktok.com", "m.tiktok.com":
+            return first.hasPrefix("@") && first.count > 1 && second == "video"
+                && segments.count == 3 && isASCIINumber(third)
+        default:
+            return false
+        }
+    }
+
+    private static func isASCIINumber(_ value: String) -> Bool {
+        !value.isEmpty && value.allSatisfy { $0.isASCII && $0.isNumber }
     }
 
     public static func isValidYouTubeID(_ raw: String) -> Bool {
@@ -209,15 +313,15 @@ public nonisolated enum VideoPlatformURLParser {
 
     private static func extractYouTubeVideoID(host: String, segments: [String], queryItems: [URLQueryItem]?) -> String? {
         if host == "youtu.be" || host == "www.youtu.be" {
-            if let first = segments.first, isValidYouTubeID(first) {
+            if segments.count == 1, let first = segments.first, isValidYouTubeID(first) {
                 return first
             }
             return nil
         }
-        if let v = queryItems?.first(where: { $0.name == "v" })?.value, isValidYouTubeID(v) {
+        if segments == ["watch"], let v = queryItems?.first(where: { $0.name == "v" })?.value, isValidYouTubeID(v) {
             return v
         }
-        if segments.count >= 2 {
+        if segments.count == 2 {
             let prefix = segments[0].lowercased()
             if (prefix == "shorts" || prefix == "live" || prefix == "embed" || prefix == "v"),
                isValidYouTubeID(segments[1]) {
@@ -317,6 +421,10 @@ public nonisolated enum VideoPlatformResolver {
     // MARK: - 1. Default Metadata + Cover + Video Summary Resolution (NO Video Download)
 
     public static func resolve(_ ref: VideoPlatformReference) async -> ResolvedSocialPost? {
+        await resolve(ref, session: apiSession)
+    }
+
+    static func resolve(_ ref: VideoPlatformReference, session: URLSession) async -> ResolvedSocialPost? {
         switch ref {
         case .bilibili(let bvid, let aid, let shortURL, let page, let canonicalURL):
             return await resolveBilibili(
@@ -324,10 +432,11 @@ public nonisolated enum VideoPlatformResolver {
                 aid: aid,
                 shortURL: shortURL,
                 page: page,
-                fallbackCanonicalURL: canonicalURL
+                fallbackCanonicalURL: canonicalURL,
+                session: session
             )
         case .youtube(let videoID, let canonicalURL):
-            return await resolveYouTube(videoID: videoID, canonicalURL: canonicalURL)
+            return await resolveYouTube(videoID: videoID, canonicalURL: canonicalURL, session: session)
         }
     }
 
@@ -338,7 +447,8 @@ public nonisolated enum VideoPlatformResolver {
         aid initialAID: Int64?,
         shortURL: URL?,
         page initialPage: Int?,
-        fallbackCanonicalURL: URL
+        fallbackCanonicalURL: URL,
+        session: URLSession
     ) async -> ResolvedSocialPost? {
         var bvid = initialBVID
         var aid = initialAID
@@ -346,7 +456,7 @@ public nonisolated enum VideoPlatformResolver {
 
         // Expand `b23.tv` short links if we don't have BV/AV yet
         if bvid == nil, aid == nil, let shortURL {
-            if let expanded = await expandShortRedirect(shortURL),
+            if let expanded = await expandShortRedirect(shortURL, session: session),
                case .bilibili(let rbv, let raid, _, let rpage, _) = VideoPlatformURLParser.parse(expanded) {
                 bvid = rbv
                 aid = raid
@@ -354,20 +464,32 @@ public nonisolated enum VideoPlatformResolver {
             }
         }
 
-        guard bvid != nil || aid != nil else { return nil }
+        let fallbackReference = VideoPlatformURLParser.bilibiliReference(
+            bvid: bvid, aid: aid, shortURL: shortURL, page: page, fallbackURL: fallbackCanonicalURL
+        )
+        guard bvid != nil || aid != nil else { return minimalVideoBookmark(for: fallbackReference) }
 
-        guard let viewInfo = await fetchBilibiliViewInfo(bvid: bvid, aid: aid, page: page) else {
-            return nil
+        let apiInfo = await fetchBilibiliViewInfo(bvid: bvid, aid: aid, page: page, session: session)
+        let viewInfo: BilibiliViewInfo?
+        if let apiInfo {
+            viewInfo = apiInfo
+        } else {
+            viewInfo = await fetchBilibiliHTML(
+                at: fallbackReference.canonicalURL, bvid: bvid, aid: aid, page: page, session: session
+            )
         }
+        guard let viewInfo else { return minimalVideoBookmark(for: fallbackReference) }
 
-        let canonicalSuffix = (page ?? 1) > 1 ? "?p=\(page!)" : ""
-        let canonicalURL = URL(string: "https://www.bilibili.com/video/\(viewInfo.bvid)\(canonicalSuffix)") ?? fallbackCanonicalURL
+        let canonicalURL = VideoPlatformURLParser.bilibiliReference(
+            bvid: viewInfo.bvid, page: page, fallbackURL: fallbackCanonicalURL
+        ).canonicalURL
 
         // Fetch Bilibili official AI Video Summary (`x/web-interface/view/conclusion/get`) with WBI signature
         let aiSummaryResult = await fetchBilibiliAISummary(
             bvid: viewInfo.bvid,
             cid: viewInfo.cid,
-            upMid: viewInfo.ownerMid
+            upMid: viewInfo.ownerMid,
+            session: session
         )
 
         let descriptionChapters = extractTimestampChapters(from: viewInfo.desc)
@@ -384,7 +506,7 @@ public nonisolated enum VideoPlatformResolver {
         let metadata = SocialPostMetadata(
             platform: .bilibili,
             authorName: viewInfo.ownerName,
-            authorHandle: viewInfo.ownerMid > 0 ? "UP \(viewInfo.ownerMid)" : "bilibili",
+            authorHandle: viewInfo.ownerMid > 0 ? "UP \(viewInfo.ownerMid)" : "",
             authorAvatarURL: viewInfo.ownerFaceURL?.absoluteString,
             publishedAtText: viewInfo.publishedDateText,
             bodyText: viewInfo.desc,
@@ -399,12 +521,12 @@ public nonisolated enum VideoPlatformResolver {
             likeCount: viewInfo.likeCount,
             viewCount: viewInfo.viewCount,
             originalURL: canonicalURL.absoluteString,
-            mediaFetchFailed: false,
-            videoDurationSeconds: viewInfo.durationSeconds,
+            mediaFetchFailed: apiInfo == nil,
+            videoDurationSeconds: viewInfo.durationSeconds > 0 ? viewInfo.durationSeconds : nil,
             videoSummary: finalSummary,
             videoOutline: finalOutline,
             videoID: viewInfo.bvid,
-            videoCID: viewInfo.cid
+            videoCID: viewInfo.cid > 0 ? viewInfo.cid : nil
         )
 
         // IMPORTANT: `primaryMediaDownloadURL` and `primaryMediaKind` stay nil on default bookmark
@@ -417,11 +539,52 @@ public nonisolated enum VideoPlatformResolver {
         )
     }
 
+    private static func minimalVideoBookmark(for reference: VideoPlatformReference) -> ResolvedSocialPost {
+        let canonicalURL = reference.canonicalURL.absoluteString
+        let videoID: String?
+        let cover: URL?
+        let title: String
+        switch reference {
+        case .bilibili(let bvid, let aid, _, _, _):
+            videoID = bvid ?? aid.map { "av\($0)" }
+            cover = nil
+            title = WebBookmark.fallbackTitle(for: reference.canonicalURL)
+        case .youtube(let id, _):
+            videoID = id
+            cover = URL(string: "https://i.ytimg.com/vi/\(id)/hqdefault.jpg")
+            title = "YouTube 视频 · \(id)"
+        }
+        let thumbnailURL = cover?.absoluteString
+        let metadata = SocialPostMetadata(
+            platform: reference.platform,
+            authorName: "",
+            authorHandle: reference.platform.rawValue,
+            bodyText: "",
+            articleTitle: title,
+            mediaURLs: thumbnailURL.map { [$0] } ?? [],
+            mediaThumbnailURLs: thumbnailURL.map { [$0] } ?? [],
+            attachments: [SocialMediaAttachment(kind: .video, url: canonicalURL, thumbnailURL: thumbnailURL)],
+            hasVideo: true,
+            videoURL: canonicalURL,
+            originalURL: canonicalURL,
+            mediaFetchFailed: true,
+            videoID: videoID
+        )
+        var result = ResolvedSocialPost(
+            metadata: metadata,
+            primaryMediaDownloadURL: nil,
+            primaryMediaKind: nil,
+            primaryThumbnailURL: cover
+        )
+        result.isMinimalVideoFallback = true
+        return result
+    }
+
     private struct BilibiliViewInfo: Sendable {
         let bvid: String
         let aid: Int64
         let cid: Int64
-        let title: String
+        let title: String?
         let desc: String
         let coverURL: URL?
         let durationSeconds: Double
@@ -435,7 +598,9 @@ public nonisolated enum VideoPlatformResolver {
         let shareCount: Int?
     }
 
-    private static func fetchBilibiliViewInfo(bvid: String?, aid: Int64?, page: Int?) async -> BilibiliViewInfo? {
+    private static func fetchBilibiliViewInfo(
+        bvid: String?, aid: Int64?, page: Int?, session: URLSession = apiSession
+    ) async -> BilibiliViewInfo? {
         var comps = URLComponents(string: "https://api.bilibili.com/x/web-interface/view")
         if let bvid, !bvid.isEmpty {
             comps?.queryItems = [URLQueryItem(name: "bvid", value: bvid)]
@@ -450,7 +615,7 @@ public nonisolated enum VideoPlatformResolver {
         req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
         req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
 
-        guard let (data, resp) = try? await apiSession.data(for: req),
+        guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -459,17 +624,18 @@ public nonisolated enum VideoPlatformResolver {
             return nil
         }
 
+        return parseBilibiliViewInfo(info, bvid: bvid, aid: aid, page: page)
+    }
+
+    private static func parseBilibiliViewInfo(
+        _ info: [String: Any], bvid: String?, aid: Int64?, page: Int?
+    ) -> BilibiliViewInfo {
         let resolvedBVID = (info["bvid"] as? String) ?? bvid ?? ""
         let resolvedAID = int64Value(info["aid"]) ?? aid ?? 0
-        var resolvedCID = int64Value(info["cid"]) ?? 0
-        var resolvedDuration = Double(int64Value(info["duration"]) ?? 0)
-
-        if let targetPage = page, targetPage > 1,
-           let pages = info["pages"] as? [[String: Any]],
-           let match = pages.first(where: { (int64Value($0["page"]) ?? 0) == Int64(targetPage) }) {
-            if let pageCID = int64Value(match["cid"]) { resolvedCID = pageCID }
-            if let pageDur = int64Value(match["duration"]), pageDur > 0 { resolvedDuration = Double(pageDur) }
-        }
+        let resolvedCID = bilibiliCID(in: info, part: page) ?? 0
+        let partInfo = bilibiliPart(in: info, part: page)
+        let duration = page.map { $0 > 1 } == true ? partInfo?["duration"] : info["duration"]
+        let resolvedDuration = Double(int64Value(duration) ?? 0)
 
         let title = ((info["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let rawDesc = ((info["desc"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -477,7 +643,7 @@ public nonisolated enum VideoPlatformResolver {
         let coverURL = normalizedHTTPSURL(info["pic"] as? String)
 
         let owner = info["owner"] as? [String: Any]
-        let ownerName = ((owner?["name"] as? String) ?? "B站 UP 主").trimmingCharacters(in: .whitespacesAndNewlines)
+        let ownerName = ((owner?["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let ownerMid = int64Value(owner?["mid"]) ?? 0
         let ownerFaceURL = normalizedHTTPSURL(owner?["face"] as? String)
 
@@ -491,12 +657,12 @@ public nonisolated enum VideoPlatformResolver {
             bvid: resolvedBVID.isEmpty ? "av\(resolvedAID)" : resolvedBVID,
             aid: resolvedAID,
             cid: resolvedCID,
-            title: title.isEmpty ? resolvedBVID : title,
+            title: title.nilIfEmpty,
             desc: cleanDesc,
             coverURL: coverURL,
             durationSeconds: resolvedDuration,
             publishedDateText: pubDateText,
-            ownerName: ownerName.isEmpty ? "B站 UP 主" : ownerName,
+            ownerName: ownerName,
             ownerMid: ownerMid,
             ownerFaceURL: ownerFaceURL,
             viewCount: intValue(stat?["view"]),
@@ -504,6 +670,87 @@ public nonisolated enum VideoPlatformResolver {
             replyCount: intValue(stat?["reply"]),
             shareCount: intValue(stat?["share"])
         )
+    }
+
+    private static func fetchBilibiliHTML(
+        at url: URL, bvid: String?, aid: Int64?, page: Int?, session: URLSession
+    ) async -> BilibiliViewInfo? {
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        request.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+        request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
+        request.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let finalURL = http.url, WebBookmark.isSafeRemoteFetchURL(finalURL),
+              data.count <= 2 * 1024 * 1024 else { return nil }
+
+        let html = WebBookmark.decodeHTML(data, contentType: http.value(forHTTPHeaderField: "Content-Type"))
+        let parsed = WebBookmark.parseHTML(html, baseURL: finalURL)
+        guard let info = verifiedBilibiliHTMLData(html, parsed: parsed, bvid: bvid, aid: aid) else { return nil }
+        return parseBilibiliViewInfo(info, bvid: bvid, aid: aid, page: page)
+    }
+
+    static func verifiedBilibiliHTMLData(
+        _ html: String, parsed: WebPageParsedHTML, bvid: String?, aid: Int64?
+    ) -> [String: Any]? {
+        func matchesVideo(_ actualBVID: String?, _ actualAID: Int64?) -> Bool {
+            if let bvid { return actualBVID == bvid }
+            if let aid { return actualAID == aid }
+            return false
+        }
+
+        if let json = WebBookmark.extractInitialStateJSON(from: html),
+           let state = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+           let info = state["videoData"] as? [String: Any], !info.isEmpty {
+            return matchesVideo(info["bvid"] as? String, int64Value(info["aid"])) ? info : nil
+        }
+
+        let itemProperties = WebBookmark.extractMetaTags(from: html, keyAttributes: ["itemprop"])
+        let tags = WebBookmark.extractMetaTags(from: html)
+        let canonical = parsed.canonicalURL ?? tags["og:url"].flatMap { URL(string: $0) }
+        guard let canonical,
+              case .bilibili(let pageBVID, let pageAID, _, _, _) = VideoPlatformURLParser.parse(canonical),
+              matchesVideo(pageBVID, pageAID),
+              tags["og:type"]?.lowercased().hasPrefix("video") == true
+                || tags["og:video"] != nil || itemProperties["duration"] != nil else { return nil }
+        let rawTitle = itemProperties["name"] ?? tags["og:title"] ?? tags["title"] ?? parsed.title
+        let title = cleanBilibiliHTMLTitle(rawTitle)
+        let cover = normalizedHTTPSURL(itemProperties["image"]) ?? parsed.imageURLs.first
+        guard title != nil || cover != nil else { return nil }
+
+        let info: [String: Any?] = [
+            "title": title,
+            "desc": itemProperties["description"] ?? parsed.description,
+            "pic": cover?.absoluteString,
+            "owner": (itemProperties["author"] ?? parsed.authorName).map { ["name": $0] },
+        ]
+        return info.compactMapValues { $0 }
+    }
+
+    private static func bilibiliPart(in info: [String: Any], part: Int?) -> [String: Any]? {
+        guard let part, let pages = info["pages"] as? [[String: Any]] else { return nil }
+        return pages.first { int64Value($0["page"]) == Int64(part) }
+    }
+
+    static func bilibiliCID(in info: [String: Any], part: Int?) -> Int64? {
+        let cid = if let part, part > 1 {
+            int64Value(bilibiliPart(in: info, part: part)?["cid"])
+        } else {
+            int64Value(info["cid"])
+        }
+        return cid.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    private static func cleanBilibiliHTMLTitle(_ raw: String?) -> String? {
+        guard var title = WebBookmark.usablePageTitle(raw) else { return nil }
+        let suffixes = [
+            "_哔哩哔哩 (゜-゜)つロ 干杯~-bilibili", "_哔哩哔哩_bilibili", "-哔哩哔哩_bilibili",
+            " - 哔哩哔哩", "_哔哩哔哩", "_bilibili", " - bilibili", "-bilibili",
+        ]
+        while let suffix = suffixes.first(where: { title.lowercased().hasSuffix($0) }) {
+            title = String(title.dropLast(suffix.count)).trimmingCharacters(in: CharacterSet(charactersIn: " -_·"))
+        }
+        return WebBookmark.usablePageTitle(title)
     }
 
     /// Computes Bilibili WBI `wts` + `w_rid` (MD5) signature for protected endpoints like `conclusion/get` & `playurl`.
@@ -556,10 +803,11 @@ public nonisolated enum VideoPlatformResolver {
     private static func fetchBilibiliAISummary(
         bvid: String,
         cid: Int64,
-        upMid: Int64
+        upMid: Int64,
+        session: URLSession
     ) async -> (summary: String?, outline: [String]) {
         guard cid > 0,
-              let keys = await BilibiliWBICache.shared.keys(session: apiSession, userAgent: browserUA) else {
+              let keys = await BilibiliWBICache.shared.keys(session: session, userAgent: browserUA) else {
             return (nil, [])
         }
         var params: [String: String] = [
@@ -578,7 +826,7 @@ public nonisolated enum VideoPlatformResolver {
         req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
         req.setValue("https://www.bilibili.com/video/\(bvid)", forHTTPHeaderField: "Referer")
 
-        guard let (data, resp) = try? await apiSession.data(for: req),
+        guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -618,18 +866,20 @@ public nonisolated enum VideoPlatformResolver {
 
     // MARK: - YouTube Metadata + Chapters + Caption Digest (`youtubei/v1/player` + oEmbed Fallback)
 
-    private static func resolveYouTube(videoID: String, canonicalURL: URL) async -> ResolvedSocialPost? {
-        let playerPayload = await fetchYouTubePlayerResponse(videoID: videoID, client: .android)
-        let oEmbed = playerPayload == nil ? await fetchYouTubeOEmbed(canonicalURL: canonicalURL) : nil
-
+    private static func resolveYouTube(
+        videoID: String, canonicalURL: URL, session: URLSession
+    ) async -> ResolvedSocialPost? {
+        let playerPayload = await fetchYouTubePlayerResponse(videoID: videoID, client: .android, session: session)
         let videoDetails = playerPayload?["videoDetails"] as? [String: Any]
+        let playerTitle = (videoDetails?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let oEmbed = playerTitle == nil ? await fetchYouTubeOEmbed(canonicalURL: canonicalURL, session: session) : nil
+
         let microformat = (playerPayload?["microformat"] as? [String: Any])?["playerMicroformatRenderer"] as? [String: Any]
 
-        let rawTitle = (videoDetails?["title"] as? String)
-            ?? (oEmbed?["title"] as? String)
-            ?? ""
-        let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return nil }
+        let embedTitle = (oEmbed?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        guard let title = playerTitle ?? embedTitle else {
+            return minimalVideoBookmark(for: .youtube(videoID: videoID, canonicalURL: canonicalURL))
+        }
 
         let authorName = ((videoDetails?["author"] as? String)
             ?? (oEmbed?["author_name"] as? String)
@@ -664,7 +914,7 @@ public nonisolated enum VideoPlatformResolver {
 
         // Parse chapters from description timestamps + caption transcript digest if captions exist
         let chapters = extractTimestampChapters(from: shortDesc)
-        let captionDigest = await fetchYouTubeCaptionSummary(from: playerPayload)
+        let captionDigest = await fetchYouTubeCaptionSummary(from: playerPayload, session: session)
         let descriptionDigest = extractConciseDescriptionLead(from: shortDesc)
         let summaryText = captionDigest ?? descriptionDigest
 
@@ -766,7 +1016,8 @@ public nonisolated enum VideoPlatformResolver {
 
     private static func fetchYouTubePlayerResponse(
         videoID: String,
-        client: YouTubeClientProfile
+        client: YouTubeClientProfile,
+        session: URLSession = apiSession
     ) async -> [String: Any]? {
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else { return nil }
         var body: [String: Any] = [
@@ -790,7 +1041,7 @@ public nonisolated enum VideoPlatformResolver {
         req.setValue(client.userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
 
-        guard let (data, resp) = try? await apiSession.data(for: req),
+        guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -799,7 +1050,7 @@ public nonisolated enum VideoPlatformResolver {
         return json
     }
 
-    private static func fetchYouTubeOEmbed(canonicalURL: URL) async -> [String: Any]? {
+    private static func fetchYouTubeOEmbed(canonicalURL: URL, session: URLSession) async -> [String: Any]? {
         var comps = URLComponents(string: "https://www.youtube.com/oembed")
         comps?.queryItems = [
             URLQueryItem(name: "url", value: canonicalURL.absoluteString),
@@ -808,7 +1059,7 @@ public nonisolated enum VideoPlatformResolver {
         guard let url = comps?.url else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 8)
         req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await apiSession.data(for: req),
+        guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -818,7 +1069,7 @@ public nonisolated enum VideoPlatformResolver {
     }
 
     /// Fetches the best available YouTube caption track (preferring Chinese, then English) and builds a crisp summary excerpt.
-    private static func fetchYouTubeCaptionSummary(from playerPayload: [String: Any]?) async -> String? {
+    private static func fetchYouTubeCaptionSummary(from playerPayload: [String: Any]?, session: URLSession) async -> String? {
         guard let captions = playerPayload?["captions"] as? [String: Any],
               let renderer = captions["playerCaptionsTracklistRenderer"] as? [String: Any],
               let tracks = renderer["captionTracks"] as? [[String: Any]],
@@ -850,7 +1101,7 @@ public nonisolated enum VideoPlatformResolver {
         var req = URLRequest(url: captionURL, timeoutInterval: 6)
         req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
 
-        guard let (data, resp) = try? await apiSession.data(for: req),
+        guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               !data.isEmpty,
@@ -1699,9 +1950,8 @@ public nonisolated enum VideoPlatformResolver {
 
         let safeBase = sanitizedFileName(baseName)
         let dest = directory.appending(path: "\(safeBase).mp4")
-        try? FileManager.default.removeItem(at: dest)
         do {
-            try FileManager.default.moveItem(at: tempURL, to: dest)
+            try DriveFiles.installDownloadedFile(tempURL, at: dest)
             return dest
         } catch {
             return nil
@@ -1984,11 +2234,11 @@ public nonisolated enum VideoPlatformResolver {
         return joined
     }
 
-    private static func expandShortRedirect(_ shortURL: URL) async -> URL? {
+    private static func expandShortRedirect(_ shortURL: URL, session: URLSession = apiSession) async -> URL? {
         guard WebBookmark.isSafeRemoteFetchURL(shortURL) else { return nil }
         var req = URLRequest(url: shortURL, timeoutInterval: 8)
         req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
-        guard let (_, resp) = try? await apiSession.data(for: req),
+        guard let (_, resp) = try? await session.data(for: req),
               let finalURL = resp.url,
               WebBookmark.isSafeRemoteFetchURL(finalURL) else {
             return nil

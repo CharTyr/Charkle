@@ -465,18 +465,18 @@ extension LiveCharkleEngine {
     }
 
     private func executeSetPrimaryVersion(_ mutation: VersionStackMutation) async throws -> [AssetRecord] {
-        guard let primaryID = mutation.primaryAssetID ?? mutation.assetIDs.first,
-              let target = try await database.asset(id: primaryID) else {
-            return []
+        guard let primaryID = mutation.primaryAssetID ?? mutation.assetIDs.first else {
+            throw LibraryDatabaseError("请选择要设为主版本的素材。")
         }
-        let groupID = target.versionGroupID ?? UUID()
-        let allAssets = try await database.fetchAssets(matching: FilterCriteria(includeTrashed: true))
-        let siblings = allAssets.filter { $0.versionGroupID == groupID || $0.id == primaryID }
 
         let updated = try await database.transaction { store -> [AssetRecord] in
+            guard let target = try store.asset(id: primaryID) else {
+                throw DriveTransportError.fileNotFound(primaryID.uuidString)
+            }
+            let groupID = target.versionGroupID ?? UUID()
+            let siblings = try store.versionStackedAssets().filter { $0.versionGroupID == groupID && $0.id != primaryID }
             var saved: [AssetRecord] = []
-            for sibling in siblings {
-                guard var latest = try store.asset(id: sibling.id) else { continue }
+            for var latest in [target] + siblings {
                 var rich = latest.richMetadata ?? AssetRichMetadata()
                 var stack = rich.versionStack ?? AssetVersionStackMetadata(groupID: groupID, versionNumber: 1)
                 let shouldPin = (latest.id == primaryID)
@@ -500,13 +500,17 @@ extension LiveCharkleEngine {
         let removeIDs = Set(mutation.assetIDs)
         guard !removeIDs.isEmpty else { return [] }
 
-        let allAssets = try await database.fetchAssets(matching: FilterCriteria(includeTrashed: true))
-        let affectedGroupIDs = Set(allAssets.filter { removeIDs.contains($0.id) }.compactMap(\.versionGroupID))
-
         let updated = try await database.transaction { store -> [AssetRecord] in
+            let targets = try mutation.assetIDs.map { id in
+                guard let asset = try store.asset(id: id) else {
+                    throw DriveTransportError.fileNotFound(id.uuidString)
+                }
+                return asset
+            }
+            let affectedGroupIDs = Set(targets.compactMap(\.versionGroupID))
+            let allAssets = affectedGroupIDs.isEmpty ? [] : try store.versionStackedAssets()
             var out: [AssetRecord] = []
-            for id in mutation.assetIDs {
-                guard var asset = try store.asset(id: id) else { continue }
+            for var asset in targets {
                 var rich = asset.richMetadata ?? AssetRichMetadata()
                 rich.versionStack = nil
                 if var doc = rich.document {

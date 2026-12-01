@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "CharkleCore conventions: Codable backward compatibility, PlaceholderEngine sync, no SwiftUI"}
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "JSON payload storage of richMetadata"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "/.charkle/ wire contract, unknown-field tolerance, richMetadata field merge"}
+{"file": ".trellis/spec/frontend/index.md", "reason": "Inspector UI conventions for V3"}
+{"file": ".trellis/spec/macos/native-design-system.md", "reason": "Inspector section customization and layout rules for V3"}

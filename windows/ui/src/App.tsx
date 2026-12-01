@@ -518,6 +518,11 @@ export const App: React.FC = () => {
             })
             .catch(() => {});
         },
+        onVideoStreamMetadata: (event) => {
+          useCoordinatorStore
+            .getState()
+            .recordStreamVideoMetadata(event.streamUrl, event.metadata);
+        },
         onBoardUpdated: () => {
           void fetchBoards();
         },

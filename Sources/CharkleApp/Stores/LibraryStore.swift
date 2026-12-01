@@ -111,6 +111,9 @@ public final class LibraryStore {
     @ObservationIgnored private var inspectorContextAssetID: UUID?
     @ObservationIgnored private var inspectorContextLoaded: Bool = false
     @ObservationIgnored private var metadataHydrationAttemptedIDs: Set<UUID> = []
+    /// `"<assetID>|<contentHash>"` keys: a replaced original earns a fresh attempt; cancelled attempts are not recorded.
+    @ObservationIgnored private var videoMetadataHydrationAttemptedKeys: Set<String> = []
+    @ObservationIgnored private var videoMetadataHydrationInFlightIDs: Set<UUID> = []
     @ObservationIgnored private var imageMetadataCache: [UUID: ExtractedImageMetadata] = [:]
     @ObservationIgnored private var retagTask: Task<RetagBatchOutcome, Never>?
     @ObservationIgnored private var activeRetagBatchID: UUID?
@@ -303,6 +306,7 @@ public final class LibraryStore {
         inboxTriageRecommendations = []
         imageMetadataCache.removeAll()
         metadataHydrationAttemptedIDs.removeAll()
+        videoMetadataHydrationAttemptedKeys.removeAll()
         thumbnailLoader.setLowResourceMode(true)
     }
 
@@ -466,7 +470,8 @@ public final class LibraryStore {
             if let cutoff = recentCutoff, asset.createdAt.timeIntervalSince1970 < cutoff {
                 return false
             }
-            if !criteria.kinds.isEmpty && !criteria.kinds.contains(asset.mediaKind) {
+            // Shared with SQL / smart folders so 视频 keeps video bookmarks after an in-memory refresh.
+            if !criteria.kinds.isEmpty && !asset.matchesMediaKindFilter(criteria.kinds) {
                 return false
             }
             if criteria.onlyUntagged && asset.tags.contains(where: { !$0.isEmpty }) {
@@ -1372,6 +1377,12 @@ public final class LibraryStore {
         cachedSubtreeAssetCounts[folderID] ?? 0
     }
 
+    /// `true` when `folderID` is one of `rootIDs` or nested anywhere beneath them. Used to navigate
+    /// away from a folder *before* it is deleted so the gallery never flashes an empty intermediate frame.
+    public func folder(_ folderID: UUID, isWithinAnyOf rootIDs: [UUID]) -> Bool {
+        rootIDs.contains { descendantFolderIDsPostOrder(rootID: $0).contains(folderID) }
+    }
+
     private func descendantFolderIDsPostOrder(rootID: UUID) -> [UUID] {
         if let cached = cachedDescendantFolderIDsPostOrder[rootID] {
             return cached
@@ -2140,10 +2151,19 @@ public final class LibraryStore {
 
     @discardableResult
     public func applyPatch(_ patch: AssetBatchPatch) async -> Bool {
-        guard !patch.assetIDs.isEmpty else { return false }
+        guard !patch.assetIDs.isEmpty else {
+            lastError = "没有可操作的素材"
+            return false
+        }
         do {
             let updated = try await engine.updateAssets(patch)
-            guard !updated.isEmpty else { return true }
+            // The engine returns every target that still exists, so an empty result means all of them
+            // vanished (e.g. removed by another device's sync) — report failure and drop stale cards.
+            guard !updated.isEmpty else {
+                lastError = "素材已不存在，可能已在其他设备上删除"
+                await refreshAll()
+                return false
+            }
 
             if canApplyPatchInMemory(patch) {
                 let updatedByID = Dictionary(uniqueKeysWithValues: updated.map { ($0.id, $0) })
@@ -2639,6 +2659,39 @@ public final class LibraryStore {
         }
     }
 
+    /// Lazily extracts `richMetadata.videoMetadata` for a selected legacy local video (or bookmark with a
+    /// cached bound video) that predates spec extraction. `engine.fetchAsset(id:)` performs the AVFoundation
+    /// probe off the main actor and persists the result once; this only mirrors it into the in-memory index.
+    public func hydrateVideoMetadataIfNeeded(for assetID: UUID) async {
+        guard let asset = allAssetsByID[assetID],
+              !asset.isTrashed,
+              asset.mediaKind == .video || asset.hasAttachedVideoFile,
+              asset.isLocalOriginalCached,
+              asset.richMetadata?.videoMetadata?.isEmpty != false else {
+            return
+        }
+        let attemptKey = "\(assetID.uuidString)|\(asset.contentHash)"
+        guard !videoMetadataHydrationAttemptedKeys.contains(attemptKey),
+              videoMetadataHydrationInFlightIDs.insert(assetID).inserted else {
+            return
+        }
+        defer { videoMetadataHydrationInFlightIDs.remove(assetID) }
+        let fetched = try? await engine.fetchAsset(id: assetID)
+        // A selection change cancels the inspector task before the engine persists anything; let the
+        // next selection retry instead of marking this original as done for the whole session.
+        guard !Task.isCancelled else { return }
+        videoMetadataHydrationAttemptedKeys.insert(attemptKey)
+        guard let updated = fetched,
+              updated.richMetadata?.videoMetadata?.isEmpty == false,
+              allAssetsByID[assetID] != nil else {
+            return
+        }
+        // Spec hydration never alters folder counts, tags, or smart-folder rules.
+        suppressDerivedAssetRebuild = true
+        allAssetsByID[updated.id] = updated
+        suppressDerivedAssetRebuild = false
+    }
+
     public func analyzeLocally(ids: [UUID]) async {
         guard !ids.isEmpty else { return }
         do {
@@ -3032,6 +3085,15 @@ public final class LibraryStore {
         try? await engine.originalURL(for: assetID)
     }
 
+    /// Protects an asset's local original from cache eviction while it is being played.
+    public func beginPlaybackLease(for assetID: UUID) async -> UUID {
+        await engine.beginPlaybackLease(for: assetID)
+    }
+
+    public func endPlaybackLease(_ token: UUID) async {
+        await engine.endPlaybackLease(token)
+    }
+
     public func filterByColorHex(_ hex: String) async {
         filter.selectedColorHex = hex.uppercased()
         await refreshAssets()
@@ -3186,6 +3248,12 @@ public final class LibraryStore {
 
     @discardableResult
     public func manageVersionStack(_ mutation: VersionStackMutation) async -> [AssetRecord] {
+        await performVersionStackMutation(mutation) ?? []
+    }
+
+    /// Returns `nil` when the engine rejected the mutation (`lastError` is populated), so callers can
+    /// distinguish a genuine failure from a successful no-op and never surface a false success toast.
+    private func performVersionStackMutation(_ mutation: VersionStackMutation) async -> [AssetRecord]? {
         lastError = nil
         do {
             let updated = try await engine.manageVersionStack(mutation)
@@ -3201,7 +3269,7 @@ public final class LibraryStore {
         } catch {
             lastError = error.localizedDescription
             libraryStoreLogger.error("manageVersionStack failed: \(error.localizedDescription, privacy: .public)")
-            return []
+            return nil
         }
     }
 
@@ -3255,21 +3323,23 @@ public final class LibraryStore {
         return res
     }
 
+    /// Returns `false` when the engine failed; `lastError` then carries the reason for the failure toast.
     @discardableResult
-    public func setPrimaryVersion(_ assetID: UUID) async -> [AssetRecord] {
+    public func setPrimaryVersion(_ assetID: UUID) async -> Bool {
         let oldSiblings = Set(versionStackSiblings(for: assetID).map(\.id))
         let wasStackSelected = !selectedAssetIDs.isDisjoint(with: oldSiblings)
-        let updated = await manageVersionStack(.setPrimary(assetID: assetID))
+        guard await performVersionStackMutation(.setPrimary(assetID: assetID)) != nil else { return false }
         if wasStackSelected {
             selectedAssetIDs.subtract(oldSiblings)
             selectedAssetIDs.insert(assetID)
         }
-        return updated
+        return true
     }
 
+    /// Returns `false` when the engine failed; `lastError` then carries the reason for the failure toast.
     @discardableResult
-    public func unstackVersion(_ assetID: UUID) async -> [AssetRecord] {
-        await manageVersionStack(.unstack(assetID: assetID))
+    public func unstackVersion(_ assetID: UUID) async -> Bool {
+        await performVersionStackMutation(.unstack(assetID: assetID)) != nil
     }
 
     @discardableResult

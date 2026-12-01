@@ -18,6 +18,24 @@ import com.charkle.android.core.SocialPostDto
 import com.charkle.android.core.SyncReportDto
 import com.charkle.android.core.SyncStatusDto
 import com.charkle.android.core.TagCountDto
+import com.charkle.android.core.VideoDownloadProbeResultDto
+import com.charkle.android.core.VideoQualityOptionDto
+import com.charkle.android.core.VideoStreamPlaybackPlanDto
+import com.charkle.android.core.extractChapterStartSeconds
+import com.charkle.android.core.formatCompactCount
+import com.charkle.android.core.formatSocialDisplayHandle
+import com.charkle.android.core.formatVideoDurationText
+import com.charkle.android.core.formatVideoTimestamp
+import com.charkle.android.core.hasPlayableBoundVideo
+import com.charkle.android.core.isAllowedVideoEmbedUrl
+import com.charkle.android.core.isVideoBookmarkAsset
+import com.charkle.android.core.isVideoDetailAsset
+import com.charkle.android.core.parseVideoTimestamp
+import com.charkle.android.core.primaryVideoAttachment
+import com.charkle.android.core.resolveDetailPagerAssets
+import com.charkle.android.core.sanitizeClipColorHex
+import com.charkle.android.core.AssetRichMetadataDto
+import org.junit.Assert.assertNull
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -264,5 +282,209 @@ class CharkleModelsTest {
         assertNotNull(env.payload)
         val ids = wireJson.decodeFromJsonElement<List<String>>(env.payload!!)
         assertEquals(listOf("11111111-2222-3333-4444-555555555555"), ids)
+    }
+
+    @Test
+    fun videoBookmarkPredicatesMetadataAndClipsDecodeCleanly() {
+        val raw = """
+            {
+              "id": "12345678-1234-1234-1234-1234567890AB",
+              "title": "DECO*27 - ダミーロマンス feat. 初音ミク",
+              "fileName": "video-stub.md",
+              "mediaKind": "webBookmark",
+              "mimeType": "text/markdown",
+              "pixelWidth": 1280,
+              "pixelHeight": 720,
+              "durationSeconds": 195.0,
+              "sourceURL": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+              "isLocalOriginalCached": false,
+              "richMetadata": {
+                "socialPost": {
+                  "platform": "youtube",
+                  "authorName": "DECO*27",
+                  "authorHandle": "DECO*27",
+                  "bodyText": "Music & Lyrics: DECO*27\nArrangement: Rockwell",
+                  "videoSummary": "快节奏电子摇滚 MV",
+                  "videoOutline": ["00:00 Intro", "01:12 Chorus", "02:45 Outro"],
+                  "videoDurationSeconds": 195.0,
+                  "hasVideo": true,
+                  "viewCount": 1250000,
+                  "likeCount": 89000,
+                  "originalURL": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+                },
+                "videoClipAnnotations": [
+                  {
+                    "id": "clip-1",
+                    "startSeconds": 12.0,
+                    "endSeconds": 26.5,
+                    "title": "主歌转场",
+                    "note": "色彩反差极强",
+                    "colorHex": "#2A60E0",
+                    "hasThumbnail": true
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val asset = wireJson.decodeFromString<AssetDto>(raw)
+        assertTrue(isVideoBookmarkAsset(asset))
+        assertFalse(hasPlayableBoundVideo(asset))
+        val attachment = primaryVideoAttachment(asset)
+        assertNotNull(attachment)
+        assertEquals("https://www.youtube.com/watch?v=dQw4w9WgXcQ", attachment!!.url)
+        assertEquals("03:15", formatVideoDurationText(asset.durationSeconds))
+        assertEquals("125.0 万", formatCompactCount(asset.richMetadata?.socialPost?.viewCount))
+        assertNull(formatSocialDisplayHandle(asset.richMetadata!!.socialPost!!))
+        assertEquals(1, asset.richMetadata.videoClipAnnotations.size)
+        assertEquals("主歌转场", asset.richMetadata.videoClipAnnotations.first().title)
+
+        val downloadedAsset = asset.copy(
+            fileName = "dummy-romance.mp4",
+            mimeType = "video/mp4",
+            isLocalOriginalCached = true
+        )
+        assertTrue(isVideoBookmarkAsset(downloadedAsset))
+        assertTrue(hasPlayableBoundVideo(downloadedAsset))
+    }
+
+    @Test
+    fun socialHandleSanitizationTimestampsAndEmbedAllowlistWork() {
+        assertNull(
+            formatSocialDisplayHandle(
+                SocialPostDto(platform = "youtube", authorName = "Channel", authorHandle = "UC1234567890abcdefghij")
+            )
+        )
+        assertEquals(
+            "@deco27_official",
+            formatSocialDisplayHandle(
+                SocialPostDto(platform = "youtube", authorName = "DECO*27", authorHandle = "@deco27_official")
+            )
+        )
+        assertNull(
+            formatSocialDisplayHandle(
+                SocialPostDto(platform = "xiaohongshu", authorName = "画师", authorHandle = "5f2e9c1b000000000100abcd")
+            )
+        )
+        assertEquals("01:25", formatVideoTimestamp(85.2))
+        assertEquals("1:01:05", formatVideoTimestamp(3665.0))
+        assertEquals(85.0, parseVideoTimestamp("01:25")!!, 0.001)
+        assertEquals(3665.0, parseVideoTimestamp("1:01:05")!!, 0.001)
+        assertNull(parseVideoTimestamp("1:99"))
+        assertEquals(72.0, extractChapterStartSeconds("01:12 - 高潮副歌")!!, 0.001)
+        assertEquals(45.0, extractChapterStartSeconds("• 00:45 开场运镜")!!, 0.001)
+        assertNull(extractChapterStartSeconds("无时间戳说明文字"))
+        assertEquals("#2A60E0", sanitizeClipColorHex("invalid"))
+        assertEquals("#D97706", sanitizeClipColorHex("#d97706"))
+
+        assertTrue(isAllowedVideoEmbedUrl("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"))
+        assertTrue(isAllowedVideoEmbedUrl("https://player.bilibili.com/player.html?bvid=BV1xx411c7mD"))
+        assertFalse(isAllowedVideoEmbedUrl("http://www.youtube.com/embed/dQw4w9WgXcQ"))
+        assertFalse(isAllowedVideoEmbedUrl("https://127.0.0.1/embed/test"))
+        assertFalse(isAllowedVideoEmbedUrl("javascript:alert(1)"))
+    }
+
+    @Test
+    fun androidNativeVideoQualityEligibilityHandlesProgressiveDashAndLocks() {
+        val progressive = VideoQualityOptionDto(id = "p720", label = "720P", height = 720, isProgressive = true)
+        val biliDash = VideoQualityOptionDto(
+            id = "bili:80",
+            label = "1080P",
+            height = 1080,
+            codec = "H.264",
+            requiresFfmpeg = true,
+            requiresYtDlp = false,
+            isProgressive = false
+        )
+        val biliLocked = biliDash.copy(requiresLogin = true)
+        val ytH264Adaptive = VideoQualityOptionDto(
+            id = "ytdlp:height:1080",
+            label = "1080P",
+            height = 1080,
+            codec = "H.264",
+            requiresFfmpeg = true,
+            requiresYtDlp = true,
+            isProgressive = false
+        )
+        val ytVp9Adaptive = ytH264Adaptive.copy(codec = "VP9")
+
+        assertTrue(progressive.canDownloadNativelyOnAndroid("youtube"))
+        assertTrue(biliDash.canDownloadNativelyOnAndroid("bilibili"))
+        assertFalse(biliLocked.canDownloadNativelyOnAndroid("bilibili"))
+        assertTrue(ytH264Adaptive.canDownloadNativelyOnAndroid("youtube"))
+        assertFalse(ytVp9Adaptive.canDownloadNativelyOnAndroid("youtube"))
+
+        val plan = wireJson.decodeFromString<VideoStreamPlaybackPlanDto>(
+            """
+            {
+              "directStreams": [{"url":"https://cdn.example.com/v.mp4","httpHeaders":{"Referer":"https://www.bilibili.com"},"isHls":false}],
+              "embedPlayer": {"url":"https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ","referer":"https://charkle.app","embedHtml":"<html></html>"},
+              "watchUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            }
+            """.trimIndent()
+        )
+        assertTrue(plan.hasPlayableSource)
+        assertEquals(1, plan.directStreams.size)
+
+        val probe = wireJson.decodeFromString<VideoDownloadProbeResultDto>(
+            """{"platform":"youtube","platformLabel":"YouTube","title":"Test","options":[{"id":"native:height:720","label":"720P","height":720,"isProgressive":true}]}"""
+        )
+        assertEquals("youtube", probe.platform)
+        assertEquals(1, probe.options.size)
+    }
+
+    @Test
+    fun detailPagerIsolatesVideosAndAllowsImageSwipingWithoutVideoDeadEnds() {
+        val img1 = AssetDto(id = "img-1", title = "插画 1", mediaKind = "image", mimeType = "image/png")
+        val gif1 = AssetDto(id = "gif-1", title = "动图 1", mediaKind = "animatedImage", mimeType = "image/gif")
+        val localVideo = AssetDto(id = "vid-local", title = "本地录屏", mediaKind = "video", mimeType = "video/mp4")
+        val biliVideo = AssetDto(
+            id = "vid-bili",
+            title = "B站视频",
+            mediaKind = "webBookmark",
+            mimeType = "text/markdown",
+            sourceUrl = "https://www.bilibili.com/video/BV1xx411c7mD",
+            richMetadata = AssetRichMetadataDto(
+                socialPost = SocialPostDto(platform = "bilibili", originalUrl = "https://www.bilibili.com/video/BV1xx411c7mD")
+            )
+        )
+        val douyinPhotoPost = AssetDto(
+            id = "dy-photo",
+            title = "抖音图文",
+            mediaKind = "webBookmark",
+            mimeType = "text/markdown",
+            richMetadata = AssetRichMetadataDto(
+                socialPost = SocialPostDto(platform = "douyin", hasVideo = false)
+            )
+        )
+        val img2 = AssetDto(id = "img-2", title = "插画 2", mediaKind = "image", mimeType = "image/jpeg")
+
+        assertFalse(isVideoDetailAsset(img1))
+        assertFalse(isVideoDetailAsset(gif1))
+        assertFalse(isVideoDetailAsset(douyinPhotoPost))
+        assertTrue(isVideoDetailAsset(localVideo))
+        assertTrue(isVideoDetailAsset(biliVideo))
+
+        val mixedGallery = listOf(img1, localVideo, gif1, biliVideo, douyinPhotoPost, img2)
+
+        // Opening any video isolates the playback stage to that single video (no swipe switching or filmstrip)
+        val biliScoped = resolveDetailPagerAssets(mixedGallery, "VID-BILI")
+        assertEquals(listOf("vid-bili"), biliScoped.map { it.id })
+
+        val localScoped = resolveDetailPagerAssets(mixedGallery, "vid-local")
+        assertEquals(listOf("vid-local"), localScoped.map { it.id })
+
+        // Opening an image skips all videos so horizontal swipe switches smoothly among non-video items
+        val imageScoped = resolveDetailPagerAssets(mixedGallery, "img-1")
+        assertEquals(listOf("img-1", "gif-1", "dy-photo", "img-2"), imageScoped.map { it.id })
+
+        // Fallback initial asset (e.g., folded historical sibling or external jump) respects video isolation
+        val externalVideo = AssetDto(id = "vid-ext", title = "外部视频", mediaKind = "video", mimeType = "video/mp4")
+        val extVideoScoped = resolveDetailPagerAssets(mixedGallery, "vid-ext", fallbackInitialAsset = externalVideo)
+        assertEquals(listOf("vid-ext"), extVideoScoped.map { it.id })
+
+        val externalImage = AssetDto(id = "img-ext", title = "外部图片", mediaKind = "image", mimeType = "image/png")
+        val extImgScoped = resolveDetailPagerAssets(mixedGallery, "img-ext", fallbackInitialAsset = externalImage)
+        assertEquals(listOf("img-ext", "img-1", "gif-1", "dy-photo", "img-2"), extImgScoped.map { it.id })
     }
 }

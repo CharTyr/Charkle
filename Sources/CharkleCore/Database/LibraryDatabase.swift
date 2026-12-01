@@ -650,11 +650,22 @@ public final actor LibraryDatabase {
         }
         if !filters.kinds.isEmpty {
             let kinds = filters.kinds.map(\.rawValue).sorted()
-            if kinds.count == 1 {
+            let includesVideo = filters.kinds.contains(.video)
+            if kinds.count == 1 && !includesVideo {
                 constrain("a.kind=?", .text(kinds[0]))
             } else {
                 if kinds.count > 4 { hasDynamicList = true }
-                clauses.append("a.kind IN (\(Self.placeholders(kinds.count)))")
+                let matchKind = "a.kind IN (\(Self.placeholders(kinds.count)))"
+                if includesVideo {
+                    clauses.append("""
+                        (\(matchKind) OR (a.kind='webBookmark' AND (
+                            json_extract(CAST(a.payload AS TEXT), '$.richMetadata.socialPost.hasVideo') = 1
+                            OR lower(coalesce(json_extract(CAST(a.payload AS TEXT), '$.richMetadata.socialPost.platform'), '')) IN ('youtube', 'bilibili')
+                            OR json_extract(CAST(a.payload AS TEXT), '$.richMetadata.webPage.hasVideo') = 1)))
+                        """)
+                } else {
+                    clauses.append(matchKind)
+                }
                 args += kinds.map(SQLValue.text)
             }
         }

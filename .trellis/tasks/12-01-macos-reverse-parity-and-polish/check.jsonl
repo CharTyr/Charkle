@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Swift 6 concurrency gates and verification commands for CharkleCore"}
+{"file": ".trellis/spec/frontend/quality-guidelines.md", "reason": "macOS UI quality gates"}
+{"file": ".trellis/spec/macos/native-design-system.md", "reason": "Verify F4 exception documented and AGENTS.md section 3 invariants respected"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "Confirm no /.charkle/ wire format change"}

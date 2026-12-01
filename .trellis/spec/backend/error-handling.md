@@ -22,7 +22,10 @@ All user-facing error descriptions should be clear Chinese messages (matching Ch
    - Temporary staging subdirectories (e.g., `social-<uuid>`, `social-refresh-<uuid>`, `charkle-social-extract-<uuid>`) MUST use `defer { try? FileManager.default.removeItem(at: stagingDir) }`.
 2. **Atomic File Writes**:
    - Never leave half-written originals or thumbnails; write via temporary/atomic helpers (`POSIX` stream writer in `Sync/`, atomic `Data.write(to:options: .atomic)`).
-3. **Security-Scoped URLs**:
+   - **Never "remove then move" to replace an existing file.** Prefer `FileManager.replaceItemAt`; when it fails (e.g. rclone NFS without `RENAME_SWAP`), rename the old file to a same-directory `.charkle-backup-<UUID>`, move the new file into place, restore the backup if that move fails, and delete the backup only after success (`DriveFiles.writeFile` and the iCloud / mounted-volume / resolver / updater download paths follow this).
+3. **Playback Leases vs. Cache Eviction**:
+   - Every eviction path funnels through `LiveCharkleEngine.evict(keeping:)`, which unions `keeping` with all active playback leases (`beginPlaybackLease(for:)` / `endPlaybackLease(_:)`, in-memory, ref-counted per asset). UI that plays a local or downloaded original MUST hold a lease for the item on stage and release it on item change / dismissal (Quick Look does this in `swapPlaybackLease`).
+4. **Security-Scoped URLs**:
    - In `expandInputsWithDirectories`, pair `let accessed = url.startAccessingSecurityScopedResource()` immediately with `defer { if accessed { url.stopAccessingSecurityScopedResource() } }`.
 
 ---

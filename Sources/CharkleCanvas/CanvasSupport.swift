@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Module metadata for CharkleCanvas.
 public struct CharkleCanvasModuleInfo: Sendable {
-    public static let version = "1.5.1"
+    public static let version = "1.6.0"
 }
 
 /// Calm neutral studio checkerboard stage for alpha-transparent PNG / SVG / WebP / GIF / Design assets:

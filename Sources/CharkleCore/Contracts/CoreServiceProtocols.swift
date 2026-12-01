@@ -113,6 +113,8 @@ public protocol CharkleEngineProtocol: Sendable {
     nonisolated func cachedOriginalURL(for asset: AssetRecord) -> URL?
     func thumbnailURL(for assetID: UUID, tier: ThumbnailTier) async -> URL?
     func originalURL(for assetID: UUID) async throws -> URL
+    func beginPlaybackLease(for assetID: UUID) async -> UUID
+    func endPlaybackLease(_ token: UUID) async
     func cacheStats() async -> CacheStats
     func setCacheBudgetBytes(_ bytes: Int64) async
     func evictCacheNow() async throws -> CacheStats
@@ -224,6 +226,9 @@ public protocol CharkleEngineProtocol: Sendable {
 }
 
 public extension CharkleEngineProtocol {
+    func beginPlaybackLease(for assetID: UUID) async -> UUID { UUID() }
+    func endPlaybackLease(_ token: UUID) async {}
+
     func fetchRecentAssets(limit: Int) async throws -> [AssetRecord] {
         guard limit > 0 else { return [] }
         let assets = try await fetchAssets(matching: FilterCriteria())

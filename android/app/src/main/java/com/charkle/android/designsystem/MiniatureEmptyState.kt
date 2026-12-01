@@ -34,9 +34,9 @@ enum class EmptyVignetteKind {
 }
 
 /**
- * Windows Fluent 2 Miniature UI Vignettes (`DESIGN.md §5.2`):
- * Crisp 160x120dp plate with 10dp Fluent radius, subtle 45-degree hatch, 2-3 miniature
- * product objects (6dp card radius, 1dp strokes), and at most 1 Studio Cobalt accent focal point.
+ * Material 3 Miniature UI Vignettes (`DESIGN.md §5.2`):
+ * Concentric 160x120dp plate with 18dp radius, subtle 45-degree hatch, 2-3 miniature
+ * product objects (8dp card radius, 1dp strokes), and at most 1 Studio Cobalt accent focal point.
  */
 @Composable
 fun MiniatureEmptyState(
@@ -50,7 +50,7 @@ fun MiniatureEmptyState(
     modifier: Modifier = Modifier
 ) {
     val c = LocalCharkleFluentColors.current
-    val plateColor = if (c.isDark) Color(0xFF26262B) else Color(0xFFFAFAFA)
+    val plateColor = if (c.isDark) Color(0xFF22242A) else Color(0xFFFAFAFA)
     val hatchColor = if (c.isDark) Color.White.copy(alpha = 0.035f) else Color.Black.copy(alpha = 0.05f)
     val cardColor = c.elevatedSurface
     val strokeColor = if (c.isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.10f)
@@ -68,7 +68,7 @@ fun MiniatureEmptyState(
             modifier = Modifier
                 .size(width = 160.dp, height = 120.dp)
                 .drawWithCache {
-                    val corner = 10.dp.toPx()
+                    val corner = 18.dp.toPx()
                     val strokePx = 1.dp.toPx()
                     val stroke = Stroke(width = strokePx)
                     val clip = Path().apply {
@@ -86,10 +86,10 @@ fun MiniatureEmptyState(
                     val pad = 18.dp.toPx()
                     val w = size.width - pad * 2
                     val h = size.height - pad * 2
-                    val cardR = CornerRadius(6.dp.toPx(), 6.dp.toPx())
+                    val cardR = CornerRadius(8.dp.toPx(), 8.dp.toPx())
                     val plateCorner = CornerRadius(corner, corner)
-                    val searchBarCorner = CornerRadius(6.dp.toPx(), 6.dp.toPx())
-                    val inboxCorner = CornerRadius(8.dp.toPx(), 8.dp.toPx())
+                    val searchBarCorner = CornerRadius(9.dp.toPx(), 9.dp.toPx())
+                    val inboxCorner = CornerRadius(12.dp.toPx(), 12.dp.toPx())
                     val connectorWidth = 1.75.dp.toPx()
                     val dotRadius = 4.5.dp.toPx()
                     val haloRadius = 15.dp.toPx()

@@ -160,7 +160,14 @@ public struct MainWindowView: View {
                     },
                     onDropAssetsOntoFolder: { ids, folderID in
                         Task {
-                            await library.moveAssets(ids, toFolderID: folderID)
+                            guard await library.moveAssets(ids, toFolderID: folderID) else {
+                                coordinator.showToast(
+                                    "移动失败：\(library.lastError ?? "请稍后重试")",
+                                    icon: "exclamationmark.triangle",
+                                    tone: .warning
+                                )
+                                return
+                            }
                             let targetName = folderID.flatMap { library.folder(byID: $0)?.name } ?? "收件箱"
                             coordinator.showToast("已移动 \(ids.count) 项到「\(targetName)」", icon: "folder")
                         }
@@ -171,7 +178,10 @@ public struct MainWindowView: View {
                     onDropAssetsOntoBoard: { ids, boardID in
                         let resolved = ids.compactMap { library.allAssetsByID[$0] }
                         Task {
-                            await moodboards.addAssetsToSpecificBoard(boardID: boardID, assets: resolved)
+                            guard await moodboards.addAssetsToSpecificBoard(boardID: boardID, assets: resolved) else {
+                                coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                return
+                            }
                             let title = moodboards.boards.first(where: { $0.id == boardID })?.title ?? "情绪板"
                             coordinator.showToast("已加入情绪板「\(title)」(\(resolved.count) 项)", icon: "rectangle.3.group")
                         }
@@ -726,7 +736,10 @@ public struct MainWindowView: View {
                         if let targetBoardID = boardID {
                             let boardTitle = moodboards.boards.first(where: { $0.id == targetBoardID })?.title ?? "活跃情绪板"
                             Task {
-                                await moodboards.addAssetsToSpecificBoard(boardID: targetBoardID, assets: items)
+                                guard await moodboards.addAssetsToSpecificBoard(boardID: targetBoardID, assets: items) else {
+                                    coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                    return
+                                }
                                 coordinator.showToast("已加入情绪板「\(boardTitle)」(\(items.count) 项)", icon: "rectangle.3.group")
                             }
                         } else {
@@ -736,7 +749,10 @@ public struct MainWindowView: View {
                     },
                     onMoveToFolder: { ids, folderID in
                         Task {
-                            await library.moveAssets(ids, toFolderID: folderID)
+                            guard await library.moveAssets(ids, toFolderID: folderID) else {
+                                coordinator.showToast("移动失败：\(library.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                return
+                            }
                             let targetName = folderID.flatMap { fid in library.folders.first(where: { $0.id == fid })?.name } ?? "收件箱"
                             coordinator.showToast("已移动 \(ids.count) 项至「\(targetName)」", icon: "folder")
                         }
@@ -800,17 +816,10 @@ public struct MainWindowView: View {
                         openVersionDiff(for: asset)
                     },
                     onSetPrimaryVersion: { assetID in
-                        Task {
-                            _ = await library.setPrimaryVersion(assetID)
-                            let vNum = library.allAssetsByID[assetID]?.richMetadata?.versionStack?.versionNumber ?? 1
-                            coordinator.showToast("已将 v\(vNum) 设为主版本", icon: "pin.fill", tone: .success)
-                        }
+                        setPrimaryVersionWithFeedback(assetID)
                     },
                     onUnstackVersion: { assetID in
-                        Task {
-                            _ = await library.unstackVersion(assetID)
-                            coordinator.showToast("已拆分为独立素材", icon: "rectangle.portrait.and.arrow.right")
-                        }
+                        unstackVersionWithFeedback(assetID)
                     }
                 )
             } else if coordinator.galleryLayoutMode == .galleryFilmstrip {
@@ -830,6 +839,8 @@ public struct MainWindowView: View {
                     resolveOriginalURL: { id in
                         try? await library.engine.originalURL(for: id)
                     },
+                    beginPlaybackLease: { id in await library.beginPlaybackLease(for: id) },
+                    endPlaybackLease: { token in await library.endPlaybackLease(token) },
                     onOpenQuickLook: { asset in openQuickLook(asset) },
                     onMarkOpened: { id in library.markAssetOpened(id) },
                     onSetRating: { ids, rating in
@@ -861,7 +872,10 @@ public struct MainWindowView: View {
                         if let targetBoardID = boardID ?? coordinator.activeMoodboardID ?? moodboards.boards.first?.id {
                             let boardTitle = moodboards.boards.first(where: { $0.id == targetBoardID })?.title ?? "活跃情绪板"
                             Task {
-                                await moodboards.addAssetsToSpecificBoard(boardID: targetBoardID, assets: items)
+                                guard await moodboards.addAssetsToSpecificBoard(boardID: targetBoardID, assets: items) else {
+                                    coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                    return
+                                }
                                 coordinator.showToast("已加入情绪板「\(boardTitle)」(\(items.count) 项)", icon: "rectangle.3.group")
                             }
                         } else {
@@ -871,7 +885,10 @@ public struct MainWindowView: View {
                     },
                     onMoveToFolder: { ids, folderID in
                         Task {
-                            await library.moveAssets(ids, toFolderID: folderID)
+                            guard await library.moveAssets(ids, toFolderID: folderID) else {
+                                coordinator.showToast("移动失败：\(library.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                return
+                            }
                             let targetName = folderID.flatMap { fid in library.folders.first(where: { $0.id == fid })?.name } ?? "收件箱"
                             coordinator.showToast("已移动 \(ids.count) 项至「\(targetName)」", icon: "folder")
                         }
@@ -958,17 +975,10 @@ public struct MainWindowView: View {
                         openVersionDiff(for: asset)
                     },
                     onSetPrimaryVersion: { assetID in
-                        Task {
-                            _ = await library.setPrimaryVersion(assetID)
-                            let vNum = library.allAssetsByID[assetID]?.richMetadata?.versionStack?.versionNumber ?? 1
-                            coordinator.showToast("已将 v\(vNum) 设为主版本", icon: "pin.fill", tone: .success)
-                        }
+                        setPrimaryVersionWithFeedback(assetID)
                     },
                     onUnstackVersion: { assetID in
-                        Task {
-                            _ = await library.unstackVersion(assetID)
-                            coordinator.showToast("已拆分为独立素材", icon: "rectangle.portrait.and.arrow.right")
-                        }
+                        unstackVersionWithFeedback(assetID)
                     },
                     onReorderAssets: coordinator.selectedDestination == .trash ? nil : { draggedIDs, targetAssetID, zone in
                         handleGalleryDragReorder(draggedIDs: draggedIDs, targetAssetID: targetAssetID, zone: zone)
@@ -1009,21 +1019,10 @@ public struct MainWindowView: View {
                         mergeSelectedAssetsIntoStack(ids, anchorID: anchorID)
                     },
                     onSetPrimaryVersion: { assetID in
-                        Task {
-                            _ = await library.setPrimaryVersion(assetID)
-                            let vNum = library.allAssetsByID[assetID]?.richMetadata?.versionStack?.versionNumber ?? 1
-                            coordinator.showToast(
-                                "已将 v\(vNum) 设为主版本",
-                                icon: "pin.fill",
-                                tone: .success
-                            )
-                        }
+                        setPrimaryVersionWithFeedback(assetID)
                     },
                     onUnstackVersion: { assetID in
-                        Task {
-                            _ = await library.unstackVersion(assetID)
-                            coordinator.showToast("已拆分为独立素材", icon: "rectangle.portrait.and.arrow.right")
-                        }
+                        unstackVersionWithFeedback(assetID)
                     },
                     onRetagAssets: { ids in
                         triggerAIRetagging(for: ids)
@@ -1089,7 +1088,10 @@ public struct MainWindowView: View {
                             if let activeID = coordinator.activeMoodboardID {
                                 let items = ids.compactMap { library.allAssetsByID[$0] }
                                 Task {
-                                    await moodboards.addAssetsToSpecificBoard(boardID: activeID, assets: items)
+                                    guard await moodboards.addAssetsToSpecificBoard(boardID: activeID, assets: items) else {
+                                        coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                        return
+                                    }
                                     let title = moodboards.boards.first(where: { $0.id == activeID })?.title ?? "情绪板"
                                     coordinator.showToast("已加入「\(title)」(\(items.count) 项)", icon: "rectangle.3.group")
                                 }
@@ -1100,7 +1102,10 @@ public struct MainWindowView: View {
                         },
                         onMoveToFolder: { ids, folderID in
                             Task {
-                                await library.moveAssets(ids, toFolderID: folderID)
+                                guard await library.moveAssets(ids, toFolderID: folderID) else {
+                                    coordinator.showToast("移动失败：\(library.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                    return
+                                }
                                 coordinator.showToast("已归档 \(ids.count) 项素材", icon: "folder")
                             }
                         },
@@ -1182,17 +1187,10 @@ public struct MainWindowView: View {
                             mergeSelectedAssetsIntoStack(ids, anchorID: anchorID)
                         },
                         onSetPrimaryVersion: { assetID in
-                            Task {
-                                _ = await library.setPrimaryVersion(assetID)
-                                let vNum = library.allAssetsByID[assetID]?.richMetadata?.versionStack?.versionNumber ?? 1
-                                coordinator.showToast("已将 v\(vNum) 锁定为主版本", icon: "pin.fill", tone: .success)
-                            }
+                            setPrimaryVersionWithFeedback(assetID)
                         },
                         onUnstackVersion: { assetID in
-                            Task {
-                                _ = await library.unstackVersion(assetID)
-                                coordinator.showToast("已拆分为独立素材", icon: "rectangle.portrait.and.arrow.right")
-                            }
+                            unstackVersionWithFeedback(assetID)
                         },
                         onOpenVersionDiff: { asset in
                             openVersionDiff(for: asset)
@@ -1205,7 +1203,10 @@ public struct MainWindowView: View {
                             guard !items.isEmpty else { return }
                             let title = moodboards.boards.first(where: { $0.id == boardID })?.title ?? "情绪板"
                             Task {
-                                await moodboards.addAssetsToSpecificBoard(boardID: boardID, assets: items)
+                                guard await moodboards.addAssetsToSpecificBoard(boardID: boardID, assets: items) else {
+                                    coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                    return
+                                }
                                 coordinator.showToast("已加入「\(title)」(\(items.count) 项)", icon: "rectangle.3.group")
                             }
                         },
@@ -1443,9 +1444,21 @@ public struct MainWindowView: View {
                 let hiddenAncestors = crumbs.count > 2 ? Array(crumbs.dropLast(2)) : []
                 let allAncestors = Array(crumbs.dropLast())
 
-                // Adaptive 3-tier breadcrumb: never crushes ancestor folder names down to clipped half-glyphs.
+                // Adaptive 4-tier breadcrumb: never crushes ancestor folder names down to clipped half-glyphs.
                 ViewThatFits(in: .horizontal) {
-                    // Tier 1: Full untruncated path ([… >] Parent > 📁 Current)
+                    // Tier 0: Fully expanded path (Root > … > Parent > 📁 Current) whenever every ancestor fits
+                    if !hiddenAncestors.isEmpty {
+                        HStack(spacing: 5) {
+                            ForEach(allAncestors) { ancestor in
+                                parentFolderCrumbButton(ancestor, maxWidth: nil)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                breadcrumbChevron
+                            }
+                            currentFolderCrumbButton(current, fixedFullWidth: true)
+                        }
+                    }
+
+                    // Tier 1: Untruncated parent + current, deeper ancestors in the clickable `…` menu
                     HStack(spacing: 5) {
                         if !hiddenAncestors.isEmpty {
                             ancestorBreadcrumbMenu(hiddenAncestors)
@@ -1746,6 +1759,7 @@ public struct MainWindowView: View {
                         .frame(width: 26, height: 24)
                         .contentShape(Rectangle())
                 }
+                .accessibilityLabel("画廊视图与排版")
                 .menuStyle(.button)
                 .buttonStyle(CharkleMenuTriggerButtonStyle())
                 .menuIndicator(.hidden)
@@ -2126,6 +2140,7 @@ public struct MainWindowView: View {
                                 .frame(width: 20, height: 22)
                                 .contentShape(Rectangle())
                         }
+                        .accessibilityLabel(library.filter.minRating == star ? "清除最低评分筛选" : "最低 \(star) 星")
                         .buttonStyle(.plain)
                         .charkleTooltip("\(star) 星及以上", group: "filter-rating", edge: .top)
                     }
@@ -2266,6 +2281,7 @@ public struct MainWindowView: View {
                                         .font(.system(size: 16))
                                         .foregroundStyle(!hasTarget ? Color.secondary.opacity(0.45) : (isChecked ? activeAccent : Color.secondary))
                                 }
+                                .accessibilityLabel(!hasTarget ? "无推荐目录" : (isChecked ? "取消勾选" : "勾选"))
                                 .buttonStyle(.plain)
                                 .disabled(!hasTarget)
 
@@ -2400,7 +2416,10 @@ public struct MainWindowView: View {
             if let suggestion = library.suggestedFolder, !targetIDs.isEmpty {
                 Button {
                     Task {
-                        await library.moveAssets(targetIDs, toFolderID: suggestion.folderID)
+                        guard await library.moveAssets(targetIDs, toFolderID: suggestion.folderID) else {
+                            coordinator.showToast("移动失败：\(library.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                            return
+                        }
                         coordinator.showToast("已采纳 AI 推荐移入「\(suggestion.folderName)」", icon: "sparkles")
                     }
                 } label: {
@@ -2457,7 +2476,10 @@ public struct MainWindowView: View {
                         Button {
                             guard !targetIDs.isEmpty else { return }
                             Task {
-                                await library.moveAssets(targetIDs, toFolderID: folder.id)
+                                guard await library.moveAssets(targetIDs, toFolderID: folder.id) else {
+                                    coordinator.showToast("移动失败：\(library.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                    return
+                                }
                                 coordinator.showToast("已归档至「\(library.folderDisplayPath(for: folder.id))」", icon: "folder.fill")
                             }
                         } label: {
@@ -2488,7 +2510,10 @@ public struct MainWindowView: View {
                             ) { folderID in
                                 guard !targetIDs.isEmpty, let folderID else { return }
                                 Task {
-                                    await library.moveAssets(targetIDs, toFolderID: folderID)
+                                    guard await library.moveAssets(targetIDs, toFolderID: folderID) else {
+                                        coordinator.showToast("移动失败：\(library.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                        return
+                                    }
                                     coordinator.showToast("已归档至「\(library.folderDisplayPath(for: folderID))」", icon: "folder.fill")
                                 }
                             }
@@ -2522,7 +2547,10 @@ public struct MainWindowView: View {
                     Button(board.title) {
                         let items = targetIDs.compactMap { library.allAssetsByID[$0] }
                         Task {
-                            await moodboards.addAssetsToSpecificBoard(boardID: board.id, assets: items)
+                            guard await moodboards.addAssetsToSpecificBoard(boardID: board.id, assets: items) else {
+                                coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                return
+                            }
                             coordinator.showToast("已收入情绪板「\(board.title)」", icon: "rectangle.3.group")
                         }
                     }
@@ -2582,6 +2610,7 @@ public struct MainWindowView: View {
                     )
                     .contentShape(Circle())
             }
+            .accessibilityLabel("移到废纸篓")
             .buttonStyle(CharkleTactileButtonStyle())
             .disabled(targetIDs.isEmpty)
             .onHover { hovering in
@@ -2933,7 +2962,10 @@ public struct MainWindowView: View {
                             parentSelfPrefix: "放入"
                         ) { folderID in
                             Task {
-                                await library.moveAssets(ids, toFolderID: folderID)
+                                guard await library.moveAssets(ids, toFolderID: folderID) else {
+                                    coordinator.showToast("移动失败：\(library.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                    return
+                                }
                                 let dest = folderID.map { library.folderDisplayPath(for: $0) } ?? "收件箱"
                                 coordinator.showToast("已移动到「\(dest)」", icon: "folder")
                             }
@@ -3487,10 +3519,10 @@ public struct MainWindowView: View {
                             if let internalPaste = library.internalPasteboardAssets() {
                                 let resolved = internalPaste.ids.compactMap { library.allAssetsByID[$0] }
                                 guard !resolved.isEmpty else { return }
-                                if moodboards.activeBoard?.id == targetBoardID {
-                                    await moodboards.appendAssets(resolved, at: dropPoint)
-                                } else {
-                                    await moodboards.addAssetsToSpecificBoard(boardID: targetBoardID, assets: resolved)
+                                guard await placeAssetsOnBoard(resolved, boardID: targetBoardID, at: dropPoint) else {
+                                    // Keep the cut marks so the user can retry the paste without losing the selection.
+                                    coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                    return
                                 }
                                 if internalPaste.isCut {
                                     library.clearCutSelection()
@@ -3507,10 +3539,9 @@ public struct MainWindowView: View {
                                     coordinator.showToast(library.lastError ?? "粘贴导入失败", icon: "exclamationmark.triangle", tone: .warning)
                                     return
                                 }
-                                if moodboards.activeBoard?.id == targetBoardID {
-                                    await moodboards.appendAssets(created, at: dropPoint)
-                                } else {
-                                    await moodboards.addAssetsToSpecificBoard(boardID: targetBoardID, assets: created)
+                                guard await placeAssetsOnBoard(created, boardID: targetBoardID, at: dropPoint) else {
+                                    coordinator.showToast("已导入 \(created.count) 项到收件箱，但加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                    return
                                 }
                                 coordinator.showToast("已粘贴导入并加入情绪板 (\(created.count) 项)", icon: "doc.on.clipboard", tone: .success)
                             }
@@ -3526,10 +3557,9 @@ public struct MainWindowView: View {
                                 coordinator.showToast(library.lastError ?? "拖入素材导入失败", icon: "exclamationmark.triangle", tone: .warning)
                                 return
                             }
-                            if moodboards.activeBoard?.id == targetBoardID {
-                                await moodboards.appendAssets(created, at: dropPoint)
-                            } else {
-                                await moodboards.addAssetsToSpecificBoard(boardID: targetBoardID, assets: created)
+                            guard await placeAssetsOnBoard(created, boardID: targetBoardID, at: dropPoint) else {
+                                coordinator.showToast("已导入 \(created.count) 项到收件箱，但放置到画布失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                return
                             }
                             coordinator.showToast("已入收件箱并放置在画布 (\(created.count) 项)", icon: "arrow.down.circle.fill", tone: .success)
                         }
@@ -3537,7 +3567,10 @@ public struct MainWindowView: View {
                     onDropLibraryAssetIDs: { ids, dropPoint in
                         let resolved = ids.compactMap { library.allAssetsByID[$0] }
                         Task {
-                            await moodboards.appendAssets(resolved, at: dropPoint)
+                            guard await moodboards.appendAssetsAndPersist(resolved, at: dropPoint) else {
+                                coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                return
+                            }
                             coordinator.showToast("已将 \(resolved.count) 项加入画布", icon: "plus.circle.fill")
                         }
                     },
@@ -4183,7 +4216,10 @@ public struct MainWindowView: View {
         }
         guard !targetIDs.isEmpty else { return false }
         Task {
-            await library.moveAssets(targetIDs, toFolderID: targetFolder.id)
+            guard await library.moveAssets(targetIDs, toFolderID: targetFolder.id) else {
+                coordinator.showToast("移动失败：\(library.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                return
+            }
             coordinator.showToast("已快捷键归档至「\(library.folderDisplayPath(for: targetFolder.id))」", icon: "folder.fill")
         }
         return true
@@ -4454,6 +4490,43 @@ public struct MainWindowView: View {
             if !merged.isEmpty {
                 coordinator.showToast("已将 \(ids.count) 项合并为历史版本", icon: "square.stack.3d.up.fill", tone: .success)
             }
+        }
+    }
+
+    /// Places assets on a board and reports whether the placement was actually persisted.
+    private func placeAssetsOnBoard(_ assets: [AssetRecord], boardID: UUID, at dropPoint: BoardPoint?) async -> Bool {
+        if moodboards.activeBoard?.id == boardID {
+            return await moodboards.appendAssetsAndPersist(assets, at: dropPoint)
+        }
+        return await moodboards.addAssetsToSpecificBoard(boardID: boardID, assets: assets)
+    }
+
+    private func setPrimaryVersionWithFeedback(_ assetID: UUID) {
+        Task {
+            guard await library.setPrimaryVersion(assetID) else {
+                coordinator.showToast(
+                    "设为主版本失败：\(library.lastError ?? "请稍后重试")",
+                    icon: "exclamationmark.triangle",
+                    tone: .warning
+                )
+                return
+            }
+            let vNum = library.allAssetsByID[assetID]?.richMetadata?.versionStack?.versionNumber ?? 1
+            coordinator.showToast("已将 v\(vNum) 设为主版本", icon: "pin.fill", tone: .success)
+        }
+    }
+
+    private func unstackVersionWithFeedback(_ assetID: UUID) {
+        Task {
+            guard await library.unstackVersion(assetID) else {
+                coordinator.showToast(
+                    "拆分为独立素材失败：\(library.lastError ?? "请稍后重试")",
+                    icon: "exclamationmark.triangle",
+                    tone: .warning
+                )
+                return
+            }
+            coordinator.showToast("已拆分为独立素材", icon: "rectangle.portrait.and.arrow.right")
         }
     }
 

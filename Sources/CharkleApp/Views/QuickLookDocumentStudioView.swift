@@ -539,7 +539,10 @@ public struct QuickLookDocumentStudioView: View {
                         Divider()
                         Button {
                             Task {
-                                _ = await library.setPrimaryVersion(asset.id)
+                                guard await library.setPrimaryVersion(asset.id) else {
+                                    coordinator.showToast("设为主版本失败：\(library.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                    return
+                                }
                                 coordinator.showToast(
                                     "已将 v\(currentVersionNumber) 设为主版本",
                                     icon: "pin.fill",
@@ -2135,6 +2138,7 @@ public struct QuickLookDocumentStudioView: View {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 11, weight: .semibold))
                     }
+                    .accessibilityLabel("上一页")
                     .buttonStyle(.charkle(.standard, size: .icon, iconDimension: 24))
                     .disabled(pdfPageIndex <= 0)
 
@@ -2150,6 +2154,7 @@ public struct QuickLookDocumentStudioView: View {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 11, weight: .semibold))
                     }
+                    .accessibilityLabel("下一页")
                     .buttonStyle(.charkle(.standard, size: .icon, iconDimension: 24))
                     .disabled(pdfPageIndex + 1 >= pdfPageCount)
                 }
@@ -2750,18 +2755,26 @@ public struct QuickLookDocumentStudioView: View {
                     editorName: editor.isEmpty ? nil : editor,
                     changeNote: note.isEmpty ? nil : note
                 )
-                _ = await library.setPrimaryVersion(created.id)
+                let pinnedAsPrimary = await library.setPrimaryVersion(created.id)
                 var playlist = coordinator.quickLookPlaylist
                 if !playlist.contains(created.id) {
                     playlist.append(created.id)
                 }
                 studioMode = .reader
                 coordinator.openQuickLook(assetID: created.id, playlist: playlist)
-                coordinator.showToast(
-                    "已生成 v\(nextVerNumber) 并设为主版本",
-                    icon: "checkmark.circle.fill",
-                    tone: .success
-                )
+                if pinnedAsPrimary {
+                    coordinator.showToast(
+                        "已生成 v\(nextVerNumber) 并设为主版本",
+                        icon: "checkmark.circle.fill",
+                        tone: .success
+                    )
+                } else {
+                    coordinator.showToast(
+                        "已生成 v\(nextVerNumber)，但设为主版本失败：\(library.lastError ?? "请稍后重试")",
+                        icon: "exclamationmark.triangle",
+                        tone: .warning
+                    )
+                }
             } catch {
                 coordinator.showToast(error.localizedDescription, icon: "exclamationmark.triangle", tone: .warning)
             }

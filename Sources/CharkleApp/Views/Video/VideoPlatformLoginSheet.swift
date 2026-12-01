@@ -56,6 +56,7 @@ public struct VideoPlatformLoginSheet: View {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 12, weight: .medium))
                 }
+                .accessibilityLabel("重新加载登录页")
                 .buttonStyle(SettingsSecondaryButtonStyle())
                 .charkleTooltip("重新加载登录页", group: "video-login", edge: .bottom)
 

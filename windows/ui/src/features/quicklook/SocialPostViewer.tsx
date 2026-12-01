@@ -24,22 +24,27 @@ import {
 import {
   formatSocialDisplayHandle,
   formatVideoDurationText,
+  getVideoClipAnnotations,
   hasPlayableBoundVideo,
+  inferVideoContainerFromNameOrUrl,
   isVerticalSocialFeedPlatform,
   isVideoSocialPlatform,
   isZeroDownloadVideoBookmark,
+  mergeVideoTechnicalMetadata,
   resolveSocialMediaUrl,
   type AssetRecord,
   type QuickLookPreviewMode,
   type SocialMediaAttachment,
+  type VideoTechnicalMetadata,
 } from '../../types/domain';
+import { CharkleVideoPlayer } from './CharkleVideoPlayer';
+import { formatShortQualityLabel } from './dashMpdBuilder';
 import {
   QuickLookBoundLocalVideoView,
   QuickLookStreamingVideoView,
   captureVideoElementFrameJpeg,
   type CapturedVideoFrame,
 } from './QuickLookStreamingVideoView';
-import { useResilientVideoError } from './videoPlaybackRecovery';
 import { VideoClipAnnotationPanel } from './VideoClipAnnotationPanel';
 import { VideoDownloadModal } from '../video/VideoDownloadModal';
 
@@ -57,84 +62,108 @@ export interface SocialPostViewerProps {
 }
 
 const SocialAttachmentVideo: React.FC<{
+  assetId: string;
+  rawUrl: string;
   src?: string;
   poster?: string;
+  attachmentIndex: number;
+  attachmentCount: number;
+  isPrimaryAttachment?: boolean;
+  isBoundLocal?: boolean;
   previewMode?: QuickLookPreviewMode;
   onError: () => void;
   videoElRef?: React.MutableRefObject<HTMLVideoElement | null>;
   onVideoElementChange?: (video: HTMLVideoElement | null) => void;
-}> = ({ src, poster, previewMode = 'fillLeft', onError, videoElRef, onVideoElementChange }) => {
+}> = ({
+  assetId,
+  rawUrl,
+  src,
+  poster,
+  attachmentIndex,
+  attachmentCount,
+  isPrimaryAttachment = false,
+  isBoundLocal = false,
+  previewMode = 'fillLeft',
+  onError,
+  videoElRef,
+  onVideoElementChange,
+}) => {
   const autoPlayVideo = useCoordinatorStore((s) => s.quickLookPreviewPrefs.autoPlayVideo);
-  const localRef = useRef<HTMLVideoElement | null>(null);
   const videoElRefHolder = useRef(videoElRef);
   videoElRefHolder.current = videoElRef;
   const onVideoElementChangeRef = useRef(onVideoElementChange);
   onVideoElementChangeRef.current = onVideoElementChange;
-  const { handleError: handleVideoError, handlePlaying: handleVideoPlaying } =
-    useResilientVideoError({
-      src,
-      videoRef: localRef,
-      onFatalError: onError,
-    });
 
-  const teardownVideoElement = useCallback((el: HTMLVideoElement | null) => {
-    if (!el) return;
-    try {
-      el.pause();
-    } catch {
-      // Ignore in jsdom
+  const handleVideoElementChange = useCallback((node: HTMLVideoElement | null) => {
+    if (videoElRefHolder.current) {
+      videoElRefHolder.current.current = node;
     }
-    el.removeAttribute('src');
-    try {
-      el.load();
-    } catch {
-      // Ignore in jsdom
-    }
+    onVideoElementChangeRef.current?.(node);
   }, []);
 
-  const handleVideoRef = useCallback(
-    (node: HTMLVideoElement | null) => {
-      const prev = localRef.current;
-      if (prev && prev !== node) {
-        teardownVideoElement(prev);
+  const isHls = Boolean(src && src.toLowerCase().includes('.m3u8'));
+
+  const handlePlaybackMetadataChange = useCallback(
+    (snapshot: { metadata: VideoTechnicalMetadata; streamUrl?: string | null; isPlaying: boolean }) => {
+      const store = useCoordinatorStore.getState();
+      const existing = store.activeVideoPlayback;
+      const isAlreadyOwner =
+        existing?.assetId === assetId &&
+        (existing.attachmentIndex ?? 0) === attachmentIndex;
+      const canClaimInitial =
+        isPrimaryAttachment && (!existing || existing.assetId !== assetId);
+
+      if (!snapshot.isPlaying && !isAlreadyOwner && !canClaimInitial) {
+        return;
       }
-      localRef.current = node;
-      if (videoElRefHolder.current) {
-        videoElRefHolder.current.current = node;
-      }
-      onVideoElementChangeRef.current?.(node);
+
+      const merged = mergeVideoTechnicalMetadata(snapshot.metadata, {
+        containerFormat: isHls
+          ? 'HLS'
+          : inferVideoContainerFromNameOrUrl(null, null, rawUrl),
+      });
+      store.setActiveVideoPlayback({
+        assetId,
+        playbackMode: isBoundLocal ? 'boundLocal' : 'socialAttachment',
+        streamUrl: isBoundLocal ? null : rawUrl,
+        attachmentIndex,
+        attachmentCount,
+        isPlaying: snapshot.isPlaying,
+        metadata: merged,
+      });
     },
-    [teardownVideoElement],
+    [assetId, rawUrl, attachmentIndex, attachmentCount, isPrimaryAttachment, isBoundLocal, isHls],
   );
 
   useEffect(() => {
     return () => {
-      const el = localRef.current;
-      teardownVideoElement(el);
-      localRef.current = null;
-      if (videoElRefHolder.current && videoElRefHolder.current.current === el) {
-        videoElRefHolder.current.current = null;
+      const store = useCoordinatorStore.getState();
+      const cur = store.activeVideoPlayback;
+      if (cur?.assetId === assetId && (cur.attachmentIndex ?? 0) === attachmentIndex) {
+        store.clearActiveVideoPlayback(assetId);
       }
-      onVideoElementChangeRef.current?.(null);
     };
-  }, [teardownVideoElement]);
+  }, [assetId, attachmentIndex]);
 
   return (
-    <video
-      key={src ?? ''}
-      ref={handleVideoRef}
+    <CharkleVideoPlayer
+      mediaKey={src ?? ''}
       src={src}
+      srcIsHls={isHls}
       poster={poster}
-      crossOrigin="anonymous"
-      controls
-      preload="metadata"
+      stageTestId="social-attachment-video-stage"
       autoPlay={autoPlayVideo}
-      playsInline
-      onPlaying={handleVideoPlaying}
-      onCanPlay={handleVideoPlaying}
-      onError={handleVideoError}
-      className={[
-        'w-full rounded-[var(--win-radius-card)] bg-black border border-[var(--border-hairline)]',
+      enableResilientRetry
+      onFatalError={onError}
+      onAdaptiveError={onError}
+      onVideoElementChange={handleVideoElementChange}
+      onPlaybackMetadataChange={handlePlaybackMetadataChange}
+      stageClassName={[
+        'w-full rounded-[var(--win-radius-card)] border border-[var(--border-hairline)]',
+        previewMode === 'cinema' ? 'max-h-[68vh]' : 'max-h-[54vh]',
+      ].join(' ')}
+      videoClassName={[
+        'w-full h-full bg-black object-contain',
         previewMode === 'cinema' ? 'max-h-[68vh]' : 'max-h-[54vh]',
       ].join(' ')}
     />
@@ -186,6 +215,7 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({
   const [localVideoFailedKeys, setLocalVideoFailedKeys] = useState<Record<string, boolean>>({});
   const [playerRemountNonce, setPlayerRemountNonce] = useState(0);
   const [boundVideoEl, setBoundVideoEl] = useState<HTMLVideoElement | null>(null);
+  const [streamingVideoEl, setStreamingVideoEl] = useState<HTMLVideoElement | null>(null);
   const [inlineVideoEl, setInlineVideoEl] = useState<HTMLVideoElement | null>(null);
   const primaryVideoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -532,10 +562,24 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({
             {hasBoundLocalVideo && !localVideoFailedKeys['video-bookmark-0'] ? (
               <>
                 <QuickLookBoundLocalVideoView
+                  assetId={asset.id}
                   src={boundLocalVideoSrc}
                   poster={videoCoverSrc}
                   testId="bound-local-video-player"
                   previewMode={previewMode}
+                  clipAnnotations={getVideoClipAnnotations(asset)}
+                  localQualityLabel={
+                    asset.pixelWidth > 0 && asset.pixelHeight > 0
+                      ? `${formatShortQualityLabel(Math.min(asset.pixelWidth, asset.pixelHeight))} · 本地`
+                      : '本地缓存'
+                  }
+                  fallbackDurationSeconds={post.videoDurationSeconds ?? asset.durationSeconds}
+                  onRequestRedownloadQuality={() =>
+                    setVideoDownloadTarget({
+                      attachment: primaryStreamingVideoAttachment,
+                      index: 0,
+                    })
+                  }
                   onError={() =>
                     setLocalVideoFailedKeys((prev) => ({ ...prev, 'video-bookmark-0': true }))
                   }
@@ -632,11 +676,14 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({
                   fallbackCoverSrc={remoteCoverSrc}
                   coverAlt={post.articleTitle ?? asset.title}
                   durationText={videoDurationText}
+                  fallbackDurationSeconds={post.videoDurationSeconds ?? asset.durationSeconds}
                   watchUrl={post.originalURL}
                   openActionLabel={platform.openLabel}
                   previewMode={previewMode}
+                  clipAnnotations={getVideoClipAnnotations(asset)}
                   onOpenExternal={openOriginalPost}
                   onSetCoverFrame={handleApplyCapturedCover}
+                  onVideoElementChange={setStreamingVideoEl}
                 />
 
                 <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -667,7 +714,7 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({
               videoElement={
                 hasBoundLocalVideo && !localVideoFailedKeys['video-bookmark-0']
                   ? boundVideoEl
-                  : null
+                  : streamingVideoEl
               }
               canCaptureClips={hasBoundLocalVideo && !localVideoFailedKeys['video-bookmark-0']}
               fallbackDurationSeconds={post.videoDurationSeconds ?? asset.durationSeconds}
@@ -767,6 +814,12 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({
                 const mediaFailed = Boolean(failedMediaKeys[key]);
 
                 if (isVideoLike) {
+                  const videoOnlyIndex = attachments
+                    .slice(0, idx)
+                    .filter((a) => a.kind === 'video' || a.kind === 'gif').length;
+                  const totalVideoAttachments = attachments.filter(
+                    (a) => a.kind === 'video' || a.kind === 'gif',
+                  ).length;
                   const isPrimaryVideoAttachment =
                     firstVideoIdx >= 0 ? idx === firstVideoIdx : idx === 0;
                   const canUseCachedLocalVideo =
@@ -806,8 +859,14 @@ export const SocialPostViewer: React.FC<SocialPostViewerProps> = ({
                         </div>
                       ) : (
                         <SocialAttachmentVideo
+                          assetId={asset.id}
+                          rawUrl={att.url}
                           src={videoSrc}
                           poster={resolvedThumbUrl}
+                          attachmentIndex={videoOnlyIndex}
+                          attachmentCount={totalVideoAttachments}
+                          isPrimaryAttachment={isPrimaryVideoAttachment}
+                          isBoundLocal={canUseCachedLocalVideo}
                           previewMode={previewMode}
                           videoElRef={isPrimaryVideoAttachment ? primaryVideoRef : undefined}
                           onVideoElementChange={

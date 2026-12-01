@@ -1000,6 +1000,9 @@ public final class SyncAndAIStore {
             if report.releasedCount > 0 {
                 let freed = ByteCountFormatter.string(fromByteCount: report.freedBytes, countStyle: .file)
                 statusMessage = "已释放 \(report.releasedCount) 个视频本地缓存（\(freed)），已还原为在线书签"
+                    + Self.skippedPlayingSuffix(report)
+            } else if report.skippedPlayingCount > 0 {
+                statusMessage = "\(report.skippedPlayingCount) 个视频正在播放，稍后再释放"
             } else {
                 statusMessage = "没有可释放的视频缓存（离线保留项未改动）"
             }
@@ -1009,6 +1012,10 @@ public final class SyncAndAIStore {
             errorMessage = error.localizedDescription
             return nil
         }
+    }
+
+    private static func skippedPlayingSuffix(_ report: ReleaseLocalVideoReport) -> String {
+        report.skippedPlayingCount > 0 ? "；\(report.skippedPlayingCount) 个正在播放的视频已跳过" : ""
     }
 
     @discardableResult
@@ -1023,6 +1030,9 @@ public final class SyncAndAIStore {
             if report.releasedCount > 0 {
                 let freed = ByteCountFormatter.string(fromByteCount: report.freedBytes, countStyle: .file)
                 statusMessage = "已释放 \(report.releasedCount) 个已下载视频缓存（共 \(freed)）"
+                    + Self.skippedPlayingSuffix(report)
+            } else if report.skippedPlayingCount > 0 {
+                statusMessage = "\(report.skippedPlayingCount) 个视频正在播放，稍后再释放"
             } else {
                 statusMessage = "当前没有可回收的已下载视频缓存"
             }

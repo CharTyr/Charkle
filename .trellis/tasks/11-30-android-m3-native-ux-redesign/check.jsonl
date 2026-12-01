@@ -1,0 +1,3 @@
+{"file": "DESIGN.md", "reason": "Verify neutral canvas, zero violet, >=12sp tabular typography, and zero middle-dot separators"}
+{"file": ".trellis/spec/android/index.md", "reason": "Verify Android build, thread-safety, OAuth, and feature parity contracts"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "Verify cross-platform sync wire and repository purity guardrails"}

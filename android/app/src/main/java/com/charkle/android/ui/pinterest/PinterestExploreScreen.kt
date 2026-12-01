@@ -1219,8 +1219,8 @@ fun PinterestExploreScreen(
 
         ModalBottomSheet(
             onDismissRequest = { pinDetailStack = emptyList() },
-            shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
-            containerColor = fc.railSurface,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
             scrimColor = fc.smokeScrim,
             dragHandle = { FluentSheetDragHandle() }
         ) {
@@ -1509,8 +1509,8 @@ fun PinterestExploreScreen(
     if (showTraySheet) {
         ModalBottomSheet(
             onDismissRequest = { if (!isImporting) showTraySheet = false },
-            shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
-            containerColor = fc.railSurface,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
             scrimColor = fc.smokeScrim,
             dragHandle = { FluentSheetDragHandle() }
         ) {
@@ -1687,8 +1687,8 @@ fun PinterestExploreScreen(
 
         ModalBottomSheet(
             onDismissRequest = { if (!isImporting) showBoardImportSheet = false },
-            shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
-            containerColor = fc.railSurface,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
             scrimColor = fc.smokeScrim,
             dragHandle = { FluentSheetDragHandle() }
         ) {

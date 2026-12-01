@@ -407,6 +407,7 @@ public nonisolated struct MediaPipeline: Sendable {
         stub.fileSizeBytes = digest.bytes
         stub.isLocalOriginalCached = true
         stub.pinnedOffline = false
+        stub.richMetadata?.videoMetadata = nil
         try save(stub)
         _ = try installOriginal(stagedStub, for: stub, moveSource: true)
 
@@ -690,8 +691,20 @@ public nonisolated struct MediaPipeline: Sendable {
     @concurrent
     func refreshed(_ asset: AssetRecord, from file: URL) async throws -> AssetRecord {
         var result = asset
+        // This result supplies incoming fields to the refresh merge. A failed probe must not
+        // override a specification that arrived while the original was being read.
+        result.richMetadata?.videoMetadata = nil
         if asset.mediaKind == .webBookmark, asset.hasAttachedVideoFile {
-            if thumbnailURL(for: asset.id, tier: .grid520) == nil, let poster = await Self.videoPosterFrame(file) {
+            let video = AVURLAsset(url: file)
+            let metadata = await VideoTechnicalMetadataExtractor.extract(from: video)
+            if let metadata {
+                var rich = result.richMetadata ?? AssetRichMetadata()
+                rich.videoMetadata = metadata
+                result.richMetadata = rich
+                result.durationSeconds = metadata.durationSeconds ?? result.durationSeconds
+            }
+            if thumbnailURL(for: asset.id, tier: .grid520) == nil,
+               let poster = await Self.videoPosterFrame(video, duration: metadata?.durationSeconds) {
                 try writeCustomPoster(poster, for: &result)
             }
         } else {
@@ -705,13 +718,23 @@ public nonisolated struct MediaPipeline: Sendable {
         let ext = (asset.fileName as NSString).pathExtension.lowercased()
         var render: MediaRender? = nil
         var parsedDocument: DocumentParserEngine.ParsedDocumentBundle? = nil
+        var videoMetadata: VideoTechnicalMetadata?
         switch asset.mediaKind {
         case .image, .animatedImage:
             render = Self.raster(file)
             if ext == "png", let duration = render?.duration, duration > 0 { asset.mediaKind = .animatedImage }
             Self.attachExtractedImageMetadata(from: file, to: &asset)
         case .video:
-            render = await Self.video(file)
+            let video = AVURLAsset(url: file)
+            videoMetadata = await VideoTechnicalMetadataExtractor.extract(from: video)
+            if let metadata = videoMetadata {
+                var rich = asset.richMetadata ?? AssetRichMetadata()
+                rich.videoMetadata = metadata
+                asset.richMetadata = rich
+            }
+            if let poster = await Self.videoPosterFrame(video, duration: videoMetadata?.durationSeconds) {
+                render = MediaRender(poster, width: videoMetadata?.width, height: videoMetadata?.height, duration: videoMetadata?.durationSeconds)
+            }
         case .webBookmark:
             let url = asset.sourceURL.flatMap(URL.init(string:)) ?? WebBookmark.url(in: file)
             asset.sourceURL = url?.absoluteString
@@ -833,8 +856,11 @@ public nonisolated struct MediaPipeline: Sendable {
                 throw LibraryDatabaseError("Could not render thumbnail for \(asset.fileName).")
             }
             if render == nil {
-                asset.pixelWidth = image.width
-                asset.pixelHeight = image.height
+                asset.pixelWidth = videoMetadata?.width ?? image.width
+                asset.pixelHeight = videoMetadata?.height ?? image.height
+                if let duration = videoMetadata?.durationSeconds {
+                    asset.durationSeconds = duration
+                }
             }
             try jpeg.write(to: thumbnailPath(asset.id), options: .atomic)
             let previewPath = thumbnailPath(asset.id, tier: .preview1400)
@@ -941,24 +967,18 @@ public nonisolated struct MediaPipeline: Sendable {
     }
 
     static func videoPosterFrame(_ url: URL) async -> CGImage? {
-        await video(url)?.poster
-    }
-
-    private static func video(_ url: URL) async -> MediaRender? {
         let asset = AVURLAsset(url: url)
         let duration = try? await asset.load(.duration).seconds
-        guard let track = try? await asset.loadTracks(withMediaType: .video).first else { return nil }
-        let size = try? await track.load(.naturalSize)
-        let transform = try? await track.load(.preferredTransform)
-        let area = CGRect(origin: .zero, size: size ?? .zero).applying(transform ?? .identity)
+        return await videoPosterFrame(asset, duration: duration)
+    }
+
+    private static func videoPosterFrame(_ asset: AVURLAsset, duration: Double?) async -> CGImage? {
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 1_400, height: 1_400)
-        let time = CMTime(seconds: min(1, max(0, (duration ?? 0).isFinite ? (duration ?? 0) * 0.15 : 0)), preferredTimescale: 600)
-        guard let frame = try? await generator.image(at: time) else { return nil }
-        let safeW: Int? = (area.width.isFinite && area.width > 0 && area.width < 100_000) ? Int(area.width.rounded()) : nil
-        let safeH: Int? = (area.height.isFinite && area.height > 0 && area.height < 100_000) ? Int(area.height.rounded()) : nil
-        return MediaRender(frame.image, width: safeW, height: safeH, duration: duration)
+        let seconds = duration.flatMap { $0.isFinite ? $0 : nil } ?? 0
+        let time = CMTime(seconds: min(1, max(0, seconds * 0.15)), preferredTimescale: 600)
+        return (try? await generator.image(at: time))?.image
     }
 
     private static func pdf(_ url: URL) -> MediaRender? {

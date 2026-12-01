@@ -49,15 +49,15 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
- * Windows 11 Fluent 2 geometry scale (4dp grid; eliminates oversized pill/cookie chrome).
- * Canonical authority: `DESIGN.md` & `.trellis/spec/windows/fluent2-design-system.md §4.5`.
+ * Concentric Material 3 geometry scale (`DESIGN.md §3.2` & `M3Radii`).
+ * Retains `FluentRadii` symbol aliases so shared canvases and viewers inherit crisp M3 corners seamlessly.
  */
 object FluentRadii {
-    val Control = 4.dp
-    val Search = 8.dp
-    val Card = 8.dp
-    val Overlay = 8.dp
-    val Dialog = 10.dp
+    val Control = M3Radii.Small
+    val Search = 24.dp
+    val Card = M3Radii.Medium
+    val Overlay = M3Radii.Large
+    val Dialog = M3Radii.ExtraLarge
     val Pill = 999.dp
 
     val ControlShape = RoundedCornerShape(Control)
@@ -68,37 +68,37 @@ object FluentRadii {
 }
 
 /**
- * Windows 11 Fluent 2 motion tokens (WinUI 3 fast-out decelerate curves, zero ease-in exits).
+ * Material 3 Expressive spring-backed motion tokens with `reduceMotion` accessibility fallback.
  */
 object FluentMotion {
-    val EaseOut = CubicBezierEasing(0f, 0f, 0f, 1f)
+    val EaseOut = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
     val EaseInOut = CubicBezierEasing(0.77f, 0f, 0.175f, 1f)
 
-    const val DurationFaster = 83
-    const val DurationFast = 167
-    const val DurationNormal = 250
-    const val DurationExit = 135
+    const val DurationFaster = 140
+    const val DurationFast = 200
+    const val DurationNormal = 260
+    const val DurationExit = 150
 
     fun <T> fasterSpec(reduceMotion: Boolean): FiniteAnimationSpec<T> =
-        if (reduceMotion) snap() else tween(durationMillis = DurationFaster, easing = EaseOut)
+        M3Motion.fastEffects(reduceMotion)
 
     fun <T> fastSpec(reduceMotion: Boolean): FiniteAnimationSpec<T> =
-        if (reduceMotion) snap() else tween(durationMillis = DurationFast, easing = EaseOut)
+        M3Motion.fastSpatial(reduceMotion)
 
     fun <T> normalSpec(reduceMotion: Boolean): FiniteAnimationSpec<T> =
-        if (reduceMotion) snap() else tween(durationMillis = DurationNormal, easing = EaseOut)
+        M3Motion.defaultSpatial(reduceMotion)
 
     fun <T> exitSpec(reduceMotion: Boolean): FiniteAnimationSpec<T> =
         if (reduceMotion) snap() else tween(durationMillis = DurationExit, easing = EaseOut)
 
     fun <T> snappySpring(reduceMotion: Boolean): FiniteAnimationSpec<T> =
-        if (reduceMotion) snap() else spring(stiffness = 480f, dampingRatio = 0.82f)
+        M3Motion.fastSpatial(reduceMotion)
 
     fun floatTween(durationMs: Int = DurationFast): TweenSpec<Float> =
         tween(durationMillis = durationMs, easing = EaseOut)
 
     fun indicatorSpring(): SpringSpec<Float> =
-        spring(stiffness = 480f, dampingRatio = 0.82f)
+        spring(stiffness = 520f, dampingRatio = 0.80f)
 }
 
 enum class CharkleAppearanceMode {
@@ -419,34 +419,34 @@ fun deriveFluentAccentPalette(sourceHex: String?, isDark: Boolean): FluentAccent
 
 private val NeutralLightWorkspace = WorkspaceTintPalette(
     sourceHex = null,
-    rail = Color(0xFFF3F3F3),
-    topBar = Color(0xFFF5F5F5),
-    canvas = Color(0xFFF6F6F5),
-    inspector = Color(0xFFF3F3F1),
-    navSelected = Color(0x0F000000),
-    search = Color(0xB8FFFFFF),
-    searchHover = Color(0xD6F9F9F9),
+    rail = Color(0xFFF1F2F4),
+    topBar = Color(0xFFF5F5F6),
+    canvas = Color(0xFFF5F5F6),
+    inspector = Color(0xFFFFFFFF),
+    navSelected = Color(0x142A60E0),
+    search = Color(0xFFECECEF),
+    searchHover = Color(0xFFE4E5E9),
     card = Color(0xFFFFFFFF),
     cardSolid = Color(0xFFFFFFFF),
-    field = Color(0xFFFFFFFF),
-    acrylicHeader = Color(0xD9F6F6F5),
-    acrylicBar = Color(0xCCF8F8F7)
+    field = Color(0xFFF2F3F5),
+    acrylicHeader = Color(0xEBF5F5F6),
+    acrylicBar = Color(0xEBFFFFFF)
 )
 
 private val NeutralDarkWorkspace = WorkspaceTintPalette(
     sourceHex = null,
-    rail = Color(0xFF1B1C20),
-    topBar = Color(0xFF202227),
-    canvas = Color(0xFF141517),
-    inspector = Color(0xFF181A1E),
-    navSelected = Color(0x17FFFFFF),
-    search = Color(0x12FFFFFF),
-    searchHover = Color(0x1CFFFFFF),
-    card = Color(0xFF22242A),
-    cardSolid = Color(0xFF24262C),
-    field = Color(0xFF1F2127),
-    acrylicHeader = Color(0xD9141517),
-    acrylicBar = Color(0xCC1C1E23)
+    rail = Color(0xFF18191D),
+    topBar = Color(0xFF141518),
+    canvas = Color(0xFF141518),
+    inspector = Color(0xFF1C1D20),
+    navSelected = Color(0x265B8DEF),
+    search = Color(0xFF22242A),
+    searchHover = Color(0xFF2B2E36),
+    card = Color(0xFF1C1D20),
+    cardSolid = Color(0xFF1C1D20),
+    field = Color(0xFF25262B),
+    acrylicHeader = Color(0xEB141518),
+    acrylicBar = Color(0xEB1C1D20)
 )
 
 /**
@@ -884,77 +884,12 @@ fun CharkleFluentTheme(
     useWallpaperWorkspaceTint: Boolean = false,
     content: @Composable () -> Unit
 ) {
-    val context = LocalContext.current
-    val reduceMotion = rememberReduceMotionEnabled()
-    val darkTheme = when (appearanceMode) {
-        CharkleAppearanceMode.System -> isSystemInDarkTheme()
-        CharkleAppearanceMode.Light -> false
-        CharkleAppearanceMode.Dark -> true
-    }
-
-    val fluentColors = remember(darkTheme, followSystemAccentOnControls, useWallpaperWorkspaceTint, context) {
-        val systemSeedHex: String? = if (
-            (followSystemAccentOnControls || useWallpaperWorkspaceTint) &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-        ) {
-            runCatching {
-                val sys = if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-                val argb = sys.primary.toArgb()
-                String.format(Locale.ROOT, "#%06X", argb and 0xFFFFFF)
-            }.getOrNull()
-        } else {
-            null
-        }
-
-        val accentPalette = deriveFluentAccentPalette(
-            sourceHex = if (followSystemAccentOnControls) systemSeedHex else null,
-            isDark = darkTheme
-        )
-        val workspacePalette = deriveWorkspaceTintPalette(
-            sourceHex = if (useWallpaperWorkspaceTint) systemSeedHex else null,
-            isDark = darkTheme
-        )
-        buildFluentColors(
-            isDark = darkTheme,
-            accentPalette = accentPalette,
-            workspacePalette = workspacePalette
-        )
-    }
-
-    val materialScheme = remember(fluentColors) { toMaterialColorScheme(fluentColors) }
-    val extended = remember(fluentColors) {
-        CharkleExtendedColors(
-            positive = fluentColors.success,
-            warning = fluentColors.warning,
-            inkTertiary = fluentColors.textTertiary,
-            isDark = fluentColors.isDark
-        )
-    }
-
-    val view = LocalView.current
-    if (!view.isInEditMode) {
-        SideEffect {
-            val window = view.context.findActivity()?.window ?: return@SideEffect
-            WindowCompat.getInsetsController(window, view).apply {
-                isAppearanceLightStatusBars = !darkTheme
-                isAppearanceLightNavigationBars = !darkTheme
-            }
-        }
-    }
-
-    CompositionLocalProvider(
-        LocalCharkleFluentColors provides fluentColors,
-        LocalCharkleExtendedColors provides extended,
-        LocalCharkleReduceMotion provides reduceMotion,
-        LocalContentColor provides fluentColors.textPrimary
-    ) {
-        MaterialTheme(
-            colorScheme = materialScheme,
-            typography = CharkleFluentTypography,
-            shapes = CharkleFluentShapes,
-            content = content
-        )
-    }
+    CharkleM3Theme(
+        appearanceMode = appearanceMode,
+        followSystemAccentOnControls = followSystemAccentOnControls,
+        useWallpaperWorkspaceTint = useWallpaperWorkspaceTint,
+        content = content
+    )
 }
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {

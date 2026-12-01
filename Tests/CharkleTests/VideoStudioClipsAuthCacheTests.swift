@@ -327,7 +327,15 @@ struct VideoStudioClipsAuthCacheTests {
         // Re-bind bmTemp and verify LRU eviction evicts bmTemp while protecting bmPinned even in localOnly mode
         let video3 = try makeFakeMP4File(in: root, name: "temp2.mp4", bytes: 65_536)
         _ = try await engine.attachVideoFileToBookmark(assetID: bmTemp.id, fileURL: video3, storagePolicy: .temporaryCache)
+        let lease = await engine.beginPlaybackLease(for: bmTemp.id)
         await engine.setCacheBudgetBytes(1_024)
+        #expect(try await engine.fetchAsset(id: bmTemp.id)?.hasAttachedVideoFile == true)
+        // A manual release must also skip the item that is currently playing and report it.
+        let manualWhilePlaying = try await engine.releaseBookmarkLocalVideos(assetIDs: [bmTemp.id])
+        #expect(manualWhilePlaying.releasedAssetIDs.isEmpty)
+        #expect(manualWhilePlaying.skippedPlayingCount == 1)
+        #expect(try await engine.fetchAsset(id: bmTemp.id)?.hasAttachedVideoFile == true)
+        await engine.endPlaybackLease(lease)
         let afterEvict = try await engine.evictCacheNow()
         #expect(afterEvict.reclaimableVideoCount == 0)
         #expect(afterEvict.downloadedVideoCount == 1)

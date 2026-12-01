@@ -536,6 +536,49 @@ export interface AIGenerationMetadata {
   rawParameters?: string | null;
 }
 
+export interface VideoTechnicalMetadata {
+  containerFormat?: string | null;
+  mimeType?: string | null;
+  width?: number | null;
+  height?: number | null;
+  durationSeconds?: number | null;
+  fileSizeBytes?: number | null;
+  overallBitrateBps?: number | null;
+  videoCodec?: string | null;
+  videoProfile?: string | null;
+  videoBitrateBps?: number | null;
+  frameRate?: number | null;
+  bitDepth?: number | null;
+  colorSpace?: string | null;
+  audioCodec?: string | null;
+  audioBitrateBps?: number | null;
+  audioSampleRate?: number | null;
+  audioChannels?: number | null;
+  qualityLabel?: string | null;
+}
+
+export interface VideoStreamMetadataEvent {
+  streamUrl: string;
+  metadata: VideoTechnicalMetadata;
+}
+
+export type ActiveVideoPlaybackMode =
+  | 'localFile'
+  | 'boundLocal'
+  | 'onlineStream'
+  | 'embedPlayer'
+  | 'socialAttachment';
+
+export interface ActiveVideoPlaybackState {
+  assetId: string;
+  playbackMode: ActiveVideoPlaybackMode;
+  streamUrl?: string | null;
+  attachmentIndex?: number | null;
+  attachmentCount?: number | null;
+  isPlaying?: boolean;
+  metadata: VideoTechnicalMetadata;
+}
+
 export interface VideoClipAnnotation {
   id: string;
   startSeconds: number;
@@ -985,6 +1028,7 @@ export interface AssetRichMetadata {
   isMarkdown?: boolean;
   model3DFormat?: string | null;
   videoClipAnnotations?: VideoClipAnnotation[];
+  videoMetadata?: VideoTechnicalMetadata | null;
   versionStack?: AssetVersionStackMetadata | null;
   document?: DocumentRichMetadata | null;
 }
@@ -2545,6 +2589,65 @@ export interface VideoDirectStream {
   url: string;
   httpHeaders: Record<string, string>;
   isHls: boolean;
+  id?: string | null;
+  label?: string | null;
+  height?: number | null;
+  width?: number | null;
+  fps?: number | null;
+  codec?: string | null;
+  bitrate?: number | null;
+  badge?: string | null;
+  streamInfo?: VideoTechnicalMetadata | null;
+}
+
+export interface VideoDashVideoTrack {
+  id: string;
+  label: string;
+  height: number;
+  width?: number | null;
+  fps?: number | null;
+  bandwidth: number;
+  mimeType: string;
+  codecs: string;
+  codecLabel?: string | null;
+  baseUrl: string;
+  backupUrls?: string[];
+  initRange: string;
+  indexRange: string;
+  frameRate?: string | null;
+  sar?: string | null;
+  badge?: string | null;
+  bilibiliQn?: number | null;
+}
+
+export interface VideoDashAudioTrack {
+  id: string;
+  bandwidth: number;
+  mimeType: string;
+  codecs: string;
+  baseUrl: string;
+  backupUrls?: string[];
+  initRange: string;
+  indexRange: string;
+}
+
+export interface VideoDashManifest {
+  durationMs: number;
+  minBufferTimeMs?: number;
+  httpHeaders: Record<string, string>;
+  videoTracks: VideoDashVideoTrack[];
+  audioTracks: VideoDashAudioTrack[];
+}
+
+export interface VideoLockedQualityOption {
+  id: string;
+  label: string;
+  height: number;
+  fps?: number | null;
+  badge?: string | null;
+  requiresLogin: boolean;
+  requiresVip: boolean;
+  bilibiliQn?: number | null;
 }
 
 export interface VideoEmbedPlayer {
@@ -2557,8 +2660,290 @@ export interface VideoEmbedPlayer {
 
 export interface VideoStreamPlaybackPlan {
   directStreams: VideoDirectStream[];
+  dashManifest?: VideoDashManifest | null;
+  lockedQualities?: VideoLockedQualityOption[];
+  platform?: VideoAuthPlatform | null;
+  account?: VideoPlatformAccountStatus | null;
   embedPlayer?: VideoEmbedPlayer | null;
   watchUrl?: string | null;
+  videoMetadata?: VideoTechnicalMetadata | null;
+}
+
+export type VideoStreamQualityPreference =
+  | 'auto'
+  | 'highest'
+  | '2160'
+  | '1440'
+  | '1080'
+  | '720'
+  | '480'
+  | '360';
+
+const PREFERRED_STREAM_QUALITY_KEY = 'charkle.video.preferredStreamQuality';
+
+export function loadPreferredStreamQuality(): VideoStreamQualityPreference {
+  if (typeof window === 'undefined') return 'auto';
+  try {
+    const raw = window.localStorage.getItem(PREFERRED_STREAM_QUALITY_KEY);
+    if (
+      raw === 'auto' ||
+      raw === 'highest' ||
+      raw === '2160' ||
+      raw === '1440' ||
+      raw === '1080' ||
+      raw === '720' ||
+      raw === '480' ||
+      raw === '360'
+    ) {
+      return raw;
+    }
+  } catch {
+    // Ignore storage access failures
+  }
+  return 'auto';
+}
+
+export function savePreferredStreamQuality(pref: VideoStreamQualityPreference): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(PREFERRED_STREAM_QUALITY_KEY, pref);
+  } catch {
+    // Ignore storage write failures
+  }
+}
+
+/** Merges multiple `VideoTechnicalMetadata` sources in priority order (earliest non-empty field wins). */
+export function mergeVideoTechnicalMetadata(
+  ...sources: Array<VideoTechnicalMetadata | null | undefined>
+): VideoTechnicalMetadata {
+  const out: VideoTechnicalMetadata = {};
+  const cleanStr = (v: string | null | undefined): string | null => {
+    if (typeof v !== 'string') return null;
+    const t = v.trim();
+    return t.length > 0 ? t : null;
+  };
+  const cleanPos = (v: number | null | undefined): number | null =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
+
+  for (const src of sources) {
+    if (!src) continue;
+    if (!out.containerFormat) out.containerFormat = cleanStr(src.containerFormat);
+    if (!out.mimeType) out.mimeType = cleanStr(src.mimeType);
+    if ((!out.width || !out.height) && cleanPos(src.width) && cleanPos(src.height)) {
+      out.width = Math.round(src.width!);
+      out.height = Math.round(src.height!);
+    }
+    if (!out.durationSeconds) out.durationSeconds = cleanPos(src.durationSeconds);
+    if (!out.fileSizeBytes) out.fileSizeBytes = cleanPos(src.fileSizeBytes);
+    if (!out.overallBitrateBps) out.overallBitrateBps = cleanPos(src.overallBitrateBps);
+    if (!out.videoCodec) out.videoCodec = cleanStr(src.videoCodec);
+    if (!out.videoProfile) out.videoProfile = cleanStr(src.videoProfile);
+    if (!out.videoBitrateBps) out.videoBitrateBps = cleanPos(src.videoBitrateBps);
+    if (!out.frameRate) {
+      const fps = cleanPos(src.frameRate);
+      if (fps && fps <= 1000) out.frameRate = fps;
+    }
+    if (!out.bitDepth) {
+      const bd = cleanPos(src.bitDepth);
+      if (bd && bd <= 32) out.bitDepth = Math.round(bd);
+    }
+    if (!out.colorSpace) out.colorSpace = cleanStr(src.colorSpace);
+    if (!out.audioCodec) out.audioCodec = cleanStr(src.audioCodec);
+    if (!out.audioBitrateBps) out.audioBitrateBps = cleanPos(src.audioBitrateBps);
+    if (!out.audioSampleRate) out.audioSampleRate = cleanPos(src.audioSampleRate);
+    if (!out.audioChannels) out.audioChannels = cleanPos(src.audioChannels);
+    if (!out.qualityLabel) out.qualityLabel = cleanStr(src.qualityLabel);
+  }
+
+  if (!out.overallBitrateBps && out.fileSizeBytes && out.durationSeconds && out.durationSeconds > 0.2) {
+    const derived = Math.round((out.fileSizeBytes * 8) / out.durationSeconds);
+    if (Number.isFinite(derived) && derived >= 1000) {
+      out.overallBitrateBps = derived;
+    }
+  }
+  return out;
+}
+
+/** True when `asset` represents a video file, downloaded video bookmark, or online video bookmark. */
+export function isVideoAsset(asset: AssetRecord | null | undefined): boolean {
+  if (!asset) return false;
+  if (asset.mediaKind === 'video') return true;
+  if (hasAttachedVideoFile(asset)) return true;
+  const post = asset.richMetadata?.socialPost;
+  if (post && (isZeroDownloadVideoBookmark(post) || Boolean(post.hasVideo))) return true;
+  const web = asset.richMetadata?.webPage;
+  if (web && (Boolean(web.hasVideo) || Boolean(web.attachments?.some((a) => a.kind === 'video')))) {
+    return true;
+  }
+  return asset.mediaKind === 'webBookmark' && isStreamableVideoUrl(asset.sourceURL);
+}
+
+/** Formats a bitrate in bits/sec into a crisp human-readable string (e.g. `1.45 Mbps`, `860 kbps`). */
+export function formatBitrateBps(bps: number | null | undefined): string | null {
+  if (typeof bps !== 'number' || !Number.isFinite(bps) || bps <= 0) return null;
+  if (bps >= 1_000_000) {
+    const mbps = bps / 1_000_000;
+    return `${mbps >= 100 ? mbps.toFixed(0) : mbps >= 10 ? mbps.toFixed(1) : mbps.toFixed(2)} Mbps`;
+  }
+  const kbps = Math.round(bps / 1_000);
+  if (kbps <= 0) return null;
+  return `${kbps} kbps`;
+}
+
+/** Formats a video frame rate cleanly (`24 fps`, `23.98 fps`, `29.97 fps`, `30 fps`, `59.94 fps`, `60 fps`). */
+export function formatFrameRate(fps: number | null | undefined): string | null {
+  if (typeof fps !== 'number' || !Number.isFinite(fps) || fps <= 0 || fps > 1000) return null;
+  const nearestInt = Math.round(fps);
+  if (Math.abs(fps - nearestInt) < 0.01) {
+    return `${nearestInt} fps`;
+  }
+  return `${Number(fps.toFixed(2))} fps`;
+}
+
+/** Formats audio technical metadata into a compact spec line (e.g. `AAC · 128 kbps · 48 kHz · 立体声`). */
+export function formatAudioSpecSummary(meta: VideoTechnicalMetadata | null | undefined): string | null {
+  if (!meta) return null;
+  const parts: string[] = [];
+  if (meta.audioCodec?.trim()) {
+    parts.push(meta.audioCodec.trim());
+  }
+  const bitrate = formatBitrateBps(meta.audioBitrateBps);
+  if (bitrate) {
+    parts.push(bitrate);
+  }
+  if (typeof meta.audioSampleRate === 'number' && Number.isFinite(meta.audioSampleRate) && meta.audioSampleRate > 0) {
+    const khz = meta.audioSampleRate / 1000;
+    parts.push(`${Number.isInteger(khz) ? khz : Number(khz.toFixed(1))} kHz`);
+  }
+  if (typeof meta.audioChannels === 'number' && Number.isFinite(meta.audioChannels) && meta.audioChannels > 0) {
+    const ch = Math.round(meta.audioChannels);
+    if (ch === 1) parts.push('单声道');
+    else if (ch === 2) parts.push('立体声');
+    else if (ch === 6) parts.push('5.1 声道');
+    else if (ch === 8) parts.push('7.1 声道');
+    else parts.push(`${ch} 声道`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+/** Returns standard resolution tier badge (`4K`, `2K`, `1080P`, `720P`, `480P`, `360P`) from short edge. */
+export function formatVideoResolutionTier(width?: number | null, height?: number | null): string | null {
+  if (!width || !height || width <= 0 || height <= 0) return null;
+  const shortEdge = Math.min(width, height);
+  const longEdge = Math.max(width, height);
+  if (shortEdge >= 4000 || longEdge >= 7200) return '8K';
+  if (shortEdge >= 2000 || longEdge >= 3600) return '4K';
+  if (shortEdge >= 1350 || longEdge >= 2400) return '2K';
+  if (shortEdge >= 1000) return '1080P';
+  if (shortEdge >= 680) return '720P';
+  if (shortEdge >= 450) return '480P';
+  if (shortEdge >= 320) return '360P';
+  return `${Math.round(shortEdge)}P`;
+}
+
+/** Formats video orientation & common aspect ratio cleanly (e.g. `16:9 横屏`, `9:16 竖屏`, `1:1 方形`). */
+export function formatVideoAspectLabel(width: number, height: number): string {
+  if (width <= 0 || height <= 0) return '视频';
+  const ratio = width / height;
+  const knownRatios: Array<[number, string]> = [
+    [16 / 9, '16:9'],
+    [9 / 16, '9:16'],
+    [4 / 3, '4:3'],
+    [3 / 4, '3:4'],
+    [21 / 9, '21:9'],
+    [1, '1:1'],
+    [2.39, '2.39:1'],
+    [2.35, '2.35:1'],
+  ];
+  let matchedRatio: string | null = null;
+  for (const [target, label] of knownRatios) {
+    if (Math.abs(ratio - target) / target <= 0.03) {
+      matchedRatio = label;
+      break;
+    }
+  }
+  const orient =
+    ratio >= 2.0 ? '超宽屏' : ratio > 1.08 ? '横屏' : ratio < 0.92 ? '竖屏' : '方形';
+  return matchedRatio ? `${matchedRatio} ${orient}` : orient;
+}
+
+/** True when `meta` already contains rich video stream details (codec, bitrate, or frame rate). */
+export function hasDetailedVideoSpecs(meta: VideoTechnicalMetadata | null | undefined): boolean {
+  if (!meta) return false;
+  return Boolean(
+    meta.videoCodec?.trim() ||
+      (meta.videoBitrateBps && meta.videoBitrateBps > 0) ||
+      (meta.overallBitrateBps && meta.overallBitrateBps > 0) ||
+      (meta.frameRate && meta.frameRate > 0),
+  );
+}
+
+/** Formats video codec + optional profile + 10-bit/12-bit indicator (e.g. `HEVC (Main 10) · 10-bit`). */
+export function formatVideoCodecSummary(meta: VideoTechnicalMetadata | null | undefined): string | null {
+  if (!meta?.videoCodec?.trim()) return null;
+  let text = meta.videoCodec.trim();
+  const profile = meta.videoProfile?.trim();
+  if (profile && !text.toLowerCase().includes(profile.toLowerCase())) {
+    text = `${text} (${profile})`;
+  }
+  if (typeof meta.bitDepth === 'number' && meta.bitDepth >= 10) {
+    text = `${text} · ${Math.round(meta.bitDepth)}-bit`;
+  }
+  return text;
+}
+
+/** Infers container format (`MP4`, `MOV`, `WebM`, `MKV`, `AVI`, `HLS`, `FLV`) from filename, MIME, or URL. */
+export function inferVideoContainerFromNameOrUrl(
+  fileName?: string | null,
+  mimeType?: string | null,
+  url?: string | null,
+): string | null {
+  const mime = (mimeType ?? '').toLowerCase();
+  if (mime.includes('mpegurl')) return 'HLS';
+  if (mime.includes('video/mp4') || mime.includes('m4v')) return 'MP4';
+  if (mime.includes('video/webm')) return 'WebM';
+  if (mime.includes('video/quicktime')) return 'MOV';
+  if (mime.includes('matroska')) return 'MKV';
+  if (mime.includes('x-msvideo') || mime.includes('video/avi')) return 'AVI';
+  if (mime.includes('flv')) return 'FLV';
+
+  const checkPath = (raw?: string | null): string | null => {
+    if (!raw) return null;
+    const clean = raw.split(/[?#]/)[0].toLowerCase();
+    if (clean.endsWith('.m3u8')) return 'HLS';
+    if (clean.endsWith('.mp4') || clean.endsWith('.m4v')) return 'MP4';
+    if (clean.endsWith('.mov')) return 'MOV';
+    if (clean.endsWith('.webm')) return 'WebM';
+    if (clean.endsWith('.mkv')) return 'MKV';
+    if (clean.endsWith('.avi')) return 'AVI';
+    if (clean.endsWith('.flv')) return 'FLV';
+    if (clean.endsWith('.ts') || clean.endsWith('.m2ts')) return 'MPEG-TS';
+    return null;
+  };
+  return checkPath(fileName) ?? checkPath(url);
+}
+
+/** Human-readable playback mode badge for live-matched Inspector video metadata. */
+export function formatActivePlaybackModeLabel(state: ActiveVideoPlaybackState): string {
+  switch (state.playbackMode) {
+    case 'localFile':
+      return '本地原片';
+    case 'boundLocal':
+      return '本地缓存视频';
+    case 'onlineStream':
+      return '在线流式播放';
+    case 'embedPlayer':
+      return '网页播放器';
+    case 'socialAttachment':
+      if (
+        typeof state.attachmentCount === 'number' &&
+        state.attachmentCount > 1 &&
+        typeof state.attachmentIndex === 'number'
+      ) {
+        return `内嵌视频 #${state.attachmentIndex + 1}`;
+      }
+      return '内嵌视频';
+  }
 }
 
 /** Formats a video playhead timestamp (`MM:SS` or `H:MM:SS`) for cover-frame confirmation toasts. */

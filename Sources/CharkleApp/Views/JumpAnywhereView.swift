@@ -111,6 +111,7 @@ public struct JumpAnywhereView: View {
                                 .font(.system(size: 13))
                                 .foregroundStyle(.secondary)
                         }
+                        .accessibilityLabel("清除搜索")
                         .buttonStyle(.plain)
                     }
 

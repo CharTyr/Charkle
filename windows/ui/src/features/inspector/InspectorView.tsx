@@ -94,26 +94,39 @@ import {
 import {
   areMediaKindsStackCompatible,
   documentFormatLabel,
+  formatActivePlaybackModeLabel,
+  formatAudioSpecSummary,
+  formatBitrateBps,
+  formatFrameRate,
   formatSocialDisplayHandle,
+  formatVideoAspectLabel,
   formatVideoClipRange,
+  formatVideoCodecSummary,
+  formatVideoResolutionTier,
   getVideoClipAnnotations,
   hasAssetPixelDimensions,
   hasAttachedVideoFile,
+  hasDetailedVideoSpecs,
   hasLocalVideoOriginal,
   hasPlayableBoundVideo,
+  inferVideoContainerFromNameOrUrl,
   isStreamableVideoUrl,
+  isVideoAsset,
   isVideoSocialPlatform,
   isZeroDownloadVideoBookmark,
   mediaKindLabel,
+  mergeVideoTechnicalMetadata,
   newerThanPrimaryCount,
   resolvePrimaryVersionAsset,
   resolveSocialMediaUrl,
   sanitizeClipColorHex,
   type AIGenerationMetadata,
+  type ActiveVideoPlaybackState,
   type AssetRecord,
   type PhotoExifMetadata,
   type ScoredAsset,
   type SocialMediaAttachment,
+  type VideoTechnicalMetadata,
 } from '../../types/domain';
 import { beginPointerDrag, wasRecentPointerDrag } from '../dnd/PointerDragContext';
 import { FolderMoveMenu } from '../sidebar/FolderMoveMenu';
@@ -633,6 +646,109 @@ const InspectorDocumentPreview: React.FC<{ asset: AssetRecord; previewHeight?: n
   );
 };
 
+function resolveInspectorVideoSpecs(
+  targetAsset: AssetRecord,
+  activeVideoPlayback: ActiveVideoPlaybackState | null,
+  streamVideoMetadataByUrl: Record<string, VideoTechnicalMetadata>,
+  cachedVideoMetadataByAssetId: Record<string, VideoTechnicalMetadata>,
+): {
+  isVideoMode: boolean;
+  matchedPlayback: ActiveVideoPlaybackState | null;
+  hasLocalVideo: boolean;
+  isOnlineOnlyVideoBookmark: boolean;
+  videoMeta: VideoTechnicalMetadata;
+} {
+  const matchedPlayback =
+    activeVideoPlayback?.assetId === targetAsset.id ? activeVideoPlayback : null;
+  const hasLocalVideo =
+    targetAsset.mediaKind === 'video' ||
+    (targetAsset.mediaKind === 'webBookmark' && hasLocalVideoOriginal(targetAsset));
+  const isOnlineOnlyVideoBookmark =
+    targetAsset.mediaKind === 'webBookmark' &&
+    !hasAttachedVideoFile(targetAsset) &&
+    (isZeroDownloadVideoBookmark(targetAsset.richMetadata?.socialPost) ||
+      Boolean(targetAsset.richMetadata?.webPage?.hasVideo) ||
+      isStreamableVideoUrl(targetAsset.sourceURL));
+
+  const isVideoMode = Boolean(matchedPlayback) || isVideoAsset(targetAsset);
+  if (!isVideoMode) {
+    return {
+      isVideoMode: false,
+      matchedPlayback: null,
+      hasLocalVideo,
+      isOnlineOnlyVideoBookmark,
+      videoMeta: {},
+    };
+  }
+
+  const sniffedStreamMeta = matchedPlayback?.streamUrl
+    ? (streamVideoMetadataByUrl[matchedPlayback.streamUrl] ?? null)
+    : null;
+  const cachedSessionMeta =
+    matchedPlayback?.playbackMode === 'socialAttachment'
+      ? null
+      : (cachedVideoMetadataByAssetId[targetAsset.id] ?? null);
+
+  const localFallback: VideoTechnicalMetadata | null = hasLocalVideo
+    ? {
+        containerFormat: inferVideoContainerFromNameOrUrl(
+          targetAsset.fileName,
+          targetAsset.mimeType,
+        ),
+        mimeType: targetAsset.mimeType,
+        width:
+          targetAsset.mediaKind === 'video' && targetAsset.pixelWidth > 0
+            ? targetAsset.pixelWidth
+            : null,
+        height:
+          targetAsset.mediaKind === 'video' && targetAsset.pixelHeight > 0
+            ? targetAsset.pixelHeight
+            : null,
+        durationSeconds: targetAsset.durationSeconds,
+        fileSizeBytes: targetAsset.fileSizeBytes > 0 ? targetAsset.fileSizeBytes : null,
+      }
+    : null;
+
+  let videoMeta: VideoTechnicalMetadata;
+  if (matchedPlayback?.playbackMode === 'socialAttachment') {
+    videoMeta = mergeVideoTechnicalMetadata(matchedPlayback.metadata, sniffedStreamMeta);
+  } else if (
+    matchedPlayback?.playbackMode === 'onlineStream' ||
+    matchedPlayback?.playbackMode === 'embedPlayer'
+  ) {
+    videoMeta = mergeVideoTechnicalMetadata(
+      matchedPlayback.metadata,
+      sniffedStreamMeta,
+      cachedSessionMeta,
+      targetAsset.richMetadata?.videoMetadata,
+      { durationSeconds: targetAsset.durationSeconds },
+    );
+  } else if (hasLocalVideo) {
+    videoMeta = mergeVideoTechnicalMetadata(
+      matchedPlayback?.metadata,
+      targetAsset.richMetadata?.videoMetadata,
+      cachedSessionMeta,
+      localFallback,
+    );
+  } else {
+    videoMeta = mergeVideoTechnicalMetadata(
+      matchedPlayback?.metadata,
+      sniffedStreamMeta,
+      cachedSessionMeta,
+      targetAsset.richMetadata?.videoMetadata,
+      { durationSeconds: targetAsset.durationSeconds },
+    );
+  }
+
+  return {
+    isVideoMode: true,
+    matchedPlayback,
+    hasLocalVideo,
+    isOnlineOnlyVideoBookmark,
+    videoMeta,
+  };
+}
+
 export interface InspectorViewProps {
   /** When hosted inside Quick Look, pin directly to the active previewed asset. */
   pinnedAsset?: AssetRecord | null;
@@ -671,6 +787,9 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const setDestination = useCoordinatorStore((s) => s.setDestination);
   const setVisualFilterBarOpen = useCoordinatorStore((s) => s.setVisualFilterBarOpen);
   const openMoodboardGenerator = useCoordinatorStore((s) => s.openMoodboardGenerator);
+  const activeVideoPlayback = useCoordinatorStore((s) => s.activeVideoPlayback);
+  const streamVideoMetadataByUrl = useCoordinatorStore((s) => s.streamVideoMetadataByUrl);
+  const cachedVideoMetadataByAssetId = useCoordinatorStore((s) => s.cachedVideoMetadataByAssetId);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
 
   const assets = useLibraryStore((s) => s.assets);
@@ -689,6 +808,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const enrichEngineLabel = useLibraryStore((s) => s.enrichEngineLabel);
   const markAssetOpened = useLibraryStore((s) => s.markAssetOpened);
   const hydrateImageMetadata = useLibraryStore((s) => s.hydrateImageMetadata);
+  const hydrateVideoMetadata = useLibraryStore((s) => s.hydrateVideoMetadata);
   const patchSingleAssetInMemory = useLibraryStore((s) => s.patchSingleAssetInMemory);
   const extractSocialAttachment = useLibraryStore((s) => s.extractSocialAttachment);
   const extractAllSocialAttachments = useLibraryStore((s) => s.extractAllSocialAttachments);
@@ -1454,14 +1574,24 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     [flushPendingNotes, flushPendingTitle, isQuickLookHosted, setInspectorGroupExpanded],
   );
 
-  // Lazy similar assets & EXIF hydration
+  // Lazy similar assets, EXIF & local video technical metadata hydration
   const [similar, setSimilar] = useState<ScoredAsset[]>([]);
   const [loadingSimilar, setLoadingSimilar] = useState(false);
   const hydratedIdsRef = useRef<Set<string>>(new Set());
+  const hydratedVideoIdsRef = useRef<Set<string>>(new Set());
 
   const hasExifOrAiMeta = Boolean(
     asset?.richMetadata?.photoExif || asset?.richMetadata?.aiGeneration,
   );
+  const hasLocalVideoFile = Boolean(
+    asset &&
+      (asset.mediaKind === 'video' ||
+        (asset.mediaKind === 'webBookmark' && hasLocalVideoOriginal(asset))),
+  );
+  const hasDetailedVideoMeta = hasDetailedVideoSpecs(asset?.richMetadata?.videoMetadata);
+  const videoHydrationKey = asset
+    ? `${asset.id}:${asset.contentHash || asset.fileName}`
+    : '';
 
   useEffect(() => {
     let cancelled = false;
@@ -1501,10 +1631,30 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       void hydrateImageMetadata(asset.id);
     }
 
+    if (
+      hasLocalVideoFile &&
+      !hasDetailedVideoMeta &&
+      videoHydrationKey &&
+      !hydratedVideoIdsRef.current.has(videoHydrationKey)
+    ) {
+      hydratedVideoIdsRef.current.add(videoHydrationKey);
+      void hydrateVideoMetadata(asset.id);
+    }
+
     return () => {
       cancelled = true;
     };
-  }, [active, asset?.id, asset?.mediaKind, hasExifOrAiMeta, hydrateImageMetadata]);
+  }, [
+    active,
+    asset?.id,
+    asset?.mediaKind,
+    hasExifOrAiMeta,
+    hasLocalVideoFile,
+    hasDetailedVideoMeta,
+    videoHydrationKey,
+    hydrateImageMetadata,
+    hydrateVideoMetadata,
+  ]);
 
   const showSimilarSkeleton = useDelayedFlag(loadingSimilar && similar.length === 0, 300, 500);
 
@@ -2598,51 +2748,235 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         }
       }
 
+      const resolvedVideo = resolveInspectorVideoSpecs(
+        targetAsset,
+        activeVideoPlayback,
+        streamVideoMetadataByUrl,
+        cachedVideoMetadataByAssetId,
+      );
+      const {
+        isVideoMode,
+        matchedPlayback,
+        hasLocalVideo: hasBoundOrLocalVideo,
+        isOnlineOnlyVideoBookmark,
+        videoMeta,
+      } = resolvedVideo;
+
+      const videoDims =
+        videoMeta.width && videoMeta.height && videoMeta.width > 0 && videoMeta.height > 0
+          ? { width: videoMeta.width, height: videoMeta.height }
+          : null;
+      const videoResText = videoDims
+        ? (() => {
+            const tier = formatVideoResolutionTier(videoDims.width, videoDims.height);
+            const aspect = formatVideoAspectLabel(videoDims.width, videoDims.height);
+            const detail = [tier, aspect].filter(Boolean).join(' · ');
+            return detail
+              ? `${videoDims.width} × ${videoDims.height} (${detail})`
+              : `${videoDims.width} × ${videoDims.height}`;
+          })()
+        : videoMeta.height && videoMeta.height > 0
+          ? `${videoMeta.height}P`
+          : null;
+      const videoCodecSummary = formatVideoCodecSummary(videoMeta);
+      const videoBitrateLabel = formatBitrateBps(videoMeta.videoBitrateBps);
+      const overallBitrateLabel = formatBitrateBps(videoMeta.overallBitrateBps);
+      const primaryBitrateLabel = videoBitrateLabel ?? overallBitrateLabel;
+      const showSeparateOverallBitrate = Boolean(
+        videoBitrateLabel &&
+          overallBitrateLabel &&
+          videoMeta.videoBitrateBps &&
+          videoMeta.overallBitrateBps &&
+          videoMeta.overallBitrateBps > videoMeta.videoBitrateBps * 1.05,
+      );
+      const frameRateLabel = formatFrameRate(videoMeta.frameRate);
+      const audioSummaryLabel = formatAudioSpecSummary(videoMeta);
+      const effectiveDuration =
+        (videoMeta.durationSeconds && videoMeta.durationSeconds > 0
+          ? videoMeta.durationSeconds
+          : null) ??
+        (targetAsset.durationSeconds != null && targetAsset.durationSeconds > 0
+          ? targetAsset.durationSeconds
+          : null);
+      const effectiveSizeValue = (() => {
+        if (!isVideoMode) {
+          return formatBytes(targetAsset.fileSizeBytes);
+        }
+        if (hasBoundOrLocalVideo && matchedPlayback?.playbackMode !== 'socialAttachment') {
+          return formatBytes(targetAsset.fileSizeBytes);
+        }
+        if (videoMeta.fileSizeBytes && videoMeta.fileSizeBytes > 0) {
+          return `${formatBytes(videoMeta.fileSizeBytes)} (在线流)`;
+        }
+        if (
+          isOnlineOnlyVideoBookmark ||
+          matchedPlayback?.playbackMode === 'onlineStream' ||
+          matchedPlayback?.playbackMode === 'embedPlayer' ||
+          matchedPlayback?.playbackMode === 'socialAttachment'
+        ) {
+          return '在线流（未下载）';
+        }
+        return formatBytes(targetAsset.fileSizeBytes);
+      })();
+
       return (
         <div key="mediaSpecs" data-inspector-card="mediaSpecs" className="flex flex-col gap-1.5">
           {hasExtraSpecSiblings && (
             <InspectorSubSectionHeader
-              title={targetAsset.mediaKind === 'document' ? '文件信息' : '媒体信息'}
+              title={
+                targetAsset.mediaKind === 'document'
+                  ? '文件信息'
+                  : isVideoMode
+                    ? '视频参数'
+                    : '媒体信息'
+              }
               icon={<Info16Regular className="w-3.5 h-3.5" />}
             />
+          )}
+          {isVideoMode && matchedPlayback && (
+            <div
+              data-testid="inspector-video-live-match-badge"
+              className="flex items-center justify-between gap-2 px-2 py-1 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)]/70 border border-[var(--win-stroke-control)] text-[10.5px]"
+            >
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--accent)] min-w-0 truncate">
+                <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] shrink-0" />
+                <span className="truncate">
+                  当前视频 · {formatActivePlaybackModeLabel(matchedPlayback)}
+                </span>
+              </span>
+              {videoMeta.containerFormat && (
+                <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--bg-elevated)]/80 text-[var(--text-primary)] text-[9.5px] font-semibold charkle-mono shrink-0">
+                  {videoMeta.containerFormat}
+                </span>
+              )}
+            </div>
           )}
           <div className="flex flex-col">
             <SpecRow label="类型" value={displayTypeLabel(targetAsset)} />
 
-            {hasAssetPixelDimensions(targetAsset) && (
+            {isVideoMode ? (
               <>
+                {videoMeta.qualityLabel && (
+                  <>
+                    <InspectorRowDivider />
+                    <SpecRow label="画质" value={videoMeta.qualityLabel} />
+                  </>
+                )}
+
+                {videoResText ? (
+                  <>
+                    <InspectorRowDivider />
+                    <SpecRow label="视频分辨率" value={videoResText} />
+                  </>
+                ) : (
+                  hasAssetPixelDimensions(targetAsset) && (
+                    <>
+                      <InspectorRowDivider />
+                      <SpecRow
+                        label={targetAsset.mediaKind === 'video' ? '视频分辨率' : '封面尺寸'}
+                        value={`${targetAsset.pixelWidth} × ${targetAsset.pixelHeight}`}
+                      />
+                    </>
+                  )
+                )}
+
+                {videoMeta.containerFormat && (
+                  <>
+                    <InspectorRowDivider />
+                    <SpecRow label="视频格式" value={videoMeta.containerFormat} />
+                  </>
+                )}
+
+                {videoCodecSummary && (
+                  <>
+                    <InspectorRowDivider />
+                    <SpecRow label="视频编码" value={videoCodecSummary} />
+                  </>
+                )}
+
+                {primaryBitrateLabel && (
+                  <>
+                    <InspectorRowDivider />
+                    <SpecRow label="视频码率" value={primaryBitrateLabel} />
+                  </>
+                )}
+
+                {showSeparateOverallBitrate && overallBitrateLabel && (
+                  <>
+                    <InspectorRowDivider />
+                    <SpecRow label="总码率" value={overallBitrateLabel} />
+                  </>
+                )}
+
+                {frameRateLabel && (
+                  <>
+                    <InspectorRowDivider />
+                    <SpecRow label="帧率" value={frameRateLabel} />
+                  </>
+                )}
+
+                {audioSummaryLabel && (
+                  <>
+                    <InspectorRowDivider />
+                    <SpecRow label="音频" value={audioSummaryLabel} />
+                  </>
+                )}
+
+                {videoMeta.colorSpace && (
+                  <>
+                    <InspectorRowDivider />
+                    <SpecRow label="色彩空间" value={videoMeta.colorSpace} />
+                  </>
+                )}
+
                 <InspectorRowDivider />
-                <SpecRow
-                  label="尺寸"
-                  value={`${targetAsset.pixelWidth} × ${targetAsset.pixelHeight} (${aspectShapeLabel(
-                    targetAsset.pixelWidth,
-                    targetAsset.pixelHeight,
-                  )})`}
-                />
+                <SpecRow label="大小" value={effectiveSizeValue} />
+
+                {effectiveDuration != null && (
+                  <>
+                    <InspectorRowDivider />
+                    <SpecRow label="时长" value={formatDuration(effectiveDuration)} />
+                  </>
+                )}
               </>
-            )}
-
-            <InspectorRowDivider />
-            <SpecRow label="大小" value={formatBytes(targetAsset.fileSizeBytes)} />
-
-            {targetAsset.durationSeconds != null && targetAsset.durationSeconds > 0 && (
+            ) : (
               <>
-                <InspectorRowDivider />
-                <SpecRow label="时长" value={formatDuration(targetAsset.durationSeconds)} />
-              </>
-            )}
+                {hasAssetPixelDimensions(targetAsset) && (
+                  <>
+                    <InspectorRowDivider />
+                    <SpecRow
+                      label="尺寸"
+                      value={`${targetAsset.pixelWidth} × ${targetAsset.pixelHeight} (${aspectShapeLabel(
+                        targetAsset.pixelWidth,
+                        targetAsset.pixelHeight,
+                      )})`}
+                    />
+                  </>
+                )}
 
-            {showBasicColorSpecs && exif?.colorProfile && (
-              <>
                 <InspectorRowDivider />
-                <SpecRow label="色彩空间" value={exif.colorProfile} />
-              </>
-            )}
+                <SpecRow label="大小" value={effectiveSizeValue} />
 
-            {depthDpi && (
-              <>
-                <InspectorRowDivider />
-                <SpecRow label="色深 / 分辨率" value={depthDpi} />
+                {effectiveDuration != null && (
+                  <>
+                    <InspectorRowDivider />
+                    <SpecRow label="时长" value={formatDuration(effectiveDuration)} />
+                  </>
+                )}
+
+                {showBasicColorSpecs && exif?.colorProfile && (
+                  <>
+                    <InspectorRowDivider />
+                    <SpecRow label="色彩空间" value={exif.colorProfile} />
+                  </>
+                )}
+
+                {depthDpi && (
+                  <>
+                    <InspectorRowDivider />
+                    <SpecRow label="色深 / 分辨率" value={depthDpi} />
+                  </>
+                )}
               </>
             )}
 
@@ -4058,14 +4392,46 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       );
 
       if (!expanded) {
-        const primarySpec = hasAssetPixelDimensions(targetAsset)
-          ? `${targetAsset.pixelWidth}×${targetAsset.pixelHeight}`
-          : displayTypeLabel(targetAsset);
+        const collapsedVideo = resolveInspectorVideoSpecs(
+          targetAsset,
+          activeVideoPlayback,
+          streamVideoMetadataByUrl,
+          cachedVideoMetadataByAssetId,
+        );
+        const collapsedVideoDims =
+          collapsedVideo.isVideoMode &&
+          collapsedVideo.videoMeta.width &&
+          collapsedVideo.videoMeta.height &&
+          collapsedVideo.videoMeta.width > 0 &&
+          collapsedVideo.videoMeta.height > 0
+            ? `${collapsedVideo.videoMeta.width}×${collapsedVideo.videoMeta.height}`
+            : null;
+        const primarySpec =
+          collapsedVideoDims ??
+          (hasAssetPixelDimensions(targetAsset)
+            ? `${targetAsset.pixelWidth}×${targetAsset.pixelHeight}`
+            : displayTypeLabel(targetAsset));
+        const videoFormatPill = collapsedVideo.isVideoMode
+          ? collapsedVideo.videoMeta.containerFormat
+          : null;
+        const videoCodecPill = collapsedVideo.isVideoMode
+          ? collapsedVideo.videoMeta.videoCodec
+          : null;
         summary = (
           <>
             <span className="text-[10.5px] text-[var(--text-tertiary)] charkle-tabular truncate max-w-[84px]">
               {primarySpec}
             </span>
+            {videoFormatPill && (
+              <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[9.5px] font-semibold shrink-0">
+                {videoFormatPill}
+              </span>
+            )}
+            {videoCodecPill && (
+              <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] text-[9.5px] font-semibold shrink-0">
+                {videoCodecPill}
+              </span>
+            )}
             {hasExif && (
               <span className="px-1.5 py-[1px] rounded-[var(--win-radius-control)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[9.5px] font-semibold shrink-0">
                 EXIF

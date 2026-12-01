@@ -15,8 +15,8 @@ Charkle 采用 **「同版本号、共享 GitHub Release、各端非破坏性追
 ### macOS（`vX.Y.Z` + 递增 Build 号）
 1. `Resources/Info.plist`（`CFBundleShortVersionString`、`CFBundleVersion`）
 2. `Resources/SafariExtension/Info.plist`（`CFBundleShortVersionString`、`CFBundleVersion`）
-3. `Sources/CharkleApp/Stores/AppUpdateStore.swift`（版本回退字符串）
-4. `Sources/CharkleApp/Views/Settings/AdvancedAboutSettingsPane.swift`（关于页版本回退展示）
+3. `Sources/CharkleApp/Stores/AppUpdateStore.swift`（版本与 Build 号回退字符串）
+4. `Sources/CharkleApp/Views/Settings/AdvancedAboutSettingsPane.swift`（关于页版本与 Build 号回退展示，须与 `Info.plist` 一致，有单测守卫）
 5. `Sources/CharkleCanvas/CanvasSupport.swift`（导出/元信息版本标记）
 6. `Sources/CharkleCore/Intelligence/CharkleExternalAgentSchema.swift`（MCP `serverInfo.version`）
 7. `scripts/build-dmg.sh`（默认版本回退值）

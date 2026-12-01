@@ -88,20 +88,9 @@ public final actor MountedVolumeTransport: DriveTransport {
             try DriveFiles.writeRawBytes(data, to: destination, removeOnFailure: true)
         } else {
             // Write to a sibling temp file first so mid-write NFS/disk failures never truncate live metadata blobs.
-            let fm = FileManager.default
             let temporary = destination.deletingLastPathComponent().appending(path: ".charkle-write-" + UUID().uuidString)
             try DriveFiles.writeRawBytes(data, to: temporary, removeOnFailure: true)
-            defer { try? fm.removeItem(at: temporary) }
-            if fm.fileExists(atPath: destination.path) {
-                do {
-                    _ = try fm.replaceItemAt(destination, withItemAt: temporary, options: .usingNewMetadataOnly)
-                } catch {
-                    try? fm.removeItem(at: destination)
-                    try fm.moveItem(at: temporary, to: destination)
-                }
-            } else {
-                try fm.moveItem(at: temporary, to: destination)
-            }
+            try DriveFiles.installStagedFile(temporary, at: destination, removeStaging: true)
         }
         return try metadata(destination, parentID: parentID)
     }
@@ -110,11 +99,7 @@ public final actor MountedVolumeTransport: DriveTransport {
                            existingFileID: String?) throws -> RemoteDriveFile {
         let destination = try uploadPath(name: name, parentID: parentID, existingFileID: existingFileID)
         if existingFileID != nil {
-            let staging = destination.deletingLastPathComponent().appending(path: ".charkle-write-" + UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: staging) }
-            try DriveFiles.writeStream(from: localURL, to: staging, removeOnFailure: true)
-            try verifyMount()
-            _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging, options: .usingNewMetadataOnly)
+            try DriveFiles.writeFile(localURL, to: destination) { try verifyMount() }
         } else {
             try DriveFiles.writeStream(from: localURL, to: destination, removeOnFailure: true)
         }
@@ -346,7 +331,7 @@ public final actor MountedVolumeTransport: DriveTransport {
         return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { url in
                 let name = url.lastPathComponent
-                return name != ".DS_Store" && !name.hasPrefix("._") && !name.hasPrefix(".charkle-write-")
+                return name != ".DS_Store" && !name.hasPrefix("._") && !DriveFiles.isReplacementArtifact(name)
             }
             .compactMap { url in
                 guard let info = GDirectIntegration.statInfo(url, followLinks: false),

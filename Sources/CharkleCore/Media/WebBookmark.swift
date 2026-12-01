@@ -224,6 +224,9 @@ public nonisolated struct WebBookmark: Sendable {
     public var isVideoPage: Bool
     public var durationSeconds: Double?
 
+    public internal(set) var metadataFetchFailed = false
+    var verifiedTitle: String?
+
     private static let safariUserAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
@@ -338,6 +341,22 @@ public nonisolated struct WebBookmark: Sendable {
 
     /// Fetches webpage metadata and thumbnail image with optional headless `WKWebView` screenshot fallback.
     public static func fetch(_ url: URL?, allowWebViewSnapshot: Bool = false) async -> Self {
+        await fetch(url, allowWebViewSnapshot: allowWebViewSnapshot) { url in
+            await fetchResponse(
+                url,
+                referer: nil,
+                accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/*;q=0.8,*/*;q=0.5",
+                limit: 1_048_576,
+                imageLimit: 8_388_608
+            )
+        }
+    }
+
+    static func fetch(
+        _ url: URL?,
+        allowWebViewSnapshot: Bool = false,
+        fetchPage: (URL) async -> FetchOutcome
+    ) async -> Self {
         guard let url, isWebURL(url) else { return Self() }
         // Never issue network requests or headless WebKit navigation to loopback/private/LAN targets (SSRF guard).
         guard isSafeRemoteFetchURL(url) else {
@@ -366,27 +385,24 @@ public nonisolated struct WebBookmark: Sendable {
         var discoveredVideoURLs: [URL] = []
         var isVideoPage = false
         var durationSeconds: Double?
+        var fetchFailed = false
         var networkUnreachable = false
+        let isKnownVideo = VideoPlatformURLParser.isKnownVideoSiteURL(url)
 
-        switch await fetchResponse(
-            url,
-            referer: nil,
-            accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/*;q=0.8,*/*;q=0.5",
-            limit: 1_048_576,
-            imageLimit: 8_388_608
-        ) {
+        switch await fetchPage(url) {
         case .success(let responseData, let responseURL, let responseContentType):
             finalURL = responseURL
             let contentType = responseContentType?.lowercased() ?? ""
 
             // Direct image URL (e.g. pasted direct .png / .jpg / .webp link)
-            if contentType.hasPrefix("image/") {
+            if !isKnownVideo, contentType.hasPrefix("image/") {
                 if let source = CGImageSourceCreateWithData(responseData as CFData, nil),
                    let raster = MediaPipeline.raster(source)?.poster {
                     let filename = responseURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
                     let displayTitle = filename.isEmpty || filename == "/" ? (WebURLParser.cleanDomain(for: responseURL) ?? responseURL.absoluteString) : filename
-                    return Self(
-                        title: String(displayTitle.prefix(220)),
+                    let verifiedTitle = String(displayTitle.prefix(220))
+                    var bookmark = Self(
+                        title: verifiedTitle,
                         description: nil,
                         siteName: WebURLParser.cleanDomain(for: responseURL),
                         finalURL: responseURL,
@@ -395,11 +411,32 @@ public nonisolated struct WebBookmark: Sendable {
                         favicon: nil,
                         attachments: [SocialMediaAttachment(kind: .photo, url: responseURL.absoluteString, thumbnailURL: responseURL.absoluteString)]
                     )
+                    bookmark.verifiedTitle = verifiedTitle
+                    return bookmark
                 }
             }
 
             let html = decodeHTML(responseData, contentType: responseContentType)
-            let parsed = parseHTML(html, baseURL: responseURL)
+            var parsed = parseHTML(html, baseURL: responseURL, includeURLVideoClassification: false)
+            if case .bilibili(let bvid, let aid, _, _, _) = VideoPlatformURLParser.parse(url),
+               bvid != nil || aid != nil {
+                guard let data = VideoPlatformResolver.verifiedBilibiliHTMLData(html, parsed: parsed, bvid: bvid, aid: aid) else {
+                    fetchFailed = true
+                    finalURL = url
+                    break
+                }
+                let cover = (data["pic"] as? String).flatMap { resolveRelativeURL($0, baseURL: responseURL) }
+                parsed = WebPageParsedHTML(
+                    title: data["title"] as? String, description: data["desc"] as? String,
+                    authorName: (data["owner"] as? [String: Any])?["name"] as? String,
+                    imageURLs: cover.map { [$0] } ?? [], isVideoPage: true
+                )
+            } else if isKnownVideo,
+                      !VideoPlatformURLParser.isKnownVideoSiteURL(responseURL) || !parsed.isVideoPage {
+                fetchFailed = true
+                finalURL = url
+                break
+            }
             title = parsed.title
             description = parsed.description
             siteName = parsed.siteName
@@ -445,10 +482,10 @@ public nonisolated struct WebBookmark: Sendable {
             }
 
         case .httpError:
-            // Site reached but returned non-2xx (e.g. 403/503 to raw URLSession); still allow WebKit snapshot below.
-            break
+            fetchFailed = true
 
         case .unreachable:
+            fetchFailed = true
             networkUnreachable = true
         }
 
@@ -456,7 +493,7 @@ public nonisolated struct WebBookmark: Sendable {
         let needsHydratedSnapshot = poster == nil
             || (usablePageTitle(title, fallbackURL: nil) == nil)
             || ((description?.count ?? 0) < 16 && discoveredImageURLs.isEmpty)
-        if needsHydratedSnapshot, allowWebViewSnapshot, !networkUnreachable {
+        if needsHydratedSnapshot, allowWebViewSnapshot, !networkUnreachable, !isKnownVideo {
             if let snap = await WebPageSnapshotter.capture(url: finalURL) {
                 if poster == nil {
                     poster = snap.image
@@ -491,11 +528,14 @@ public nonisolated struct WebBookmark: Sendable {
                 if let resolvedURL = snap.finalURL, isWebURL(resolvedURL) {
                     finalURL = resolvedURL
                 }
+                if usablePageTitle(snap.title) != nil || !snap.videoURLs.isEmpty {
+                    fetchFailed = false
+                }
             }
         }
 
         // Tier 3 enrichment: fetch site favicon when falling back to editorial card
-        if poster == nil, !networkUnreachable {
+        if poster == nil, !fetchFailed {
             if iconCandidates.isEmpty, let rootFavicon = defaultFaviconURL(for: finalURL) {
                 iconCandidates = [rootFavicon]
             }
@@ -506,6 +546,16 @@ public nonisolated struct WebBookmark: Sendable {
                 }
             }
         }
+
+        // Retain video classification through blocked requests and redirects to interstitial pages.
+        let recognizedVideoURL: URL? = if VideoPlatformURLParser.isKnownVideoSiteURL(finalURL) {
+            finalURL
+        } else if VideoPlatformURLParser.isKnownVideoSiteURL(url) {
+            url
+        } else {
+            nil
+        }
+        isVideoPage = isVideoPage || recognizedVideoURL != nil
 
         // Build clean deduplicated extractable media attachments (videos first, then up to 8 hero/article images)
         var attachments: [SocialMediaAttachment] = []
@@ -518,7 +568,7 @@ public nonisolated struct WebBookmark: Sendable {
             }
         }
         if isVideoPage && discoveredVideoURLs.isEmpty {
-            let pageStr = finalURL.absoluteString
+            let pageStr = (recognizedVideoURL ?? finalURL).absoluteString
             if seenAttachmentURLs.insert(pageStr).inserted {
                 attachments.append(SocialMediaAttachment(kind: .video, url: pageStr, thumbnailURL: firstCoverStr))
             }
@@ -530,8 +580,9 @@ public nonisolated struct WebBookmark: Sendable {
             }
         }
 
-        return Self(
-            title: usablePageTitle(title, fallbackURL: url),
+        let verifiedTitle = usablePageTitle(title)
+        var bookmark = Self(
+            title: verifiedTitle ?? fallbackTitle(for: url),
             description: description,
             siteName: siteName ?? WebURLParser.cleanDomain(for: finalURL),
             authorName: authorName,
@@ -544,6 +595,9 @@ public nonisolated struct WebBookmark: Sendable {
             isVideoPage: isVideoPage,
             durationSeconds: durationSeconds
         )
+        bookmark.verifiedTitle = verifiedTitle
+        bookmark.metadataFetchFailed = fetchFailed
+        return bookmark
     }
 
     /// Returns a clean webpage title, rejecting generic bot/interstitial/error titles.
@@ -612,6 +666,12 @@ public nonisolated struct WebBookmark: Sendable {
     /// Parses titles, readable descriptions/summaries, authors, theme colors, oEmbed links,
     /// embedded video URLs, hero/social preview image URLs, and icons from HTML.
     public static func parseHTML(_ html: String, baseURL: URL) -> WebPageParsedHTML {
+        parseHTML(html, baseURL: baseURL, includeURLVideoClassification: true)
+    }
+
+    private static func parseHTML(
+        _ html: String, baseURL: URL, includeURLVideoClassification: Bool
+    ) -> WebPageParsedHTML {
         let metaMap = extractMetaTags(from: html)
         let jsonLD = extractJSONLDMetadata(from: html)
 
@@ -750,7 +810,7 @@ public nonisolated struct WebBookmark: Sendable {
         }
 
         let ogType = (metaMap["og:type"] ?? "").lowercased()
-        let isVideoPage = ogType.hasPrefix("video")
+        let hasVideoMetadata = ogType.hasPrefix("video")
             || jsonLD.isVideoObject
             || !videoURLs.isEmpty
             || metaMap["og:video"] != nil
@@ -768,14 +828,14 @@ public nonisolated struct WebBookmark: Sendable {
             iconURLs: iconURLs,
             oEmbedURL: oEmbedURL,
             canonicalURL: canonicalURL,
-            isVideoPage: isVideoPage,
+            isVideoPage: hasVideoMetadata || (includeURLVideoClassification && VideoPlatformURLParser.isKnownVideoSiteURL(baseURL)),
             durationSeconds: jsonLD.durationSeconds
         )
     }
 
     // MARK: - Networking
 
-    private enum FetchOutcome: Sendable {
+    enum FetchOutcome: Sendable {
         case success(data: Data, url: URL, contentType: String?)
         case httpError(statusCode: Int)
         case unreachable
@@ -1024,11 +1084,58 @@ public nonisolated struct WebBookmark: Sendable {
         return URL(string: decoded, encodingInvalidCharacters: true)
     }
 
-    private static func extractMetaTags(from html: String) -> [String: String] {
+    static func extractInitialStateJSON(from html: String) -> String? {
+        let markers = [
+            "window.__INITIAL_STATE__=",
+            "window.__INITIAL_STATE__ ="
+        ]
+        for marker in markers {
+            guard let range = html.range(of: marker) else { continue }
+            var cursor = range.upperBound
+            while cursor < html.endIndex && html[cursor].isWhitespace {
+                cursor = html.index(after: cursor)
+            }
+            guard cursor < html.endIndex, html[cursor] == "{" else { continue }
+
+            // Walk balanced JSON braces respecting strings & escapes.
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var scan = cursor
+            while scan < html.endIndex {
+                let c = html[scan]
+                if inString {
+                    if escaped {
+                        escaped = false
+                    } else if c == "\\" {
+                        escaped = true
+                    } else if c == "\"" {
+                        inString = false
+                    }
+                } else {
+                    if c == "\"" {
+                        inString = true
+                    } else if c == "{" {
+                        depth += 1
+                    } else if c == "}" {
+                        depth -= 1
+                        if depth == 0 {
+                            let endIdx = html.index(after: scan)
+                            return String(html[cursor..<endIdx])
+                        }
+                    }
+                }
+                scan = html.index(after: scan)
+            }
+        }
+        return nil
+    }
+
+    static func extractMetaTags(from html: String, keyAttributes: [String] = ["property", "name"]) -> [String: String] {
         var result: [String: String] = [:]
         for tag in matches(#"(?is)<meta\b[^>]*>"#, html) {
             let attrs = parseTagAttributes(tag[0])
-            guard let key = (attrs["property"] ?? attrs["name"])?.lowercased(),
+            guard let key = keyAttributes.lazy.compactMap({ attrs[$0] }).first?.lowercased(),
                   let content = attrs["content"],
                   !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 continue

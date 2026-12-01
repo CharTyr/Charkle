@@ -198,7 +198,7 @@ public nonisolated enum XiaohongshuPostResolver {
     // MARK: - Initial State Parser (Pure & Unit-Testable)
 
     public static func parseInitialState(html: String, ref: XiaohongshuNoteReference) -> ResolvedSocialPost? {
-        guard let jsonString = extractInitialStateJSON(from: html) else { return nil }
+        guard let jsonString = WebBookmark.extractInitialStateJSON(from: html) else { return nil }
         let sanitized = sanitizeJSUndefined(in: jsonString)
         guard let data = sanitized.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -456,53 +456,6 @@ public nonisolated enum XiaohongshuPostResolver {
     }
 
     // MARK: - JSON Structure Helpers
-
-    private static func extractInitialStateJSON(from html: String) -> String? {
-        let markers = [
-            "window.__INITIAL_STATE__=",
-            "window.__INITIAL_STATE__ ="
-        ]
-        for marker in markers {
-            guard let range = html.range(of: marker) else { continue }
-            var cursor = range.upperBound
-            while cursor < html.endIndex && html[cursor].isWhitespace {
-                cursor = html.index(after: cursor)
-            }
-            guard cursor < html.endIndex, html[cursor] == "{" else { continue }
-
-            // Walk balanced JSON braces respecting strings & escapes.
-            var depth = 0
-            var inString = false
-            var escaped = false
-            var scan = cursor
-            while scan < html.endIndex {
-                let c = html[scan]
-                if inString {
-                    if escaped {
-                        escaped = false
-                    } else if c == "\\" {
-                        escaped = true
-                    } else if c == "\"" {
-                        inString = false
-                    }
-                } else {
-                    if c == "\"" {
-                        inString = true
-                    } else if c == "{" {
-                        depth += 1
-                    } else if c == "}" {
-                        depth -= 1
-                        if depth == 0 {
-                            let endIdx = html.index(after: scan)
-                            return String(html[cursor..<endIdx])
-                        }
-                    }
-                }
-                scan = html.index(after: scan)
-            }
-        }
-        return nil
-    }
 
     private static func locateNoteDictionary(in root: [String: Any], expectedID: String?) -> [String: Any]? {
         // Shape 1: desktop web `root.note.noteDetailMap[noteId].note`

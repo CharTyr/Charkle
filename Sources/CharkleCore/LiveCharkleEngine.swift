@@ -19,6 +19,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     let oauth: GoogleOAuthClient
     let driveSession: URLSession
     let injectedTransport: (any DriveTransport)?
+    private let playbackLeases = PlaybackLeases()
     private var syncTask: Task<SyncReport, Error>?
     private var syncTaskIsBackground = false
     private var autoSyncTask: Task<Void, Never>?
@@ -68,7 +69,37 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         return try await database.fetchRecentAssets(limit: limit)
     }
 
-    public func fetchAsset(id: UUID) async throws -> AssetRecord? { try await database.asset(id: id) }
+    public func fetchAsset(id: UUID) async throws -> AssetRecord? {
+        guard let asset = try await database.asset(id: id) else { return nil }
+        return await backfillVideoMetadataIfNeeded(for: asset)
+    }
+
+    private func backfillVideoMetadataIfNeeded(for asset: AssetRecord) async -> AssetRecord? {
+        guard !asset.isTrashed, (asset.mediaKind == .video || asset.hasAttachedVideoFile),
+              asset.richMetadata?.videoMetadata?.isEmpty != false,
+              let url = media.cachedOriginal(for: asset),
+              let metadata = await VideoTechnicalMetadataExtractor.extract(from: url),
+              !Task.isCancelled else { return asset }
+
+        do {
+            let persisted = try await database.transaction { [media] store -> (AssetRecord?, Bool) in
+                guard var latest = try store.asset(id: asset.id) else { return (nil, false) }
+                guard !latest.isTrashed, latest.contentHash == asset.contentHash,
+                      latest.fileName == asset.fileName, media.cachedOriginal(for: latest) == url,
+                      latest.richMetadata?.videoMetadata?.isEmpty != false else { return (latest, false) }
+                var rich = latest.richMetadata ?? AssetRichMetadata()
+                rich.videoMetadata = metadata
+                latest.richMetadata = rich
+                return (try store.saveAssetLocally(latest, projectLocation: false), true)
+            }
+            if persisted.1 {
+                NotificationCenter.default.post(name: CharkleCoreNotifications.libraryDidEnrichInBackground, object: nil)
+            }
+            return persisted.0
+        } catch {
+            return asset
+        }
+    }
     public func fetchFolders() async throws -> [FolderRecord] { try await database.fetchFolders() }
     public func fetchTagCounts() async throws -> [TagCount] { try await database.fetchTagCounts() }
     public func inboxCount() async throws -> Int {
@@ -343,12 +374,14 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     }
 
     public func markAssetOpened(id: UUID) async {
-        try? await database.transaction { store in
-            guard var asset = try store.asset(id: id) else { return }
+        let opened = try? await database.transaction { store -> AssetRecord? in
+            guard var asset = try store.asset(id: id) else { return nil }
             asset.lastOpenedAt = Date()
             // Local activity timestamp only; avoids emitting unnecessary remote sync operations.
             try store.put(asset)
+            return asset
         }
+        if let opened { _ = await backfillVideoMetadataIfNeeded(for: opened) }
     }
 
     /// Replaces an asset's cover thumbnail (`grid520` + `preview1400`) using a user-selected video frame
@@ -438,6 +471,18 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     }
 
     public func refreshRichAsset(id: UUID) async throws -> AssetRecord {
+        try await refreshRichAsset(
+            id: id,
+            resolveSocial: { await SocialPostResolver.resolve($0) },
+            fetchWeb: { await WebBookmark.fetch($0, allowWebViewSnapshot: true) }
+        )
+    }
+
+    func refreshRichAsset(
+        id: UUID,
+        resolveSocial: (SocialPostReference) async -> ResolvedSocialPost?,
+        fetchWeb: (URL) async -> WebBookmark
+    ) async throws -> AssetRecord {
         guard var current = try await database.asset(id: id) else {
             throw DriveTransportError.fileNotFound(id.uuidString)
         }
@@ -480,7 +525,10 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         }
 
         if let socialRef = SocialPostURLParser.parse(url),
-           let resolved = await SocialPostResolver.resolve(socialRef) {
+           let resolved = await resolveSocial(socialRef) {
+            if resolved.isMinimalVideoFallback {
+                throw VideoPlatformDownloadError.metadataUnavailable("暂时无法刷新视频书签，请稍后重试。")
+            }
             let stagingDir = media.staging.appending(path: "social-refresh-\(UUID().uuidString)", directoryHint: .isDirectory)
             try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: stagingDir) }
@@ -516,11 +564,14 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 throw DriveTransportError.fileNotFound(id.uuidString)
             }
             var meta = resolved.metadata
-            meta.mediaFetchFailed = mediaFailed
-            var installedVideoInfo: (fileName: String, mimeType: String, bytes: Int64, sha256: String)?
+            let isPlatformVideo = meta.platform.isVideoPlatform
+            meta.mediaFetchFailed = meta.mediaFetchFailed || mediaFailed
+                || (isPlatformVideo && resolved.primaryThumbnailURL != nil && embeddedPoster == nil)
+            var installedVideoInfo: (fileName: String, mimeType: String, bytes: Int64, sha256: String, metadata: VideoTechnicalMetadata?)?
             if let file = downloadedFile {
                 let ext = file.pathExtension.lowercased()
                 if ["mp4", "mov", "m4v", "webm"].contains(ext) {
+                    let metadata = await VideoTechnicalMetadataExtractor.extract(from: file)
                     var installTarget = current
                     installTarget.fileName = file.lastPathComponent
                     if let installed = try? media.installOriginal(file, for: installTarget),
@@ -529,14 +580,17 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                             fileName: file.lastPathComponent,
                             mimeType: MediaPipeline.mimeType(fileName: file.lastPathComponent),
                             bytes: digests.bytes,
-                            sha256: digests.sha256
+                            sha256: digests.sha256,
+                            metadata: metadata
                         )
                     }
                 }
             }
-            let card = MediaArtwork.socialPostCard(meta, embeddedMedia: embeddedPoster, authorAvatar: authorAvatar)
+            let card = isPlatformVideo && embeddedPoster == nil
+                ? nil
+                : MediaArtwork.socialPostCard(meta, embeddedMedia: embeddedPoster, authorAvatar: authorAvatar)
             if let card {
-                try? media.writeCustomPoster(card, for: &current)
+                try media.writeCustomPoster(card, for: &current)
             }
             let refreshedWidth = current.pixelWidth
             let refreshedHeight = current.pixelHeight
@@ -549,9 +603,18 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                     throw DriveTransportError.fileNotFound(id.uuidString)
                 }
                 var rich = latest.richMetadata ?? AssetRichMetadata()
-                rich.socialPost = finalMeta
+                rich.socialPost = isPlatformVideo
+                    ? Self.mergeVideoBookmarkMetadata(finalMeta, over: rich.socialPost)
+                    : finalMeta
+                if let video = finalVideo, video.metadata != nil || latest.contentHash != video.sha256 {
+                    // A different original replaces the specs; an unreadable one clears them instead of
+                    // leaving the previous file's specs behind (which would also block lazy backfill).
+                    rich.videoMetadata = video.metadata
+                }
                 latest.richMetadata = rich
-                latest.title = resolved.shortTitle
+                if !isPlatformVideo || finalMeta.articleTitle?.isEmpty == false {
+                    latest.title = resolved.shortTitle
+                }
                 latest.mediaKind = .webBookmark
                 if !finalMeta.bodyText.isEmpty {
                     latest.ocrText = finalMeta.bodyText
@@ -573,24 +636,17 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         }
 
         if current.mediaKind == .webBookmark, WebBookmark.isWebURL(url) {
-            let bookmark = await WebBookmark.fetch(url, allowWebViewSnapshot: true)
+            let bookmark = await fetchWeb(url)
+            guard !bookmark.metadataFetchFailed else {
+                throw LibraryDatabaseError("暂时无法刷新网页书签，请稍后重试。")
+            }
             guard (try await database.asset(id: id)) != nil else {
                 throw DriveTransportError.fileNotFound(id.uuidString)
             }
             let domain = WebURLParser.cleanDomain(for: url) ?? url.host() ?? current.sourceDomain ?? "web.link"
-            let resolvedTitle = bookmark.title.flatMap { $0.isEmpty ? nil : $0 } ?? current.title
-            let resolvedDesc = bookmark.description.flatMap { $0.isEmpty ? nil : $0 } ?? current.notes
-            let poster = bookmark.poster ?? MediaArtwork.webPageCard(
-                title: resolvedTitle,
-                domain: domain,
-                siteName: bookmark.siteName,
-                description: resolvedDesc,
-                urlString: url.absoluteString,
-                themeColorHex: bookmark.themeColorHex,
-                favicon: bookmark.favicon
-            )
+            let poster = bookmark.poster
             if let poster {
-                try? media.writeCustomPoster(poster, for: &current)
+                try media.writeCustomPoster(poster, for: &current)
             }
             let refreshedWidth = current.pixelWidth
             let refreshedHeight = current.pixelHeight
@@ -601,7 +657,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                     throw DriveTransportError.fileNotFound(id.uuidString)
                 }
                 latest.sourceDomain = domain
-                if let fetchedTitle = bookmark.title, !fetchedTitle.isEmpty {
+                if let fetchedTitle = bookmark.verifiedTitle {
                     latest.title = fetchedTitle
                 }
                 if let desc = bookmark.description, !desc.isEmpty {
@@ -617,6 +673,34 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         }
 
         return current
+    }
+
+    private static func mergeVideoBookmarkMetadata(
+        _ fetched: SocialPostMetadata, over existing: SocialPostMetadata?
+    ) -> SocialPostMetadata {
+        guard let existing, existing.platform == fetched.platform else { return fetched }
+        var merged = fetched
+        if merged.authorName.isEmpty { merged.authorName = existing.authorName }
+        if merged.authorHandle.isEmpty { merged.authorHandle = existing.authorHandle }
+        if merged.bodyText.isEmpty { merged.bodyText = existing.bodyText }
+        merged.authorAvatarURL = merged.authorAvatarURL ?? existing.authorAvatarURL
+        merged.publishedAtText = merged.publishedAtText ?? existing.publishedAtText
+        merged.articleTitle = merged.articleTitle ?? existing.articleTitle
+        merged.replyCount = merged.replyCount ?? existing.replyCount
+        merged.repostCount = merged.repostCount ?? existing.repostCount
+        merged.likeCount = merged.likeCount ?? existing.likeCount
+        merged.viewCount = merged.viewCount ?? existing.viewCount
+        merged.videoDurationSeconds = merged.videoDurationSeconds ?? existing.videoDurationSeconds
+        merged.videoSummary = merged.videoSummary ?? existing.videoSummary
+        merged.videoID = merged.videoID ?? existing.videoID
+        merged.videoCID = merged.videoCID ?? existing.videoCID
+        if merged.videoOutline.isEmpty { merged.videoOutline = existing.videoOutline }
+        if merged.mediaURLs.isEmpty { merged.mediaURLs = existing.mediaURLs }
+        if merged.mediaThumbnailURLs.isEmpty { merged.mediaThumbnailURLs = existing.mediaThumbnailURLs }
+        if !existing.attachments.isEmpty, !merged.attachments.contains(where: { $0.thumbnailURL != nil }) {
+            merged.attachments = existing.attachments
+        }
+        return merged
     }
 
     /// Automatically migrates previously imported Xiaohongshu social-bookmark assets whose covers
@@ -2016,7 +2100,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         }
 
         var meta = resolved.metadata
-        meta.mediaFetchFailed = mediaFailed
+        meta.mediaFetchFailed = meta.mediaFetchFailed || mediaFailed
 
         // Always store a social post as ONE cohesive structured social-post asset (`.webBookmark`) combining
         // author + full text + media attachments — NEVER flatten it into an `.image` asset.
@@ -2069,7 +2153,9 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         prepared.asset.ocrText = combinedNotes.isEmpty ? prepared.asset.ocrText : combinedNotes
         prepared.asset.sourceURL = meta.originalURL
         prepared.asset.sourceDomain = ref.canonicalURL.host() ?? defaultSocialDomain(for: meta.platform)
-        prepared.asset.richMetadata = AssetRichMetadata(socialPost: meta)
+        var rich = prepared.asset.richMetadata ?? AssetRichMetadata()
+        rich.socialPost = meta
+        prepared.asset.richMetadata = rich
 
         var mergedTags = Set(prepared.asset.tags)
         mergedTags.insert(meta.platform.displayName)
@@ -2223,7 +2309,9 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         prepared.asset.ocrText = meta.bodyText.isEmpty ? prepared.asset.ocrText : meta.bodyText
         prepared.asset.sourceURL = meta.originalURL
         prepared.asset.sourceDomain = URL(string: meta.originalURL)?.host() ?? defaultSocialDomain(for: meta.platform)
-        prepared.asset.richMetadata = AssetRichMetadata(socialPost: meta)
+        var rich = prepared.asset.richMetadata ?? AssetRichMetadata()
+        rich.socialPost = meta
+        prepared.asset.richMetadata = rich
 
         var mergedTags = Set(prepared.asset.tags)
         mergedTags.insert(meta.platform.displayName)
@@ -3157,7 +3245,12 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             }
             try store.touchOriginal(assetID)
             return path
-        }) { return url }
+        }) {
+            // Never hold the caller on the AVFoundation spec probe: the returned path must be handed out
+            // immediately (a concurrent release may replace it). Inspector selection / `markAssetOpened`
+            // own the lazy `videoMetadata` backfill.
+            return url
+        }
         let config = await syncConfig()
         let orderedBackends = config.enabledBackends.sorted { ($0.isPrimary ? 0 : 1) < ($1.isPrimary ? 0 : 1) }
         var lastError: Error?
@@ -3181,6 +3274,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                     using: backendTransport,
                     remoteFileIDOverride: remoteOverride
                 )
+                _ = try? await fetchAsset(id: assetID)
                 await evictBestEffort(keeping: [assetID], context: "resolveOriginalURL")
                 return result
             } catch {
@@ -3189,6 +3283,14 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         }
         if let lastError { throw lastError }
         throw DriveTransportError.fileNotFound(assetID.uuidString)
+    }
+
+    public func beginPlaybackLease(for assetID: UUID) async -> UUID {
+        playbackLeases.begin(for: assetID)
+    }
+
+    public func endPlaybackLease(_ token: UUID) async {
+        playbackLeases.end(token)
     }
 
     public func cacheStats() async -> CacheStats {
@@ -3235,7 +3337,13 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
 
     private func evict(keeping: Set<UUID>) async throws -> CacheStats {
         let allowed = await canEvictCloudOriginals()
-        return try await media.cache(in: database, evict: true, keeping: keeping, canEvictCloudOriginals: allowed)
+        return try await media.cache(
+            in: database,
+            evict: true,
+            keeping: keeping.union(playbackLeases.assetIDs),
+            canEvictCloudOriginals: allowed,
+            playbackLeases: playbackLeases
+        )
     }
 
     private func evictBestEffort(keeping: Set<UUID>, context: String) async {
@@ -3393,7 +3501,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         let staging = media.staging.appending(path: "bookmark-video-\(UUID().uuidString).\(safeExt)")
         defer { try? FileManager.default.removeItem(at: staging) }
         let digest = try await Self.prepareBookmarkVideo(from: fileURL, to: staging)
-        let probedMeta = await Self.probeVideoFileMetadata(at: staging)
+        let probedMeta = await VideoTechnicalMetadataExtractor.extract(from: staging)
 
         // Preserve original cover if already present; generate fallback cover only if absent.
         let hadExistingCover = media.thumbnailURL(for: assetID, tier: .grid520) != nil
@@ -3428,19 +3536,19 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             guard var latest = try store.asset(id: assetID) else {
                 throw DriveTransportError.fileNotFound(assetID.uuidString)
             }
+            let replacesOriginal = latest.contentHash != digest.sha256
             latest.fileName = newFileName
             latest.mimeType = mime
             latest.contentHash = digest.sha256
             latest.fileSizeBytes = digest.bytes
             latest.isLocalOriginalCached = true
             latest.pinnedOffline = (storagePolicy == .pinOffline)
-            if let dur = probedMeta.durationSeconds, dur > 0 {
-                latest.durationSeconds = dur
-            }
-            if let w = probedMeta.width, let h = probedMeta.height, w > 0, h > 0,
-               (latest.pixelWidth <= 0 || latest.pixelHeight <= 0) {
-                latest.pixelWidth = w
-                latest.pixelHeight = h
+            if probedMeta != nil || (replacesOriginal && latest.richMetadata?.videoMetadata != nil) {
+                // Specs always describe the bound file: a failed probe on a new file clears the old specs.
+                var rich = latest.richMetadata ?? AssetRichMetadata()
+                rich.videoMetadata = probedMeta
+                latest.richMetadata = rich
+                latest.durationSeconds = probedMeta?.durationSeconds ?? latest.durationSeconds
             }
             if let colors = finalCoverColors, !colors.isEmpty, latest.dominantColors.isEmpty {
                 latest.dominantColors = colors
@@ -3515,23 +3623,36 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         var freedBytes: Int64 = 0
         var skippedPinned = 0
         var skippedUnsupported = 0
+        var skippedPlaying = 0
+
+        enum ReleaseOutcome: Sendable {
+            case released(Int64)
+            case pinned
+            case unsupported
+            case playing
+        }
 
         for id in uniqueIDs {
-            let outcome = try await database.transaction { [media] store -> (bytes: Int64?, pinned: Bool) in
+            let outcome = try await database.transaction { [media, playbackLeases] store -> ReleaseOutcome in
                 guard let asset = try store.asset(id: id),
-                      asset.mediaKind == .webBookmark, asset.hasAttachedVideoFile else { return (nil, false) }
-                if !forcePinned, try store.isProtectedAsset(id) { return (nil, true) }
-                let bytes = try media.revertBookmarkVideoOriginalToStub(for: asset) { _ = try store.saveAssetLocally($0) }
-                return (bytes, false)
+                      asset.mediaKind == .webBookmark, asset.hasAttachedVideoFile else { return .unsupported }
+                return try playbackLeases.withUnleasedAsset(id) {
+                    if !forcePinned, try store.isProtectedAsset(id) { return .pinned }
+                    let bytes = try media.revertBookmarkVideoOriginalToStub(for: asset) { _ = try store.saveAssetLocally($0) }
+                    return .released(bytes)
+                } ?? .playing
             }
-            if let bytes = outcome.bytes {
+            switch outcome {
+            case .released(let bytes):
                 releasedIDs.append(id)
                 freedBytes += bytes
                 invalidateDedupFingerprint(for: id)
-            } else if outcome.pinned {
+            case .pinned:
                 skippedPinned += 1
-            } else {
+            case .unsupported:
                 skippedUnsupported += 1
+            case .playing:
+                skippedPlaying += 1
             }
         }
 
@@ -3541,7 +3662,8 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             freedBytes: freedBytes,
             skippedPinnedCount: skippedPinned,
             skippedUnsupportedCount: skippedUnsupported,
-            cacheStats: stats
+            cacheStats: stats,
+            skippedPlayingCount: skippedPlaying
         )
     }
 
@@ -3657,28 +3779,6 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         let hash = try MediaPipeline.digests(staging)
         try Task.checkCancellation()
         return hash
-    }
-
-    @concurrent
-    private static func probeVideoFileMetadata(at url: URL) async -> (durationSeconds: Double?, width: Int?, height: Int?) {
-        let avAsset = AVURLAsset(url: url)
-        var dur: Double? = nil
-        if let cmDur = try? await avAsset.load(.duration) {
-            let secs = CMTimeGetSeconds(cmDur)
-            if secs.isFinite && secs > 0 { dur = secs }
-        }
-        var width: Int? = nil
-        var height: Int? = nil
-        if let tracks = try? await avAsset.loadTracks(withMediaType: .video), let track = tracks.first {
-            if let natural = try? await track.load(.naturalSize),
-               let transform = try? await track.load(.preferredTransform) {
-                let rect = CGRect(origin: .zero, size: natural).applying(transform)
-                let w = Int(abs(rect.width).rounded())
-                let h = Int(abs(rect.height).rounded())
-                if w > 0, h > 0 { width = w; height = h }
-            }
-        }
-        return (dur, width, height)
     }
 
     @concurrent

@@ -67,16 +67,20 @@ import {
 import {
   classifyQuickLookAssetFormat,
   formatVideoDurationText,
+  getVideoClipAnnotations,
   documentFormatLabel,
   hasAssetPixelDimensions,
   hasExplicitQuickLookModePreference,
   hasPlayableBoundVideo,
+  inferVideoContainerFromNameOrUrl,
   isStreamableVideoUrl,
   mediaKindLabel,
+  mergeVideoTechnicalMetadata,
   resolveQuickLookPreviewMode,
   type AssetRecord,
   type QuickLookPreviewMode,
   type SocialMediaAttachment,
+  type VideoTechnicalMetadata,
 } from '../../types/domain';
 import { PaneResizeDivider } from '../chrome/PaneResizeDivider';
 import {
@@ -85,6 +89,8 @@ import {
 } from '../chrome/WindowCaptionControls';
 import { InspectorView } from '../inspector/InspectorView';
 import { AudioStudioViewer } from './AudioStudioViewer';
+import { CharkleVideoPlayer } from './CharkleVideoPlayer';
+import { formatShortQualityLabel } from './dashMpdBuilder';
 import { DocumentVersionStudio } from './DocumentVersionStudio';
 import { GitHubRepoViewer } from './GitHubRepoViewer';
 import { ImageStageViewer } from './ImageStageViewer';
@@ -95,7 +101,6 @@ import {
   captureVideoElementFrameJpeg,
   type CapturedVideoFrame,
 } from './QuickLookStreamingVideoView';
-import { useResilientVideoError } from './videoPlaybackRecovery';
 import { SocialPostViewer } from './SocialPostViewer';
 import { VideoClipAnnotationPanel } from './VideoClipAnnotationPanel';
 import { VideoDownloadModal } from '../video/VideoDownloadModal';
@@ -144,7 +149,8 @@ function isMediaOrSliderControl(target: EventTarget | null): boolean {
 function isMediaPlaybackElement(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null;
   if (!el) return false;
-  return el.tagName === 'VIDEO' || el.tagName === 'AUDIO';
+  if (el.tagName === 'VIDEO' || el.tagName === 'AUDIO') return true;
+  return Boolean(el.closest?.('[data-charkle-video-player="true"]'));
 }
 
 function isMotionReducedNow(): boolean {
@@ -252,7 +258,6 @@ const QuickLookVideoStage: React.FC<{
   videoElRef?: React.MutableRefObject<HTMLVideoElement | null>;
 }> = ({ asset, src, poster, previewMode = 'fillLeft', videoElRef }) => {
   const autoPlayVideo = useCoordinatorStore((s) => s.quickLookPreviewPrefs.autoPlayVideo);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
   const videoElRefHolder = useRef(videoElRef);
   videoElRefHolder.current = videoElRef;
   const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
@@ -262,58 +267,55 @@ const QuickLookVideoStage: React.FC<{
   const effectiveSrc =
     reloadNonce > 0 ? withQuickLookThumbCacheBust(src, `retry-${reloadNonce}`) : src;
 
-  const { handleError: handleVideoError, handlePlaying: handleVideoPlaying } =
-    useResilientVideoError({
-      src: effectiveSrc,
-      videoRef,
-      onFatalError: () => setFailed(true),
-    });
-
-  const teardownVideoElement = useCallback((el: HTMLVideoElement | null) => {
-    if (!el) return;
-    try {
-      el.pause();
-    } catch {
-      // Ignore in jsdom
+  const handleVideoElementChange = useCallback((node: HTMLVideoElement | null) => {
+    if (videoElRefHolder.current) {
+      videoElRefHolder.current.current = node;
     }
-    el.removeAttribute('src');
-    try {
-      el.load();
-    } catch {
-      // Ignore in jsdom
-    }
+    setVideoEl(node);
   }, []);
 
-  const handleVideoRef = useCallback(
-    (node: HTMLVideoElement | null) => {
-      const prev = videoRef.current;
-      if (prev && prev !== node) {
-        teardownVideoElement(prev);
-      }
-      videoRef.current = node;
-      if (videoElRefHolder.current) {
-        videoElRefHolder.current.current = node;
-      }
-      setVideoEl(node);
+  const handlePlaybackMetadataChange = useCallback(
+    (snapshot: { metadata: VideoTechnicalMetadata; streamUrl?: string | null; isPlaying: boolean }) => {
+      const merged = mergeVideoTechnicalMetadata(
+        snapshot.metadata,
+        asset.richMetadata?.videoMetadata,
+        {
+          containerFormat: inferVideoContainerFromNameOrUrl(asset.fileName, asset.mimeType),
+          mimeType: asset.mimeType,
+          fileSizeBytes: asset.fileSizeBytes > 0 ? asset.fileSizeBytes : null,
+          durationSeconds: asset.durationSeconds,
+        },
+      );
+      useCoordinatorStore.getState().setActiveVideoPlayback({
+        assetId: asset.id,
+        playbackMode: 'localFile',
+        streamUrl: null,
+        isPlaying: snapshot.isPlaying,
+        metadata: merged,
+      });
     },
-    [teardownVideoElement],
+    [asset.id, asset.richMetadata?.videoMetadata, asset.fileName, asset.mimeType, asset.fileSizeBytes, asset.durationSeconds],
   );
+
+  useEffect(() => {
+    return () => {
+      useCoordinatorStore.getState().clearActiveVideoPlayback(asset.id);
+    };
+  }, [asset.id]);
 
   useEffect(() => {
     setFailed(false);
     setReloadNonce(0);
   }, [asset.id, src]);
 
-  useEffect(() => {
-    return () => {
-      const el = videoRef.current;
-      teardownVideoElement(el);
-      videoRef.current = null;
-      if (videoElRefHolder.current && videoElRefHolder.current.current === el) {
-        videoElRefHolder.current.current = null;
-      }
-    };
-  }, [teardownVideoElement]);
+  const localQualityLabel = useMemo(() => {
+    if (asset.pixelWidth > 0 && asset.pixelHeight > 0) {
+      return `${formatShortQualityLabel(Math.min(asset.pixelWidth, asset.pixelHeight))} · 本地`;
+    }
+    return '本地原片';
+  }, [asset.pixelWidth, asset.pixelHeight]);
+
+  const clipAnnotations = useMemo(() => getVideoClipAnnotations(asset), [asset]);
 
   if (failed) {
     return (
@@ -362,22 +364,26 @@ const QuickLookVideoStage: React.FC<{
         previewMode === 'cinema' ? 'max-w-none' : 'max-w-[1440px]',
       ].join(' ')}
     >
-      <video
-        key={effectiveSrc}
-        ref={handleVideoRef}
-        data-testid="quicklook-local-video"
+      <CharkleVideoPlayer
+        mediaKey={asset.id}
         src={effectiveSrc}
         poster={poster}
-        crossOrigin="anonymous"
-        controls
-        preload="metadata"
+        videoTestId="quicklook-local-video"
+        stageTestId="quicklook-local-video-player-stage"
         autoPlay={autoPlayVideo}
-        playsInline
-        onPlaying={handleVideoPlaying}
-        onCanPlay={handleVideoPlaying}
-        onError={handleVideoError}
-        className={[
-          'w-full rounded-[var(--win-radius-card)] shadow-[0_24px_60px_rgba(0,0,0,0.48)] bg-black object-contain',
+        enableResilientRetry
+        localQualityLabel={localQualityLabel}
+        clipAnnotations={clipAnnotations}
+        fallbackDurationSeconds={asset.durationSeconds}
+        onFatalError={() => setFailed(true)}
+        onVideoElementChange={handleVideoElementChange}
+        onPlaybackMetadataChange={handlePlaybackMetadataChange}
+        stageClassName={[
+          'w-full rounded-[var(--win-radius-card)] shadow-[0_24px_60px_rgba(0,0,0,0.48)] border border-white/10',
+          previewMode === 'cinema' ? 'max-h-[calc(100vh-156px)]' : 'max-h-[calc(100vh-220px)]',
+        ].join(' ')}
+        videoClassName={[
+          'w-full h-full bg-black object-contain',
           previewMode === 'cinema' ? 'max-h-[calc(100vh-156px)]' : 'max-h-[calc(100vh-220px)]',
         ].join(' ')}
       />
@@ -422,6 +428,7 @@ export const QuickLookOverlay: React.FC = () => {
     (s) => s.clearQuickLookVersionDiffRequest,
   );
   const openMoodboardGenerator = useCoordinatorStore((s) => s.openMoodboardGenerator);
+  const activeVideoPlayback = useCoordinatorStore((s) => s.activeVideoPlayback);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
 
   const [windowWidth, setWindowWidth] = useState<number>(() =>
@@ -466,6 +473,7 @@ export const QuickLookOverlay: React.FC = () => {
   const [isCapturingCoverFrame, setIsCapturingCoverFrame] = useState(false);
   const [webLocalVideoFailed, setWebLocalVideoFailed] = useState(false);
   const [webBoundVideoEl, setWebBoundVideoEl] = useState<HTMLVideoElement | null>(null);
+  const [webStreamingVideoEl, setWebStreamingVideoEl] = useState<HTMLVideoElement | null>(null);
   const [webPlayerRemountNonce, setWebPlayerRemountNonce] = useState(0);
   const [downloadingWebVideo, setDownloadingWebVideo] = useState(false);
   const [releasingWebLocalVideo, setReleasingWebLocalVideo] = useState(false);
@@ -1259,6 +1267,7 @@ export const QuickLookOverlay: React.FC = () => {
 
         {hasBoundLocalVideo && !webLocalVideoFailed ? (
           <QuickLookBoundLocalVideoView
+            assetId={active.id}
             src={withQuickLookThumbCacheBust(
               transport.originalUrl(active.id),
               `${active.contentHash || active.fileName || active.id}-${videoRevisions[active.id] ?? 0}-${webPlayerRemountNonce}`,
@@ -1266,6 +1275,23 @@ export const QuickLookOverlay: React.FC = () => {
             poster={previewUrl}
             testId="web-bound-local-video"
             previewMode={previewMode}
+            clipAnnotations={getVideoClipAnnotations(active)}
+            localQualityLabel={
+              active.pixelWidth > 0 && active.pixelHeight > 0
+                ? `${formatShortQualityLabel(Math.min(active.pixelWidth, active.pixelHeight))} · 本地`
+                : '本地缓存'
+            }
+            fallbackDurationSeconds={web?.durationSeconds ?? active.durationSeconds}
+            onRequestRedownloadQuality={
+              primaryWebVideoAttachment
+                ? () =>
+                    setWebVideoDownloadTarget({
+                      asset: active,
+                      attachment: primaryWebVideoAttachment,
+                      index: firstVideoAttIdx >= 0 ? firstVideoAttIdx : 0,
+                    })
+                : undefined
+            }
             onError={() => setWebLocalVideoFailed(true)}
             onSetCoverFrame={async (frame: CapturedVideoFrame) => {
               await updateAssetCoverImage(active.id, frame.imageBase64, frame.timestampSeconds);
@@ -1279,13 +1305,16 @@ export const QuickLookOverlay: React.FC = () => {
             coverSrc={previewUrl}
             coverAlt={active.title}
             durationText={durationText}
+            fallbackDurationSeconds={web?.durationSeconds ?? active.durationSeconds}
             watchUrl={active.sourceURL ?? null}
             openActionLabel="在默认浏览器中打开"
             previewMode={previewMode}
+            clipAnnotations={getVideoClipAnnotations(active)}
             onOpenExternal={openWebExternal}
             onSetCoverFrame={async (frame: CapturedVideoFrame) => {
               await updateAssetCoverImage(active.id, frame.imageBase64, frame.timestampSeconds);
             }}
+            onVideoElementChange={setWebStreamingVideoEl}
           />
         ) : (
           <div className="w-full max-h-[340px] rounded-[var(--win-radius-card)] overflow-hidden border border-[var(--win-stroke-card)] bg-[var(--bg-subtle)]/40 flex items-center justify-center">
@@ -1301,7 +1330,9 @@ export const QuickLookOverlay: React.FC = () => {
         {(hasBoundLocalVideo || Boolean(active.richMetadata?.videoClipAnnotations?.length)) && (
           <VideoClipAnnotationPanel
             asset={active}
-            videoElement={hasBoundLocalVideo && !webLocalVideoFailed ? webBoundVideoEl : null}
+            videoElement={
+              hasBoundLocalVideo && !webLocalVideoFailed ? webBoundVideoEl : webStreamingVideoEl
+            }
             canCaptureClips={hasBoundLocalVideo && !webLocalVideoFailed}
             fallbackDurationSeconds={web?.durationSeconds ?? active.durationSeconds}
           />
@@ -1691,13 +1722,36 @@ export const QuickLookOverlay: React.FC = () => {
                 )}
                 <span
                   data-tauri-drag-region
-                  className="text-[11.5px] charkle-mono text-[var(--text-tertiary)] charkle-tabular shrink-0 max-w-[280px] truncate"
+                  className="text-[11.5px] charkle-mono text-[var(--text-tertiary)] charkle-tabular shrink-0 max-w-[320px] truncate"
                 >
-                  {hasAssetPixelDimensions(asset)
-                    ? `${asset.pixelWidth} × ${asset.pixelHeight} · `
-                    : ''}
-                  {assetKindLabel}
-                  {canStep ? ` · ${activeIndex + 1} / ${assets.length}` : ''}
+                  {(() => {
+                    const matchedPlayback =
+                      activeVideoPlayback?.assetId === asset.id ? activeVideoPlayback : null;
+                    const liveW = matchedPlayback?.metadata.width;
+                    const liveH = matchedPlayback?.metadata.height;
+                    const storedW = asset.richMetadata?.videoMetadata?.width;
+                    const storedH = asset.richMetadata?.videoMetadata?.height;
+                    const dimText =
+                      liveW && liveH && liveW > 0 && liveH > 0
+                        ? `${liveW} × ${liveH}`
+                        : storedW && storedH && storedW > 0 && storedH > 0
+                          ? `${storedW} × ${storedH}`
+                          : hasAssetPixelDimensions(asset)
+                            ? `${asset.pixelWidth} × ${asset.pixelHeight}`
+                            : null;
+                    const formatTag =
+                      matchedPlayback?.metadata.containerFormat ??
+                      asset.richMetadata?.videoMetadata?.containerFormat ??
+                      null;
+                    return [
+                      dimText,
+                      formatTag,
+                      assetKindLabel,
+                      canStep ? `${activeIndex + 1} / ${assets.length}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ');
+                  })()}
                 </span>
                 <div data-tauri-drag-region className="flex-1 min-w-[24px] h-full" />
               </div>
@@ -1774,7 +1828,7 @@ export const QuickLookOverlay: React.FC = () => {
                   e.target instanceof Element &&
                   Boolean(
                     e.target.closest(
-                      'video, audio, iframe, button, input, textarea, select, [role="slider"], [data-testid="quicklook-local-video-stage"], [data-testid="quicklook-bound-local-video-stage"], [data-testid="video-bookmark-stage"], [data-testid="social-post-viewer"]',
+                      'video, audio, iframe, button, input, textarea, select, [role="slider"], [data-charkle-video-player="true"], [data-testid="quicklook-local-video-stage"], [data-testid="quicklook-bound-local-video-stage"], [data-testid="video-bookmark-stage"], [data-testid="social-post-viewer"]',
                     ),
                   );
                 pointerDownInMediaRef.current = insideMedia;
@@ -1795,7 +1849,7 @@ export const QuickLookOverlay: React.FC = () => {
                   e.target instanceof Element &&
                   Boolean(
                     e.target.closest(
-                      'video, audio, iframe, button, input, textarea, select, [role="slider"], [data-testid="quicklook-local-video-stage"], [data-testid="quicklook-bound-local-video-stage"], [data-testid="video-bookmark-stage"], [data-testid="social-post-viewer"]',
+                      'video, audio, iframe, button, input, textarea, select, [role="slider"], [data-charkle-video-player="true"], [data-testid="quicklook-local-video-stage"], [data-testid="quicklook-bound-local-video-stage"], [data-testid="video-bookmark-stage"], [data-testid="social-post-viewer"]',
                     ),
                   );
                 pointerDownInMediaRef.current = insideMedia;

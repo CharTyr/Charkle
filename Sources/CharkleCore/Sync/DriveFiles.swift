@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import os
 import UniformTypeIdentifiers
 
 nonisolated enum DriveFiles {
@@ -161,22 +162,105 @@ nonisolated enum DriveFiles {
         }
     }
 
-    static func writeFile(_ source: URL, to destination: URL) throws {
+    static func isReplacementArtifact(_ name: String) -> Bool {
+        // iCloud may expose a hidden file as an evicted placeholder with another leading dot.
+        guard name.hasPrefix(".") else { return false }
+        let name = name.drop(while: { $0 == "." })
+        return ["charkle-write-", "charkle-backup-", "charkle-icloud-"].contains { name.hasPrefix($0) }
+    }
+
+    static func writeFile(_ source: URL, to destination: URL, beforeInstall: () throws -> Void = {}) throws {
         let fm = FileManager.default
-        try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let temporary = destination.deletingLastPathComponent().appending(path: ".charkle-write-" + UUID().uuidString)
+        let directory = destination.deletingLastPathComponent()
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let temporary = directory.appending(path: ".charkle-write-" + UUID().uuidString)
         try writeStream(from: source, to: temporary, removeOnFailure: true)
-        defer { try? fm.removeItem(at: temporary) }
-        if fm.fileExists(atPath: destination.path) {
-            do {
-                _ = try fm.replaceItemAt(destination, withItemAt: temporary, options: .usingNewMetadataOnly)
-            } catch {
-                // rclone NFS mounts may not support atomic RENAME_SWAP; fall back to unlink + rename
-                try? fm.removeItem(at: destination)
-                try fm.moveItem(at: temporary, to: destination)
+        do {
+            try beforeInstall()
+        } catch {
+            try? fm.removeItem(at: temporary)
+            throw error
+        }
+        try installStagedFile(temporary, at: destination, removeStaging: true)
+    }
+
+    static func installStagedFile(
+        _ staged: URL,
+        at destination: URL,
+        removeStaging: Bool = false,
+        replace: (URL, URL, String) throws -> Void = replaceFile,
+        move: (URL, URL) throws -> Void = renameFile
+    ) throws {
+        let fm = FileManager.default
+        let backupName = ".charkle-backup-" + UUID().uuidString
+        let backup = destination.deletingLastPathComponent().appending(path: backupName)
+        var canRemoveStaging = removeStaging
+        defer { if canRemoveStaging { try? fm.removeItem(at: staged) } }
+
+        guard fm.fileExists(atPath: destination.path) else {
+            try move(staged, destination)
+            return
+        }
+        do {
+            try replace(destination, staged, backupName)
+        } catch let replacementError {
+            let reportedOriginal = (replacementError as NSError).userInfo["NSFileOriginalItemLocationKey"] as? URL
+            let original = reportedOriginal ?? (fm.fileExists(atPath: backup.path) ? backup : destination)
+            if original.standardizedFileURL != destination.standardizedFileURL {
+                do {
+                    try move(original, destination)
+                } catch {
+                    if original.standardizedFileURL == staged.standardizedFileURL {
+                        canRemoveStaging = false
+                    }
+                    Self.logger.error("File replacement recovery failed: \(String(describing: error), privacy: .private)")
+                    throw CocoaError(.fileWriteUnknown, userInfo: [
+                        NSLocalizedDescriptionKey: "文件替换失败，旧文件未能恢复到原位置。",
+                        NSUnderlyingErrorKey: error,
+                        "NSFileOriginalItemLocationKey": original
+                    ])
+                }
+            } else if !fm.fileExists(atPath: destination.path) {
+                // Foundation could have taken ownership of the staging file before reporting the failure.
+                canRemoveStaging = false
+                throw replacementError
             }
+            guard fm.fileExists(atPath: staged.path) else { throw replacementError }
+            try move(staged, destination)
+        }
+        try? fm.removeItem(at: backup)
+    }
+
+    private static let logger = Logger(subsystem: "com.charkle.core", category: "FileReplacement")
+
+    private static func replaceFile(_ destination: URL, _ staged: URL, backupName: String) throws {
+        do {
+            try renameFile(staged, destination)
+        } catch let error as POSIXError where [.ENOTSUP, .ENOSYS, .EINVAL].contains(error.code) {
+            _ = try FileManager.default.replaceItemAt(
+                destination, withItemAt: staged, backupItemName: backupName,
+                options: [.usingNewMetadataOnly, .withoutDeletingBackupItem]
+            )
+        }
+    }
+
+    static func renameFile(_ source: URL, _ destination: URL) throws {
+        try source.withUnsafeFileSystemRepresentation { from in
+            try destination.withUnsafeFileSystemRepresentation { to in
+                guard let from, let to else { throw POSIXError(.EINVAL) }
+                guard Darwin.rename(from, to) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+        }
+    }
+
+    static func installDownloadedFile(_ source: URL, at destination: URL) throws {
+        if FileManager.default.fileExists(atPath: destination.path) {
+            // A URLSession temporary file can live on a different volume.
+            try writeFile(source, to: destination)
         } else {
-            try fm.moveItem(at: temporary, to: destination)
+            try FileManager.default.moveItem(at: source, to: destination)
         }
     }
 }

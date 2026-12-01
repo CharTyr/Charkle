@@ -56,6 +56,14 @@ data class AiGenerationDto(
 }
 
 @Serializable
+data class SocialMediaAttachmentDto(
+    val id: String = "",
+    val kind: String = "photo",
+    val url: String = "",
+    @SerialName("thumbnailURL") val thumbnailUrl: String? = null
+)
+
+@Serializable
 data class SocialPostDto(
     val platform: String = "x",
     val authorName: String? = null,
@@ -66,11 +74,61 @@ data class SocialPostDto(
     val quotedAuthor: String? = null,
     val quotedText: String? = null,
     val articleTitle: String? = null,
+    @SerialName("mediaURLs") val mediaUrls: List<String> = emptyList(),
+    @SerialName("mediaThumbnailURLs") val mediaThumbnailUrls: List<String> = emptyList(),
+    val attachments: List<SocialMediaAttachmentDto> = emptyList(),
+    val hasVideo: Boolean = false,
+    @SerialName("videoURL") val videoUrl: String? = null,
+    val replyCount: Long? = null,
+    val repostCount: Long? = null,
     val likeCount: Long? = null,
+    val viewCount: Long? = null,
     @SerialName("originalURL") val originalUrl: String? = null,
+    val mediaFetchFailed: Boolean = false,
     val videoDurationSeconds: Double? = null,
-    val videoSummary: String? = null
-)
+    val videoSummary: String? = null,
+    val videoOutline: List<String> = emptyList(),
+    @SerialName("videoID") val videoId: String? = null,
+    @SerialName("videoCID") val videoCid: Long? = null
+) {
+    fun effectiveAttachments(): List<SocialMediaAttachmentDto> {
+        if (attachments.isNotEmpty()) return attachments
+        val items = mutableListOf<SocialMediaAttachmentDto>()
+        val seen = mutableSetOf<String>()
+        videoUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { v ->
+            seen.add(v)
+            items.add(
+                SocialMediaAttachmentDto(
+                    id = "video-0",
+                    kind = "video",
+                    url = v,
+                    thumbnailUrl = mediaThumbnailUrls.firstOrNull()
+                )
+            )
+        }
+        mediaUrls.forEachIndexed { idx, raw ->
+            val clean = raw.trim()
+            if (clean.isEmpty() || !seen.add(clean)) return@forEachIndexed
+            val lower = clean.lowercase()
+            val isVid = lower.contains(".mp4") ||
+                lower.contains(".m3u8") ||
+                lower.contains("/ext_tw_video/") ||
+                lower.contains("/amplify_video/") ||
+                lower.contains("video.twimg.com") ||
+                lower.contains("douyinvod.com") ||
+                lower.contains("/aweme/v1/play/")
+            items.add(
+                SocialMediaAttachmentDto(
+                    id = "media-$idx",
+                    kind = if (isVid) "video" else "photo",
+                    url = clean,
+                    thumbnailUrl = mediaThumbnailUrls.getOrNull(idx)
+                )
+            )
+        }
+        return items
+    }
+}
 
 @Serializable
 data class GitHubRepoDto(
@@ -91,9 +149,34 @@ data class WebPageRichMetadataDto(
     val authorName: String? = null,
     val publishedAtText: String? = null,
     val summary: String? = null,
+    val attachments: List<SocialMediaAttachmentDto> = emptyList(),
     val hasVideo: Boolean = false,
     val durationSeconds: Double? = null,
     @SerialName("canonicalURL") val canonicalUrl: String? = null
+)
+
+@Serializable
+data class VideoClipAnnotationDto(
+    val id: String,
+    val startSeconds: Double = 0.0,
+    val endSeconds: Double = 0.0,
+    val title: String? = null,
+    val note: String = "",
+    val colorHex: String? = null,
+    val hasThumbnail: Boolean = false,
+    val createdAt: Double = 0.0,
+    val updatedAt: Double = 0.0
+)
+
+@Serializable
+data class VideoClipAnnotationInputDto(
+    val id: String? = null,
+    val startSeconds: Double,
+    val endSeconds: Double,
+    val title: String? = null,
+    val note: String = "",
+    val colorHex: String? = null,
+    val removeThumbnail: Boolean = false
 )
 
 @Serializable
@@ -105,7 +188,10 @@ data class AssetRichMetadataDto(
     val aiGeneration: AiGenerationDto? = null,
     val textExcerpt: String? = null,
     val isMarkdown: Boolean = false,
-    val model3DFormat: String? = null
+    val model3DFormat: String? = null,
+    val videoClipAnnotations: List<VideoClipAnnotationDto> = emptyList(),
+    val versionStack: AssetVersionStackMetadataDto? = null,
+    val document: DocumentRichMetadataDto? = null
 )
 
 @Serializable
@@ -165,6 +251,7 @@ data class AssetDto(
                 "instagram" -> "Instagram 贴文"
                 "youtube" -> "YouTube 视频"
                 "bilibili" -> "B站 视频"
+                "douyin" -> "抖音 作品"
                 else -> "社媒收藏"
             }
             richMetadata?.githubRepo != null -> "GitHub 仓库"
@@ -908,3 +995,456 @@ data class SyncReportDto(
     val downloadedThumbnails: Int = 0,
     val durationSeconds: Double = 0.0
 )
+
+// =========================================================================
+// Video Streaming, Download Quality Probe, Auth & Clip Helpers
+// =========================================================================
+
+@Serializable
+data class VideoDirectStreamDto(
+    val url: String = "",
+    val httpHeaders: Map<String, String> = emptyMap(),
+    val isHls: Boolean = false,
+    val id: String? = null,
+    val label: String? = null,
+    val height: Int? = null,
+    val width: Int? = null,
+    val fps: Int? = null,
+    val codec: String? = null,
+    val bitrate: Long? = null,
+    val badge: String? = null
+)
+
+@Serializable
+data class VideoDashVideoTrackDto(
+    val id: String = "",
+    val label: String = "",
+    val height: Int = 720,
+    val width: Int? = null,
+    val fps: Int? = null,
+    val bandwidth: Long = 0L,
+    val mimeType: String = "video/mp4",
+    val codecs: String = "avc1.640028",
+    val codecLabel: String? = null,
+    val baseUrl: String = "",
+    val backupUrls: List<String> = emptyList(),
+    val initRange: String = "",
+    val indexRange: String = "",
+    val frameRate: String? = null,
+    val sar: String? = null,
+    val badge: String? = null,
+    val bilibiliQn: Int? = null
+)
+
+@Serializable
+data class VideoDashAudioTrackDto(
+    val id: String = "",
+    val bandwidth: Long = 0L,
+    val mimeType: String = "audio/mp4",
+    val codecs: String = "mp4a.40.2",
+    val baseUrl: String = "",
+    val backupUrls: List<String> = emptyList(),
+    val initRange: String = "",
+    val indexRange: String = ""
+)
+
+@Serializable
+data class VideoDashManifestDto(
+    val durationMs: Long = 0L,
+    val minBufferTimeMs: Long = 1500L,
+    val httpHeaders: Map<String, String> = emptyMap(),
+    val videoTracks: List<VideoDashVideoTrackDto> = emptyList(),
+    val audioTracks: List<VideoDashAudioTrackDto> = emptyList()
+)
+
+@Serializable
+data class VideoLockedQualityOptionDto(
+    val id: String = "",
+    val label: String = "",
+    val height: Int = 1080,
+    val fps: Int? = null,
+    val badge: String? = null,
+    val requiresLogin: Boolean = false,
+    val requiresVip: Boolean = false,
+    val bilibiliQn: Int? = null
+)
+
+@Serializable
+data class VideoEmbedPlayerDto(
+    val url: String = "",
+    val referer: String = "https://charkle.app",
+    val userAgent: String? = null,
+    val useIframeWrapper: Boolean = true,
+    val embedHtml: String = ""
+)
+
+@Serializable
+data class VideoStreamPlaybackPlanDto(
+    val directStreams: List<VideoDirectStreamDto> = emptyList(),
+    val dashManifest: VideoDashManifestDto? = null,
+    val lockedQualities: List<VideoLockedQualityOptionDto> = emptyList(),
+    val platform: String? = null,
+    val account: VideoPlatformAccountStatusDto? = null,
+    val embedPlayer: VideoEmbedPlayerDto? = null,
+    val watchUrl: String? = null
+) {
+    val hasDashManifest: Boolean
+        get() = dashManifest != null && dashManifest.videoTracks.isNotEmpty()
+
+    val hasPlayableSource: Boolean
+        get() = hasDashManifest || directStreams.isNotEmpty() || embedPlayer != null
+}
+
+@Serializable
+data class VideoDownloadToolchainStatusDto(
+    val ytDlpInstalled: Boolean = false,
+    val ytDlpPath: String? = null,
+    val ytDlpVersion: String? = null,
+    val ffmpegInstalled: Boolean = false,
+    val ffmpegPath: String? = null,
+    val ffmpegVersion: String? = null,
+    val jsRuntime: String? = null,
+    val readyForHighRes: Boolean = false,
+    val installDir: String = ""
+)
+
+@Serializable
+data class VideoPlatformAccountStatusDto(
+    val platform: String = "bilibili",
+    val signedIn: Boolean = false,
+    val displayName: String? = null,
+    val handle: String? = null,
+    val avatarUrl: String? = null,
+    val isVip: Boolean = false,
+    val vipLabel: String? = null,
+    val cookieCount: Int = 0,
+    val updatedAt: String? = null
+)
+
+@Serializable
+data class VideoQualityOptionDto(
+    val id: String = "",
+    val label: String = "",
+    val height: Int = 720,
+    val width: Int? = null,
+    val fps: Int? = null,
+    val codec: String? = null,
+    val fileSizeBytes: Long? = null,
+    val formatSelector: String? = null,
+    val bilibiliQn: Int? = null,
+    val requiresLogin: Boolean = false,
+    val requiresVip: Boolean = false,
+    val requiresFfmpeg: Boolean = false,
+    val requiresYtDlp: Boolean = false,
+    val isProgressive: Boolean = false,
+    val badge: String? = null
+) {
+    /**
+     * True when Android can download this option natively without desktop `yt-dlp`:
+     * - progressive direct MP4 (`isProgressive`),
+     * - Bilibili DASH audio/video muxable via Android's built-in `MediaMuxer` (`!requiresYtDlp`), or
+     * - YouTube InnerTube adaptive MP4 (H.264 / HEVC + AAC) muxable via Android's `MediaMuxer`.
+     */
+    fun canDownloadNativelyOnAndroid(platform: String?): Boolean {
+        if (requiresLogin || requiresVip) return false
+        if (isProgressive) return true
+        if (platform.equals("bilibili", ignoreCase = true) && !requiresYtDlp) return true
+        if (platform.equals("youtube", ignoreCase = true) &&
+            (codec.equals("H.264", ignoreCase = true) || codec.equals("HEVC", ignoreCase = true))
+        ) {
+            return true
+        }
+        return false
+    }
+}
+
+@Serializable
+data class VideoDownloadProbeResultDto(
+    val platform: String? = null,
+    val platformLabel: String = "网页视频",
+    val title: String = "",
+    val durationSeconds: Double? = null,
+    val account: VideoPlatformAccountStatusDto? = null,
+    val toolchain: VideoDownloadToolchainStatusDto = VideoDownloadToolchainStatusDto(),
+    val options: List<VideoQualityOptionDto> = emptyList(),
+    val recommendedOptionId: String? = null,
+    val loginGuidance: String? = null,
+    val engineGuidance: String? = null
+)
+
+@Serializable
+data class VideoDownloadPreferenceDto(
+    val qualityId: String? = null,
+    val maxHeight: Int? = null,
+    val formatSelector: String? = null,
+    val bilibiliQn: Int? = null,
+    val pinOffline: Boolean? = null
+)
+
+@Serializable
+data class DashTracksDownloadDto(
+    val videoPath: String,
+    val audioPath: String? = null,
+    val stagingDir: String = ""
+)
+
+@Serializable
+data class ReleaseLocalVideoReportDto(
+    val releasedAssetIds: List<String> = emptyList(),
+    val freedBytes: Long = 0L,
+    val skippedPinnedCount: Int = 0,
+    val skippedUnsupportedCount: Int = 0,
+    val cacheStats: CacheStatsDto = CacheStatsDto()
+)
+
+private val ATTACHED_VIDEO_EXT_REGEX = Regex("\\.(mp4|mov|m4v|webm|mkv|avi)$", RegexOption.IGNORE_CASE)
+private val HEX_24_REGEX = Regex("^[0-9a-fA-F]{24}$")
+private val DOUYIN_SEC_UID_REGEX = Regex("^MS4wLjAB[A-Za-z0-9_-]{12,}$")
+private val LONG_DIGITS_REGEX = Regex("^\\d{12,}$")
+private val YOUTUBE_CHANNEL_ID_REGEX = Regex("^UC[A-Za-z0-9_-]{18,}$")
+private val CLIP_HEX_REGEX = Regex("^#[0-9A-Fa-f]{6}$")
+private val CHAPTER_TIMESTAMP_REGEX = Regex("^[^0-9]*(\\d{1,2}:\\d{2}(?::\\d{2})?)(?:\\s|[-–—|:：]|$)")
+
+fun isVideoSocialPlatform(platform: String?): Boolean {
+    val p = platform?.trim()?.lowercase() ?: return false
+    return p == "youtube" || p == "bilibili"
+}
+
+fun isZeroDownloadVideoBookmark(post: SocialPostDto?): Boolean {
+    if (post == null) return false
+    val p = post.platform.trim().lowercase()
+    return isVideoSocialPlatform(p) || (p == "douyin" && post.hasVideo)
+}
+
+fun hasAttachedVideoFile(asset: AssetDto): Boolean {
+    if (asset.mimeType.trim().lowercase().startsWith("video/")) return true
+    return ATTACHED_VIDEO_EXT_REGEX.containsMatchIn(asset.fileName.trim())
+}
+
+fun hasPlayableBoundVideo(asset: AssetDto): Boolean {
+    if (asset.mediaKind != "webBookmark") return false
+    if (!hasAttachedVideoFile(asset)) return false
+    return asset.isLocalOriginalCached || !asset.driveFileId.isNullOrBlank()
+}
+
+fun isStreamableVideoUrl(rawUrl: String?): Boolean {
+    val clean = rawUrl?.trim()?.lowercase() ?: return false
+    if (!(clean.startsWith("https://") || clean.startsWith("http://"))) return false
+    val hostAndPath = clean.substringAfter("://")
+    val host = hostAndPath.substringBefore('/').substringBefore('?').substringBefore(':')
+    val path = "/" + hostAndPath.substringAfter('/', "").substringBefore('?')
+    return when {
+        host == "youtu.be" || host == "www.youtu.be" ||
+            host == "youtube.com" || host.endsWith(".youtube.com") ||
+            host == "youtube-nocookie.com" || host.endsWith(".youtube-nocookie.com") -> true
+        host == "b23.tv" || host == "www.b23.tv" ||
+            host == "bilibili.com" || host.endsWith(".bilibili.com") -> {
+            path.contains("/video/") || path.contains("/bangumi/play/") || path.contains("/cheese/play/") ||
+                host.endsWith("b23.tv") || clean.contains("bvid=")
+        }
+        host == "vimeo.com" || host == "www.vimeo.com" || host == "player.vimeo.com" -> true
+        host == "dailymotion.com" || host == "www.dailymotion.com" || host == "dai.ly" || host == "geo.dailymotion.com" -> true
+        path.endsWith(".mp4") || path.endsWith(".webm") || path.endsWith(".mov") || path.endsWith(".m4v") || path.endsWith(".m3u8") -> true
+        else -> false
+    }
+}
+
+fun isVideoBookmarkAsset(asset: AssetDto): Boolean {
+    if (asset.mediaKind != "webBookmark") return false
+    val rich = asset.richMetadata
+    if (rich?.githubRepo != null) return false
+    if (hasPlayableBoundVideo(asset)) return true
+    if (isZeroDownloadVideoBookmark(rich?.socialPost)) return true
+    val web = rich?.webPage
+    if (web != null && (web.hasVideo || web.attachments.any { it.kind == "video" })) return true
+    return isStreamableVideoUrl(asset.sourceUrl)
+}
+
+/**
+ * Returns true for any asset routed into a video playback stage (standalone local videos
+ * or video bookmarks such as Bilibili / YouTube / Douyin / web video bookmarks).
+ */
+fun isVideoDetailAsset(asset: AssetDto): Boolean =
+    asset.mediaKind == "video" || isVideoBookmarkAsset(asset)
+
+/**
+ * Resolves the navigable pager sequence for `AssetDetailScreen`:
+ * - Opening a video isolates the playback stage to that single video (no horizontal swipe switching or filmstrip).
+ * - Opening a non-video asset (images, animated images, design files, etc.) filters out video assets so
+ *   horizontal swiping and the filmstrip switch smoothly between non-video items without sliding into a
+ *   swipe-locked video dead-end.
+ */
+fun resolveDetailPagerAssets(
+    assets: List<AssetDto>,
+    initialAssetId: String,
+    fallbackInitialAsset: AssetDto? = null
+): List<AssetDto> {
+    val matchedInList = assets.firstOrNull { it.id.equals(initialAssetId, ignoreCase = true) }
+    val matchedInitial = matchedInList ?: fallbackInitialAsset
+    val baseList = when {
+        matchedInList != null -> assets
+        fallbackInitialAsset != null -> listOf(fallbackInitialAsset) + assets
+        else -> assets
+    }
+    if (baseList.isEmpty()) return emptyList()
+    if (matchedInitial != null && isVideoDetailAsset(matchedInitial)) {
+        return listOf(matchedInitial)
+    }
+    val nonVideoAssets = baseList.filterNot(::isVideoDetailAsset)
+    return nonVideoAssets.ifEmpty { listOfNotNull(matchedInitial) }
+}
+
+fun primaryVideoAttachment(asset: AssetDto): SocialMediaAttachmentDto? {
+    val post = asset.richMetadata?.socialPost
+    if (post != null) {
+        val attachments = post.effectiveAttachments()
+        val firstVideo = attachments.firstOrNull { it.kind == "video" }
+        val url = when {
+            isVideoSocialPlatform(post.platform) -> post.originalUrl?.trim()?.takeIf { it.isNotEmpty() }
+                ?: asset.sourceUrl?.trim()
+                ?: firstVideo?.url
+            else -> firstVideo?.url?.trim()?.takeIf { it.isNotEmpty() }
+                ?: post.videoUrl?.trim()?.takeIf { it.isNotEmpty() }
+                ?: post.originalUrl?.trim()?.takeIf { it.isNotEmpty() }
+                ?: asset.sourceUrl?.trim()
+        }
+        if (!url.isNullOrBlank()) {
+            return SocialMediaAttachmentDto(
+                id = firstVideo?.id?.ifBlank { "video-bookmark-0" } ?: "video-bookmark-0",
+                kind = "video",
+                url = url,
+                thumbnailUrl = firstVideo?.thumbnailUrl
+                    ?: post.mediaThumbnailUrls.firstOrNull()
+                    ?: post.mediaUrls.firstOrNull()
+            )
+        }
+    }
+    val web = asset.richMetadata?.webPage
+    val webVideo = web?.attachments?.firstOrNull { it.kind == "video" }
+    if (webVideo != null && webVideo.url.isNotBlank()) return webVideo
+    val fallbackUrl = web?.canonicalUrl?.trim()?.takeIf { it.isNotEmpty() }
+        ?: asset.sourceUrl?.trim()?.takeIf { it.isNotEmpty() }
+    if (!fallbackUrl.isNullOrBlank() && (web?.hasVideo == true || isStreamableVideoUrl(fallbackUrl) || hasAttachedVideoFile(asset))) {
+        return SocialMediaAttachmentDto(
+            id = "web-video-0",
+            kind = "video",
+            url = fallbackUrl,
+            thumbnailUrl = null
+        )
+    }
+    return null
+}
+
+fun formatSocialDisplayHandle(post: SocialPostDto): String? {
+    val clean = post.authorHandle.orEmpty().trim().trimStart('@').trim()
+    if (clean.isEmpty()) return null
+    val authorName = post.authorName.orEmpty().trim()
+    val lower = clean.lowercase()
+    return when (post.platform.trim().lowercase()) {
+        "xiaohongshu" -> {
+            if (HEX_24_REGEX.matches(clean) || lower == "xiaohongshu" || clean == authorName) null
+            else "小红书号 $clean"
+        }
+        "douyin" -> {
+            if (DOUYIN_SEC_UID_REGEX.matches(clean) || LONG_DIGITS_REGEX.matches(clean) ||
+                lower == "douyin" || lower == "iesdouyin" || clean == authorName
+            ) null
+            else if (clean.startsWith("抖音号")) clean else "抖音号 $clean"
+        }
+        "bilibili" -> {
+            if (clean == authorName || lower == "bilibili") null
+            else if (clean.startsWith("UP ")) clean else "@$clean"
+        }
+        "youtube" -> {
+            if (clean == authorName || lower == "youtube" || YOUTUBE_CHANNEL_ID_REGEX.matches(clean)) null
+            else "@$clean"
+        }
+        else -> if (clean == authorName) null else "@$clean"
+    }
+}
+
+fun formatVideoDurationText(seconds: Double?): String? {
+    if (seconds == null || !seconds.isFinite() || seconds <= 0.0) return null
+    val total = kotlin.math.round(seconds).toLong().coerceAtLeast(1L)
+    val h = total / 3600L
+    val m = (total % 3600L) / 60L
+    val s = total % 60L
+    return if (h > 0L) {
+        String.format(java.util.Locale.US, "%d:%02d:%02d", h, m, s)
+    } else {
+        String.format(java.util.Locale.US, "%02d:%02d", m, s)
+    }
+}
+
+fun formatVideoTimestamp(seconds: Double): String {
+    val safe = if (seconds.isFinite() && seconds >= 0.0) seconds else 0.0
+    val total = kotlin.math.floor(safe + 0.0001).toLong().coerceAtLeast(0L)
+    val h = total / 3600L
+    val m = (total % 3600L) / 60L
+    val s = total % 60L
+    return if (h > 0L) {
+        String.format(java.util.Locale.US, "%d:%02d:%02d", h, m, s)
+    } else {
+        String.format(java.util.Locale.US, "%02d:%02d", m, s)
+    }
+}
+
+fun parseVideoTimestamp(raw: String): Double? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    val parts = trimmed.split(':')
+    return when (parts.size) {
+        1 -> parts[0].toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }
+        2 -> {
+            val mins = parts[0].toLongOrNull() ?: return null
+            val secs = parts[1].toDoubleOrNull() ?: return null
+            if (mins < 0 || !secs.isFinite() || secs < 0.0 || secs >= 60.0) null
+            else mins * 60.0 + secs
+        }
+        3 -> {
+            val hrs = parts[0].toLongOrNull() ?: return null
+            val mins = parts[1].toLongOrNull() ?: return null
+            val secs = parts[2].toDoubleOrNull() ?: return null
+            if (hrs < 0 || mins !in 0..59 || !secs.isFinite() || secs < 0.0 || secs >= 60.0) null
+            else hrs * 3600.0 + mins * 60.0 + secs
+        }
+        else -> null
+    }
+}
+
+fun extractChapterStartSeconds(line: String): Double? {
+    val match = CHAPTER_TIMESTAMP_REGEX.find(line.trim()) ?: return null
+    return parseVideoTimestamp(match.groupValues[1])
+}
+
+fun formatCompactCount(count: Long?): String? {
+    if (count == null || count <= 0L) return null
+    return when {
+        count >= 100_000_000L -> String.format(java.util.Locale.US, "%.1f 亿", count / 100_000_000.0)
+        count >= 10_000L -> String.format(java.util.Locale.US, "%.1f 万", count / 10_000.0)
+        else -> count.toString()
+    }
+}
+
+fun sanitizeClipColorHex(raw: String?, fallback: String = "#2A60E0"): String {
+    val trimmed = raw?.trim().orEmpty()
+    return if (CLIP_HEX_REGEX.matches(trimmed)) trimmed.uppercase(java.util.Locale.ROOT) else fallback
+}
+
+fun isAllowedVideoEmbedUrl(rawUrl: String?): Boolean {
+    val clean = rawUrl?.trim() ?: return false
+    if (!clean.startsWith("https://", ignoreCase = true)) return false
+    val host = clean.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore(':').lowercase()
+    if (host.isEmpty() || host == "localhost" || host == "127.0.0.1" || host.startsWith("192.168.") || host.startsWith("10.")) {
+        return false
+    }
+    return host == "www.youtube.com" ||
+        host == "youtube.com" ||
+        host == "www.youtube-nocookie.com" ||
+        host == "youtube-nocookie.com" ||
+        host == "player.bilibili.com" ||
+        host == "player.vimeo.com" ||
+        host == "geo.dailymotion.com" ||
+        host.startsWith("player.") ||
+        clean.contains("/embed/", ignoreCase = true)
+}

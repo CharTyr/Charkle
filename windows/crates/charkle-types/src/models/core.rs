@@ -836,6 +836,213 @@ pub struct WebPageRichMetadata {
     pub canonical_url: Option<String>,
 }
 
+/// Technical video & audio stream specifications extracted from a local video container
+/// (`MP4`/`MOV`/`WebM`/`MKV`/`AVI` or `ffprobe`) or a resolved online video stream.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoTechnicalMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_bitrate_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_bitrate_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_space: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_bitrate_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_sample_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_channels: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_label: Option<String>,
+}
+
+impl VideoTechnicalMetadata {
+    fn clean_opt_str(slot: &mut Option<String>) {
+        if let Some(ref mut s) = slot {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                *slot = None;
+            } else if trimmed.len() != s.len() {
+                *s = trimmed.to_string();
+            }
+        }
+    }
+
+    /// Normalizes invalid zero / non-finite / blank values so wire payloads stay strictly valid.
+    pub fn sanitize(&mut self) {
+        Self::clean_opt_str(&mut self.container_format);
+        Self::clean_opt_str(&mut self.mime_type);
+        Self::clean_opt_str(&mut self.video_codec);
+        Self::clean_opt_str(&mut self.video_profile);
+        Self::clean_opt_str(&mut self.color_space);
+        Self::clean_opt_str(&mut self.audio_codec);
+        Self::clean_opt_str(&mut self.quality_label);
+        if self.width == Some(0) {
+            self.width = None;
+        }
+        if self.height == Some(0) {
+            self.height = None;
+        }
+        if self
+            .duration_seconds
+            .is_some_and(|d| !d.is_finite() || d <= 0.0)
+        {
+            self.duration_seconds = None;
+        }
+        if self.file_size_bytes == Some(0) {
+            self.file_size_bytes = None;
+        }
+        if self.overall_bitrate_bps == Some(0) {
+            self.overall_bitrate_bps = None;
+        }
+        if self.video_bitrate_bps == Some(0) {
+            self.video_bitrate_bps = None;
+        }
+        if self
+            .frame_rate
+            .is_some_and(|fps| !fps.is_finite() || fps <= 0.0 || fps > 1000.0)
+        {
+            self.frame_rate = None;
+        }
+        if self.bit_depth.is_some_and(|b| b == 0 || b > 32) {
+            self.bit_depth = None;
+        }
+        if self.audio_bitrate_bps == Some(0) {
+            self.audio_bitrate_bps = None;
+        }
+        if self.audio_sample_rate == Some(0) {
+            self.audio_sample_rate = None;
+        }
+        if self.audio_channels == Some(0) {
+            self.audio_channels = None;
+        }
+        // Derive overall bitrate from file size + duration when missing.
+        if self.overall_bitrate_bps.is_none() {
+            if let (Some(bytes), Some(dur)) = (self.file_size_bytes, self.duration_seconds) {
+                if bytes > 0 && dur > 0.2 {
+                    let bps = ((bytes as f64) * 8.0 / dur).round();
+                    if bps.is_finite() && bps >= 1_000.0 {
+                        self.overall_bitrate_bps = Some(bps as u64);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.container_format.is_none()
+            && self.mime_type.is_none()
+            && self.width.is_none()
+            && self.height.is_none()
+            && self.duration_seconds.is_none()
+            && self.file_size_bytes.is_none()
+            && self.overall_bitrate_bps.is_none()
+            && self.video_codec.is_none()
+            && self.video_profile.is_none()
+            && self.video_bitrate_bps.is_none()
+            && self.frame_rate.is_none()
+            && self.bit_depth.is_none()
+            && self.color_space.is_none()
+            && self.audio_codec.is_none()
+            && self.audio_bitrate_bps.is_none()
+            && self.audio_sample_rate.is_none()
+            && self.audio_channels.is_none()
+            && self.quality_label.is_none()
+    }
+
+    /// True when core technical stream specs (codec/bitrate/fps) are already populated.
+    pub fn has_detailed_specs(&self) -> bool {
+        self.video_codec.is_some()
+            && (self.video_bitrate_bps.is_some() || self.overall_bitrate_bps.is_some())
+            && self.width.is_some()
+            && self.height.is_some()
+    }
+
+    /// Fills any missing (`None`) fields on `self` from `fallback`.
+    pub fn merge_missing(&mut self, fallback: &Self) {
+        if self.container_format.is_none() {
+            self.container_format = fallback.container_format.clone();
+        }
+        if self.mime_type.is_none() {
+            self.mime_type = fallback.mime_type.clone();
+        }
+        if self.width.is_none() || self.height.is_none() {
+            if let (Some(w), Some(h)) = (fallback.width, fallback.height) {
+                if w > 0 && h > 0 {
+                    self.width = Some(w);
+                    self.height = Some(h);
+                }
+            }
+        }
+        if self.duration_seconds.is_none() {
+            self.duration_seconds = fallback.duration_seconds;
+        }
+        if self.file_size_bytes.is_none() {
+            self.file_size_bytes = fallback.file_size_bytes;
+        }
+        if self.overall_bitrate_bps.is_none() {
+            self.overall_bitrate_bps = fallback.overall_bitrate_bps;
+        }
+        if self.video_codec.is_none() {
+            self.video_codec = fallback.video_codec.clone();
+        }
+        if self.video_profile.is_none() {
+            self.video_profile = fallback.video_profile.clone();
+        }
+        if self.video_bitrate_bps.is_none() {
+            self.video_bitrate_bps = fallback.video_bitrate_bps;
+        }
+        if self.frame_rate.is_none() {
+            self.frame_rate = fallback.frame_rate;
+        }
+        if self.bit_depth.is_none() {
+            self.bit_depth = fallback.bit_depth;
+        }
+        if self.color_space.is_none() {
+            self.color_space = fallback.color_space.clone();
+        }
+        if self.audio_codec.is_none() {
+            self.audio_codec = fallback.audio_codec.clone();
+        }
+        if self.audio_bitrate_bps.is_none() {
+            self.audio_bitrate_bps = fallback.audio_bitrate_bps;
+        }
+        if self.audio_sample_rate.is_none() {
+            self.audio_sample_rate = fallback.audio_sample_rate;
+        }
+        if self.audio_channels.is_none() {
+            self.audio_channels = fallback.audio_channels;
+        }
+        if self.quality_label.is_none() {
+            self.quality_label = fallback.quality_label.clone();
+        }
+        self.sanitize();
+    }
+}
+
 /// Non-destructive time-range clip annotation attached to a downloaded or local video asset.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1185,6 +1392,8 @@ pub struct AssetRichMetadata {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub video_clip_annotations: Vec<VideoClipAnnotation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_metadata: Option<VideoTechnicalMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_stack: Option<AssetVersionStackMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document: Option<DocumentRichMetadata>,
@@ -1215,6 +1424,9 @@ impl AssetRichMetadata {
         }
         if let Some(ref format) = incoming.model_3d_format {
             merged.model_3d_format = Some(format.clone());
+        }
+        if let Some(ref video_meta) = incoming.video_metadata {
+            merged.video_metadata = Some(video_meta.clone());
         }
         if let Some(mut doc) = incoming.document.clone() {
             if doc.diff_summary.is_none() {

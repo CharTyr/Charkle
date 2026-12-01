@@ -1,4 +1,34 @@
 import Foundation
+import Synchronization
+
+final class PlaybackLeases: Sendable {
+    private let leases = Mutex<[UUID: UUID]>([:])
+
+    var assetIDs: Set<UUID> {
+        leases.withLock { Set($0.values) }
+    }
+
+    func begin(for assetID: UUID) -> UUID {
+        let token = UUID()
+        leases.withLock { $0[token] = assetID }
+        return token
+    }
+
+    func end(_ token: UUID) {
+        leases.withLock { _ = $0.removeValue(forKey: token) }
+    }
+
+    func evictIfUnleased(_ assetID: UUID, perform: () throws -> Bool) rethrows -> Bool {
+        try withUnleasedAsset(assetID, perform: perform) ?? false
+    }
+
+    func withUnleasedAsset<T>(_ assetID: UUID, perform: () throws -> T) rethrows -> T? {
+        try leases.withLock { active in
+            guard !active.values.contains(assetID) else { return nil }
+            return try perform()
+        }
+    }
+}
 
 extension MediaPipeline {
     private struct EvictionCandidate: Sendable {
@@ -23,7 +53,8 @@ extension MediaPipeline {
         in database: LibraryDatabase,
         evict: Bool,
         keeping: Set<UUID>,
-        canEvictCloudOriginals: Bool = true
+        canEvictCloudOriginals: Bool = true,
+        playbackLeases: PlaybackLeases = PlaybackLeases()
     ) async throws -> CacheStats {
         try await database.removeDeletedMedia(using: self)
         // Enumerate Originals/ outside SQLite write lock so filesystem I/O never holds BEGIN IMMEDIATE.
@@ -94,15 +125,21 @@ extension MediaPipeline {
                               current.resolvingSymlinksInPath().path == entry.url.resolvingSymlinksInPath().path else {
                             return false
                         }
-                        _ = try revertBookmarkVideoOriginalToStub(for: asset) { _ = try store.saveAssetLocally($0) }
-                        return true
+                        return try playbackLeases.evictIfUnleased(entry.id) {
+                            _ = try revertBookmarkVideoOriginalToStub(for: asset) { _ = try store.saveAssetLocally($0) }
+                            return true
+                        }
                     }
                     if reverted == true { remainingBookmarkVideoIDs.remove(entry.id) }
                     continue
                 }
                 do {
-                    try FileManager.default.removeItem(at: entry.url)
-                    removedCloudIDs.append(entry.id)
+                    // A lease can begin while the database builds the eviction plan.
+                    let removed = try playbackLeases.evictIfUnleased(entry.id) {
+                        try FileManager.default.removeItem(at: entry.url)
+                        return true
+                    }
+                    if removed { removedCloudIDs.append(entry.id) }
                 } catch let error as CocoaError where error.code == .fileNoSuchFile {
                     removedCloudIDs.append(entry.id)
                 } catch {

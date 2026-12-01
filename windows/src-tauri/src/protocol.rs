@@ -14,23 +14,142 @@
 //!   proxy with strict `https://` `*.twimg.com` / `*.bsky.app` / `*.cdninstagram.com` / `*.fbcdn.net` /
 //!   `*.xhscdn.com` allowlist & on-disk cache)
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use charkle_core::engine::LiveCharkleEngine;
 use charkle_core::media::resolvers::fetch_or_cache_social_media;
 use charkle_core::media::video_platform::{fetch_video_stream_chunk, VideoStreamProxyError};
 use charkle_core::media::xiaohongshu::{fetch_or_cache_xhs_media, XhsProxyError};
-use charkle_core::media::MediaPipeline;
+use charkle_core::media::{MediaPipeline, VideoMetadataExtractor};
+use charkle_core::models::core::VideoTechnicalMetadata;
 use charkle_core::models::media::ThumbnailTier;
+use serde::Serialize;
 use tauri::http::{header, Request, Response, StatusCode};
+use tauri::Emitter;
 use url::Url;
 use uuid::Uuid;
 
 use crate::desktop::CaptureFrameStore;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoStreamMetadataEvent {
+    pub stream_url: String,
+    pub metadata: VideoTechnicalMetadata,
+}
+
+const STREAM_METADATA_CACHE_CAPACITY: usize = 64;
+
+fn stream_metadata_cache() -> &'static Mutex<HashMap<String, VideoTechnicalMetadata>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, VideoTechnicalMetadata>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Extracts total entity size in bytes from an HTTP `Content-Range` header (e.g. `bytes 0-524287/18432000`)
+/// or falls back to `Content-Length` on `200 OK` responses.
+pub fn parse_total_bytes_from_content_range(
+    content_range: Option<&str>,
+    content_length: Option<u64>,
+    status: u16,
+) -> Option<u64> {
+    if let Some(cr) = content_range {
+        if let Some((_, total_str)) = cr.trim().rsplit_once('/') {
+            let trimmed = total_str.trim();
+            if trimmed != "*" {
+                if let Ok(total) = trimmed.parse::<u64>() {
+                    if total > 0 {
+                        return Some(total);
+                    }
+                }
+            }
+        }
+    }
+    if status == 200 {
+        content_length.filter(|&len| len > 0)
+    } else {
+        None
+    }
+}
+
+fn range_header_starts_at_zero(range: Option<&str>) -> bool {
+    let Some(raw) = range.map(str::trim) else {
+        return true;
+    };
+    let Some(spec) = raw
+        .strip_prefix("bytes=")
+        .or_else(|| raw.strip_prefix("BYTES="))
+    else {
+        return true;
+    };
+    let first = spec.split(',').next().unwrap_or("").trim();
+    first.starts_with("0-")
+}
+
+fn sniff_and_emit_stream_metadata(
+    app: &tauri::AppHandle,
+    stream_url: &str,
+    bytes: &[u8],
+    total_size_bytes: Option<u64>,
+    content_type: Option<&str>,
+    range_starts_at_zero: bool,
+) {
+    if bytes.len() < 16 {
+        return;
+    }
+    let has_header_signature = range_starts_at_zero
+        || bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+        || bytes.starts_with(b"RIFF")
+        || bytes.windows(4).any(|w| w == b"moov");
+    if !has_header_signature {
+        return;
+    }
+    let Some(extracted) = VideoMetadataExtractor::extract_from_stream_bytes(
+        bytes,
+        total_size_bytes,
+        content_type,
+        Some(stream_url),
+    ) else {
+        return;
+    };
+
+    let merged_to_emit = {
+        let mut cache = match stream_metadata_cache().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(existing) = cache.get_mut(stream_url) {
+            let mut next = extracted;
+            next.merge_missing(existing);
+            if *existing == next {
+                None
+            } else {
+                *existing = next.clone();
+                Some(next)
+            }
+        } else {
+            if cache.len() >= STREAM_METADATA_CACHE_CAPACITY {
+                cache.clear();
+            }
+            cache.insert(stream_url.to_string(), extracted.clone());
+            Some(extracted)
+        }
+    };
+
+    if let Some(metadata) = merged_to_emit {
+        let _ = app.emit(
+            "video:stream-metadata",
+            VideoStreamMetadataEvent {
+                stream_url: stream_url.to_string(),
+                metadata,
+            },
+        );
+    }
+}
 
 /// Maximum single Range response chunk size (4 MiB) so 4K video/GIF scrubbing never spikes RAM.
 const MAX_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
@@ -152,6 +271,15 @@ pub fn is_video_stream_proxy_route(request: &Request<Vec<u8>>) -> bool {
 /// with site-required `Referer` and `User-Agent` headers (zero local disk download, CORS-enabled
 /// so HTML5 `<video>` + `<canvas>` frame-to-cover extraction works seamlessly).
 pub async fn handle_video_stream_proxy_request(request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
+    handle_video_stream_proxy_request_with_app(request, None).await
+}
+
+/// Same as `handle_video_stream_proxy_request`, optionally emitting zero-download sniffed video
+/// container/codec/bitrate/fps metadata to the frontend via `video:stream-metadata`.
+pub async fn handle_video_stream_proxy_request_with_app(
+    request: &Request<Vec<u8>>,
+    app: Option<&tauri::AppHandle>,
+) -> Response<Vec<u8>> {
     let cors_origin = match resolve_cors_origin(request) {
         Ok(origin) => origin,
         Err(()) => return error_response(StatusCode::FORBIDDEN, "Origin not allowed"),
@@ -163,6 +291,7 @@ pub async fn handle_video_stream_proxy_request(request: &Request<Vec<u8>>) -> Re
             .header(header::VARY, "Origin")
             .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
             .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range, If-None-Match")
+            .header(header::ACCESS_CONTROL_MAX_AGE, "600")
             .header(
                 header::ACCESS_CONTROL_EXPOSE_HEADERS,
                 "Content-Range, Content-Length, Accept-Ranges, Content-Type",
@@ -180,12 +309,14 @@ pub async fn handle_video_stream_proxy_request(request: &Request<Vec<u8>>) -> Re
     let mut target_url: Option<String> = None;
     let mut referer: Option<String> = None;
     let mut ua_preset: Option<String> = None;
+    let mut query_range: Option<String> = None;
     if let Some(u) = parsed_query {
         for (k, v) in u.query_pairs() {
             match k.as_ref() {
                 "url" => target_url = Some(v.into_owned()),
                 "referer" => referer = Some(v.into_owned()),
                 "ua" => ua_preset = Some(v.into_owned()),
+                "range" => query_range = Some(v.into_owned()),
                 _ => {}
             }
         }
@@ -195,10 +326,22 @@ pub async fn handle_video_stream_proxy_request(request: &Request<Vec<u8>>) -> Re
         return error_response(StatusCode::BAD_REQUEST, "Missing url parameter");
     };
 
-    let client_range = request
+    let normalized_query_range = query_range.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with("bytes=") || trimmed.starts_with("BYTES=") {
+            Some(trimmed.to_string())
+        } else {
+            Some(format!("bytes={trimmed}"))
+        }
+    });
+    let header_range = request
         .headers()
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok());
+    let client_range = header_range.or(normalized_query_range.as_deref());
     let is_head = request.method() == "HEAD";
 
     match fetch_video_stream_chunk(
@@ -211,6 +354,24 @@ pub async fn handle_video_stream_proxy_request(request: &Request<Vec<u8>>) -> Re
     .await
     {
         Ok(res) => {
+            if !is_head {
+                if let Some(app_handle) = app {
+                    let total_size = parse_total_bytes_from_content_range(
+                        res.content_range.as_deref(),
+                        res.content_length,
+                        res.status,
+                    );
+                    let starts_at_zero = range_header_starts_at_zero(client_range);
+                    sniff_and_emit_stream_metadata(
+                        app_handle,
+                        &raw_target,
+                        &res.bytes,
+                        total_size,
+                        Some(&res.content_type),
+                        starts_at_zero,
+                    );
+                }
+            }
             let status = StatusCode::from_u16(res.status).unwrap_or(StatusCode::OK);
             let mut builder = Response::builder()
                 .status(status)
@@ -255,6 +416,16 @@ pub async fn handle_social_proxy_request(
     data_dir: &Path,
     request: &Request<Vec<u8>>,
 ) -> Response<Vec<u8>> {
+    handle_social_proxy_request_with_app(data_dir, request, None).await
+}
+
+/// Same as `handle_social_proxy_request`, optionally emitting zero-download sniffed video metadata
+/// when serving proxied social video attachments (e.g., X/Twitter, Threads, Xiaohongshu).
+pub async fn handle_social_proxy_request_with_app(
+    data_dir: &Path,
+    request: &Request<Vec<u8>>,
+    app: Option<&tauri::AppHandle>,
+) -> Response<Vec<u8>> {
     let cors_origin = match resolve_cors_origin(request) {
         Ok(origin) => origin,
         Err(()) => return error_response(StatusCode::FORBIDDEN, "Origin not allowed"),
@@ -289,6 +460,20 @@ pub async fn handle_social_proxy_request(
     match fetch_or_cache_social_media(&raw_target, &cache_dir).await {
         Ok(res) => {
             let total_len = res.bytes.len();
+            if request.method() != "HEAD"
+                && res.content_type.to_ascii_lowercase().starts_with("video/")
+            {
+                if let Some(app_handle) = app {
+                    sniff_and_emit_stream_metadata(
+                        app_handle,
+                        &raw_target,
+                        &res.bytes,
+                        u64::try_from(total_len).ok().filter(|&n| n > 0),
+                        Some(&res.content_type),
+                        true,
+                    );
+                }
+            }
             let body = if request.method() == "HEAD" {
                 Vec::new()
             } else {
@@ -318,6 +503,16 @@ pub async fn handle_social_proxy_request(
 pub async fn handle_xhs_proxy_request(
     data_dir: &Path,
     request: &Request<Vec<u8>>,
+) -> Response<Vec<u8>> {
+    handle_xhs_proxy_request_with_app(data_dir, request, None).await
+}
+
+/// Same as `handle_xhs_proxy_request`, optionally emitting zero-download sniffed video metadata
+/// when serving proxied Xiaohongshu video attachments.
+pub async fn handle_xhs_proxy_request_with_app(
+    data_dir: &Path,
+    request: &Request<Vec<u8>>,
+    app: Option<&tauri::AppHandle>,
 ) -> Response<Vec<u8>> {
     let cors_origin = match resolve_cors_origin(request) {
         Ok(origin) => origin,
@@ -351,6 +546,20 @@ pub async fn handle_xhs_proxy_request(
     match fetch_or_cache_xhs_media(&raw_target, &cache_dir).await {
         Ok(res) => {
             let total_len = res.bytes.len();
+            if request.method() != "HEAD"
+                && res.content_type.to_ascii_lowercase().starts_with("video/")
+            {
+                if let Some(app_handle) = app {
+                    sniff_and_emit_stream_metadata(
+                        app_handle,
+                        &raw_target,
+                        &res.bytes,
+                        u64::try_from(total_len).ok().filter(|&n| n > 0),
+                        Some(&res.content_type),
+                        true,
+                    );
+                }
+            }
             let body = if request.method() == "HEAD" {
                 Vec::new()
             } else {
@@ -1178,7 +1387,8 @@ mod tests {
             );
         }
 
-        // Open-ended Chromium `<video>` Range requests are bounded to a 2 MiB window
+        // Open-ended Chromium `<video>` Range requests are bounded to a 2 MiB window;
+        // explicit closed DASH segment ranges scale up to 16 MiB so 4K60 segments never truncate.
         assert_eq!(
             charkle_core::media::compute_bounded_upstream_range(Some("bytes=0-")).as_deref(),
             Some("bytes=0-2097151")
@@ -1186,7 +1396,7 @@ mod tests {
         assert_eq!(
             charkle_core::media::compute_bounded_upstream_range(Some("bytes=100-999999999"))
                 .as_deref(),
-            Some("bytes=100-4194403")
+            Some("bytes=100-16777315")
         );
     }
 

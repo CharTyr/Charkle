@@ -53,6 +53,11 @@ public struct QuickLookOverlayView: View {
     @State private var localVideoCaptureBridge = StreamingFrameCaptureBridge()
     @State private var isCapturingCoverFrame: Bool = false
     @State private var quickLookInspectorOverride: Bool? = nil
+    /// Rule-resolved inspector default captured when the user manually overrode it. The override keeps
+    /// applying to subsequent items for this Quick Look session while their rule default is unchanged.
+    @State private var quickLookOverrideBaseline: Bool? = nil
+    /// Cache-eviction lease held while a playable original (video / audio / downloaded bookmark video) is on stage.
+    @State private var playbackLeaseToken: UUID? = nil
     @State private var isCinemaControlsCollapsed: Bool = false
     @State private var showClipStudio: Bool = false
     @State private var isClipComposerExpanded: Bool = false
@@ -148,12 +153,31 @@ public struct QuickLookOverlayView: View {
             || coordinator.quickLookPreferences.globalMode == .cinema
     }
 
+    private func swapPlaybackLease(for asset: AssetRecord) async {
+        if let previous = playbackLeaseToken {
+            playbackLeaseToken = nil
+            await library.endPlaybackLease(previous)
+        }
+        guard asset.mediaKind == .video || asset.mediaKind == .audio || asset.mediaKind == .webBookmark else { return }
+        let token = await library.beginPlaybackLease(for: asset.id)
+        // The item may have changed or Quick Look closed while acquiring; never strand a lease.
+        guard !Task.isCancelled, coordinator.quickLookAssetID == asset.id else {
+            await library.endPlaybackLease(token)
+            return
+        }
+        playbackLeaseToken = token
+    }
+
+    private var ruleDefaultShowsInspector: Bool {
+        coordinator.resolvedQuickLookMode(for: asset) == .fillLeft
+    }
+
     private var showsInspectorPane: Bool {
         if let override = quickLookInspectorOverride {
             return override
         }
         if hasExplicitQuickLookModePref {
-            return coordinator.resolvedQuickLookMode(for: asset) == .fillLeft
+            return ruleDefaultShowsInspector
         }
         return coordinator.isInspectorVisible
     }
@@ -167,8 +191,10 @@ public struct QuickLookOverlayView: View {
             let nextShowInspector = !showsInspectorPane
             if hasExplicitQuickLookModePref {
                 quickLookInspectorOverride = nextShowInspector
+                quickLookOverrideBaseline = ruleDefaultShowsInspector
             } else {
                 quickLookInspectorOverride = nil
+                quickLookOverrideBaseline = nil
                 coordinator.isInspectorVisible = nextShowInspector
             }
             if nextShowInspector {
@@ -795,6 +821,7 @@ public struct QuickLookOverlayView: View {
         }
         .task(id: asset.id) {
             let assetID = asset.id
+            await swapPlaybackLease(for: asset)
             if visualComparePair?.groupKey != activeVersionGroupKey {
                 visualComparePair = nil
             }
@@ -802,7 +829,12 @@ public struct QuickLookOverlayView: View {
             let isRichWebCard = asset.isGitHubRepo || asset.isSocialPost
             let wantsOriginalRaster = !isRichWebCard && (asset.mediaKind == .image || asset.mediaKind == .designFile)
 
-            quickLookInspectorOverride = nil
+            // Keep a manual inspector choice across items only while the rule-resolved default stays the same.
+            if quickLookInspectorOverride != nil,
+               !hasExplicitQuickLookModePref || quickLookOverrideBaseline != ruleDefaultShowsInspector {
+                quickLookInspectorOverride = nil
+                quickLookOverrideBaseline = nil
+            }
             isCinemaControlsCollapsed = false
             showClipStudio = !asset.videoClipAnnotations.isEmpty
             isClipComposerExpanded = false
@@ -897,6 +929,10 @@ public struct QuickLookOverlayView: View {
             originalURL = nil
             isLoadingOriginalImage = false
             visualComparePair = nil
+            if let token = playbackLeaseToken {
+                playbackLeaseToken = nil
+                Task { await library.endPlaybackLease(token) }
+            }
         }
     }
 
@@ -1584,6 +1620,7 @@ public struct QuickLookOverlayView: View {
                                 .scaleEffect(star == asset.rating && !reduceMotion ? 1.08 : 1.0)
                                 .animation(CharkleMotion.accessible(CharkleMotion.microOvershoot, reduced: reduceMotion), value: asset.rating)
                         }
+                        .accessibilityLabel("\(star) 星")
                         .buttonStyle(CharkleTactileButtonStyle())
                     }
                 }
@@ -1650,7 +1687,10 @@ public struct QuickLookOverlayView: View {
                         ForEach(moodboards.boards) { board in
                             Button(board.title) {
                                 Task {
-                                    await moodboards.addAssetsToSpecificBoard(boardID: board.id, assets: [asset])
+                                    guard await moodboards.addAssetsToSpecificBoard(boardID: board.id, assets: [asset]) else {
+                                        coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                        return
+                                    }
                                     coordinator.showToast("已加入「\(board.title)」", icon: "rectangle.3.group")
                                 }
                             }
@@ -1987,6 +2027,7 @@ public struct QuickLookOverlayView: View {
                 .frame(width: 36, height: 36)
                 .charkleLiquidGlass(.darkNotch, in: Circle(), interactive: true)
         }
+        .accessibilityLabel(delta < 0 ? "上一项" : "下一项")
         .buttonStyle(CharkleTactileButtonStyle())
     }
 }
@@ -2048,46 +2089,294 @@ struct AnimatedGIFPlayerView: NSViewRepresentable {
     }
 }
 
-struct QuickLookVideoPlayerView: NSViewRepresentable {
+/// Quick Look player for local / downloaded originals with in-place recovery: transient failures are
+/// retried automatically (350 ms / 850 ms) from the last position and play state; once retries are
+/// exhausted (or the media is genuinely unsupported) an inline「重试」state is shown instead of a dead stage.
+struct QuickLookVideoPlayerView: View {
     let url: URL
     var autoPlay: Bool = false
     var isPlaybackSuspended: Bool = false
     var captureBridge: StreamingFrameCaptureBridge? = nil
 
+    @State private var failureMessage: String?
+    @State private var manualRetryToken = 0
+
+    var body: some View {
+        QuickLookAVPlayerRepresentable(
+            url: url,
+            autoPlay: autoPlay,
+            isPlaybackSuspended: isPlaybackSuspended,
+            captureBridge: captureBridge,
+            manualRetryToken: manualRetryToken,
+            onUnrecoverableFailure: { message in failureMessage = message },
+            onRecovered: { failureMessage = nil }
+        )
+        .overlay {
+            if let failureMessage {
+                ZStack {
+                    Color.black.opacity(0.72)
+                    VStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 22, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .accessibilityHidden(true)
+                        Text("视频暂时无法播放")
+                            .font(CharkleTheme.text(.headline, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Text(failureMessage)
+                            .font(CharkleTheme.text(.caption))
+                            .foregroundStyle(.white.opacity(0.7))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(3)
+                            .frame(maxWidth: 360)
+                        Button {
+                            self.failureMessage = nil
+                            manualRetryToken += 1
+                        } label: {
+                            Label("重试", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.charkle(.standard, size: .sm))
+                        .fixedSize()
+                        .padding(.top, 4)
+                    }
+                    .padding(24)
+                }
+                .accessibilityElement(children: .contain)
+            }
+        }
+        .onChange(of: url) { _, _ in failureMessage = nil }
+    }
+}
+
+struct QuickLookAVPlayerRepresentable: NSViewRepresentable {
+    let url: URL
+    var autoPlay: Bool = false
+    var isPlaybackSuspended: Bool = false
+    var captureBridge: StreamingFrameCaptureBridge? = nil
+    var manualRetryToken: Int = 0
+    var onUnrecoverableFailure: @MainActor (String) -> Void = { _ in }
+    var onRecovered: @MainActor () -> Void = {}
+
     @MainActor
     final class Coordinator {
+        static let automaticRetryDelays: [Duration] = [.milliseconds(350), .milliseconds(850)]
+
         let bridgeOwnerID = UUID()
         var currentURL: URL?
         var wasSuspended: Bool = false
         var videoOutput: AVPlayerItemVideoOutput?
         weak var captureBridge: StreamingFrameCaptureBridge?
+        weak var playerView: AVPlayerView?
+        var onUnrecoverableFailure: (@MainActor (String) -> Void)?
+        var onRecovered: (@MainActor () -> Void)?
+        var lastManualRetryToken = 0
+
+        private var statusObservation: NSKeyValueObservation?
+        private var playIntentObservation: NSKeyValueObservation?
+        private var failedToEndObserver: NSObjectProtocol?
+        private var timeObserverToken: Any?
+        private weak var timeObserverPlayer: AVPlayer?
+        private var retryTask: Task<Void, Never>?
+        private var automaticRetryCount = 0
+        private var lastKnownTime: CMTime = .zero
+        private var wasPlaying = false
+        private var pendingResume: (time: CMTime, play: Bool)?
+        private var isShowingFailure = false
 
         func attach(url: URL, to view: AVPlayerView, autoPlay: Bool, isSuspended: Bool, captureBridge: StreamingFrameCaptureBridge?) {
             teardown(view)
             currentURL = url
             wasSuspended = isSuspended
+            playerView = view
             self.captureBridge = captureBridge
+
+            let player = AVPlayer()
+            view.player = player
+            installItem(for: url, in: player)
+            installTimeObserver(on: player)
+            installPlayIntentObserver(on: player)
+            if autoPlay && !isSuspended {
+                player.play()
+            }
+        }
+
+        /// Manual「重试」: always rebuilds the item and resumes playback from the last known position.
+        func retryManually() {
+            retryTask?.cancel()
+            retryTask = nil
+            automaticRetryCount = 0
+            rebuildItem(resumeAt: lastKnownTime, play: !wasSuspended)
+        }
+
+        private func installItem(for url: URL, in player: AVPlayer) {
+            statusObservation?.invalidate()
+            if let failedToEndObserver { NotificationCenter.default.removeObserver(failedToEndObserver) }
 
             let item = AVPlayerItem(url: url)
             let output = VideoFrameCapture.makeVideoOutput()
             item.add(output)
             videoOutput = output
 
-            let player = AVPlayer(playerItem: item)
-            view.player = player
-            self.captureBridge?.registerPlayer(player, ownerID: bridgeOwnerID, videoOutput: output)
-            if autoPlay && !isSuspended {
-                player.play()
+            let itemID = ObjectIdentifier(item)
+            statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+                let status = observedItem.status
+                Task { @MainActor [weak self] in
+                    // Ignore late callbacks from an item that has since been replaced by a retry.
+                    guard let self, let current = self.playerView?.player?.currentItem,
+                          ObjectIdentifier(current) == itemID else { return }
+                    self.handleItemStatus(status)
+                }
+            }
+            failedToEndObserver = NotificationCenter.default.addObserver(
+                forName: AVPlayerItem.failedToPlayToEndTimeNotification,
+                object: item,
+                queue: .main
+            ) { [weak self] note in
+                let message = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)?.localizedDescription
+                let retryable = Self.isRetryable(note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)
+                MainActor.assumeIsolated {
+                    guard let self, let current = self.playerView?.player?.currentItem,
+                          ObjectIdentifier(current) == itemID else { return }
+                    self.handleFailure(message: message, retryable: retryable)
+                }
+            }
+
+            player.replaceCurrentItem(with: item)
+            captureBridge?.registerPlayer(player, ownerID: bridgeOwnerID, videoOutput: output)
+        }
+
+        private func installTimeObserver(on player: AVPlayer) {
+            let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+            timeObserverPlayer = player
+            timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+                MainActor.assumeIsolated {
+                    guard let self, let player = self.playerView?.player,
+                          player.currentItem?.status == .readyToPlay else { return }
+                    if time.isValid, time.seconds.isFinite, time.seconds > 0 {
+                        self.lastKnownTime = time
+                    }
+                    if player.timeControlStatus == .playing {
+                        self.automaticRetryCount = 0
+                    }
+                }
             }
         }
 
+        /// Tracks the user's play / pause intent as it changes (not on a 250 ms sample), ignoring the
+        /// implicit rate drop AVFoundation applies when the item itself fails.
+        private func installPlayIntentObserver(on player: AVPlayer) {
+            playIntentObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observedPlayer, _ in
+                let isPaused = observedPlayer.timeControlStatus == .paused
+                Task { @MainActor [weak self] in
+                    guard let self, let item = self.playerView?.player?.currentItem,
+                          item.status != .failed, item.error == nil, self.retryTask == nil,
+                          self.pendingResume == nil else { return }
+                    self.wasPlaying = !isPaused
+                }
+            }
+        }
+
+        private func handleItemStatus(_ status: AVPlayerItem.Status) {
+            guard let player = playerView?.player else { return }
+            switch status {
+            case .failed:
+                let error = player.currentItem?.error as NSError?
+                handleFailure(message: error?.localizedDescription, retryable: Self.isRetryable(error))
+            case .readyToPlay:
+                if isShowingFailure {
+                    isShowingFailure = false
+                    onRecovered?()
+                }
+                if let resume = pendingResume {
+                    pendingResume = nil
+                    let itemID = player.currentItem.map(ObjectIdentifier.init)
+                    player.seek(to: resume.time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                        Task { @MainActor [weak self] in
+                            guard finished, resume.play, let self, !self.wasSuspended,
+                                  let player = self.playerView?.player,
+                                  player.currentItem.map(ObjectIdentifier.init) == itemID else { return }
+                            player.play()
+                        }
+                    }
+                }
+            default:
+                break
+            }
+        }
+
+        private func handleFailure(message: String?, retryable: Bool) {
+            guard retryTask == nil, playerView?.player != nil else { return }
+            let resumePlaying = wasPlaying && !wasSuspended
+            if retryable, automaticRetryCount < Self.automaticRetryDelays.count {
+                let delay = Self.automaticRetryDelays[automaticRetryCount]
+                automaticRetryCount += 1
+                let resumeTime = lastKnownTime
+                retryTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: delay)
+                    guard let self, !Task.isCancelled else { return }
+                    self.retryTask = nil
+                    self.rebuildItem(resumeAt: resumeTime, play: resumePlaying)
+                }
+                return
+            }
+            isShowingFailure = true
+            onUnrecoverableFailure?(message ?? "无法读取该视频文件")
+        }
+
+        private func rebuildItem(resumeAt time: CMTime, play: Bool) {
+            guard let url = currentURL, let player = playerView?.player else { return }
+            // `installItem` re-registers the same owner with the new output; skipping `unregister` keeps
+            // the clip panel's A–B loop / bounded stop for this asset intact across the retry.
+            pendingResume = (time, play)
+            installItem(for: url, in: player)
+        }
+
+        /// Unsupported / undecodable media never heals by reloading, so surface those immediately.
+        nonisolated static func isRetryable(_ error: NSError?) -> Bool {
+            guard let error else { return true }
+            if error.domain == AVFoundationErrorDomain {
+                let fatalCodes: Set<AVError.Code> = [
+                    .fileFormatNotRecognized,
+                    .fileFailedToParse,
+                    .decoderNotFound,
+                    .contentIsProtected,
+                    .contentIsNotAuthorized,
+                    .incompatibleAsset
+                ]
+                if let code = AVError.Code(rawValue: error.code), fatalCodes.contains(code) {
+                    return false
+                }
+            }
+            return true
+        }
+
         func teardown(_ view: AVPlayerView) {
+            retryTask?.cancel()
+            retryTask = nil
+            statusObservation?.invalidate()
+            statusObservation = nil
+            playIntentObservation?.invalidate()
+            playIntentObservation = nil
+            if let failedToEndObserver {
+                NotificationCenter.default.removeObserver(failedToEndObserver)
+                self.failedToEndObserver = nil
+            }
+            if let timeObserverToken {
+                timeObserverPlayer?.removeTimeObserver(timeObserverToken)
+                self.timeObserverToken = nil
+            }
+            timeObserverPlayer = nil
             captureBridge?.unregister(ownerID: bridgeOwnerID)
             videoOutput = nil
             view.player?.pause()
             view.player?.replaceCurrentItem(with: nil)
             view.player = nil
             currentURL = nil
+            automaticRetryCount = 0
+            lastKnownTime = .zero
+            wasPlaying = false
+            pendingResume = nil
+            isShowingFailure = false
         }
     }
 
@@ -2098,7 +2387,11 @@ struct QuickLookVideoPlayerView: NSViewRepresentable {
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
         view.controlsStyle = .floating
-        context.coordinator.attach(
+        let coordinator = context.coordinator
+        coordinator.onUnrecoverableFailure = onUnrecoverableFailure
+        coordinator.onRecovered = onRecovered
+        coordinator.lastManualRetryToken = manualRetryToken
+        coordinator.attach(
             url: url,
             to: view,
             autoPlay: autoPlay,
@@ -2109,8 +2402,12 @@ struct QuickLookVideoPlayerView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: AVPlayerView, context: Context) {
-        if context.coordinator.currentURL != url {
-            context.coordinator.attach(
+        let coordinator = context.coordinator
+        coordinator.onUnrecoverableFailure = onUnrecoverableFailure
+        coordinator.onRecovered = onRecovered
+        if coordinator.currentURL != url {
+            coordinator.lastManualRetryToken = manualRetryToken
+            coordinator.attach(
                 url: url,
                 to: nsView,
                 autoPlay: autoPlay,
@@ -2119,8 +2416,12 @@ struct QuickLookVideoPlayerView: NSViewRepresentable {
             )
             return
         }
-        if context.coordinator.wasSuspended != isPlaybackSuspended {
-            context.coordinator.wasSuspended = isPlaybackSuspended
+        if coordinator.lastManualRetryToken != manualRetryToken {
+            coordinator.lastManualRetryToken = manualRetryToken
+            coordinator.retryManually()
+        }
+        if coordinator.wasSuspended != isPlaybackSuspended {
+            coordinator.wasSuspended = isPlaybackSuspended
             if isPlaybackSuspended {
                 nsView.player?.pause()
             }
@@ -2341,6 +2642,7 @@ struct QuickLookAudioStudioCard: View {
                         .frame(width: 44, height: 44)
                         .background(accent, in: Circle())
                 }
+                .accessibilityLabel(playback.isPlaying ? "暂停" : "播放")
                 .buttonStyle(CharkleTactileButtonStyle())
                 .disabled(fileURL == nil)
 

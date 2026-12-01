@@ -685,3 +685,256 @@ async fn release_all_downloaded_video_cache_respects_pinned_and_protects_standal
     assert_eq!(evicted.budget_bytes, configured_budget);
     assert!(engine.cached_original_path(&standalone).is_some());
 }
+
+fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn mp4_full_box(fourcc: &[u8; 4], version: u8, flags: [u8; 3], payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + payload.len());
+    body.push(version);
+    body.extend_from_slice(&flags);
+    body.extend_from_slice(payload);
+    mp4_box(fourcc, &body)
+}
+
+fn build_synthetic_mp4_1080p_30fps() -> Vec<u8> {
+    let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isomavc1mp41");
+
+    // mvhd: timescale 1000, duration 10_000 (10.0s)
+    let mut mvhd_payload = vec![0u8; 96];
+    mvhd_payload[8..12].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd_payload[12..16].copy_from_slice(&10_000u32.to_be_bytes());
+    let mvhd = mp4_full_box(b"mvhd", 0, [0, 0, 0], &mvhd_payload);
+
+    // Video track: 1920x1080 H.264 30fps, 300 samples * 10000 bytes = 2.4 Mbps
+    let mut v_tkhd = vec![0u8; 80];
+    v_tkhd[8..12].copy_from_slice(&1u32.to_be_bytes());
+    v_tkhd[36..40].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    v_tkhd[52..56].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    v_tkhd[68..72].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    v_tkhd[72..76].copy_from_slice(&(1920u32 << 16).to_be_bytes());
+    v_tkhd[76..80].copy_from_slice(&(1080u32 << 16).to_be_bytes());
+    let tkhd_v = mp4_full_box(b"tkhd", 0, [0, 0, 3], &v_tkhd);
+
+    let mut v_mdhd = vec![0u8; 20];
+    v_mdhd[8..12].copy_from_slice(&30_000u32.to_be_bytes());
+    v_mdhd[12..16].copy_from_slice(&300_000u32.to_be_bytes());
+    let mdhd_v = mp4_full_box(b"mdhd", 0, [0, 0, 0], &v_mdhd);
+
+    let mut v_hdlr = vec![0u8; 21];
+    v_hdlr[4..8].copy_from_slice(b"vide");
+    let hdlr_v = mp4_full_box(b"hdlr", 0, [0, 0, 0], &v_hdlr);
+
+    let avcc = mp4_box(b"avcC", &[1, 100, 0, 40, 0xFF, 0xE0, 0]);
+    let mut avc1_payload = vec![0u8; 78];
+    avc1_payload[24..26].copy_from_slice(&1920u16.to_be_bytes());
+    avc1_payload[26..28].copy_from_slice(&1080u16.to_be_bytes());
+    avc1_payload.extend_from_slice(&avcc);
+    let avc1 = mp4_box(b"avc1", &avc1_payload);
+    let mut v_stsd = vec![0u8; 4];
+    v_stsd[0..4].copy_from_slice(&1u32.to_be_bytes());
+    v_stsd.extend_from_slice(&avc1);
+    let stsd_v = mp4_full_box(b"stsd", 0, [0, 0, 0], &v_stsd);
+
+    let mut v_stts = Vec::new();
+    v_stts.extend_from_slice(&1u32.to_be_bytes());
+    v_stts.extend_from_slice(&300u32.to_be_bytes());
+    v_stts.extend_from_slice(&1000u32.to_be_bytes());
+    let stts_v = mp4_full_box(b"stts", 0, [0, 0, 0], &v_stts);
+
+    let mut v_stsz = Vec::new();
+    v_stsz.extend_from_slice(&10_000u32.to_be_bytes());
+    v_stsz.extend_from_slice(&300u32.to_be_bytes());
+    let stsz_v = mp4_full_box(b"stsz", 0, [0, 0, 0], &v_stsz);
+
+    let stbl_v = mp4_box(b"stbl", &[stsd_v, stts_v, stsz_v].concat());
+    let minf_v = mp4_box(b"minf", &stbl_v);
+    let mdia_v = mp4_box(b"mdia", &[mdhd_v, hdlr_v, minf_v].concat());
+    let trak_v = mp4_box(b"trak", &[tkhd_v, mdia_v].concat());
+
+    // Audio track: AAC 48kHz stereo, 160 kbps
+    let mut a_mdhd = vec![0u8; 20];
+    a_mdhd[8..12].copy_from_slice(&48_000u32.to_be_bytes());
+    a_mdhd[12..16].copy_from_slice(&480_000u32.to_be_bytes());
+    let mdhd_a = mp4_full_box(b"mdhd", 0, [0, 0, 0], &a_mdhd);
+
+    let mut a_hdlr = vec![0u8; 21];
+    a_hdlr[4..8].copy_from_slice(b"soun");
+    let hdlr_a = mp4_full_box(b"hdlr", 0, [0, 0, 0], &a_hdlr);
+
+    let mut mp4a_payload = vec![0u8; 28];
+    mp4a_payload[16..18].copy_from_slice(&2u16.to_be_bytes());
+    mp4a_payload[24..26].copy_from_slice(&48_000u16.to_be_bytes());
+    let mp4a = mp4_box(b"mp4a", &mp4a_payload);
+    let mut a_stsd = vec![0u8; 4];
+    a_stsd[0..4].copy_from_slice(&1u32.to_be_bytes());
+    a_stsd.extend_from_slice(&mp4a);
+    let stsd_a = mp4_full_box(b"stsd", 0, [0, 0, 0], &a_stsd);
+
+    let mut a_stsz = Vec::new();
+    a_stsz.extend_from_slice(&400u32.to_be_bytes());
+    a_stsz.extend_from_slice(&500u32.to_be_bytes());
+    let stsz_a = mp4_full_box(b"stsz", 0, [0, 0, 0], &a_stsz);
+
+    let stbl_a = mp4_box(b"stbl", &[stsd_a, stsz_a].concat());
+    let minf_a = mp4_box(b"minf", &stbl_a);
+    let mdia_a = mp4_box(b"mdia", &[mdhd_a, hdlr_a, minf_a].concat());
+    let trak_a = mp4_box(b"trak", &mdia_a);
+
+    let moov = mp4_box(b"moov", &[mvhd, trak_v, trak_a].concat());
+    let mdat = mp4_box(b"mdat", &vec![0u8; 512]);
+    [ftyp, moov, mdat].concat()
+}
+
+#[tokio::test]
+async fn video_ingest_attach_hydrate_and_release_manage_technical_video_metadata() {
+    let tmp = tempdir().unwrap();
+    let engine = LiveCharkleEngine::open(tmp.path()).unwrap();
+    let db = LibraryDatabase::open(&tmp.path().join("Library.sqlite3")).unwrap();
+
+    let mp4_bytes = build_synthetic_mp4_1080p_30fps();
+    let standalone_path = tmp.path().join("demo-1080p.mp4");
+    std::fs::write(&standalone_path, &mp4_bytes).unwrap();
+
+    // 1. Standalone local video ingest extracts full video specs and native dimensions
+    let imported = engine
+        .ingest(vec![CaptureInput::FilePath(standalone_path)], None, None)
+        .await
+        .unwrap();
+    let video = imported.into_iter().next().unwrap();
+    assert_eq!(video.media_kind, MediaKind::Video);
+    assert_eq!(video.pixel_width, 1920);
+    assert_eq!(video.pixel_height, 1080);
+    assert!((video.duration_seconds.unwrap() - 10.0).abs() < 0.05);
+    let meta = video
+        .rich_metadata
+        .as_ref()
+        .and_then(|r| r.video_metadata.as_ref())
+        .expect("standalone video ingest should persist video_metadata");
+    assert_eq!(meta.container_format.as_deref(), Some("MP4"));
+    assert_eq!(meta.video_codec.as_deref(), Some("H.264"));
+    assert_eq!(meta.width, Some(1920));
+    assert_eq!(meta.height, Some(1080));
+    assert!((meta.frame_rate.unwrap() - 30.0).abs() < 0.05);
+    assert_eq!(meta.audio_codec.as_deref(), Some("AAC"));
+    assert_eq!(meta.audio_sample_rate, Some(48_000));
+    assert_eq!(meta.audio_channels, Some(2));
+    assert!(meta.video_bitrate_bps.unwrap() > 2_000_000);
+
+    // 2. Simulate legacy video asset lacking `video_metadata` and lazily hydrate it
+    let mut legacy = video.clone();
+    legacy.pixel_width = 0;
+    legacy.pixel_height = 0;
+    legacy.duration_seconds = None;
+    if let Some(ref mut rich) = legacy.rich_metadata {
+        rich.video_metadata = None;
+    }
+    db.save_asset_locally(&legacy, false).unwrap();
+    let hydrated = engine
+        .hydrate_video_metadata(video.id)
+        .unwrap()
+        .expect("hydrate_video_metadata should restore specs");
+    assert_eq!(hydrated.pixel_width, 1920);
+    assert_eq!(hydrated.pixel_height, 1080);
+    assert_eq!(
+        hydrated
+            .rich_metadata
+            .as_ref()
+            .and_then(|r| r.video_metadata.as_ref())
+            .and_then(|m| m.video_codec.as_deref()),
+        Some("H.264")
+    );
+
+    // 3. Attaching local video to a Bilibili bookmark stores video_metadata WITHOUT clobbering
+    //    the bookmark's 1280x720 cover aspect ratio, and releasing cache clears local video_metadata
+    let cover_png = {
+        let img =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(1280, 720, Rgba([20, 30, 50, 255])));
+        MediaArtwork::encode_png(&img).unwrap()
+    };
+    let post_meta = SocialPostMetadata {
+        platform: SocialPlatform::Bilibili,
+        author_name: "monet".to_string(),
+        author_handle: "UP 370703069".to_string(),
+        author_avatar_url: None,
+        published_at_text: Some("2026-08-14".to_string()),
+        body_text: "MV".to_string(),
+        quoted_author: None,
+        quoted_text: None,
+        article_title: Some("MV Bookmark".to_string()),
+        media_urls: vec![],
+        media_thumbnail_urls: vec![],
+        attachments: vec![SocialMediaAttachment::new(
+            SocialMediaAttachmentKind::Video,
+            "https://www.bilibili.com/video/BV1GJ411x7h7",
+            None,
+        )],
+        has_video: true,
+        video_url: Some("https://www.bilibili.com/video/BV1GJ411x7h7".to_string()),
+        reply_count: None,
+        repost_count: None,
+        like_count: None,
+        view_count: None,
+        original_url: "https://www.bilibili.com/video/BV1GJ411x7h7".to_string(),
+        media_fetch_failed: false,
+        video_duration_seconds: Some(236.0),
+        video_summary: None,
+        video_outline: vec![],
+        video_id: Some("BV1GJ411x7h7".to_string()),
+        video_cid: Some(998877),
+    };
+    let bm = engine
+        .ingest(
+            vec![CaptureInput::SocialBookmark {
+                metadata: Box::new(post_meta),
+                cover_image_data: Some(cover_png),
+                tags: vec![],
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(bm.pixel_width, 1280);
+    assert_eq!(bm.pixel_height, 720);
+
+    let staged_bm_mp4 = tmp.path().join("bm-download.mp4");
+    std::fs::write(&staged_bm_mp4, &mp4_bytes).unwrap();
+    let attached = engine
+        .attach_video_file_to_bookmark(bm.id, &staged_bm_mp4, None)
+        .await
+        .unwrap();
+    // Cover dims preserved for Masonry layout
+    assert_eq!(attached.pixel_width, 1280);
+    assert_eq!(attached.pixel_height, 720);
+    // True video specs attached in rich_metadata.video_metadata
+    let bm_vmeta = attached
+        .rich_metadata
+        .as_ref()
+        .and_then(|r| r.video_metadata.as_ref())
+        .expect("bookmark video_metadata should be extracted on attach");
+    assert_eq!(bm_vmeta.width, Some(1920));
+    assert_eq!(bm_vmeta.height, Some(1080));
+    assert_eq!(bm_vmeta.video_codec.as_deref(), Some("H.264"));
+    assert_eq!(bm_vmeta.container_format.as_deref(), Some("MP4"));
+
+    // Releasing downloaded bookmark video back to online stub clears stale local video_metadata
+    let release = engine
+        .release_bookmark_local_videos(&[attached.id], true)
+        .unwrap();
+    assert_eq!(release.released_asset_ids.len(), 1);
+    let after_release = engine.fetch_asset(attached.id).unwrap().unwrap();
+    assert!(after_release
+        .rich_metadata
+        .as_ref()
+        .and_then(|r| r.video_metadata.as_ref())
+        .is_none());
+}

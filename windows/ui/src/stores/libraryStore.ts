@@ -718,6 +718,7 @@ export interface LibraryState {
   ) => Promise<AssetRecord | null>;
   deleteVideoClipAnnotation: (assetId: string, clipId: string) => Promise<AssetRecord | null>;
   hydrateImageMetadata: (id: string) => Promise<AssetRecord | null>;
+  hydrateVideoMetadata: (id: string) => Promise<AssetRecord | null>;
   enrichAssets: (assetIds: string[], destination: SidebarDestination) => Promise<AssetRecord[]>;
   markAssetOpened: (id: string) => Promise<void>;
   patchSingleAssetInMemory: (asset: AssetRecord) => void;
@@ -2031,6 +2032,14 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
 
   async hydrateImageMetadata(id) {
     const updated = await getTransport().hydrateImageMetadata(id);
+    if (updated) {
+      get().patchSingleAssetInMemory(updated);
+    }
+    return updated;
+  },
+
+  async hydrateVideoMetadata(id) {
+    const updated = await getTransport().hydrateVideoMetadata(id);
     if (updated) {
       get().patchSingleAssetInMemory(updated);
     }

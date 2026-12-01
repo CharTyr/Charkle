@@ -375,6 +375,7 @@ public struct SettingsSheetFeedbackBanner: View {
                     .font(.system(size: 9.5, weight: .bold))
                     .foregroundStyle(.secondary)
             }
+            .accessibilityLabel("关闭提示")
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 11)

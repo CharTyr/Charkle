@@ -519,6 +519,7 @@ public struct AISettingsPane: View {
                                     .font(.system(size: 11.5))
                             }
                         }
+                        .accessibilityLabel("刷新模型列表")
                         .buttonStyle(SettingsSecondaryButtonStyle())
                         .disabled(syncAndAI.isLoadingChatGPTModels)
                     }

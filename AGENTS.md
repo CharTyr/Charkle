@@ -43,7 +43,7 @@ Managed by Trellis. Edits outside this block are preserved; edits inside may be 
   - Handle window-wide shortcuts like Spacebar Quick Look via a root `NSEvent` local monitor (`WindowKeyEventBridge`) so `firstResponder` drift across Sidebar/Toolbar/Inspector never breaks previews; always respect active sheets/alerts and `NSText`/`NSTextView`/`NSTextField` editing.
   - Resign underlying text focus when opening Quick Look, and suspend underlying canvas monitors (`isOverlayPresented`) while Quick Look or modal overlays are presented.
 - **Quick Look & Inspector Continuity**:
-  - Reuse the full-height `300pt` `InspectorView` inside Quick Look rather than building a shrunk or read-only drawer, and keep visibility (`coordinator.isInspectorVisible`) plus active tab (`coordinator.selectedInspectorTab`) synchronized 1:1 with the main workspace.
+  - Reuse the full-height `300pt` `InspectorView` inside Quick Look rather than building a shrunk or read-only drawer, and keep visibility (`coordinator.isInspectorVisible`) plus active tab (`coordinator.selectedInspectorTab`) synchronized 1:1 with the main workspace. Exception: when a per-format Quick Look rule or global cinema mode is active, visibility follows the rule; a manual toggle persists for the Quick Look session only while the next item's rule-resolved default is unchanged (see `.trellis/spec/macos/native-design-system.md` §3).
 - **Full-Row Expandable Hit Targets**:
   - Never use bare SwiftUI `DisclosureGroup` on macOS (it only accepts clicks on its tiny leading chevron). Always use `CharkleDisclosureGroup` (or full-width `.buttonStyle(.plain)` headers with `.contentShape(Rectangle())` and hover feedback) for collapsible sections.
 - **Photos-Style Gallery Zoom (`VirtualizedMasonryView`)**:

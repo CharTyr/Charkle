@@ -390,6 +390,7 @@ public struct CharkleHierarchicalFolderScopeTree: View {
                         .frame(width: 22, height: 26)
                         .contentShape(Rectangle())
                 }
+                .accessibilityLabel(isExpanded ? "收起" : "展开")
                 .buttonStyle(.plain)
             } else if id != nil {
                 Spacer().frame(width: 22)

@@ -178,6 +178,7 @@ import {
   type VideoDownloadToolchainStatus,
   type VideoPlatformAccountStatus,
   type VideoQualityOption,
+  type VideoStreamMetadataEvent,
   type VideoStreamPlaybackPlan,
   type VideoToolInstallProgress,
   type VideoToolsInstallResult,
@@ -232,6 +233,7 @@ export interface CharkleEventHandlers {
   onPinterestBoardImportProgress?: (progress: PinterestBoardImportProgress) => void;
   onVideoAuthChanged?: (event: VideoAuthChangedEvent) => void;
   onVideoToolsInstallProgress?: (progress: VideoToolInstallProgress) => void;
+  onVideoStreamMetadata?: (event: VideoStreamMetadataEvent) => void;
 }
 
 export interface CharkleTransport {
@@ -261,6 +263,7 @@ export interface CharkleTransport {
   similarAssets(assetId: string, limit?: number): Promise<ScoredAsset[]>;
   suggestFolder(assetId: string): Promise<FolderSuggestion | null>;
   hydrateImageMetadata(id: string): Promise<AssetRecord | null>;
+  hydrateVideoMetadata(id: string): Promise<AssetRecord | null>;
   refreshRichAsset(id: string): Promise<AssetRecord>;
   importMaterialPackages(
     paths: string[],
@@ -659,6 +662,10 @@ export class TauriTransport implements CharkleTransport {
 
   hydrateImageMetadata(id: string): Promise<AssetRecord | null> {
     return invoke('hydrate_image_metadata', { id });
+  }
+
+  hydrateVideoMetadata(id: string): Promise<AssetRecord | null> {
+    return invoke('hydrate_video_metadata', { id });
   }
 
   refreshRichAsset(id: string): Promise<AssetRecord> {
@@ -1823,6 +1830,13 @@ export class TauriTransport implements CharkleTransport {
         }),
       );
     }
+    if (handlers.onVideoStreamMetadata) {
+      registrations.push(() =>
+        listen<VideoStreamMetadataEvent>('video:stream-metadata', (e) => {
+          if (!disposed) handlers.onVideoStreamMetadata?.(e.payload);
+        }),
+      );
+    }
 
     try {
       await Promise.all(
@@ -2652,6 +2666,10 @@ export class InMemoryMockTransport implements CharkleTransport {
   }
 
   async hydrateImageMetadata(id: string): Promise<AssetRecord | null> {
+    return this.fetchAsset(id);
+  }
+
+  async hydrateVideoMetadata(id: string): Promise<AssetRecord | null> {
     return this.fetchAsset(id);
   }
 
