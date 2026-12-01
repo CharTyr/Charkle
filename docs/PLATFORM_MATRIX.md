@@ -10,8 +10,8 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **macOS 原生端** | `Sources/` | **`v1.6.0`**（Build 14） | Swift 6.2 · SwiftUI + AppKit + Metal · `CharkleCore` | `Charkle-*-arm64.dmg` + 应用内自更新 |
 | **iOS / iPadOS 原生端** | `ios/` | **`v1.5.1`**（Build 13） | Swift 6.2 · SwiftUI + UIKit · 共享 `CharkleCore` | Xcode / TestFlight / IPA |
-| **Windows 原生端** | `windows/` | **`v1.5.1`** | Tauri v2 · Rust 1.85 (`charkle-core`) · React 19 Fluent 2 | `Charkle_*_x64-setup.exe`（NSIS）+ 应用内自更新 |
-| **Android 原生端** | `android/` | **`v1.5.0-alpha01`**（已合入主干，持续迭代） | Kotlin · Jetpack Compose M3 Expressive · UniFFI 共享 `charkle-core` | Debug / Release APK（arm64-v8a / x86_64） |
+| **Windows 原生端** | `windows/` | **`v1.6.0`** | Tauri v2 · Rust 1.85 (`charkle-core`) · React 19 Fluent 2 | `Charkle_*_x64-setup.exe`（NSIS）+ 应用内自更新 |
+| **Android 原生端** | `android/` | **`v1.6.0`** | Kotlin · Jetpack Compose M3 Expressive · UniFFI 共享 `charkle-core` | Debug / Release APK（arm64-v8a / x86_64） |
 | **Web / Cloudflare Workers** | `web/` | **`v1.0` + R4 / R2 演进** | TypeScript · Node.js `node:sqlite` + Hono + React 19 / Cloudflare DO + R2 | Docker 镜像 / Cloudflare Workers |
 | **浏览器扩展** | `Resources/BrowserExtension/` | **`v1.4.0`** | Manifest V3（零构建 JS）+ macOS Safari `.appex` | 随桌面包内置 / Chromium 解压加载 |
 | **Figma / FigJam 桥接** | `Resources/FigmaPlugin/` ≡ `web/figma-plugin/` | **`v1.0`** | Figma Plugin API (`dynamic-page`) | 随桌面与 Web 包内置 |

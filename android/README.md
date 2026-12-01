@@ -1,4 +1,4 @@
-# Charkle for Android (`v1.5.0` / Google Material 3 Expressive + Adaptive)
+# Charkle for Android (`v1.6.0` / Google Material 3 Expressive + Adaptive)
 
 Native **Android** client built with **Kotlin + Jetpack Compose**, designed around authentic **Google Material 3 (M3 Expressive + M3 Adaptive)** interaction patterns — thumb-zone floating 4-destination navigation + primary Capture FAB, zero left-drawer edge-back conflict, unified full-screen M3 Search & Quick Jump, vertical swipe-to-dismiss immersive viewer with two-stage Inspector BottomSheet, horizontal swipe-card Inbox triage, full-screen hierarchical Settings (2-pane List-Detail on tablets), and high-purity studio neutral surfaces (`#F5F5F6` / `#141518`). Directly shares the platform-agnostic Rust core ([`windows/crates/charkle-core`](../windows/crates/charkle-core)) via **UniFFI** for 100% lossless `/.charkle/` bidirectional sync parity with macOS, iOS/iPadOS, Windows, and Web.
 
