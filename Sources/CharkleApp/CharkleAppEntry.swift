@@ -1178,7 +1178,11 @@ struct CharkleApp: App {
                     pasteAndMove?()
                 }
                 .keyboardShortcut("v", modifiers: [.command, .option])
-                .disabled(pasteAndMove == nil || Self.isEditingTextInKeyWindow())
+                // Not gated on the first responder: commands are not re-evaluated when focus leaves a
+                // text field, so that check would leave the item stuck disabled. pasteAndMove() itself
+                // ignores the request while text is being edited, and the main window's key monitor
+                // consumes ⌘⌥V before this menu shortcut can fire twice.
+                .disabled(pasteAndMove == nil)
 
                 Button("移至废纸篓") {
                     if Self.isEditingTextInKeyWindow() {
