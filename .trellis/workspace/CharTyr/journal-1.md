@@ -136,3 +136,60 @@ Consolidated dev milestones into main via PR #3–#10, verified and fixed all 13
 ### Next Steps
 
 - When cutting the next versioned release, build DMG via ./scripts/build-dmg.sh --rebuild and coordinate with Windows installer upload
+
+
+## Session 4: iOS 1.6.0 跟进 macOS 并发版
+<!-- trellis-session: v=2 fp=47120dc0240385ea -->
+
+**Date**: 2026-12-01
+**Task**: iOS 1.6.0 跟进 macOS 并发版
+**Package**: macos
+**Branch**: `dev`
+
+### Summary
+
+补齐 iOS 与 macOS v1.6.0 的 16 项差距：视频本地优先播放、播放租约、失败恢复与影院模式；视频工作台（片段标注、平台登录、画质下载）；检查器视频规格、iPad 板块与侧栏重排、透明图暗色底、非文档版本并排/卷帘对比；真实操作回执与防重复提交、视频筛选含书签、自定义拖拽排序；AI 闭集打标设置与批量入口。iOS 升版 1.6.0/Build 14，经 kimi-k31 审查修复全部中高问题，合并协作者的 Windows/Android 提交，PR #23 合入 main，未签名 IPA 与 iOS 说明追加到 v1.6.0 Release。新增 .trellis/spec/ios/index.md 并更新平台文档。
+
+### Main Changes
+
+- 新增 iOS 工程契约规范 .trellis/spec/ios/index.md
+- iOS 版本号 6 处统一并由 MobileVersionConsistencyTests 守卫
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `cf985a5` | docs(trellis): plan iOS 1.6.0 parity (playback, inspector, studio, library, tagging, release) |
+| `364653a` | refactor(core,macos): share video playback recovery policy |
+| `f27611c` | feat(ios): reliable video playback with bound local videos, leases and cinema mode |
+| `9271699` | fix(ios): close playback lease, PiP and audio session gaps found in review |
+| `56529f4` | feat(ios): dark-safe checkerboard for transparent images and lazy alpha thumbnails |
+| `84595fb` | feat(ios): video specs inspector section, ordered inspector and iPad preview height |
+| `2a34abf` | feat(ios): reorderable iPad sidebar groups |
+| `e8ce419` | feat(ios): side-by-side and curtain compare for non-document version stacks |
+| `3f26679` | fix(ios): harden version compare, sidebar drops and spec hydration from review |
+| `8f3efb6` | feat(core): iOS-native video quality probing and download |
+| `b51c344` | fix(core): validate iOS video downloads and tighten credential and probe safety |
+| `951ed5b` | feat(ios): video studio with clip editing, platform sign-in and quality picker |
+| `ce8adf3` | feat(ios): real operation outcomes, video filter folding and custom drag order |
+| `c2dabaa` | feat(ios): AI closed-set tagging settings, batch tagging and progress |
+| `2807dc5` | chore(ios): bump to 1.6.0 (Build 14) and update platform docs |
+| `412914c` | fix(ios): keep stack cards in custom order and block duplicate submits |
+| `7aa31d5` | fix(ios): show feedback in the preview and keep selection on rejected tagging |
+| `3ea2740` | fix(ios): make AI tagging stop immediately and report only real changes |
+| `e379e55` | docs(trellis): record iOS 1.6.0 validation and review results |
+| `2c1a7f0` | docs(trellis): record iOS 1.6.0 release and merge |
+| `d15b40d` | docs(spec,ios): add iOS engineering contracts and refresh platform baselines |
+
+### Testing
+
+- [OK] swift build --build-tests -Xswiftc -warnings-as-errors && swift test --skip-build（443 项通过）
+- [OK] iOS 模拟器构建与未签名 Release 真机构建通过；扩展 25 项与 Figma 插件测试通过
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- ARCHITECTURE/PLATFORM_MATRIX 中 Windows 的功能矩阵单元格可能需要按 5dfc475 更新（由 Windows 负责人确认）
