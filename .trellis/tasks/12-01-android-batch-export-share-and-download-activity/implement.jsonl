@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/android/index.md", "reason": "Android 架构与 UniFFI 线程安全约束（严禁修改 windows/Cargo.toml 成员列表，主线程零磁盘 IO）。"}
+{"file": ".trellis/spec/android/m3-expressive-design-system.md", "reason": "多选连接按钮组与底部下载活动卡片的 M3 Expressive 视觉及动效规范。"}
