@@ -105,9 +105,10 @@ extension MobileAppStore {
 
     // MARK: - On-Demand Video Spec Hydration
 
-    /// Fills in `videoMetadata` for a cached local video that has none yet (older imports). The engine
-    /// probes during `fetchAsset`; a selection change that cancels this task is not recorded as attempted,
-    /// and a new `contentHash` (re-download / replaced original) allows another try.
+    /// Fills in `videoMetadata` for a cached local video that has none yet (older imports); the engine probes
+    /// during `fetchAsset`. The probe runs in its own task so paging away never abandons it half-way: a later
+    /// selection of the same video awaits the running probe instead of skipping, and a new `contentHash`
+    /// (re-downloaded or replaced original) allows another attempt.
     func hydrateVideoMetadataIfNeeded(for assetID: UUID) async {
         guard let asset = liveAsset(id: assetID),
               !asset.isTrashed,
@@ -117,19 +118,25 @@ extension MobileAppStore {
             return
         }
         let attemptKey = "\(assetID.uuidString)|\(asset.contentHash)"
-        guard !videoMetadataHydrationAttemptedKeys.contains(attemptKey),
-              videoMetadataHydrationInFlightIDs.insert(assetID).inserted else {
+        guard !videoMetadataHydrationAttemptedKeys.contains(attemptKey) else { return }
+        if let running = videoMetadataHydrationTasks[assetID] {
+            await running.value
             return
         }
-        defer { videoMetadataHydrationInFlightIDs.remove(assetID) }
-        let fetched = try? await engine.fetchAsset(id: assetID)
-        guard !Task.isCancelled else { return }
-        videoMetadataHydrationAttemptedKeys.insert(attemptKey)
-        guard let updated = fetched,
-              updated.richMetadata?.videoMetadata?.isEmpty == false,
-              liveAsset(id: assetID) != nil else {
-            return
+        let engine = self.engine
+        let probe = Task { @MainActor [weak self] in
+            let fetched = try? await engine.fetchAsset(id: assetID)
+            guard let self else { return }
+            self.videoMetadataHydrationTasks[assetID] = nil
+            self.videoMetadataHydrationAttemptedKeys.insert(attemptKey)
+            guard let updated = fetched,
+                  updated.richMetadata?.videoMetadata?.isEmpty == false,
+                  self.liveAsset(id: assetID) != nil else {
+                return
+            }
+            self.applyHydratedAsset(updated)
         }
-        applyHydratedAsset(updated)
+        videoMetadataHydrationTasks[assetID] = probe
+        await probe.value
     }
 }

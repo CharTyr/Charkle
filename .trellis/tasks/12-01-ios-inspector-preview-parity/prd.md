@@ -71,13 +71,13 @@ iOS/iPadOS 检查器与预览补齐 macOS 的视频规格板块、检查器与�
 
 ## Acceptance Criteria
 
-- [ ] 源码断言：
-  - [ ] `.videoSpecs` 板块、`hasDisplayableSpecs` 门控、视频书签显示「封面尺寸」、`hydrateVideoMetadataIfNeeded` 取消安全。
-  - [ ] 检查器顺序、预览高度、侧栏顺序的持久化键，并使用 `normalizedOrder` 和 `stepping`。
-  - [ ] 缩略图快速路径受 `needsLazyAlphaThumbnailUpgrade` 门控；棋盘格接入各处。
-  - [ ] 新增 `MobileVisualVersionCompareView`，对比路由排在视频分支之前；`Esc` 先退出对比。
-- [ ] 现有测试 `SidebarAndInspectorCustomizationTests`、`VideoSpecInspectorTests`、`VisualCompareAndCustomReorderTests` 扩展后通过。
-- [ ] macOS 严格构建与全量测试通过；iOS 模拟器构建成功；新文件已登记到 pbxproj，并通过 iOS 设计规范扫描。
+- [x] 源码断言：
+  - [x] `.videoSpecs` 板块、`hasDisplayableSpecs` 门控、视频书签显示「封面尺寸」、`hydrateVideoMetadataIfNeeded` 取消安全。
+  - [x] 检查器顺序、预览高度、侧栏顺序的持久化键，并使用 `normalizedOrder` 和 `stepping`。
+  - [x] 缩略图快速路径受 `needsLazyAlphaThumbnailUpgrade` 门控；棋盘格接入各处。
+  - [x] 新增 `MobileVisualVersionCompareView`，对比路由排在视频分支之前；`Esc` 先退出对比。
+- [x] 现有测试 `SidebarAndInspectorCustomizationTests`、`VideoSpecInspectorTests`、`VisualCompareAndCustomReorderTests` 扩展后通过。
+- [x] macOS 严格构建与全量测试通过；iOS 模拟器构建成功；新文件已登记到 pbxproj，并通过 iOS 设计规范扫描。
 
 ## Out of Scope
 

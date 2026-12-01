@@ -46,6 +46,7 @@
 		A10000270000000000000001 /* MobileAudioSessionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000270000000000000001 /* MobileAudioSessionCoordinator.swift */; };
 		A10000280000000000000001 /* MobileAlphaBackdrop.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000280000000000000001 /* MobileAlphaBackdrop.swift */; };
 		A10000290000000000000001 /* MobileAppStore+InspectorLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000290000000000000001 /* MobileAppStore+InspectorLayout.swift */; };
+		A100002A0000000000000001 /* MobileVisualVersionCompareView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100002A0000000000000001 /* MobileVisualVersionCompareView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -115,6 +116,7 @@
 		B10000270000000000000001 /* MobileAudioSessionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileAudioSessionCoordinator.swift; sourceTree = "<group>"; };
 		B10000280000000000000001 /* MobileAlphaBackdrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileAlphaBackdrop.swift; sourceTree = "<group>"; };
 		B10000290000000000000001 /* MobileAppStore+InspectorLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileAppStore+InspectorLayout.swift"; sourceTree = "<group>"; };
+		B100002A0000000000000001 /* MobileVisualVersionCompareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileVisualVersionCompareView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -196,6 +198,7 @@
 		G10000050000000000000001 /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				B100002A0000000000000001 /* MobileVisualVersionCompareView.swift */,
 				B10000260000000000000001 /* MobileVideoPlaybackBridge.swift */,
 				B10000080000000000000001 /* RootShellView.swift */,
 				B10000090000000000000001 /* SidebarNavigationView.swift */,
@@ -355,6 +358,7 @@
 				A10000050000000000000001 /* MobileEmptyStateView.swift in Sources */,
 				A10000060000000000000001 /* MobileThumbnailCache.swift in Sources */,
 				A10000070000000000000001 /* MobileAppStore.swift in Sources */,
+				A100002A0000000000000001 /* MobileVisualVersionCompareView.swift in Sources */,
 				A10000290000000000000001 /* MobileAppStore+InspectorLayout.swift in Sources */,
 				A10000280000000000000001 /* MobileAlphaBackdrop.swift in Sources */,
 				A10000270000000000000001 /* MobileAudioSessionCoordinator.swift in Sources */,

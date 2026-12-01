@@ -95,7 +95,7 @@ final class MobileAppStore {
     @ObservationIgnored
     var videoMetadataHydrationAttemptedKeys: Set<String> = []
     @ObservationIgnored
-    var videoMetadataHydrationInFlightIDs: Set<UUID> = []
+    var videoMetadataHydrationTasks: [UUID: Task<Void, Never>] = [:]
     private(set) var recentFolderIDs: [UUID] = []
     var folders: [FolderRecord] = [] {
         didSet { rebuildFolderCaches() }

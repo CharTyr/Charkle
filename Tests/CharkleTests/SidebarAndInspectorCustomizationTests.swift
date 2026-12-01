@@ -268,4 +268,61 @@ struct SidebarAndInspectorCustomizationTests {
         #expect(macMasonry.contains("AlphaTransparencyStage.cgPatternColor(isDark: isDark)"))
         #expect(macQuickLook.contains("CharkleAlphaBackdropView()"))
     }
+
+    @Test("iOS persists inspector order, iPad preview height and sidebar order, and gates the alpha fast path")
+    func iosInspectorSidebarAndAlphaContracts() throws {
+        let store = try readSource("ios/CharkleMobile/Stores/MobileAppStore.swift")
+        let layout = try readSource("ios/CharkleMobile/Stores/MobileAppStore+InspectorLayout.swift")
+        let detail = try readSource("ios/CharkleMobile/Views/AssetDetailView.swift")
+        let sidebar = try readSource("ios/CharkleMobile/Views/SidebarNavigationView.swift")
+        let controls = try readSource("ios/CharkleMobile/DesignSystem/MobileControls.swift")
+        let cache = try readSource("ios/CharkleMobile/Stores/MobileThumbnailCache.swift")
+        let backdrop = try readSource("ios/CharkleMobile/DesignSystem/MobileAlphaBackdrop.swift")
+        let masonry = try readSource("ios/CharkleMobile/Views/MasonryGalleryView.swift")
+        let compact = try readSource("ios/CharkleMobile/Views/MobileCompactIndexGalleryView.swift")
+
+        // Persistence keys and Core normalization / stepping helpers.
+        #expect(store.contains("\"com.charkle.mobile.inspectorInfoSectionOrder\""))
+        #expect(store.contains("\"com.charkle.mobile.inspectorPreviewHeight\""))
+        #expect(store.contains("\"com.charkle.mobile.sidebarSectionOrder\""))
+        #expect(store.contains("InspectorInfoSection.normalizedOrder(from: savedOrder)"))
+        #expect(store.contains("SidebarSectionID.normalizedOrder(from: savedSidebar)"))
+        #expect(layout.contains("static let minInspectorPreviewHeight: CGFloat = 104"))
+        #expect(layout.contains("static let maxInspectorPreviewHeight: CGFloat = 440"))
+        #expect(layout.contains("InspectorInfoSection.stepping(section, delta: delta, visible: visibleSections"))
+        #expect(layout.contains("SidebarSectionID.stepping(section, delta: delta, visible: visibleSections"))
+        let reset = try #require(store.range(of: "func resetInspectorCustomization()"))
+        let resetBody = store[reset.upperBound...].prefix(400)
+        #expect(resetBody.contains("setInspectorSectionOrder(InspectorInfoSection.defaultOrder)"))
+        #expect(resetBody.contains("setInspectorPreviewHeight(nil)"))
+
+        // Ordered inspector rendering, reorder sheet, iPad header menu and resizable preview.
+        #expect(detail.contains("ForEach(Array(visibleSections.enumerated()), id: \\.element)"))
+        #expect(detail.contains(".onMove { source, destination in"))
+        #expect(detail.contains("store.moveInspectorSections(customizableSections"))
+        #expect(detail.contains(".environment(\\.mobileInspectorSectionMenu, sectionMenuActions(for: section"))
+        #expect(detail.contains(".environment(\\.mobileInspectorSectionMenu, nil)"))
+        #expect(controls.contains("Button(\"隐藏此板块\""))
+        #expect(detail.contains("DragGesture(minimumDistance: 2, coordinateSpace: .global)"))
+        #expect(detail.contains("if horizontalSizeClass == .regular {\n                resizableInspectorPreview"))
+
+        // Sidebar groups follow the saved order with isolated drag payloads on iPad.
+        #expect(sidebar.contains("store.sidebarSectionOrder.filter(isSidebarSectionVisible)"))
+        #expect(sidebar.contains("static let sectionDragPrefix = \"charkle-sidebar-section:\""))
+        #expect(sidebar.contains(".dropDestination(for: String.self)"))
+        #expect(sidebar.contains("payload.hasPrefix(Self.sectionDragPrefix)"))
+        #expect(sidebar.contains("store.resetSidebarSectionOrder()"))
+        #expect(sidebar.contains("case .exploration:"))
+
+        // Lazy alpha upgrade + dark-safe checkerboard on every image surface.
+        #expect(cache.contains("if !engine.needsLazyAlphaThumbnailUpgrade(for: assetID),"))
+        #expect(cache.contains("dropFlattenedThumbnailsIfAlphaUpgradePending(assetID: asset.id)"))
+        #expect(backdrop.contains("red: 0.114, green: 0.122, blue: 0.141"))
+        #expect(backdrop.contains("red: 0.949, green: 0.953, blue: 0.961"))
+        #expect(backdrop.contains("case .none, .noneSkipFirst, .noneSkipLast:"))
+        #expect(masonry.contains("MobileAlphaTransparencyStage.shouldUseAlphaBackdrop(for: asset, uiImage: displayImage)"))
+        #expect(compact.contains("MobileAlphaBackdropView()"))
+        #expect(detail.contains("alphaBackdropColor: MobileAlphaTransparencyStage.shouldUseAlphaBackdrop"))
+        #expect(detail.contains("imageView.backgroundColor = next"))
+    }
 }

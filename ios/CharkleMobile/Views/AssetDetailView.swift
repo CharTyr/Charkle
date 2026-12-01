@@ -103,6 +103,11 @@ struct AssetDetailView: View {
     private var isCurrentAssetZoomed: Bool {
         isMediaStageZoomed || isDocumentInteractionBlockingPaging
     }
+
+    /// Paging stays locked while comparing versions so a drag on the curtain never flips the page.
+    private var isPagingLocked: Bool {
+        isCurrentAssetZoomed || visualComparePair != nil
+    }
     @State private var documentStageMode: MobileDocumentStageMode
     @State private var externalDiffTrigger: MobileDiffLaunchRequest? = nil
     @State private var isMergeStackSheetPresented: Bool = false
@@ -123,6 +128,8 @@ struct AssetDetailView: View {
     /// Session-only manual preview mode; kept across pages only while the format rule agrees.
     @State private var quickLookModeOverride: QuickLookPreviewMode?
     @State private var quickLookOverrideBaseline: QuickLookPreviewMode?
+    /// Non-document version compare (并排 / 卷帘), kept apart from the document diff mode.
+    @State private var visualComparePair: MobileVisualComparePair?
 
     init(
         store: MobileAppStore,
@@ -158,7 +165,22 @@ struct AssetDetailView: View {
         _selectedInspectorTab = State(initialValue: initialInspectorTab)
         _isInspectorVisible = State(initialValue: true)
         _isCompactInspectorPresented = State(initialValue: openInspectorImmediately)
-        _documentStageMode = State(initialValue: initialDocumentMode)
+        // Gallery「对比版本差异」on a non-document stack opens the visual compare, never the text diff.
+        if initialDocumentMode == .diff, initialAsset.mediaKind != .document {
+            let siblings = store.stackMembers(for: initialAsset)
+            let pair = initialDiffComparePair
+                ?? (siblings.count >= 2 ? (siblings[siblings.count - 2].id, siblings[siblings.count - 1].id) : nil)
+            _documentStageMode = State(initialValue: .read)
+            _visualComparePair = State(initialValue: pair.map {
+                MobileVisualComparePair(
+                    groupID: initialAsset.richMetadata?.versionStack?.groupID,
+                    baseID: $0.baseID,
+                    targetID: $0.targetID
+                )
+            })
+        } else {
+            _documentStageMode = State(initialValue: initialDocumentMode)
+        }
     }
 
     private var orderedAssets: [AssetRecord] {
@@ -444,6 +466,7 @@ struct AssetDetailView: View {
             let nextGroup = store.liveAsset(id: nextID)?.richMetadata?.versionStack?.groupID
             if prevGroup == nil || prevGroup != nextGroup {
                 documentStageMode = .read
+                visualComparePair = nil
             }
             preferLongStripFitWidth = true
             playbackBridge.cancelPendingCommands()
@@ -479,11 +502,16 @@ struct AssetDetailView: View {
                 localHydratedAssets[hydrated.id] = hydrated
                 store.applyHydratedAsset(hydrated)
             }
-            guard !Task.isCancelled else { return }
-            await store.hydrateVideoMetadataIfNeeded(for: currentAssetID)
+
             if selectedInspectorTab == .similar {
                 await store.loadSimilarAssets(for: currentAssetID)
             }
+        }
+        .task(id: "\(currentAssetID.uuidString)|\(currentAsset.contentHash)|\(currentAsset.isLocalOriginalCached)") {
+            // Re-runs when the original changes or becomes local; the probe itself outlives paging.
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled else { return }
+            await store.hydrateVideoMetadataIfNeeded(for: currentAssetID)
         }
         .onChange(of: selectedInspectorTab) { _, next in
             if next == .similar {
@@ -1302,6 +1330,8 @@ struct AssetDetailView: View {
                             }
                         },
                         playbackBridge: playbackBridge,
+                        visualComparePair: isActive ? visualComparePair : nil,
+                        onExitVisualCompare: { visualComparePair = nil },
                         isCinema: isActive && isCinemaMode,
                         isPlaybackSuspended: releasingPlaybackAssetID == asset.id,
                         onReleaseLocalVideo: releaseCurrentVideoFromDetail
@@ -1313,7 +1343,7 @@ struct AssetDetailView: View {
             .scrollTargetLayout()
         }
         .scrollTargetBehavior(.paging)
-        .scrollDisabled(isCurrentAssetZoomed)
+        .scrollDisabled(isPagingLocked)
         .scrollPosition(id: $pagedAssetID)
     }
 
@@ -1322,6 +1352,8 @@ struct AssetDetailView: View {
             Button("") {
                 if isInspectorTextFocused {
                     MobileKeyboard.dismiss()
+                } else if visualComparePair != nil {
+                    visualComparePair = nil
                 } else {
                     dismiss()
                 }
@@ -1432,6 +1464,16 @@ struct AssetDetailView: View {
     }
 
     private func openDiffPair(baseID: UUID, targetID: UUID) {
+        let siblings = store.stackMembers(for: currentAsset)
+        if MobileVisualVersionCompareView.supportsVisualCompare(currentAsset, siblingCount: siblings.count) {
+            activeUtilityDrawer = nil
+            visualComparePair = MobileVisualComparePair(
+                groupID: currentAsset.richMetadata?.versionStack?.groupID,
+                baseID: baseID,
+                targetID: targetID
+            )
+            return
+        }
         documentStageMode = .diff
         externalDiffTrigger = MobileDiffLaunchRequest(baseAssetID: baseID, targetAssetID: targetID)
     }
@@ -1555,6 +1597,8 @@ private struct AssetStageContentView: View {
     let onZoomInteractionChanged: (Bool) -> Void
     let onSingleTap: () -> Void
     let playbackBridge: MobileVideoPlaybackBridge
+    var visualComparePair: MobileVisualComparePair? = nil
+    var onExitVisualCompare: () -> Void = {}
     var isCinema: Bool = false
     /// The detail page is releasing this asset's local video: unmount the player so the file is free.
     var isPlaybackSuspended: Bool = false
@@ -1610,13 +1654,80 @@ private struct AssetStageContentView: View {
 
     var body: some View {
         let displayImage = resolvedStageImage
+        let siblings = store.stackMembers(for: asset)
+        let showsVersionBar = isActivePage && visualComparePair == nil
+            && MobileVisualVersionCompareView.supportsVisualCompare(asset, siblingCount: siblings.count)
+        VStack(spacing: 0) {
+            // Players and cards get the bar above them (never over video controls); images keep it floating.
+            if showsVersionBar && !usesZoomableImageStage {
+                visualVersionStackBar(siblings: siblings)
+                    .padding(.top, 6)
+                    .padding(.horizontal, 14)
+            }
+            stageBody(displayImage: displayImage)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onChange(of: isActivePage && visualComparePair != nil) { _, comparing in
+            onBlockPagingChanged(comparing)
+        }
+        .task(id: "\(asset.id.uuidString)-\(store.thumbnails.revision)") {
+            // Fast path: load lightweight preview1400 (or grid520 fallback) for immediate display
+            if let cachedOrig = store.thumbnails.cachedOriginalImage(for: asset.id) {
+                image = cachedOrig
+            } else if let preview = await store.thumbnails.loadImage(for: asset.id, tier: .preview1400) {
+                image = preview
+            } else if let grid = await store.thumbnails.loadImage(for: asset.id, tier: .grid520) {
+                image = grid
+            }
+        }
+        .task(id: "\(asset.id.uuidString)-active-\(isActivePage)-\(store.thumbnails.revision)") {
+            guard isActivePage else { return }
+            if asset.mediaKind == .image || asset.mediaKind == .designFile {
+                if let cachedOrig = store.thumbnails.cachedOriginalImage(for: asset.id) {
+                    image = cachedOrig
+                    return
+                }
+                // Wait briefly for horizontal swipe momentum to settle before decoding 2600px original
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled else { return }
+                if let orig = await store.thumbnails.loadOriginalImage(for: asset) {
+                    image = orig
+                }
+            }
+        }
+        .task(id: localVideoTaskKey) {
+            await resolveLocalVideo()
+        }
+    }
+
+    /// The pinch-zoom image stage (images, design files, animations, 3D covers, plain links).
+    private var usesZoomableImageStage: Bool {
+        guard asset.mediaKind != .video, asset.mediaKind != .document, !asset.hasPlayableBoundVideo,
+              asset.richMetadata?.socialPost == nil, asset.richMetadata?.githubRepo == nil else { return false }
+        if let web = asset.richMetadata?.webPage, web.hasRichSummary || !web.attachments.isEmpty {
+            return false
+        }
+        return true
+    }
+
+    /// Visual version compare is routed first so video / bookmark stacks are never captured by their
+    /// own player branch; documents keep their dedicated reader and diff.
+    @ViewBuilder
+    private func stageBody(displayImage: UIImage?) -> some View {
         Group {
-            if asset.mediaKind == .video {
+            if isActivePage, let pair = visualComparePair, store.stackMembers(for: asset).count >= 2 {
+                MobileVisualVersionCompareView(
+                    store: store,
+                    siblings: store.stackMembers(for: asset),
+                    initialBaseID: pair.baseID,
+                    initialTargetID: pair.targetID,
+                    onExitCompare: onExitVisualCompare
+                )
+            } else if asset.mediaKind == .video {
                 localVideoSurface(coverImage: displayImage, embedded: false, onPlayOnline: nil)
                     .padding(isCinema ? 0 : 12)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if asset.mediaKind == .document
-                        || (isActivePage && documentMode == .diff && store.stackMembers(for: asset).count >= 2) {
+            } else if asset.mediaKind == .document {
                 if isActivePage {
                     MobileDocumentStageView(
                         store: store,
@@ -1684,41 +1795,14 @@ private struct AssetStageContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     let siblings = store.stackMembers(for: asset)
-                    if isActivePage && siblings.count >= 2 {
+                    if isActivePage && visualComparePair == nil
+                        && MobileVisualVersionCompareView.supportsVisualCompare(asset, siblingCount: siblings.count) {
                         visualVersionStackBar(siblings: siblings)
                             .padding(.top, 6)
                             .padding(.horizontal, 14)
                     }
                 }
             }
-        }
-        .task(id: "\(asset.id.uuidString)-\(store.thumbnails.revision)") {
-            // Fast path: load lightweight preview1400 (or grid520 fallback) for immediate display
-            if let cachedOrig = store.thumbnails.cachedOriginalImage(for: asset.id) {
-                image = cachedOrig
-            } else if let preview = await store.thumbnails.loadImage(for: asset.id, tier: .preview1400) {
-                image = preview
-            } else if let grid = await store.thumbnails.loadImage(for: asset.id, tier: .grid520) {
-                image = grid
-            }
-        }
-        .task(id: "\(asset.id.uuidString)-active-\(isActivePage)-\(store.thumbnails.revision)") {
-            guard isActivePage else { return }
-            if asset.mediaKind == .image || asset.mediaKind == .designFile {
-                if let cachedOrig = store.thumbnails.cachedOriginalImage(for: asset.id) {
-                    image = cachedOrig
-                    return
-                }
-                // Wait briefly for horizontal swipe momentum to settle before decoding 2600px original
-                try? await Task.sleep(for: .milliseconds(180))
-                guard !Task.isCancelled else { return }
-                if let orig = await store.thumbnails.loadOriginalImage(for: asset) {
-                    image = orig
-                }
-            }
-        }
-        .task(id: localVideoTaskKey) {
-            await resolveLocalVideo()
         }
     }
 
@@ -4155,10 +4239,19 @@ private struct DetailInspectorPanel: View {
     @State private var clipNoteDraft: String = ""
     @State private var clipColorHex: String = MobileTheme.clipMarkerPalette[0]
     @State private var isInspectorCustomizePresented: Bool = false
-    @State private var inspectorPreviewImage: UIImage?
+    /// Loaded preview with the asset and thumbnail revision it belongs to; never shown for another asset.
+    @State private var inspectorPreviewImage: (assetID: UUID, revision: Int, image: UIImage)?
     @State private var inspectorCustomizeEditMode: EditMode = .inactive
-    @State private var liveInspectorPreviewHeight: CGFloat?
+    /// Live drag translation; `@GestureState` resets itself if the drag is cancelled.
+    @GestureState private var inspectorPreviewDragTranslation: CGFloat?
     @State private var inspectorPreviewDragStartHeight: CGFloat?
+
+    private var liveInspectorPreviewHeight: CGFloat? {
+        guard let translation = inspectorPreviewDragTranslation, let start = inspectorPreviewDragStartHeight else {
+            return nil
+        }
+        return MobileAppStore.clampedInspectorPreviewHeight(start + translation)
+    }
 
     private static let customizableSections: [InspectorInfoSection] = [
         .previewIdentity,
@@ -4684,6 +4777,7 @@ private struct DetailInspectorPanel: View {
                     },
                     onRequestMergeSheet: onRequestMergeSheet
                 )
+                .environment(\.mobileInspectorSectionMenu, nil)
             }
         case .colorsAndTags:
             colorsAndTagsSection(showsTopDivider: showsTopDivider, strokeWidth: strokeWidth)
@@ -4692,6 +4786,7 @@ private struct DetailInspectorPanel: View {
                 notesSection(showsTopDivider: showsTopDivider, strokeWidth: strokeWidth)
                 if supportsVideoClips {
                     videoClipAnnotationsSection
+                        .environment(\.mobileInspectorSectionMenu, nil)
                 }
             }
         case .aiGeneration:
@@ -5191,8 +5286,12 @@ private struct DetailInspectorPanel: View {
     // MARK: iPad Resizable Inspector Preview
 
     private var resolvedInspectorPreviewImage: UIImage? {
-        inspectorPreviewImage
-            ?? store.thumbnails.cachedImage(for: asset.id, tier: .preview1400)
+        if let loaded = inspectorPreviewImage,
+           loaded.assetID == asset.id,
+           loaded.revision == store.thumbnails.revision {
+            return loaded.image
+        }
+        return store.thumbnails.cachedImage(for: asset.id, tier: .preview1400)
             ?? store.thumbnails.cachedImage(for: asset.id, tier: .grid520)
     }
 
@@ -5249,18 +5348,20 @@ private struct DetailInspectorPanel: View {
                 .frame(height: 20)
                 .contentShape(Rectangle())
                 .highPriorityGesture(
-                    DragGesture(minimumDistance: 2)
-                        .onChanged { value in
-                            let start = inspectorPreviewDragStartHeight ?? height
+                    // Global space: the grip moves as the preview grows, so local translation would drift.
+                    DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                        .updating($inspectorPreviewDragTranslation) { value, state, _ in
+                            state = value.translation.height
+                        }
+                        .onChanged { _ in
                             if inspectorPreviewDragStartHeight == nil {
-                                inspectorPreviewDragStartHeight = start
+                                inspectorPreviewDragStartHeight = height
                                 MobileHaptics.light()
                             }
-                            liveInspectorPreviewHeight = MobileAppStore.clampedInspectorPreviewHeight(start + value.translation.height)
                         }
-                        .onEnded { _ in
-                            store.setInspectorPreviewHeight(liveInspectorPreviewHeight)
-                            liveInspectorPreviewHeight = nil
+                        .onEnded { value in
+                            let start = inspectorPreviewDragStartHeight ?? height
+                            store.setInspectorPreviewHeight(start + value.translation.height)
                             inspectorPreviewDragStartHeight = nil
                         }
                 )
@@ -5277,7 +5378,14 @@ private struct DetailInspectorPanel: View {
                 }
         }
         .task(id: "\(asset.id.uuidString)-\(store.thumbnails.revision)") {
-            inspectorPreviewImage = await store.thumbnails.loadImage(for: asset.id, tier: .preview1400)
+            let assetID = asset.id
+            let revision = store.thumbnails.revision
+            let loaded = await store.thumbnails.loadImage(for: assetID, tier: .preview1400)
+            guard !Task.isCancelled, let loaded, asset.id == assetID else { return }
+            inspectorPreviewImage = (assetID, revision, loaded)
+        }
+        .onDisappear {
+            inspectorPreviewDragStartHeight = nil
         }
     }
 

@@ -308,4 +308,45 @@ struct VisualCompareAndCustomReorderTests {
         #expect(masonrySource.contains("RunLoop.main.add(timer, forMode: .common)"))
         #expect(masonrySource.contains("clearDragReorderState()"))
     }
+
+    @Test("iOS non-document version stacks compare side by side or by curtain, routed before the video branch")
+    func iosVisualVersionCompareContract() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        func read(_ path: String) throws -> String {
+            try String(contentsOf: repoRoot.appendingPathComponent(path), encoding: .utf8)
+        }
+        let compare = try read("ios/CharkleMobile/Views/MobileVisualVersionCompareView.swift")
+        let detail = try read("ios/CharkleMobile/Views/AssetDetailView.swift")
+        let project = try read("ios/CharkleMobile.xcodeproj/project.pbxproj")
+
+        #expect(compare.contains("case .sideBySide: \"并排\""))
+        #expect(compare.contains("case .curtain: \"卷帘\""))
+        #expect(compare.contains("@State private var mode: CompareMode = .sideBySide"))
+        #expect(compare.contains(".compositingGroup()"))
+        #expect(compare.contains(".mask(alignment: .leading)"))
+        #expect(compare.contains(".mask(alignment: .trailing)"))
+        #expect(compare.contains("MobileAlphaBackdropView()"))
+        #expect(compare.contains("asset.mediaKind != .document && asset.mediaKind != .audio && siblingCount >= 2"))
+        #expect(compare.contains("&& (asset.mediaKind == .image || asset.mediaKind == .designFile)"))
+        #expect(compare.contains("horizontalSizeClass != .regular && geo.size.height > geo.size.width"))
+        #expect(compare.contains("guard nextIDs.count >= 2 else {"))
+        #expect(project.contains("/* MobileVisualVersionCompareView.swift in Sources */"))
+
+        // Compare is the first stage branch, ahead of the video player that used to capture video stacks.
+        let stage = try #require(detail.range(of: "private func stageBody(displayImage: UIImage?)"))
+        let stageText = detail[stage.upperBound...]
+        let compareBranch = try #require(stageText.range(of: "if isActivePage, let pair = visualComparePair"))
+        let videoBranch = try #require(stageText.range(of: "} else if asset.mediaKind == .video {"))
+        #expect(compareBranch.lowerBound < videoBranch.lowerBound)
+        #expect(stageText.contains("} else if asset.mediaKind == .document {"))
+        #expect(!detail.contains("documentMode == .diff && store.stackMembers(for: asset).count >= 2"))
+
+        // Esc leaves compare before closing the detail; paging is locked while comparing.
+        #expect(detail.contains("} else if visualComparePair != nil {\n                    visualComparePair = nil"))
+        #expect(detail.contains(".scrollDisabled(isPagingLocked)"))
+        #expect(detail.contains("MobileVisualVersionCompareView.supportsVisualCompare(currentAsset, siblingCount: siblings.count)"))
+    }
 }

@@ -213,6 +213,23 @@ final class MobileThumbnailCache {
         revision &+= 1
     }
 
+    /// A transparent original that just became local may still be shown from a flattened JPEG thumbnail
+    /// held in RAM; drop those tiers so the next request goes through the engine's lazy alpha upgrade.
+    private func dropFlattenedThumbnailsIfAlphaUpgradePending(assetID: UUID) {
+        guard engine.needsLazyAlphaThumbnailUpgrade(for: assetID) else { return }
+        var removed = false
+        for tier in [ThumbnailTier.grid520, .preview1400] {
+            let key = cacheKey(assetID: assetID, tier: tier)
+            if memoryCache.object(forKey: key) != nil {
+                memoryCache.removeObject(forKey: key)
+                removed = true
+            }
+        }
+        if removed {
+            revision &+= 1
+        }
+    }
+
     /// Opportunistically warms RAM cache for upcoming gallery cards or adjacent preview pages
     /// off the main thread, cancelling stale prefetches from previous scroll buckets immediately.
     func prefetch(assetIDs: [UUID], tier: ThumbnailTier) {
@@ -363,6 +380,7 @@ final class MobileThumbnailCache {
            (assetGenerations[asset.id] ?? 0) == expectedAsset {
             let cost = Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4)
             originalCache.setObject(decoded, forKey: cacheID, cost: max(1, cost))
+            dropFlattenedThumbnailsIfAlphaUpgradePending(assetID: asset.id)
             return decoded
         }
         guard !Task.isCancelled else { return nil }
