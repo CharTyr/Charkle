@@ -2159,8 +2159,6 @@ struct QuickLookAVPlayerRepresentable: NSViewRepresentable {
 
     @MainActor
     final class Coordinator {
-        static let automaticRetryDelays: [Duration] = [.milliseconds(350), .milliseconds(850)]
-
         let bridgeOwnerID = UUID()
         var currentURL: URL?
         var wasSuspended: Bool = false
@@ -2233,7 +2231,7 @@ struct QuickLookAVPlayerRepresentable: NSViewRepresentable {
                 queue: .main
             ) { [weak self] note in
                 let message = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)?.localizedDescription
-                let retryable = Self.isRetryable(note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)
+                let retryable = VideoPlaybackRecovery.isRetryable(note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)
                 MainActor.assumeIsolated {
                     guard let self, let current = self.playerView?.player?.currentItem,
                           ObjectIdentifier(current) == itemID else { return }
@@ -2281,7 +2279,7 @@ struct QuickLookAVPlayerRepresentable: NSViewRepresentable {
             switch status {
             case .failed:
                 let error = player.currentItem?.error as NSError?
-                handleFailure(message: error?.localizedDescription, retryable: Self.isRetryable(error))
+                handleFailure(message: error?.localizedDescription, retryable: VideoPlaybackRecovery.isRetryable(error))
             case .readyToPlay:
                 if isShowingFailure {
                     isShowingFailure = false
@@ -2307,8 +2305,8 @@ struct QuickLookAVPlayerRepresentable: NSViewRepresentable {
         private func handleFailure(message: String?, retryable: Bool) {
             guard retryTask == nil, playerView?.player != nil else { return }
             let resumePlaying = wasPlaying && !wasSuspended
-            if retryable, automaticRetryCount < Self.automaticRetryDelays.count {
-                let delay = Self.automaticRetryDelays[automaticRetryCount]
+            if retryable, automaticRetryCount < VideoPlaybackRecovery.automaticRetryDelays.count {
+                let delay = VideoPlaybackRecovery.automaticRetryDelays[automaticRetryCount]
                 automaticRetryCount += 1
                 let resumeTime = lastKnownTime
                 retryTask = Task { @MainActor [weak self] in
@@ -2329,25 +2327,6 @@ struct QuickLookAVPlayerRepresentable: NSViewRepresentable {
             // the clip panel's A–B loop / bounded stop for this asset intact across the retry.
             pendingResume = (time, play)
             installItem(for: url, in: player)
-        }
-
-        /// Unsupported / undecodable media never heals by reloading, so surface those immediately.
-        nonisolated static func isRetryable(_ error: NSError?) -> Bool {
-            guard let error else { return true }
-            if error.domain == AVFoundationErrorDomain {
-                let fatalCodes: Set<AVError.Code> = [
-                    .fileFormatNotRecognized,
-                    .fileFailedToParse,
-                    .decoderNotFound,
-                    .contentIsProtected,
-                    .contentIsNotAuthorized,
-                    .incompatibleAsset
-                ]
-                if let code = AVError.Code(rawValue: error.code), fatalCodes.contains(code) {
-                    return false
-                }
-            }
-            return true
         }
 
         func teardown(_ view: AVPlayerView) {
