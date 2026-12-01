@@ -741,6 +741,38 @@ public nonisolated enum VideoPlatformResolver {
         return cid.flatMap { $0 > 0 ? $0 : nil }
     }
 
+    static func resolveBilibiliProgressiveIDs(
+        bvid storedBVID: String?, cid storedCID: Int64?, watchURL: String
+    ) async -> (bvid: String, cid: Int64)? {
+        var bvid = storedBVID
+        var aid: Int64?
+        var part: Int?
+        if let url = URL(string: watchURL),
+           case .bilibili(let parsedBV, let parsedAID, let shortURL, let parsedPart, _) = VideoPlatformURLParser.parse(url) {
+            bvid = parsedBV ?? bvid
+            aid = parsedAID
+            part = parsedPart
+            if let shortURL, let expanded = await expandShortRedirect(shortURL),
+               case .bilibili(let expandedBV, let expandedAID, _, let expandedPart, _) = VideoPlatformURLParser.parse(expanded) {
+                bvid = expandedBV ?? bvid
+                aid = expandedAID
+                part = part ?? expandedPart
+            }
+        }
+        if let bvid, let cid = storedCID, cid > 0, part == nil,
+           VideoPlatformURLParser.extractBVID(from: bvid) == bvid {
+            return (bvid, cid)
+        }
+        guard let info = await fetchBilibiliViewInfo(bvid: bvid, aid: aid, page: part),
+              VideoPlatformURLParser.extractBVID(from: info.bvid) == info.bvid,
+              info.cid > 0 else { return nil }
+        return (info.bvid, info.cid)
+    }
+
+    static func bilibiliWBIKeys() async -> (imgKey: String, subKey: String)? {
+        await BilibiliWBICache.shared.keys(session: apiSession, userAgent: browserUA)
+    }
+
     private static func cleanBilibiliHTMLTitle(_ raw: String?) -> String? {
         guard var title = WebBookmark.usablePageTitle(raw) else { return nil }
         let suffixes = [
