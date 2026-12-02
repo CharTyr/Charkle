@@ -3448,3 +3448,280 @@ export function hasExplicitQuickLookModePreference(
   const override = prefs.formatModes[key];
   return prefs.globalMode !== 'fillLeft' || (override != null && override !== 'global');
 }
+
+// =============================================================================
+// Readable Originals, External Open, Title-Rename & Local Import Mode Contracts
+// =============================================================================
+
+export type LocalImportMode = 'ask' | 'copy' | 'move';
+export type RenameFileWithTitleMode = 'ask' | 'always';
+export type LocalImportSurface = 'mainWindow' | 'background';
+export type LocalImportResolution = 'copy' | 'move' | 'ask';
+
+export interface AppPreferences {
+  localImportMode: LocalImportMode;
+  renameFileWithTitle: RenameFileWithTitleMode;
+}
+
+export interface LocalImportMoveReport {
+  moved: number;
+  unverified: number;
+  failed: number;
+}
+
+export interface OpenWithDefaultAppResult {
+  opened: number;
+  failed: number;
+  error?: string | null;
+}
+
+export interface CollectClipboardResult {
+  count: number;
+  moveReport?: LocalImportMoveReport | null;
+}
+
+/**
+ * Mirrors Rust `AssetRecord::prefers_external_open_on_double_click` and Swift:
+ * design files and non-PDF documents open directly in the system default app on double-click,
+ * while images, videos, audio, 3D models, PDFs, and rich bookmarks stay in Quick Look.
+ */
+export function prefersExternalOpenOnDoubleClick(
+  asset: Pick<AssetRecord, 'mediaKind' | 'fileName' | 'mimeType'> | null | undefined,
+): boolean {
+  if (!asset) return false;
+  if (asset.mediaKind === 'designFile') return true;
+  if (asset.mediaKind !== 'document') return false;
+  const lowerName = (asset.fileName ?? '').trim().toLowerCase();
+  const lowerMime = (asset.mimeType ?? '').trim().toLowerCase();
+  if (lowerMime === 'application/pdf' || lowerName.endsWith('.pdf')) {
+    return false;
+  }
+  return true;
+}
+
+function splitFileNameExtension(fileName: string): { stem: string; ext: string } {
+  const lastSlash = Math.max(fileName.lastIndexOf('/'), fileName.lastIndexOf('\\'));
+  const base = lastSlash >= 0 ? fileName.slice(lastSlash + 1) : fileName;
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0 || dot === base.length - 1) {
+    return { stem: base, ext: '' };
+  }
+  return { stem: base.slice(0, dot), ext: base.slice(dot + 1) };
+}
+
+function truncateGraphemes(input: string, maxGraphemes: number): string {
+  if (maxGraphemes <= 0) return '';
+  if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+    const seg = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+    let out = '';
+    let count = 0;
+    for (const part of seg.segment(input)) {
+      if (count >= maxGraphemes) break;
+      out += part.segment;
+      count += 1;
+    }
+    return out;
+  }
+  return Array.from(input).slice(0, maxGraphemes).join('');
+}
+
+/**
+ * Mirrors Rust `AssetRecord::original_file_name_for_title` and `storage_file_name`:
+ * sanitizes path separators & control characters, collapses whitespace, strips leading dots,
+ * caps base at 80 graphemes, and preserves the original file extension.
+ */
+export function computeOriginalFileNameForTitle(currentFileName: string, title: string): string {
+  const { ext } = splitFileNameExtension(currentFileName);
+  const replaced = Array.from(title)
+    .map((ch) => {
+      const code = ch.codePointAt(0) ?? 0;
+      if (ch === '/' || ch === '\\' || ch === ':' || code < 0x20 || code === 0x7f) {
+        return '-';
+      }
+      return ch;
+    })
+    .join('');
+  const collapsed = replaced.replace(/\s+/g, ' ').trim().replace(/^\.+/, '').trim();
+  if (!collapsed) return currentFileName;
+  const capped = truncateGraphemes(collapsed, 80).trim();
+  if (!capped) return currentFileName;
+  return ext ? `${capped}.${ext}` : capped;
+}
+
+/**
+ * Resolves the effective import behavior given preference, surface, explicit modifier/shortcut
+ * override, and whether any dropped/pasted sources are eligible to be moved.
+ */
+export function resolveLocalImportMode(
+  preference: LocalImportMode,
+  surface: LocalImportSurface,
+  overrideMode: LocalImportMode | null | undefined,
+  hasMovableSources: boolean,
+): LocalImportResolution {
+  if (!hasMovableSources) return 'copy';
+  if (overrideMode === 'copy') return 'copy';
+  if (overrideMode === 'move') return 'move';
+  if (preference === 'copy') return 'copy';
+  if (preference === 'move') return 'move';
+  return surface === 'mainWindow' ? 'ask' : 'copy';
+}
+
+/** Canonical move-result summary copy (`ORIGINALS_AND_IMPORT_SYNC_SPEC.md` §6.6). */
+export function formatLocalImportMoveSummary(report: LocalImportMoveReport): string | null {
+  const parts: string[] = [];
+  if (report.moved > 0) {
+    parts.push(`已把 ${report.moved} 项原文件移到废纸篓`);
+  }
+  if (report.unverified > 0) {
+    parts.push(`${report.unverified} 项与导入内容不一致，已保留原文件`);
+  }
+  if (report.failed > 0) {
+    parts.push(`${report.failed} 项无法移到废纸篓，已保留原文件`);
+  }
+  return parts.length > 0 ? parts.join('；') : null;
+}
+
+// ---------------------------------------------------------------------------
+// Batch Original Export, Clipboard Feedback & Download Activity
+// ---------------------------------------------------------------------------
+
+export interface ClipboardCopyResult {
+  copied: number;
+  failed: number;
+  cancelled: boolean;
+}
+
+export type OriginalDownloadSource = 'drag' | 'copy' | 'cut';
+
+export type OriginalDownloadItemStatus =
+  | 'waiting'
+  | 'downloading'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface OriginalDownloadItemSnapshot {
+  id: string;
+  name: string;
+  size: number;
+  status: OriginalDownloadItemStatus;
+  failureReason?: string | null;
+  startedAtMs?: number | null;
+  bytes: number;
+  expected?: number | null;
+  receivedByteProgress: boolean;
+}
+
+export interface OriginalDownloadBatchSnapshot {
+  id: string;
+  source: OriginalDownloadSource;
+  sourceLabel: string;
+  startedAtMs: number;
+  isActive: boolean;
+  completedCount: number;
+  failedCount: number;
+  items: OriginalDownloadItemSnapshot[];
+}
+
+export interface OriginalDownloadSummaryEvent {
+  message: string;
+  tone: 'info' | 'warning';
+}
+
+export interface OriginalDownloadBackgroundStatusEvent {
+  message: string;
+  isActive: boolean;
+}
+
+export function normalizeClipboardCopyResult(
+  raw: ClipboardCopyResult | number | null | undefined,
+): ClipboardCopyResult {
+  if (typeof raw === 'number') {
+    return {
+      copied: Math.max(0, raw),
+      failed: 0,
+      cancelled: false,
+    };
+  }
+  if (!raw || typeof raw !== 'object') {
+    return { copied: 0, failed: 0, cancelled: false };
+  }
+  return {
+    copied: Math.max(0, raw.copied ?? 0),
+    failed: Math.max(0, raw.failed ?? 0),
+    cancelled: Boolean(raw.cancelled),
+  };
+}
+
+/**
+ * Exact clipboard copy receipt copy (`BATCH_ORIGINAL_EXPORT_SYNC_SPEC.md` §2.2).
+ */
+export function formatClipboardCopyFeedback(
+  result: ClipboardCopyResult,
+): { message: string; tone: 'success' | 'warning' } | null {
+  if (result.cancelled) return null;
+  if (result.copied === 0 && result.failed > 0) {
+    return {
+      message: '原文件下载失败，没有拷贝任何素材',
+      tone: 'warning',
+    };
+  }
+  if (result.copied > 0 && result.failed > 0) {
+    return {
+      message: `已拷贝 ${result.copied} 项素材到剪贴板；${result.failed} 项原文件下载失败，未拷贝`,
+      tone: 'warning',
+    };
+  }
+  if (result.copied > 0) {
+    return {
+      message: `已拷贝 ${result.copied} 项素材到剪贴板`,
+      tone: 'success',
+    };
+  }
+  return null;
+}
+
+/**
+ * Pure Chinese elapsed/ETA duration formatter independent of system OS locale
+ * (`BATCH_ORIGINAL_EXPORT_SYNC_SPEC.md` §2.1).
+ */
+export function formatChineseDuration(seconds: number): string {
+  const total =
+    Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) {
+    if (minutes > 0) return `${hours} 小时 ${minutes} 分`;
+    if (secs > 0) return `${hours} 小时 ${secs} 秒`;
+    return `${hours} 小时`;
+  }
+  if (minutes > 0) {
+    if (secs > 0) return `${minutes} 分 ${secs} 秒`;
+    return `${minutes} 分`;
+  }
+  return `${secs} 秒`;
+}
+
+/** Formats file transfer byte counts cleanly (decimal file units matching macOS ByteCountFormatter). */
+export function formatDownloadBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let idx = 0;
+  while (value >= 1000 && idx < units.length - 1) {
+    value /= 1000;
+    idx += 1;
+  }
+  if (idx === 0) return `${Math.round(value)} B`;
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
+}
+
+/** Middle-truncates a long filename while preserving its extension and leading characters. */
+export function middleTruncateFileName(name: string, maxChars = 34): string {
+  const chars = Array.from(name);
+  if (chars.length <= maxChars) return name;
+  const tailLen = Math.min(12, Math.max(6, Math.floor(maxChars * 0.35)));
+  const headLen = Math.max(4, maxChars - tailLen - 1);
+  return `${chars.slice(0, headLen).join('')}…${chars.slice(-tailLen).join('')}`;
+}

@@ -55,8 +55,10 @@ import {
   type DriveSyncConfig,
   type DriveTransportMode,
   type GalleryLayoutMode,
+  type LocalImportMode,
   type QuickLookFormatModeSetting,
   type QuickLookPreviewMode,
+  type RenameFileWithTitleMode,
   type StorageMigrationReport,
   type SyncBackendProfile,
   type SyncBackendStatus,
@@ -1571,6 +1573,10 @@ export const LibrarySettingsPane: React.FC = () => {
   const openDeduplication = useCoordinatorStore((s) => s.openDeduplication);
   const videoDownloadStoragePolicy = useCoordinatorStore((s) => s.videoDownloadStoragePolicy);
   const setVideoDownloadStoragePolicy = useCoordinatorStore((s) => s.setVideoDownloadStoragePolicy);
+  const localImportMode = useCoordinatorStore((s) => s.localImportMode);
+  const setLocalImportMode = useCoordinatorStore((s) => s.setLocalImportMode);
+  const renameFileWithTitle = useCoordinatorStore((s) => s.renameFileWithTitle);
+  const setRenameFileWithTitle = useCoordinatorStore((s) => s.setRenameFileWithTitle);
   const syncConfig = useSyncAIStore((s) => s.syncConfig);
   const cacheStats = useSyncAIStore((s) => s.cacheStats);
   const downloadedVideoCache = useSyncAIStore((s) => s.downloadedVideoCache);
@@ -1729,6 +1735,41 @@ export const LibrarySettingsPane: React.FC = () => {
       </SettingsSection>
 
       <SettingsSection title="导入与智能整理">
+        <SettingsRow
+          title="本地文件导入方式"
+          subtitle="移动：导入成功后原文件移到废纸篓"
+        >
+          <SegmentedControl<LocalImportMode>
+            value={localImportMode}
+            onChange={(mode) => void setLocalImportMode(mode)}
+            ariaLabel="本地文件导入方式"
+            options={[
+              { value: 'ask', label: '每次询问' },
+              { value: 'copy', label: '复制' },
+              { value: 'move', label: '移动' },
+            ]}
+          />
+        </SettingsRow>
+
+        <SettingsCardDivider />
+
+        <SettingsRow
+          title="改标题时同时重命名文件"
+          subtitle="仅在检查器手动改单条素材标题时生效，不覆盖同目录已有文件"
+        >
+          <SegmentedControl<RenameFileWithTitleMode>
+            value={renameFileWithTitle}
+            onChange={(mode) => void setRenameFileWithTitle(mode)}
+            ariaLabel="改标题时同时重命名文件"
+            options={[
+              { value: 'ask', label: '每次询问' },
+              { value: 'always', label: '总是' },
+            ]}
+          />
+        </SettingsRow>
+
+        <SettingsCardDivider />
+
         <SettingsRow
           title="外部素材包导入"
           subtitle="无损导入 .eaglepack 压缩包或 .library 素材库目录（保留文件夹层级、配色、标签、评分与注释）；也可直接拖拽到主窗口"

@@ -1,6 +1,6 @@
 //! Typed Tauri v2 IPC commands for native GitHub Releases update checking,
-//! streaming HTTPS download with SHA-256 + PE verification, and NSIS passive
-//! upgrade + relaunch (`/P /UPDATE /R`).
+//! streaming HTTPS download with SHA-256 + PE verification, and direct NSIS
+//! passive upgrade + auto-relaunch (`/P /UPDATE /R /WAITPID=<pid>`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +12,7 @@ use charkle_core::updater::{
     GitHubReleaseUpdater, UpdateCheckOutcome, UpdatePreferences, UpdaterError,
     VerifiedUpdateInstaller, DEFAULT_GITHUB_OWNER, DEFAULT_GITHUB_REPO,
 };
+use charkle_platform_win::normalize_local_executable_path;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
@@ -25,6 +26,8 @@ pub struct UpdaterRuntimeState {
     pub cancel_flag: Mutex<Option<Arc<AtomicBool>>>,
     /// Verified `(canonical_installer_path, expected_sha256_hex)` stored after download.
     pub staged_installer: Mutex<Option<(PathBuf, String)>>,
+    /// Prevents concurrent duplicate installer launches during shutdown handoff.
+    pub launch_in_progress: AtomicBool,
 }
 
 impl UpdaterRuntimeState {
@@ -33,6 +36,7 @@ impl UpdaterRuntimeState {
             preferences: Mutex::new(UpdatePreferences::load(data_dir)),
             cancel_flag: Mutex::new(None),
             staged_installer: Mutex::new(None),
+            launch_in_progress: AtomicBool::new(false),
         }
     }
 
@@ -111,7 +115,57 @@ impl UpdaterRuntimeState {
             });
         }
 
-        Ok(canon_staged)
+        // Strip Windows `\\?\` extended-length verbatim prefixes returned by `std::fs::canonicalize`
+        // (and reject UNC shares) so Win32 process/shell launchers and NSIS `$EXEDIR` always receive
+        // a clean standard drive path.
+        normalize_local_executable_path(&canon_staged).map_err(|message| IpcError {
+            code: "INVALID_OPERATION",
+            message,
+        })
+    }
+}
+
+/// Builds NSIS passive in-place upgrade + auto-relaunch arguments:
+/// - `/P`: passive progress UI (auto-closes on completion)
+/// - `/UPDATE`: in-place update without uninstall prompt or WebView2 reinstall
+/// - `/R`: relaunch `$INSTDIR\charkle-desktop.exe` on `.onInstSuccess`
+/// - `/WAITPID=<pid>`: allows `NSIS_HOOK_PREINSTALL` to wait cleanly for this process to exit
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn build_nsis_passive_upgrade_args(wait_pid: u32) -> Vec<String> {
+    let mut args = vec!["/P".to_string(), "/UPDATE".to_string(), "/R".to_string()];
+    if wait_pid > 0 {
+        args.push(format!("/WAITPID={wait_pid}"));
+    }
+    args
+}
+
+struct LaunchInProgressGuard<'a> {
+    flag: &'a AtomicBool,
+    committed: bool,
+}
+
+impl<'a> LaunchInProgressGuard<'a> {
+    fn acquire(flag: &'a AtomicBool) -> Option<Self> {
+        if flag.swap(true, Ordering::SeqCst) {
+            None
+        } else {
+            Some(Self {
+                flag,
+                committed: false,
+            })
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for LaunchInProgressGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.flag.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -308,51 +362,37 @@ pub fn cancel_update_download(state: State<'_, AppState>) -> IpcResult<()> {
     Ok(())
 }
 
-/// Launches the verified NSIS installer in passive upgrade + auto-relaunch mode (`/P /UPDATE /R`)
-/// via a detached waiter process so `charkle-desktop.exe` releases all file locks cleanly first.
+/// Launches the verified NSIS installer directly in passive upgrade + auto-relaunch mode
+/// (`/P /UPDATE /R /WAITPID=<pid>`) via native Win32 `CreateProcessW` (with STA `ShellExecuteExW`
+/// elevation fallback), then releases locks and exits cleanly only after launch succeeds.
 #[tauri::command]
 pub async fn install_and_relaunch_update(
     app: AppHandle,
     state: State<'_, AppState>,
     installer_path: String,
 ) -> IpcResult<()> {
-    let verified_path = state.updater.validate_staged_installer(&installer_path)?;
+    let mut launch_guard = LaunchInProgressGuard::acquire(&state.updater.launch_in_progress)
+        .ok_or_else(|| IpcError {
+            code: "INVALID_OPERATION",
+            message: "更新安装程序正在启动中，请稍候。".to_string(),
+        })?;
 
-    // Release local extension bridge port cleanly before exiting for upgrade.
-    let _ = state.extension_bridge.stop().await;
+    let verified_path = state.updater.validate_staged_installer(&installer_path)?;
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-
-        let current_pid = std::process::id();
-        // Pass PID and installer path via environment variables rather than shell interpolation
-        // so spaces, quotes, or special characters in TEMP paths can never break or inject.
-        let ps_script = "$p = [int]$env:CHARKLE_UPDATE_WAIT_PID; \
-            if ($p -gt 0) { Wait-Process -Id $p -Timeout 6 -ErrorAction SilentlyContinue }; \
-            Start-Process -FilePath $env:CHARKLE_UPDATE_INSTALLER -ArgumentList @('/P','/UPDATE','/R')";
-
-        std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                ps_script,
-            ])
-            .env("CHARKLE_UPDATE_WAIT_PID", current_pid.to_string())
-            .env("CHARKLE_UPDATE_INSTALLER", &verified_path)
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-            .spawn()
-            .map_err(|e| IpcError {
+        let args = build_nsis_passive_upgrade_args(std::process::id());
+        tracing::info!(
+            path = %verified_path.display(),
+            args = ?args,
+            "Launching verified Windows NSIS update installer"
+        );
+        charkle_platform_win::launch_windows_executable(&verified_path, &args).map_err(
+            |message| IpcError {
                 code: "INSTALL_LAUNCH_FAILED",
-                message: format!("无法启动更新安装程序：{e}"),
-            })?;
+                message,
+            },
+        )?;
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -360,10 +400,25 @@ pub async fn install_and_relaunch_update(
         let _ = verified_path;
     }
 
+    // Commit guard and tear down live background services ONLY after the installer process has
+    // actually started. If launch failed above, the app remains intact and transitions to the
+    // `manualInstallRequired` fallback state with an actionable error message.
+    launch_guard.commit();
+    drop(launch_guard);
     state.explicit_quit.store(true, Ordering::SeqCst);
+    if let Ok(mut guard) = state.originals_watcher.lock() {
+        if let Some(mut handle) = guard.take() {
+            handle.stop();
+        }
+    }
+    state.engine.stop_auto_sync();
+    state.pinterest.destroy_all_windows();
+    state.video_auth.destroy_all_windows();
+    let _ = state.extension_bridge.stop().await;
+
     let app_to_exit = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(180)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
         app_to_exit.exit(0);
     });
 
@@ -377,12 +432,12 @@ pub fn open_update_installer(state: State<'_, AppState>, installer_path: String)
 
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new(&verified_path)
-            .spawn()
-            .map_err(|e| IpcError {
+        charkle_platform_win::launch_windows_executable(&verified_path, &[]).map_err(
+            |message| IpcError {
                 code: "IO_ERROR",
-                message: format!("无法打开更新安装程序：{e}"),
-            })?;
+                message,
+            },
+        )?;
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -413,4 +468,76 @@ pub fn reveal_update_installer(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nsis_passive_upgrade_args_include_relaunch_and_wait_pid() {
+        assert_eq!(
+            build_nsis_passive_upgrade_args(9876),
+            vec!["/P", "/UPDATE", "/R", "/WAITPID=9876"]
+        );
+        assert_eq!(
+            build_nsis_passive_upgrade_args(0),
+            vec!["/P", "/UPDATE", "/R"]
+        );
+    }
+
+    #[test]
+    fn validate_staged_installer_verifies_sha256_and_strips_verbatim_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = dir.path().join("Charkle_1.7.0_x64-setup.exe");
+        std::fs::write(&installer, b"MZfake-nsis-payload").unwrap();
+        let expected_sha = compute_file_sha256(&installer).unwrap();
+
+        let runtime = UpdaterRuntimeState::load(dir.path());
+        *runtime.staged_installer.lock().unwrap() = Some((installer.clone(), expected_sha));
+
+        let validated = runtime
+            .validate_staged_installer(&installer.to_string_lossy())
+            .unwrap();
+        assert!(
+            !validated.to_string_lossy().starts_with(r"\\?\"),
+            "validated path must not retain Windows verbatim prefix: {}",
+            validated.display()
+        );
+        assert!(validated.is_file());
+
+        // Reject unrelated file path even if it exists on disk.
+        let other = dir.path().join("other.exe");
+        std::fs::write(&other, b"MZother").unwrap();
+        let err = runtime
+            .validate_staged_installer(&other.to_string_lossy())
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_OPERATION");
+
+        // Reject tampered installer bytes and clear staged slot.
+        std::fs::write(&installer, b"MZtampered-nsis-payload").unwrap();
+        let err = runtime
+            .validate_staged_installer(&installer.to_string_lossy())
+            .unwrap_err();
+        assert_eq!(err.code, "CHECKSUM_MISMATCH");
+        assert!(runtime.staged_installer.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn launch_in_progress_guard_releases_on_error_and_sticks_on_commit() {
+        let flag = AtomicBool::new(false);
+        {
+            let _guard = LaunchInProgressGuard::acquire(&flag).unwrap();
+            assert!(LaunchInProgressGuard::acquire(&flag).is_none());
+        }
+        // Released after drop without commit (launch error path).
+        assert!(!flag.load(Ordering::SeqCst));
+
+        {
+            let mut guard = LaunchInProgressGuard::acquire(&flag).unwrap();
+            guard.commit();
+        }
+        // Remains locked after committed handoff to shutdown.
+        assert!(flag.load(Ordering::SeqCst));
+    }
 }

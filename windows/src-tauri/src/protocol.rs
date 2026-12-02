@@ -1,4 +1,4 @@
-//! Zero-copy `charkle-media://` URI scheme protocol with full RFC 7233 HTTP Range streaming
+//! `charkle-media` routes with HTTP byte-range support
 //! (`206 Partial Content`, `Accept-Ranges: bytes`, `Content-Range`, `ETag`, `Cache-Control`).
 //!
 //! Routes:
@@ -163,6 +163,13 @@ const ALLOWED_CORS_ORIGINS: &[&str] = &[
     "http://127.0.0.1:1420",
 ];
 
+#[cfg(target_os = "windows")]
+pub(crate) fn is_trusted_media_view(source: &str) -> bool {
+    Url::parse(source).is_ok_and(|url| {
+        ALLOWED_CORS_ORIGINS.contains(&url.origin().ascii_serialization().as_str())
+    })
+}
+
 /// Resolves an explicit allowlisted `Access-Control-Allow-Origin` for Tauri WebView requests.
 /// Returns `Err(())` only when an explicit untrusted cross-origin `Origin` header is supplied.
 fn resolve_cors_origin(request: &Request<Vec<u8>>) -> Result<&'static str, ()> {
@@ -323,7 +330,11 @@ pub async fn handle_video_stream_proxy_request_with_app(
     }
 
     let Some(raw_target) = target_url.filter(|s| !s.trim().is_empty()) else {
-        return error_response(StatusCode::BAD_REQUEST, "Missing url parameter");
+        return error_response_with_cors(
+            StatusCode::BAD_REQUEST,
+            "Missing url parameter",
+            cors_origin,
+        );
     };
 
     let normalized_query_range = query_range.and_then(|raw| {
@@ -398,13 +409,23 @@ pub async fn handle_video_stream_proxy_request_with_app(
                 .body(res.bytes)
                 .unwrap_or_else(|_| Response::new(Vec::new()))
         }
-        Err(VideoStreamProxyError::BadRequest(msg)) => error_response(StatusCode::BAD_REQUEST, msg),
-        Err(VideoStreamProxyError::Forbidden(msg)) => error_response(StatusCode::FORBIDDEN, msg),
-        Err(VideoStreamProxyError::TooLarge) => error_response(
+        Err(VideoStreamProxyError::BadRequest(msg)) => {
+            error_response_with_cors(StatusCode::BAD_REQUEST, msg, cors_origin)
+        }
+        Err(VideoStreamProxyError::Forbidden(msg)) => {
+            error_response_with_cors(StatusCode::FORBIDDEN, msg, cors_origin)
+        }
+        Err(VideoStreamProxyError::TooLarge) => error_response_with_cors(
             StatusCode::PAYLOAD_TOO_LARGE,
             "Video stream chunk exceeds streaming window limit",
+            cors_origin,
         ),
-        Err(VideoStreamProxyError::Upstream(msg)) => error_response(StatusCode::BAD_GATEWAY, &msg),
+        Err(VideoStreamProxyError::UpstreamStatus { status, message }) => {
+            error_response_with_cors(map_upstream_proxy_status(status), &message, cors_origin)
+        }
+        Err(VideoStreamProxyError::Upstream(msg)) => {
+            error_response_with_cors(StatusCode::BAD_GATEWAY, &msg, cors_origin)
+        }
     }
 }
 
@@ -453,7 +474,11 @@ pub async fn handle_social_proxy_request_with_app(
     });
 
     let Some(raw_target) = target_url.filter(|s| !s.trim().is_empty()) else {
-        return error_response(StatusCode::BAD_REQUEST, "Missing url parameter");
+        return error_response_with_cors(
+            StatusCode::BAD_REQUEST,
+            "Missing url parameter",
+            cors_origin,
+        );
     };
 
     let cache_dir = data_dir.join("cache").join("social-proxy");
@@ -539,7 +564,11 @@ pub async fn handle_xhs_proxy_request_with_app(
         });
 
     let Some(raw_target) = target_url.filter(|s| !s.trim().is_empty()) else {
-        return error_response(StatusCode::BAD_REQUEST, "Missing url parameter");
+        return error_response_with_cors(
+            StatusCode::BAD_REQUEST,
+            "Missing url parameter",
+            cors_origin,
+        );
     };
 
     let cache_dir = data_dir.join("cache").join("xhs-proxy");
@@ -584,51 +613,61 @@ pub async fn handle_xhs_proxy_request_with_app(
     }
 }
 
-/// Returns `true` when the incoming `charkle-media://` request targets `/original/{id}` without
-/// `?cachedOnly=1` so the async protocol handler can download cloud originals on demand.
-pub fn parse_on_demand_original_uuid(request: &Request<Vec<u8>>) -> Option<Uuid> {
-    if request.method() == "OPTIONS" {
-        return None;
-    }
-    let query = request.uri().query().unwrap_or("");
-    if query.split('&').any(|pair| pair == "cachedOnly=1") {
-        return None;
-    }
-    let segments: Vec<&str> = request
+#[cfg(target_os = "windows")]
+pub(crate) const ORIGINAL_MEDIA_ORIGIN: &str = "https://charkle-media.localhost";
+
+#[cfg(target_os = "windows")]
+pub(crate) fn redirect_original_request(request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
+    let Ok(origin) = resolve_cors_origin(request) else {
+        return error_response(StatusCode::FORBIDDEN, "Origin not allowed");
+    };
+    let path = request
         .uri()
-        .path()
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    if let ["original", id_str] = segments.as_slice() {
-        return Uuid::parse_str(id_str).ok();
-    }
-    None
+        .path_and_query()
+        .map_or("/", |value| value.as_str());
+    Response::builder()
+        .status(StatusCode::TEMPORARY_REDIRECT)
+        .header(header::LOCATION, format!("{ORIGINAL_MEDIA_ORIGIN}{path}"))
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin)
+        .header(header::VARY, "Origin")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Vec::new())
+        .unwrap()
 }
 
-/// Handles `/original/{id}` with automatic on-demand cloud download when the file is not cached
-/// locally yet (used by Quick Look and full-resolution viewers; never triggered for `?cachedOnly=1`).
-pub async fn handle_on_demand_original_request(
+/// Resolves a local or on-demand original before handing the opened file to the webview.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) async fn handle_original_request(
     engine: &Arc<LiveCharkleEngine>,
-    asset_id: Uuid,
-    request: &Request<Vec<u8>>,
-) -> Response<Vec<u8>> {
-    let cors_origin = match resolve_cors_origin(request) {
-        Ok(origin) => origin,
-        Err(()) => return error_response(StatusCode::FORBIDDEN, "Origin not allowed"),
+    request: Request<Vec<u8>>,
+) -> Response<MediaBody> {
+    let Ok(cors_origin) = resolve_cors_origin(&request) else {
+        return error_response(StatusCode::FORBIDDEN, "Origin not allowed").map(MediaBody::Bytes);
     };
-    let is_head = request.method() == "HEAD";
-    let if_none_match = request
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let range_header = request
-        .headers()
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-
+    if request.method() == "OPTIONS" {
+        return media_preflight(cors_origin).map(MediaBody::Bytes);
+    }
+    if !matches!(
+        *request.method(),
+        tauri::http::Method::GET | tauri::http::Method::HEAD
+    ) {
+        return error_response(StatusCode::METHOD_NOT_ALLOWED, "Unsupported media method")
+            .map(MediaBody::Bytes);
+    }
+    let Some(asset_id) = request
+        .uri()
+        .path()
+        .strip_prefix("/original/")
+        .and_then(|id| Uuid::parse_str(id).ok())
+    else {
+        return error_response(StatusCode::BAD_REQUEST, "Invalid asset UUID").map(MediaBody::Bytes);
+    };
+    let cached_only = request
+        .uri()
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .any(|pair| pair == "cachedOnly=1");
     let engine_lookup = Arc::clone(engine);
     let lookup_res = tokio::task::spawn_blocking(move || {
         let asset = engine_lookup.fetch_asset(asset_id).ok().flatten()?;
@@ -641,7 +680,7 @@ pub async fn handle_on_demand_original_request(
         if cached.is_some() {
             engine_lookup.touch_active_original(asset_id);
         }
-        let has_remote = engine_lookup.has_remote_original_binding(&asset);
+        let has_remote = !cached_only && engine_lookup.has_remote_original_binding(&asset);
         Some((mime, cached, has_remote))
     })
     .await
@@ -649,43 +688,50 @@ pub async fn handle_on_demand_original_request(
     .flatten();
 
     let Some((mime, cached, has_remote)) = lookup_res else {
-        return error_response(StatusCode::NOT_FOUND, "Asset not found");
+        return error_response(StatusCode::NOT_FOUND, "Asset not found").map(MediaBody::Bytes);
     };
-
     let target_path = if let Some(cached_path) = cached {
         cached_path
-    } else {
-        if !has_remote {
-            return error_response(StatusCode::NOT_FOUND, "Media file not cached locally");
-        }
+    } else if has_remote {
         match engine.original_path_or_download(asset_id).await {
             Ok(path) => path,
             Err(charkle_core::error::CoreError::NotFound(_)) => {
-                return error_response(StatusCode::NOT_FOUND, "Media file not cached locally");
+                return error_response(StatusCode::NOT_FOUND, "Media file not cached locally")
+                    .map(MediaBody::Bytes);
             }
             Err(err) => {
                 tracing::warn!(%asset_id, %err, "On-demand cloud original download failed");
                 return error_response(
                     StatusCode::BAD_GATEWAY,
                     "Failed to download cloud media original",
-                );
+                )
+                .map(MediaBody::Bytes);
             }
         }
+    } else {
+        return error_response(StatusCode::NOT_FOUND, "Media file not cached locally")
+            .map(MediaBody::Bytes);
     };
 
     tokio::task::spawn_blocking(move || {
-        serve_file_with_range_parts(
-            is_head,
-            if_none_match.as_deref(),
-            range_header.as_deref(),
-            cors_origin,
-            &target_path,
-            &mime,
-            "public, max-age=300",
-        )
+        file_response(&request, &target_path, &mime, "public, max-age=300")
     })
     .await
-    .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "Media read aborted"))
+    .unwrap_or_else(|_| {
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, "Media read aborted")
+            .map(MediaBody::Bytes)
+    })
+}
+
+fn media_preflight(cors_origin: &str) -> Response<Vec<u8>> {
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, cors_origin)
+        .header(header::VARY, "Origin")
+        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range, If-None-Match")
+        .body(Vec::new())
+        .unwrap()
 }
 
 /// Handles a `charkle-media://` request synchronously from disk or ephemeral capture frame
@@ -700,18 +746,10 @@ pub fn handle_media_request(
         Err(()) => return error_response(StatusCode::FORBIDDEN, "Origin not allowed"),
     };
     if request.method() == "OPTIONS" {
-        return Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, cors_origin)
-            .header(header::VARY, "Origin")
-            .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
-            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range, If-None-Match")
-            .body(Vec::new())
-            .unwrap_or_else(|_| Response::new(Vec::new()));
+        return media_preflight(cors_origin);
     }
 
     let path = request.uri().path();
-    let query = request.uri().query().unwrap_or("");
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
     if let ["capture-frame", token] = segments.as_slice() {
@@ -774,7 +812,6 @@ pub fn handle_media_request(
             let Ok(id) = Uuid::parse_str(id_str) else {
                 return error_response(StatusCode::BAD_REQUEST, "Invalid asset UUID");
             };
-            let _cached_only = query.split('&').any(|pair| pair == "cachedOnly=1");
             let Ok(Some(asset)) = engine.fetch_asset(id) else {
                 return error_response(StatusCode::NOT_FOUND, "Asset not found");
             };
@@ -806,24 +843,27 @@ fn serve_file_with_range(
     mime_type: &str,
     cache_control: &str,
 ) -> Response<Vec<u8>> {
-    let cors_origin = cors_origin_or_default(request);
-    let if_none_match = request
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok());
-    let range_header = request
-        .headers()
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok());
-    serve_file_with_range_parts(
-        request.method() == "HEAD",
-        if_none_match,
-        range_header,
-        cors_origin,
-        file_path,
-        mime_type,
-        cache_control,
-    )
+    let response = file_response(request, file_path, mime_type, cache_control);
+    let (parts, body) = response.into_parts();
+    let bytes = match body {
+        MediaBody::Bytes(bytes) => bytes,
+        MediaBody::File(slice) => {
+            const MAX_BUFFERED_MEDIA_BYTES: u64 = 32 * 1024 * 1024;
+            if slice.len() > MAX_BUFFERED_MEDIA_BYTES {
+                return error_response(StatusCode::PAYLOAD_TOO_LARGE, "Media requires a stream");
+            }
+            let mut slice = slice;
+            let mut bytes = Vec::with_capacity(slice.len() as usize);
+            if slice.read_to_end(&mut bytes).is_err() {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to read media file",
+                );
+            }
+            bytes
+        }
+    };
+    Response::from_parts(parts, bytes)
 }
 
 const EXPOSED_MEDIA_HEADERS: &str =
@@ -852,151 +892,183 @@ where
     Err(last_err.unwrap_or_else(|| std::io::Error::other("Transient file lock retry exhausted")))
 }
 
-fn serve_file_with_range_parts(
-    is_head: bool,
-    if_none_match: Option<&str>,
-    range_header: Option<&str>,
-    cors_origin: &'static str,
+pub(crate) enum MediaBody {
+    Bytes(Vec<u8>),
+    File(FileSlice),
+}
+
+/// A seekable view of a single HTTP response body backed by an open file handle.
+pub(crate) struct FileSlice {
+    file: File,
+    start: u64,
+    length: u64,
+    position: u64,
+}
+
+impl FileSlice {
+    pub(crate) fn len(&self) -> u64 {
+        self.length
+    }
+}
+
+impl Read for FileSlice {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.length.saturating_sub(self.position);
+        let count = remaining.min(buf.len() as u64) as usize;
+        if count == 0 {
+            return Ok(0);
+        }
+        let read = self.file.read(&mut buf[..count])?;
+        if read == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        self.position += read as u64;
+        Ok(read)
+    }
+}
+
+impl Seek for FileSlice {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        let next = match from {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+            SeekFrom::End(offset) => self.length.checked_add_signed(offset),
+        };
+        let Some((position, absolute)) =
+            next.and_then(|pos| self.start.checked_add(pos).map(|abs| (pos, abs)))
+        else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        self.file.seek(SeekFrom::Start(absolute))?;
+        self.position = position;
+        Ok(position)
+    }
+}
+
+fn file_response(
+    request: &Request<Vec<u8>>,
     file_path: &Path,
     mime_type: &str,
     cache_control: &str,
-) -> Response<Vec<u8>> {
-    let Ok(meta) = retry_transient_io(|| std::fs::metadata(file_path)) else {
-        return error_response(StatusCode::NOT_FOUND, "File missing on disk");
+) -> Response<MediaBody> {
+    let error = |status, message| error_response(status, message).map(MediaBody::Bytes);
+    let Ok(mut file) = retry_transient_io(|| File::open(file_path)) else {
+        return error(StatusCode::NOT_FOUND, "File missing on disk");
+    };
+    let Ok(meta) = file.metadata() else {
+        return error(StatusCode::NOT_FOUND, "File missing on disk");
     };
     let total_len = meta.len();
     let mtime_secs = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     let etag = format!("\"{total_len:x}-{mtime_secs:x}\"");
+    let range_header = request
+        .headers()
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok());
+    let cors_origin = cors_origin_or_default(request);
+    let response = Response::builder()
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, cors_origin)
+        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_MEDIA_HEADERS)
+        .header(header::VARY, "Origin");
+    let empty = || MediaBody::Bytes(Vec::new());
 
-    // Never reply 304 Not Modified to a Range request: Chromium's `<video>` byte-range fetcher
-    // expects 206 Partial Content (or 200 OK) when requesting explicit byte slices.
-    if range_header.is_none() {
-        if let Some(if_none_match) = if_none_match {
-            if if_none_match.trim() == etag {
-                return Response::builder()
-                    .status(StatusCode::NOT_MODIFIED)
-                    .header(header::ETAG, &etag)
-                    .header(header::CACHE_CONTROL, cache_control)
-                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, cors_origin)
-                    .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_MEDIA_HEADERS)
-                    .header(header::VARY, "Origin")
-                    .body(Vec::new())
-                    .unwrap_or_else(|_| Response::new(Vec::new()));
-            }
-        }
+    if range_header.is_none()
+        && request
+            .headers()
+            .get(header::IF_NONE_MATCH)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim() == etag)
+    {
+        return response
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, &etag)
+            .header(header::CACHE_CONTROL, cache_control)
+            .body(empty())
+            .unwrap();
     }
-
-    let range = match range_header {
-        Some(h) => parse_byte_range(h, total_len),
-        None => ByteRangeResult::Full,
-    };
-
-    match range {
-        ByteRangeResult::Unsatisfiable => Response::builder()
-            .status(StatusCode::RANGE_NOT_SATISFIABLE)
-            .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CACHE_CONTROL, "no-store")
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, cors_origin)
-            .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_MEDIA_HEADERS)
-            .header(header::VARY, "Origin")
-            .body(Vec::new())
-            .unwrap_or_else(|_| Response::new(Vec::new())),
-        ByteRangeResult::Partial { start, end } => {
-            let chunk_len = end - start + 1;
-            let mut body = Vec::new();
-            let (actual_len, actual_end) = if is_head {
-                (chunk_len, end)
-            } else {
-                let Ok(mut file) = retry_transient_io(|| File::open(file_path)) else {
-                    return error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Failed to open file",
-                    );
-                };
-                if file.seek(SeekFrom::Start(start)).is_err() {
-                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Seek failed");
-                }
-                body.reserve(chunk_len as usize);
-                if file.take(chunk_len).read_to_end(&mut body).is_err() {
-                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Read failed");
-                }
-                if body.is_empty() && chunk_len > 0 {
-                    return error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Unexpected EOF during range read",
-                    );
-                }
-                let read_len = body.len() as u64;
-                (read_len, start + read_len.saturating_sub(1))
-            };
-            Response::builder()
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(header::CONTENT_TYPE, mime_type)
-                .header(header::CONTENT_LENGTH, actual_len.to_string())
-                .header(
+    let (response, start, length) =
+        match range_header.map_or(ByteRangeResult::Full, |h| parse_byte_range(h, total_len)) {
+            ByteRangeResult::Unsatisfiable => {
+                return response
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(empty())
+                    .unwrap()
+            }
+            ByteRangeResult::Partial { start, end } => (
+                response.status(StatusCode::PARTIAL_CONTENT).header(
                     header::CONTENT_RANGE,
-                    format!("bytes {start}-{actual_end}/{total_len}"),
-                )
-                .header(header::ACCEPT_RANGES, "bytes")
-                .header(header::ETAG, &etag)
-                .header(header::CACHE_CONTROL, cache_control)
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, cors_origin)
-                .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_MEDIA_HEADERS)
-                .header(header::VARY, "Origin")
-                .body(body)
-                .unwrap_or_else(|_| Response::new(Vec::new()))
+                    format!("bytes {start}-{end}/{total_len}"),
+                ),
+                start,
+                end - start + 1,
+            ),
+            ByteRangeResult::Full => (response.status(StatusCode::OK), 0, total_len),
+        };
+    let body = if request.method() == "HEAD" || length == 0 {
+        empty()
+    } else {
+        if start != 0 && file.seek(SeekFrom::Start(start)).is_err() {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to seek media file",
+            );
         }
-        ByteRangeResult::Full => {
-            let (body, actual_len) = if is_head {
-                (Vec::new(), total_len)
-            } else {
-                match retry_transient_io(|| std::fs::read(file_path)) {
-                    Ok(bytes) => {
-                        let len = bytes.len() as u64;
-                        (bytes, len)
-                    }
-                    Err(_) => {
-                        return error_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "Failed to read media file",
-                        );
-                    }
-                }
-            };
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, mime_type)
-                .header(header::CONTENT_LENGTH, actual_len.to_string())
-                .header(header::ACCEPT_RANGES, "bytes")
-                .header(header::ETAG, &etag)
-                .header(header::CACHE_CONTROL, cache_control)
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, cors_origin)
-                .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_MEDIA_HEADERS)
-                .header(header::VARY, "Origin")
-                .body(body)
-                .unwrap_or_else(|_| Response::new(Vec::new()))
-        }
+        MediaBody::File(FileSlice {
+            file,
+            start,
+            length,
+            position: 0,
+        })
+    };
+    response
+        .header(header::CONTENT_TYPE, mime_type)
+        .header(header::CONTENT_LENGTH, length.to_string())
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, cache_control)
+        .body(body)
+        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid media headers"))
+}
+
+/// Maps upstream CDN HTTP error statuses to safe client-visible statuses so Shaka/MSE can
+/// distinguish expired signed URLs (`403`/`410`) or range mismatches (`416`) from transient `502`
+/// transport failures.
+pub fn map_upstream_proxy_status(status: u16) -> StatusCode {
+    match status {
+        403 => StatusCode::FORBIDDEN,
+        404 => StatusCode::NOT_FOUND,
+        410 => StatusCode::GONE,
+        416 => StatusCode::RANGE_NOT_SATISFIABLE,
+        429 => StatusCode::TOO_MANY_REQUESTS,
+        503 => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::BAD_GATEWAY,
     }
 }
 
-fn error_response(status: StatusCode, msg: &str) -> Response<Vec<u8>> {
+fn error_response_with_cors(
+    status: StatusCode,
+    msg: &str,
+    cors_origin: &'static str,
+) -> Response<Vec<u8>> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
-        .header(
-            header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            DEFAULT_TAURI_CORS_ORIGIN,
-        )
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, cors_origin)
         .header(header::VARY, "Origin")
         .body(msg.as_bytes().to_vec())
         .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
+fn error_response(status: StatusCode, msg: &str) -> Response<Vec<u8>> {
+    error_response_with_cors(status, msg, DEFAULT_TAURI_CORS_ORIGIN)
 }
 
 #[cfg(test)]
@@ -1004,6 +1076,41 @@ mod tests {
     use super::*;
     use charkle_core::models::media::CaptureInput;
     use tempfile::tempdir;
+
+    #[test]
+    fn large_full_and_suffix_responses_keep_an_open_file_instead_of_a_buffer() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let size = 40 * 1024 * 1024;
+        let suffix = 35 * 1024 * 1024;
+        file.as_file().set_len(size).unwrap();
+        for (range, expected_status, expected_size) in [
+            (None, StatusCode::OK, size),
+            (
+                Some(format!("bytes=-{suffix}")),
+                StatusCode::PARTIAL_CONTENT,
+                suffix,
+            ),
+        ] {
+            let mut request = Request::builder();
+            if let Some(range) = range {
+                request = request.header(header::RANGE, range);
+            }
+            let response = file_response(
+                &request.body(Vec::new()).unwrap(),
+                file.path(),
+                "application/octet-stream",
+                "no-store",
+            );
+            assert_eq!(response.status(), expected_status);
+            assert_eq!(
+                response.headers()[header::CONTENT_LENGTH],
+                expected_size.to_string()
+            );
+            assert!(
+                matches!(response.body(), MediaBody::File(slice) if slice.len() == expected_size)
+            );
+        }
+    }
 
     #[test]
     fn byte_range_parser_handles_partial_open_suffix_and_invalid() {
@@ -1069,14 +1176,13 @@ mod tests {
         // 2. Partial Content Range request on original
         let range_req = Request::builder()
             .uri(format!(
-                "http://charkle-media.localhost/original/{id}?cachedOnly=1"
+                "https://charkle-media.localhost/original/{id}?cachedOnly=1"
             ))
             .header(header::RANGE, "bytes=10-19")
             .body(Vec::new())
             .unwrap();
-        let range_res = handle_media_request(&engine, None, &range_req);
+        let range_res = handle_original_request(&engine, range_req).await;
         assert_eq!(range_res.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(range_res.body(), b"ABCDEFGHIJ");
         assert_eq!(
             range_res.headers().get(header::CONTENT_RANGE).unwrap(),
             "bytes 10-19/36"
@@ -1085,6 +1191,17 @@ mod tests {
             range_res.headers().get(header::ACCEPT_RANGES).unwrap(),
             "bytes"
         );
+        let MediaBody::File(mut stream) = range_res.into_body() else {
+            panic!("Original must be streamed");
+        };
+        assert_eq!(stream.seek(SeekFrom::End(-3)).unwrap(), 7);
+        let mut tail = Vec::new();
+        stream.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, b"HIJ");
+        stream.seek(SeekFrom::Start(0)).unwrap();
+        let mut body = Vec::new();
+        stream.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"ABCDEFGHIJ");
 
         // 3. Frozen capture-frame zero-copy serving
         let store = Arc::new(CaptureFrameStore::default());
@@ -1397,6 +1514,41 @@ mod tests {
             charkle_core::media::compute_bounded_upstream_range(Some("bytes=100-999999999"))
                 .as_deref(),
             Some("bytes=100-16777315")
+        );
+
+        // Upstream CDN status codes (403/410 expired signed URLs, 416 range, etc.) are preserved
+        // rather than collapsed into 502 so Shaka can refresh expired Bilibili URLs cleanly.
+        assert_eq!(map_upstream_proxy_status(403), StatusCode::FORBIDDEN);
+        assert_eq!(map_upstream_proxy_status(404), StatusCode::NOT_FOUND);
+        assert_eq!(map_upstream_proxy_status(410), StatusCode::GONE);
+        assert_eq!(
+            map_upstream_proxy_status(416),
+            StatusCode::RANGE_NOT_SATISFIABLE
+        );
+        assert_eq!(
+            map_upstream_proxy_status(429),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            map_upstream_proxy_status(503),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(map_upstream_proxy_status(500), StatusCode::BAD_GATEWAY);
+
+        // Proxy error responses echo the validated allowlisted dev origin in ACAO.
+        let dev_missing_req = Request::builder()
+            .uri("http://charkle-media.localhost/proxy-video-stream")
+            .header(header::ORIGIN, "http://localhost:1420")
+            .body(Vec::new())
+            .unwrap();
+        let dev_missing_res = handle_video_stream_proxy_request(&dev_missing_req).await;
+        assert_eq!(dev_missing_res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            dev_missing_res
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "http://localhost:1420"
         );
     }
 

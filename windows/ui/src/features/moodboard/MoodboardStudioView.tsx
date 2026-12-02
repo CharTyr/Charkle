@@ -1249,14 +1249,9 @@ export const MoodboardStudioView: React.FC = () => {
     async (assetIds: string[]) => {
       if (assetIds.length === 0) return;
       setBoardClipboard(assetIds, false);
-      try {
-        await transport.copyAssetsToClipboard(assetIds);
-        pushToast({ message: `已拷贝 ${assetIds.length} 项素材到剪贴板`, tone: 'success' });
-      } catch {
-        pushToast({ message: `已拷贝 ${assetIds.length} 项到情绪板剪贴板`, tone: 'info' });
-      }
+      await useLibraryStore.getState().copyAssetsWithFeedback(assetIds);
     },
-    [pushToast, setBoardClipboard, transport],
+    [setBoardClipboard],
   );
 
   const removeBoardNodesWithFeedback = useCallback(
@@ -1283,7 +1278,7 @@ export const MoodboardStudioView: React.FC = () => {
       );
       if (assetIds.length > 0) {
         setBoardClipboard(assetIds, true);
-        void transport.copyAssetsToClipboard(assetIds).catch(() => {});
+        void transport.copyAssetsToClipboard(assetIds, { source: 'cut' }).catch(() => {});
       }
       const existingIds = safeNodesRef.current
         .filter((n) => idSet.has(n.id))
@@ -3056,12 +3051,29 @@ export const MoodboardStudioView: React.FC = () => {
                     }
                     if ('assetRef' in node.kind && !wasRecentPointerDrag()) {
                       const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                      openBoardAsset(node.kind.assetRef.assetID, {
-                        left: box.left,
-                        top: box.top,
-                        width: box.width,
-                        height: box.height,
-                      });
+                      const lib = useLibraryStore.getState();
+                      const targetId = node.kind.assetRef.assetID;
+                      const found =
+                        lib.allAssets.find((a) => a.id === targetId) ??
+                        lib.assets.find((a) => a.id === targetId);
+                      if (found) {
+                        void lib.activateAssetFromDoubleClick(found, {
+                          preferStackPrimary: true,
+                          originRect: {
+                            left: box.left,
+                            top: box.top,
+                            width: box.width,
+                            height: box.height,
+                          },
+                        });
+                      } else {
+                        openBoardAsset(targetId, {
+                          left: box.left,
+                          top: box.top,
+                          width: box.width,
+                          height: box.height,
+                        });
+                      }
                     }
                   }}
                   onMouseDown={handleNodeMouseDown}
@@ -5134,6 +5146,19 @@ export const MoodboardStudioView: React.FC = () => {
                   {!ctxAssetMissing && (
                     <>
                       <MenuSeparator />
+                      <MenuItem
+                        icon={<Open16Regular className="w-4 h-4" />}
+                        onSelect={() => {
+                          closeMenu();
+                          void useLibraryStore
+                            .getState()
+                            .openAssetsWithDefaultApp([assetRef.assetID], {
+                              preferStackPrimary: true,
+                            });
+                        }}
+                      >
+                        用默认应用打开
+                      </MenuItem>
                       <MenuItem
                         icon={<FolderOpen16Regular className="w-4 h-4" />}
                         onSelect={() => {

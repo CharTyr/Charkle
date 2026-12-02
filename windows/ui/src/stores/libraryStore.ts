@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import { getTransport } from '../api/transport';
 import {
   createDefaultFilterCriteria,
+  formatClipboardCopyFeedback,
+  formatLocalImportMoveSummary,
   formatSocialDisplayHandle,
   formatVideoTimestamp,
   hasLocalVideoOriginal,
@@ -10,15 +12,23 @@ import {
   isZeroDownloadVideoBookmark,
   matchesSmartFolderRule,
   newerThanPrimaryCount as computeNewerThanPrimaryCount,
+  normalizeClipboardCopyResult,
+  prefersExternalOpenOnDoubleClick,
+  resolveLocalImportMode,
   resolvePrimaryVersionAsset,
   sortedVersionStack,
   type AIProviderStateDto,
   type AssetBatchPatch,
   type AssetRecord,
+  type ClipboardCopyResult,
   type DocumentComparisonReport,
   type DocumentMergeDecision,
   type FilterCriteria,
   type FolderRecord,
+  type LocalImportMode,
+  type LocalImportMoveReport,
+  type LocalImportSurface,
+  type OpenWithDefaultAppResult,
   type SidebarDestination,
   type SmartFolderRecord,
   type SmartFolderRule,
@@ -43,7 +53,7 @@ import {
   sortAssetsByBuiltInOrder,
   type AssetReorderZone,
 } from '../features/gallery/customAssetOrder';
-import { useCoordinatorStore } from './coordinatorStore';
+import { useCoordinatorStore, type QuickLookOriginRect } from './coordinatorStore';
 import { useSyncAIStore } from './syncAIStore';
 
 export interface EnrichEngineStatus {
@@ -597,6 +607,10 @@ export interface LibraryState {
     opts?: { undoMessage?: string; undoPatch?: AssetBatchPatch },
   ) => Promise<AssetRecord[]>;
   permanentlyDeleteAssets: (ids: string[], destination: SidebarDestination) => Promise<void>;
+  copyAssetsWithFeedback: (
+    ids: string[],
+    opts?: { exactVersion?: boolean; source?: 'copy' | 'cut' },
+  ) => Promise<ClipboardCopyResult>;
   cutAssets: (ids: string[]) => Promise<number>;
   pasteCutAssets: (
     targetFolderId: string | null,
@@ -636,6 +650,26 @@ export interface LibraryState {
     targetFolderId?: string | null,
     destination?: SidebarDestination,
   ) => Promise<AssetRecord[]>;
+  importLocalFilesWithMode: (
+    paths: string[],
+    opts?: {
+      targetFolderId?: string | null;
+      targetBoardId?: string | null;
+      destination?: SidebarDestination;
+      surface?: LocalImportSurface;
+      overrideMode?: LocalImportMode | null;
+    },
+  ) => Promise<AssetRecord[]>;
+  showLocalImportMoveReportToast: (report: LocalImportMoveReport) => void;
+  openAssetsWithDefaultApp: (
+    assetIds: string[],
+    opts?: { preferStackPrimary?: boolean; silentErrorToast?: boolean },
+  ) => Promise<OpenWithDefaultAppResult>;
+  activateAssetFromDoubleClick: (
+    asset: AssetRecord,
+    opts?: { preferStackPrimary?: boolean; originRect?: QuickLookOriginRect | null },
+  ) => Promise<void>;
+  renameOriginalFile: (assetId: string, toTitle: string) => Promise<AssetRecord | null>;
   ingestUrl: (
     url: string,
     title?: string | null,
@@ -940,6 +974,9 @@ function pruneGhostSelectionForDestination(
 
 let fetchSeq = 0;
 let sidebarMetaSeq = 0;
+let sidebarMetaInFlight: Promise<void> | null = null;
+let indexRefreshRequested = false;
+let indexRefreshInFlight: Promise<void> | null = null;
 let bootstrapInFlight: Promise<void> | null = null;
 // Tracks folder IDs currently being deleted so an early `library:changed` event from Rust
 // cannot query the just-deleted active folder and flash an empty-folder screen before
@@ -1034,14 +1071,19 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   async refreshSidebarMeta() {
     const metaSeq = ++sidebarMetaSeq;
     const transport = getTransport();
-    const [folders, smartFolders, tagCounts, inboxCount] = await Promise.all([
+    const refresh = Promise.all([
       transport.fetchFolders(),
       transport.fetchSmartFolders(),
       transport.fetchTagCounts(),
       transport.inboxCount(),
-    ]);
-    if (metaSeq === sidebarMetaSeq) {
-      set({ folders, smartFolders, tagCounts, inboxCount });
+    ]).then(([folders, smartFolders, tagCounts, inboxCount]) => {
+      if (metaSeq === sidebarMetaSeq) set({ folders, smartFolders, tagCounts, inboxCount });
+    });
+    sidebarMetaInFlight = refresh;
+    try {
+      await refresh;
+    } finally {
+      if (sidebarMetaInFlight === refresh) sidebarMetaInFlight = null;
     }
   },
 
@@ -1055,7 +1097,12 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     set(showLoading ? { loading: true, error: null } : { error: null });
     try {
       const effectiveCriteria = buildCriteriaForDestination(destination, get().criteria);
-      let fetched = await transport.fetchAssets(effectiveCriteria);
+      const [results] = await Promise.all([
+        transport.fetchAssets(effectiveCriteria),
+        indexRefreshInFlight,
+        destination.type === 'smartFolder' ? sidebarMetaInFlight?.catch(() => {}) : undefined,
+      ]);
+      let fetched = results;
       if (destination.type === 'smartFolder') {
         const sf = get().smartFolders.find((item) => item.id === destination.id);
         if (sf) {
@@ -1081,57 +1128,30 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   },
 
   async refreshAll(destination) {
-    if (destination.type === 'folder' && pendingDeletedFolderIds.has(destination.id)) {
-      return;
-    }
-    const seq = ++fetchSeq;
-    const metaSeq = ++sidebarMetaSeq;
-    const transport = getTransport();
-    const showLoading = !get().bootstrapped;
-    set(showLoading ? { loading: true, error: null } : { error: null });
-    try {
-      const effectiveCriteria = buildCriteriaForDestination(destination, get().criteria);
-      const [folders, smartFolders, tagCounts, inboxCount, fetchedAssets, fetchedAll] =
-        await Promise.all([
-          transport.fetchFolders(),
-          transport.fetchSmartFolders(),
-          transport.fetchTagCounts(),
-          transport.inboxCount(),
-          transport.fetchAssets(effectiveCriteria),
-          transport.fetchAssets(createDefaultFilterCriteria({ includeTrashed: true })),
-        ]);
-
-      let assets = fetchedAssets;
-      if (destination.type === 'smartFolder') {
-        const sf = smartFolders.find((item) => item.id === destination.id);
-        if (sf) {
-          assets = assets.filter((asset) => matchesSmartFolderRule(asset, sf.rule));
+    indexRefreshRequested = true;
+    if (!indexRefreshInFlight) {
+      indexRefreshInFlight = (async () => {
+        try {
+          while (indexRefreshRequested) {
+            indexRefreshRequested = false;
+            try {
+              const allAssets = await getTransport().fetchAssets(
+                createDefaultFilterCriteria({ includeTrashed: true }),
+              );
+              set({ allAssets, versionStacksByGroupId: buildVersionStacksByGroupId(allAssets) });
+            } catch (err) {
+              set({ error: err instanceof Error ? err.message : String(err) });
+            }
+          }
+        } finally {
+          indexRefreshInFlight = null;
         }
-      }
-      if (effectiveCriteria.sortBy === 'custom') {
-        assets = applyCustomAssetOrder(assets, get().customAssetOrder);
-      }
-      assets = foldVersionStackedAssets(assets, fetchedAll, destination);
-      const versionStacksByGroupId = buildVersionStacksByGroupId(fetchedAll);
-
-      if (seq === fetchSeq) {
-        set({
-          ...(metaSeq === sidebarMetaSeq ? { folders, smartFolders, tagCounts, inboxCount } : {}),
-          assets,
-          allAssets: fetchedAll,
-          versionStacksByGroupId,
-          loading: false,
-        });
-        pruneGhostSelectionForDestination(destination, assets, fetchedAll);
-      }
-    } catch (err) {
-      if (seq === fetchSeq) {
-        set({
-          loading: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
+      })();
     }
+    const sidebar = get().refreshSidebarMeta().catch((err) => {
+      set({ error: err instanceof Error ? err.message : String(err) });
+    });
+    await Promise.all([indexRefreshInFlight, sidebar, get().refreshAssets(destination)]);
   },
 
   async setCriteria(patch, destination) {
@@ -1360,11 +1380,52 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     }
   },
 
+  async copyAssetsWithFeedback(ids, opts) {
+    if (ids.length === 0) {
+      return { copied: 0, failed: 0, cancelled: false };
+    }
+    const coord = useCoordinatorStore.getState();
+    try {
+      const transportOpts: { exactVersion?: boolean; source?: 'copy' | 'cut' } = {};
+      if (opts?.exactVersion !== undefined) {
+        transportOpts.exactVersion = opts.exactVersion;
+      }
+      if (opts?.source !== undefined) {
+        transportOpts.source = opts.source;
+      }
+      const raw =
+        Object.keys(transportOpts).length > 0
+          ? await getTransport().copyAssetsToClipboard(ids, transportOpts)
+          : await getTransport().copyAssetsToClipboard(ids);
+      const result = normalizeClipboardCopyResult(raw);
+      if (result.cancelled) {
+        return result;
+      }
+      if ((opts?.source ?? 'copy') !== 'cut' && result.copied > 0) {
+        set({ cutAssetIds: [] });
+      }
+      const feedback = formatClipboardCopyFeedback(result);
+      if (feedback) {
+        coord.pushToast({
+          message: feedback.message,
+          tone: feedback.tone,
+        });
+      }
+      return result;
+    } catch (err) {
+      coord.pushToast({
+        message: err instanceof Error && err.message ? err.message : '原文件下载失败，没有拷贝任何素材',
+        tone: 'warning',
+      });
+      return { copied: 0, failed: ids.length, cancelled: false };
+    }
+  },
+
   async cutAssets(ids) {
     if (ids.length === 0) return 0;
     const unique = Array.from(new Set(ids));
     try {
-      await getTransport().copyAssetsToClipboard(unique);
+      await getTransport().copyAssetsToClipboard(unique, { source: 'cut' });
     } catch {
       // Clipboard file export may fail for remote-only bookmarks; internal cut move still works
     }
@@ -2307,6 +2368,198 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     }
     await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
     return result;
+  },
+
+  showLocalImportMoveReportToast(report) {
+    const summary = formatLocalImportMoveSummary(report);
+    if (!summary) return;
+    useCoordinatorStore.getState().pushToast({
+      message: summary,
+      tone: report.unverified > 0 || report.failed > 0 ? 'warning' : 'success',
+      durationMs: report.unverified > 0 || report.failed > 0 ? 5200 : 3200,
+    });
+  },
+
+  async importLocalFilesWithMode(paths, opts = {}) {
+    if (paths.length === 0) return [];
+    const transport = getTransport();
+    const coord = useCoordinatorStore.getState();
+    if (!coord.appPreferencesLoaded) {
+      await coord.loadAppPreferences();
+    }
+    const surface: LocalImportSurface = opts.surface ?? 'mainWindow';
+    let movable: string[] = [];
+    try {
+      movable = await transport.filterMovableImportSources(paths);
+    } catch {
+      movable = [];
+    }
+    const preference = useCoordinatorStore.getState().localImportMode;
+    const resolution = resolveLocalImportMode(
+      preference,
+      surface,
+      opts.overrideMode ?? null,
+      movable.length > 0,
+    );
+
+    let shouldMove = resolution === 'move';
+    if (resolution === 'ask') {
+      const choice = await useCoordinatorStore.getState().promptLocalImportMode(movable.length);
+      if (choice.action === 'cancel') {
+        return [];
+      }
+      if (choice.remember) {
+        await useCoordinatorStore.getState().setLocalImportMode(choice.action);
+      }
+      shouldMove = choice.action === 'move';
+    }
+
+    const targetFolderId = opts.targetFolderId ?? null;
+    const targetBoardId = opts.targetBoardId ?? null;
+    let created: AssetRecord[];
+    if (targetBoardId) {
+      const initialCoordDest = useCoordinatorStore.getState().destination;
+      created = await transport.ingestFiles(paths, targetFolderId, targetBoardId);
+      await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, opts.destination));
+      if (created.length > 0) {
+        useCoordinatorStore.getState().pushToast({
+          message: `已导入 ${created.length} 项素材`,
+          tone: 'success',
+        });
+      }
+    } else {
+      created = await get().ingestFiles(paths, targetFolderId, opts.destination);
+    }
+
+    if (shouldMove && created.length > 0 && movable.length > 0) {
+      try {
+        const importedHashes = created
+          .map((a) => a.contentHash)
+          .filter((h): h is string => typeof h === 'string' && h.length > 0);
+        const report = await transport.trashVerifiedImportSources(movable, importedHashes);
+        get().showLocalImportMoveReportToast(report);
+      } catch (err) {
+        useCoordinatorStore.getState().pushToast({
+          message: err instanceof Error ? err.message : '无法将原文件移到废纸篓，已保留原文件',
+          tone: 'warning',
+        });
+      }
+    }
+
+    return created;
+  },
+
+  async openAssetsWithDefaultApp(assetIds, opts = {}) {
+    const preferStackPrimary = opts.preferStackPrimary ?? true;
+    const silentErrorToast = opts.silentErrorToast ?? false;
+    const pool = get().allAssets.length > 0 ? get().allAssets : get().assets;
+    const byId = new Map(pool.map((a) => [a.id, a]));
+    const resolvedIds: string[] = [];
+    const seen = new Set<string>();
+
+    for (const rawId of assetIds) {
+      const asset = byId.get(rawId);
+      let targetId = rawId;
+      if (asset && preferStackPrimary && asset.richMetadata?.versionStack?.groupID) {
+        const groupId = asset.richMetadata.versionStack.groupID;
+        const members = pool.filter((a) => a.richMetadata?.versionStack?.groupID === groupId);
+        const primary = resolvePrimaryVersionAsset(members);
+        if (primary) {
+          targetId = primary.id;
+        }
+      }
+      if (!seen.has(targetId)) {
+        seen.add(targetId);
+        resolvedIds.push(targetId);
+      }
+    }
+
+    if (resolvedIds.length === 0) {
+      return { opened: 0, failed: 0, error: null };
+    }
+
+    try {
+      const result = await getTransport().openAssetsWithDefaultApp(resolvedIds);
+      if (result.failed > 0 && !silentErrorToast) {
+        useCoordinatorStore.getState().pushToast({
+          message: '无法打开：原文件不可用',
+          tone: 'error',
+        });
+      }
+      return result;
+    } catch {
+      if (!silentErrorToast) {
+        useCoordinatorStore.getState().pushToast({
+          message: '无法打开：原文件不可用',
+          tone: 'error',
+        });
+      }
+      return { opened: 0, failed: resolvedIds.length, error: '原文件不可用' };
+    }
+  },
+
+  async activateAssetFromDoubleClick(asset, opts = {}) {
+    const preferStackPrimary = opts.preferStackPrimary ?? true;
+    const pool = get().allAssets.length > 0 ? get().allAssets : get().assets;
+    let target = asset;
+    if (preferStackPrimary && asset.richMetadata?.versionStack?.groupID) {
+      const groupId = asset.richMetadata.versionStack.groupID;
+      const members = pool.filter((a) => a.richMetadata?.versionStack?.groupID === groupId);
+      const primary = resolvePrimaryVersionAsset(members);
+      if (primary) {
+        target = primary;
+      }
+    }
+
+    if (isPlainWebBookmark(target) && target.sourceURL) {
+      const transport = getTransport();
+      const domain = (() => {
+        if (target.sourceDomain) return target.sourceDomain.replace(/^www\./i, '');
+        try {
+          return new URL(target.sourceURL).hostname.replace(/^www\./i, '');
+        } catch {
+          return '网页书签';
+        }
+      })();
+      void transport.markAssetOpened(target.id);
+      try {
+        await transport.openExternalUrl(target.sourceURL);
+        useCoordinatorStore.getState().pushToast({
+          message: `已在默认浏览器中打开 ${domain}`,
+          tone: 'info',
+        });
+        return;
+      } catch {
+        // Fall back to Quick Look below
+      }
+    }
+
+    if (prefersExternalOpenOnDoubleClick(target)) {
+      const result = await get().openAssetsWithDefaultApp([target.id], {
+        preferStackPrimary: false,
+        silentErrorToast: true,
+      });
+      if (result.opened > 0) {
+        return;
+      }
+    }
+
+    useCoordinatorStore.getState().openQuickLook(target.id, opts.originRect ?? null);
+  },
+
+  async renameOriginalFile(assetId, toTitle) {
+    try {
+      const updated = await getTransport().renameOriginalFile(assetId, toTitle);
+      get().patchSingleAssetInMemory(updated);
+      return updated;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      useCoordinatorStore.getState().pushToast({
+        message: `无法重命名文件：${msg}`,
+        tone: 'error',
+      });
+      return null;
+    }
   },
 }));
 

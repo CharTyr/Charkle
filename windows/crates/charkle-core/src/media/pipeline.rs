@@ -7,7 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use image::{DynamicImage, Rgba, RgbaImage};
@@ -24,6 +25,7 @@ use crate::media::artwork::{
 use crate::media::audio::analyze_audio;
 use crate::media::color::ColorExtractor;
 use crate::media::document::DocumentTextFormat;
+use crate::media::document_parser::{parse_document_file, ParsedDocumentBundle};
 use crate::media::douyin::{douyin_classification_tag, DouyinURLParser};
 use crate::media::metadata::ImageMetadataExtractor;
 use crate::media::resolvers::{
@@ -42,13 +44,48 @@ use crate::models::moodboard::{
 };
 use crate::traits::{
     LegacyDocumentTextProvider, NoopLegacyDocumentTextProvider, NoopShellThumbnailProvider,
-    ShellThumbnailProvider, WebPageSnapshotProvider,
+    ShellThumbnailProvider, SiblingTrashProvider, WebPageSnapshotProvider,
 };
 use crate::wire::swift_codec::format_swift_uuid;
 
 pub const MIN_CACHE_BUDGET_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_CACHE_BUDGET_BYTES: i64 = 100 * 1024 * 1024 * 1024;
 const CACHE_BUDGET_STATE_KEY: &str = "cacheBudgetBytes";
+const PRESERVED_SIBLINGS_FILE_NAME: &str = ".charkle-preserved-siblings";
+const EXTENSIONLESS_LEGACY_SUFFIX: &str = ".readable-originals-legacy";
+
+pub type SiblingTrashHook = Arc<dyn Fn(&Path) -> CoreResult<()> + Send + Sync>;
+
+/// Tracks monotonic timestamps of recent Charkle-initiated writes into `Originals/`
+/// so external-edit watchers and refresh logic ignore self-writes within the suppression window.
+#[derive(Clone, Default)]
+pub struct RecentInternalWrites {
+    timestamps: Arc<Mutex<HashMap<Uuid, Instant>>>,
+}
+
+impl RecentInternalWrites {
+    pub fn stamp(&self, id: Uuid) {
+        let now = Instant::now();
+        let mut guard = self.timestamps.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 512 {
+            guard.retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(120));
+        }
+        guard.insert(id, now);
+    }
+
+    pub fn contains(&self, id: Uuid, within: Duration) -> bool {
+        let now = Instant::now();
+        let guard = self.timestamps.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&id)
+            .is_some_and(|ts| now.saturating_duration_since(*ts) <= within)
+    }
+
+    pub fn clear(&self, id: Uuid) {
+        let mut guard = self.timestamps.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&id);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct FileDigests {
@@ -70,6 +107,13 @@ pub struct OriginalEntry {
     pub bytes: i64,
 }
 
+#[derive(Debug, Clone)]
+struct StoredOriginalLocation {
+    id: Uuid,
+    path: PathBuf,
+    is_directory: bool,
+}
+
 /// Manages local media storage (`Originals/`, `Thumbnails/`, `Previews/`, `ClipThumbnails/`,
 /// `Staging/`), thumbnail generation, metadata extraction, rich URL resolution, and LRU eviction.
 #[derive(Clone)]
@@ -83,6 +127,10 @@ pub struct MediaPipeline {
     shell_thumb: Arc<dyn ShellThumbnailProvider>,
     web_snapshotter: Option<Arc<dyn WebPageSnapshotProvider>>,
     legacy_doc_provider: Arc<dyn LegacyDocumentTextProvider>,
+    original_mutations: Arc<Mutex<()>>,
+    recent_internal_writes: RecentInternalWrites,
+    cache_leases: crate::media::OriginalCacheLeases,
+    sibling_trash: SiblingTrashHook,
 }
 
 impl MediaPipeline {
@@ -127,7 +175,53 @@ impl MediaPipeline {
             shell_thumb,
             web_snapshotter: None,
             legacy_doc_provider: Arc::new(NoopLegacyDocumentTextProvider),
+            original_mutations: Arc::new(Mutex::new(())),
+            recent_internal_writes: RecentInternalWrites::default(),
+            cache_leases: crate::media::OriginalCacheLeases::new(),
+            sibling_trash: Arc::new(remove_if_present),
         })
+    }
+
+    /// Returns the shared memory cache-lease registry protecting active exports/playback/clipboard
+    /// items from LRU cache eviction.
+    pub fn cache_leases(&self) -> &crate::media::OriginalCacheLeases {
+        &self.cache_leases
+    }
+
+    /// Acquires an RAII eviction-protection lease for `asset_ids`.
+    pub fn lease_originals(
+        &self,
+        asset_ids: impl IntoIterator<Item = Uuid>,
+    ) -> crate::media::OriginalCacheLease {
+        self.cache_leases.begin(asset_ids)
+    }
+
+    /// Attaches a platform-specific recoverable trash handler for Save As sibling files during
+    /// explicit asset deletion (defaults to local file removal on Android/Linux).
+    pub fn with_sibling_trash(mut self, hook: SiblingTrashHook) -> Self {
+        self.sibling_trash = hook;
+        self
+    }
+
+    /// Attaches a `SiblingTrashProvider` trait implementation for Save As sibling disposal.
+    pub fn with_sibling_trash_provider(mut self, provider: Arc<dyn SiblingTrashProvider>) -> Self {
+        self.sibling_trash =
+            Arc::new(move |path: &Path| provider.trash_file(path).map_err(CoreError::Media));
+        self
+    }
+
+    /// Creates an isolated staging `MediaPipeline` inheriting shell thumbnail and legacy document
+    /// providers for rendering externally edited originals before atomic commit.
+    pub fn make_staging_pipeline(&self, dir: impl Into<PathBuf>) -> CoreResult<Self> {
+        let mut staged = Self::with_shell_thumbnail_provider(dir, Arc::clone(&self.shell_thumb))?;
+        staged.web_snapshotter = self.web_snapshotter.clone();
+        staged.legacy_doc_provider = Arc::clone(&self.legacy_doc_provider);
+        staged.sibling_trash = Arc::clone(&self.sibling_trash);
+        Ok(staged)
+    }
+
+    pub fn recent_internal_writes(&self) -> &RecentInternalWrites {
+        &self.recent_internal_writes
     }
 
     /// Attaches an optional offscreen browser snapshot provider (Tier 2 web bookmark fallback).
@@ -314,8 +408,161 @@ impl MediaPipeline {
         }
     }
 
+    /// Splits a raw filename into sanitized `(stem, extension_suffix)` (e.g. `("Report", ".pdf")`),
+    /// mirroring Swift `MediaPipeline.storageNameParts(_:)`.
+    pub fn storage_name_parts(file_name: &str) -> (String, String) {
+        let cleaned_owned: String = file_name
+            .chars()
+            .map(|c| {
+                if matches!(c, '/' | ':' | '\\') || c.is_control() {
+                    '-'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let cleaned = cleaned_owned.trim();
+
+        let mut stem = cleaned;
+        let mut suffix = String::new();
+        if let Some(dot) = cleaned.rfind('.') {
+            if dot > 0 {
+                let ext = &cleaned[dot + 1..];
+                if !ext.is_empty()
+                    && ext.len() <= 16
+                    && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+                {
+                    stem = &cleaned[..dot];
+                    suffix = format!(".{ext}");
+                }
+            }
+        }
+        stem = stem.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
+        let stem_str = if stem.is_empty() { "Original" } else { stem };
+        (stem_str.to_string(), suffix)
+    }
+
+    /// Computes the canonical readable storage filename inside `Originals/<UUID>/`,
+    /// mirroring `MediaPipeline.storageFileName(for:)` in Swift.
+    pub fn storage_file_name(file_name: &str) -> String {
+        let (stem, suffix) = Self::storage_name_parts(file_name);
+        let remaining = 255usize.saturating_sub(suffix.len());
+        if !stem.is_empty() && stem.len() <= remaining {
+            return format!("{stem}{suffix}");
+        }
+        let bounded = truncate_utf8_graphemes(&stem, remaining);
+        if bounded.is_empty() {
+            format!("Original{suffix}")
+        } else {
+            format!("{bounded}{suffix}")
+        }
+    }
+
+    /// Computes the target readable `fileName` when manually renaming an asset from its title,
+    /// preserving the current extension's original case.
+    pub fn original_file_name_for_title(current_file_name: &str, to_title: &str) -> String {
+        let ext = Path::new(current_file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        if ext.is_empty() {
+            Self::storage_file_name(to_title)
+        } else {
+            Self::storage_file_name(&format!("{to_title}.{ext}"))
+        }
+    }
+
+    /// Returns `false` for hidden files, Office lock files, backup files, and safe-save temporaries.
+    pub fn is_original_candidate(name: &str) -> bool {
+        if name.is_empty() || name.starts_with('.') || name.starts_with("~$") || name.ends_with('~')
+        {
+            return false;
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".tmp") || lower.ends_with(".swp") {
+            return false;
+        }
+        !has_safe_save_temp_suffix(name)
+    }
+
+    /// Maps a filesystem path directly inside `Originals/<UUID>/<candidate>` to its asset UUID.
+    /// Handles both POSIX `/` and Windows `\` / `\\?\` prefixes cleanly.
+    pub fn original_edit_asset_id(path: &Path, originals_dir: &Path) -> Option<Uuid> {
+        fn normalize_for_watch(p: &Path) -> String {
+            let raw = p.to_string_lossy().replace('\\', "/");
+            let stripped = raw
+                .strip_prefix("//?/UNC/")
+                .map(|rest| format!("//{rest}"))
+                .or_else(|| raw.strip_prefix("//?/").map(str::to_string))
+                .unwrap_or(raw);
+            stripped.trim_end_matches('/').to_string()
+        }
+
+        let root_norm = normalize_for_watch(originals_dir);
+        let path_norm = normalize_for_watch(path);
+        let is_win_style = cfg!(windows)
+            || (root_norm.len() >= 3
+                && root_norm.as_bytes()[0].is_ascii_alphabetic()
+                && root_norm.as_bytes()[1] == b':'
+                && root_norm.as_bytes()[2] == b'/')
+            || root_norm.starts_with("//");
+        let prefix = format!("{root_norm}/");
+        let rest = if is_win_style {
+            let root_lower = prefix.to_ascii_lowercase();
+            let path_lower = path_norm.to_ascii_lowercase();
+            if path_lower.starts_with(&root_lower) {
+                &path_norm[prefix.len()..]
+            } else {
+                return None;
+            }
+        } else {
+            path_norm.strip_prefix(&prefix)?
+        };
+        let mut parts = rest.split('/');
+        let first = parts.next()?;
+        let second = parts.next()?;
+        if parts.next().is_some() || !Self::is_original_candidate(second) {
+            return None;
+        }
+        Uuid::parse_str(first).ok()
+    }
+
+    fn is_regular_file_no_follow(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+    }
+
+    fn is_real_dir_no_follow(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+    }
+
+    /// Maps a logical filename to its local disk component inside `Originals/<UUID>/`.
+    /// On Windows, applies deterministic Win32 constraints (illegal characters, trailing
+    /// dots/spaces, DOS reserved device stems, and MAX_PATH-safe length cap) without ever
+    /// modifying the logical synced `AssetRecord.file_name`.
+    pub fn disk_storage_file_name(&self, file_name: &str) -> String {
+        #[cfg(windows)]
+        {
+            let root_utf16 = self.originals.to_string_lossy().encode_utf16().count();
+            let budget = 240usize.saturating_sub(root_utf16 + 1 + 36 + 1).max(64);
+            crate::models::core::windows_disk_storage_file_name(file_name, budget)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::storage_file_name(file_name)
+        }
+    }
+
+    pub fn original_directory(&self, id: Uuid) -> PathBuf {
+        self.originals.join(format_swift_uuid(&id))
+    }
+
     pub fn original_path(&self, asset: &AssetRecord) -> PathBuf {
-        let ext = Path::new(&asset.file_name)
+        self.original_directory(asset.id)
+            .join(self.disk_storage_file_name(&asset.file_name))
+    }
+
+    pub fn legacy_original_path(&self, id: Uuid, file_name: &str) -> PathBuf {
+        let ext = Path::new(file_name)
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
@@ -325,33 +572,285 @@ impl MediaPipeline {
             .filter(|c| c.is_ascii_alphanumeric())
             .take(16)
             .collect();
-        let id_str = format_swift_uuid(&asset.id);
-        let file_name = if safe.is_empty() {
+        let id_str = format_swift_uuid(&id);
+        let legacy_name = if safe.is_empty() {
             id_str
         } else {
             format!("{id_str}.{safe}")
         };
-        self.originals.join(file_name)
+        self.originals.join(legacy_name)
     }
 
-    pub fn cached_original(&self, asset: &AssetRecord) -> Option<PathBuf> {
-        let direct = self.original_path(asset);
-        if direct.is_file() {
-            return Some(direct);
+    fn preserved_sibling_list_path(dir: &Path) -> PathBuf {
+        dir.join(PRESERVED_SIBLINGS_FILE_NAME)
+    }
+
+    /// Reads `.charkle-preserved-siblings` inside `dir`.
+    /// Returns `Some(empty)` when absent, and `None` when present but unreadable/corrupt
+    /// (causing resolution to skip the directory rather than mistaking a Save As copy for the original).
+    fn preserved_sibling_names(dir: &Path) -> Option<HashSet<String>> {
+        let list = Self::preserved_sibling_list_path(dir);
+        match fs::symlink_metadata(&list) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(HashSet::new()),
+            Err(_) => return None,
+            Ok(_) => {}
         }
-        let target_stem = format_swift_uuid(&asset.id);
+        let data = fs::read(&list).ok()?;
+        let names: Vec<String> = serde_json::from_slice(&data).ok()?;
+        Some(names.into_iter().map(|s| s.to_lowercase()).collect())
+    }
+
+    fn regular_files_in_dir(dir: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| Self::is_regular_file_no_follow(p))
+            .collect()
+    }
+
+    fn original_files_in_dir(dir: &Path) -> Vec<PathBuf> {
+        let Some(preserved) = Self::preserved_sibling_names(dir) else {
+            return Vec::new();
+        };
+        Self::regular_files_in_dir(dir)
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| !preserved.contains(&name.to_lowercase()))
+            })
+            .collect()
+    }
+
+    fn is_unpreserved_original(path: &Path) -> bool {
+        if !Self::is_regular_file_no_follow(path) {
+            return false;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        if !Self::is_real_dir_no_follow(parent) {
+            return false;
+        }
+        let Some(preserved) = Self::preserved_sibling_names(parent) else {
+            return false;
+        };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        !preserved.contains(&name.to_lowercase())
+    }
+
+    fn resolve_original_from_files(
+        files: &[PathBuf],
+        expected_name: Option<&str>,
+    ) -> Option<PathBuf> {
+        if let Some(expected) = expected_name {
+            if let Some(exact) = files
+                .iter()
+                .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(expected))
+            {
+                return Some(exact.clone());
+            }
+            #[cfg(windows)]
+            if let Some(ci) = files.iter().find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(expected))
+            }) {
+                return Some(ci.clone());
+            }
+        }
+        let candidates: Vec<&PathBuf> = files
+            .iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(Self::is_original_candidate)
+            })
+            .collect();
+        if candidates.len() <= 1 {
+            return candidates.first().map(|p| (*p).clone());
+        }
+        candidates
+            .into_iter()
+            .max_by(|a, b| {
+                let ma = file_mtime_key(a);
+                let mb = file_mtime_key(b);
+                let na = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let nb = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                ma.cmp(&mb).then_with(|| na.cmp(nb))
+            })
+            .cloned()
+    }
+
+    fn legacy_flat_file_for_id(&self, id: Uuid) -> Option<PathBuf> {
+        let target_stem = format_swift_uuid(&id);
         let entries = fs::read_dir(&self.originals).ok()?;
+        let mut matches = Vec::new();
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_file()
+            if Self::is_regular_file_no_follow(&p)
                 && p.file_stem()
                     .and_then(|s| s.to_str())
                     .is_some_and(|stem| stem.eq_ignore_ascii_case(&target_stem))
             {
-                return Some(p);
+                matches.push(p);
             }
         }
-        None
+        matches.sort();
+        matches.into_iter().next()
+    }
+
+    fn stored_original_locations(&self) -> CoreResult<Vec<StoredOriginalLocation>> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.originals)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if let Ok(id) = Uuid::parse_str(name) {
+                        out.push(StoredOriginalLocation {
+                            id,
+                            path,
+                            is_directory: true,
+                        });
+                    }
+                }
+            } else if meta.file_type().is_file() {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    if let Ok(id) = Uuid::parse_str(stem) {
+                        out.push(StoredOriginalLocation {
+                            id,
+                            path,
+                            is_directory: false,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read-only resolution of an asset's local cached original:
+    /// 1) Exact readable path `Originals/<UUID>/<storageFileName>` (unpreserved regular file)
+    /// 2) Exact legacy flat path `Originals/<UUID>[.<ext>]`
+    /// 3) Valid candidate inside `Originals/<UUID>/` (newest by `(mtime, filename)`)
+    /// 4) Legacy flat file whose stem matches `<UUID>`
+    pub fn cached_original(&self, asset: &AssetRecord) -> Option<PathBuf> {
+        let exact = self.original_path(asset);
+        if Self::is_unpreserved_original(&exact) {
+            return Some(exact);
+        }
+        let legacy = self.legacy_original_path(asset.id, &asset.file_name);
+        if Self::is_regular_file_no_follow(&legacy) {
+            return Some(legacy);
+        }
+        let dir = self.original_directory(asset.id);
+        if Self::is_real_dir_no_follow(&dir) {
+            let files = Self::original_files_in_dir(&dir);
+            if let Some(found) = Self::resolve_original_from_files(&files, None) {
+                return Some(found);
+            }
+        }
+        self.legacy_flat_file_for_id(asset.id)
+    }
+
+    /// Returns lowercased filenames of other entries inside `Originals/<UUID>/` excluding the
+    /// currently resolved original, used to prevent remote rename collision names from colliding
+    /// with local sibling files.
+    pub fn original_sibling_names(&self, asset: &AssetRecord) -> HashSet<String> {
+        let _guard = self
+            .original_mutations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let original_name = self
+            .cached_original(asset)
+            .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string));
+        let dir = self.original_directory(asset.id);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return HashSet::new();
+        };
+        let mut out = HashSet::new();
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if original_name.as_deref() != Some(name) {
+                    out.insert(name.to_lowercase());
+                }
+            }
+        }
+        out
+    }
+
+    fn prepare_original_directory(&self, directory: &Path) -> CoreResult<Option<PathBuf>> {
+        let mut displaced_legacy = None;
+        // An extensionless legacy original occupies `Originals/<UUID>` directly.
+        // Move it to `<UUID>.readable-originals-legacy` first so any interruption keeps it discoverable.
+        if Self::is_regular_file_no_follow(directory) {
+            let dir_name = directory
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| {
+                    CoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Invalid original directory name",
+                    ))
+                })?;
+            let backup = self
+                .originals
+                .join(format!("{dir_name}{EXTENSIONLESS_LEGACY_SUFFIX}"));
+            fs::rename(directory, &backup)?;
+            displaced_legacy = Some(backup);
+        }
+        fs::create_dir_all(directory)?;
+        if !Self::is_real_dir_no_follow(directory) {
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Original directory path is not a directory",
+            )));
+        }
+        Ok(displaced_legacy)
+    }
+
+    /// Renames an asset's locally cached original without ever overwriting a different file at
+    /// the destination path.
+    pub fn rename_cached_original(&self, from: &AssetRecord, to: &AssetRecord) -> CoreResult<()> {
+        let _guard = self
+            .original_mutations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(source) = self.cached_original(from) else {
+            return Ok(());
+        };
+        let destination = self.original_path(to);
+        if source == destination {
+            return Ok(());
+        }
+        let directory = self.original_directory(from.id);
+        let source_is_extensionless_legacy = source == directory;
+        let displaced = self.prepare_original_directory(&directory)?;
+        let actual_source = if source_is_extensionless_legacy {
+            displaced.unwrap_or(source)
+        } else {
+            source
+        };
+        if fs::symlink_metadata(&destination).is_ok()
+            && !is_same_file_entry(&actual_source, &destination)
+        {
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("目标原文件已存在：{}", destination.display()),
+            )));
+        }
+        self.recent_internal_writes.stamp(from.id);
+        fs::rename(&actual_source, &destination)?;
+        Ok(())
     }
 
     pub fn install_original(
@@ -361,32 +860,327 @@ impl MediaPipeline {
         move_source: bool,
     ) -> CoreResult<PathBuf> {
         let destination = self.original_path(asset);
-        if source == destination {
+        if source == destination
+            || (Self::is_regular_file_no_follow(&destination)
+                && is_same_file_entry(source, &destination))
+        {
             return Ok(destination);
         }
-        let previous = self.cached_original(asset);
-        if move_source {
-            replace_file_atomic(source, &destination)?;
+        let staged_copy = if move_source {
+            None
         } else {
             let tmp = self.staging.join(format_swift_uuid(&Uuid::new_v4()));
             fs::copy(source, &tmp)?;
-            let res = replace_file_atomic(&tmp, &destination);
-            if res.is_err() {
-                let _ = fs::remove_file(&tmp);
+            Some(tmp)
+        };
+        let temporary = staged_copy.as_deref().unwrap_or(source);
+
+        let install_res = {
+            let _guard = self
+                .original_mutations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let previous = self.cached_original(asset);
+            let directory = self.original_directory(asset.id);
+            self.recent_internal_writes.stamp(asset.id);
+
+            if Self::is_regular_file_no_follow(&destination)
+                && !Self::is_unpreserved_original(&destination)
+            {
+                Err(CoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("目标位置存在已保留副本：{}", destination.display()),
+                )))
+            } else {
+                let source_is_extensionless_legacy = move_source
+                    && (temporary == directory || is_same_file_entry(temporary, &directory));
+                let displaced_legacy = self.prepare_original_directory(&directory)?;
+                let install_source = if source_is_extensionless_legacy {
+                    displaced_legacy.as_deref().unwrap_or(temporary)
+                } else {
+                    temporary
+                };
+                replace_file_atomic(install_source, &destination)?;
+                if let Some(ref displaced) = displaced_legacy {
+                    if displaced != &destination {
+                        let _ = remove_if_present(displaced);
+                    }
+                }
+                if let Some(ref prev) = previous {
+                    if prev != &directory && prev != &destination {
+                        let _ = remove_if_present(prev);
+                    }
+                }
+                Ok(destination)
             }
-            res?;
-        }
-        if let Some(prev) = previous {
-            if prev != destination {
-                let _ = fs::remove_file(prev);
+        };
+
+        if install_res.is_err() {
+            if let Some(tmp) = staged_copy {
+                let _ = fs::remove_file(tmp);
             }
         }
-        Ok(destination)
+        install_res
+    }
+
+    /// Migrates legacy flat originals (`Originals/<UUID>[.<ext>]`) into readable UUID subdirectories
+    /// (`Originals/<UUID>/<storageFileName>`) without modifying DB records, hashes, or sync ops.
+    /// Returns `(moved, failed)`.
+    pub fn migrate_legacy_originals(&self, assets: &[(Uuid, String)]) -> (usize, usize) {
+        let Ok(locations) = self.stored_original_locations() else {
+            return (0, 1);
+        };
+        let mut legacy_by_id: HashMap<Uuid, PathBuf> = HashMap::new();
+        for loc in locations {
+            if !loc.is_directory {
+                legacy_by_id.entry(loc.id).or_insert(loc.path);
+            }
+        }
+        let mut moved = 0usize;
+        let mut failed = 0usize;
+        for (id, file_name) in assets {
+            let outcome: CoreResult<bool> = (|| {
+                let _guard = self
+                    .original_mutations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let exact_legacy = self.legacy_original_path(*id, file_name);
+                let source = if Self::is_regular_file_no_follow(&exact_legacy) {
+                    exact_legacy
+                } else if let Some(flat) = legacy_by_id.get(id) {
+                    if Self::is_regular_file_no_follow(flat) {
+                        flat.clone()
+                    } else {
+                        return Ok(false);
+                    }
+                } else {
+                    return Ok(false);
+                };
+
+                let id_str = format_swift_uuid(id);
+                let directory = self.original_directory(*id);
+                let destination = directory.join(self.disk_storage_file_name(file_name));
+                self.recent_internal_writes.stamp(*id);
+                let displaced_legacy = self.prepare_original_directory(&directory)?;
+                let legacy = if source.file_name().and_then(|n| n.to_str()) == Some(id_str.as_str())
+                {
+                    displaced_legacy.unwrap_or(source)
+                } else {
+                    source
+                };
+
+                if Self::is_regular_file_no_follow(&destination) {
+                    if !Self::is_unpreserved_original(&destination) {
+                        return Err(CoreError::Io(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            format!("目标位置存在已保留副本：{}", destination.display()),
+                        )));
+                    }
+                    fs::remove_file(&legacy)?;
+                    return Ok(false);
+                }
+                if fs::symlink_metadata(&destination).is_ok() {
+                    return Err(CoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("目标路径已被占用：{}", destination.display()),
+                    )));
+                }
+                fs::rename(&legacy, &destination)?;
+                Ok(true)
+            })();
+            match outcome {
+                Ok(true) => moved += 1,
+                Ok(false) => {}
+                Err(_) => failed += 1,
+            }
+        }
+        (moved, failed)
+    }
+
+    /// Removes a single evicted cached original. If candidate Save As sibling files coexist in
+    /// `Originals/<UUID>/`, atomically records their lowercased names in `.charkle-preserved-siblings`
+    /// before removing the original so later resolution never confuses them with the original.
+    pub fn remove_original_entry(&self, path: &Path) -> CoreResult<()> {
+        let _guard = self
+            .original_mutations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !Self::is_regular_file_no_follow(path) {
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("原文件不存在：{}", path.display()),
+            )));
+        }
+        let parent = path.parent().ok_or_else(|| {
+            CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Original path has no parent",
+            ))
+        })?;
+        let is_in_original_dir = parent
+            .parent()
+            .is_some_and(|gp| gp == self.originals || is_same_file_entry(gp, &self.originals));
+        let parent_uuid = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|s| Uuid::parse_str(s).ok());
+
+        if is_in_original_dir {
+            if let Some(id) = parent_uuid {
+                self.recent_internal_writes.stamp(id);
+                if !Self::is_unpreserved_original(path) {
+                    return Err(CoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("原文件已被排除或不存在：{}", path.display()),
+                    )));
+                }
+                let target_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let mut siblings = Vec::new();
+                for entry in fs::read_dir(parent)? {
+                    let entry = entry?;
+                    if let Some(name) = entry.file_name().to_str() {
+                        let is_target = if cfg!(windows) {
+                            name.to_lowercase() == target_name.to_lowercase()
+                        } else {
+                            name == target_name
+                        };
+                        if !is_target && Self::is_original_candidate(name) {
+                            siblings.push(name.to_string());
+                        }
+                    }
+                }
+                if !siblings.is_empty() {
+                    let mut preserved = Self::preserved_sibling_names(parent).unwrap_or_default();
+                    for sibling in &siblings {
+                        preserved.insert(sibling.to_lowercase());
+                    }
+                    let mut sorted: Vec<String> = preserved.into_iter().collect();
+                    sorted.sort();
+                    let bytes = serde_json::to_vec(&sorted)?;
+                    write_atomic(&Self::preserved_sibling_list_path(parent), &bytes)?;
+                }
+                remove_if_present(path)?;
+                if siblings.is_empty() {
+                    Self::remove_original_directory_if_only_junk(parent)?;
+                }
+                return Ok(());
+            }
+        }
+
+        if let Some(id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+        {
+            self.recent_internal_writes.stamp(id);
+        }
+        remove_if_present(path)?;
+        Ok(())
+    }
+
+    fn remove_original_directory_if_only_junk(dir: &Path) -> CoreResult<()> {
+        let entries: Vec<PathBuf> = fs::read_dir(dir)?
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .collect();
+        let all_junk = entries.iter().all(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(|name| !Self::is_original_candidate(name))
+        });
+        if !all_junk {
+            return Ok(());
+        }
+        for entry in &entries {
+            if !Self::is_real_dir_no_follow(entry) {
+                remove_if_present(entry)?;
+            }
+        }
+        // Non-recursive remove_dir preserves nested user directories or concurrent Save As files.
+        match fs::remove_dir(dir) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::DirectoryNotEmpty
+                        | std::io::ErrorKind::AlreadyExists
+                ) =>
+            {
+                Ok(())
+            }
+            Err(err) => {
+                // ENOTEMPTY (39 Linux, 66 macOS, 145 Windows) is also safe to ignore.
+                if matches!(err.raw_os_error(), Some(39 | 66 | 145)) {
+                    Ok(())
+                } else {
+                    Err(err.into())
+                }
+            }
+        }
+    }
+
+    fn remove_original_directory(
+        &self,
+        dir: &Path,
+        file_name: Option<&str>,
+        trash: &dyn Fn(&Path) -> CoreResult<()>,
+    ) -> CoreResult<()> {
+        if !Self::is_real_dir_no_follow(dir) {
+            return Ok(());
+        }
+        if let Some(name) = file_name {
+            if !name.is_empty() {
+                let exact = dir.join(self.disk_storage_file_name(name));
+                if Self::is_unpreserved_original(&exact) {
+                    remove_if_present(&exact)?;
+                }
+            }
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(Self::is_original_candidate)
+                && trash(&path).is_err()
+            {
+                // Leave the directory and remaining sibling files intact when trash fails.
+                return Ok(());
+            }
+        }
+        Self::remove_original_directory_if_only_junk(dir)
     }
 
     pub fn remove_files_for_asset(&self, asset: &AssetRecord) {
-        if let Some(p) = self.cached_original(asset) {
-            let _ = fs::remove_file(p);
+        self.remove_files_for_asset_with_trash(asset, self.sibling_trash.as_ref());
+    }
+
+    pub fn remove_files_for_asset_with_trash(
+        &self,
+        asset: &AssetRecord,
+        trash: &dyn Fn(&Path) -> CoreResult<()>,
+    ) {
+        {
+            let _guard = self
+                .original_mutations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.recent_internal_writes.stamp(asset.id);
+            let legacy = self.legacy_original_path(asset.id, &asset.file_name);
+            let flat = if Self::is_regular_file_no_follow(&legacy) {
+                Some(legacy)
+            } else {
+                self.legacy_flat_file_for_id(asset.id)
+            };
+            if let Some(flat_path) = flat {
+                let _ = remove_if_present(&flat_path);
+            }
+            let _ = self.remove_original_directory(
+                &self.original_directory(asset.id),
+                Some(&asset.file_name),
+                trash,
+            );
         }
         for tier in [ThumbnailTier::Grid520, ThumbnailTier::Preview1400] {
             let _ = fs::remove_file(self.thumbnail_path(asset.id, tier));
@@ -396,10 +1190,44 @@ impl MediaPipeline {
     }
 
     pub fn remove_files_for_ids(&self, ids: &HashSet<Uuid>) -> CoreResult<()> {
+        self.remove_files_for_ids_with_names(ids, None)
+    }
+
+    pub fn remove_files_for_ids_with_names(
+        &self,
+        ids: &HashSet<Uuid>,
+        file_names: Option<&HashMap<Uuid, String>>,
+    ) -> CoreResult<()> {
         let mut first_err: Option<CoreError> = None;
-        for entry in self.original_entries() {
-            if ids.contains(&entry.id) {
-                if let Err(err) = remove_if_present(&entry.path) {
+        {
+            let _guard = self
+                .original_mutations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for &id in ids {
+                self.recent_internal_writes.stamp(id);
+            }
+            match self.stored_original_locations() {
+                Ok(locations) => {
+                    for loc in locations {
+                        if !ids.contains(&loc.id) {
+                            continue;
+                        }
+                        let res = if loc.is_directory {
+                            self.remove_original_directory(
+                                &loc.path,
+                                file_names.and_then(|m| m.get(&loc.id)).map(String::as_str),
+                                self.sibling_trash.as_ref(),
+                            )
+                        } else {
+                            remove_if_present(&loc.path)
+                        };
+                        if let Err(err) = res {
+                            first_err.get_or_insert(err);
+                        }
+                    }
+                }
+                Err(err) => {
                     first_err.get_or_insert(err);
                 }
             }
@@ -429,21 +1257,53 @@ impl MediaPipeline {
     /// (`ERROR_SHARING_VIOLATION`). Rather than aborting mid-batch and stranding all remaining
     /// deletions, every ID is attempted and only IDs with locked files are returned for retry.
     pub fn remove_files_for_ids_best_effort(&self, ids: &HashSet<Uuid>) -> HashSet<Uuid> {
-        let mut retry_ids = HashSet::new();
-        for entry in self.original_entries() {
-            if ids.contains(&entry.id) {
-                if let Err(err) = remove_if_present(&entry.path) {
-                    tracing::warn!(
-                        asset_id = %entry.id,
-                        path = %entry.path.display(),
-                        error = %err,
-                        "Deferred locked original media cleanup on Windows"
-                    );
-                    retry_ids.insert(entry.id);
+        let map: HashMap<Uuid, Option<String>> = ids.iter().map(|&id| (id, None)).collect();
+        self.remove_files_for_ids_best_effort_with_names(&map)
+            .into_keys()
+            .collect()
+    }
+
+    pub fn remove_files_for_ids_best_effort_with_names(
+        &self,
+        entries: &HashMap<Uuid, Option<String>>,
+    ) -> HashMap<Uuid, Option<String>> {
+        let mut retry_entries = HashMap::new();
+        {
+            let _guard = self
+                .original_mutations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for &id in entries.keys() {
+                self.recent_internal_writes.stamp(id);
+            }
+            if let Ok(locations) = self.stored_original_locations() {
+                for loc in locations {
+                    let Some(file_name) = entries.get(&loc.id) else {
+                        continue;
+                    };
+                    let res = if loc.is_directory {
+                        self.remove_original_directory(
+                            &loc.path,
+                            file_name.as_deref(),
+                            self.sibling_trash.as_ref(),
+                        )
+                    } else {
+                        remove_if_present(&loc.path)
+                    };
+                    if let Err(err) = res {
+                        tracing::warn!(
+                            asset_id = %loc.id,
+                            path = %loc.path.display(),
+                            error = %err,
+                            "Deferred locked original media cleanup"
+                        );
+                        retry_entries.insert(loc.id, file_name.clone());
+                    }
                 }
             }
         }
-        for &id in ids {
+        for (id, file_name) in entries {
+            let id = *id;
             for tier in [ThumbnailTier::Grid520, ThumbnailTier::Preview1400] {
                 for path in [
                     self.thumbnail_path(id, tier),
@@ -454,9 +1314,9 @@ impl MediaPipeline {
                             asset_id = %id,
                             path = %path.display(),
                             error = %err,
-                            "Deferred locked thumbnail cleanup on Windows"
+                            "Deferred locked thumbnail cleanup"
                         );
-                        retry_ids.insert(id);
+                        retry_entries.entry(id).or_insert_with(|| file_name.clone());
                     }
                 }
             }
@@ -464,24 +1324,24 @@ impl MediaPipeline {
                 tracing::warn!(
                     asset_id = %id,
                     error = %err,
-                    "Deferred locked clip thumbnail cleanup on Windows"
+                    "Deferred locked clip thumbnail cleanup"
                 );
-                retry_ids.insert(id);
+                retry_entries.entry(id).or_insert_with(|| file_name.clone());
             }
         }
-        retry_ids
+        retry_entries
     }
 
     /// Drains `media.cleanup.*` markers, removes files best-effort across the entire batch, and
     /// re-queues only IDs whose files were transiently locked so later sweeps finish cleanup.
     pub fn cleanup_deleted_media(&self, db: &LibraryDatabase) -> CoreResult<()> {
-        let cleanup_ids = db.drain_media_cleanup_ids()?;
-        if cleanup_ids.is_empty() {
+        let cleanup_entries = db.drain_media_cleanup_entries()?;
+        if cleanup_entries.is_empty() {
             return Ok(());
         }
-        let locked_ids = self.remove_files_for_ids_best_effort(&cleanup_ids);
-        if !locked_ids.is_empty() {
-            db.requeue_media_cleanup_ids(&locked_ids)?;
+        let locked_entries = self.remove_files_for_ids_best_effort_with_names(&cleanup_entries);
+        if !locked_entries.is_empty() {
+            db.requeue_media_cleanup_entries(&locked_entries)?;
         }
         Ok(())
     }
@@ -1827,6 +2687,247 @@ impl MediaPipeline {
         Ok(asset)
     }
 
+    /// Strictly renders an externally edited original into this (staging) pipeline.
+    ///
+    /// Unlike normal ingest/refresh, rejects corrupt or half-written files with an error instead
+    /// of silently falling back to a generic placeholder card, clears stale technical metadata
+    /// fields before extraction, recomputes `mime_type` from `file`, and parses documents into
+    /// a `ParsedDocumentBundle` for transactional `document_content_cache` / FTS5 updates.
+    pub async fn refresh_from_file_strict(
+        &self,
+        mut asset: AssetRecord,
+        file: &Path,
+    ) -> CoreResult<(AssetRecord, Option<ParsedDocumentBundle>)> {
+        let file_component = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&asset.file_name);
+        asset.mime_type = Self::mime_type(file_component).to_string();
+        if let Some(ref mut rich) = asset.rich_metadata {
+            rich.photo_exif = None;
+            rich.ai_generation = None;
+            rich.text_excerpt = None;
+            rich.video_metadata = None;
+        }
+
+        let ext = Path::new(file_component)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let mut poster: Option<DynamicImage> = None;
+        let mut natural_dims: Option<(i32, i32)> = None;
+        let mut parsed_document: Option<ParsedDocumentBundle> = None;
+        let mut has_video_meta = false;
+
+        match asset.media_kind {
+            MediaKind::Image | MediaKind::AnimatedImage => {
+                let raw_bytes = fs::read(file)?;
+                if ext == "png" && ImageMetadataExtractor::is_animated_png(&raw_bytes) {
+                    asset.media_kind = MediaKind::AnimatedImage;
+                }
+                if let Ok(img) = image::load_from_memory(&raw_bytes) {
+                    natural_dims = Some((img.width() as i32, img.height() as i32));
+                    poster = Some(img);
+                }
+                Self::attach_extracted_metadata(&raw_bytes, &mut asset);
+                if poster.is_none() {
+                    poster = self.try_shell_thumbnail(file, 1400).await;
+                }
+            }
+            MediaKind::DesignFile => {
+                if ext == "svg" {
+                    let svg_bytes = fs::read(file)?;
+                    if let Some(img) = MediaArtwork::render_svg(&svg_bytes, 1400) {
+                        natural_dims = Some((img.width() as i32, img.height() as i32));
+                        poster = Some(img);
+                    }
+                } else if let Ok(raw_bytes) = fs::read(file) {
+                    if let Ok(img) = image::load_from_memory(&raw_bytes) {
+                        natural_dims = Some((img.width() as i32, img.height() as i32));
+                        poster = Some(img);
+                    }
+                    Self::attach_extracted_metadata(&raw_bytes, &mut asset);
+                }
+                if poster.is_none() {
+                    poster = self.try_shell_thumbnail(file, 1400).await;
+                }
+            }
+            MediaKind::Video => {
+                poster = self.try_shell_thumbnail(file, 1400).await;
+                let file_for_probe = file.to_path_buf();
+                let probed = tokio::task::spawn_blocking(move || {
+                    crate::media::VideoMetadataExtractor::extract_from_path(&file_for_probe)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(meta) = probed {
+                    has_video_meta = true;
+                    if let (Some(w), Some(h)) = (meta.width, meta.height) {
+                        if w > 0 && h > 0 {
+                            natural_dims = Some((w as i32, h as i32));
+                        }
+                    }
+                    asset.duration_seconds = meta.duration_seconds;
+                    let mut rich = asset.rich_metadata.clone().unwrap_or_default();
+                    rich.video_metadata = Some(meta);
+                    asset.rich_metadata = Some(rich);
+                }
+            }
+            MediaKind::Document => {
+                let parsed = parse_document_file(
+                    file,
+                    asset.id,
+                    Some(&asset.title),
+                    Some(self.legacy_document_provider()),
+                )
+                .await?;
+                let is_md = asset.is_markdown_document();
+                let excerpt =
+                    DocumentTextFormat::normalize_excerpt_text(&parsed.payload.plain_text, 1_200);
+                let mut rich = asset.rich_metadata.clone().unwrap_or_default();
+                rich.document = Some(parsed.rich_metadata.clone());
+                rich.text_excerpt = if excerpt.is_empty() {
+                    None
+                } else {
+                    Some(excerpt.clone())
+                };
+                if is_md {
+                    rich.is_markdown = true;
+                }
+                asset.rich_metadata = Some(rich);
+                poster = self.try_shell_thumbnail(file, 1400).await.or_else(|| {
+                    Some(MediaArtwork::document_card(
+                        &asset.title,
+                        &ext.to_ascii_uppercase(),
+                        if excerpt.is_empty() {
+                            &parsed.payload.plain_text
+                        } else {
+                            &excerpt
+                        },
+                    ))
+                });
+                parsed_document = Some(parsed);
+            }
+            MediaKind::Audio => {
+                let analysis = analyze_audio(file);
+                asset.duration_seconds = analysis.duration_seconds;
+                asset.waveform_peaks = analysis.waveform_peaks;
+                if asset.duration_seconds.is_some() {
+                    poster = Some(MediaArtwork::card(
+                        &asset.title,
+                        asset.media_kind.localized_label(),
+                        &asset.notes,
+                        &asset.waveform_peaks,
+                    ));
+                }
+            }
+            MediaKind::Model3D => {
+                let mut rich = asset.rich_metadata.clone().unwrap_or_default();
+                rich.model_3d_format = Some(ext.to_ascii_uppercase());
+                asset.rich_metadata = Some(rich);
+                poster = self.try_shell_thumbnail(file, 1400).await;
+            }
+            MediaKind::WebBookmark => {
+                return Err(CoreError::InvalidOperation(
+                    "网页书签不支持外部编辑刷新。".to_string(),
+                ));
+            }
+        }
+
+        if poster.is_none()
+            && !has_video_meta
+            && !(asset.media_kind == MediaKind::Audio && asset.duration_seconds.is_some())
+        {
+            return Err(CoreError::Media(format!(
+                "无法读取「{}」的新内容。",
+                asset.file_name
+            )));
+        }
+
+        let image = poster.unwrap_or_else(|| {
+            MediaArtwork::card(
+                &asset.title,
+                asset
+                    .source_domain
+                    .as_deref()
+                    .unwrap_or_else(|| asset.media_kind.localized_label()),
+                &asset.notes,
+                &asset.waveform_peaks,
+            )
+        });
+        let (w, h) = if asset.media_kind == MediaKind::Document {
+            (0, 0)
+        } else {
+            natural_dims.unwrap_or((image.width() as i32, image.height() as i32))
+        };
+        asset.pixel_width = w;
+        asset.pixel_height = h;
+        let grid_max_side = ThumbnailTier::Grid520.max_side();
+        let grid = self.write_thumbnail_tiers(asset.id, &image, grid_max_side)?;
+        if !matches!(asset.media_kind, MediaKind::Audio | MediaKind::Document) {
+            asset.dominant_colors = ColorExtractor::extract_dominant_colors(&grid, 6);
+        }
+        Ok((asset, parsed_document))
+    }
+
+    fn thumbnail_slots(&self, id: Uuid) -> [PathBuf; 4] {
+        [
+            self.thumbnail_path(id, ThumbnailTier::Grid520),
+            self.alpha_thumbnail_path(id, ThumbnailTier::Grid520),
+            self.thumbnail_path(id, ThumbnailTier::Preview1400),
+            self.alpha_thumbnail_path(id, ThumbnailTier::Preview1400),
+        ]
+    }
+
+    /// Publishes staged thumbnails into this library after recording a rollback backup inside
+    /// `staged.directory/PreviousThumbnails` so a failed DB commit can restore prior thumbnails.
+    pub fn publish_refreshed_thumbnails(&self, id: Uuid, staged: &MediaPipeline) -> CoreResult<()> {
+        let preparing = staged.directory.join("PreparingBackup");
+        let backup = staged.directory.join("PreviousThumbnails");
+        let _ = fs::remove_dir_all(&preparing);
+        let _ = fs::remove_dir_all(&backup);
+        fs::create_dir_all(&preparing)?;
+
+        let dests = self.thumbnail_slots(id);
+        let sources = staged.thumbnail_slots(id);
+        for (idx, dest) in dests.iter().enumerate() {
+            if dest.is_file() {
+                fs::copy(dest, preparing.join(format!("{idx}.bak")))?;
+            }
+        }
+        fs::rename(&preparing, &backup)?;
+
+        for (src, dest) in sources.iter().zip(dests.iter()) {
+            if src.is_file() {
+                replace_file_atomic(src, dest)?;
+            } else {
+                remove_if_present(dest)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores previous thumbnails backed up by `publish_refreshed_thumbnails` when an
+    /// external-edit transaction aborts after publishing files.
+    pub fn restore_thumbnails_after_failed_refresh(&self, id: Uuid, staged: &MediaPipeline) {
+        let backup = staged.directory.join("PreviousThumbnails");
+        if !backup.is_dir() {
+            return;
+        }
+        for (idx, dest) in self.thumbnail_slots(id).iter().enumerate() {
+            let saved = backup.join(format!("{idx}.bak"));
+            if saved.is_file() {
+                let _ = replace_file_atomic(&saved, dest);
+            } else {
+                let _ = remove_if_present(dest);
+            }
+        }
+    }
+
     /// Writes raw JPEG thumbnail bytes atomically to the requested tier cache path.
     pub fn write_thumbnail_bytes(
         &self,
@@ -1896,25 +2997,94 @@ impl MediaPipeline {
     }
 
     pub fn original_entries(&self) -> Vec<OriginalEntry> {
-        let Ok(entries) = fs::read_dir(&self.originals) else {
-            return Vec::new();
+        self.collect_original_entries(None).unwrap_or_default()
+    }
+
+    pub fn original_entries_with_db(&self, db: &LibraryDatabase) -> CoreResult<Vec<OriginalEntry>> {
+        self.collect_original_entries(Some(db))
+    }
+
+    fn collect_original_entries(
+        &self,
+        db: Option<&LibraryDatabase>,
+    ) -> CoreResult<Vec<OriginalEntry>> {
+        let Ok(locations) = self.stored_original_locations() else {
+            return Ok(Vec::new());
         };
         let mut out = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
+        let mut ambiguous_dirs: Vec<(Uuid, Vec<PathBuf>)> = Vec::new();
+
+        for loc in locations {
+            if !loc.is_directory {
+                let bytes = fs::metadata(&loc.path).map(|m| m.len() as i64).unwrap_or(0);
+                out.push(OriginalEntry {
+                    id: loc.id,
+                    path: loc.path,
+                    bytes,
+                });
                 continue;
             }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            let files = Self::original_files_in_dir(&loc.path);
+            if files.is_empty() {
                 continue;
-            };
-            let Ok(id) = Uuid::parse_str(stem) else {
-                continue;
-            };
-            let bytes = entry.metadata().map(|m| m.len() as i64).unwrap_or(0);
-            out.push(OriginalEntry { id, path, bytes });
+            }
+            if files.len() > 1 && db.is_some() {
+                ambiguous_dirs.push((loc.id, files));
+            } else if let Some(resolved) = Self::resolve_original_from_files(&files, None) {
+                let bytes = fs::metadata(&resolved).map(|m| m.len() as i64).unwrap_or(0);
+                out.push(OriginalEntry {
+                    id: loc.id,
+                    path: resolved,
+                    bytes,
+                });
+            }
         }
-        out
+
+        if !ambiguous_dirs.is_empty() {
+            let ids: Vec<Uuid> = ambiguous_dirs.iter().map(|(id, _)| *id).collect();
+            let file_names = match db {
+                Some(database) => database.fetch_asset_file_names_by_ids(&ids)?,
+                None => HashMap::new(),
+            };
+            for (id, files) in ambiguous_dirs {
+                let expected = file_names
+                    .get(&id)
+                    .map(|name| self.disk_storage_file_name(name));
+                if let Some(resolved) =
+                    Self::resolve_original_from_files(&files, expected.as_deref())
+                {
+                    let bytes = fs::metadata(&resolved).map(|m| m.len() as i64).unwrap_or(0);
+                    out.push(OriginalEntry {
+                        id,
+                        path: resolved,
+                        bytes,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns `true` when the file on disk may contain an external edit not yet committed to DB:
+    /// unreadable attributes, mismatched positive size, or mtime > 2s newer than `original_cache` touch.
+    pub fn may_hold_unrefreshed_edit(
+        file: &Path,
+        asset: &AssetRecord,
+        last_touched: Option<DateTime<Utc>>,
+    ) -> bool {
+        let Ok(meta) = fs::metadata(file) else {
+            return true;
+        };
+        if asset.file_size_bytes > 0 && meta.len() as i64 != asset.file_size_bytes {
+            return true;
+        }
+        if let (Some(touched), Ok(modified_sys)) = (last_touched, meta.modified()) {
+            let modified: DateTime<Utc> = modified_sys.into();
+            if modified > touched + chrono::Duration::seconds(2) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Sets user-facing LRU original cache budget clamped to 2–100 GB.
@@ -2011,10 +3181,10 @@ impl MediaPipeline {
             }
         };
 
-        let new_file_name = format!("{clean_stem}.{stub_ext}");
-        let new_dest = self
-            .originals
-            .join(format!("{}.{stub_ext}", format_swift_uuid(&asset.id)));
+        let new_file_name = Self::storage_file_name(&format!("{clean_stem}.{stub_ext}"));
+        let mut stub_target = asset.clone();
+        stub_target.file_name = new_file_name.clone();
+        let new_dest = self.original_path(&stub_target);
 
         // Remove the old video file with brief retries for transient Windows sharing locks
         // (e.g. an HTML5 `<video>` element tearing down its range reader).
@@ -2052,7 +3222,7 @@ impl MediaPipeline {
             }
         }
 
-        if let Err(err) = replace_file_atomic(&staged_stub, &new_dest) {
+        if let Err(err) = self.install_original(&staged_stub, &stub_target, true) {
             let _ = fs::remove_file(&staged_stub);
             return Err(err);
         }
@@ -2071,7 +3241,8 @@ impl MediaPipeline {
     }
 
     /// Computes live cache stats and optionally runs LRU eviction when `original_cache_bytes > budget`.
-    /// Never evicts assets protected by `pinned_offline` (asset or pinned Moodboard) or unbacked local files.
+    /// Never evicts assets protected by `pinned_offline` (asset or pinned Moodboard), pending local
+    /// content edits, unrefreshed external edits, or unbacked local files.
     /// Downloaded video bookmarks (`WebBookmark` with bound video) are treated as reclaimable temporary cache
     /// when unpinned, reverting cleanly to lightweight online bookmark stubs on eviction.
     pub fn cache_stats_and_evict(
@@ -2082,7 +3253,7 @@ impl MediaPipeline {
         budget_override: Option<i64>,
     ) -> CoreResult<CacheStats> {
         let (stats, _, _) =
-            self.cache_stats_and_evict_with_report(db, evict, keeping, budget_override)?;
+            self.cache_stats_and_evict_with_options(db, evict, keeping, budget_override, true)?;
         Ok(stats)
     }
 
@@ -2096,6 +3267,17 @@ impl MediaPipeline {
         keeping: &HashSet<Uuid>,
         budget_override: Option<i64>,
     ) -> CoreResult<(CacheStats, Vec<Uuid>, usize)> {
+        self.cache_stats_and_evict_with_options(db, evict, keeping, budget_override, true)
+    }
+
+    pub fn cache_stats_and_evict_with_options(
+        &self,
+        db: &LibraryDatabase,
+        evict: bool,
+        keeping: &HashSet<Uuid>,
+        budget_override: Option<i64>,
+        can_evict_cloud_originals: bool,
+    ) -> CoreResult<(CacheStats, Vec<Uuid>, usize)> {
         self.cleanup_deleted_media(db)?;
 
         let default_budget = CacheStats::default().budget_bytes;
@@ -2106,10 +3288,10 @@ impl MediaPipeline {
             Some(b) => b.max(0),
             None => persisted_budget,
         };
+        let sync_cfg = db.state::<crate::models::sync::DriveSyncConfig>("driveConfig")?;
         let pinned = db.protected_asset_ids()?;
-        let files = self.original_entries();
-        let mut total_size: i64 = files.iter().map(|e| e.bytes).sum();
-        let mut count = files.len();
+        let files = self.original_entries_with_db(db)?;
+        let total_size: i64 = files.iter().map(|e| e.bytes).sum();
 
         // Single SQL query identifies all locally cached downloaded video bookmarks (zero N+1).
         let all_video_bookmarks = db.active_video_bookmark_ids()?;
@@ -2119,22 +3301,45 @@ impl MediaPipeline {
             .map(|e| e.id)
             .collect();
 
-        let mut reverted_bookmark_ids: Vec<Uuid> = Vec::new();
-        let mut evicted_other_count: usize = 0;
+        let has_cloud_backend = sync_cfg
+            .as_ref()
+            .is_some_and(|cfg| !cfg.enabled_cloud_backends().is_empty());
+        let cloud_eviction_allowed = can_evict_cloud_originals && has_cloud_backend;
 
+        let mut planned: Vec<(Uuid, PathBuf, bool)> = Vec::new();
         if evict && total_size > budget {
-            let recoverable: HashSet<Uuid> = db
+            let bound: HashSet<Uuid> = db
                 .asset_drive_bindings()?
                 .into_iter()
                 .map(|(_, id)| id)
                 .collect();
+            let pending = db.pending_content_asset_ids(0, None)?;
+            let has_sync_destination = sync_cfg.as_ref().is_some_and(|cfg| {
+                cfg.enabled_backends().iter().any(|b| {
+                    b.mode != crate::models::sync::DriveTransportMode::LocalOnly
+                        || !b.local_library_path.trim().is_empty()
+                })
+            });
+            let pending_content: HashSet<Uuid> = if has_sync_destination {
+                pending
+            } else {
+                pending.intersection(&bound).copied().collect()
+            };
+            let recoverable: HashSet<Uuid> = if cloud_eviction_allowed {
+                bound
+            } else {
+                HashSet::new()
+            };
             let access: HashMap<Uuid, DateTime<Utc>> = db.original_access_times()?;
+            let leased = self.cache_leases.asset_ids();
 
             let mut candidates: Vec<&OriginalEntry> = files
                 .iter()
                 .filter(|e| {
                     !pinned.contains(&e.id)
                         && !keeping.contains(&e.id)
+                        && !leased.contains(&e.id)
+                        && !pending_content.contains(&e.id)
                         && (recoverable.contains(&e.id) || bookmark_video_ids.contains(&e.id))
                 })
                 .collect();
@@ -2146,44 +3351,71 @@ impl MediaPipeline {
                     .then_with(|| format_swift_uuid(&a.id).cmp(&format_swift_uuid(&b.id)))
             });
 
+            let mut projected_size = total_size;
             for entry in candidates {
-                if total_size <= budget {
+                if projected_size <= budget {
                     break;
                 }
-                if bookmark_video_ids.contains(&entry.id) {
-                    if let Some(mut asset) = db.asset(entry.id)? {
-                        if let Ok(freed) = self.revert_bookmark_video_original_to_stub(&mut asset) {
-                            // Keep existing `drive_file_id` intact so cloud sync replaces the
-                            // single remote video file in-place with the lightweight stub instead
-                            // of leaving an orphaned remote `.mp4` that respawns as a duplicate.
-                            if let Err(err) = db.save_asset_locally(&asset, true) {
-                                tracing::warn!(
-                                    asset_id = %entry.id,
-                                    error = %err,
-                                    "Failed to persist stub metadata after LRU video eviction"
-                                );
-                            }
-                            total_size = (total_size - freed).max(0);
-                            bookmark_video_ids.remove(&entry.id);
-                            reverted_bookmark_ids.push(entry.id);
+                planned.push((
+                    entry.id,
+                    entry.path.clone(),
+                    bookmark_video_ids.contains(&entry.id),
+                ));
+                projected_size -= entry.bytes;
+            }
+        }
+
+        let (reverted_bookmark_ids, evicted_other_count) = if planned.is_empty() {
+            (Vec::new(), 0usize)
+        } else {
+            db.evict_cache_candidates_tx(
+                &planned,
+                |asset, expected_path, is_bookmark_video, last_touched| {
+                    let Some(current) = self.cached_original(asset) else {
+                        return Ok(None);
+                    };
+                    if current != expected_path && !is_same_file_entry(&current, expected_path) {
+                        return Ok(None);
+                    }
+                    if Self::may_hold_unrefreshed_edit(&current, asset, last_touched) {
+                        return Ok(None);
+                    }
+                    if is_bookmark_video {
+                        if asset.is_trashed || !asset.has_attached_video_file() {
+                            return Ok(None);
+                        }
+                        match self.cache_leases.evict_if_unleased(asset.id, || {
+                            self.revert_bookmark_video_original_to_stub(asset)
+                        }) {
+                            Some(Ok(_)) => Ok(Some(true)),
+                            Some(Err(_)) | None => Ok(None),
+                        }
+                    } else {
+                        if asset.drive_file_id.is_none() {
+                            return Ok(None);
+                        }
+                        let removed = self
+                            .cache_leases
+                            .evict_if_unleased(asset.id, || {
+                                self.remove_original_entry(&current).is_ok()
+                            })
+                            .unwrap_or(false);
+                        if removed || self.cached_original(asset).is_none() {
+                            Ok(Some(false))
+                        } else {
+                            Ok(None)
                         }
                     }
-                    continue;
-                }
-                remove_if_present(&entry.path)?;
-                total_size -= entry.bytes;
-                count = count.saturating_sub(1);
-                evicted_other_count += 1;
-                if let Some(mut asset) = db.asset(entry.id)? {
-                    asset.is_local_original_cached = false;
-                    db.put_asset(&asset)?;
-                }
-            }
+                },
+            )?
+        };
+        for id in &reverted_bookmark_ids {
+            bookmark_video_ids.remove(id);
         }
 
         let live_files = if evict && (!reverted_bookmark_ids.is_empty() || evicted_other_count > 0)
         {
-            self.original_entries()
+            self.original_entries_with_db(db)?
         } else {
             files
         };
@@ -2210,8 +3442,6 @@ impl MediaPipeline {
             }
         }
 
-        let _ = (total_size, count);
-
         Ok((
             CacheStats {
                 thumbnail_bytes: self.thumbnail_bytes(),
@@ -2228,6 +3458,97 @@ impl MediaPipeline {
             reverted_bookmark_ids,
             evicted_other_count,
         ))
+    }
+}
+
+fn is_grapheme_extender(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xE0100..=0xE01EF
+            | 0x1F3FB..=0x1F3FF
+            | 0x200D
+    )
+}
+
+/// Truncates `s` to at most `max_bytes` UTF-8 bytes without splitting inside a Unicode character
+/// or combining/ZWJ grapheme cluster.
+pub(crate) fn truncate_utf8_graphemes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0usize;
+    let mut chars = s.char_indices().peekable();
+    while let Some((start_idx, first_ch)) = chars.next() {
+        let mut cluster_end = start_idx + first_ch.len_utf8();
+        let mut expect_zwj_next = first_ch == '\u{200D}';
+        while let Some(&(next_idx, next_ch)) = chars.peek() {
+            if expect_zwj_next || is_grapheme_extender(next_ch) {
+                chars.next();
+                cluster_end = next_idx + next_ch.len_utf8();
+                expect_zwj_next = next_ch == '\u{200D}';
+            } else {
+                break;
+            }
+        }
+        if cluster_end <= max_bytes {
+            end = cluster_end;
+        } else {
+            break;
+        }
+    }
+    &s[..end]
+}
+
+fn has_safe_save_temp_suffix(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() < 19 {
+        return false;
+    }
+    let tail = &bytes[bytes.len() - 19..];
+    &tail[0..4] == b".sb-"
+        && tail[4..12].iter().all(u8::is_ascii_hexdigit)
+        && tail[12] == b'-'
+        && tail[13..19].iter().all(u8::is_ascii_alphanumeric)
+}
+
+fn file_mtime_key(path: &Path) -> (i128, u32) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return (i128::MIN, 0);
+    };
+    let Ok(modified) = meta.modified() else {
+        return (i128::MIN, 0);
+    };
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i128, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            (-(d.as_secs() as i128) - 1, 1_000_000_000 - d.subsec_nanos())
+        }
+    }
+}
+
+fn is_same_file_entry(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        match (fs::canonicalize(a), fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        }
     }
 }
 
@@ -2249,11 +3570,10 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> CoreResult<()> {
 
     // Safe backup-swap path (critical on Windows where `fs::rename` fails when `dst` exists and
     // deleting `dst` first would create a 404 window for concurrent Range readers).
-    let file_name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("media");
+    // Uses dot-prefixed `.tmp` names so `is_original_candidate` never treats transient swaps as Save As copies.
     let mut last_err: Option<std::io::Error> = None;
     for attempt in 0..4 {
-        let backup =
-            dst.with_file_name(format!("{file_name}.{}.swap.bak", Uuid::new_v4().simple()));
+        let backup = dst.with_file_name(format!(".charkle-swap-{}.tmp", Uuid::new_v4().simple()));
         let moved_existing = if dst.exists() {
             match fs::rename(dst, &backup) {
                 Ok(()) => true,
@@ -2298,13 +3618,12 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> CoreResult<()> {
 
     // Cross-volume fallback: stage into a sibling temp file on `dst`'s filesystem so the final
     // swap remains atomic instead of truncating `dst` in-place via `fs::copy(src, dst)`.
-    let sibling_tmp =
-        dst.with_file_name(format!("{file_name}.{}.copy.tmp", Uuid::new_v4().simple()));
+    let sibling_tmp = dst.with_file_name(format!(".charkle-copy-{}.tmp", Uuid::new_v4().simple()));
     if let Err(copy_err) = fs::copy(src, &sibling_tmp) {
         let _ = fs::remove_file(&sibling_tmp);
         return Err(last_err.unwrap_or(copy_err).into());
     }
-    let backup = dst.with_file_name(format!("{file_name}.{}.swap.bak", Uuid::new_v4().simple()));
+    let backup = dst.with_file_name(format!(".charkle-swap-{}.tmp", Uuid::new_v4().simple()));
     let moved_existing = dst.exists() && fs::rename(dst, &backup).is_ok();
     match fs::rename(&sibling_tmp, dst) {
         Ok(()) => {

@@ -855,6 +855,27 @@ impl SyncStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncContentConflict {
+    #[serde(rename = "existingID", with = "upper_uuid")]
+    pub existing_id: Uuid,
+    #[serde(rename = "conflictID", with = "upper_uuid")]
+    pub conflict_id: Uuid,
+    #[serde(with = "cocoa_date")]
+    pub local_modified_at: DateTime<Utc>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "cocoa_date_opt"
+    )]
+    pub remote_modified_at: Option<DateTime<Utc>>,
+}
+
+impl SyncContentConflict {
+    pub const PENDING_STATE_KEY: &'static str = "sync.pendingConflictStacks";
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncReport {
@@ -880,6 +901,8 @@ pub struct SyncReport {
     pub failed_backend_names: Vec<String>,
     #[serde(default)]
     pub is_partial_success: bool,
+    #[serde(default)]
+    pub content_conflicts: Vec<SyncContentConflict>,
 }
 
 impl SyncReport {
@@ -889,6 +912,7 @@ impl SyncReport {
             || self.reconciled_renames > 0
             || self.updated_boards > 0
             || self.downloaded_thumbnails > 0
+            || !self.content_conflicts.is_empty()
     }
 }
 

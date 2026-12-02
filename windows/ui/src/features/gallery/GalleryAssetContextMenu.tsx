@@ -176,6 +176,23 @@ export const GalleryAssetContextMenu: React.FC<AssetCardContextMenuProps> = ({
           {isPlainWebBookmark && asset.sourceURL ? '在默认浏览器中打开' : previewLabel}
         </MenuItem>
 
+        {!isTrashContext && (asset.mediaKind !== 'webBookmark' || menuTargetIds.length > 1) && (
+          <MenuItem
+            data-testid="asset-context-open-default-app"
+            icon={<Open16Regular className="w-4 h-4" />}
+            shortcut="Ctrl+O"
+            onSelect={() => {
+              const ids = [...menuTargetIds];
+              onClose();
+              void useLibraryStore
+                .getState()
+                .openAssetsWithDefaultApp(ids, { preferStackPrimary: true });
+            }}
+          >
+            用默认应用打开{menuCountSuffix}
+          </MenuItem>
+        )}
+
         {isTrashContext ? (
           <>
             <MenuSeparator />
@@ -215,17 +232,7 @@ export const GalleryAssetContextMenu: React.FC<AssetCardContextMenuProps> = ({
               onSelect={() => {
                 const ids = [...menuTargetIds];
                 onClose();
-                void transport
-                  .copyAssetsToClipboard(ids)
-                  .then((n) =>
-                    pushToast({ message: `已拷贝 ${n} 项素材到剪贴板`, tone: 'success' }),
-                  )
-                  .catch((err) =>
-                    pushToast({
-                      message: err instanceof Error ? err.message : '拷贝素材失败',
-                      tone: 'error',
-                    }),
-                  );
+                void useLibraryStore.getState().copyAssetsWithFeedback(ids);
               }}
             >
               拷贝{menuCountSuffix}

@@ -36,6 +36,8 @@ use tauri::{Emitter, State};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use crate::desktop::AppPreferences;
+
 use super::media::open_validated_http_url;
 use super::{parse_uuid, AppState, IpcError, IpcResult};
 
@@ -1362,4 +1364,24 @@ pub fn reveal_bundled_browser_extension() -> IpcResult<String> {
     }
 
     Ok(target.display().to_string())
+}
+
+#[tauri::command]
+pub fn get_app_preferences(state: State<'_, AppState>) -> IpcResult<AppPreferences> {
+    let prefs = state.app_preferences.lock().map(|g| *g).unwrap_or_default();
+    Ok(prefs)
+}
+
+#[tauri::command]
+pub fn set_app_preferences(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    preferences: AppPreferences,
+) -> IpcResult<AppPreferences> {
+    preferences.save(&state.data_dir);
+    if let Ok(mut guard) = state.app_preferences.lock() {
+        *guard = preferences;
+    }
+    let _ = app.emit("app:preferences-changed", preferences);
+    Ok(preferences)
 }

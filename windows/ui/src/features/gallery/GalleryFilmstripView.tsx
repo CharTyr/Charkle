@@ -1305,7 +1305,16 @@ export const GalleryFilmstripView: React.FC<GalleryFilmstripViewProps> = ({
                     range: e.shiftKey,
                   });
                 }}
-                onDoubleClick={() => launchQuickLook(item)}
+                onDoubleClick={() => {
+                  if (wasRecentPointerDrag()) return;
+                  const rect = stageRef.current?.getBoundingClientRect();
+                  void useLibraryStore.getState().activateAssetFromDoubleClick(item, {
+                    preferStackPrimary: true,
+                    originRect: rect
+                      ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+                      : null,
+                  });
+                }}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   e.stopPropagation();

@@ -33,6 +33,7 @@ import {
   type DriveTransportMode,
   type GalleryLayoutMode,
   type HotkeyConfig,
+  type LocalImportMode,
   type ShelfSettings,
 } from '../../types/domain';
 import {
@@ -362,6 +363,8 @@ export const OnboardingStudio: React.FC = () => {
   const setLayoutMode = useCoordinatorStore((s) => s.setLayoutMode);
   const sidebarCollapsed = useCoordinatorStore((s) => s.sidebarCollapsed);
   const setSidebarCollapsed = useCoordinatorStore((s) => s.setSidebarCollapsed);
+  const localImportMode = useCoordinatorStore((s) => s.localImportMode);
+  const setLocalImportMode = useCoordinatorStore((s) => s.setLocalImportMode);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
 
   const folders = useLibraryStore((s) => s.folders);
@@ -1386,6 +1389,29 @@ export const OnboardingStudio: React.FC = () => {
                         </div>
                       </>
                     )}
+
+                    <SettingsCardDivider />
+
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                          拖入本地文件时
+                        </div>
+                        <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
+                          移动：导入成功后原文件移到废纸篓
+                        </div>
+                      </div>
+                      <SegmentedControl<LocalImportMode>
+                        value={localImportMode}
+                        onChange={(mode) => void setLocalImportMode(mode)}
+                        ariaLabel="拖入本地文件时"
+                        options={[
+                          { value: 'ask', label: '每次询问' },
+                          { value: 'copy', label: '复制' },
+                          { value: 'move', label: '移动' },
+                        ]}
+                      />
+                    </div>
 
                     <SettingsCardDivider />
 

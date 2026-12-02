@@ -497,14 +497,28 @@ impl DriveTransport for DirectAPITransport {
         if let Some(parent) = destination.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
+        let content_range = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(crate::sync::ByteRange::parse_content_range);
+        let mut progress = crate::sync::MonotonicThrottledProgress::from_task_local(
+            status.as_u16(),
+            content_range,
+            resp.content_length(),
+        );
+        let mut received_body_bytes: i64 = 0;
         let mut file = tokio::fs::File::create(destination).await?;
         let write_res: CoreResult<()> = async {
             while let Some(chunk) = resp.chunk().await? {
                 if !chunk.is_empty() {
                     tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await?;
+                    received_body_bytes = received_body_bytes.saturating_add(chunk.len() as i64);
+                    progress.record_body_bytes(received_body_bytes);
                 }
             }
             tokio::io::AsyncWriteExt::flush(&mut file).await?;
+            progress.flush_final(received_body_bytes);
             Ok(())
         }
         .await;
