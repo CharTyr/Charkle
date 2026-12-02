@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -47,7 +48,6 @@ import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -64,6 +64,15 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
 import com.charkle.android.CharkleApplication
 import com.charkle.android.core.extensionFromMimeFallback
 import com.charkle.android.designsystem.CharkleM3Theme
@@ -142,6 +151,8 @@ private sealed interface ShareFeedbackBanner {
 class ShareReceiveActivity : ComponentActivity() {
 
     private var payloadState by mutableStateOf<ParsedSharePayload?>(null)
+    private var payloadParseFailed by mutableStateOf(false)
+    private var parseJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -151,10 +162,11 @@ class ShareReceiveActivity : ComponentActivity() {
         val store = app.store
         store.bootstrap()
 
-        payloadState = parseIncomingIntent(intent)
+        loadSharePayload(intent)
 
         setContent {
-            val state by store.state.collectAsState()
+            val state by store.state.collectAsStateWithLifecycle()
+            val loadingPayload = payloadState == null && !payloadParseFailed
             val payload = payloadState ?: ParsedSharePayload(emptyList(), "", null, null)
             val coroutineScope = rememberCoroutineScope()
 
@@ -251,6 +263,14 @@ class ShareReceiveActivity : ComponentActivity() {
                                 text = "收藏到 Charkle",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = c.textPrimary
+                            )
+                        }
+
+                        if (loadingPayload) {
+                            Text(
+                                text = "正在读取分享内容…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = c.textSecondary
                             )
                         }
 
@@ -438,7 +458,11 @@ class ShareReceiveActivity : ComponentActivity() {
                                     modifier = Modifier.size(17.dp)
                                 )
                                 Text(
-                                    text = "未检测到可导入的文件、文本或网页链接",
+                                    text = if (payloadParseFailed) {
+                                        "无法读取分享内容，请从原应用重新分享"
+                                    } else {
+                                        "未检测到可导入的文件、文本或网页链接"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = c.danger
                                 )
@@ -686,23 +710,35 @@ class ShareReceiveActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        payloadState = parseIncomingIntent(intent)
+        loadSharePayload(intent)
     }
 
-    private fun parseIncomingIntent(intent: Intent?): ParsedSharePayload {
+    private fun loadSharePayload(intent: Intent?) {
+        parseJob?.cancel()
+        payloadState = null
+        payloadParseFailed = false
+        parseJob = lifecycleScope.launch {
+            try {
+                payloadState = parseIncomingIntent(intent)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                payloadParseFailed = true
+            }
+        }
+    }
+
+    private suspend fun parseIncomingIntent(intent: Intent?): ParsedSharePayload = withContext(Dispatchers.IO) {
         val uris = extractSharedUris(intent)
         val mediaItems = uris.map { uri ->
+            ensureActive()
             val resolvedMime = runCatching { contentResolver.getType(uri) }.getOrNull()
                 ?: intent?.type?.takeUnless { it == "*/*" }
-            val resolvedName = runCatching {
-                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) c.getString(0) else null
-                }
-            }.getOrNull()
+            val resolvedName = querySharedDisplayName(uri)
             SharedMediaEntry(uri = uri, mimeType = resolvedMime, displayName = resolvedName)
         }
 
-        val extraText = intent?.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+        val extraText = intent?.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         val clipText = if (extraText.isEmpty()) {
             val clip = intent?.clipData
             if (clip != null && clip.itemCount > 0) {
@@ -717,12 +753,25 @@ class ShareReceiveActivity : ComponentActivity() {
         val subject = intent?.getStringExtra(Intent.EXTRA_SUBJECT)?.trim()?.takeIf { it.isNotEmpty() }
         val extractedLink = SharedContentParser.extractLink(rawText = rawText, subject = subject)
 
-        return ParsedSharePayload(
+        ParsedSharePayload(
             mediaItems = mediaItems,
             rawText = rawText,
             subject = subject,
             extractedLink = extractedLink
         )
+    }
+
+    private suspend fun querySharedDisplayName(uri: Uri): String? = suspendCancellableCoroutine { continuation ->
+        val signal = CancellationSignal()
+        continuation.invokeOnCancellation { signal.cancel() }
+        if (!continuation.isActive) return@suspendCancellableCoroutine
+        val name = try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null, signal)
+                ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+        } catch (_: Exception) {
+            null
+        }
+        continuation.resume(name)
     }
 
     @Suppress("DEPRECATION")

@@ -257,6 +257,7 @@ fun DocumentVersionStudioStage(
     val stageBg = if (c.isDark) Color(0xFF141518) else Color(0xFFF5F5F6)
     val paperBg = if (c.isDark) Color(0xFF1C1D20) else Color(0xFFFFFFFF)
     val currentVerTag = asset.richMetadata?.versionStack?.displayVersionTag ?: "v1"
+    var isPreparingExternalOpen by remember(asset.id) { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -340,21 +341,24 @@ fun DocumentVersionStudioStage(
 
                 IconButton(
                     onClick = {
-                        coroutineScope.launch {
-                            val file = originalFile ?: store.resolveOriginalFile(asset.id)
-                            if (file != null) {
-                                openFileInExternalApp(context, file, resolveMimeTypeForAsset(asset))
-                            } else {
-                                store.showToast("原文件尚未缓存到本地", tone = AppToastTone.Warning)
+                        if (!isPreparingExternalOpen) {
+                            coroutineScope.launch {
+                                openAssetInExternalApp(
+                                    context = context,
+                                    store = store,
+                                    asset = asset,
+                                    onPreparingChanged = { isPreparingExternalOpen = it }
+                                )
                             }
                         }
                     },
+                    enabled = !isPreparingExternalOpen,
                     modifier = Modifier.size(34.dp)
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                        contentDescription = "用其他应用打开",
-                        tint = c.textSecondary,
+                        contentDescription = if (isPreparingExternalOpen) "正在准备原文件…" else "用其他应用打开",
+                        tint = if (isPreparingExternalOpen) c.accent else c.textSecondary,
                         modifier = Modifier.size(18.dp)
                     )
                 }
@@ -406,6 +410,25 @@ fun DocumentVersionStudioStage(
 
         Box(modifier = Modifier.fillMaxWidth().height(0.75.dp).background(c.strokeDivider))
 
+        if (isPreparingExternalOpen) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(paperBg)
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FluentSpinner(size = 14.dp)
+                Text(
+                    text = "正在准备原文件…",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = c.textSecondary
+                )
+            }
+            Box(modifier = Modifier.fillMaxWidth().height(0.75.dp).background(c.strokeDivider))
+        }
+
         // =====================================================================
         // 2. Active Studio Workspace Content
         // =====================================================================
@@ -422,11 +445,15 @@ fun DocumentVersionStudioStage(
                     store.showToast("已复制正文", tone = AppToastTone.Success)
                 },
                 onOpenExternal = {
-                    val f = originalFile
-                    if (f != null) {
-                        openFileInExternalApp(context, f, resolveMimeTypeForAsset(asset))
-                    } else {
-                        store.showToast("原文件尚未缓存到本地", tone = AppToastTone.Warning)
+                    if (!isPreparingExternalOpen) {
+                        coroutineScope.launch {
+                            openAssetInExternalApp(
+                                context = context,
+                                store = store,
+                                asset = asset,
+                                onPreparingChanged = { isPreparingExternalOpen = it }
+                            )
+                        }
                     }
                 },
                 modifier = Modifier.fillMaxWidth().weight(1f)

@@ -158,13 +158,15 @@ fun CaptureSheetContent(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            importPlayback.start(
-                initialLabel = if (uris.size > 1) "正在读取 ${uris.size} 项文件…" else "正在读取文件…",
-                midwayLabel = "正在解析并写入素材库…"
-            )
-            store.ingestContentUris(
+            store.requestLocalFileImport(
                 uris = uris,
                 targetFolderId = targetFolderId,
+                onStartImport = {
+                    importPlayback.start(
+                        initialLabel = if (uris.size > 1) "正在读取 ${uris.size} 项文件…" else "正在读取文件…",
+                        midwayLabel = "正在解析并写入素材库…"
+                    )
+                },
                 onError = { importPlayback.markBackendFailed() },
                 onDone = { importPlayback.markBackendSucceeded("", completedLabel = "导入完成") }
             )

@@ -14,13 +14,12 @@ export JAVA_HOME="${JAVA_HOME:-$HOME/.local/jdk-21/Contents/Home}"
 export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 export PATH="$JAVA_HOME/bin:$HOME/.cargo/bin:$HOME/.local/bin:$ANDROID_HOME/platform-tools:$PATH"
 BUILD_ROOT="${CHARKLE_ANDROID_BUILD_DIR:-$HOME/.cache/charkle-android-build}"
-ABIS="${CHARKLE_ANDROID_ABIS:-arm64-v8a}"
 
 echo "==> 1/4 Running Rust charkle-android-ffi unit tests"
 cargo test --manifest-path "$ROOT_DIR/rust/charkle-android-ffi/Cargo.toml"
 
-echo "==> 2/4 Building slim Rust Release native libs (ABIs: $ABIS)"
-CHARKLE_RUST_PROFILE=release CHARKLE_ANDROID_ABIS="$ABIS" "$ROOT_DIR/scripts/build-rust-android.sh"
+echo "==> 2/4 Building slim Rust Release native libs"
+CHARKLE_RUST_PROFILE=release "$ROOT_DIR/scripts/build-rust-android.sh"
 
 echo "==> 3/4 Running Kotlin unit tests & R8-minified Release APK build"
 pushd "$ROOT_DIR" >/dev/null

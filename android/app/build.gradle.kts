@@ -6,6 +6,26 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+val supportedNativeAbis = rootProject.file("gradle/native-abis.txt").readLines()
+    .filter(String::isNotBlank)
+val nativeAbis = providers.environmentVariable("CHARKLE_ANDROID_ABIS").orNull
+    ?.trim()?.takeIf(String::isNotEmpty)?.split(Regex("\\s+")) ?: supportedNativeAbis
+require(nativeAbis.all(supportedNativeAbis::contains)) { "Unsupported Android ABI: $nativeAbis" }
+
+val nativeLibraries = nativeAbis.map { layout.projectDirectory.file("src/main/jniLibs/$it/libcharkle_android_ffi.so") }
+val verifyCharkleNativeLibraries = tasks.register("verifyCharkleNativeLibraries") {
+    val libraries = nativeLibraries.map { it.asFile }
+    inputs.files(libraries)
+    doLast {
+        val missing = libraries.filter { !it.isFile || it.length() == 0L }
+        check(missing.isEmpty()) {
+            "Missing Charkle native libraries: ${missing.map { it.parentFile.name }}. Run android/scripts/build-rust-android.sh with the same CHARKLE_ANDROID_ABIS."
+        }
+    }
+}
+
+tasks.named("preBuild") { dependsOn(verifyCharkleNativeLibraries) }
+
 android {
     namespace = "com.charkle.android"
     compileSdk = 37
@@ -18,7 +38,7 @@ android {
         versionName = "1.6.0"
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += nativeAbis
         }
     }
 

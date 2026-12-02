@@ -63,7 +63,8 @@ Run from the repository root:
 
 ```bash
 # 1. Cross-compile Rust core & regenerate UniFFI Kotlin bindings
-#    (Add x86_64 for emulator testing: CHARKLE_ANDROID_ABIS="arm64-v8a x86_64")
+#    (Builds arm64-v8a and x86_64 by default. For a single ABI, set
+#    CHARKLE_ANDROID_ABIS for both the Rust build and Gradle invocation.)
 ./android/scripts/build-rust-android.sh
 
 # 2. Full dev verification gate (Rust tests + .so/bindings + Kotlin unit tests + Debug APK)
@@ -76,3 +77,8 @@ Run from the repository root:
 ```
 
 > Local machine paths (`android/local.properties`) and signing keystores are gitignored — never commit them.
+
+Android's **Choose folder** action saves a system document-tree grant. The selected folder is
+the sync root and uses the same `.charkle/` layout as a filesystem sync folder. The provider must
+support creating, renaming, and deleting documents. Existing filesystem paths still work when
+the app has read and write access.
