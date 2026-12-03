@@ -41,6 +41,25 @@ struct LocalImportTransferTests {
             .textSnippet(title: "Title", text: "Text", sourceURL: nil)
         ]
         #expect(LocalImportTransfer.movableSources(in: inputs, protectedRoots: protected) == [plain, folder])
+        #expect(LocalImportTransfer.linkableSources(in: inputs, protectedRoots: protected) == [plain, folder, lockedFile])
+
+        let mapped = LocalImportTransfer.applyingImportMode(.link, to: [
+            .fileURL(plain),
+            .fileURL(lockedFile),
+            .fileURL(scene),
+            .fileURL(protectedFiles[0])
+        ], protectedRoots: protected)
+        var linkedPaths: [String] = []
+        var copiedPaths: [String] = []
+        for item in mapped {
+            switch item {
+            case .linkedFileURL(let u): linkedPaths.append(u.path)
+            case .fileURL(let u): copiedPaths.append(u.path)
+            default: Issue.record("Unexpected CaptureInput")
+            }
+        }
+        #expect(linkedPaths == [plain.path, lockedFile.path])
+        #expect(copiedPaths == [scene.path, protectedFiles[0].path])
     }
 
     @Test func movesOnlyMatchingFiles() async throws {
@@ -124,19 +143,22 @@ struct LocalImportTransferTests {
         #expect(coordinator.localImportMode == .ask)
         coordinator.localImportMode = .move
         #expect(AppCoordinatorStore(defaults: defaults).localImportMode == .move)
+        coordinator.localImportMode = .link
+        #expect(AppCoordinatorStore(defaults: defaults).localImportMode == .link)
         coordinator.localImportMode = .copy
         #expect(AppCoordinatorStore(defaults: defaults).localImportMode == .copy)
-        #expect(LocalImportMode.allCases.map(\.localizedTitle) == ["每次询问", "复制", "移动"])
+        #expect(LocalImportMode.allCases.map(\.localizedTitle) == ["每次询问", "复制", "移动", "连接"])
     }
 
     @Test func mapsOnlyOptionAndCommand() {
         #expect(LocalFileImportCoordinator.modifierOverride(for: .option) == .copy)
         #expect(LocalFileImportCoordinator.modifierOverride(for: .command) == .move)
-        #expect(LocalFileImportCoordinator.modifierOverride(for: [.command, .option]) == nil)
+        #expect(LocalFileImportCoordinator.modifierOverride(for: [.command, .option]) == .link)
         #expect(LocalFileImportCoordinator.modifierOverride(for: []) == nil)
         #expect(LocalFileImportCoordinator.modifierOverride(for: [.shift, .capsLock, .function]) == nil)
         #expect(LocalFileImportCoordinator.modifierOverride(for: [.option, .shift, .numericPad]) == .copy)
         #expect(LocalFileImportCoordinator.modifierOverride(for: [.command, .shift, .control]) == .move)
+        #expect(LocalFileImportCoordinator.modifierOverride(for: [.command, .option, .shift]) == .link)
     }
 
     @Test @MainActor func backgroundAskCopiesAndOverridesWin() async throws {
@@ -158,10 +180,32 @@ struct LocalImportTransferTests {
         )
         #expect(forceMove?.mode == .move)
         #expect(forceMove?.movableSources == [source])
+
+        let forceLink = await LocalFileImportCoordinator.prepare(
+            inputs, surface: .background, override: .link, coordinator: coordinator, protectedRoots: []
+        )
+        #expect(forceLink?.mode == .link)
+        #expect(forceLink?.linkableSources == [source])
+        if let first = forceLink?.inputs.first, case .linkedFileURL(let linkedURL) = first {
+            #expect(linkedURL == source)
+        } else {
+            Issue.record("Expected .linkedFileURL input when mode == .link")
+        }
+
         let protected = await LocalFileImportCoordinator.prepare(
             inputs, surface: .background, override: .move, coordinator: coordinator, protectedRoots: [directory]
         )
         #expect(protected?.mode == .copy)
+        let protectedLink = await LocalFileImportCoordinator.prepare(
+            inputs, surface: .background, override: .link, coordinator: coordinator, protectedRoots: [directory]
+        )
+        #expect(protectedLink?.mode == .copy)
+
+        coordinator.localImportMode = .link
+        let defaultLink = await LocalFileImportCoordinator.prepare(
+            inputs, surface: .background, override: nil, coordinator: coordinator, protectedRoots: []
+        )
+        #expect(defaultLink?.mode == .link)
 
         coordinator.localImportMode = .move
         let forceCopy = await LocalFileImportCoordinator.prepare(
@@ -181,17 +225,21 @@ struct LocalImportTransferTests {
         let externalDrop = try #require(notchView.range(of: "onDropExternalInputs:"))
         let nextCallback = try #require(notchView.range(of: "onAddToMoodboard:", range: externalDrop.upperBound..<notchView.endIndex))
         #expect(notchView[externalDrop.lowerBound..<nextCallback.lowerBound].contains("surface: .background"))
+        #expect(notchView[externalDrop.lowerBound..<nextCallback.lowerBound].contains("plan.inputs"))
 
         let notchController = try read("Sources/CharkleApp/Notch/NotchShelfController.swift")
         let appKitDrop = try #require(notchController.range(of: "private func handleAppKitDrop"))
         let promises = try #require(notchController.range(of: "// 2. File promises", range: appKitDrop.upperBound..<notchController.endIndex))
         #expect(notchController[appKitDrop.lowerBound..<promises.lowerBound].contains("surface: .background"))
+        #expect(notchController[appKitDrop.lowerBound..<promises.lowerBound].contains("plan.inputs"))
 
         let app = try read("Sources/CharkleApp/CharkleAppEntry.swift")
         let collect = try #require(app.range(of: "public func collectClipboard()"))
         let nextMethod = try #require(app.range(of: "\n    public func ", range: collect.upperBound..<app.endIndex))
         #expect(app[collect.lowerBound..<nextMethod.lowerBound].contains("surface: .background"))
+        #expect(app[collect.lowerBound..<nextMethod.lowerBound].contains("plan.inputs"))
         #expect(app.contains("Button(\"粘贴并移动\")"))
+        #expect(app.contains("Button(\"粘贴并连接\")"))
     }
 
     private func makeDirectory(in parent: URL = FileManager.default.temporaryDirectory, named name: String = UUID().uuidString) throws -> URL {

@@ -7,7 +7,9 @@ enum LocalFileImportCoordinator {
 
     struct Plan {
         let mode: LocalImportMode
+        let inputs: [CaptureInput]
         let movableSources: [URL]
+        let linkableSources: [URL]
     }
 
     static func modifierOverride() -> LocalImportMode? {
@@ -16,6 +18,7 @@ enum LocalFileImportCoordinator {
 
     nonisolated static func modifierOverride(for flags: NSEvent.ModifierFlags) -> LocalImportMode? {
         let intent = flags.intersection(.deviceIndependentFlagsMask).intersection([.option, .command])
+        if intent == [.command, .option] { return .link }
         if intent == .option { return .copy }
         if intent == .command { return .move }
         return nil
@@ -28,11 +31,11 @@ enum LocalFileImportCoordinator {
         let mode = override ?? coordinator.localImportMode
         guard mode != .copy, mode != .ask || surface == .mainWindow,
               inputs.contains(where: { if case .fileURL = $0 { true } else { false } }) else {
-            return Plan(mode: .copy, movableSources: [])
+            return Plan(mode: .copy, inputs: inputs, movableSources: [], linkableSources: [])
         }
         return await prepare(
             inputs, surface: surface, override: override, coordinator: coordinator,
-            protectedRoots: library.localImportProtectedRoots()
+            protectedRoots: await library.localImportProtectedRoots()
         )
     }
 
@@ -40,43 +43,85 @@ enum LocalFileImportCoordinator {
         _ inputs: [CaptureInput], surface: Surface, override: LocalImportMode?,
         coordinator: AppCoordinatorStore, protectedRoots: [URL]
     ) async -> Plan? {
-        let sources = await movableSources(in: inputs, protectedRoots: protectedRoots)
-        guard !sources.isEmpty else { return Plan(mode: .copy, movableSources: []) }
+        let inspected = await inspectSources(in: inputs, protectedRoots: protectedRoots)
         let mode = override ?? coordinator.localImportMode
-        guard mode == .ask else { return Plan(mode: mode, movableSources: sources) }
-        guard surface == .mainWindow else { return Plan(mode: .copy, movableSources: []) }
+        switch mode {
+        case .copy:
+            return Plan(mode: .copy, inputs: inputs, movableSources: [], linkableSources: [])
+        case .move:
+            guard !inspected.movable.isEmpty else {
+                return Plan(mode: .copy, inputs: inputs, movableSources: [], linkableSources: [])
+            }
+            return Plan(mode: .move, inputs: inputs, movableSources: inspected.movable, linkableSources: [])
+        case .link:
+            guard !inspected.linkable.isEmpty else {
+                return Plan(mode: .copy, inputs: inputs, movableSources: [], linkableSources: [])
+            }
+            return Plan(mode: .link, inputs: inspected.linkedInputs, movableSources: [], linkableSources: inspected.linkable)
+        case .ask:
+            guard surface == .mainWindow, (!inspected.movable.isEmpty || !inspected.linkable.isEmpty) else {
+                return Plan(mode: .copy, inputs: inputs, movableSources: [], linkableSources: [])
+            }
 
-        let alert = NSAlert()
-        alert.messageText = "要复制还是移动这 \(sources.count) 项？"
-        alert.informativeText = "移动会在导入成功并核对一致后，把原文件移到废纸篓。"
-        alert.addButton(withTitle: "复制")
-        alert.addButton(withTitle: "移动")
-        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
-        alert.showsSuppressionButton = true
-        alert.suppressionButton?.title = "记住我的选择"
+            let itemCount = max(inspected.linkable.count, inspected.movable.count)
+            let alert = NSAlert()
+            alert.messageText = "要如何导入这 \(itemCount) 项本地素材？"
+            alert.informativeText = "移动会在导入并核对一致后把原文件移到废纸篓；连接会将原文件保留在原目录，仅在云同步时上传原件。"
+            alert.addButton(withTitle: "复制")
+            let moveButton = alert.addButton(withTitle: "移动")
+            moveButton.isEnabled = !inspected.movable.isEmpty
+            let linkButton = alert.addButton(withTitle: "连接")
+            linkButton.isEnabled = !inspected.linkable.isEmpty
+            alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+            alert.showsSuppressionButton = true
+            alert.suppressionButton?.title = "记住我的选择"
 
-        let response: NSApplication.ModalResponse
-        if let window = NSApp.keyWindow, window === NSApp.mainWindow, window.attachedSheet == nil {
-            response = await alert.beginSheetModal(for: window)
-        } else {
-            response = alert.runModal()
-        }
+            let response: NSApplication.ModalResponse
+            if let window = NSApp.keyWindow, window === NSApp.mainWindow, window.attachedSheet == nil {
+                response = await alert.beginSheetModal(for: window)
+            } else {
+                response = alert.runModal()
+            }
 
-        let choice: LocalImportMode
-        switch response {
-        case .alertFirstButtonReturn: choice = .copy
-        case .alertSecondButtonReturn: choice = .move
-        default: return nil
+            let choice: LocalImportMode
+            switch response {
+            case .alertFirstButtonReturn: choice = .copy
+            case .alertSecondButtonReturn: choice = .move
+            case .alertThirdButtonReturn: choice = .link
+            default: return nil
+            }
+            if alert.suppressionButton?.state == .on {
+                coordinator.localImportMode = choice
+            }
+            switch choice {
+            case .copy:
+                return Plan(mode: .copy, inputs: inputs, movableSources: [], linkableSources: [])
+            case .move:
+                guard !inspected.movable.isEmpty else {
+                    return Plan(mode: .copy, inputs: inputs, movableSources: [], linkableSources: [])
+                }
+                return Plan(mode: .move, inputs: inputs, movableSources: inspected.movable, linkableSources: [])
+            case .link:
+                guard !inspected.linkable.isEmpty else {
+                    return Plan(mode: .copy, inputs: inputs, movableSources: [], linkableSources: [])
+                }
+                return Plan(mode: .link, inputs: inspected.linkedInputs, movableSources: [], linkableSources: inspected.linkable)
+            case .ask:
+                return Plan(mode: .copy, inputs: inputs, movableSources: [], linkableSources: [])
+            }
         }
-        if alert.suppressionButton?.state == .on {
-            coordinator.localImportMode = choice
-        }
-        return Plan(mode: choice, movableSources: sources)
     }
 
     @concurrent
-    private nonisolated static func movableSources(in inputs: [CaptureInput], protectedRoots: [URL]) async -> [URL] {
-        LocalImportTransfer.movableSources(in: inputs, protectedRoots: protectedRoots)
+    private nonisolated static func inspectSources(
+        in inputs: [CaptureInput], protectedRoots: [URL]
+    ) async -> (movable: [URL], linkable: [URL], linkedInputs: [CaptureInput]) {
+        let movable = LocalImportTransfer.movableSources(in: inputs, protectedRoots: protectedRoots)
+        let linkable = LocalImportTransfer.linkableSources(in: inputs, protectedRoots: protectedRoots)
+        let linkedInputs = linkable.isEmpty
+            ? inputs
+            : LocalImportTransfer.applyingImportMode(.link, to: inputs, protectedRoots: protectedRoots)
+        return (movable, linkable, linkedInputs)
     }
 
     nonisolated static func moveSummary(_ report: LocalImportMoveReport) -> String {
@@ -86,15 +131,36 @@ enum LocalFileImportCoordinator {
         return parts.joined(separator: "；")
     }
 
+    nonisolated static func linkSummary(linkedCount: Int, copiedCount: Int) -> String {
+        if linkedCount > 0 && copiedCount == 0 {
+            return "已连接导入 \(linkedCount) 项素材，原文件保留在原目录"
+        } else if linkedCount > 0 {
+            return "已连接导入 \(linkedCount) 项素材，其余 \(copiedCount) 项已复制入库"
+        } else {
+            return "已导入 \(copiedCount) 项素材"
+        }
+    }
+
     @discardableResult
     static func finish(_ plan: Plan, created: [AssetRecord], coordinator: AppCoordinatorStore) async -> String? {
-        guard plan.mode == .move, !created.isEmpty else { return nil }
-        let report = await LocalImportTransfer.trashVerifiedSources(
-            plan.movableSources, importedHashes: Set(created.map(\.contentHash))
-        )
-        let message = moveSummary(report)
-        let hasUnmoved = report.unverified > 0 || report.failed > 0
-        coordinator.showToast(message, icon: hasUnmoved ? "exclamationmark.triangle" : "trash", tone: hasUnmoved ? .warning : .success)
-        return message
+        guard !created.isEmpty else { return nil }
+        switch plan.mode {
+        case .move:
+            let report = await LocalImportTransfer.trashVerifiedSources(
+                plan.movableSources, importedHashes: Set(created.map(\.contentHash))
+            )
+            let message = moveSummary(report)
+            let hasUnmoved = report.unverified > 0 || report.failed > 0
+            coordinator.showToast(message, icon: hasUnmoved ? "exclamationmark.triangle" : "trash", tone: hasUnmoved ? .warning : .success)
+            return message
+        case .link:
+            let linkedCount = created.filter(\.isLinkedOriginal).count
+            let copiedCount = max(0, created.count - linkedCount)
+            let message = linkSummary(linkedCount: linkedCount, copiedCount: copiedCount)
+            coordinator.showToast(message, icon: "link", tone: .success)
+            return message
+        case .copy, .ask:
+            return nil
+        }
     }
 }

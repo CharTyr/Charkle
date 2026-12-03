@@ -53,6 +53,7 @@
 - [`docs/MOTION_AND_ICON_SPEC.md`](MOTION_AND_ICON_SPEC.md) — 动效曲线 Token、连续圆角与双色/分层图标规范
 - [`docs/WINDOWS_DOCUMENT_SYNC_SPEC.md`](WINDOWS_DOCUMENT_SYNC_SPEC.md) — 文档版本历史、多模态差异对比、Scheme B 双向合并与紧凑视图跨端同步规格
 - [`docs/ORIGINALS_AND_IMPORT_SYNC_SPEC.md`](ORIGINALS_AND_IMPORT_SYNC_SPEC.md) — 可读原文件布局、外部编辑刷新、冲突入历史版本与本地复制/移动导入跨端同步规范
+- [`docs/LINKED_ORIGINAL_IMPORT_SYNC_SPEC.md`](LINKED_ORIGINAL_IMPORT_SYNC_SPEC.md) — 连接（索引）式本地素材导入（零复制/零移动、本机文件标识自愈、仅云同步携带原件上传）Windows / Rust Core 对齐规范
 - [`docs/BATCH_ORIGINAL_EXPORT_SYNC_SPEC.md`](BATCH_ORIGINAL_EXPORT_SYNC_SPEC.md) — 批量原文件无上限导出、云端单次拖出交付、缓存租约与下载活动面板跨端同步规范
 - [`docs/BLUEPRINT.md`](BLUEPRINT.md) — （历史归档）v1.0 初始蓝图规划稿
 

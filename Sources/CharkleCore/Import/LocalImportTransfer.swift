@@ -1,13 +1,22 @@
 import Foundation
 
 public enum LocalImportMode: String, Codable, CaseIterable, Sendable {
-    case ask, copy, move
+    case ask, copy, move, link
+
+    public static var allCases: [LocalImportMode] {
+        #if os(macOS)
+        [.ask, .copy, .move, .link]
+        #else
+        [.ask, .copy, .move]
+        #endif
+    }
 
     public var localizedTitle: String {
         switch self {
         case .ask: "每次询问"
         case .copy: "复制"
         case .move: "移动"
+        case .link: "连接"
         }
     }
 }
@@ -19,6 +28,51 @@ public struct LocalImportMoveReport: Sendable {
 }
 
 public enum LocalImportTransfer {
+    public static func linkableSources(
+        in inputs: [CaptureInput], protectedRoots: [URL]
+    ) -> [URL] {
+        let rootPaths = protectedRoots.map(comparisonPath)
+        var seen = Set<String>()
+        return inputs.compactMap { input in
+            let url: URL
+            switch input {
+            case .fileURL(let candidate), .linkedFileURL(let candidate):
+                url = candidate
+            default:
+                return nil
+            }
+            guard url.isFileURL else { return nil }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+            let path = comparisonPath(resolved)
+            guard let values = try? resolved.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isPackageKey]),
+                  values.isRegularFile == true || (values.isDirectory == true && values.isPackage == false),
+                  !rootPaths.contains(where: {
+                      path.hasPrefix($0) || (values.isDirectory == true && $0.hasPrefix(path))
+                  }),
+                  !isSpecialImport(resolved),
+                  seen.insert(path).inserted else { return nil }
+            return url
+        }
+    }
+
+    public static func applyingImportMode(
+        _ mode: LocalImportMode, to inputs: [CaptureInput], protectedRoots: [URL]
+    ) -> [CaptureInput] {
+        guard mode == .link else { return inputs }
+        let eligible = Set(linkableSources(in: inputs, protectedRoots: protectedRoots).map(comparisonPath))
+        guard !eligible.isEmpty else { return inputs }
+        return inputs.map { input in
+            switch input {
+            case .fileURL(let url) where url.isFileURL && eligible.contains(comparisonPath(url)):
+                return .linkedFileURL(url)
+            default:
+                return input
+            }
+        }
+    }
+
     public static func movableSources(
         in inputs: [CaptureInput], protectedRoots: [URL], fileManager: FileManager = .default
     ) -> [URL] {

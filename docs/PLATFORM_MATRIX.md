@@ -47,8 +47,9 @@
 | **可读原文件、旧布局迁移与缓存保护** | 已实现（dev） | 已实现（dev，共享 Core） | 📋 | 📋 | — |
 | **原件内容替换与同步冲突入历史版本** | 已实现（dev） | 已实现（dev，共享 Core） | 📋 | 📋 | — |
 | **原位外部编辑检测与自动刷新** | 已实现（dev） | —（系统打开交接） | 📋 | —（私有原件只读交接） | — |
-| **系统打开原件、标题联动改名与本地导入复制/移动** | 已实现（dev） | 已实现（dev，系统打开方式与「文件」导入） | 📋 | 📋 | — |
-| **批量原文件导出（无上限拖出 / 剪贴板拷贝与批量分享 / 云端原件单次交付 / 下载活动面板）** | 已实现（dev，`56316de`） | 已实现 Core（共享 `CharkleCore` 租约与单飞进度） | 📋 | 📋 | — |
+| **系统打开原件、标题联动改名与本地导入复制/移动** | 已实现（dev） | 已实现（dev，系统打开方式与「文件」导入） | 已实现（dev，`3e26817`） | 已实现（dev，`c1add8e`） | — |
+| **连接（索引）式本地素材导入与仅云同步携带原件** | 已实现（dev，`bd03982`） | —（移动端沙盒不适用） | 📋（见 `12-03-windows-linked-original-import-cloud-sync`） | —（移动端沙盒不适用） | — |
+| **批量原文件导出（无上限拖出 / 剪贴板拷贝与批量分享 / 云端原件单次交付 / 下载活动面板）** | 已实现（dev，`56316de` / `82d85c2`） | 已实现 Core（共享 `CharkleCore` 租约与单飞进度） | 已实现（dev，`3e26817`） | 已实现（dev，`c1add8e`） | — |
 | **平台原生零摩擦采集** | ✅（3 档刘海浮窗 + 全局截图/剪贴板） | ✅（Share Extension + 相册/相机） | ✅（顶边抽屉 + OLE 拖出 + 全局截图） | 🚧（ShareActivity + 磁贴 + 微件） | ✅（浏览器扩展 / 拖拽） |
 | **同机免密浏览器扩展桥接（7 平台社媒批量采集，含抖音 `v1.4.0`）** | ✅（Safari + Chromium） | — | ✅（Chromium / Edge） | — | ✅（REST Token 连接） |
 | **Pure MCP v2（10 工具双通道 `stdio` + Streamable HTTP + `rollback_run`）** | ✅（`charkle-cli`） | — | ✅（`charkle-cli.exe`） | — | 🚧（见 Pure MCP v2 任务单） |
@@ -74,10 +75,12 @@
 
 以下任务单位于仓库 `.trellis/tasks/`，新成员可直接按需认领或查看历史交接背景：
 
-### 当前待推进 / 进行中重点任务（共 16 项）
+### 当前待推进 / 进行中重点任务（共 18 项）
 | 任务目录 | 目标平台 | 状态 | 核心内容 |
 | :--- | :--- | :--- | :--- |
-| [`12-01-windows-batch-export-drag-copy-originals`](../.trellis/tasks/12-01-windows-batch-export-drag-copy-originals/prd.md) | Windows | **规划待认领** | 无上限原件拖出与 `Ctrl+C` 并发准备、OLE 虚拟文件 + 悬停零阻塞延迟 `CF_HDROP` 云端单次交付、缓存租约与 Fluent 2 下载活动面板 |
+| [`12-03-windows-batch-export-delivery-and-hash-fixes`](../.trellis/tasks/12-03-windows-batch-export-delivery-and-hash-fixes/prd.md) | Windows / Rust Core | **规划待认领** | 同步 macOS `82d85c2` 审查修复：主后端按需下载强校验 `content_hash`、STA 重入 `GetData(CF_HDROP)` 深度计数不漏交付、下载/交付双阶段面板分离（区分写入失败与交付超时）及单次拖放幂等汇总提示 |
+| [`12-03-windows-linked-original-import-cloud-sync`](../.trellis/tasks/12-03-windows-linked-original-import-cloud-sync/prd.md) | Windows | **规划待认领** | 连接（索引）式本地素材导入：不移动、不复制源文件，NTFS File ID 移位自愈，`LocalOnly` 零外拷、仅云同步时从源目录携带上传原件（见 [`LINKED_ORIGINAL_IMPORT_SYNC_SPEC.md`](LINKED_ORIGINAL_IMPORT_SYNC_SPEC.md)） |
+| [`12-01-windows-batch-export-drag-copy-originals`](../.trellis/tasks/12-01-windows-batch-export-drag-copy-originals/prd.md) | Windows | **已随 `3e26817` 落地（待负责人验收归档）** | 无上限原件拖出与 `Ctrl+C` 并发准备、OLE 虚拟文件 + 悬停零阻塞延迟 `CF_HDROP` 云端单次交付、缓存租约与 Fluent 2 下载活动面板 |
 | [`12-01-android-batch-export-share-and-download-activity`](../.trellis/tasks/12-01-android-batch-export-share-and-download-activity/prd.md) | Android | **规划待认领** | 移除分享/外开缩略图回退、画廊多选无上限批量原件分享（`ClipData` 读授权 + 5 分钟缓存租约）与 M3 下载活动浮层 |
 | [`12-01-windows-readable-originals-edit-sync-import-mode`](../.trellis/tasks/12-01-windows-readable-originals-edit-sync-import-mode/prd.md) | Windows | **规划待认领** | 可读原件、外改监听、冲突版本、系统打开、联动改名与回收导入 |
 | [`12-01-android-readable-originals-edit-sync-import-mode`](../.trellis/tasks/12-01-android-readable-originals-edit-sync-import-mode/prd.md) | Android | **规划待认领** | 复用 Rust Core，提供详情打开、联动改名及按权限和来源能力回收导入 |
@@ -111,4 +114,4 @@
 ### 已归档历史任务单（`.trellis/tasks/archive/2026-12/`）
 - `12-01-macos-reverse-parity-and-polish` & `12-01-macos-video-metadata-parity`（macOS，已随 PR #22 合入 `v1.6.0`）
 - `12-01-ios-v160-parity-and-release` 及 5 个子任务（视频播放可靠性、视频工作台、素材库回执与自定义排序、检查器与预览、闭集打标；iOS，已随 PR #23 合入 `v1.6.0`）
-- `12-01-macos-library-readable-originals-and-import-mode` & `12-01-macos-batch-export-drag-copy-originals`（macOS + `CharkleCore`，已合入 `dev`）
+- `12-01-macos-library-readable-originals-and-import-mode`、`12-01-macos-batch-export-drag-copy-originals` & `12-03-macos-linked-original-import-cloud-sync`（macOS + `CharkleCore`，已合入 `dev`）

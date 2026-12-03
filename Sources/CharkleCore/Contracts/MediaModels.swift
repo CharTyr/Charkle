@@ -2,6 +2,7 @@ import Foundation
 
 public enum CaptureInput: Hashable, Sendable {
     case fileURL(URL)
+    case linkedFileURL(URL)
     case imageData(Data, suggestedName: String, sourceURL: String?)
     case webURL(URL, title: String?, notes: String?)
     case textSnippet(title: String, text: String, sourceURL: String?)

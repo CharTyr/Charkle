@@ -2453,7 +2453,7 @@ extension SidebarView {
                     externalInputs, surface: .mainWindow, override: override, coordinator: coordinator, library: library
                 ) else { return }
                 let beforeIDs = Set(library.folders.map(\.id))
-                let imported = await library.ingest(externalInputs, targetFolderID: nil)
+                let imported = await library.ingest(plan.inputs, targetFolderID: nil)
                 let newRootFolders = library.folders.filter { !beforeIDs.contains($0.id) && $0.parentID == nil }
                 if !newRootFolders.isEmpty {
                     await sortRootFoldersAlphabetically()
@@ -2546,7 +2546,7 @@ extension SidebarView {
                     externalInputs, surface: .mainWindow, override: override, coordinator: coordinator, library: library
                 ) else { return }
                 let beforeIDs = Set(library.folders.map(\.id))
-                let imported = await library.ingest(externalInputs, targetFolderID: parentID)
+                let imported = await library.ingest(plan.inputs, targetFolderID: parentID)
                 let newFolders = library.folders
                     .filter { !beforeIDs.contains($0.id) && $0.parentID == parentID }
                     .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }

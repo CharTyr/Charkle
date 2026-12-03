@@ -661,7 +661,7 @@ public final class CharkleRuntime {
             guard let plan = await LocalFileImportCoordinator.prepare(
                 inputs, surface: .background, override: override, coordinator: coordinator, library: library
             ) else { return }
-            let created = await library.ingest(inputs, targetFolderID: folderID, targetBoardID: boardID)
+            let created = await library.ingest(plan.inputs, targetFolderID: folderID, targetBoardID: boardID)
             if let boardID, !created.isEmpty {
                 if !coordinator.isMinimalCaptureMode {
                     await moodboards.reloadActiveBoardIfNeeded(id: boardID)
@@ -1078,10 +1078,19 @@ private nonisolated struct PasteAndMoveKey: FocusedValueKey {
     typealias Value = @MainActor () -> Void
 }
 
+private nonisolated struct PasteAndLinkKey: FocusedValueKey {
+    typealias Value = @MainActor () -> Void
+}
+
 extension FocusedValues {
     var pasteAndMove: (@MainActor () -> Void)? {
         get { self[PasteAndMoveKey.self] }
         set { self[PasteAndMoveKey.self] = newValue }
+    }
+
+    var pasteAndLink: (@MainActor () -> Void)? {
+        get { self[PasteAndLinkKey.self] }
+        set { self[PasteAndLinkKey.self] = newValue }
     }
 }
 
@@ -1089,6 +1098,7 @@ extension FocusedValues {
 struct CharkleApp: App {
     @NSApplicationDelegateAdaptor(CharkleAppDelegate.self) private var appDelegate
     @FocusedValue(\.pasteAndMove) private var pasteAndMove
+    @FocusedValue(\.pasteAndLink) private var pasteAndLink
     private let runtime = CharkleRuntime.shared
 
     var body: some Scene {
@@ -1203,6 +1213,12 @@ struct CharkleApp: App {
                 // ignores the request while text is being edited, and the main window's key monitor
                 // consumes ⌘⌥V before this menu shortcut can fire twice.
                 .disabled(pasteAndMove == nil)
+
+                Button("粘贴并连接") {
+                    pasteAndLink?()
+                }
+                .keyboardShortcut("v", modifiers: [.command, .option, .control])
+                .disabled(pasteAndLink == nil)
 
                 Button("移至废纸篓") {
                     if Self.isEditingTextInKeyWindow() {

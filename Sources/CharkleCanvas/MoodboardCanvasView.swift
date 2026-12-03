@@ -46,7 +46,7 @@ public struct MoodboardCanvasCallbacks {
     public var onOpenWithDefaultApp: ([UUID]) -> Void
     public var onCopyAssets: ([UUID]) -> Void
     public var onCutAssets: ([UUID]) -> Void
-    public var onPasteIntoBoard: (BoardPoint?, Bool) -> Void
+    public var onPasteIntoBoard: (BoardPoint?, LocalImportMode?) -> Void
     public var onDropExternalInputs: ([CaptureInput], BoardPoint?, NSEvent.ModifierFlags) -> Void
     public var onDropLibraryAssetIDs: ([UUID], BoardPoint?) -> Void
     public var onCopyColorHex: (String) -> Void
@@ -75,7 +75,7 @@ public struct MoodboardCanvasCallbacks {
         onOpenWithDefaultApp: @escaping ([UUID]) -> Void = { _ in },
         onCopyAssets: @escaping ([UUID]) -> Void = { _ in },
         onCutAssets: @escaping ([UUID]) -> Void = { _ in },
-        onPasteIntoBoard: @escaping (BoardPoint?, Bool) -> Void = { _, _ in },
+        onPasteIntoBoard: @escaping (BoardPoint?, LocalImportMode?) -> Void = { _, _ in },
         onDropExternalInputs: @escaping ([CaptureInput], BoardPoint?, NSEvent.ModifierFlags) -> Void = { _, _, _ in },
         onDropLibraryAssetIDs: @escaping ([UUID], BoardPoint?) -> Void = { _, _ in },
         onCopyColorHex: @escaping (String) -> Void = { _ in },
@@ -134,7 +134,7 @@ public struct MoodboardCanvasView: View {
     public let canUndo: Bool
     public let canRedo: Bool
     public let isOverlayPresented: Bool
-    public let pasteAndMoveRequest: (id: UUID, pasteboardChangeCount: Int)?
+    public let pasteAndMoveRequest: (id: UUID, pasteboardChangeCount: Int, mode: LocalImportMode)?
     public let heroNamespace: Namespace.ID
     public let callbacks: MoodboardCanvasCallbacks
 
@@ -194,7 +194,7 @@ public struct MoodboardCanvasView: View {
         canUndo: Bool,
         canRedo: Bool,
         isOverlayPresented: Bool = false,
-        pasteAndMoveRequest: (id: UUID, pasteboardChangeCount: Int)? = nil,
+        pasteAndMoveRequest: (id: UUID, pasteboardChangeCount: Int, mode: LocalImportMode)? = nil,
         heroNamespace: Namespace.ID,
         callbacks: MoodboardCanvasCallbacks
     ) {
@@ -334,7 +334,7 @@ public struct MoodboardCanvasView: View {
             .onChange(of: pasteAndMoveRequest?.id) {
                 guard let pasteAndMoveRequest, pasteAndMoveRequest.pasteboardChangeCount == NSPasteboard.general.changeCount,
                       !isAnyLocalModalPresented, !isEditingTextInWindow else { return }
-                callbacks.onPasteIntoBoard(defaultPasteLocation(), true)
+                callbacks.onPasteIntoBoard(defaultPasteLocation(), pasteAndMoveRequest.mode)
             }
             .focusable()
             .focusEffectDisabled()
@@ -372,7 +372,7 @@ public struct MoodboardCanvasView: View {
                         cutBoardNodes(selectedNodeIDs)
                         return .handled
                     case "v":
-                        callbacks.onPasteIntoBoard(defaultPasteLocation(), false)
+                        callbacks.onPasteIntoBoard(defaultPasteLocation(), nil)
                         return .handled
                     default:
                         return .ignored
@@ -490,7 +490,7 @@ public struct MoodboardCanvasView: View {
                 .gesture(canvasBackgroundGesture)
                 .contextMenu {
                     Button {
-                        callbacks.onPasteIntoBoard(BoardPoint(camera.center), false)
+                        callbacks.onPasteIntoBoard(BoardPoint(camera.center), nil)
                     } label: {
                         Label("粘贴", systemImage: "doc.on.clipboard")
                     }
@@ -729,7 +729,7 @@ public struct MoodboardCanvasView: View {
                 cutBoardNodes(selectedNodeIDs)
                 return true
             case "v":
-                callbacks.onPasteIntoBoard(defaultPasteLocation(), false)
+                callbacks.onPasteIntoBoard(defaultPasteLocation(), nil)
                 return true
             default:
                 return false
@@ -1837,7 +1837,7 @@ public struct MoodboardCanvasView: View {
                     cutBoardNodes(effectiveNodeIDs(including: node.id))
                 },
                 onPaste: {
-                    callbacks.onPasteIntoBoard(defaultPasteLocation(), false)
+                    callbacks.onPasteIntoBoard(defaultPasteLocation(), nil)
                 },
                 onRotateBy: { delta in rotateNodes([node.id], by: delta) },
                 onResetRotation: { resetRotation(for: [node.id]) },

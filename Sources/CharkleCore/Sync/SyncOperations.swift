@@ -44,7 +44,9 @@ nonisolated struct AssetChanges: Codable, Sendable {
         tagsRemoved = old.keys.sorted().filter { new[$0] == nil }
     }
 
-    static let excluded: Set<String> = ["id", "tags", "isLocalOriginalCached", "updatedAt", "updatedHLC"]
+    static let excluded: Set<String> = [
+        "id", "tags", "isLocalOriginalCached", "linkedOriginalPath", "updatedAt", "updatedHLC"
+    ]
     var isEmpty: Bool { fields.isEmpty && tagsAdded.isEmpty && tagsRemoved.isEmpty }
     var touchesLocation: Bool { fields.keys.contains("folderID") || fields.keys.contains("fileName") }
     var touchesContent: Bool { fields["contentHash"] != nil }
@@ -197,9 +199,11 @@ extension LibraryDatabase {
         var saved = try self.asset(id: value.id) ?? value
         let needsLocalMetadataWrite = (delta.isEmpty && existing == nil)
             || saved.isLocalOriginalCached != value.isLocalOriginalCached
+            || saved.linkedOriginalPath != value.linkedOriginalPath
             || saved.driveFileID != value.driveFileID
         if needsLocalMetadataWrite {
             saved.isLocalOriginalCached = value.isLocalOriginalCached
+            saved.linkedOriginalPath = value.linkedOriginalPath
             saved.driveFileID = value.driveFileID
             try put(saved)
         }
