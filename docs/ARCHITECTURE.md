@@ -92,7 +92,7 @@ Charkle/
 │   ├── CharkleCanvas/                   # macOS 高帧率渲染（AppKit 虚拟化瀑布流、Metal 3D 环形画廊、双模情绪板、文档视觉对比、Figma 导出）
 │   ├── CharkleApp/                      # macOS 壳层（Runtime 恢复态隔离与离开守卫、SwiftUI 视图、@Observable Stores、Notch Shelf、Quick Look 影院/文档/视频工作室、设置页）
 │   └── CharkleCLI/                      # macOS 极薄独立 MCP stdio 助手（charkle-cli）
-├── Tests/CharkleTests/                  # Swift Testing 测试套件（70 个测试文件、535 项测试覆盖核心/同步/画布/文档/视频/数据安全/性能/回归）
+├── Tests/CharkleTests/                  # Swift Testing 测试套件（71 个测试文件、548 项测试覆盖核心/同步/画布/文档/视频/数据安全/性能/回归）
 ├── ios/
 │   ├── CharkleMobile.xcodeproj/         # iOS / iPadOS Xcode 工程（直接依赖根目录 SwiftPM CharkleCore）
 │   ├── CharkleMobile/                   # 自适应主壳、Liquid Glass 变形底栏、画廊/收件箱/预览/情绪板/Pinterest/多后端同步

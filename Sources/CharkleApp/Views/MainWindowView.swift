@@ -15,9 +15,11 @@ public struct MainWindowView: View {
     public let library: LibraryStore
     public let moodboards: MoodboardStore
     public let syncAndAI: SyncAndAIStore
+    public let quickstartHints: QuickstartHintStore
     public let onToggleNotch: () -> Void
     public let onCaptureArea: () -> Void
     public let onCollectClipboard: () -> Void
+    public let onChooseFiles: () -> Void
     public let onSyncHotkeysEnabled: (Bool) -> Void
     public let onSyncDefaultNotchTarget: (NotchTargetMode) -> Void
     public let onEnterMinimalCaptureMode: () -> Void
@@ -55,6 +57,10 @@ public struct MainWindowView: View {
     @State private var isDraggingInspectorDivider: Bool = false
     @State private var isInboxTrashHovered: Bool = false
     @State private var moodboardPasteAndMoveRequest: (id: UUID, pasteboardChangeCount: Int, mode: LocalImportMode)?
+    @State private var hasShownQuickstartEmptyCardOnce: Bool = false
+    @State private var quickstartCardEntranceDelayMs: Int = 0
+    @State private var quickstartCardShouldStagger: Bool = true
+    @State private var isQuickstartCardOnScreen: Bool = false
     @FocusState private var isSubfolderFieldFocused: Bool
 
     private var activeAccent: Color {
@@ -111,14 +117,71 @@ public struct MainWindowView: View {
         return 16
     }
 
+    private var isQuickstartHintOverlayPaused: Bool {
+        isMainWorkspaceOverlayPresented
+            || coordinator.isViewingMoodboard
+            || coordinator.selectedDestination == .moodboardsHome
+            || coordinator.selectedDestination == .pinterest
+    }
+
+    private var quickstartHintBottomClearance: CGFloat {
+        if !library.originalDownloads.batches.isEmpty {
+            return downloadActivityBottomClearance + 56
+        }
+        if isBottomSelectionToolbarVisible {
+            return downloadActivityBottomClearance
+        }
+        return 20
+    }
+
+    /// Resolves the live menu shortcut for "快速跳转…" (including user macOS App Shortcuts overrides),
+    /// falling back to `⌘J`.
+    static func resolvedJumpAnywhereShortcut() -> String {
+        if let mainMenu = NSApp?.mainMenu {
+            for topItem in mainMenu.items {
+                if let sub = topItem.submenu,
+                   let match = sub.items.first(where: { $0.title == "快速跳转…" || $0.title == "快速跳转" }) {
+                    let key = match.keyEquivalent.uppercased()
+                    if !key.isEmpty {
+                        let mods = match.keyEquivalentModifierMask
+                        var parts = ""
+                        if mods.contains(.control) { parts += "⌃" }
+                        if mods.contains(.option) { parts += "⌥" }
+                        if mods.contains(.shift) { parts += "⇧" }
+                        if mods.contains(.command) { parts += "⌘" }
+                        return parts + key
+                    }
+                }
+            }
+        }
+        return "⌘J"
+    }
+
+    /// Identifies asset context menus across all gallery views (Masonry, Ring, Filmstrip, Compact)
+    /// without matching main-menu bar, toolbar menus, or empty-canvas paste menus.
+    static func isAssetContextMenu(_ menu: NSMenu) -> Bool {
+        guard menu !== NSApp?.mainMenu, menu.supermenu == nil else { return false }
+        let titles = Set(menu.items.map(\.title))
+        let hasPreviewAction = titles.contains("快速预览") || titles.contains("在浏览器中打开")
+        let hasOrganizeAction = titles.contains("移动到")
+            || titles.contains("加入情绪板")
+            || titles.contains("加入情绪板…")
+            || titles.contains("移至废纸篓")
+            || titles.contains("放回原处")
+            || titles.contains("彻底删除")
+        return hasPreviewAction && hasOrganizeAction
+    }
+
     public init(
         coordinator: AppCoordinatorStore,
         library: LibraryStore,
         moodboards: MoodboardStore,
         syncAndAI: SyncAndAIStore,
+        quickstartHints: QuickstartHintStore = QuickstartHintStore(),
         onToggleNotch: @escaping () -> Void,
         onCaptureArea: @escaping () -> Void,
         onCollectClipboard: @escaping () -> Void,
+        onChooseFiles: @escaping () -> Void = {},
         onSyncHotkeysEnabled: @escaping (Bool) -> Void = { _ in },
         onSyncDefaultNotchTarget: @escaping (NotchTargetMode) -> Void = { _ in },
         onEnterMinimalCaptureMode: @escaping () -> Void = {},
@@ -130,9 +193,11 @@ public struct MainWindowView: View {
         self.library = library
         self.moodboards = moodboards
         self.syncAndAI = syncAndAI
+        self.quickstartHints = quickstartHints
         self.onToggleNotch = onToggleNotch
         self.onCaptureArea = onCaptureArea
         self.onCollectClipboard = onCollectClipboard
+        self.onChooseFiles = onChooseFiles
         self.onSyncHotkeysEnabled = onSyncHotkeysEnabled
         self.onSyncDefaultNotchTarget = onSyncDefaultNotchTarget
         self.onEnterMinimalCaptureMode = onEnterMinimalCaptureMode
@@ -413,6 +478,23 @@ public struct MainWindowView: View {
                 .transition(.opacity)
             }
 
+            // Contextual One-Time Quickstart Hint Capsule (bottom-center, non-focus-stealing, clears multi-select pill)
+            let showHintInspectorChrome = coordinator.isInspectorVisible
+                && coordinator.selectedDestination != .pinterest
+                && !isMainWorkspaceOverlayPresented
+            let showHintSidebarChrome = isSidebarVisible && !isMainWorkspaceOverlayPresented
+            QuickstartHintCapsuleOverlay(
+                activeHint: isQuickstartHintOverlayPaused ? nil : quickstartHints.activeHint,
+                jumpAnywhereShortcut: Self.resolvedJumpAnywhereShortcut(),
+                bottomClearance: quickstartHintBottomClearance,
+                leadingChromeInset: showHintSidebarChrome ? effectiveSidebarTargetWidth + 1 : 0,
+                trailingChromeInset: showHintInspectorChrome ? effectiveInspectorWidth + 1 : 0,
+                onDismiss: { hint in
+                    quickstartHints.dismiss(hint, reason: .acknowledged)
+                }
+            )
+            .zIndex(240)
+
             // Jump Anywhere Command Palette (⌘J)
             if coordinator.isJumpAnywherePresented {
                 JumpAnywhereView(
@@ -457,26 +539,35 @@ public struct MainWindowView: View {
                 .transition(.opacity)
             }
 
-            // First-Launch & Re-Runnable Onboarding Studio
+            // First-Launch & Re-Runnable Onboarding Studio (2 screens: Storage & Notch Shelf)
             if coordinator.isOnboardingPresented {
+                // Keep full-bleed backdrop pinned edge-to-edge (opacity-only fade) so the centered
+                // modal card can scale to 0.98 on exit without pulling the backdrop away from window edges.
+                CharkleModalBackdrop()
+                    .ignoresSafeArea(.all)
+                    .zIndex(279)
+                    .transition(.opacity)
+
                 OnboardingView(
                     coordinator: coordinator,
                     syncAndAI: syncAndAI,
                     onToggleNotchPreview: onToggleNotch,
-                    onSyncHotkeysEnabled: onSyncHotkeysEnabled,
-                    onSyncDefaultNotchTarget: onSyncDefaultNotchTarget,
-                    onOpenSettings: { tab in
-                        coordinator.openSettings(tab: tab)
-                    },
                     onFinish: {
-                        withAnimation(CharkleMotion.accessible(CharkleMotion.exitMd, reduced: reduceMotion)) {
+                        withAnimation(CharkleMotion.accessible(CharkleMotion.enterLg, reduced: reduceMotion)) {
                             coordinator.completeOnboarding()
                         }
                     }
                 )
                 .id(coordinator.onboardingRunID)
                 .zIndex(280)
-                .transition(.opacity)
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .asymmetric(
+                            insertion: .opacity,
+                            removal: .opacity.combined(with: .scale(scale: 0.98))
+                        )
+                )
             }
 
             // Interactive Floating Liquid Glass Toasts (Top-Trailing, hover-pause + Undo countdown)
@@ -557,12 +648,7 @@ public struct MainWindowView: View {
             .allowsHitTesting(false)
         }
         .animation(
-            CharkleMotion.enterExit(
-                coordinator.isOnboardingPresented,
-                enter: CharkleMotion.enterLg,
-                exit: CharkleMotion.exitMd,
-                reduced: reduceMotion
-            ),
+            CharkleMotion.accessible(CharkleMotion.enterLg, reduced: reduceMotion),
             value: coordinator.isOnboardingPresented
         )
         .animation(
@@ -656,7 +742,12 @@ public struct MainWindowView: View {
             if coordinator.activeMoodboardID == nil {
                 coordinator.activeMoodboardID = moodboards.boards.first?.id
             }
+            quickstartHints.resolveEligibilityIfNeeded(
+                hasCompletedOnboarding: coordinator.hasCompletedOnboarding,
+                libraryAssetCount: library.libraryAssetCount
+            )
             coordinator.presentOnboardingIfFirstLaunch()
+            quickstartHints.setOverlayPaused(isQuickstartHintOverlayPaused)
         }
         .onChange(of: searchDraft) { _, newValue in
             guard newValue != library.filter.searchQuery else { return }
@@ -691,12 +782,50 @@ public struct MainWindowView: View {
                 coordinator.dismissCollapsedFolderPeekImmediately()
             }
         }
+        .onChange(of: isQuickstartHintOverlayPaused) { _, paused in
+            quickstartHints.setOverlayPaused(paused)
+        }
+        .onChange(of: coordinator.isOnboardingPresented) { wasPresented, isPresented in
+            if wasPresented && !isPresented {
+                quickstartCardEntranceDelayMs = 120
+                quickstartCardShouldStagger = true
+            }
+        }
+        .onChange(of: library.selectedAssetIDs.count) { _, selectedCount in
+            quickstartHints.handleSelectionChanged(selectedCount: selectedCount)
+        }
+        .onChange(of: library.libraryAssetCount) { _, newCount in
+            quickstartHints.handleLibraryAssetCountChanged(newCount)
+        }
+        .onChange(of: coordinator.quickLookAssetID) { _, assetID in
+            if assetID != nil {
+                quickstartHints.recordActionCompleted(.previewWithSpace)
+            }
+        }
+        .onChange(of: coordinator.isJumpAnywherePresented) { _, presented in
+            if presented {
+                quickstartHints.recordActionCompleted(.jumpAnywhere)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { notification in
+            guard !isQuickstartHintOverlayPaused,
+                  library.libraryAssetCount > 0,
+                  let menu = notification.object as? NSMenu,
+                  Self.isAssetContextMenu(menu) else {
+                return
+            }
+            quickstartHints.recordActionCompleted(.organizeWithContextMenu)
+        }
         .onChange(of: isSidebarVisible) { _, visible in
             if !visible {
                 coordinator.dismissCollapsedFolderPeekImmediately()
             }
         }
-        .onChange(of: coordinator.selectedDestination) { _, newDest in
+        .onChange(of: coordinator.selectedDestination) { oldDest, newDest in
+            if newDest == .allItems && oldDest != .allItems && hasShownQuickstartEmptyCardOnce {
+                quickstartCardEntranceDelayMs = 0
+                quickstartCardShouldStagger = false
+            }
             if case .moodboard(let id) = newDest {
                 coordinator.activeMoodboardID = id
                 Task { await moodboards.openBoard(id: id) }
@@ -756,13 +885,29 @@ public struct MainWindowView: View {
             return base
         }()
 
+        let isShowingEmptyState = library.assets.isEmpty && !library.isLoading
+
         return ZStack(alignment: .top) {
-            if isInbox && library.assets.isEmpty && !library.isLoading && !library.filter.hasActiveVisualFilters && library.filter.searchQuery.isEmpty {
-                inboxZeroCelebrationView
-            } else if library.assets.isEmpty && !library.isLoading {
-                emptyLibraryView
-            } else if coordinator.galleryLayoutMode == .ringGallery {
-                GalleryRingView(
+            ZStack {
+                if isInbox && isShowingEmptyState && !library.filter.hasActiveVisualFilters && library.filter.searchQuery.isEmpty {
+                    inboxZeroCelebrationView
+                        .transition(.opacity)
+                } else if isShowingEmptyState {
+                    emptyLibraryView(topInset: topInset)
+                        .transition(
+                            !isQuickstartCardOnScreen
+                                ? .identity
+                                : reduceMotion
+                                    ? .opacity
+                                    : .asymmetric(
+                                        insertion: .opacity,
+                                        removal: .opacity.combined(with: .scale(scale: 0.97))
+                                    )
+                        )
+                } else {
+                    Group {
+                        if coordinator.galleryLayoutMode == .ringGallery {
+                            GalleryRingView(
                     assets: library.assets,
                     folders: library.folders,
                     boards: moodboards.boards,
@@ -1282,6 +1427,24 @@ public struct MainWindowView: View {
                     ).exportingOriginals(with: library.masonryDragExport)
                 )
             }
+                    }
+                    // Only the quickstart card -> first asset hand-off crossfades. Sidebar navigation
+                    // between empty and non-empty destinations is high-frequency and stays instant.
+                    .transition(
+                        isQuickstartCardOnScreen
+                            ? .opacity.animation(
+                                CharkleMotion.accessible(CharkleMotion.enterMd.delay(0.08), reduced: reduceMotion)
+                            )
+                            : .identity
+                    )
+                }
+            }
+            .animation(
+                isQuickstartCardOnScreen
+                    ? CharkleMotion.accessible(CharkleMotion.exitMd, reduced: reduceMotion)
+                    : nil,
+                value: isShowingEmptyState
+            )
 
             // Floating Liquid Glass Top Control Stack (Section Context + Max 3 Cohesive Islands + On-Demand Subbar)
             VStack(spacing: 8) {
@@ -2912,43 +3075,76 @@ public struct MainWindowView: View {
         )
     }
 
-    private var emptyLibraryView: some View {
+    @ViewBuilder
+    private func emptyLibraryView(topInset: CGFloat) -> some View {
+        let isAllItems = coordinator.selectedDestination == .allItems
         let isTrash = coordinator.selectedDestination == .trash
         let isFolder: Bool = {
             if case .folder = coordinator.selectedDestination { return true }
             return false
         }()
-        let isFiltered = library.filter.hasActiveVisualFilters || !library.filter.searchQuery.isEmpty
-        return VStack(spacing: 14) {
-            if isTrash && !isFiltered {
-                CharkleEmptyStateVignette(.emptyTrash)
-                Text("废纸篓为空")
-                    .font(CharkleTheme.text(.headline, weight: .semibold))
-            } else if isFiltered {
-                CharkleEmptyStateVignette(.noFilterResults)
-                Text("暂无匹配结果")
-                    .font(CharkleTheme.text(.headline, weight: .semibold))
-                Button("清除筛选") {
-                    searchDebounceTask?.cancel()
-                    library.filter.searchQuery = ""
-                    searchDraft = ""
-                    library.filter.clearVisualFilters()
-                    if case .tag = coordinator.selectedDestination {
-                        coordinator.selectedDestination = .allItems
+        let isFiltered = library.filter.hasActiveVisualFilters
+            || !library.filter.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        if isAllItems && !isFiltered && library.libraryAssetCount == 0 {
+            QuickstartEmptyLibraryView(
+                library: library,
+                viewportWidth: galleryViewportWidth,
+                topContentInset: topInset,
+                shouldAnimateEntrance: quickstartCardShouldStagger,
+                entranceDelayMs: quickstartCardEntranceDelayMs,
+                jumpAnywhereShortcut: Self.resolvedJumpAnywhereShortcut(),
+                onChooseFiles: onChooseFiles,
+                onCollectClipboard: onCollectClipboard,
+                onPreviewNotch: onToggleNotch,
+                onOpenExtensionsSettings: {
+                    withAnimation(CharkleMotion.accessible(CharkleMotion.enterMd, reduced: reduceMotion)) {
+                        coordinator.openSettings(tab: .extensions)
                     }
-                    Task { await library.refreshAssets(semanticEnhancementDelayMs: nil) }
+                },
+                onDropExternalInputs: { inputs, override in
+                    handleExternalDrop(inputs, targetFolderID: nil, override: override)
                 }
-                .buttonStyle(CharkleButtonStyle(.standard, size: .md))
-            } else {
-                CharkleEmptyStateVignette(isFolder ? .emptyFolder : .emptyLibrary)
-                Text(isFolder ? "文件夹为空" : "暂无素材")
-                    .font(CharkleTheme.text(.headline, weight: .semibold))
-                Button("采集剪贴板") { onCollectClipboard() }
-                    .buttonStyle(CharkleButtonStyle(.accent, size: .md))
+            )
+            .onAppear {
+                hasShownQuickstartEmptyCardOnce = true
+                isQuickstartCardOnScreen = true
             }
+            .onDisappear {
+                isQuickstartCardOnScreen = false
+            }
+        } else {
+            VStack(spacing: 14) {
+                if isTrash && !isFiltered {
+                    CharkleEmptyStateVignette(.emptyTrash)
+                    Text("废纸篓为空")
+                        .font(CharkleTheme.text(.headline, weight: .semibold))
+                } else if isFiltered {
+                    CharkleEmptyStateVignette(.noFilterResults)
+                    Text("暂无匹配结果")
+                        .font(CharkleTheme.text(.headline, weight: .semibold))
+                    Button("清除筛选") {
+                        searchDebounceTask?.cancel()
+                        library.filter.searchQuery = ""
+                        searchDraft = ""
+                        library.filter.clearVisualFilters()
+                        if case .tag = coordinator.selectedDestination {
+                            coordinator.selectedDestination = .allItems
+                        }
+                        Task { await library.refreshAssets(semanticEnhancementDelayMs: nil) }
+                    }
+                    .buttonStyle(CharkleButtonStyle(.standard, size: .md))
+                } else {
+                    CharkleEmptyStateVignette(isFolder ? .emptyFolder : .emptyLibrary)
+                    Text(isFolder ? "文件夹为空" : "暂无素材")
+                        .font(CharkleTheme.text(.headline, weight: .semibold))
+                    Button("采集剪贴板") { onCollectClipboard() }
+                        .buttonStyle(CharkleButtonStyle(.accent, size: .md))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(CharkleTheme.galleryGround(for: colorScheme))
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(CharkleTheme.galleryGround(for: colorScheme))
     }
 
     // MARK: - Multi-Select Floating Liquid Glass Batch Action Pill
@@ -3972,7 +4168,7 @@ public struct MainWindowView: View {
                 if event.isARepeat { return nil }
                 resignTextFocusIfNeeded()
                 coordinator.showToast("已跳过首次引导，可在「设置 → 通用」重新查看", icon: "forward.end.fill")
-                withAnimation(CharkleMotion.accessible(CharkleMotion.exitMd, reduced: reduceMotion)) {
+                withAnimation(CharkleMotion.accessible(CharkleMotion.enterLg, reduced: reduceMotion)) {
                     coordinator.completeOnboarding()
                 }
                 return nil
@@ -4615,88 +4811,14 @@ public struct MainWindowView: View {
     // MARK: - Bidirectional PureRef (.pur) Actions
 
     private func handleExternalDrop(_ inputs: [CaptureInput], targetFolderID: UUID?, override: LocalImportMode?) {
-        var pureRefURLs: [URL] = []
-        var regularInputs: [CaptureInput] = []
-        for input in inputs {
-            if case .fileURL(let url) = input, PureRefCodec.isPureRefFileURL(url) {
-                pureRefURLs.append(url)
-            } else {
-                regularInputs.append(input)
-            }
-        }
-
-        if !pureRefURLs.isEmpty {
-            coordinator.showToast(
-                pureRefURLs.count == 1
-                    ? "正在解析 PureRef「\(pureRefURLs[0].deletingPathExtension().lastPathComponent)」…"
-                    : "正在解析 \(pureRefURLs.count) 个 PureRef 场景…",
-                icon: "square.grid.2x2"
-            )
-            Task {
-                let results = await library.importPureRefScenes(
-                    urls: pureRefURLs,
-                    targetFolderID: targetFolderID,
-                    createMoodboard: true
-                )
-                await moodboards.refreshBoards()
-
-                let totalAssets = results.reduce(0) { $0 + $1.importedAssets.count }
-                guard !results.isEmpty, totalAssets > 0 || results.contains(where: { $0.importedNoteCount > 0 }) else {
-                    coordinator.showToast(
-                        library.lastError ?? "未能解析拖入的 .pur 场景文件",
-                        icon: "exclamationmark.triangle",
-                        tone: .warning
-                    )
-                    return
-                }
-                if results.count == 1, let first = results.first {
-                    let notePart = first.importedNoteCount > 0 ? "、\(first.importedNoteCount) 条便签" : ""
-                    let msg = "已导入 PureRef「\(first.sceneName)」：\(first.importedAssets.count) 张图\(notePart)"
-                    if let boardID = first.createdBoardID {
-                        coordinator.showToast(
-                            msg,
-                            icon: "square.grid.2x2.fill",
-                            tone: .success,
-                            actionTitle: "打开情绪板",
-                            onAction: {
-                                navigate(to: .moodboard(boardID))
-                            }
-                        )
-                    } else {
-                        coordinator.showToast(msg, icon: "square.grid.2x2.fill", tone: .success)
-                    }
-                } else {
-                    coordinator.showToast(
-                        "已导入 \(results.count) 个 PureRef 场景（共 \(totalAssets) 张素材）",
-                        icon: "square.grid.2x2.fill",
-                        tone: .success
-                    )
-                }
-            }
-        }
-
-        guard !regularInputs.isEmpty else { return }
-        Task {
-            guard let plan = await LocalFileImportCoordinator.prepare(
-                regularInputs, surface: .mainWindow, override: override, coordinator: coordinator, library: library
-            ) else { return }
-            if regularInputs.contains(where: { if case .webURL = $0 { true } else { false } }) {
-                coordinator.showToast("正在解析网页缩略图…", icon: "safari")
-            }
-            let created = await library.ingestAndDetectStackPrompt(
-                plan.inputs,
-                targetFolderID: targetFolderID,
-                targetBoardID: nil,
-                source: .mainWorkspace,
-                coordinator: coordinator
-            )
-            if created.isEmpty {
-                coordinator.showToast(library.lastError ?? "导入失败或素材已存在", icon: "exclamationmark.triangle", tone: .warning)
-            } else if plan.mode == .copy, coordinator.pendingVersionStackPrompt == nil {
-                coordinator.showToast("已导入 \(created.count) 项素材", icon: "arrow.down.circle.fill", tone: .success)
-            }
-            await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator)
-        }
+        LocalFileImportCoordinator.importExternalInputs(
+            inputs,
+            targetFolderID: targetFolderID,
+            override: override,
+            coordinator: coordinator,
+            library: library,
+            moodboards: moodboards
+        )
     }
 
     private func mergeSelectedAssetsIntoStack(_ ids: [UUID], anchorID: UUID?) {

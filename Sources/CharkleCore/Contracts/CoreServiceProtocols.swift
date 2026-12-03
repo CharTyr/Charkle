@@ -226,9 +226,6 @@ public protocol CharkleEngineProtocol: Sendable {
         editorName: String?,
         changeNote: String?
     ) async throws -> AssetRecord
-
-    // MARK: - First-Launch Curated Demo
-    func seedSampleLibraryIfEmpty() async throws -> Bool
 }
 
 public extension CharkleEngineProtocol {

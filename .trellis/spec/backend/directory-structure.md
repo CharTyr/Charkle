@@ -30,8 +30,9 @@ Sources/
 │   │   ├── SocialPostResolver.swift  # X/Twitter, Threads, Bluesky unified post & attachment resolver
 │   │   ├── XPostResolver.swift       # X/Twitter URL parser, syndication/fxtwitter fetch & media downloader
 │   │   ├── WebBookmark.swift         # .webloc & OpenGraph metadata fetcher
-│   │   ├── SVGPreview.swift          # Headless SVG rasterizer
-│   │   └── SampleLibrarySeeder.swift # One-time initial sample artwork seeder
+│   │   └── SVGPreview.swift          # Headless SVG rasterizer
+│   ├── Onboarding/                   # Cross-platform Apple quickstart hint contracts
+│   │   └── QuickstartHints.swift     # QuickstartHintID & QuickstartHintLedger (one-time eligibility & seen state)
 │   ├── Intelligence/                 # Local Vision + Cloud AI + Visual Grounding + MCP service
 │   │   ├── IntelligenceEngine.swift  # VisionConcurrencyGate(limit: 3), Vision + CloudAI + TypeSafe facade
 │   │   ├── VisionAnalyzer.swift      # Apple Vision OCR, FeaturePrint, Attention/Objectness Saliency

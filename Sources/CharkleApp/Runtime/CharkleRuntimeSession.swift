@@ -11,6 +11,7 @@ public final class CharkleLiveSession: Identifiable {
     public let library: LibraryStore
     public let moodboards: MoodboardStore
     public let syncAndAI: SyncAndAIStore
+    public let quickstartHints: QuickstartHintStore
     public let extensionBridge: ExtensionBridgeController
     public let leaveGuard: MoodboardLeaveGuard
 
@@ -32,6 +33,7 @@ public final class CharkleLiveSession: Identifiable {
         let bridgeDefaults: UserDefaults = useIsolatedTestServices
             ? (UserDefaults(suiteName: "com.charkle.tests.bridge.\(UUID().uuidString)") ?? .standard)
             : .standard
+        self.quickstartHints = QuickstartHintStore(defaults: bridgeDefaults)
         let bridgeKeychain: KeychainStore = useIsolatedTestServices
             ? KeychainStore(service: "com.charkle.tests.bridge.\(UUID().uuidString)")
             : KeychainStore()

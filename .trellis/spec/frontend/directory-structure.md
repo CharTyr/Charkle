@@ -45,7 +45,8 @@ Sources/
     │   ├── AppCoordinatorStore.swift   # Navigation, sidebar collapse, galleryLayoutMode, inspectorInfoSectionOrder, onboarding/settings, QuickLook, toasts
     │   ├── LibraryStore.swift          # Assets, folders, smart folders, tags, cachedRecentActivityAssets, synchronous metadata cache, media extraction
     │   ├── LibraryStore+PermanentDeleteToast.swift # PermanentDeleteToastPayload & C5 partial/full-skip toast formatting
-    │   ├── MoodboardStore.swift        # Active board, revision-based draft retention, C1 backoff/C2 silent viewport, undo/redo, candidate pool, AI curation
+    │   ├── MoodboardStore.swift        # Active board, revision-based draft retention, C1 backoff/C2 silent viewport, undo/redo, candidate pool, AI curation, palette sync
+    │   ├── QuickstartHintStore.swift   # One-time contextual hint queue, overlay pause & action-completion hooks
     │   └── SyncAndAIStore.swift        # Cloud sync status, AI config, TypeSafe Jev config, usage tracking
     ├── Views/
     │   ├── MainWindowView.swift        # Top-level split layout, toolbar, gallery switcher, folder breadcrumb bar, moodboard unsaved overlays
@@ -56,7 +57,9 @@ Sources/
     │   ├── InspectorView.swift         # Reorderable single-asset cards (EXIF/AI prompt/palette/similar), batch edit, moodboard rail
     │   ├── QuickLookOverlayView.swift  # Fullscreen original-res & long-strip preview + collapsible right drawer (信息 | 类似项目)
     │   ├── QuickLookRichViewers.swift  # GitHub Repo + README, Social Post + AVPlayer + extract, Markdown, 3D SceneKit
-    │   ├── OnboardingView.swift        # Skippable 6-step first-launch & re-runnable onboarding studio
+    │   ├── OnboardingView.swift        # Skippable 2-screen first-launch & re-runnable onboarding studio (Storage + Notch Shelf)
+    │   ├── QuickstartEmptyLibraryView.swift # Actionable empty-library quickstart card (files, clipboard, Notch, extensions + drop)
+    │   ├── QuickstartHintCapsule.swift # Non-focus-stealing bottom-center one-time contextual hint capsule
     │   ├── FolderCustomizationPopover.swift # macOS-style color presets + ColorPicker + categorized SF Symbols + Emoji
     │   ├── SmartFolderEditorSheet.swift     # Rule builder (tags, description, multi-CIELAB colors, media kinds, rating)
     │   ├── JumpAnywhereView.swift      # ⌘J Pinyin/Chinese Quick Jump palette

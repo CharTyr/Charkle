@@ -81,8 +81,9 @@ public struct QuickstartHintLedger {
 
 ## 验证辅助（仅 DEBUG）
 
-- 不得在开发机上移动或清空真实素材库与 UserDefaults 来模拟新用户。
-- 在 `CharkleAppEntry.swift:63` 一带创建引擎处，DEBUG 构建读取启动参数 `-CharkleAppSupportDirectory <path>`，传给 `LiveCharkleEngine.make(appSupportDirectory:)`；配合 UserDefaults 参数域（如 `-charkle.hasCompletedOnboarding NO`、`-charkle.quickstart.eligibility ""`）模拟新 / 老用户。Release 构建不读取该参数。
+- 不得在开发机上移动或清空真实素材库、UserDefaults、钥匙串条目来模拟新用户。
+- DEBUG 构建读取启动参数 `-CharkleAppSupportDirectory <path>`（`CharkleRuntime.debugAppSupportDirectory`），传给 `CharkleEngineFactory.makeDefault(appSupportDirectory:)`；同一参数让 `KeychainStore.defaultService` 改用 `com.charkle.app.secrets.debug-isolated`，避免签名不同的调试二进制弹出钥匙串授权、或在 `save` 的 `errSecAuthFailed` 分支里删除并替换已安装应用的凭据。Release 构建两者都不生效。
+- 完整的隔离实机验证流程（独立 bundle id、预置 `localOnly` 存储、用 `charkle mcp --library-dir` 导入素材、清理）见 `.trellis/spec/frontend/quality-guidelines.md`「Isolated GUI Verification」。
 
 ## 兼容与回滚
 

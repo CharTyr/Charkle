@@ -163,4 +163,105 @@ enum LocalFileImportCoordinator {
             return nil
         }
     }
+
+    /// Canonical main-window external file/URL/image import path shared by gallery drag-and-drop,
+    /// the empty-library quickstart card drop target, and the general file import panel (`NSOpenPanel`).
+    /// Always honors the active `localImportMode` preference and optional modifier override.
+    static func importExternalInputs(
+        _ inputs: [CaptureInput],
+        targetFolderID: UUID?,
+        override: LocalImportMode?,
+        coordinator: AppCoordinatorStore,
+        library: LibraryStore,
+        moodboards: MoodboardStore
+    ) {
+        var pureRefURLs: [URL] = []
+        var regularInputs: [CaptureInput] = []
+        for input in inputs {
+            if case .fileURL(let url) = input, PureRefCodec.isPureRefFileURL(url) {
+                pureRefURLs.append(url)
+            } else {
+                regularInputs.append(input)
+            }
+        }
+
+        if !pureRefURLs.isEmpty {
+            coordinator.showToast(
+                pureRefURLs.count == 1
+                    ? "正在解析 PureRef「\(pureRefURLs[0].deletingPathExtension().lastPathComponent)」…"
+                    : "正在解析 \(pureRefURLs.count) 个 PureRef 场景…",
+                icon: "square.grid.2x2"
+            )
+            Task {
+                let results = await library.importPureRefScenes(
+                    urls: pureRefURLs,
+                    targetFolderID: targetFolderID,
+                    createMoodboard: true
+                )
+                await moodboards.refreshBoards()
+
+                let totalAssets = results.reduce(0) { $0 + $1.importedAssets.count }
+                guard !results.isEmpty, totalAssets > 0 || results.contains(where: { $0.importedNoteCount > 0 }) else {
+                    coordinator.showToast(
+                        library.lastError ?? "未能解析拖入的 .pur 场景文件",
+                        icon: "exclamationmark.triangle",
+                        tone: .warning
+                    )
+                    return
+                }
+                if results.count == 1, let first = results.first {
+                    let notePart = first.importedNoteCount > 0 ? "、\(first.importedNoteCount) 条便签" : ""
+                    let msg = "已导入 PureRef「\(first.sceneName)」：\(first.importedAssets.count) 张图\(notePart)"
+                    if let boardID = first.createdBoardID {
+                        coordinator.showToast(
+                            msg,
+                            icon: "square.grid.2x2.fill",
+                            tone: .success,
+                            actionTitle: "打开情绪板",
+                            onAction: {
+                                coordinator.guardLeavingActiveMoodboardIfNeeded {
+                                    coordinator.openMoodboard(boardID)
+                                }
+                            }
+                        )
+                    } else {
+                        coordinator.showToast(msg, icon: "square.grid.2x2.fill", tone: .success)
+                    }
+                } else {
+                    coordinator.showToast(
+                        "已导入 \(results.count) 个 PureRef 场景（共 \(totalAssets) 张素材）",
+                        icon: "square.grid.2x2.fill",
+                        tone: .success
+                    )
+                }
+            }
+        }
+
+        guard !regularInputs.isEmpty else { return }
+        Task {
+            guard let plan = await prepare(
+                regularInputs,
+                surface: .mainWindow,
+                override: override,
+                coordinator: coordinator,
+                library: library
+            ) else { return }
+            if regularInputs.contains(where: { if case .webURL = $0 { true } else { false } }) {
+                coordinator.showToast("正在解析网页缩略图…", icon: "safari")
+            }
+            let created = await library.ingestAndDetectStackPrompt(
+                plan.inputs,
+                targetFolderID: targetFolderID,
+                targetBoardID: nil,
+                source: .mainWorkspace,
+                coordinator: coordinator
+            )
+            if created.isEmpty {
+                coordinator.showToast(library.lastError ?? "导入失败或素材已存在", icon: "exclamationmark.triangle", tone: .warning)
+            } else if plan.mode == .copy, coordinator.pendingVersionStackPrompt == nil {
+                coordinator.showToast("已导入 \(created.count) 项素材", icon: "arrow.down.circle.fill", tone: .success)
+            }
+            await finish(plan, created: created, coordinator: coordinator)
+        }
+    }
 }

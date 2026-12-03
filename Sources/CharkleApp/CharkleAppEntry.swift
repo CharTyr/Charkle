@@ -129,15 +129,33 @@ public final class CharkleRuntime {
     @ObservationIgnored
     private nonisolated(unsafe) var externalRefreshDebounceTask: Task<Void, Never>?
 
+    #if DEBUG
+    static func debugAppSupportDirectory(from arguments: [String] = ProcessInfo.processInfo.arguments) -> URL? {
+        guard let flagIndex = arguments.firstIndex(of: "-CharkleAppSupportDirectory"),
+              arguments.indices.contains(flagIndex + 1) else {
+            return nil
+        }
+        let rawPath = arguments[flagIndex + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawPath.isEmpty else { return nil }
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded, isDirectory: true)
+    }
+    #endif
+
     public init(
-        libraryDirectory: URL = CharkleEngineFactory.defaultLibraryDirectory(),
+        libraryDirectory: URL? = nil,
         useIsolatedTestServices: Bool = false,
         engineFactory: (@Sendable () throws -> any CharkleEngineProtocol)? = nil
     ) {
+        #if DEBUG
+        let resolvedDirectory = libraryDirectory ?? Self.debugAppSupportDirectory() ?? CharkleEngineFactory.defaultLibraryDirectory()
+        #else
+        let resolvedDirectory = libraryDirectory ?? CharkleEngineFactory.defaultLibraryDirectory()
+        #endif
         let resolvedFactory: @Sendable () throws -> any CharkleEngineProtocol = engineFactory ?? {
-            try CharkleEngineFactory.makeDefault(appSupportDirectory: libraryDirectory)
+            try CharkleEngineFactory.makeDefault(appSupportDirectory: resolvedDirectory)
         }
-        self.libraryDirectory = libraryDirectory
+        self.libraryDirectory = resolvedDirectory
         self.engineFactory = resolvedFactory
         self.useIsolatedTestServices = useIsolatedTestServices
         let coordinatorStore = AppCoordinatorStore()
@@ -155,7 +173,7 @@ public final class CharkleRuntime {
             )
         } catch {
             appLogger.error("Default engine init failed (\(error.localizedDescription, privacy: .public)); entering blocking recovery state")
-            self.state = .recovery(LibraryStartupFailure.from(error: error, libraryDirectory: libraryDirectory))
+            self.state = .recovery(LibraryStartupFailure.from(error: error, libraryDirectory: resolvedDirectory))
         }
 
         // IMPORTANT (macOS 15 compatibility):
@@ -807,6 +825,39 @@ public final class CharkleRuntime {
         }
     }
 
+    /// Presents a general multi-select file/folder open panel and routes chosen URLs through
+    /// the exact same main-window import pipeline used by gallery drag-and-drop.
+    public func presentFileImportPanel(targetFolderID: UUID? = nil) {
+        guard let session = activeSession else { return }
+        activateMainWindow()
+        let panel = NSOpenPanel()
+        panel.title = "选择要导入的素材"
+        panel.message = "选择一个或多个图片、视频、文档或文件夹。"
+        panel.prompt = "导入"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.treatsFilePackagesAsDirectories = false
+
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        let resolvedFolderID: UUID? = {
+            if let targetFolderID { return targetFolderID }
+            if case .folder(let currentID) = coordinator.selectedDestination {
+                return currentID
+            }
+            return nil
+        }()
+        let inputs = panel.urls.map { CaptureInput.fileURL($0) }
+        LocalFileImportCoordinator.importExternalInputs(
+            inputs,
+            targetFolderID: resolvedFolderID,
+            override: nil,
+            coordinator: coordinator,
+            library: session.library,
+            moodboards: session.moodboards
+        )
+    }
+
     public func presentMaterialPackageImportPanel(targetFolderID: UUID? = nil) {
         guard let session = activeSession else { return }
         activateMainWindow()
@@ -1105,9 +1156,11 @@ private struct MainWindowSceneHost: View {
                     library: session.library,
                     moodboards: session.moodboards,
                     syncAndAI: session.syncAndAI,
+                    quickstartHints: session.quickstartHints,
                     onToggleNotch: { runtime.toggleNotchShelf() },
                     onCaptureArea: { runtime.captureRegionScreenshot() },
                     onCollectClipboard: { runtime.collectClipboard() },
+                    onChooseFiles: { runtime.presentFileImportPanel() },
                     onSyncHotkeysEnabled: { runtime.syncHotkeys(enabled: $0) },
                     onSyncDefaultNotchTarget: { runtime.syncDefaultNotchTarget($0) },
                     onEnterMinimalCaptureMode: { runtime.enterMinimalCaptureMode() },

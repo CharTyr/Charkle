@@ -947,6 +947,8 @@ struct MasonryGalleryView: View {
     var onOpenDiff: ((AssetRecord, UUID, UUID) -> Void)? = nil
     let onFindSimilar: (AssetRecord) -> Void
     let onOpenCapture: () -> Void
+    var onOpenCapturePhotos: (() -> Void)? = nil
+    var onOpenCaptureLink: (() -> Void)? = nil
     let onOpenSyncSettings: () -> Void
     let onOpenFolders: (() -> Void)?
     var onToggleSidebar: (() -> Void)? = nil
@@ -977,6 +979,9 @@ struct MasonryGalleryView: View {
     @State private var mergeStackSourceAssets: [AssetRecord]? = nil
     /// Active drag-to-reorder gesture (reorder mode or the iPad pointer handle).
     @State private var reorderSession: GalleryReorderSession?
+    @State private var hasShownQuickstartEmptyOnce = false
+    @State private var quickstartShouldStagger = true
+    @State private var isQuickstartEmptyOnScreen = false
 
     // Deterministic Scroll + Coarse Viewport Bucketing + O(1) Layout Snapshot Cache
     @State private var scrollPosition = ScrollPosition(edge: .top)
@@ -1105,29 +1110,49 @@ struct MasonryGalleryView: View {
     }
 
     var body: some View {
+        let isShowingEmptyState = displayedAssets.isEmpty
+            && store.hasCompletedInitialLoad
+            && !store.isLoadingLibrary
+            && !store.isReloadingAssets
+
         ZStack(alignment: .top) {
             MobileTheme.galleryGround(for: colorScheme)
                 .ignoresSafeArea()
 
-            if displayedAssets.isEmpty && store.hasCompletedInitialLoad && !store.isLoadingLibrary && !store.isReloadingAssets {
-                if showPhotosFloatingHeader {
-                    ZStack(alignment: .top) {
-                        emptyStateView
-                            .padding(.top, store.hasActiveFilters ? 116 : 76)
-                        photosFloatingHeader
+            ZStack(alignment: .top) {
+                if isShowingEmptyState {
+                    Group {
+                        if showPhotosFloatingHeader {
+                            ZStack(alignment: .top) {
+                                emptyStateView
+                                    .padding(.top, store.hasActiveFilters ? 116 : 76)
+                                photosFloatingHeader
+                            }
+                        } else {
+                            VStack(spacing: 0) {
+                                FilterBarView(
+                                    store: store,
+                                    isCompact: isCompact,
+                                    focusSearchTrigger: focusSearchTrigger,
+                                    onOpenFilterSheet: { isFilterSheetPresented = true }
+                                )
+                                emptyStateView
+                            }
+                        }
                     }
+                    .transition(
+                        !isQuickstartEmptyOnScreen
+                            ? .identity
+                            : reduceMotion
+                                ? .opacity
+                                : .asymmetric(
+                                    insertion: .opacity,
+                                    removal: .opacity.combined(with: .scale(scale: 0.97))
+                                )
+                    )
                 } else {
-                    VStack(spacing: 0) {
-                        FilterBarView(
-                            store: store,
-                            isCompact: isCompact,
-                            focusSearchTrigger: focusSearchTrigger,
-                            onOpenFilterSheet: { isFilterSheetPresented = true }
-                        )
-                        emptyStateView
-                    }
-                }
-            } else if store.activeGalleryLayoutMode == .compactList {
+                    Group {
+                        if store.activeGalleryLayoutMode == .compactList {
                 let compactTopClearance: CGFloat = showPhotosFloatingHeader
                     ? (store.hasActiveFilters ? 116 : (isCompact ? 74 : 78))
                     : 8
@@ -1420,6 +1445,19 @@ struct MasonryGalleryView: View {
                                     )
                                 )
                                 .background(
+                                    QuickstartLongPressObserverBridge(
+                                        isEnabled: isTabActive
+                                            && store.quickstartHints.shouldObserveLongPress
+                                            && !isReorderModeActive
+                                            && !isMorphing,
+                                        onLongPressRecognized: { point in
+                                            if snapshot?.hitAssetID(at: point, tolerance: 8) != nil {
+                                                store.quickstartHints.recordLongPressActionCompleted()
+                                            }
+                                        }
+                                    )
+                                )
+                                .background(
                                     GalleryScrollPinchBridge(
                                         isEnabled: isTabActive && !displayedAssets.isEmpty && !isActivelySweepingSelection
                                             && reorderSession == nil,
@@ -1678,8 +1716,24 @@ struct MasonryGalleryView: View {
                             performPendingRevealIfNeeded(snapshot: snapshot, viewportHeight: effectiveViewportHeight)
                         }
                     }
+                        }
+                    }
+                    }
+                    .transition(
+                        isQuickstartEmptyOnScreen
+                            ? .opacity.animation(
+                                MobileMotion.accessible(MobileMotion.enterMd.delay(0.08), reduced: reduceMotion)
+                            )
+                            : .identity
+                    )
                 }
             }
+            .animation(
+                isQuickstartEmptyOnScreen
+                    ? MobileMotion.accessible(MobileMotion.exitSm, reduced: reduceMotion)
+                    : nil,
+                value: isShowingEmptyState
+            )
 
             if store.isMultiSelectMode {
                 VStack {
@@ -1689,6 +1743,21 @@ struct MasonryGalleryView: View {
                         .padding(.bottom, 12)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
+            }
+        }
+        .onChange(of: store.scope) { oldScope, nextScope in
+            if nextScope == .allItems && oldScope != .allItems && hasShownQuickstartEmptyOnce {
+                quickstartShouldStagger = false
+            }
+        }
+        .onChange(of: isTabActive) { wasActive, active in
+            if active && !wasActive && hasShownQuickstartEmptyOnce {
+                quickstartShouldStagger = false
+            }
+        }
+        .onChange(of: store.libraryAssetCount) { oldCount, newCount in
+            if oldCount > 0 && newCount == 0 {
+                quickstartShouldStagger = true
             }
         }
         .sheet(isPresented: $isFilterSheetPresented) {
@@ -2780,17 +2849,30 @@ struct MasonryGalleryView: View {
                     primaryAction: onOpenCapture
                 )
             default:
-                MobileEmptyStateView(
-                    kind: .emptyLibrary,
-                    title: "开始建立你的随身视觉库",
-                    subtitle: "连接 Google Drive 或 iCloud 同步已有桌面库，或直接采集图片与灵感链接。",
-                    primaryActionTitle: store.hasConnectedCloudBackend ? "立即采集" : "配置云同步",
-                    primaryAction: store.hasConnectedCloudBackend ? onOpenCapture : onOpenSyncSettings,
-                    secondaryActionTitle: "载入示例库",
-                    secondaryAction: {
-                        Task { await store.seedSampleLibrary() }
+                if assetsOverride == nil && store.scope == .allItems && store.libraryAssetCount == 0 {
+                    MobileQuickstartEmptyView(
+                        hasConnectedCloudBackend: store.hasConnectedCloudBackend,
+                        shouldAnimateEntrance: quickstartShouldStagger,
+                        onOpenCapturePhotos: onOpenCapturePhotos ?? onOpenCapture,
+                        onOpenCaptureLink: onOpenCaptureLink ?? onOpenCapture,
+                        onOpenSyncSettings: onOpenSyncSettings
+                    )
+                    .onAppear {
+                        hasShownQuickstartEmptyOnce = true
+                        isQuickstartEmptyOnScreen = true
                     }
-                )
+                    .onDisappear {
+                        isQuickstartEmptyOnScreen = false
+                    }
+                } else {
+                    MobileEmptyStateView(
+                        kind: .emptyLibrary,
+                        title: "暂无素材",
+                        subtitle: "从相册、链接或系统分享面板收藏素材到此处。",
+                        primaryActionTitle: "立即采集",
+                        primaryAction: onOpenCapture
+                    )
+                }
             }
         }
     }

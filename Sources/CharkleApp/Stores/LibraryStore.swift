@@ -38,6 +38,10 @@ public final class LibraryStore {
     public private(set) var cachedRecentActivityAssets: [AssetRecord] = []
     public private(set) var activeAssetCount: Int = 0
     public private(set) var untaggedAssetCount: Int = 0
+
+    /// Total number of assets stored across the entire library (including trashed items),
+    /// unaffected by current destination or search/visual filters.
+    public var libraryAssetCount: Int { allAssetsByID.count }
     public var folders: [FolderRecord] = [] {
         didSet {
             if !isBatchUpdating {
@@ -272,23 +276,17 @@ public final class LibraryStore {
         }
         isLoading = true
         defer { isLoading = false }
-        do {
-            _ = try await engine.seedSampleLibraryIfEmpty()
-            await refreshAll()
-            hasBootstrapped = true
-            startOriginalsWatcherIfNeeded()
-            Task { [weak self, engine, originalsWatcherStartup] in
-                await originalsWatcherStartup?.value
-                let upgradedXHS = await engine.upgradeLegacyXiaohongshuCoversIfNeeded()
-                let upgradedDocs = await engine.upgradeLegacyOfficeDocumentThumbnailsIfNeeded()
-                let upgradedIDs = upgradedXHS + upgradedDocs
-                guard !upgradedIDs.isEmpty, let self else { return }
-                self.thumbnailLoader.invalidate(assetIDs: upgradedIDs)
-                await self.refreshAll()
-            }
-        } catch {
-            lastError = error.localizedDescription
-            libraryStoreLogger.error("Bootstrap failed: \(error.localizedDescription, privacy: .public)")
+        await refreshAll()
+        hasBootstrapped = true
+        startOriginalsWatcherIfNeeded()
+        Task { [weak self, engine, originalsWatcherStartup] in
+            await originalsWatcherStartup?.value
+            let upgradedXHS = await engine.upgradeLegacyXiaohongshuCoversIfNeeded()
+            let upgradedDocs = await engine.upgradeLegacyOfficeDocumentThumbnailsIfNeeded()
+            let upgradedIDs = upgradedXHS + upgradedDocs
+            guard !upgradedIDs.isEmpty, let self else { return }
+            self.thumbnailLoader.invalidate(assetIDs: upgradedIDs)
+            await self.refreshAll()
         }
     }
 

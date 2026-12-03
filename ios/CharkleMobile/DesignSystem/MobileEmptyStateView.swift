@@ -23,7 +23,7 @@ struct MobileEmptyStateView: View {
 
     var body: some View {
         VStack(spacing: MobileTheme.Space.lg) {
-            vignetteCanvas
+            MobileEmptyStateVignette(kind: kind)
                 .frame(width: 160, height: 120)
                 .accessibilityHidden(true)
 
@@ -76,8 +76,13 @@ struct MobileEmptyStateView: View {
         .padding(MobileTheme.Space.xxl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+}
 
-    private var vignetteCanvas: some View {
+struct MobileEmptyStateVignette: View {
+    let kind: MobileEmptyStateView.Kind
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
         let isDark = colorScheme == .dark
         let plateFill = MobileTheme.vignettePlate(for: colorScheme)
         let hatchColor = isDark ? Color.white.opacity(0.038) : Color.black.opacity(0.045)

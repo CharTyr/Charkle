@@ -884,5 +884,4 @@ private actor FailingMoodboardTestEngine: CharkleEngineProtocol {
     func migrateLibraryStorage(to targetConfig: DriveSyncConfig, webDAVPassword: String?) async throws -> StorageMigrationReport { try await backing.migrateLibraryStorage(to: targetConfig, webDAVPassword: webDAVPassword) }
     func listGoogleDriveSharedFolders() async throws -> [RemoteDriveFile] { try await backing.listGoogleDriveSharedFolders() }
     func syncNow() async throws -> SyncReport { try await backing.syncNow() }
-    func seedSampleLibraryIfEmpty() async throws -> Bool { false }
 }
