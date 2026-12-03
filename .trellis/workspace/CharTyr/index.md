@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 10
+- **Total Sessions**: 11
 - **Last Active**: 2026-12-03
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~371 | Active |
+| `journal-1.md` | ~409 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 11 | 2026-12-03 | Release Charkle v1.6.1 (macOS + iOS) & macOS DMG Hot-Replace | `81b81ac`, `6091146` | `dev` |
 | 10 | 2026-12-03 | P0 数据安全与故障态落地（macOS + iOS + Swift Core） | `b7759df`, `9ef82d4`, `83a8f97`, `e989613`, `bda7f0c`, `01c3a58`, `546da2a`, `70907f2`, `4ea1c62`, `e2b0c1c`, `04bab60`, `28bc248` | `dev` |
 | 9 | 2026-12-03 | macOS & iOS 首次启动轻量引导落地与移除内置示例种子 | `9abf9bd`, `3b4f758`, `d3077b2` | `dev` |
 | 8 | 2026-12-03 | 跨端同步规范补全：Windows 连接导入规格与批量导出收口加固（对齐 82d85c2） | `f837ce7`, `ee78d8f` | `dev` |

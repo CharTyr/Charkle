@@ -369,3 +369,41 @@ Originals stored as Originals/<UUID>/<name> with a one-time migration (real libr
 ### Status
 
 [OK] **Completed**
+
+
+## Session 11: Release Charkle v1.6.1 (macOS + iOS) & macOS DMG Hot-Replace
+<!-- trellis-session: v=2 fp=6b557acfb7b6a531 -->
+
+**Date**: 2026-12-03
+**Task**: Release Charkle v1.6.1 (macOS + iOS) & macOS DMG Hot-Replace
+**Package**: macos
+**Branch**: `dev`
+
+### Summary
+
+Published shared GitHub Release v1.6.1 (Build 15) with macOS signed DMG and iOS unsigned IPA, then hot-replaced macOS DMG and updated tag v1.6.1 to 6091146 after onboarding animation rollback.
+
+### Main Changes
+
+- Bumped macOS and iOS version/build metadata and baseline docs to v1.6.1 (Build 15) in 81b81ac, synced main/dev/tag v1.6.1, and published Charkle v1.6.1 GitHub Release with Windows placeholder section.
+- Rebuilt signed macOS Release DMG on 6091146 (onboarding looping notch demo rollback), moved tag v1.6.1 to 6091146, hot-replaced Charkle-1.6.1-arm64.dmg via --clobber, and surgically updated macOS checksum and notes while preserving iOS/Windows sections.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `81b81ac` | chore(release): bump macOS and iOS to v1.6.1 (Build 15) |
+| `6091146` | fix(macos): restore looping notch demo animation in onboarding |
+
+### Testing
+
+- [OK] swift build --build-tests -Xswiftc -warnings-as-errors && swift test --skip-build (0 warnings, 558 tests / 72 suites passed); BrowserExtension 25/25 & Figma plugin tests passed.
+- [OK] iOS Simulator & Release (CODE_SIGNING_ALLOWED=NO) builds succeeded; clean /tmp strict codesign verified Charkle.app and CharkleSafariExtension.appex; relaunched macOS app settled at 0.0% idle CPU.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- Windows developer appends Charkle_1.6.1_x64-setup.exe to v1.6.1 Release via --clobber and updates only the Windows section in Release Notes.
