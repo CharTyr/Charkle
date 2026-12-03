@@ -38,13 +38,13 @@ iOS 新用户打开空库时，界面本身教会他怎么把第一件素材放�
 
 ## Acceptance Criteria
 
-- [ ] IOS-AC1（I1）：模拟器全新安装后，素材库、文件夹、情绪板均为空；设置页与空状态都没有「载入示例库」。
-- [ ] IOS-AC2（I1）：仓库中不再有 `seedSampleLibraryIfEmpty` / `SampleLibrarySeeder` 的产品代码引用；`swift test` 全部通过（迁移测试改用夹具后断言不变）。
-- [ ] IOS-AC3（I1、D3）：已有示例内容的旧库升级后数量不变。
-- [ ] IOS-AC4（I2）：空库显示上手卡片，相册、链接入口能直接进入对应采集；同步入口打开同步设置；第一件素材入库后卡片消失。
-- [ ] IOS-AC5（I3）：新用户看到长按提示一次；提示期间滚动、点按、长按照常；关闭或淡出后重启不再出现；老用户不出现。
-- [ ] IOS-AC7（I4）：卡片显现、首件素材衔接、提示胶囊进出平滑无跳变；开启「减弱动态效果」后只剩淡入淡出。
-- [ ] IOS-AC6：iOS 模拟器构建通过；新增 iOS 源文件已登记到 `ios/CharkleMobile.xcodeproj/project.pbxproj`；macOS 构建不受影响。
+- [x] IOS-AC1（I1）：模拟器全新安装后，素材库、文件夹、情绪板均为空；设置页与空状态都没有「载入示例库」。
+- [x] IOS-AC2（I1）：仓库中不再有 `seedSampleLibraryIfEmpty` / `SampleLibrarySeeder` 的产品代码引用；`swift test` 全部通过（迁移测试改用夹具后断言不变）。
+- [x] IOS-AC3（I1、D3）：已有示例内容的旧库升级后数量不变。
+- [x] IOS-AC4（I2）：空库显示上手卡片，相册、链接入口能直接进入对应采集；同步入口打开同步设置；第一件素材入库后卡片消失。
+- [x] IOS-AC5（I3）：新用户看到长按提示一次；提示期间滚动、点按、长按照常；关闭或淡出后重启不再出现；老用户不出现。
+- [x] IOS-AC7（I4）：卡片显现、首件素材衔接、提示胶囊进出平滑无跳变；开启「减弱动态效果」后只剩淡入淡出。
+- [x] IOS-AC6：iOS 模拟器构建通过；新增 iOS 源文件已登记到 `ios/CharkleMobile.xcodeproj/project.pbxproj`；macOS 构建不受影响。
 
 ## Out of Scope
 

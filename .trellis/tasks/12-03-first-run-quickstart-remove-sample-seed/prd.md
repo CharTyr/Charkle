@@ -18,8 +18,8 @@
 
 | 子任务 | 端 | 执行方 | 状态 |
 | :--- | :--- | :--- | :--- |
-| `12-03-macos-first-run-quickstart` | macOS | 本线程实现，作为参考实现先行 | planning |
-| `12-03-ios-first-run-quickstart` | iOS / iPadOS | 本线程实现，排在 macOS 之后；负责 Swift 核心示例种子的最终删除 | planning |
+| `12-03-macos-first-run-quickstart` | macOS | 本线程实现，作为参考实现先行 | completed |
+| `12-03-ios-first-run-quickstart` | iOS / iPadOS | 本线程实现，排在 macOS 之后；负责 Swift 核心示例种子的最终删除 | completed |
 | `12-03-windows-first-run-quickstart` | Windows | 只提出需求与验收，推送到 GitHub 由 Windows 开发者领取；实现方式不干预 | open |
 | `12-03-android-first-run-quickstart` | Android | 只提出需求与验收，推送到 GitHub 由 Android 开发者领取；实现方式不干预 | open |
 

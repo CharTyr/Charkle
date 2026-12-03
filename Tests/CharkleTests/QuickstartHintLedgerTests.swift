@@ -357,4 +357,61 @@ struct QuickstartHintLedgerTests {
         try defaultStore.delete(key)
         #expect(!defaultStore.exists(key))
     }
+
+    @Test("iOS quickstart views are registered in pbxproj and sample library seeding is completely retired from Sources and ios")
+    func iosQuickstartAndSampleSeederRetirementContracts() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let pbxproj = try String(
+            contentsOf: root.appendingPathComponent("ios/CharkleMobile.xcodeproj/project.pbxproj"),
+            encoding: .utf8
+        )
+        #expect(pbxproj.contains("/* MobileQuickstartHintStore.swift in Sources */"))
+        #expect(pbxproj.contains("/* MobileQuickstartViews.swift in Sources */"))
+
+        let quickstartViews = try String(
+            contentsOf: root.appendingPathComponent("ios/CharkleMobile/Views/MobileQuickstartViews.swift"),
+            encoding: .utf8
+        )
+        #expect(quickstartViews.contains("开始建立你的随身视觉库"))
+        #expect(quickstartViews.contains("从相册添加"))
+        #expect(quickstartViews.contains("粘贴链接"))
+        #expect(quickstartViews.contains("同步桌面素材库"))
+        #expect(quickstartViews.contains("在其他 App 里点分享 → 存到 Charkle"))
+        #expect(quickstartViews.contains("长按素材可以整理、分享或加入情绪板"))
+
+        let captureSheet = try String(
+            contentsOf: root.appendingPathComponent("ios/CharkleMobile/Views/CaptureSheetView.swift"),
+            encoding: .utf8
+        )
+        #expect(captureSheet.contains("enum MobileCaptureInitialFocus"))
+
+        // Verify SampleLibrarySeeder.swift is removed and zero production files reference sample seeding
+        #expect(!FileManager.default.fileExists(
+            atPath: root.appendingPathComponent("Sources/CharkleCore/Media/SampleLibrarySeeder.swift").path
+        ))
+
+        let scanRoots = [
+            root.appendingPathComponent("Sources", isDirectory: true),
+            root.appendingPathComponent("ios/CharkleMobile", isDirectory: true),
+            root.appendingPathComponent("ios/CharkleShareExtension", isDirectory: true)
+        ]
+        let retiredTokens = ["seedSampleLibrary", "SampleLibrarySeeder", "载入示例库", "载入精选示例素材库"]
+        for dir in scanRoots {
+            guard let enumerator = FileManager.default.enumerator(
+                at: dir,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
+                let text = try String(contentsOf: fileURL, encoding: .utf8)
+                for token in retiredTokens {
+                    #expect(!text.contains(token), "\(fileURL.lastPathComponent) must not contain '\(token)'")
+                }
+            }
+        }
+    }
 }
