@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import CharkleCore
 
@@ -73,6 +74,99 @@ struct AuditSyncAndImportRegressionTests {
         func downloadThumbnailData(for file: RemoteDriveFile, maxPixelSize: Int) async throws -> Data? {
             try await inner.downloadThumbnailData(for: file, maxPixelSize: maxPixelSize)
         }
+    }
+
+    @Test func joiningOriginalTransferReceivesPriorAndLiveProgress() async throws {
+        let directory = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = try LibraryDatabase()
+        let media = try MediaPipeline(directory: directory)
+        let drive = DriveSyncEngine(database: database, media: media)
+        let remote = InMemoryDriveTransport()
+        let bytes = Data(repeating: 7, count: 10)
+        let file = try await remote.uploadData(
+            bytes, name: "original.png", mimeType: "image/png", parentID: "root", existingFileID: nil
+        )
+        let asset = AssetRecord(title: "original", fileName: "original.png", driveFileID: file.id)
+        try await database.put(asset)
+
+        let (firstSample, didSendFirst) = AsyncStream<Void>.makeStream()
+        let (advance, sendNext) = AsyncStream<Void>.makeStream()
+        let (finish, finishTransfer) = AsyncStream<Void>.makeStream()
+        defer {
+            sendNext.finish()
+            finishTransfer.finish()
+        }
+        let transport = InterceptingDriveTransport(inner: remote) { _ in
+            OriginalDownloadProgress.reporter?(3, 10)
+            didSendFirst.yield()
+            didSendFirst.finish()
+            var advance = advance.makeAsyncIterator()
+            _ = await advance.next()
+            OriginalDownloadProgress.reporter?(7, 10)
+            var finish = finish.makeAsyncIterator()
+            _ = await finish.next()
+        }
+        // This first consumer does not install a TaskLocal reporter.
+        let initial = Task { try await drive.downloadOriginal(for: asset.id, using: transport) }
+        var started = firstSample.makeAsyncIterator()
+        _ = await started.next()
+        let progress = Mutex<[(Int64, Int64?)]>([])
+        let joined = Task {
+            try await OriginalDownloadProgress.$reporter.withValue({ bytes, total in
+                progress.withLock { $0.append((bytes, total)) }
+            }) {
+                try await drive.downloadOriginal(for: asset.id, using: transport)
+            }
+        }
+        for _ in 0..<200 where progress.withLock({ $0.isEmpty }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(progress.withLock { $0.map(\.0) } == [3])
+        sendNext.yield()
+        for _ in 0..<200 where progress.withLock({ $0.count < 2 }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(progress.withLock { $0.map(\.0) } == [3, 7])
+        #expect(progress.withLock { $0.allSatisfy { $0.1 == 10 } })
+        finishTransfer.yield()
+        let result = try await initial.value
+        #expect(try await joined.value == result)
+        #expect(try Data(contentsOf: result) == bytes)
+    }
+
+    @Test("An original download rejects stale remote bytes without seeding the cache")
+    func originalDownloadRejectsAContentHashMismatch() async throws {
+        let directory = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let remote = InMemoryDriveTransport()
+        let engine = try BackendFixture.makeEngine(directory.appending(path: "Library"), transport: remote)
+        try await engine.saveSyncConfig(BackendFixture.syncConfig())
+        let asset = try #require(try await engine.ingest(
+            [.textSnippet(title: "Draft", text: "Expected original", sourceURL: nil)],
+            targetFolderID: nil, targetBoardID: nil
+        ).first)
+        _ = try await engine.syncNow()
+        let bound = try #require(try await engine.fetchAsset(id: asset.id))
+        let binding = try #require(bound.driveFileID)
+        let original = try await engine.originalURL(for: asset.id)
+        let originalBytes = try Data(contentsOf: original)
+        let media = await engine.media
+        try media.removeOriginalEntry(at: original)
+
+        let root = try await remote.findOrCreateFolder(named: "Charkle", parentID: "root")
+        let inbox = try await remote.findOrCreateFolder(named: "Inbox", parentID: root.id)
+        _ = try await remote.uploadData(Data("New remote bytes".utf8), name: bound.fileName,
+                                        mimeType: bound.mimeType, parentID: inbox.id, existingFileID: binding)
+        await #expect(throws: DriveTransportError.self) {
+            try await engine.originalURL(for: asset.id)
+        }
+        #expect(engine.cachedOriginalURL(for: bound) == nil)
+
+        _ = try await remote.uploadData(originalBytes, name: bound.fileName, mimeType: bound.mimeType,
+                                        parentID: inbox.id, existingFileID: binding)
+        let restored = try await engine.originalURL(for: asset.id)
+        #expect(try Data(contentsOf: restored) == originalBytes)
     }
 
     @Test("P0: Retargeting secondary backend from Dir A to Dir B initializes B and never deletes old originals in A")

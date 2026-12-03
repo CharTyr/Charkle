@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/frontend/index.md", "reason": "CharkleApp/Canvas conventions, toast and menu wording"}
+{"file": ".trellis/spec/frontend/appkit-bridge-guidelines.md", "reason": "drag-out contract: nonisolated isFlipped, internal-ID item 0, duplicate-import guard"}
+{"file": ".trellis/spec/frontend/quality-guidelines.md", "reason": "drag smoothness and main-thread rules"}
+{"file": ".trellis/spec/backend/index.md", "reason": "Core protocol + PlaceholderEngine sync rule when adding engine API"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "drag/⌘C must always export the Primary Version original"}

@@ -324,11 +324,16 @@ public nonisolated struct DirectAPITransport: DriveTransport {
         }
         if !fm.fileExists(atPath: partial.path) { try Data().write(to: partial) }
         let chunkSize: Int64 = 16 * 1_024 * 1_024
+        let reporter = OriginalDownloadProgress.reporter.map(OriginalDownloadProgress.monotonic)
+        if offset > 0 { reporter?(offset, expectedSize) }
         while expectedSize == nil || offset < expectedSize ?? 0 {
             var req = try await request(Self.api, path, ["alt": "media", "supportsAllDrives": "true"])
             let end = min((expectedSize ?? Int64.max) - 1, offset + chunkSize - 1)
             if expectedSize != nil { req.setValue("bytes=\(offset)-\(end)", forHTTPHeaderField: "Range") }
-            let (temporary, response) = try await downloadWithRetry(req)
+            let range = expectedSize.map { OriginalDownloadProgress.ByteRange(offset: offset, total: $0) }
+            let (temporary, response) = try await OriginalDownloadProgress.$reporter.withValue(reporter) {
+                try await downloadWithRetry(req, range: range)
+            }
             defer { try? fm.removeItem(at: temporary) }
             try validate(response, data: nil)
             let received = Int64((try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
@@ -596,12 +601,14 @@ public nonisolated struct DirectAPITransport: DriveTransport {
         return request
     }
 
-    private func downloadWithRetry(_ request: URLRequest) async throws -> (URL, URLResponse) {
+    private func downloadWithRetry(
+        _ request: URLRequest, range: OriginalDownloadProgress.ByteRange? = nil
+    ) async throws -> (URL, URLResponse) {
         var attempt = 0
         while true {
             try Task.checkCancellation()
             do {
-                let (temporary, response) = try await session.download(for: request)
+                let (temporary, response) = try await OriginalDownloadProgress.download(request, using: session, range: range)
                 if let http = response as? HTTPURLResponse, (http.statusCode == 429 || http.statusCode >= 500), attempt < 3 {
                     try? FileManager.default.removeItem(at: temporary)
                     attempt += 1

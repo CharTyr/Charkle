@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 5
-- **Last Active**: 2026-12-01
+- **Total Sessions**: 6
+- **Last Active**: 2026-12-03
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~227 | Active |
+| `journal-1.md` | ~264 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 6 | 2026-12-03 | macOS 批量原件导出审查修复 | `82d85c2` | `dev` |
 | 5 | 2026-12-01 | 素材库原名存放、默认应用打开、外部编辑同步与本地导入复制/移动（macOS + iOS） | `0608db7`, `7d65a03`, `7a9e174`, `6914644`, `a461f37`, `fa43308`, `32adee3`, `a53c83d`, `9a1de9a`, `8c8287c` | `dev` |
 | 4 | 2026-12-01 | iOS 1.6.0 跟进 macOS 并发版 | `cf985a5`, `364653a`, `f27611c`, `9271699`, `56529f4`, `84595fb`, `2a34abf`, `e8ce419`, `3f26679`, `8f3efb6`, `b51c344`, `951ed5b`, `ce8adf3`, `c2dabaa`, `2807dc5`, `412914c`, `7aa31d5`, `3ea2740`, `e379e55`, `2c1a7f0`, `d15b40d` | `dev` |
 | 3 | 2026-11-29 | Cross-Platform Audit Defect Fixes (M1–M5, R1–R2, W1–W6), PR #3–#11 Main Merge & Signed macOS Relaunch | `57332d4`, `b5755cf`, `e6a1251`, `e0194d4`, `fe3db8f` | `main` |

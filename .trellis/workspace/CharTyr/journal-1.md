@@ -225,3 +225,40 @@ Originals stored as Originals/<UUID>/<name> with a one-time migration (real libr
 ### Status
 
 [OK] **Completed**
+
+
+## Session 6: macOS 批量原件导出审查修复
+<!-- trellis-session: v=2 fp=ec08a6180b7049e9 -->
+
+**Date**: 2026-12-03
+**Task**: macOS 批量原件导出审查修复
+**Package**: macos
+**Branch**: `dev`
+
+### Summary
+
+修复批量拷贝、云端拖放和交付状态的五项审查发现。
+
+### Main Changes
+
+- ⌘C 优先使用所选素材的缓存原件。同步目录候选和按需下载核验 SHA-256，拒绝交付错误版本。
+- 云端文件地址在悬停后重新挂载，重入请求共享同一等待期限。活动面板保留交付失败和超时，按拖动批次汇总。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `82d85c2` | fix(macos): verify batch originals and track drag delivery |
+
+### Testing
+
+- [OK] 严格编译通过，macOS 517 项测试通过，iOS 模拟器 Debug 构建和 Figma/FigJam 插件测试通过。
+- [OK] 隔离验证读回 1,000 个文件地址。40 项混合拷贝交付 38 项、报告 2 项失败，全部失败时保留原剪贴板。
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- Finder 实际落盘、进度显示和取消联动尚待实机验收。后台自动化未能完成拖放。

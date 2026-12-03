@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import CharkleCore
 
@@ -33,6 +34,29 @@ struct DirectAPITransportTests {
         #expect(names == ["original"])
     }
 
+    @Test func rangedDownloadReportsCumulativeBytesAndTheFullFileSize() async throws {
+        let directory = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let transport = DirectAPITransport(accessToken: { "fixture" }, session: makeSession())
+        let url = directory.appending(path: "original")
+        let chunk = 16 * 1_024 * 1_024
+        let total = chunk + 5
+        let samples = Mutex<[(Int64, Int64?)]>([])
+        let remote = RemoteDriveFile(id: "ranged", name: "original", mimeType: "application/octet-stream", size: Int64(total))
+        try await OriginalDownloadProgress.$reporter.withValue({ bytes, expected in
+            samples.withLock { $0.append((bytes, expected)) }
+        }) {
+            try await transport.downloadFile(remote, to: url)
+        }
+        let observed = samples.withLock { $0 }
+        let received = observed.map(\.0)
+        #expect(received.contains(Int64(chunk)))
+        #expect(received.last == Int64(total))
+        #expect(zip(received, received.dropFirst()).allSatisfy { $0 < $1 })
+        #expect(observed.allSatisfy { $0.1 == Int64(total) })
+        #expect(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize == total)
+    }
+
     private func makeSession() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [DriveFixtureHTTP.self]
@@ -51,6 +75,21 @@ private final class DriveFixtureHTTP: URLProtocol, @unchecked Sendable {
             return
         }
         let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        if request.httpMethod == "GET", url.path == "/drive/v3/files/ranged" {
+            let chunk = 16 * 1_024 * 1_024
+            let total = chunk + 5
+            switch request.value(forHTTPHeaderField: "Range") {
+            case "bytes=0-\(chunk - 1)":
+                respond(url, status: 206, headers: ["Content-Range": "bytes 0-\(chunk - 1)/\(total)",
+                                                     "Content-Length": String(chunk)], data: Data(count: chunk))
+            case "bytes=\(chunk)-\(total - 1)":
+                respond(url, status: 206, headers: ["Content-Range": "bytes \(chunk)-\(total - 1)/\(total)",
+                                                     "Content-Length": "5"], data: Data(count: 5))
+            default:
+                respond(url, status: 400, headers: [:], data: Data())
+            }
+            return
+        }
         let reply: (Int, [String: String], String)
         switch (request.httpMethod, url.path) {
         case ("GET", "/drive/v3/changes/startPageToken"):
@@ -75,12 +114,16 @@ private final class DriveFixtureHTTP: URLProtocol, @unchecked Sendable {
         }
 
         let headers = reply.1.merging(["Content-Type": "application/json"]) { old, _ in old }
-        guard let response = HTTPURLResponse(url: url, statusCode: reply.0, httpVersion: "HTTP/1.1", headerFields: headers) else {
+        respond(url, status: reply.0, headers: headers, data: Data(reply.2.utf8))
+    }
+
+    private func respond(_ url: URL, status: Int, headers: [String: String], data: Data) {
+        guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers) else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
         }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(reply.2.utf8))
+        client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)
     }
 }

@@ -112,6 +112,8 @@ public protocol CharkleEngineProtocol: Sendable {
     nonisolated func cachedThumbnailURL(for assetID: UUID, tier: ThumbnailTier) -> URL?
     nonisolated func needsLazyAlphaThumbnailUpgrade(for assetID: UUID) -> Bool
     nonisolated func cachedOriginalURL(for asset: AssetRecord) -> URL?
+    nonisolated func leaseOriginals(for assetIDs: Set<UUID>) -> OriginalCacheLease?
+    func touchCachedOriginals(_ assetIDs: [UUID]) async throws
     func thumbnailURL(for assetID: UUID, tier: ThumbnailTier) async -> URL?
     func originalURL(for assetID: UUID) async throws -> URL
     func refreshOriginalAfterExternalEdit(assetID: UUID) async throws -> AssetRecord?
@@ -304,6 +306,10 @@ public extension CharkleEngineProtocol {
     nonisolated func cachedOriginalURL(for asset: AssetRecord) -> URL? {
         nil
     }
+
+    nonisolated func leaseOriginals(for assetIDs: Set<UUID>) -> OriginalCacheLease? { nil }
+
+    func touchCachedOriginals(_ assetIDs: [UUID]) async throws {}
 
     func scanDuplicateImages(
         scope: DeduplicationScanScope,

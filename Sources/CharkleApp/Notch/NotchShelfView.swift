@@ -123,7 +123,7 @@ public struct NotchShelfView: View {
     public let onToggleFullGallery: (Bool) -> Void
     public let onToggleRecentStrip: (Bool) -> Void
     public let onOpenAssetInQuickLook: (AssetRecord) -> Void
-    public let onResolveDragFileURL: (UUID) -> URL?
+    public let onResolveCompactDragFileURL: (UUID) -> URL?
     public let onClose: () -> Void
 
     @Namespace private var targetPillNamespace
@@ -146,7 +146,7 @@ public struct NotchShelfView: View {
         onToggleFullGallery: @escaping (Bool) -> Void = { _ in },
         onToggleRecentStrip: @escaping (Bool) -> Void = { _ in },
         onOpenAssetInQuickLook: @escaping (AssetRecord) -> Void = { _ in },
-        onResolveDragFileURL: @escaping (UUID) -> URL? = { _ in nil },
+        onResolveCompactDragFileURL: @escaping (UUID) -> URL? = { _ in nil },
         onClose: @escaping () -> Void
     ) {
         self.shelfState = shelfState
@@ -160,7 +160,7 @@ public struct NotchShelfView: View {
         self.onToggleFullGallery = onToggleFullGallery
         self.onToggleRecentStrip = onToggleRecentStrip
         self.onOpenAssetInQuickLook = onOpenAssetInQuickLook
-        self.onResolveDragFileURL = onResolveDragFileURL
+        self.onResolveCompactDragFileURL = onResolveCompactDragFileURL
         self.onClose = onClose
     }
 
@@ -554,7 +554,7 @@ public struct NotchShelfView: View {
             isMinimalCaptureOnly: shelfState.isMinimalCaptureOnly,
             onCopyAsset: {
                 Task {
-                    _ = await library.copyAssetsToPasteboard([asset.id])
+                    await library.copyAssetsWithFeedback([asset.id])
                 }
             },
             onOpenWithDefaultApp: {
@@ -750,13 +750,13 @@ public struct NotchShelfView: View {
                     onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } },
                     onCopyAssets: { ids in
                         Task {
-                            let count = await library.copyAssetsToPasteboard(ids)
-                            coordinator.showToast("已拷贝 \(count) 项素材到剪贴板", icon: "doc.on.doc")
+                            await library.copyAssetsWithFeedback(ids)
                         }
                     },
                     onCutAssets: { ids in
                         Task {
                             let count = await library.cutAssets(ids)
+                            guard count > 0 else { return }
                             coordinator.showToast("已剪切 \(count) 项素材", icon: "scissors")
                         }
                     },
@@ -789,7 +789,6 @@ public struct NotchShelfView: View {
                             coordinator.showToast("已彻底删除 \(ids.count) 项素材", icon: "trash.slash")
                         }
                     },
-                    onResolveDragFileURL: onResolveDragFileURL,
                     onOpenSourceURL: { url in
                         NSWorkspace.shared.open(url)
                     },
@@ -810,7 +809,7 @@ public struct NotchShelfView: View {
                         library.selectedAssetIDs = Set(ids)
                         coordinator.presentMoodboardGenerator(entry: ids.count >= 2 ? .selection : .seedAssets)
                     }
-                )
+                ).exportingOriginals(with: library.masonryDragExport)
             )
             .clipShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.settingsOuter, style: .continuous))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1000,7 +999,7 @@ public struct NotchShelfView: View {
         // which causes Foundation's loadInPlaceFileRepresentation to return nil and crash SwiftUI's
         // PasteboardUtility.loadFileSystemItem with SIGTRAP on macOS 26/27).
         if let firstID = ids.first,
-           let fileURL = onResolveDragFileURL(firstID),
+           let fileURL = onResolveCompactDragFileURL(firstID),
            fileURL.isFileURL,
            FileManager.default.fileExists(atPath: fileURL.path) {
             provider.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) { completion in

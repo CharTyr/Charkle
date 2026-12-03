@@ -2772,6 +2772,11 @@ public struct FilterCriteria: Codable, Hashable, Sendable {
 }
 
 public extension AssetRecord {
+    /// The readable, filesystem-safe name used when storing and exporting this original.
+    package var originalStorageFileName: String {
+        MediaPipeline.storageFileName(for: fileName)
+    }
+
     var prefersExternalOpenOnDoubleClick: Bool {
         mediaKind == .designFile || (mediaKind == .document && (fileName as NSString).pathExtension.lowercased() != "pdf")
     }

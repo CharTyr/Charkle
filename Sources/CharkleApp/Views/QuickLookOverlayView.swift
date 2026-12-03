@@ -1707,8 +1707,7 @@ public struct QuickLookOverlayView: View {
                     if !asset.isTrashed {
                         hudIconButton("doc.on.doc", help: "拷贝", shortcut: "⌘C") {
                             Task {
-                                _ = await library.copyAssetsToPasteboard([asset.id])
-                                coordinator.showToast("已拷贝到剪贴板", icon: "doc.on.doc")
+                                await library.copyAssetsWithFeedback([asset.id])
                             }
                         }
                     }

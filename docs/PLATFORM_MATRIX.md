@@ -48,6 +48,7 @@
 | **原件内容替换与同步冲突入历史版本** | 已实现（dev） | 已实现（dev，共享 Core） | 📋 | 📋 | — |
 | **原位外部编辑检测与自动刷新** | 已实现（dev） | —（系统打开交接） | 📋 | —（私有原件只读交接） | — |
 | **系统打开原件、标题联动改名与本地导入复制/移动** | 已实现（dev） | 已实现（dev，系统打开方式与「文件」导入） | 📋 | 📋 | — |
+| **批量原文件导出（无上限拖出 / 剪贴板拷贝与批量分享 / 云端原件单次交付 / 下载活动面板）** | 已实现（dev，`56316de`） | 已实现 Core（共享 `CharkleCore` 租约与单飞进度） | 📋 | 📋 | — |
 | **平台原生零摩擦采集** | ✅（3 档刘海浮窗 + 全局截图/剪贴板） | ✅（Share Extension + 相册/相机） | ✅（顶边抽屉 + OLE 拖出 + 全局截图） | 🚧（ShareActivity + 磁贴 + 微件） | ✅（浏览器扩展 / 拖拽） |
 | **同机免密浏览器扩展桥接（7 平台社媒批量采集，含抖音 `v1.4.0`）** | ✅（Safari + Chromium） | — | ✅（Chromium / Edge） | — | ✅（REST Token 连接） |
 | **Pure MCP v2（10 工具双通道 `stdio` + Streamable HTTP + `rollback_run`）** | ✅（`charkle-cli`） | — | ✅（`charkle-cli.exe`） | — | 🚧（见 Pure MCP v2 任务单） |
@@ -73,9 +74,11 @@
 
 以下任务单位于仓库 `.trellis/tasks/`，新成员可直接按需认领或查看历史交接背景：
 
-### 当前待推进 / 进行中重点任务（共 14 项）
+### 当前待推进 / 进行中重点任务（共 16 项）
 | 任务目录 | 目标平台 | 状态 | 核心内容 |
 | :--- | :--- | :--- | :--- |
+| [`12-01-windows-batch-export-drag-copy-originals`](../.trellis/tasks/12-01-windows-batch-export-drag-copy-originals/prd.md) | Windows | **规划待认领** | 无上限原件拖出与 `Ctrl+C` 并发准备、OLE 虚拟文件 + 悬停零阻塞延迟 `CF_HDROP` 云端单次交付、缓存租约与 Fluent 2 下载活动面板 |
+| [`12-01-android-batch-export-share-and-download-activity`](../.trellis/tasks/12-01-android-batch-export-share-and-download-activity/prd.md) | Android | **规划待认领** | 移除分享/外开缩略图回退、画廊多选无上限批量原件分享（`ClipData` 读授权 + 5 分钟缓存租约）与 M3 下载活动浮层 |
 | [`12-01-windows-readable-originals-edit-sync-import-mode`](../.trellis/tasks/12-01-windows-readable-originals-edit-sync-import-mode/prd.md) | Windows | **规划待认领** | 可读原件、外改监听、冲突版本、系统打开、联动改名与回收导入 |
 | [`12-01-android-readable-originals-edit-sync-import-mode`](../.trellis/tasks/12-01-android-readable-originals-edit-sync-import-mode/prd.md) | Android | **规划待认领** | 复用 Rust Core，提供详情打开、联动改名及按权限和来源能力回收导入 |
 | [`11-30-windows-sidebar-inspector-calm-inbox-parity`](../.trellis/tasks/11-30-windows-sidebar-inspector-calm-inbox-parity/prd.md) | Windows | **已随 `5dfc475` 落地（低焦虑收件箱计数、标签单击复制、折叠文件夹悬停预览、`Ctrl+Tab`；待负责人验收归档）** | 收件箱弱焦虑中性计数（移除高饱和气泡与蓝点）、点击标签文字即复制、左侧边栏收起态悬停文件夹即时弹出目录名浮层（`160ms`/`110ms`）与 `Ctrl+Tab` 最近双文件夹来回跳转 |
@@ -108,3 +111,4 @@
 ### 已归档历史任务单（`.trellis/tasks/archive/2026-12/`）
 - `12-01-macos-reverse-parity-and-polish` & `12-01-macos-video-metadata-parity`（macOS，已随 PR #22 合入 `v1.6.0`）
 - `12-01-ios-v160-parity-and-release` 及 5 个子任务（视频播放可靠性、视频工作台、素材库回执与自定义排序、检查器与预览、闭集打标；iOS，已随 PR #23 合入 `v1.6.0`）
+- `12-01-macos-library-readable-originals-and-import-mode` & `12-01-macos-batch-export-drag-copy-originals`（macOS + `CharkleCore`，已合入 `dev`）

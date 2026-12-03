@@ -3452,6 +3452,20 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         media.cachedOriginal(for: asset)
     }
 
+    public nonisolated func leaseOriginals(for assetIDs: Set<UUID>) -> OriginalCacheLease? {
+        guard !assetIDs.isEmpty else { return nil }
+        let token = playbackLeases.begin(for: assetIDs)
+        return OriginalCacheLease { [playbackLeases] in playbackLeases.end(token) }
+    }
+
+    public func touchCachedOriginals(_ assetIDs: [UUID]) async throws {
+        guard !assetIDs.isEmpty else { return }
+        let now = Date()
+        try await database.transaction { store in
+            for id in assetIDs { try store.touchOriginal(id, now: now) }
+        }
+    }
+
     @concurrent
     private static func ensureAlphaThumbnailOffActor(
         media: MediaPipeline,
@@ -3475,6 +3489,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     }
 
     public func originalURL(for assetID: UUID) async throws -> URL {
+        try Task.checkCancellation()
         if let url = try await database.transaction({ [media] store -> URL? in
             guard var asset = try store.asset(id: assetID), let path = media.cachedOriginal(for: asset) else { return nil }
             if !asset.isLocalOriginalCached {
@@ -3493,6 +3508,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         let orderedBackends = config.enabledBackends.sorted { ($0.isPrimary ? 0 : 1) < ($1.isPrimary ? 0 : 1) }
         var lastError: Error?
         for profile in orderedBackends {
+            try Task.checkCancellation()
             let allowLocal = profile.mode == .localOnly && !profile.localLibraryPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             do {
                 let backendTransport = try await transport(for: profile, baseConfig: config, allowLocalFolder: allowLocal)
@@ -3512,10 +3528,16 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                     using: backendTransport,
                     remoteFileIDOverride: remoteOverride
                 )
+                if OriginalDownloadProgress.reporter != nil {
+                    Logger(subsystem: "com.charkle.core", category: "OriginalDownload").info(
+                        "Downloaded via \(profile.mode.rawValue, privacy: .public) for \(assetID.uuidString, privacy: .private)"
+                    )
+                }
                 _ = try? await fetchAsset(id: assetID)
                 await evictBestEffort(keeping: [assetID], context: "resolveOriginalURL")
                 return result
             } catch {
+                try Task.checkCancellation()
                 lastError = error
             }
         }

@@ -1236,8 +1236,7 @@ public struct InspectorView: View {
 
                         Button {
                             Task {
-                                _ = await library.copyAssetsToPasteboard([asset.id])
-                                coordinator.showToast("已拷贝到剪贴板", icon: "doc.on.doc")
+                                await library.copyAssetsWithFeedback([asset.id])
                             }
                         } label: {
                             Image(systemName: "doc.on.doc")
@@ -1249,7 +1248,7 @@ public struct InspectorView: View {
 
                         Button {
                             Task {
-                                _ = await library.cutAssets([asset.id])
+                                guard await library.cutAssets([asset.id]) > 0 else { return }
                                 coordinator.showToast("已剪切", icon: "scissors")
                             }
                         } label: {

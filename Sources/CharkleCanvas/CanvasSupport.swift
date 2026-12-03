@@ -1,6 +1,7 @@
 import AppKit
 import CharkleCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Module metadata for CharkleCanvas.
 public struct CharkleCanvasModuleInfo: Sendable {
@@ -98,7 +99,8 @@ public enum CharkleDragIdentifiers {
     public static let folderPrefix = "charkle-folder:"
     public static let multipleFoldersPrefix = "charkle-folders:"
     public static let sidebarSectionPrefix = "charkle-sidebar-section:"
-    public static let internalPasteboardType = NSPasteboard.PasteboardType("com.charkle.internal-drag")
+    public nonisolated static let internalPasteboardType = NSPasteboard.PasteboardType("com.charkle.internal-drag")
+    package nonisolated static let internalDragUTType = UTType(importedAs: internalPasteboardType.rawValue)
 
     public static func encode(assetIDs: [UUID]) -> String {
         if assetIDs.count == 1, let first = assetIDs.first {
@@ -206,6 +208,25 @@ public struct CharkleSynchronousDragPayload: Sendable, Equatable {
 /// image `.fileURL` pasteboard items with only `["public.png"]`/`["public.jpeg"]` whenever `.image` is in
 /// `.onDrop(of:)`, stripping both `public.utf8-plain-text` (`charkle-asset:...`) and `public.file-url`.
 public enum CharkleDragPasteboardResolver {
+    package static func resolvePrivateProviders(_ providers: [NSItemProvider]) async -> CharkleSynchronousDragPayload? {
+        let type = CharkleDragIdentifiers.internalDragUTType.identifier
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(type) {
+            let raw = await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+                provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+                    continuation.resume(returning: data.flatMap { String(data: $0, encoding: .utf8) })
+                }
+            }
+            guard let raw else { continue }
+            if let ids = CharkleDragIdentifiers.decodeAssetIDs(from: raw) {
+                return CharkleSynchronousDragPayload(folderIDs: [], assetIDs: ids, externalFileURLs: [])
+            }
+            if let ids = CharkleDragIdentifiers.decodeFolderIDs(from: raw) {
+                return CharkleSynchronousDragPayload(folderIDs: ids, assetIDs: [], externalFileURLs: [])
+            }
+        }
+        return nil
+    }
+
     public static func isInternalDrag(pasteboard: NSPasteboard) -> Bool {
         if let raw = pasteboard.string(forType: CharkleDragIdentifiers.internalPasteboardType),
            CharkleDragIdentifiers.isInternalDrag(raw) {

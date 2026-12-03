@@ -192,7 +192,7 @@ public struct JumpAnywhereView: View {
                                         Spacer()
                                         if match.kind == .asset, let assetID = match.targetUUID {
                                             Button {
-                                                copyMatchedAssetAndClose(assetID: assetID, fallbackTitle: match.title)
+                                                copyMatchedAssetAndClose(assetID: assetID)
                                             } label: {
                                                 HStack(spacing: 3) {
                                                     Image(systemName: "doc.on.doc")
@@ -262,7 +262,7 @@ public struct JumpAnywhereView: View {
                     return event
                 }
                 if !event.isARepeat {
-                    copyMatchedAssetAndClose(assetID: assetID, fallbackTitle: matches[selectedIndex].title)
+                    copyMatchedAssetAndClose(assetID: assetID)
                 }
                 return nil
             }
@@ -365,50 +365,12 @@ public struct JumpAnywhereView: View {
         }
     }
 
-    /// Copies a matched asset's original file URL (always resolving a Version Stack to its `isPinnedPrimary` file)
-    /// directly onto `NSPasteboard.general` with toast confirmation for instant `⌘V` paste into chat/external apps.
-    @discardableResult
-    public static func copyAssetMatchToPasteboard(
-        assetID: UUID,
-        fallbackTitle: String,
-        library: LibraryStore,
-        coordinator: AppCoordinatorStore
-    ) async -> Int {
-        let count = await library.copyAssetsToPasteboard([assetID], preferStackPrimary: true)
-        guard count > 0 else {
-            coordinator.showToast("未找到「\(fallbackTitle)」本地原文件", icon: "exclamationmark.triangle", tone: .warning)
-            return 0
-        }
-        let siblings = library.versionStackSiblings(for: assetID)
-        let primary = library.primaryVersionAsset(for: assetID)
-        let displayTitle = primary?.title ?? fallbackTitle
-        let suffix: String = {
-            guard siblings.count > 1 else { return "" }
-            let vNum = primary?.richMetadata?.versionStack?.versionNumber ?? 1
-            return " (主版 v\(vNum))"
-        }()
-        coordinator.showToast(
-            "已拷贝原文件「\(displayTitle)\(suffix)」",
-            icon: "doc.on.doc.fill",
-            tone: .success
-        )
-        return count
-    }
-
-    private func copyMatchedAssetAndClose(assetID: UUID, fallbackTitle: String) {
+    private func copyMatchedAssetAndClose(assetID: UUID) {
         guard !didExecuteSelection else { return }
         didExecuteSelection = true
-        let lib = library
-        let coord = coordinator
+        let library = library
         onClose()
-        Task { @MainActor in
-            _ = await Self.copyAssetMatchToPasteboard(
-                assetID: assetID,
-                fallbackTitle: fallbackTitle,
-                library: lib,
-                coordinator: coord
-            )
-        }
+        Task { await library.copyAssetsWithFeedback([assetID], preferStackPrimary: true) }
     }
 
     private func iconName(for kind: QuickJumpKind) -> String {

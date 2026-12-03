@@ -454,19 +454,22 @@ public nonisolated struct MediaPipeline: Sendable {
 
     private static let unsafeFileNameCharacters = CharacterSet(charactersIn: "/:\\").union(.controlCharacters)
 
+    static func storageNameParts(_ name: String) -> (stem: String, extensionSuffix: String) {
+        if let dot = name.lastIndex(of: "."), dot != name.startIndex {
+            let ext = name[name.index(after: dot)...]
+            if !ext.isEmpty, ext.utf8.count <= 16, ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+                return (String(name[..<dot]), "." + ext)
+            }
+        }
+        return (name, "")
+    }
+
     static func storageFileName(for fileName: String) -> String {
         let cleaned = fileName.components(separatedBy: unsafeFileNameCharacters).joined(separator: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        var stem = cleaned
-        var suffix = ""
-        if let dot = cleaned.lastIndex(of: "."), dot != cleaned.startIndex {
-            let ext = cleaned[cleaned.index(after: dot)...]
-            if !ext.isEmpty, ext.utf8.count <= 16, ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
-                stem = String(cleaned[..<dot])
-                suffix = "." + ext
-            }
-        }
-        stem = String(stem.drop(while: { $0 == "." || $0.isWhitespace }))
+        let parts = storageNameParts(cleaned)
+        let suffix = parts.extensionSuffix
+        let stem = String(parts.stem.drop(while: { $0 == "." || $0.isWhitespace }))
         var remaining = 255 - suffix.utf8.count
         if !stem.isEmpty, stem.utf8.count <= remaining { return stem + suffix }
         let bounded = stem.prefix { character in
