@@ -1,1 +1,2 @@
 {"file": ".trellis/spec/windows/index.md", "reason": "验收连接导入零复制、外部文件安全边界与仅云同步上传"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "验收 ops/*.jsonl 零本机路径泄露与跨端同步收敛"}
