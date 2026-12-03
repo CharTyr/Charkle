@@ -189,7 +189,16 @@ final class MobileAppStore {
     @ObservationIgnored
     private var lastHandledPasteboardEnvelopeID: UUID? = nil
     @ObservationIgnored
+    private var isDrainingShareCaptures: Bool = false
+    @ObservationIgnored
+    private let shareCaptureRetryPolicy = ShareCaptureRetryPolicy()
+    @ObservationIgnored
     private var dismissedStackPromptAssetIDs: Set<UUID> = []
+
+    /// Number of share capture items that reached `ShareCaptureRetryPolicy.maxAutoAttempts` (5)
+    /// and remain preserved in place awaiting explicit user Retry / Discard in the gallery banner (D6).
+    var exhaustedShareCaptureCount: Int = 0
+    var isRetryingExhaustedShareCaptures: Bool = false
 
     private static let defaultLayoutDefaultsKey = "com.charkle.mobile.defaultGalleryLayoutMode"
     private static let scopeLayoutDefaultsKey = "com.charkle.mobile.scopeGalleryLayoutOverrides"
@@ -911,6 +920,7 @@ final class MobileAppStore {
         await loadSyncAndStorageState()
         await drainPendingShareCaptures()
         await drainPasteboardShareEnvelopeIfPresent()
+        refreshExhaustedShareCaptureCount()
 
         if hasConnectedCloudBackend {
             await syncNow(quiet: true)
@@ -920,6 +930,7 @@ final class MobileAppStore {
     func handleBecameActive() async {
         await drainPendingShareCaptures()
         await drainPasteboardShareEnvelopeIfPresent()
+        refreshExhaustedShareCaptureCount()
         await refreshSyncStatus()
         if hasConnectedCloudBackend, !syncStatus.isSyncing {
             if let last = syncStatus.lastSyncedAt {
@@ -963,8 +974,17 @@ final class MobileAppStore {
         if !hasBootstrapped {
             await loadSyncAndStorageState()
         }
-        if let directPayloads = MobileLibraryContainer.decodeDeepLinkImportPayloads(from: url), !directPayloads.isEmpty {
-            await ingestSharePayloads(directPayloads, stagedFilesDirectory: nil, embeddedFiles: [:])
+        let hasInlinePayloadParam = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .contains(where: { $0.name == "payload" }) == true
+        if hasInlinePayloadParam {
+            if let directPayloads = MobileLibraryContainer.decodeDeepLinkImportPayloads(from: url), !directPayloads.isEmpty {
+                await ingestDirectSharePayloads(directPayloads, embeddedFiles: [:])
+            } else {
+                var report = ShareCaptureBatchReport(droppedPermanentCount: 1)
+                report.recordFirstError("分享链接载荷无法解析")
+                presentShareCaptureBatchReport(report)
+            }
             return
         }
         if MobileLibraryContainer.deepLinkImportSource(from: url) == "pasteboard" {
@@ -974,70 +994,192 @@ final class MobileAppStore {
         await reloadAll()
     }
 
+    private enum SingleShareIngestResult {
+        case succeeded([AssetRecord])
+        case failed(ShareIngestItemFailureKind)
+    }
+
+    func refreshExhaustedShareCaptureCount() {
+        let files = MobileLibraryContainer.listPendingCaptureFiles()
+        var count = 0
+        let decoder = JSONDecoder()
+        for fileURL in files {
+            guard let data = try? Data(contentsOf: fileURL),
+                  let payload = try? decoder.decode(PendingSharePayload.self, from: data) else {
+                continue
+            }
+            if shareCaptureRetryPolicy.isExhausted(attemptCount: payload.attemptCount) {
+                count += 1
+            }
+        }
+        exhaustedShareCaptureCount = count
+    }
+
     private func drainPasteboardShareEnvelopeIfPresent() async {
+        guard !isDrainingShareCaptures else { return }
         let pb = UIPasteboard.general
         let uti = MobileLibraryContainer.pasteboardShareTypeIdentifier
         // Inspect UTI metadata first without reading contents so resuming from other apps
         // never triggers a spurious iOS "Charkle would like to paste" permission banner.
         guard pb.contains(pasteboardTypes: [uti]),
-              let rawData = pb.data(forPasteboardType: uti),
-              let envelope = try? JSONDecoder().decode(PasteboardShareEnvelope.self, from: rawData) else {
+              let rawData = pb.data(forPasteboardType: uti) else {
+            return
+        }
+        guard let envelope = try? JSONDecoder().decode(PasteboardShareEnvelope.self, from: rawData) else {
+            pb.setItems([], options: [:])
+            var report = ShareCaptureBatchReport(droppedPermanentCount: 1)
+            report.recordFirstError("剪贴板分享载荷已损坏或无法解析")
+            presentShareCaptureBatchReport(report)
             return
         }
         guard envelope.id != lastHandledPasteboardEnvelopeID else { return }
+
+        isDrainingShareCaptures = true
+        defer { isDrainingShareCaptures = false }
         lastHandledPasteboardEnvelopeID = envelope.id
-        // Clear the short-lived handoff item immediately so it is never re-imported twice.
+
+        // Stage retryable failures into local PendingCaptures/ before clearing the pasteboard.
+        await ingestDirectSharePayloadsLocked(envelope.payloads, embeddedFiles: envelope.files)
         pb.setItems([], options: [:])
-        await ingestSharePayloads(envelope.payloads, stagedFilesDirectory: nil, embeddedFiles: envelope.files)
     }
 
-    func drainPendingShareCaptures() async {
-        let files = MobileLibraryContainer.listPendingCaptureFiles()
-        guard !files.isEmpty else { return }
+    func drainPendingShareCaptures(includeExhausted: Bool = false) async {
+        guard !isDrainingShareCaptures else { return }
+        isDrainingShareCaptures = true
+        defer { isDrainingShareCaptures = false }
+        await drainPendingShareCapturesLocked(includeExhausted: includeExhausted)
+    }
 
-        var batchPayloads: [(payload: PendingSharePayload, fileURL: URL, dir: URL)] = []
+    private func drainPendingShareCapturesLocked(includeExhausted: Bool) async {
+        let files = MobileLibraryContainer.listPendingCaptureFiles()
+        guard !files.isEmpty else {
+            exhaustedShareCaptureCount = 0
+            return
+        }
+
+        let decoder = JSONDecoder()
+        var report = ShareCaptureBatchReport()
+        var runnableEntries: [(payload: PendingSharePayload, fileURL: URL, dir: URL)] = []
+
         for fileURL in files {
-            guard let data = try? Data(contentsOf: fileURL),
-                  let payload = try? JSONDecoder().decode(PendingSharePayload.self, from: data) else {
-                try? FileManager.default.removeItem(at: fileURL)
+            let data: Data
+            do {
+                data = try Data(contentsOf: fileURL)
+            } catch {
+                // Transient read error: preserve file in place for next foreground retry.
+                report.retainedAutoRetryCount += 1
+                report.recordFirstError(error.localizedDescription)
                 continue
             }
-            batchPayloads.append((payload, fileURL, fileURL.deletingLastPathComponent()))
-        }
-        guard !batchPayloads.isEmpty else { return }
 
-        isIngesting = true
-        showToast("正在导入系统分享内容…", tone: .info)
-        defer { isIngesting = false }
+            let payload: PendingSharePayload
+            do {
+                payload = try decoder.decode(PendingSharePayload.self, from: data)
+            } catch {
+                // Corrupt queue JSON is permanent and unrecoverable: remove once and notify.
+                MobileLibraryContainer.deletePendingCapture(fileURL: fileURL, stagedFileName: nil)
+                report.droppedPermanentCount += 1
+                report.recordFirstError("队列记录已损坏")
+                continue
+            }
+
+            if !includeExhausted && shareCaptureRetryPolicy.isExhausted(attemptCount: payload.attemptCount) {
+                // Exhausted items stay in place untouched until user taps Retry or Discard in the gallery banner.
+                continue
+            }
+            runnableEntries.append((payload, fileURL, fileURL.deletingLastPathComponent()))
+        }
 
         var allImported: [AssetRecord] = []
-        for entry in batchPayloads {
-            let created = await ingestSingleSharePayload(
-                entry.payload,
-                stagedFilesDirectory: entry.dir,
-                embeddedFiles: [:]
-            )
-            allImported.append(contentsOf: created)
-            try? FileManager.default.removeItem(at: entry.fileURL)
-            if let stagedName = entry.payload.stagedFileName {
-                try? FileManager.default.removeItem(at: entry.dir.appending(path: stagedName))
+        if !runnableEntries.isEmpty {
+            isIngesting = true
+            showToast("正在导入系统分享内容…", tone: .info)
+            defer { isIngesting = false }
+
+            for entry in runnableEntries {
+                let outcome = await ingestSingleSharePayload(
+                    entry.payload,
+                    stagedFilesDirectory: entry.dir,
+                    embeddedFiles: [:]
+                )
+                switch outcome {
+                case .succeeded(let created):
+                    allImported.append(contentsOf: created)
+                    report.succeededItemCount += 1
+                    report.importedAssetCount += created.count
+                    MobileLibraryContainer.deletePendingCapture(
+                        fileURL: entry.fileURL,
+                        stagedFileName: entry.payload.stagedFileName
+                    )
+
+                case .failed(let failureKind):
+                    let disposition = shareCaptureRetryPolicy.evaluateFailure(
+                        currentAttempts: entry.payload.attemptCount,
+                        failure: failureKind
+                    )
+                    switch disposition {
+                    case .keepForAutoRetry(let nextAttemptCount, let reason):
+                        var updated = entry.payload
+                        updated.attemptCount = nextAttemptCount
+                        updated.lastAttemptAt = Date()
+                        updated.lastError = reason
+                        try? MobileLibraryContainer.updatePendingCapture(updated, at: entry.fileURL)
+                        report.retainedAutoRetryCount += 1
+                        report.recordFirstError(reason)
+
+                    case .stopAutoRetryKeepInPlace(let nextAttemptCount, let reason):
+                        var updated = entry.payload
+                        updated.attemptCount = nextAttemptCount
+                        updated.lastAttemptAt = Date()
+                        updated.lastError = reason
+                        try? MobileLibraryContainer.updatePendingCapture(updated, at: entry.fileURL)
+                        report.newlyExhaustedCount += 1
+                        report.recordFirstError(reason)
+
+                    case .dropPermanent(let reason):
+                        MobileLibraryContainer.deletePendingCapture(
+                            fileURL: entry.fileURL,
+                            stagedFileName: entry.payload.stagedFileName
+                        )
+                        report.droppedPermanentCount += 1
+                        report.recordFirstError(reason)
+                    }
+                }
+            }
+
+            if !allImported.isEmpty {
+                await reloadAll()
+                await evaluateStackCandidates(for: allImported)
+                if hasConnectedCloudBackend {
+                    Task { await self.syncNow(quiet: true) }
+                }
             }
         }
 
-        if !allImported.isEmpty {
-            await reloadAll()
-            await evaluateStackCandidates(for: allImported)
-            MobileHaptics.success()
-            showToast("已接收来自系统分享的 \(allImported.count) 项素材", tone: .success)
-            if hasConnectedCloudBackend {
-                Task { await self.syncNow(quiet: true) }
-            }
-        }
+        refreshExhaustedShareCaptureCount()
+        presentShareCaptureBatchReport(report)
     }
 
-    private func ingestSharePayloads(
+    private func ingestDirectSharePayloads(
         _ payloads: [PendingSharePayload],
-        stagedFilesDirectory: URL?,
+        embeddedFiles: [String: Data]
+    ) async {
+        guard !payloads.isEmpty else { return }
+        if isDrainingShareCaptures {
+            // Avoid concurrent ingest collision: persist payloads to local PendingCaptures/ so they drain safely.
+            for payload in payloads {
+                let data = payload.stagedFileName.flatMap { embeddedFiles[$0] }
+                _ = try? MobileLibraryContainer.stageFailedDirectPayload(payload, embeddedFileData: data)
+            }
+            return
+        }
+        isDrainingShareCaptures = true
+        defer { isDrainingShareCaptures = false }
+        await ingestDirectSharePayloadsLocked(payloads, embeddedFiles: embeddedFiles)
+    }
+
+    private func ingestDirectSharePayloadsLocked(
+        _ payloads: [PendingSharePayload],
         embeddedFiles: [String: Data]
     ) async {
         guard !payloads.isEmpty else { return }
@@ -1045,24 +1187,131 @@ final class MobileAppStore {
         showToast("正在解析并导入分享内容…", tone: .info)
         defer { isIngesting = false }
 
+        var report = ShareCaptureBatchReport()
         var allImported: [AssetRecord] = []
+
         for payload in payloads {
-            let created = await ingestSingleSharePayload(
+            let outcome = await ingestSingleSharePayload(
                 payload,
-                stagedFilesDirectory: stagedFilesDirectory,
+                stagedFilesDirectory: nil,
                 embeddedFiles: embeddedFiles
             )
-            allImported.append(contentsOf: created)
+            switch outcome {
+            case .succeeded(let created):
+                allImported.append(contentsOf: created)
+                report.succeededItemCount += 1
+                report.importedAssetCount += created.count
+
+            case .failed(let failureKind):
+                let disposition = shareCaptureRetryPolicy.evaluateFailure(
+                    currentAttempts: payload.attemptCount,
+                    failure: failureKind
+                )
+                switch disposition {
+                case .keepForAutoRetry(let nextAttemptCount, let reason):
+                    var updated = payload
+                    updated.attemptCount = nextAttemptCount
+                    updated.lastAttemptAt = Date()
+                    updated.lastError = reason
+                    let mediaData = payload.stagedFileName.flatMap { embeddedFiles[$0] }
+                    _ = try? MobileLibraryContainer.stageFailedDirectPayload(updated, embeddedFileData: mediaData)
+                    report.retainedAutoRetryCount += 1
+                    report.recordFirstError(reason)
+
+                case .stopAutoRetryKeepInPlace(let nextAttemptCount, let reason):
+                    var updated = payload
+                    updated.attemptCount = nextAttemptCount
+                    updated.lastAttemptAt = Date()
+                    updated.lastError = reason
+                    let mediaData = payload.stagedFileName.flatMap { embeddedFiles[$0] }
+                    _ = try? MobileLibraryContainer.stageFailedDirectPayload(updated, embeddedFileData: mediaData)
+                    report.newlyExhaustedCount += 1
+                    report.recordFirstError(reason)
+
+                case .dropPermanent(let reason):
+                    report.droppedPermanentCount += 1
+                    report.recordFirstError(reason)
+                }
+            }
         }
 
         if !allImported.isEmpty {
             await reloadAll()
             await evaluateStackCandidates(for: allImported)
-            MobileHaptics.success()
-            showToast("已接收来自系统分享的 \(allImported.count) 项素材", tone: .success)
             if hasConnectedCloudBackend {
                 Task { await self.syncNow(quiet: true) }
             }
+        }
+
+        refreshExhaustedShareCaptureCount()
+        presentShareCaptureBatchReport(report)
+    }
+
+    func retryExhaustedShareCaptures() async {
+        guard !isRetryingExhaustedShareCaptures, !isDrainingShareCaptures else { return }
+        isRetryingExhaustedShareCaptures = true
+        isDrainingShareCaptures = true
+        defer {
+            isDrainingShareCaptures = false
+            isRetryingExhaustedShareCaptures = false
+        }
+
+        let files = MobileLibraryContainer.listPendingCaptureFiles()
+        let decoder = JSONDecoder()
+        for fileURL in files {
+            guard let data = try? Data(contentsOf: fileURL),
+                  var payload = try? decoder.decode(PendingSharePayload.self, from: data),
+                  shareCaptureRetryPolicy.isExhausted(attemptCount: payload.attemptCount) else {
+                continue
+            }
+            payload.attemptCount = 0
+            payload.lastError = nil
+            try? MobileLibraryContainer.updatePendingCapture(payload, at: fileURL)
+        }
+
+        await drainPendingShareCapturesLocked(includeExhausted: false)
+    }
+
+    func discardExhaustedShareCaptures() async {
+        guard !isDrainingShareCaptures else { return }
+        isDrainingShareCaptures = true
+        defer { isDrainingShareCaptures = false }
+
+        let files = MobileLibraryContainer.listPendingCaptureFiles()
+        let decoder = JSONDecoder()
+        var discardedCount = 0
+        for fileURL in files {
+            guard let data = try? Data(contentsOf: fileURL),
+                  let payload = try? decoder.decode(PendingSharePayload.self, from: data),
+                  shareCaptureRetryPolicy.isExhausted(attemptCount: payload.attemptCount) else {
+                continue
+            }
+            MobileLibraryContainer.deletePendingCapture(
+                fileURL: fileURL,
+                stagedFileName: payload.stagedFileName
+            )
+            discardedCount += 1
+        }
+
+        refreshExhaustedShareCaptureCount()
+        if discardedCount > 0 {
+            MobileHaptics.light()
+            showToast("已丢弃 \(discardedCount) 项未能导入的分享", tone: .info)
+        }
+    }
+
+    private func presentShareCaptureBatchReport(_ report: ShareCaptureBatchReport) {
+        guard let summary = report.summaryToast() else { return }
+        switch summary.tone {
+        case .success:
+            MobileHaptics.success()
+            showToast(summary.message, tone: .success, lineLimit: 3)
+        case .warning:
+            MobileHaptics.warning()
+            showToast(summary.message, tone: .warning, lineLimit: 3)
+        case .error:
+            MobileHaptics.error()
+            showToast(summary.message, tone: .error, lineLimit: 3)
         }
     }
 
@@ -1070,7 +1319,7 @@ final class MobileAppStore {
         _ payload: PendingSharePayload,
         stagedFilesDirectory: URL?,
         embeddedFiles: [String: Data]
-    ) async -> [AssetRecord] {
+    ) async -> SingleShareIngestResult {
         var input: CaptureInput?
         var tempDirToCleanup: URL?
         defer {
@@ -1081,69 +1330,90 @@ final class MobileAppStore {
 
         switch payload.kind {
         case .file:
-            if let name = payload.stagedFileName {
-                let desiredFileName: String = {
-                    if let orig = payload.originalFileName?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !orig.isEmpty {
-                        return orig.replacingOccurrences(of: "/", with: "-")
-                    }
-                    return name
-                }()
-                let tempSubdir = FileManager.default.temporaryDirectory
-                    .appending(path: "share-import-\(UUID().uuidString)", directoryHint: .isDirectory)
-                try? FileManager.default.createDirectory(at: tempSubdir, withIntermediateDirectories: true)
-                tempDirToCleanup = tempSubdir
+            guard let name = payload.stagedFileName, !name.isEmpty else {
+                return .failed(.permanent(reason: "暂存文件已丢失"))
+            }
+            let desiredFileName: String = {
+                if let orig = payload.originalFileName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !orig.isEmpty {
+                    return orig.replacingOccurrences(of: "/", with: "-")
+                }
+                return name
+            }()
+            let tempSubdir = FileManager.default.temporaryDirectory
+                .appending(path: "share-import-\(UUID().uuidString)", directoryHint: .isDirectory)
+            try? FileManager.default.createDirectory(at: tempSubdir, withIntermediateDirectories: true)
+            tempDirToCleanup = tempSubdir
 
-                if let dir = stagedFilesDirectory {
-                    let candidate = dir.appending(path: name)
-                    if FileManager.default.fileExists(atPath: candidate.path) {
-                        let namedCopy = tempSubdir.appending(path: desiredFileName)
-                        if (try? FileManager.default.copyItem(at: candidate, to: namedCopy)) != nil {
-                            input = .fileURL(namedCopy)
-                        } else {
-                            input = .fileURL(candidate)
-                        }
-                    }
-                }
-                if input == nil, let bytes = embeddedFiles[name] {
-                    let namedTempURL = tempSubdir.appending(path: desiredFileName)
-                    if (try? bytes.write(to: namedTempURL, options: .atomic)) != nil {
-                        input = .fileURL(namedTempURL)
+            if let dir = stagedFilesDirectory {
+                let candidate = dir.appending(path: name)
+                if FileManager.default.fileExists(atPath: candidate.path) {
+                    let namedCopy = tempSubdir.appending(path: desiredFileName)
+                    if (try? FileManager.default.copyItem(at: candidate, to: namedCopy)) != nil {
+                        input = .fileURL(namedCopy)
+                    } else {
+                        input = .fileURL(candidate)
                     }
                 }
             }
+            if input == nil, let bytes = embeddedFiles[name] {
+                let namedTempURL = tempSubdir.appending(path: desiredFileName)
+                do {
+                    try bytes.write(to: namedTempURL, options: .atomic)
+                    input = .fileURL(namedTempURL)
+                } catch {
+                    return .failed(.retryable(reason: error.localizedDescription))
+                }
+            }
+            if input == nil {
+                return .failed(.permanent(reason: "暂存文件已丢失"))
+            }
+
         case .webURL:
-            if let raw = payload.urlString, let parsed = WebURLParser.parse(raw) ?? URL(string: raw) {
-                input = .webURL(parsed, title: payload.title, notes: payload.notes)
+            guard let raw = payload.urlString?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty,
+                  let parsed = WebURLParser.parse(raw) ?? URL(string: raw),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                return .failed(.permanent(reason: "分享内容为空或无法解析"))
             }
+            input = .webURL(parsed, title: payload.title, notes: payload.notes)
+
         case .text:
-            if let text = payload.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-                if let extracted = WebURLParser.extractWebURL(from: text) {
-                    input = .webURL(extracted, title: payload.title, notes: payload.notes ?? text)
-                } else {
-                    input = .textSnippet(
-                        title: payload.title ?? String(text.prefix(48)),
-                        text: text,
-                        sourceURL: payload.urlString
-                    )
-                }
+            guard let text = payload.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else {
+                return .failed(.permanent(reason: "分享内容为空或无法解析"))
+            }
+            if let extracted = WebURLParser.extractWebURL(from: text) {
+                input = .webURL(extracted, title: payload.title, notes: payload.notes ?? text)
+            } else {
+                input = .textSnippet(
+                    title: payload.title ?? String(text.prefix(48)),
+                    text: text,
+                    sourceURL: payload.urlString
+                )
             }
         }
 
-        guard let input else { return [] }
+        guard let input else {
+            return .failed(.permanent(reason: "分享内容为空或无法解析"))
+        }
         do {
             var imported = try await engine.ingest([input], targetFolderID: payload.targetFolderID, targetBoardID: nil)
-            if !payload.tags.isEmpty, !imported.isEmpty {
+            guard !imported.isEmpty else {
+                return .failed(.retryable(reason: "未生成可入库的素材记录"))
+            }
+            if !payload.tags.isEmpty {
+                // Asset is already committed; best-effort tag attachment must not fail the queue item or create duplicates.
                 if let patched = try? await engine.updateAssets(
                     AssetBatchPatch(assetIDs: imported.map(\.id), addTags: payload.tags)
                 ) {
                     imported = patched
                 }
             }
-            return imported
+            return .succeeded(imported)
         } catch {
-            showToast("导入分享内容失败：\(error.localizedDescription)", tone: .error)
-            return []
+            return .failed(.retryable(reason: error.localizedDescription))
         }
     }
 

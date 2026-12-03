@@ -972,6 +972,7 @@ struct MasonryGalleryView: View {
     @State private var singleMoveAsset: AssetRecord?
     @State private var isBatchBoardSheetPresented = false
     @State private var confirmPermanentDelete = false
+    @State private var isDiscardExhaustedSharesAlertPresented = false
     /// Set while a batch trash / restore / delete is in flight so repeated taps cannot submit it twice.
     @State private var isBatchWriteInFlight = false
     @State private var singleDeleteAssetID: UUID?
@@ -1017,6 +1018,10 @@ struct MasonryGalleryView: View {
 
     private var isReorderModeActive: Bool {
         store.isReorderMode && canReorderGallery
+    }
+
+    private var showsExhaustedShareCapturesBanner: Bool {
+        assetsOverride == nil && store.exhaustedShareCaptureCount > 0
     }
 
     private func enterReorderMode() {
@@ -1626,16 +1631,6 @@ struct MasonryGalleryView: View {
                                 )
                         }
 
-                        if isReorderModeActive {
-                            GalleryReorderModeBanner {
-                                MobileHaptics.light()
-                                reorderSession = nil
-                                store.isReorderMode = false
-                            }
-                            .padding(.top, showPhotosFloatingHeader && !effectiveHeaderRetracted ? (isCompact ? 78 : 84) : 12)
-                            .transition(.opacity.combined(with: .move(edge: .top)))
-                        }
-
                         if let badgeLabel = pinchController.activeBadgeLabel {
                             Text(badgeLabel)
                                 .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
@@ -1734,6 +1729,39 @@ struct MasonryGalleryView: View {
                     : nil,
                 value: isShowingEmptyState
             )
+
+            let showReorderBanner = isReorderModeActive && store.activeGalleryLayoutMode != .compactList && !isShowingEmptyState
+            if showsExhaustedShareCapturesBanner || showReorderBanner {
+                VStack(spacing: 8) {
+                    if showsExhaustedShareCapturesBanner {
+                        exhaustedShareCapturesBanner
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+                    if showReorderBanner {
+                        GalleryReorderModeBanner {
+                            MobileHaptics.light()
+                            reorderSession = nil
+                            store.isReorderMode = false
+                        }
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+                }
+                .padding(.horizontal, MobileTheme.Space.md)
+                .padding(
+                    .top,
+                    showPhotosFloatingHeader && !effectiveHeaderRetracted
+                        ? (store.hasActiveFilters ? 118 : (isCompact ? 78 : 84))
+                        : 12
+                )
+                .animation(
+                    MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion),
+                    value: store.exhaustedShareCaptureCount
+                )
+                .animation(
+                    MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion),
+                    value: showReorderBanner
+                )
+            }
 
             if store.isMultiSelectMode {
                 VStack {
@@ -1909,6 +1937,59 @@ struct MasonryGalleryView: View {
         } message: {
             Text("彻底删除后将无法从回收站恢复。")
         }
+        .alert("丢弃未能导入的分享？", isPresented: $isDiscardExhaustedSharesAlertPresented) {
+            Button("丢弃", role: .destructive) {
+                Task { await store.discardExhaustedShareCaptures() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将永久删除这 \(store.exhaustedShareCaptureCount) 项未能导入的分享记录和暂存文件，操作不可撤销。")
+        }
+    }
+
+    private var exhaustedShareCapturesBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(MobileTheme.warning(for: colorScheme))
+
+            Text("\(store.exhaustedShareCaptureCount) 项分享未能导入")
+                .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            Rectangle()
+                .fill(MobileTheme.hairline(for: colorScheme))
+                .frame(width: MobileTheme.hairlineWidth, height: 16)
+
+            Button {
+                MobileHaptics.light()
+                Task { await store.retryExhaustedShareCaptures() }
+            } label: {
+                if store.isRetryingExhaustedShareCaptures {
+                    HStack(spacing: 4) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                        Text("重试中")
+                    }
+                } else {
+                    Text("重试")
+                }
+            }
+            .buttonStyle(MobileButtonStyle(.accent, size: .xs))
+            .disabled(store.isRetryingExhaustedShareCaptures)
+
+            Button("丢弃", role: .destructive) {
+                MobileHaptics.light()
+                isDiscardExhaustedSharesAlertPresented = true
+            }
+            .buttonStyle(MobileButtonStyle(.destructive, size: .xs))
+            .disabled(store.isRetryingExhaustedShareCaptures)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .charkleFloatingCapsule(interactive: true)
     }
 
     /// Starts batch tagging and leaves multi-select once it is running (a rejected request, such as AI not
