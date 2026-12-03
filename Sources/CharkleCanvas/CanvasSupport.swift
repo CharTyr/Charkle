@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 /// Module metadata for CharkleCanvas.
 public struct CharkleCanvasModuleInfo: Sendable {
-    public static let version = "1.6.0"
+    public static let version = "1.6.1"
 }
 
 /// Calm neutral studio checkerboard stage for alpha-transparent PNG / SVG / WebP / GIF / Design assets:

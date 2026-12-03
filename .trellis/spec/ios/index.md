@@ -2,7 +2,7 @@
 
 > **适用范围**：`ios/CharkleMobile/`（App）与 `ios/CharkleShareExtension/`（分享扩展）。
 > **前置必读**：[`ios/README.md`](../../../ios/README.md)、[`DESIGN.md`](../../../DESIGN.md)、[`backend/index.md`](../backend/index.md)（共享 `CharkleCore`）、[`cross-platform/index.md`](../cross-platform/index.md)。
-> **基线**：iOS / iPadOS `v1.6.0`（Build 14），iOS 18+，Swift 6，`SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor`。
+> **基线**：iOS / iPadOS `v1.6.1`（Build 15），iOS 18+，Swift 6，`SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor`。
 
 ---
 

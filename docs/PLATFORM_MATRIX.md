@@ -8,8 +8,8 @@
 
 | 平台 / 组件 | 代码目录 | 当前版本 | 底层技术栈 | 发布形态 |
 | :--- | :--- | :--- | :--- | :--- |
-| **macOS 原生端** | `Sources/` | **`v1.6.0`**（Build 14） | Swift 6.2 · SwiftUI + AppKit + Metal · `CharkleCore` | `Charkle-*-arm64.dmg` + 应用内自更新 |
-| **iOS / iPadOS 原生端** | `ios/` | **`v1.6.0`**（Build 14） | Swift 6.2 · SwiftUI + UIKit · 共享 `CharkleCore` | Xcode / TestFlight / IPA |
+| **macOS 原生端** | `Sources/` | **`v1.6.1`**（Build 15） | Swift 6.2 · SwiftUI + AppKit + Metal · `CharkleCore` | `Charkle-*-arm64.dmg` + 应用内自更新 |
+| **iOS / iPadOS 原生端** | `ios/` | **`v1.6.1`**（Build 15） | Swift 6.2 · SwiftUI + UIKit · 共享 `CharkleCore` | Xcode / TestFlight / IPA |
 | **Windows 原生端** | `windows/` | **`v1.6.0`** | Tauri v2 · Rust 1.85 (`charkle-core`) · React 19 Fluent 2 | `Charkle_*_x64-setup.exe`（NSIS）+ 应用内自更新 |
 | **Android 原生端** | `android/` | **`v1.6.0`** | Kotlin · Jetpack Compose M3 Expressive · UniFFI 共享 `charkle-core` | Debug / Release APK（arm64-v8a / x86_64） |
 | **Web / Cloudflare Workers** | `web/` | **`v1.0` + R4 / R2 演进** | TypeScript · Node.js `node:sqlite` + Hono + React 19 / Cloudflare DO + R2 | Docker 镜像 / Cloudflare Workers |
@@ -44,16 +44,16 @@
 | **无 AI 全媒体智能去重（8 类媒体、保最高质量、无损合并）** | ✅ | ✅（Core 能力） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **`.eaglepack` / `.library` 素材包无损导入** | ✅ | ✅（Core 能力） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **多后端 `/.charkle/` 同步（GDrive / iCloud / WebDAV / Local + 片段 HLC 合并）** | ✅（含 `gdirect`） | ✅（含 iCloud 原生容器） | ✅（含 Win iCloud / `gdirect`） | 🚧（GDrive / WebDAV / SAF） | ✅（GDrive / WebDAV / R2） |
-| **可读原文件、旧布局迁移与缓存保护** | 已实现（dev） | 已实现（dev，共享 Core） | 📋 | 📋 | — |
-| **原件内容替换与同步冲突入历史版本** | 已实现（dev） | 已实现（dev，共享 Core） | 📋 | 📋 | — |
-| **原位外部编辑检测与自动刷新** | 已实现（dev） | —（系统打开交接） | 📋 | —（私有原件只读交接） | — |
-| **系统打开原件、标题联动改名与本地导入复制/移动** | 已实现（dev） | 已实现（dev，系统打开方式与「文件」导入） | 已实现（dev，`3e26817`） | 已实现（dev，`c1add8e`） | — |
-| **连接（索引）式本地素材导入与仅云同步携带原件** | 已实现（dev，`bd03982`） | —（移动端沙盒不适用） | 📋（见 `12-03-windows-linked-original-import-cloud-sync`） | —（移动端沙盒不适用） | — |
-| **批量原文件导出（无上限拖出 / 剪贴板拷贝与批量分享 / 云端原件单次交付 / 下载活动面板）** | 已实现（dev，`56316de` / `82d85c2`） | 已实现 Core（共享 `CharkleCore` 租约与单飞进度） | 已实现（dev，`3e26817`） | 已实现（dev，`c1add8e`） | — |
-| **核心层废纸篓永久删除守卫（R4：非废纸篓原子跳过 + 结构化回执 + 去重豁免）** | 已实现（dev，`b7759df`） | 已实现（dev，`e2b0c1c`，接入 `PermanentDeleteResult` 与 C5 文案） | 📋（见 `12-03-windows-data-safety`） | 📋（见 `12-03-android-data-safety`） | — |
-| **素材库打开失败阻断恢复页与零写入隔离（R2：移除生产占位回退）** | 已实现（dev，`9ef82d4`） | 已实现（dev，`546da2a`，`MobileLibraryRecoveryView` D5/C6） | 📋（见 `12-03-windows-data-safety`） | 📋（见 `12-03-android-data-safety`） | — |
-| **情绪板保存失败保稿、退避自动重试与全路径离开拦截（R1）** | 已实现（dev，`9ef82d4`） | 已实现（dev，`4ea1c62` / `70907f2`，全离开路径 C1–C3 / D2 + 后台刷盘 + R3 分享按项保留重试） | 📋（见 `12-03-windows-data-safety`） | 📋（见 `12-03-android-data-safety`） | — |
-| **首次启动轻量上手引导与移除预置示例种子（两屏向导 / 空库上手卡片 / 一次性情境提示）** | 已实现（dev，`9abf9bd`） | 已实现（dev，`3b4f758` / `d3077b2`，含移除 Swift Core 种子） | 📋（见 `12-03-windows-first-run-quickstart`） | 📋（见 `12-03-android-first-run-quickstart`） | —（暂缓） |
+| **可读原文件、旧布局迁移与缓存保护** | ✅（`v1.6.1`） | ✅（`v1.6.1`，共享 Core） | 📋 | 📋 | — |
+| **原件内容替换与同步冲突入历史版本** | ✅（`v1.6.1`） | ✅（`v1.6.1`，共享 Core） | 📋 | 📋 | — |
+| **原位外部编辑检测与自动刷新** | ✅（`v1.6.1`） | —（系统打开交接） | 📋 | —（私有原件只读交接） | — |
+| **系统打开原件、标题联动改名与本地导入复制/移动** | ✅（`v1.6.1`） | ✅（`v1.6.1`，系统打开方式与「文件」导入） | 已实现（dev，`3e26817`） | 已实现（dev，`c1add8e`） | — |
+| **连接（索引）式本地素材导入与仅云同步携带原件** | ✅（`v1.6.1`） | —（移动端沙盒不适用） | 📋（见 `12-03-windows-linked-original-import-cloud-sync`） | —（移动端沙盒不适用） | — |
+| **批量原文件导出（无上限拖出 / 剪贴板拷贝与批量分享 / 云端原件单次交付 / 下载活动面板）** | ✅（`v1.6.1`） | ✅（Core 租约与单飞进度） | 已实现（dev，`3e26817`） | 已实现（dev，`c1add8e`） | — |
+| **核心层废纸篓永久删除守卫（R4：非废纸篓原子跳过 + 结构化回执 + 去重豁免）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，接入 `PermanentDeleteResult` 与 C5 文案） | 📋（见 `12-03-windows-data-safety`） | 📋（见 `12-03-android-data-safety`） | — |
+| **素材库打开失败阻断恢复页与零写入隔离（R2：移除生产占位回退）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，`MobileLibraryRecoveryView` D5/C6） | 📋（见 `12-03-windows-data-safety`） | 📋（见 `12-03-android-data-safety`） | — |
+| **情绪板保存失败保稿、退避自动重试与全路径离开拦截（R1）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，全离开路径 C1–C3 / D2 + 后台刷盘 + R3 分享按项保留重试） | 📋（见 `12-03-windows-data-safety`） | 📋（见 `12-03-android-data-safety`） | — |
+| **首次启动轻量上手引导与移除预置示例种子（两屏向导 / 空库上手卡片 / 一次性情境提示）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，含移除 Swift Core 种子） | 📋（见 `12-03-windows-first-run-quickstart`） | 📋（见 `12-03-android-first-run-quickstart`） | —（暂缓） |
 | **平台原生零摩擦采集** | ✅（3 档刘海浮窗 + 全局截图/剪贴板） | ✅（Share Extension + 相册/相机） | ✅（顶边抽屉 + OLE 拖出 + 全局截图） | 🚧（ShareActivity + 磁贴 + 微件） | ✅（浏览器扩展 / 拖拽） |
 | **同机免密浏览器扩展桥接（7 平台社媒批量采集，含抖音 `v1.4.0`）** | ✅（Safari + Chromium） | — | ✅（Chromium / Edge） | — | ✅（REST Token 连接） |
 | **Pure MCP v2（10 工具双通道 `stdio` + Streamable HTTP + `rollback_run`）** | ✅（`charkle-cli`） | — | ✅（`charkle-cli.exe`） | — | 🚧（见 Pure MCP v2 任务单） |
