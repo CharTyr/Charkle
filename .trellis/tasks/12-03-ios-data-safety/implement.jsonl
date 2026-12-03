@@ -1,0 +1,7 @@
+{"file": ".trellis/tasks/12-03-cross-platform-data-safety-failure-states/prd.md", "reason": "Parent PRD defining R1-R4, AC IDs, and locked decisions D1-D4"}
+{"file": ".trellis/spec/ios/index.md", "reason": "iOS/iPadOS pbxproj registration, Swift 6 MainActor rules, write outcome contracts, custom order handoff, and UI parity scan rules"}
+{"file": ".trellis/spec/backend/index.md", "reason": "CharkleCore zero-SwiftUI boundary and shared Apple core development rules"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "CharkleCore typed errors, atomic file write/replace invariants, and deletion suppression guardrails"}
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "@Observable store ownership boundaries and observer lifecycle"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "/.charkle/ sync wire contract and cross-platform data safety parity"}
+{"file": "ios/README.md", "reason": "iOS/iPadOS architecture overview, Share Extension scope, and related core tests"}

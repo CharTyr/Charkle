@@ -1,0 +1,31 @@
+{
+  "id": "first-run-quickstart-remove-sample-seed",
+  "name": "first-run-quickstart-remove-sample-seed",
+  "title": "首次启动轻量上手引导与移除内置示例内容",
+  "description": "首次打开 Charkle 时以不打扰的方式教会从没用过素材库的用户上手，同时不再预置示例素材、情绪板与文件夹",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": "macos",
+  "priority": "P2",
+  "creator": "CharTyr",
+  "assignee": "CharTyr",
+  "createdAt": "2026-12-03",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-03-macos-first-run-quickstart",
+    "12-03-windows-first-run-quickstart",
+    "12-03-ios-first-run-quickstart",
+    "12-03-android-first-run-quickstart"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

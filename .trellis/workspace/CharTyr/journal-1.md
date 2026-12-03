@@ -310,3 +310,28 @@ Originals stored as Originals/<UUID>/<name> with a one-time migration (real libr
 ### Status
 
 [OK] **Completed**
+
+
+## Session 9: macOS & iOS 首次启动轻量引导落地与移除内置示例种子
+<!-- trellis-session: v=2 fp=77f5cef412e46415 -->
+
+**Date**: 2026-12-03
+**Task**: macOS & iOS 首次启动轻量引导落地与移除内置示例种子
+**Package**: macos
+**Branch**: `dev`
+
+### Summary
+
+完成 macOS 两屏精简首启向导（存储 + 刘海托盘单次演示）、空库上手卡片与 H1–H3 一次性情境胶囊（含隔离实机验证与测试宿主默认钥匙串内存隔离），完成 iOS 空库上手卡片、相册/链接采集焦点直达与长按轻提示，并彻底移除 Swift 核心内置示例种子与迁移测试夹具切换；Windows 与 Android 保留纯需求任务交接。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `9abf9bd` | feat(macos,core): slim first-run onboarding, stop sample seeding and add quickstart hints |
+| `3b4f758` | refactor(core,ios,tests): retire sample library seeder and migrate storage tests to fixture |
+| `d3077b2` | feat(ios): add empty-library quickstart card, capture focus routing and long-press hint |
+
+### Status
+
+[OK] **Completed**

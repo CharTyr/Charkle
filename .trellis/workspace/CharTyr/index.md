@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 8
+- **Total Sessions**: 9
 - **Last Active**: 2026-12-03
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~312 | Active |
+| `journal-1.md` | ~337 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 9 | 2026-12-03 | macOS & iOS 首次启动轻量引导落地与移除内置示例种子 | `9abf9bd`, `3b4f758`, `d3077b2` | `dev` |
 | 8 | 2026-12-03 | 跨端同步规范补全：Windows 连接导入规格与批量导出收口加固（对齐 82d85c2） | `f837ce7`, `ee78d8f` | `dev` |
 | 7 | 2026-12-03 | macOS 连接（索引）式本地素材导入与仅云同步上传 | `bd03982`, `d30510e` | `dev` |
 | 6 | 2026-12-03 | macOS 批量原件导出审查修复 | `82d85c2` | `dev` |

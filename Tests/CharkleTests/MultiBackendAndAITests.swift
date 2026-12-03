@@ -71,8 +71,8 @@ struct MultiBackendAndAITests {
         let db = try LibraryDatabase(url: appSupport.appending(path: "Library.sqlite3"))
         let engine = LiveCharkleEngine(database: db, media: media)
 
-        // Seed sample library locally (assets, folders, moodboard)
-        _ = try await engine.seedSampleLibraryIfEmpty()
+        // Populate migration fixture locally (assets, folders including Typography, Inbox, moodboard)
+        try await SampleLibraryFixture.populateMigrationFixture(in: engine)
 
         // 1. Migrate to Pure Local Folder at custom path
         let localConfig = DriveSyncConfig(

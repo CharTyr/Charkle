@@ -4,10 +4,17 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+enum MobileCaptureInitialFocus: Hashable, Sendable {
+    case general
+    case photos
+    case link
+}
+
 /// Multi-source mobile capture hub: Photos multi-select, Camera, Files, 1-tap Clipboard,
 /// and Web / Xiaohongshu / X / GitHub link or share copy ingestion.
 struct CaptureSheetView: View {
     @Bindable var store: MobileAppStore
+    var initialFocus: MobileCaptureInitialFocus = .general
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
@@ -17,16 +24,20 @@ struct CaptureSheetView: View {
     @State private var tagsText: String = ""
     @State private var stagedTags: [String] = []
     @State private var photoItems: [PhotosPickerItem] = []
+    @State private var isPhotosPickerPresented = false
     @State private var isFileImporterPresented = false
     @State private var pendingFileImport: MobileLocalImportRequest?
     @State private var isCameraPresented = false
     @State private var autoExtractSocialMedia = false
     @State private var isFolderPickerPresented = false
     @State private var hasInitializedFolder = false
+    @State private var hasAppliedInitialFocus = false
+    @FocusState private var isLinkFieldFocused: Bool
 
     var body: some View {
         NavigationStack {
-            ScrollView {
+            ScrollViewReader { scrollProxy in
+                ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     // 1. Target destination picker (top-level roots + hierarchical picker sheet)
                     VStack(alignment: .leading, spacing: 8) {
@@ -83,11 +94,9 @@ struct CaptureSheetView: View {
                             .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
 
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                            PhotosPicker(
-                                selection: $photoItems,
-                                maxSelectionCount: 20,
-                                matching: .any(of: [.images, .videos])
-                            ) {
+                            Button {
+                                isPhotosPickerPresented = true
+                            } label: {
                                 CaptureSourceTileView(
                                     icon: "photo.on.rectangle.angled",
                                     title: "从相册导入",
@@ -148,6 +157,7 @@ struct CaptureSheetView: View {
                             text: $rawLinkText,
                             axis: .vertical
                         )
+                        .focused($isLinkFieldFocused)
                         .lineLimit(3...5)
                         .font(.system(size: 14))
                         .padding(12)
@@ -266,24 +276,50 @@ struct CaptureSheetView: View {
                         .buttonStyle(MobileTactileButtonStyle())
                         .disabled(rawLinkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isIngesting)
                     }
+                    .id("capture-link-section")
                 }
                 .padding(16)
-            }
-            .charkleDismissKeyboardOnScroll()
-            .background(MobileTheme.galleryGround(for: colorScheme))
-            .navigationTitle("采集素材")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
                 }
-            }
-            .onAppear {
-                guard !hasInitializedFolder else { return }
-                hasInitializedFolder = true
-                selectedFolderID = store.activeFolderIDForCapture
-            }
-            .onChange(of: photoItems) { _, items in
+                .charkleDismissKeyboardOnScroll()
+                .background(MobileTheme.galleryGround(for: colorScheme))
+                .navigationTitle("采集素材")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { dismiss() }
+                    }
+                }
+                .onAppear {
+                    guard !hasInitializedFolder else { return }
+                    hasInitializedFolder = true
+                    selectedFolderID = store.activeFolderIDForCapture
+                }
+                .task {
+                    guard !hasAppliedInitialFocus else { return }
+                    hasAppliedInitialFocus = true
+                    switch initialFocus {
+                    case .general:
+                        break
+                    case .photos:
+                        try? await Task.sleep(for: .milliseconds(120))
+                        guard !Task.isCancelled else { return }
+                        isPhotosPickerPresented = true
+                    case .link:
+                        try? await Task.sleep(for: .milliseconds(140))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(MobileMotion.settleStrong) {
+                            scrollProxy.scrollTo("capture-link-section", anchor: .top)
+                        }
+                        isLinkFieldFocused = true
+                    }
+                }
+                .photosPicker(
+                    isPresented: $isPhotosPickerPresented,
+                    selection: $photoItems,
+                    maxSelectionCount: 20,
+                    matching: .any(of: [.images, .videos])
+                )
+                .onChange(of: photoItems) { _, items in
                 guard !items.isEmpty else { return }
                 Task { await importSelectedPhotos(items) }
             }
@@ -315,6 +351,7 @@ struct CaptureSheetView: View {
                     }
                 }
                 .ignoresSafeArea()
+                }
             }
         }
     }

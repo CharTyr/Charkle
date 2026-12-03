@@ -217,7 +217,7 @@ struct GoogleDriveSyncSettingsView: View {
                     Text("缩略图常驻本机实现瞬开翻找，高清原图按需拉取并自动按上限回收；已置顶离线原图永不自动清理。")
                 }
 
-                // 6. System Share Extension & Demo
+                // 6. System Share Extension
                 Section("快捷采集提示") {
                     VStack(alignment: .leading, spacing: 6) {
                         Label("支持系统「分享面板」随手收藏", systemImage: "square.and.arrow.up.on.square")
@@ -227,12 +227,6 @@ struct GoogleDriveSyncSettingsView: View {
                             .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                     }
                     .padding(.vertical, 4)
-
-                    if store.assets.isEmpty {
-                        Button("载入精选示例素材库") {
-                            Task { await store.seedSampleLibrary() }
-                        }
-                    }
                 }
             }
         }
