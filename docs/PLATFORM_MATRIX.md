@@ -75,9 +75,10 @@
 
 以下任务单位于仓库 `.trellis/tasks/`，新成员可直接按需认领或查看历史交接背景：
 
-### 当前待推进 / 进行中重点任务（共 17 项）
+### 当前待推进 / 进行中重点任务（共 18 项）
 | 任务目录 | 目标平台 | 状态 | 核心内容 |
 | :--- | :--- | :--- | :--- |
+| [`12-03-windows-batch-export-delivery-and-hash-fixes`](../.trellis/tasks/12-03-windows-batch-export-delivery-and-hash-fixes/prd.md) | Windows / Rust Core | **规划待认领** | 同步 macOS `82d85c2` 审查修复：主后端按需下载强校验 `content_hash`、STA 重入 `GetData(CF_HDROP)` 深度计数不漏交付、下载/交付双阶段面板分离（区分写入失败与交付超时）及单次拖放幂等汇总提示 |
 | [`12-03-windows-linked-original-import-cloud-sync`](../.trellis/tasks/12-03-windows-linked-original-import-cloud-sync/prd.md) | Windows | **规划待认领** | 连接（索引）式本地素材导入：不移动、不复制源文件，NTFS File ID 移位自愈，`LocalOnly` 零外拷、仅云同步时从源目录携带上传原件（见 [`LINKED_ORIGINAL_IMPORT_SYNC_SPEC.md`](LINKED_ORIGINAL_IMPORT_SYNC_SPEC.md)） |
 | [`12-01-windows-batch-export-drag-copy-originals`](../.trellis/tasks/12-01-windows-batch-export-drag-copy-originals/prd.md) | Windows | **已随 `3e26817` 落地（待负责人验收归档）** | 无上限原件拖出与 `Ctrl+C` 并发准备、OLE 虚拟文件 + 悬停零阻塞延迟 `CF_HDROP` 云端单次交付、缓存租约与 Fluent 2 下载活动面板 |
 | [`12-01-android-batch-export-share-and-download-activity`](../.trellis/tasks/12-01-android-batch-export-share-and-download-activity/prd.md) | Android | **规划待认领** | 移除分享/外开缩略图回退、画廊多选无上限批量原件分享（`ClipData` 读授权 + 5 分钟缓存租约）与 M3 下载活动浮层 |
