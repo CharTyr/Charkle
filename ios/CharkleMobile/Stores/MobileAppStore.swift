@@ -2883,39 +2883,44 @@ final class MobileAppStore {
         return false
     }
 
-    /// Deletes for good and reports the number that actually existed (others may be gone already).
+    /// Permanently deletes trashed assets through the Core trash-only guard and reports real C4/C5 outcomes.
     @discardableResult
     func permanentlyDelete(ids: [UUID]) async -> Bool {
-        let uniqueIDs = Array(Set(ids))
+        var seen = Set<UUID>()
+        let uniqueIDs = ids.filter { seen.insert($0).inserted }
         guard !uniqueIDs.isEmpty else {
             showToast("没有可删除的素材", tone: .warning)
             return false
         }
-        var existingIDs: [UUID] = []
-        for id in uniqueIDs where (try? await engine.fetchAsset(id: id)) != nil {
-            existingIDs.append(id)
+        let result: PermanentDeleteResult
+        do {
+            result = try await engine.permanentlyDeleteTrashedAssets(ids: uniqueIDs)
+        } catch {
+            MobileHaptics.error()
+            showToast("彻底删除失败：\(error.localizedDescription)", tone: .error)
+            return false
         }
-        guard !existingIDs.isEmpty else {
-            showToast("素材已不存在，可能已在其他设备上删除", tone: .warning)
+        guard result.deletedCount > 0 else {
+            if result.skippedCount > 0 {
+                showToast("所选素材已不在回收站，未删除", tone: .warning)
+            }
             await reloadAll()
             return false
         }
-        do {
-            try await engine.permanentlyDeleteAssets(ids: existingIDs)
-        } catch {
-            MobileHaptics.error()
-            showToast("删除失败：\(error.localizedDescription)", tone: .error)
-            return false
-        }
-        selectedAssetIDs.subtract(uniqueIDs)
-        if let sel = selectedAssetID, uniqueIDs.contains(sel) {
+        let deletedSet = Set(result.deletedIDs)
+        selectedAssetIDs.subtract(deletedSet)
+        if let sel = selectedAssetID, deletedSet.contains(sel) {
             selectedAssetID = nil
         }
-        // Reload first so a deleted stack primary hands its slot to the surviving version, then drop the dead IDs.
+        // Reload first so a deleted stack primary hands its slot to the surviving version, then drop only deleted IDs.
         await reloadAll()
-        removeFromCustomOrder(Set(existingIDs))
+        removeFromCustomOrder(deletedSet)
         MobileHaptics.warning()
-        showToast("已永久删除 \(existingIDs.count) 项素材", tone: .info)
+        if result.skippedCount > 0 {
+            showToast("已彻底删除 \(result.deletedCount) 项素材，\(result.skippedCount) 项已不在回收站，未删除", tone: .warning)
+        } else {
+            showToast("已彻底删除 \(result.deletedCount) 项素材", tone: .success)
+        }
         if hasConnectedCloudBackend {
             Task { await self.syncNow(quiet: true) }
         }

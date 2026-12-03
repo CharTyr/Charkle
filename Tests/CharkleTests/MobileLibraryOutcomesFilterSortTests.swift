@@ -172,7 +172,7 @@ struct MobileLibraryOutcomesFilterSortTests {
         // A stack's new representative inherits the old one's slot (delete, trash, other devices).
         #expect(order.contains("func handOffCustomOrderSlots(from previous: [AssetRecord], to current: [AssetRecord])"))
         #expect(store.contains("handOffCustomOrderSlots(from: allActiveRepresentatives, to: globalFolded)"))
-        #expect(store.contains("await reloadAll()\n        removeFromCustomOrder(Set(existingIDs))"))
+        #expect(store.contains("await reloadAll()\n        removeFromCustomOrder(deletedSet)"))
         #expect(order.contains("showToast(\"已切换为自定义排序\", tone: .info, actionTitle: \"撤销\")"))
         for source in [gallery, filterBar] {
             #expect(!source.contains("store.criteria.sortBy = "))

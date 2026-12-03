@@ -1909,9 +1909,8 @@ struct MasonryGalleryView: View {
                 let ids = Array(store.selectedAssetIDs)
                 Task {
                     defer { isBatchWriteInFlight = false }
-                    if await store.permanentlyDelete(ids: ids) {
+                    if await store.permanentlyDelete(ids: ids), store.selectedAssetIDs.isEmpty {
                         store.isMultiSelectMode = false
-                        store.selectedAssetIDs.removeAll()
                     }
                 }
             }

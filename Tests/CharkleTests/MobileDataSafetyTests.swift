@@ -4,6 +4,14 @@ import Testing
 
 @Suite("iOS Data Safety (R1 / R2 / R3 / R4)")
 struct MobileDataSafetyTests {
+    private static let repoRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent() // CharkleTests
+        .deletingLastPathComponent() // Tests
+        .deletingLastPathComponent() // repo root
+
+    private func readSource(_ relativePath: String) throws -> String {
+        try String(contentsOf: Self.repoRoot.appending(path: relativePath), encoding: .utf8)
+    }
 
     // MARK: - R1: MoodboardSaveGuardState (C1 / C2 / C3)
 
@@ -267,5 +275,169 @@ struct MobileDataSafetyTests {
         let permToast = allPermanent.summaryToast()
         #expect(permToast?.message == "1 项分享内容已失效或无法解析，已移除：暂存文件已丢失")
         #expect(permToast?.tone == .error)
+    }
+
+    // MARK: - iOS Source Contract Assertions (R1 / R2 / R3 / R4)
+
+    @Test("R2 iOS contract: CharkleMobileApp removes try!/:memory:/CharkleFallback and MobileLibraryRecoveryView satisfies C6/D5 and pbxproj registration")
+    func iosR2RecoveryContracts() throws {
+        let app = try readSource("ios/CharkleMobile/App/CharkleMobileApp.swift")
+        let recovery = try readSource("ios/CharkleMobile/Views/MobileLibraryRecoveryView.swift")
+        let pbxproj = try readSource("ios/CharkleMobile.xcodeproj/project.pbxproj")
+
+        // AC4: No try!, no :memory:, no CharkleFallback
+        #expect(!app.contains("try!"))
+        #expect(!app.contains(":memory:"))
+        #expect(!app.contains("CharkleFallback"))
+        #expect(app.contains("MobileLibraryBootstrapper"))
+        #expect(app.contains("LibraryOpenFailure.classify("))
+        #expect(app.contains("MobileLibraryRecoveryView("))
+        #expect(app.contains("bootstrapper.recordBlockedOpenURL()"))
+        #expect(app.contains(".id(ObjectIdentifier(store))"))
+
+        // C6 & D5: exact title, collapsible technical details, monospaced path, ONLY 2 buttons
+        #expect(recovery.contains("\"无法打开素材库\""))
+        #expect(recovery.contains("\"技术详情\""))
+        #expect(recovery.contains("failure.databaseURL.path"))
+        #expect(recovery.contains("design: .monospaced"))
+        #expect(recovery.contains("\"重试\""))
+        #expect(recovery.contains("\"复制路径与错误信息\""))
+        #expect(recovery.contains("failure.diagnosticCopyText()"))
+        #expect(!recovery.contains("导出诊断备份"))
+        #expect(!recovery.contains("ActivityShareSheet"))
+        #expect(!recovery.contains("exit("))
+
+        // pbxproj registration across all 4 sections
+        #expect(pbxproj.contains("/* MobileLibraryRecoveryView.swift in Sources */"))
+        #expect(pbxproj.contains("path = MobileLibraryRecoveryView.swift;"))
+        let occurrences = pbxproj.components(separatedBy: "MobileLibraryRecoveryView.swift").count - 1
+        #expect(occurrences >= 4, "MobileLibraryRecoveryView.swift must be registered in all 4 pbxproj sections")
+    }
+
+    @Test("R3 iOS contract: backward-compatible share queue, in-place retry retention, Path B staging, and D6 gallery banner")
+    func iosR3ShareCaptureContracts() throws {
+        let container = try readSource("ios/CharkleMobile/App/MobileLibraryContainer.swift")
+        let store = try readSource("ios/CharkleMobile/Stores/MobileAppStore.swift")
+        let gallery = try readSource("ios/CharkleMobile/Views/MasonryGalleryView.swift")
+
+        // Backward-compatible retry fields & helpers (no quarantine / TTL)
+        #expect(container.contains("public var attemptCount: Int"))
+        #expect(container.contains("public var lastAttemptAt: Date?"))
+        #expect(container.contains("public var lastError: String?"))
+        #expect(container.contains("try container.decodeIfPresent(Int.self, forKey: .attemptCount) ?? 0"))
+        #expect(container.contains("public static func updatePendingCapture("))
+        #expect(container.contains("public static func deletePendingCapture("))
+        #expect(container.contains("public static func stageFailedDirectPayload("))
+        #expect(!container.contains("FailedCaptures"))
+        #expect(!container.contains("Quarantine"))
+
+        // Store re-entrancy guard, per-item disposition, Path B staging before pasteboard clear, retry & discard APIs
+        #expect(store.contains("private var isDrainingShareCaptures: Bool = false"))
+        #expect(store.contains("var exhaustedShareCaptureCount: Int = 0"))
+        #expect(store.contains("ShareCaptureRetryPolicy()"))
+        #expect(store.contains("case .keepForAutoRetry("))
+        #expect(store.contains("case .stopAutoRetryKeepInPlace("))
+        #expect(store.contains("case .dropPermanent("))
+        #expect(store.contains("MobileLibraryContainer.stageFailedDirectPayload("))
+        #expect(store.contains("func retryExhaustedShareCaptures() async"))
+        #expect(store.contains("func discardExhaustedShareCaptures() async"))
+        #expect(store.contains("presentShareCaptureBatchReport("))
+
+        // Path B stages retryable failures BEFORE clearing pasteboard
+        let stageIdx = try #require(store.range(of: "await ingestDirectSharePayloadsLocked(envelope.payloads, embeddedFiles: envelope.files)")?.lowerBound)
+        let clearIdx = try #require(store.range(of: "pb.setItems([], options: [:])", range: stageIdx..<store.endIndex)?.lowerBound)
+        #expect(stageIdx < clearIdx)
+
+        // D6 persistent gallery top banner + confirmation alert before discard
+        #expect(gallery.contains("项分享未能导入"))
+        #expect(gallery.contains("store.retryExhaustedShareCaptures()"))
+        #expect(gallery.contains("store.discardExhaustedShareCaptures()"))
+        #expect(gallery.contains("\"丢弃未能导入的分享？\""))
+        #expect(gallery.contains("Button(\"丢弃\", role: .destructive)"))
+    }
+
+    @Test("R1 iOS contract: moodboard save guard, C1-C3 retry/background flush, and D2 3-button leave interception across all paths")
+    func iosR1MoodboardSafetyContracts() throws {
+        let app = try readSource("ios/CharkleMobile/App/CharkleMobileApp.swift")
+        let store = try readSource("ios/CharkleMobile/Stores/MobileAppStore.swift")
+        let studio = try readSource("ios/CharkleMobile/Views/MoodboardStudioView.swift")
+        let root = try readSource("ios/CharkleMobile/Views/RootShellView.swift")
+
+        // App lifecycle -> pause on inactive, beginBackgroundTask flush on background, resume+retry on active
+        #expect(app.contains("store.pauseMoodboardAutoRetry()"))
+        #expect(app.contains("store.handleEnteredBackground()"))
+        #expect(app.contains("await store.handleBecameActive()"))
+
+        // Store guard, background task, detailed save without retry toast spam, leave coordinator
+        #expect(store.contains("var moodboardSaveGuard = MoodboardSaveGuardState()"))
+        #expect(store.contains("UIApplication.shared.beginBackgroundTask(withName: \"CharkleMoodboardFlush\")"))
+        #expect(store.contains("func saveBoardDocumentDetailed("))
+        #expect(store.contains("func requestLeaveActiveMoodboard("))
+        #expect(store.contains("func retrySaveAndCompletePendingMoodboardLeave() async"))
+        #expect(store.contains("func discardChangesAndCompletePendingMoodboardLeave()"))
+        #expect(store.contains("func cancelPendingMoodboardLeave()"))
+        #expect(store.contains("resumeMoodboardAutoRetryAndRetryIfNeeded()"))
+
+        // Studio view: persistent unsaved banner, back interception, no blind onDisappear flush, draft survival
+        #expect(studio.contains("moodboardSaveStatusBanner"))
+        #expect(studio.contains("\"未保存\""))
+        #expect(studio.contains("store.retryActiveMoodboardSaveNow()"))
+        #expect(studio.contains(".navigationBarBackButtonHidden(shouldInterceptCompactBack)"))
+        #expect(!studio.contains("private func flushPendingSave()"))
+        #expect(!studio.contains(".onDisappear {\n            flushPendingSave()"))
+
+        // C2: viewport gestures and fitCanvasToViewport never call scheduleSave or markActiveMoodboardEdited
+        let panStart = try #require(studio.range(of: "private var canvasPanGesture")?.lowerBound)
+        let inkStart = try #require(studio.range(of: "private var inkDrawGesture")?.lowerBound)
+        let viewportGesturesSlice = String(studio[panStart..<inkStart])
+        #expect(!viewportGesturesSlice.contains("scheduleSave("))
+        #expect(!viewportGesturesSlice.contains("markActiveMoodboardEdited("))
+
+        let fitStart = try #require(studio.range(of: "private func fitCanvasToViewport")?.lowerBound)
+        let exportStart = try #require(studio.range(of: "private func exportHighResPNG")?.lowerBound)
+        let fitSlice = String(studio[fitStart..<exportStart])
+        #expect(!fitSlice.contains("scheduleSave("))
+        #expect(!fitSlice.contains("markActiveMoodboardEdited("))
+
+        // RootShellView: all leave paths intercepted + D2 3-button alert
+        #expect(root.contains("onSelectScope: { requestScopeChange($0) }"))
+        #expect(root.contains("requestScopeChange(.folder(targetID)"))
+        #expect(root.contains("onRequestBack: { requestPopCompactBoard() }"))
+        #expect(root.contains("store.requestLeaveActiveMoodboard(.popCompactBoard)"))
+        #expect(root.contains("store.requestLeaveActiveMoodboard(.selectScope(next))"))
+        #expect(root.contains("store.requestLeaveActiveMoodboard(.openBoard(id))"))
+        #expect(root.contains("store.requestLeaveActiveMoodboard(.revealAssetInLibrary(assetID, sourceBoardID))"))
+        #expect(root.contains("store.requestLeaveActiveMoodboard(.filterByTag(tag))"))
+        #expect(root.contains("store.requestLeaveActiveMoodboard(.openSettingsRoute(route))"))
+        #expect(root.contains("store.requestLeaveActiveMoodboard(.navigateCompactScope(scope))"))
+        #expect(root.contains(".alert(\"情绪板尚未保存\", isPresented: $store.isMoodboardLeaveConfirmPresented)"))
+        #expect(root.contains("Button(\"重试保存\")"))
+        #expect(root.contains("Button(\"放弃修改\", role: .destructive)"))
+        #expect(root.contains("Button(\"留在此处\", role: .cancel)"))
+    }
+
+    @Test("R4 iOS contract: MobileAppStore uses permanentlyDeleteTrashedAssets, evicts only deletedIDs after reloadAll, and uses C5 toast copy")
+    func iosR4GuardedPermanentDeleteContracts() throws {
+        let store = try readSource("ios/CharkleMobile/Stores/MobileAppStore.swift")
+        let gallery = try readSource("ios/CharkleMobile/Views/MasonryGalleryView.swift")
+
+        let fnStart = try #require(store.range(of: "func permanentlyDelete(ids: [UUID]) async -> Bool")?.lowerBound)
+        let nextFn = try #require(store.range(of: "func createFolder(", range: fnStart..<store.endIndex)?.lowerBound)
+        let permDeleteBody = String(store[fnStart..<nextFn])
+
+        #expect(permDeleteBody.contains("try await engine.permanentlyDeleteTrashedAssets(ids: uniqueIDs)"))
+        #expect(!permDeleteBody.contains("engine.fetchAsset(id:"))
+        #expect(!permDeleteBody.contains("engine.permanentlyDeleteAssets("))
+        #expect(permDeleteBody.contains("let deletedSet = Set(result.deletedIDs)"))
+        #expect(permDeleteBody.contains("selectedAssetIDs.subtract(deletedSet)"))
+        #expect(permDeleteBody.contains("await reloadAll()\n        removeFromCustomOrder(deletedSet)"))
+        #expect(permDeleteBody.contains("showToast(\"已彻底删除 \\(result.deletedCount) 项素材\", tone: .success)"))
+        #expect(permDeleteBody.contains("showToast(\"已彻底删除 \\(result.deletedCount) 项素材，\\(result.skippedCount) 项已不在回收站，未删除\", tone: .warning)"))
+        #expect(permDeleteBody.contains("showToast(\"所选素材已不在回收站，未删除\", tone: .warning)"))
+        #expect(permDeleteBody.contains("guard result.deletedCount > 0 else {"))
+        #expect(permDeleteBody.contains("return false"))
+
+        // Multi-select batch permanent delete preserves skipped non-trashed selections if any remain
+        #expect(gallery.contains("if await store.permanentlyDelete(ids: ids), store.selectedAssetIDs.isEmpty {"))
     }
 }
