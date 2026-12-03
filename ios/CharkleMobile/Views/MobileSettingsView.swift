@@ -418,12 +418,6 @@ struct MobileSettingsView: View {
                         .foregroundStyle(MobileTheme.secondaryInk(for: colorScheme))
                 }
                 .padding(.vertical, 3)
-
-                if store.assets.isEmpty {
-                    Button("载入精选示例素材库") {
-                        Task { await store.seedSampleLibrary() }
-                    }
-                }
             } header: {
                 Text("采集与快捷使用")
             } footer: {

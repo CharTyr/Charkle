@@ -126,31 +126,6 @@ struct MediaPipelineTests {
         #expect(try await engine.fetchAsset(id: assets[2].id)?.isLocalOriginalCached == true)
     }
 
-    @Test("Sample library creates persistent rendered artwork, Inbox entries, and a functional board exactly once")
-    func seedLibrary() async throws {
-        let directory = try BackendFixture.directory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let engine = try LiveCharkleEngine.make(appSupportDirectory: directory)
-        try await engine.saveSyncConfig(DriveSyncConfig(mode: .localOnly, syncEmbeddings: false))
-        #expect(try await engine.seedSampleLibraryIfEmpty())
-        #expect(try await !engine.seedSampleLibraryIfEmpty())
-        let assets = try await engine.fetchAssets(matching: FilterCriteria())
-        #expect(assets.count >= 10)
-        #expect(try await engine.inboxCount() >= 2)
-        #expect(try await engine.fetchFolders().count >= 4)
-        let boards = try await engine.fetchBoards()
-        let board = try #require(boards.first)
-        #expect(boards.count == 1 && board.itemCount >= 5 && board.paletteHexes.count >= 5)
-        #expect(Set(assets.map(\.contentHash)).count == assets.count)
-        for asset in assets {
-            #expect(asset.fileSizeBytes > 2_000)
-            #expect(await engine.thumbnailURL(for: asset.id, tier: .grid520) != nil)
-        }
-        let reopened = try LiveCharkleEngine.make(appSupportDirectory: directory)
-        #expect(try await reopened.fetchBoards().first?.id == board.id)
-        #expect(try await reopened.fetchAssets(matching: FilterCriteria()).count == assets.count)
-    }
-
     private func assetPaths(_ assets: [AssetRecord], engine: LiveCharkleEngine) async throws -> [URL] {
         var paths: [URL] = []
         for asset in assets { paths.append(try await engine.originalURL(for: asset.id)) }
