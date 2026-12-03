@@ -286,3 +286,27 @@ Originals stored as Originals/<UUID>/<name> with a one-time migration (real libr
 ### Status
 
 [OK] **Completed**
+
+
+## Session 8: 跨端同步规范补全：Windows 连接导入规格与批量导出收口加固（对齐 82d85c2）
+<!-- trellis-session: v=2 fp=030b4dee7d702bbe -->
+
+**Date**: 2026-12-03
+**Task**: 跨端同步规范补全：Windows 连接导入规格与批量导出收口加固（对齐 82d85c2）
+**Package**: macos
+**Branch**: `dev`
+
+### Summary
+
+编写 docs/LINKED_ORIGINAL_IMPORT_SYNC_SPEC.md 完整定义 Windows/Rust Core 连接（索引）导入与仅云同步上传映射；逐项核查 Windows 批量导出代码（3e26817）对照 macOS 82d85c2 的 5 项审查问题，确认剪贴板同名隔离与悬停重挂载已免疫，补充主后端按需下载哈希强校验、STA 重入 CF_HDROP 深度计数、下载/交付双阶段面板与单次拖放幂等汇总到 BATCH_ORIGINAL_EXPORT_SYNC_SPEC.md 并建立 12-03-windows-batch-export-delivery-and-hash-fixes 任务单。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `f837ce7` | docs(cross-platform): specify Windows linked local import and cloud-only sync |
+| `ee78d8f` | docs(cross-platform): sync batch export hash, reentrancy and delivery fixes for Windows |
+
+### Status
+
+[OK] **Completed**

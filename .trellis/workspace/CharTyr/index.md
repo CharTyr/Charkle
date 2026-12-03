@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 7
+- **Total Sessions**: 8
 - **Last Active**: 2026-12-03
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~288 | Active |
+| `journal-1.md` | ~312 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 8 | 2026-12-03 | 跨端同步规范补全：Windows 连接导入规格与批量导出收口加固（对齐 82d85c2） | `f837ce7`, `ee78d8f` | `dev` |
 | 7 | 2026-12-03 | macOS 连接（索引）式本地素材导入与仅云同步上传 | `bd03982`, `d30510e` | `dev` |
 | 6 | 2026-12-03 | macOS 批量原件导出审查修复 | `82d85c2` | `dev` |
 | 5 | 2026-12-01 | 素材库原名存放、默认应用打开、外部编辑同步与本地导入复制/移动（macOS + iOS） | `0608db7`, `7d65a03`, `7a9e174`, `6914644`, `a461f37`, `fa43308`, `32adee3`, `a53c83d`, `9a1de9a`, `8c8287c` | `dev` |
