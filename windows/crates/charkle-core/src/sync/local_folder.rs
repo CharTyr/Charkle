@@ -441,6 +441,11 @@ impl DriveTransport for LocalFolderTransport {
         let dst = dst_parent.join(&disk_name);
         self.core.ensure_within_root(&dst)?;
         if src != dst {
+            if dst.exists() && !is_same_local_file(&src, &dst) {
+                return Err(CoreError::AlreadyExists(format!(
+                    "目标文件已存在，已拒绝覆盖：{disk_name}"
+                )));
+            }
             fs::rename(&src, &dst)?;
         }
         self.core.build_remote_file(&dst, to_parent_id, &disk_name)
@@ -640,6 +645,11 @@ impl DriveTransport for MountedVolumeTransport {
         let dst = dst_parent.join(&disk_name);
         self.core.ensure_within_root(&dst)?;
         if src != dst {
+            if dst.exists() && !is_same_local_file(&src, &dst) {
+                return Err(CoreError::AlreadyExists(format!(
+                    "目标文件已存在，已拒绝覆盖：{disk_name}"
+                )));
+            }
             fs::rename(&src, &dst)?;
         }
         self.core.build_remote_file(&dst, to_parent_id, &disk_name)
@@ -657,6 +667,24 @@ impl DriveTransport for MountedVolumeTransport {
             fs::remove_file(path)?;
         }
         Ok(())
+    }
+}
+
+fn is_same_local_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!(
+            (fs::symlink_metadata(a), fs::symlink_metadata(b)),
+            (Ok(ma), Ok(mb)) if ma.dev() == mb.dev() && ma.ino() == mb.ino()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        matches!(
+            (fs::canonicalize(a), fs::canonicalize(b)),
+            (Ok(ca), Ok(cb)) if ca == cb
+        )
     }
 }
 

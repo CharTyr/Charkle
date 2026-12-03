@@ -62,7 +62,7 @@ export const QuickCaptureModal: React.FC = () => {
   const destination = useCoordinatorStore((s) => s.destination);
 
   const folders = useLibraryStore((s) => s.folders);
-  const ingestFiles = useLibraryStore((s) => s.ingestFiles);
+  const importLocalFilesWithMode = useLibraryStore((s) => s.importLocalFilesWithMode);
   const ingestUrl = useLibraryStore((s) => s.ingestUrl);
   const ingestText = useLibraryStore((s) => s.ingestText);
   const ingestSwatch = useLibraryStore((s) => s.ingestSwatch);
@@ -135,8 +135,14 @@ export const QuickCaptureModal: React.FC = () => {
     try {
       const paths = await getTransport().pickFilesDialog();
       if (paths.length > 0) {
-        await ingestFiles(paths, effectiveFolderId, destination);
-        setOpen(false);
+        const created = await importLocalFilesWithMode(paths, {
+          targetFolderId: effectiveFolderId,
+          destination,
+          surface: 'mainWindow',
+        });
+        if (created.length > 0) {
+          setOpen(false);
+        }
       }
     } catch (err) {
       setSubmitError(err instanceof Error && err.message ? err.message : '导入文件失败，请重试');

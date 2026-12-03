@@ -723,7 +723,18 @@ export const HorizontalJustifiedView: React.FC<HorizontalJustifiedViewProps> = (
             const targetFolderId = destination.type === 'folder' ? destination.id : null;
             void (async () => {
               try {
-                const count = await getTransport().collectClipboardNow(targetFolderId, null);
+                const transport = getTransport();
+                const filePaths = await transport.readClipboardFilePaths().catch(() => []);
+                if (filePaths.length > 0) {
+                  await useLibraryStore.getState().importLocalFilesWithMode(filePaths, {
+                    targetFolderId,
+                    destination,
+                    surface: 'mainWindow',
+                    overrideMode: null,
+                  });
+                  return;
+                }
+                const count = await transport.collectClipboardNow(targetFolderId, null);
                 if (count > 0) {
                   await refreshAll(destination);
                   pushToast({ message: `已粘贴导入 ${count} 项素材`, tone: 'success' });
@@ -737,6 +748,35 @@ export const HorizontalJustifiedView: React.FC<HorizontalJustifiedViewProps> = (
           }}
         >
           粘贴素材
+        </MenuItem>
+        <MenuItem
+          icon={<ClipboardPaste16Regular className="w-4 h-4" />}
+          shortcut="Ctrl+Alt+V"
+          onSelect={() => {
+            setEmptyMenuPoint(null);
+            const targetFolderId = destination.type === 'folder' ? destination.id : null;
+            void (async () => {
+              try {
+                const filePaths = await getTransport()
+                  .readClipboardFilePaths()
+                  .catch(() => []);
+                if (filePaths.length > 0) {
+                  await useLibraryStore.getState().importLocalFilesWithMode(filePaths, {
+                    targetFolderId,
+                    destination,
+                    surface: 'mainWindow',
+                    overrideMode: 'move',
+                  });
+                } else {
+                  pushToast({ message: '剪贴板中没有可移动的本地文件', tone: 'info' });
+                }
+              } catch {
+                pushToast({ message: '无法读取系统剪贴板', tone: 'error' });
+              }
+            })();
+          }}
+        >
+          粘贴并移动
         </MenuItem>
       </ContextMenu>
     </>

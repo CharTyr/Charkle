@@ -116,7 +116,7 @@ pub fn render_contact_sheet_with_options(
                     .and_then(|p| image::open(p).ok())
             })
             .or_else(|| {
-                let orig = media.original_path(&asset);
+                let orig = media.cached_original(&asset)?;
                 image::open(orig).ok()
             });
 

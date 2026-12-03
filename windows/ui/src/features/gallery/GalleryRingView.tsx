@@ -47,18 +47,6 @@ function isPlainWebBookmark(asset: AssetRecord): boolean {
   return isPlainWebBookmarkHelper(asset);
 }
 
-function bookmarkDomainLabel(asset: AssetRecord): string {
-  if (asset.sourceDomain) return asset.sourceDomain;
-  if (asset.sourceURL) {
-    try {
-      return new URL(asset.sourceURL).host.replace(/^www\./i, '');
-    } catch {
-      return asset.sourceURL;
-    }
-  }
-  return '网页';
-}
-
 function isTypingElement(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null;
   if (!el) return false;
@@ -115,8 +103,6 @@ export const GalleryRingView: React.FC<GalleryRingViewProps> = ({
   const desktopBackdropHex = useCoordinatorStore((s) => s.surfaceState?.desktopBackdropHex ?? null);
   const setSelection = useCoordinatorStore((s) => s.setSelection);
   const clearSelection = useCoordinatorStore((s) => s.clearSelection);
-  const openQuickLook = useCoordinatorStore((s) => s.openQuickLook);
-  const pushToast = useCoordinatorStore((s) => s.pushToast);
 
   const isOverlayPresented = useCoordinatorStore(
     (s) =>
@@ -186,25 +172,12 @@ export const GalleryRingView: React.FC<GalleryRingViewProps> = ({
   const handleOpenAsset = useCallback(
     (asset: AssetRecord) => {
       setSelection([asset.id], asset.id);
-      if (isPlainWebBookmark(asset) && asset.sourceURL) {
-        const domain = bookmarkDomainLabel(asset);
-        void transport
-          .openExternalUrl(asset.sourceURL)
-          .then(() => {
-            pushToast({ message: `已在默认浏览器中打开 ${domain}`, tone: 'info' });
-          })
-          .catch((err) => {
-            pushToast({
-              message: err instanceof Error ? err.message : '无法打开网页链接',
-              tone: 'error',
-            });
-          });
-        void transport.markAssetOpened(asset.id);
-        return;
-      }
-      openQuickLook(asset.id, null);
+      void useLibraryStore.getState().activateAssetFromDoubleClick(asset, {
+        preferStackPrimary: true,
+        originRect: null,
+      });
     },
-    [openQuickLook, pushToast, setSelection, transport],
+    [setSelection],
   );
 
   const markOpenedTimerRef = useRef<number | null>(null);

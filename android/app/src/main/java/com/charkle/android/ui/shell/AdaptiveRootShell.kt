@@ -1,18 +1,27 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 
 package com.charkle.android.ui.shell
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.draganddrop.dragAndDropTarget
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -48,6 +57,7 @@ import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Badge
@@ -72,9 +82,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draganddrop.DragAndDropEvent
+import androidx.compose.ui.draganddrop.DragAndDropTarget
+import androidx.compose.ui.draganddrop.toAndroidDragEvent
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -208,6 +222,12 @@ internal fun resolveSyncSummary(
         }
     }
     return Triple(label, busy, hasError)
+}
+
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
 }
 
 @Composable
@@ -422,10 +442,77 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
         val fullscreenVideoHost = remember { FullscreenVideoHostController() }
 
         CompositionLocalProvider(LocalFullscreenVideoHost provides fullscreenVideoHost) {
+            val rootContext = LocalContext.current
+            var isExternalDropHovering by remember { mutableStateOf(false) }
+            val externalFileDropTarget = remember(rootContext, store, state.activeFolderIdForCapture) {
+                object : DragAndDropTarget {
+                    override fun onEntered(event: DragAndDropEvent) {
+                        isExternalDropHovering = true
+                    }
+
+                    override fun onExited(event: DragAndDropEvent) {
+                        isExternalDropHovering = false
+                    }
+
+                    override fun onEnded(event: DragAndDropEvent) {
+                        isExternalDropHovering = false
+                    }
+
+                    override fun onDrop(event: DragAndDropEvent): Boolean {
+                        isExternalDropHovering = false
+                        val androidEvent = event.toAndroidDragEvent()
+                        val clipData = androidEvent.clipData ?: return false
+                        val fileUris = mutableListOf<Uri>()
+                        val treeUris = mutableListOf<Uri>()
+                        for (idx in 0 until clipData.itemCount) {
+                            val uri = clipData.getItemAt(idx)?.uri ?: continue
+                            if (DocumentsContract.isTreeUri(uri) &&
+                                !DocumentsContract.isDocumentUri(rootContext, uri)
+                            ) {
+                                treeUris.add(uri)
+                            } else {
+                                fileUris.add(uri)
+                            }
+                        }
+                        if (fileUris.isEmpty() && treeUris.isEmpty()) return false
+                        val hostActivity = rootContext.findHostActivity()
+                        val dropPerms = runCatching {
+                            hostActivity?.requestDragAndDropPermissions(androidEvent)
+                        }.getOrNull()
+                        store.requestLocalFileImport(
+                            uris = fileUris,
+                            treeUris = treeUris,
+                            targetFolderId = state.activeFolderIdForCapture,
+                            onReleasePermissions = { runCatching { dropPerms?.release() } },
+                        )
+                        return true
+                    }
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(scheme.background)
+                    .then(
+                        Modifier.dragAndDropTarget(
+                            shouldStartDragAndDrop = { startEvent ->
+                                val desc = startEvent.toAndroidDragEvent().clipDescription
+                                desc != null && (0 until desc.mimeTypeCount).any { i ->
+                                    val mt = desc.getMimeType(i)
+                                    mt != "text/plain" && mt != "text/html"
+                                }
+                            },
+                            target = externalFileDropTarget
+                        )
+                    )
+                    .then(
+                        if (isExternalDropHovering) {
+                            Modifier.border(2.dp, scheme.primary)
+                        } else {
+                            Modifier
+                        }
+                    )
             ) {
             if (isMediumOrExpanded) {
                 // =============================================================
@@ -517,6 +604,14 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                                     M3MultiSelectConnectedToolbar(
                                         state = state,
                                         store = store,
+                                        onRequestBatchShare = {
+                                            store.shareAssets(
+                                                hostContext = rootContext,
+                                                assetIds = state.selectedAssetIds.toList(),
+                                                exactVersion = false,
+                                                exitMultiSelectOnSuccess = false
+                                            )
+                                        },
                                         onRequestBatchMove = { showBatchMoveSheet = true },
                                         onRequestBatchTag = { showBatchTagDialog = true },
                                         onRequestPermanentDelete = { showBatchPermanentDeleteConfirm = true },
@@ -558,6 +653,14 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                                         M3MultiSelectSupportingPane(
                                             selectedAssets = selectedAssets,
                                             isTrashScope = state.scope == LibraryScope.Trash,
+                                            onShareSelected = {
+                                                store.shareAssets(
+                                                    hostContext = rootContext,
+                                                    assetIds = state.selectedAssetIds.toList(),
+                                                    exactVersion = false,
+                                                    exitMultiSelectOnSuccess = false
+                                                )
+                                            },
                                             onMoveToFolder = { showBatchMoveSheet = true },
                                             onAddTag = { showBatchTagDialog = true },
                                             onMergeVersionStack = {
@@ -599,6 +702,13 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                                                     initialDocumentMode = "diff",
                                                     initialCompareBaseId = baseId,
                                                     initialCompareTargetId = targetId
+                                                )
+                                            },
+                                            onShareAsset = { target ->
+                                                store.shareAsset(
+                                                    hostContext = rootContext,
+                                                    asset = target,
+                                                    exactVersion = true
                                                 )
                                             }
                                         )
@@ -643,6 +753,14 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                         M3MultiSelectConnectedToolbar(
                             state = state,
                             store = store,
+                            onRequestBatchShare = {
+                                store.shareAssets(
+                                    hostContext = rootContext,
+                                    assetIds = state.selectedAssetIds.toList(),
+                                    exactVersion = false,
+                                    exitMultiSelectOnSuccess = false
+                                )
+                            },
                             onRequestBatchMove = { showBatchMoveSheet = true },
                             onRequestBatchTag = { showBatchTagDialog = true },
                             onRequestPermanentDelete = { showBatchPermanentDeleteConfirm = true },
@@ -862,6 +980,37 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                         }
                     }
                 }
+            }
+
+            // M3 Expressive Floating Download Activity Overlay (shell-level; Detail mounts its own)
+            if (activeDetailContext == null && !fullscreenVideoHost.isFullscreenActive) {
+                val targetDownloadBottomPadding = when {
+                    !isMediumOrExpanded && state.isMultiSelectMode -> 82.dp
+                    !isMediumOrExpanded && (isPhoneBottomBarVisible || state.activeTab != PrimaryTab.Library) -> 96.dp
+                    !isMediumOrExpanded -> 16.dp
+                    state.isMultiSelectMode -> 82.dp
+                    else -> 18.dp
+                }
+                val animatedDownloadBottomPadding by animateDpAsState(
+                    targetValue = targetDownloadBottomPadding,
+                    animationSpec = FluentMotion.fastSpec(reduceMotion),
+                    label = "shellDownloadActivityBottomClearance"
+                )
+                OriginalDownloadActivityOverlay(
+                    batches = state.downloadBatches,
+                    onCancelBatch = { store.cancelOriginalDownloadBatch(it) },
+                    onDismissBatch = { store.dismissOriginalDownloadBatch(it) },
+                    onRetryFailed = { store.retryFailedOriginalDownloadBatch(it) },
+                    onSelectFailedInGallery = { failedIds ->
+                        closeFullScreenWorkspaces()
+                        store.selectFailedAssetsInGallery(failedIds)
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .imePadding()
+                        .padding(start = 16.dp, end = 16.dp, bottom = animatedDownloadBottomPadding)
+                )
             }
 
             // 6. Root-Level Fullscreen Immersive Video Overlay (same Window, 0ms ExoPlayer handoff)
@@ -1118,6 +1267,96 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                                 }
                             }
                         )
+                    )
+                }
+            }
+
+            val pendingTitleRename = state.pendingTitleFileRename
+            if (pendingTitleRename != null) {
+                FluentDialogShell(
+                    title = "把文件也改名为「${pendingTitleRename.fileName}」？",
+                    onDismissRequest = { store.dismissTitleFileRename() },
+                    dismissButton = {
+                        FluentButton(
+                            onClick = { store.dismissTitleFileRename() },
+                            variant = FluentButtonVariant.Subtle,
+                            size = FluentButtonSize.Sm
+                        ) { Text("保持原文件名", style = MaterialTheme.typography.labelLarge) }
+                    },
+                    confirmButton = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FluentButton(
+                                onClick = {
+                                    store.confirmTitleFileRename(
+                                        rename = pendingTitleRename,
+                                        rememberAlways = true
+                                    )
+                                },
+                                variant = FluentButtonVariant.Standard,
+                                size = FluentButtonSize.Sm
+                            ) { Text("总是重命名", style = MaterialTheme.typography.labelLarge) }
+                            FluentButton(
+                                onClick = {
+                                    store.confirmTitleFileRename(
+                                        rename = pendingTitleRename,
+                                        rememberAlways = false
+                                    )
+                                },
+                                variant = FluentButtonVariant.Accent,
+                                size = FluentButtonSize.Sm
+                            ) { Text("重命名文件", style = MaterialTheme.typography.labelLarge) }
+                        }
+                    }
+                ) {
+                    Text(
+                        text = "同步更新本地原文件和同步目录中的文件名；若保持原名，仅保留已保存的素材标题。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            val pendingImportPrompt = state.pendingLocalImportPrompt
+            if (pendingImportPrompt != null) {
+                FluentDialogShell(
+                    title = "要复制还是移动这 ${pendingImportPrompt.itemCount} 项？",
+                    onDismissRequest = { store.cancelLocalFileImportPrompt(pendingImportPrompt.requestId) },
+                    dismissButton = {
+                        FluentButton(
+                            onClick = { store.cancelLocalFileImportPrompt(pendingImportPrompt.requestId) },
+                            variant = FluentButtonVariant.Subtle,
+                            size = FluentButtonSize.Sm
+                        ) { Text("取消", style = MaterialTheme.typography.labelLarge) }
+                    },
+                    confirmButton = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FluentButton(
+                                onClick = {
+                                    store.confirmLocalFileImportPrompt(
+                                        requestId = pendingImportPrompt.requestId,
+                                        moveAfterIngest = false
+                                    )
+                                },
+                                variant = FluentButtonVariant.Standard,
+                                size = FluentButtonSize.Sm
+                            ) { Text("复制", style = MaterialTheme.typography.labelLarge) }
+                            FluentButton(
+                                onClick = {
+                                    store.confirmLocalFileImportPrompt(
+                                        requestId = pendingImportPrompt.requestId,
+                                        moveAfterIngest = true
+                                    )
+                                },
+                                variant = FluentButtonVariant.Accent,
+                                size = FluentButtonSize.Sm
+                            ) { Text("移动", style = MaterialTheme.typography.labelLarge) }
+                        }
+                    }
+                ) {
+                    Text(
+                        text = "移动会在导入成功并核对一致后，把支持回收的原文件移到回收站。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onSurfaceVariant
                     )
                 }
             }
@@ -1445,6 +1684,7 @@ private fun M3AdaptiveTopBar(
 private fun M3MultiSelectConnectedToolbar(
     state: CharkleUiState,
     store: CharkleAppStore,
+    onRequestBatchShare: () -> Unit,
     onRequestBatchMove: () -> Unit,
     onRequestBatchTag: () -> Unit,
     onRequestPermanentDelete: () -> Unit,
@@ -1466,7 +1706,11 @@ private fun M3MultiSelectConnectedToolbar(
         shadowElevation = 12.dp,
         modifier = modifier
     ) {
-        Box(modifier = Modifier.padding(6.dp)) {
+        Box(
+            modifier = Modifier
+                .padding(6.dp)
+                .horizontalScroll(rememberScrollState())
+        ) {
             val actions = if (isTrashScope) {
                 listOf(
                     M3ConnectedAction(
@@ -1492,11 +1736,21 @@ private fun M3MultiSelectConnectedToolbar(
                 buildList {
                     add(
                         M3ConnectedAction(
+                            id = "share",
+                            label = "分享",
+                            icon = Icons.Rounded.Share,
+                            contentDescription = "分享所选原文件",
+                            active = true,
+                            enabled = count > 0,
+                            onClick = onRequestBatchShare
+                        )
+                    )
+                    add(
+                        M3ConnectedAction(
                             id = "move",
                             label = "移动到",
                             icon = Icons.AutoMirrored.Rounded.DriveFileMove,
                             contentDescription = "移动到文件夹",
-                            active = true,
                             enabled = count > 0,
                             onClick = onRequestBatchMove
                         )
@@ -1545,6 +1799,7 @@ private fun M3MultiSelectConnectedToolbar(
 private fun M3MultiSelectSupportingPane(
     selectedAssets: List<AssetDto>,
     isTrashScope: Boolean,
+    onShareSelected: () -> Unit,
     onMoveToFolder: () -> Unit,
     onAddTag: () -> Unit,
     onMergeVersionStack: () -> Unit = {},
@@ -1603,8 +1858,17 @@ private fun M3MultiSelectSupportingPane(
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (!isTrashScope) {
                 FluentButton(
-                    onClick = onMoveToFolder,
+                    onClick = onShareSelected,
                     variant = FluentButtonVariant.Accent,
+                    size = FluentButtonSize.Md,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Text("分享", style = MaterialTheme.typography.labelLarge)
+                }
+                FluentButton(
+                    onClick = onMoveToFolder,
+                    variant = FluentButtonVariant.Standard,
                     size = FluentButtonSize.Md,
                     modifier = Modifier.fillMaxWidth()
                 ) {

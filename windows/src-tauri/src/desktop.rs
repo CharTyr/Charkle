@@ -3,12 +3,17 @@
 //! - Multi-window lifecycle for Top-Edge Drop Shelf (`shelf`) and Region Capture (`capture`)
 //! - Global hotkeys (`Alt+Shift+A/S/V`), System Tray, Autostart, Single-Instance, and `charkle://` deep links
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use charkle_core::engine::LiveCharkleEngine;
+use charkle_core::import::{LocalImportSurface, LocalImportTransfer};
+use charkle_core::models::core::{
+    AssetRecord, LocalImportMode, LocalImportMoveReport, RenameFileWithTitleMode,
+};
 use charkle_core::models::media::CaptureInput;
 use charkle_core::wire::swift_codec::format_swift_uuid;
 use charkle_platform_win::capture::{
@@ -16,10 +21,12 @@ use charkle_platform_win::capture::{
     MonitorCaptureInfo, VirtualDesktopBounds,
 };
 use charkle_platform_win::clipboard::{
-    read_current_clipboard, read_current_clipboard_preview, ClipboardPreview, ClipboardSnapshot,
+    read_current_clipboard, read_current_clipboard_preview, sample_async_drop_modifier_override,
+    ClipboardPreview, ClipboardSnapshot,
 };
 use charkle_platform_win::mount::detect_gdirect_binary;
 use charkle_platform_win::ocr::{probe_ocr_diagnostics, OcrDiagnostics};
+use charkle_platform_win::recycle::recycle_path_recoverable;
 use charkle_platform_win::shelf_win::{
     active_shelf_screen_rect, apply_shelf_no_activate_style, configure_shelf_window_for_edge,
     default_compact_capsule_rect_for_edge, default_drop_only_capsule_rect_for_edge,
@@ -36,7 +43,6 @@ use charkle_platform_win::windowing::{
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -168,6 +174,100 @@ impl ShelfSettings {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             write_json_atomic(&path, &json);
         }
+    }
+}
+
+/// Shared Rust-persisted user preferences readable by both WebView windows and native
+/// background entrypoints (Drop Shelf OLE drops, global clipboard hotkeys).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPreferences {
+    #[serde(default)]
+    pub local_import_mode: LocalImportMode,
+    #[serde(default)]
+    pub rename_file_with_title: RenameFileWithTitleMode,
+}
+
+impl AppPreferences {
+    pub fn load(data_dir: &Path) -> Self {
+        let path = data_dir.join("app-preferences.json");
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, data_dir: &Path) {
+        let path = data_dir.join("app-preferences.json");
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            write_json_atomic(&path, &json);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectClipboardResult {
+    pub count: usize,
+    pub move_report: Option<LocalImportMoveReport>,
+}
+
+/// Formats the canonical move-result summary copy (`ORIGINALS_AND_IMPORT_SYNC_SPEC.md` §6.6).
+pub fn format_local_import_move_summary(report: &LocalImportMoveReport) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if report.moved > 0 {
+        parts.push(format!("已把 {} 项原文件移到废纸篓", report.moved));
+    }
+    if report.unverified > 0 {
+        parts.push(format!(
+            "{} 项与导入内容不一致，已保留原文件",
+            report.unverified
+        ));
+    }
+    if report.failed > 0 {
+        parts.push(format!("{} 项无法移到废纸篓，已保留原文件", report.failed));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("；"))
+    }
+}
+
+async fn execute_background_local_move_if_needed(
+    engine: &Arc<LiveCharkleEngine>,
+    sources: &[PathBuf],
+    created: &[AssetRecord],
+    preference: LocalImportMode,
+    override_mode: Option<LocalImportMode>,
+) -> Option<LocalImportMoveReport> {
+    if sources.is_empty() || created.is_empty() {
+        return None;
+    }
+    let protected = engine.local_import_protected_roots();
+    let movable = LocalImportTransfer::movable_sources(sources, &protected);
+    let resolution = LocalImportTransfer::resolve_mode(
+        preference,
+        LocalImportSurface::Background,
+        override_mode,
+        !movable.is_empty(),
+    );
+    if resolution != Some(LocalImportMode::Move) || movable.is_empty() {
+        return None;
+    }
+    let imported_hashes: HashSet<String> = created.iter().map(|a| a.content_hash.clone()).collect();
+    let report = tokio::task::spawn_blocking(move || {
+        LocalImportTransfer::trash_verified_sources(&movable, &imported_hashes, |path| {
+            recycle_path_recoverable(path)
+                .map_err(|e| charkle_core::error::CoreError::Io(std::io::Error::other(e)))
+        })
+    })
+    .await
+    .ok()?;
+    if report.moved > 0 || report.unverified > 0 || report.failed > 0 {
+        Some(report)
+    } else {
+        None
     }
 }
 
@@ -388,6 +488,8 @@ fn resolve_shelf_target(state: &AppState) -> (Option<Uuid>, Option<Uuid>, String
 /// and the Minimal Background Shelf Mode close-request hook onto the `"main"` window.
 pub fn configure_main_window(app: &AppHandle, main_win: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
+    crate::original_media_win::install(main_win);
+    #[cfg(target_os = "windows")]
     if let Ok(hwnd) = main_win.hwnd() {
         let raw = hwnd.0 as isize;
         // Install the Win32 subclass BEFORE apply_window_chrome so SWP_FRAMECHANGED,
@@ -409,10 +511,33 @@ pub fn configure_main_window(app: &AppHandle, main_win: &tauri::WebviewWindow) {
         );
     }
 
-    let app_for_close = app.clone();
-    main_win.on_window_event(move |event| {
-        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-            let state = app_for_close.state::<AppState>();
+    let app_for_events = app.clone();
+    main_win.on_window_event(move |event| match event {
+        tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { .. }) => {
+            let modifier_override = sample_async_drop_modifier_override();
+            if let Some(state) = app_for_events.try_state::<AppState>() {
+                if state.outbound_drag_active.load(Ordering::SeqCst)
+                    || charkle_platform_win::drag_out::is_outbound_drag_in_progress()
+                {
+                    state
+                        .outbound_drag_dropped_in_app
+                        .store(true, Ordering::SeqCst);
+                    let dragged_ids = state
+                        .outbound_drag_asset_ids
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    if let Ok(mut slot) = state.last_self_outbound_drop.lock() {
+                        *slot = Some((dragged_ids, Instant::now()));
+                    }
+                }
+                if let Ok(mut guard) = state.last_main_drop_modifiers.lock() {
+                    *guard = Some((modifier_override, Instant::now()));
+                }
+            }
+        }
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            let state = app_for_events.state::<AppState>();
             let explicit = state.explicit_quit.load(Ordering::SeqCst);
             let auto_minimal = state
                 .shelf_settings
@@ -421,10 +546,10 @@ pub fn configure_main_window(app: &AppHandle, main_win: &tauri::WebviewWindow) {
                 .unwrap_or(false);
             if auto_minimal && !explicit {
                 api.prevent_close();
-                enter_minimal_mode_session(&app_for_close);
+                enter_minimal_mode_session(&app_for_events);
             } else {
                 state.explicit_quit.store(true, Ordering::SeqCst);
-                let handle = app_for_close.clone();
+                let handle = app_for_events.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Some(st) = handle.try_state::<AppState>() {
                         st.video_auth.destroy_all_windows();
@@ -432,6 +557,7 @@ pub fn configure_main_window(app: &AppHandle, main_win: &tauri::WebviewWindow) {
                 });
             }
         }
+        _ => {}
     });
 }
 
@@ -530,20 +656,74 @@ pub fn set_minimal_mode_state(app: &AppHandle, enabled: bool) -> Result<ShelfSet
     Ok(updated)
 }
 
+#[derive(Clone, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum MainWindowAction {
+    OpenAsset {
+        asset_id: String,
+        open_quick_look: bool,
+    },
+    Navigate {
+        destination: DeepLinkPayload,
+    },
+    CheckUpdates,
+}
+
+#[derive(Clone, Serialize)]
+pub struct PendingMainAction {
+    pub id: u64,
+    pub action: MainWindowAction,
+}
+
+#[derive(Default)]
+pub struct MainWindowActions {
+    next_id: u64,
+    pending: VecDeque<PendingMainAction>,
+}
+
+impl MainWindowActions {
+    fn push(&mut self, action: MainWindowAction) {
+        self.next_id += 1;
+        self.pending.push_back(PendingMainAction {
+            id: self.next_id,
+            action,
+        });
+    }
+
+    pub fn next(&self) -> Option<PendingMainAction> {
+        self.pending.front().cloned()
+    }
+
+    pub fn acknowledge(&mut self, id: u64) {
+        if self.pending.front().is_some_and(|pending| pending.id == id) {
+            self.pending.pop_front();
+        }
+    }
+}
+
 /// Focuses the existing `"main"` window, or recreates it with full Win11 Mica Alt chrome and
 /// Snap Layouts if it was destroyed by Ultra-Low-Resource Minimal Background Shelf Mode.
 pub fn show_or_focus_main_window(app: &AppHandle) {
-    show_or_focus_main_window_with_event(app, None);
+    show_or_focus_main_window_with_action(app, None);
 }
 
-/// Focuses or recreates `"main"` and guarantees delivery of an optional post-mount event
-/// (e.g. `main:open-asset` or `deep-link:navigate`) even when waking from Minimal Mode.
-pub fn show_or_focus_main_window_with_event(
-    app: &AppHandle,
-    pending_event: Option<(&'static str, serde_json::Value)>,
-) {
+/// Queues navigation before focusing or recreating the main window.
+pub fn show_or_focus_main_window_with_action(app: &AppHandle, action: Option<MainWindowAction>) {
     let state = app.state::<AppState>();
     state.shelf_minimal_mode.store(false, Ordering::SeqCst);
+    if let Some(action) = action {
+        let mut actions = state
+            .main_window_actions
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        actions.push(action);
+        drop(actions);
+        let _ = app.emit_to("main", "main:actions-available", ());
+    }
 
     if let Some(main_win) = app.get_webview_window("main") {
         let ui_handle = app.clone();
@@ -553,9 +733,6 @@ pub fn show_or_focus_main_window_with_event(
             let _ = main_win.set_focus();
             let st = ui_handle.state::<AppState>();
             emit_shelf_minimal_state(&ui_handle, &st);
-            if let Some((event_name, payload)) = pending_event {
-                let _ = ui_handle.emit_to("main", event_name, payload);
-            }
         });
         return;
     }
@@ -578,14 +755,11 @@ pub fn show_or_focus_main_window_with_event(
                 let _ = existing.set_focus();
                 let st = ui_handle.state::<AppState>();
                 emit_shelf_minimal_state(&ui_handle, &st);
-                if let Some((event_name, payload)) = pending_event {
-                    let _ = ui_handle.emit_to("main", event_name, payload);
-                }
             });
             return;
         }
 
-        let mut builder =
+        let builder =
             WebviewWindowBuilder::new(&handle, "main", WebviewUrl::App("index.html".into()))
                 .title("Charkle")
                 .inner_size(1360.0, 860.0)
@@ -596,24 +770,6 @@ pub fn show_or_focus_main_window_with_event(
                 .shadow(true)
                 .resizable(true)
                 .visible(false);
-
-        if let Some((event_name, payload)) = pending_event {
-            let delivered = Arc::new(AtomicBool::new(false));
-            let emit_handle = handle.clone();
-            builder = builder.on_page_load(move |_window, load_payload| {
-                if load_payload.event() == PageLoadEvent::Finished
-                    && !delivered.swap(true, Ordering::SeqCst)
-                {
-                    let app_clone = emit_handle.clone();
-                    let payload_clone = payload.clone();
-                    tauri::async_runtime::spawn(async move {
-                        // Allow React's root effect to attach Tauri event listeners.
-                        tokio::time::sleep(Duration::from_millis(260)).await;
-                        let _ = app_clone.emit_to("main", event_name, payload_clone);
-                    });
-                }
-            });
-        }
 
         match builder.build() {
             Ok(main_win) => {
@@ -757,6 +913,7 @@ fn ingest_shelf_dropped_files(
     paths: Vec<PathBuf>,
     recent_drop: &RecentShelfDrop,
     source: &str,
+    modifier_override: Option<LocalImportMode>,
 ) {
     if paths.is_empty() {
         return;
@@ -772,8 +929,25 @@ fn ingest_shelf_dropped_files(
     }
 
     let state = drop_app.state::<AppState>();
+    if state.outbound_drag_active.load(Ordering::SeqCst)
+        || charkle_platform_win::drag_out::is_outbound_drag_in_progress()
+    {
+        state
+            .outbound_drag_dropped_in_app
+            .store(true, Ordering::SeqCst);
+        tracing::info!(
+            source,
+            "Ignored self-originated outbound drag dropped back onto Drop Shelf"
+        );
+        return;
+    }
     let raw_count = raw_paths.len();
-    tracing::info!(count = raw_count, source, "Drop Shelf DragDrop Drop");
+    tracing::info!(
+        count = raw_count,
+        source,
+        ?modifier_override,
+        "Drop Shelf DragDrop Drop"
+    );
     state.shelf_anim_gen.fetch_add(1, Ordering::SeqCst);
     state.shelf_expanded.store(true, Ordering::SeqCst);
     let busy_guard = crate::commands::ShelfBusyGuard::acquire(&state);
@@ -791,11 +965,35 @@ fn ingest_shelf_dropped_files(
     tauri::async_runtime::spawn(async move {
         let state = handle.state::<AppState>();
         let (target_folder_id, target_board_id, dest_label) = resolve_shelf_target(&state);
+        let preference = state
+            .app_preferences
+            .lock()
+            .map(|p| p.local_import_mode)
+            .unwrap_or_default();
+        let original_paths = paths.clone();
 
         let res = state
             .engine
             .ingest_local_paths(paths, target_folder_id, target_board_id)
             .await;
+
+        let move_report = match &res {
+            Ok(report) if !report.assets.is_empty() => {
+                execute_background_local_move_if_needed(
+                    &state.engine,
+                    &original_paths,
+                    &report.assets,
+                    preference,
+                    modifier_override,
+                )
+                .await
+            }
+            _ => None,
+        };
+        if let Some(ref report) = move_report {
+            let _ = handle.emit("local-import:move-report", report);
+        }
+
         drop(busy_guard);
         state
             .shelf_hold_until_ms
@@ -818,7 +1016,7 @@ fn ingest_shelf_dropped_files(
             }
             Ok(report) => {
                 let count = report.assets.len();
-                let message = if !report.created_folders.is_empty() {
+                let mut message = if !report.created_folders.is_empty() {
                     if count == 0 {
                         if report.created_folders.len() == 1 {
                             format!("已建立文件夹「{}」", report.created_folders[0].name)
@@ -855,11 +1053,18 @@ fn ingest_shelf_dropped_files(
                 } else {
                     format!("已收入「{dest_label}」({count} 项)")
                 };
+                if let Some(move_summary) = move_report
+                    .as_ref()
+                    .and_then(format_local_import_move_summary)
+                {
+                    message = format!("{message} · {move_summary}");
+                }
                 tracing::info!(
                     count,
                     created_folders = report.created_folders.len(),
                     skipped_files = report.skipped_files,
                     destination = %dest_label,
+                    ?move_report,
                     "Drop Shelf ingested dropped items"
                 );
                 let _ = handle.emit_to(
@@ -897,11 +1102,20 @@ fn handle_shelf_native_drop_event(
         ShelfDropEvent::Enter { count } => shelf_drag_enter(drop_app, count, "native-ole"),
         ShelfDropEvent::Over => shelf_drag_over(drop_app),
         ShelfDropEvent::Leave => shelf_drag_leave(drop_app),
-        ShelfDropEvent::Drop(payload) => {
+        ShelfDropEvent::Drop {
+            payload,
+            modifier_override,
+        } => {
             shelf_drag_leave(drop_app);
             match payload {
                 ShelfDropPayload::Files(paths) => {
-                    ingest_shelf_dropped_files(drop_app, paths, recent_drop, "native-ole");
+                    ingest_shelf_dropped_files(
+                        drop_app,
+                        paths,
+                        recent_drop,
+                        "native-ole",
+                        modifier_override,
+                    );
                 }
                 ShelfDropPayload::Url(url) => {
                     if dedup_shelf_drop(recent_drop, format!("url:{url}")) {
@@ -972,7 +1186,14 @@ fn handle_shelf_drag_drop(
         tauri::DragDropEvent::Leave => shelf_drag_leave(drop_app),
         tauri::DragDropEvent::Drop { paths, .. } => {
             shelf_drag_leave(drop_app);
-            ingest_shelf_dropped_files(drop_app, paths.clone(), recent_drop, "tauri-webview");
+            let modifier_override = sample_async_drop_modifier_override();
+            ingest_shelf_dropped_files(
+                drop_app,
+                paths.clone(),
+                recent_drop,
+                "tauri-webview",
+                modifier_override,
+            );
         }
         _ => {}
     }
@@ -1001,7 +1222,7 @@ fn attach_shelf_drag_drop_listeners(
 }
 
 fn build_shelf_webview_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
-    WebviewWindowBuilder::new(app, "shelf", WebviewUrl::App("shelf.html".into()))
+    let window = WebviewWindowBuilder::new(app, "shelf", WebviewUrl::App("shelf.html".into()))
         .title("")
         .inner_size(1040.0, 620.0)
         .decorations(false)
@@ -1013,7 +1234,10 @@ fn build_shelf_webview_window(app: &AppHandle) -> Result<tauri::WebviewWindow, S
         .visible(false)
         .focused(false)
         .build()
-        .map_err(|e| format!("Failed to create shelf window: {e}"))
+        .map_err(|e| format!("Failed to create shelf window: {e}"))?;
+    #[cfg(target_os = "windows")]
+    crate::original_media_win::install(&window);
+    Ok(window)
 }
 
 /// Ensures the fixed transparent non-activating Top-Edge Drop Shelf window exists.
@@ -1621,12 +1845,30 @@ pub async fn collect_clipboard_into_library(
     target_folder_id: Option<Uuid>,
     target_board_id: Option<Uuid>,
 ) -> Result<usize, String> {
+    collect_clipboard_into_library_with_mode(app, target_folder_id, target_board_id, None)
+        .await
+        .map(|res| res.count)
+}
+
+/// Collects the current Windows clipboard with an optional local-import override (`Copy` / `Move`)
+/// applied when clipboard contains local file paths (`CF_HDROP`). Background surfaces never prompt:
+/// `ask` falls back to `copy`, while explicit `Move` or user `move` preference verifies SHA-256
+/// and moves sources to the recoverable Windows Recycle Bin.
+pub async fn collect_clipboard_into_library_with_mode(
+    app: &AppHandle,
+    target_folder_id: Option<Uuid>,
+    target_board_id: Option<Uuid>,
+    override_mode: Option<LocalImportMode>,
+) -> Result<CollectClipboardResult, String> {
     let snapshot = tokio::task::spawn_blocking(read_current_clipboard)
         .await
         .map_err(|e| format!("读取剪贴板失败：{e}"))??;
 
     let Some(snapshot) = snapshot else {
-        return Ok(0);
+        return Ok(CollectClipboardResult {
+            count: 0,
+            move_report: None,
+        });
     };
 
     let input = match snapshot {
@@ -1640,17 +1882,37 @@ pub async fn collect_clipboard_into_library(
         },
         ClipboardSnapshot::FilePaths { paths } => {
             if paths.is_empty() {
-                return Ok(0);
+                return Ok(CollectClipboardResult {
+                    count: 0,
+                    move_report: None,
+                });
             }
             let state = app.state::<AppState>();
+            let preference = state
+                .app_preferences
+                .lock()
+                .map(|p| p.local_import_mode)
+                .unwrap_or_default();
+            let original_paths = paths.clone();
             let report = state
                 .engine
                 .ingest_local_paths(paths, target_folder_id, target_board_id)
                 .await
                 .map_err(|e| e.to_string())?;
+            let move_report = execute_background_local_move_if_needed(
+                &state.engine,
+                &original_paths,
+                &report.assets,
+                preference,
+                override_mode,
+            )
+            .await;
+            if let Some(ref mr) = move_report {
+                let _ = app.emit("local-import:move-report", mr);
+            }
             let count = report.assets.len().max(report.created_folders.len());
             let _ = app.emit("clipboard:collected", count);
-            return Ok(count);
+            return Ok(CollectClipboardResult { count, move_report });
         }
         ClipboardSnapshot::Url { url } => CaptureInput::WebUrl {
             url,
@@ -1682,7 +1944,10 @@ pub async fn collect_clipboard_into_library(
         .map_err(|e| e.to_string())?;
     let count = created.len();
     let _ = app.emit("clipboard:collected", count);
-    Ok(count)
+    Ok(CollectClipboardResult {
+        count,
+        move_report: None,
+    })
 }
 
 /// Collects clipboard content into the user's currently configured shelf target (used by
@@ -1692,19 +1957,29 @@ pub async fn collect_clipboard_with_shelf_target(app: AppHandle) {
         let state = app.state::<AppState>();
         resolve_shelf_target(&state)
     };
-    match collect_clipboard_into_library(&app, target_folder_id, target_board_id).await {
-        Ok(count) if count > 0 => {
+    match collect_clipboard_into_library_with_mode(&app, target_folder_id, target_board_id, None)
+        .await
+    {
+        Ok(result) if result.count > 0 => {
             let state = app.state::<AppState>();
             if state.shelf_expanded.load(Ordering::SeqCst) {
                 state
                     .shelf_hold_until_ms
                     .store(now_epoch_ms().saturating_add(2400), Ordering::SeqCst);
+                let mut msg = format!("已收入「{dest_label}」({} 项)", result.count);
+                if let Some(move_summary) = result
+                    .move_report
+                    .as_ref()
+                    .and_then(format_local_import_move_summary)
+                {
+                    msg = format!("{msg} · {move_summary}");
+                }
                 let _ = app.emit_to(
                     "shelf",
                     "shelf:drop-status",
                     serde_json::json!({
                         "phase": "done",
-                        "message": format!("已收入「{dest_label}」({count} 项)")
+                        "message": msg
                     }),
                 );
             }
@@ -1737,11 +2012,12 @@ pub fn handle_deep_link_url(app: &AppHandle, raw_url: &str) {
         DeepLinkPayload::OpenAsset { .. }
         | DeepLinkPayload::OpenFolder { .. }
         | DeepLinkPayload::OpenBoard { .. } => {
-            if let Ok(value) = serde_json::to_value(&payload) {
-                show_or_focus_main_window_with_event(app, Some(("deep-link:navigate", value)));
-            } else {
-                show_or_focus_main_window(app);
-            }
+            show_or_focus_main_window_with_action(
+                app,
+                Some(MainWindowAction::Navigate {
+                    destination: payload,
+                }),
+            );
         }
     }
 }
@@ -1933,9 +2209,9 @@ pub fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
                 });
             }
             "tray:check-updates" => {
-                show_or_focus_main_window_with_event(
+                show_or_focus_main_window_with_action(
                     app_handle,
-                    Some(("main:check-updates", serde_json::json!({}))),
+                    Some(MainWindowAction::CheckUpdates),
                 );
             }
             "tray:quit" => {
@@ -1991,6 +2267,28 @@ pub fn read_initial_clipboard_preview() -> Option<ClipboardPreview> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_window_actions_survive_repeated_reads_until_acknowledged_in_order() {
+        let mut actions = MainWindowActions::default();
+        actions.push(MainWindowAction::OpenAsset {
+            asset_id: "asset".into(),
+            open_quick_look: true,
+        });
+        actions.push(MainWindowAction::CheckUpdates);
+        let first = actions.next().unwrap();
+        actions.acknowledge(first.id + 1);
+        assert_eq!(actions.next().unwrap().id, first.id);
+        assert_eq!(
+            serde_json::to_value(&first.action).unwrap(),
+            serde_json::json!({ "type": "openAsset", "assetId": "asset", "openQuickLook": true })
+        );
+        actions.acknowledge(first.id);
+        let second = actions.next().unwrap();
+        assert!(matches!(second.action, MainWindowAction::CheckUpdates));
+        actions.acknowledge(second.id);
+        assert!(actions.next().is_none());
+    }
 
     #[test]
     fn parses_charkle_deep_link_routes() {

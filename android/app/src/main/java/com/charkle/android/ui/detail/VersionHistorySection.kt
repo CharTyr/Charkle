@@ -49,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -64,7 +65,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.charkle.android.core.AssetDto
 import com.charkle.android.core.VersionStackCandidateDto
-import com.charkle.android.core.areMediaKindsStackCompatible
 import com.charkle.android.core.cleanVersionEditorName
 import com.charkle.android.core.cleanVersionTimelineNote
 import com.charkle.android.core.formatVersionShortTimestamp
@@ -83,6 +83,8 @@ import com.charkle.android.designsystem.fluentCardBorder
 import com.charkle.android.store.AppToastTone
 import com.charkle.android.store.CharkleAppStore
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 
 /**
  * Shared Version History Section matching Windows `VersionHistorySection.tsx` 1:1.
@@ -104,10 +106,8 @@ fun VersionHistorySection(
     val coroutineScope = rememberCoroutineScope()
     val uiState by store.state.collectAsState()
 
-    val siblings = remember(asset.id, uiState.allAssets) {
-        val pool = uiState.allAssets.ifEmpty { uiState.assets }
-        val raw = store.getVersionStackSiblings(asset.id)
-        if (raw.isNotEmpty()) sortedVersionStack(raw) else listOf(asset)
+    val siblings = remember(asset, uiState.versionStacksByGroupId) {
+        store.getVersionStackSiblings(asset)
     }
     val hasStack = siblings.size > 1
     val primaryAsset = remember(siblings) { resolvePrimaryVersionAsset(siblings) ?: asset }
@@ -489,12 +489,11 @@ fun VersionHistorySection(
                                     onClick = {
                                         menuExpanded = false
                                         coroutineScope.launch {
-                                            val f = store.resolveOriginalFile(item.id)
-                                            if (f != null) {
-                                                openFileInExternalApp(context, f, resolveMimeTypeForAsset(item))
-                                            } else {
-                                                store.showToast("原文件尚未缓存到本地", tone = AppToastTone.Warning)
-                                            }
+                                            openAssetInExternalApp(
+                                                context = context,
+                                                store = store,
+                                                asset = item
+                                            )
                                         }
                                     }
                                 )
@@ -610,8 +609,7 @@ fun VersionHistorySection(
     if (showLinkPicker) {
         LinkExistingVersionSheet(
             anchorAsset = asset,
-            existingSiblingIds = siblings.mapTo(hashSetOf()) { it.id.uppercase() },
-            allAssets = uiState.allAssets.ifEmpty { uiState.assets },
+            store = store,
             onDismiss = { showLinkPicker = false },
             onPickAsset = { picked ->
                 showLinkPicker = false
@@ -630,8 +628,7 @@ fun VersionHistorySection(
 @Composable
 private fun LinkExistingVersionSheet(
     anchorAsset: AssetDto,
-    existingSiblingIds: Set<String>,
-    allAssets: List<AssetDto>,
+    store: CharkleAppStore,
     onDismiss: () -> Unit,
     onPickAsset: (AssetDto) -> Unit
 ) {
@@ -639,14 +636,22 @@ private fun LinkExistingVersionSheet(
     val scheme = MaterialTheme.colorScheme
     var query by remember { mutableStateOf("") }
 
-    val candidates = remember(allAssets, anchorAsset.id, existingSiblingIds, query) {
-        val q = query.trim()
-        allAssets.filter { cand ->
-            !cand.isTrashed &&
-                cand.id.uppercase() !in existingSiblingIds &&
-                areMediaKindsStackCompatible(anchorAsset.mediaKind, cand.mediaKind) &&
-                (q.isEmpty() || cand.title.contains(q, ignoreCase = true) || cand.fileName.contains(q, ignoreCase = true))
-        }.take(60)
+    var candidates by remember { mutableStateOf<List<AssetDto>>(emptyList()) }
+    var isLoading by remember { mutableStateOf(true) }
+    var loadFailed by remember { mutableStateOf(false) }
+    var retryCount by remember { mutableIntStateOf(0) }
+    LaunchedEffect(anchorAsset.id, anchorAsset.richMetadata?.versionStack?.groupId, query, retryCount) {
+        isLoading = true
+        loadFailed = false
+        if (query.isNotBlank()) delay(180)
+        try {
+            candidates = store.repository.fetchVersionLinkCandidates(anchorAsset.id, query)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            loadFailed = true
+        }
+        isLoading = false
     }
 
     ModalBottomSheet(
@@ -678,13 +683,26 @@ private fun LinkExistingVersionSheet(
                 },
                 singleLine = true
             )
-            if (candidates.isEmpty()) {
+            if (isLoading || loadFailed || candidates.isEmpty()) {
                 Text(
-                    text = "没有可关联的同类型素材",
+                    text = when {
+                        isLoading -> "正在查找素材…"
+                        loadFailed -> "无法加载素材"
+                        else -> "没有可关联的同类型素材"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
                     modifier = Modifier.padding(vertical = 16.dp)
                 )
+                if (loadFailed) {
+                    FluentButton(
+                        onClick = { retryCount++ },
+                        variant = FluentButtonVariant.Standard,
+                        size = FluentButtonSize.Sm
+                    ) {
+                        Text("重试")
+                    }
+                }
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),

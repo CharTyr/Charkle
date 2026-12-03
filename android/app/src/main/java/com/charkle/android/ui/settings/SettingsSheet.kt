@@ -53,6 +53,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.charkle.android.core.LocalImportMode
+import com.charkle.android.core.RenameFileWithTitlePreference
 import com.charkle.android.core.activeLocationSummary
 import com.charkle.android.core.enabledBackends
 import com.charkle.android.core.formatRelativeCocoaTime
@@ -231,6 +233,7 @@ fun SettingsSheetContent(
                                 verticalArrangement = Arrangement.spacedBy(20.dp)
                             ) {
                                 AppearanceSection(state = state, store = store)
+                                ImportAndFilesSection(state = state, store = store)
                                 VideoPlaybackSection(state = state, store = store)
                             }
                         }
@@ -463,6 +466,9 @@ fun SettingsSheetContent(
                 // 2. Appearance & Studio Neutrality Section
                 AppearanceSection(state = state, store = store)
 
+                // 2.2 Local Import & Original File Rename Preferences
+                ImportAndFilesSection(state = state, store = store)
+
                 // 2.5 Video Playback & Auto-Rotate Fullscreen Section
                 VideoPlaybackSection(state = state, store = store)
 
@@ -604,6 +610,77 @@ private fun AppearanceSection(
                         )
                     }
                 )
+            }
+        )
+    )
+}
+
+@Composable
+private fun ImportAndFilesSection(
+    state: CharkleUiState,
+    store: CharkleAppStore
+) {
+    val scheme = MaterialTheme.colorScheme
+    val importModes = LocalImportMode.entries
+    val selectedImportIdx = importModes.indexOf(state.localImportMode).coerceAtLeast(0)
+    val renamePrefs = RenameFileWithTitlePreference.entries
+    val selectedRenameIdx = renamePrefs.indexOf(state.renameFileWithTitle).coerceAtLeast(0)
+
+    M3SegmentedCardGroup(
+        title = "导入与文件",
+        caption = "本地导入与可读原文件",
+        items = listOf(
+            {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "本地文件导入方式",
+                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                        color = scheme.onSurface
+                    )
+                    Text(
+                        text = "移动：导入成功并核对一致后，把支持回收的原文件移到回收站",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant
+                    )
+                    FluentSegmentedControl(
+                        options = importModes.map { FluentSegmentOption(it.label) },
+                        selectedIndex = selectedImportIdx,
+                        onSelect = { idx ->
+                            importModes.getOrNull(idx)?.let(store::setLocalImportMode)
+                        }
+                    )
+                }
+            },
+            {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "改标题时同时重命名文件",
+                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                        color = scheme.onSurface
+                    )
+                    Text(
+                        text = "手动修改素材标题后，同步更新本地原文件及同步目录中的文件名",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant
+                    )
+                    FluentSegmentedControl(
+                        options = renamePrefs.map { FluentSegmentOption(it.label) },
+                        selectedIndex = selectedRenameIdx,
+                        onSelect = { idx ->
+                            renamePrefs.getOrNull(idx)?.let(store::setRenameFileWithTitle)
+                        }
+                    )
+                }
             }
         )
     )

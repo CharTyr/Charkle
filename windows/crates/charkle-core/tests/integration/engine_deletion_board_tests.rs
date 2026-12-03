@@ -9,9 +9,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use charkle_core::db::LibraryDatabase;
-use charkle_core::engine::LiveCharkleEngine;
+use charkle_core::engine::{EngineEvent, LiveCharkleEngine};
 use charkle_core::media::MediaPipeline;
-use charkle_core::models::core::{AssetBatchPatch, FilterCriteria, LabColor};
+use charkle_core::models::core::{
+    AssetBatchPatch, AssetRecord, FilterCriteria, LabColor, SortOrder,
+};
 use charkle_core::models::media::{CaptureInput, ThumbnailTier};
 use charkle_core::models::moodboard::{
     BoardConnector, BoardNode, BoardNodeKind, BoardRect, ConnectorAnchor, ConnectorStyle,
@@ -73,6 +75,102 @@ fn make_asset_ref_node(node_id: Uuid, asset_id: Uuid, order: i32) -> BoardNode {
         editorial_order: order,
         updated_at: Utc::now(),
     }
+}
+
+#[test]
+fn stale_board_edit_preserves_concurrent_nodes_and_keeps_explicit_deletions() {
+    let tmp = tempdir().unwrap();
+    let engine = LiveCharkleEngine::open(tmp.path()).unwrap();
+    let mut original = MoodboardDocument::new("Original");
+    let removed_id = Uuid::new_v4();
+    original
+        .nodes
+        .push(make_asset_ref_node(removed_id, Uuid::new_v4(), 0));
+    let base = engine.save_board(&original).unwrap();
+
+    let mut concurrent = base.clone();
+    let added_id = Uuid::new_v4();
+    concurrent
+        .nodes
+        .push(make_asset_ref_node(added_id, Uuid::new_v4(), 1));
+    engine.save_board_edit(&concurrent, &base).unwrap();
+
+    let mut stale_edit = base.clone();
+    stale_edit.title = "Renamed".into();
+    stale_edit.nodes.clear();
+    let saved = engine.save_board_edit(&stale_edit, &base).unwrap();
+    assert_eq!(saved.title, "Renamed");
+    assert_eq!(
+        saved.nodes.iter().map(|node| node.id).collect::<Vec<_>>(),
+        [added_id]
+    );
+
+    engine.delete_board(base.id).unwrap();
+    assert!(engine.save_board_edit(&stale_edit, &base).is_err());
+    assert!(engine.fetch_board(base.id).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn committed_ingest_succeeds_and_emits_library_change_when_cache_cleanup_fails() {
+    let tmp = tempdir().unwrap();
+    let engine = LiveCharkleEngine::open(tmp.path()).unwrap();
+    let db = LibraryDatabase::open(&tmp.path().join("Library.sqlite3")).unwrap();
+    db.set_state("cacheBudgetBytes", Some(&"invalid budget"))
+        .unwrap();
+    assert!(engine.cache_stats().is_err());
+    let mut events = engine.subscribe_events();
+
+    let imported = engine
+        .ingest(
+            vec![CaptureInput::TextSnippet {
+                title: "Offline note".into(),
+                text: "Content committed before cache cleanup".into(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(imported.len(), 1);
+    assert!(engine.fetch_asset(imported[0].id).unwrap().is_some());
+    assert!(std::iter::from_fn(|| events.try_recv().ok())
+        .any(|event| matches!(event, EngineEvent::LibraryChanged)));
+}
+
+#[test]
+fn asset_query_pages_preserve_order_and_include_the_final_short_page() {
+    let tmp = tempdir().unwrap();
+    let engine = LiveCharkleEngine::open(tmp.path()).unwrap();
+    let db = LibraryDatabase::open(&tmp.path().join("Library.sqlite3")).unwrap();
+    let fixtures: Vec<_> = (0..260)
+        .rev()
+        .map(|index| {
+            let label = format!("Card {index:03}");
+            AssetRecord::new(&label, format!("{label}.png"))
+        })
+        .collect();
+    db.upsert_assets(&fixtures).unwrap();
+    let criteria = FilterCriteria {
+        sort_by: SortOrder::NameAsc,
+        ..FilterCriteria::default()
+    };
+
+    let mut received = Vec::new();
+    let mut sizes = Vec::new();
+    engine
+        .visit_asset_pages(&criteria, |page| {
+            sizes.push(page.len());
+            received.extend(page.into_iter().map(|asset| asset.id));
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(sizes, [128, 128, 4]);
+    assert!(received
+        .into_iter()
+        .eq(fixtures.iter().rev().map(|asset| asset.id)));
 }
 
 #[tokio::test]

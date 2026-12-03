@@ -101,6 +101,7 @@ import { normalizeSearchText } from '../../utils/pinyinSearch';
 import { computeBatchTagContext } from '../../utils/tagAutocomplete';
 import {
   areMediaKindsStackCompatible,
+  computeOriginalFileNameForTitle,
   documentFormatLabel,
   formatActivePlaybackModeLabel,
   formatAudioSpecSummary,
@@ -848,6 +849,13 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   // Frame-0 zero-flicker draft binding
   const [boundAssetId, setBoundAssetId] = useState<string | null>(asset?.id ?? null);
   const [titleDraft, setTitleDraft] = useState(asset?.title ?? '');
+  const [pendingFileRename, setPendingFileRename] = useState<{
+    assetId: string;
+    title: string;
+    proposedFileName: string;
+    rememberAlways: boolean;
+  } | null>(null);
+  const [renamingOriginalFile, setRenamingOriginalFile] = useState(false);
   const [notesDraft, setNotesDraft] = useState(asset?.notes ?? '');
   const [newTagDraft, setNewTagDraft] = useState('');
   const [batchTagDraft, setBatchTagDraft] = useState('');
@@ -874,6 +882,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   if ((asset?.id ?? null) !== boundAssetId) {
     setBoundAssetId(asset?.id ?? null);
     setTitleDraft(asset?.title ?? '');
+    setPendingFileRename(null);
     setNotesDraft(asset?.notes ?? '');
     setNewTagDraft('');
     setPreviewFallbackThumb(false);
@@ -1750,6 +1759,46 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     }
     if (trimmed !== targetAsset.title) {
       void updateAssets({ assetIDs: [targetAsset.id], title: trimmed }, destination);
+      if (targetAsset.mediaKind !== 'webBookmark') {
+        const proposedFileName = computeOriginalFileNameForTitle(targetAsset.fileName, trimmed);
+        if (proposedFileName && proposedFileName !== targetAsset.fileName) {
+          const pref = useCoordinatorStore.getState().renameFileWithTitle;
+          if (pref === 'always') {
+            setPendingFileRename(null);
+            void useLibraryStore.getState().renameOriginalFile(targetAsset.id, trimmed);
+          } else {
+            setPendingFileRename({
+              assetId: targetAsset.id,
+              title: trimmed,
+              proposedFileName,
+              rememberAlways: false,
+            });
+          }
+        } else {
+          setPendingFileRename(null);
+        }
+      } else {
+        setPendingFileRename(null);
+      }
+    }
+  };
+
+  const handleConfirmFileRename = async (targetAsset: AssetRecord) => {
+    const prompt = pendingFileRename;
+    if (!prompt || prompt.assetId !== targetAsset.id) return;
+    if (titleDraft.trim() !== prompt.title) {
+      setPendingFileRename(null);
+      return;
+    }
+    setRenamingOriginalFile(true);
+    try {
+      if (prompt.rememberAlways) {
+        await useCoordinatorStore.getState().setRenameFileWithTitle('always');
+      }
+      await useLibraryStore.getState().renameOriginalFile(prompt.assetId, prompt.title);
+    } finally {
+      setRenamingOriginalFile(false);
+      setPendingFileRename(null);
     }
   };
 
@@ -1996,6 +2045,48 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 className="w-full px-1.5 -mx-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-transparent hover:bg-[var(--win-subtle-hover)] focus:bg-[var(--win-workspace-field)] border border-transparent focus:border-[var(--accent)] text-[13.5px] font-semibold text-[var(--text-primary)] outline-none"
               />
 
+              {pendingFileRename && pendingFileRename.assetId === targetAsset.id && (
+                <div
+                  data-testid="inspector-rename-file-prompt"
+                  className="mt-1 p-2.5 rounded-[var(--win-radius-card)] bg-[var(--win-layer-default)] border border-[var(--win-stroke-card)] flex flex-col gap-2"
+                >
+                  <div className="text-[12px] font-medium text-[var(--text-primary)] leading-snug break-all">
+                    把文件也改名为「{pendingFileRename.proposedFileName}」？
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--text-secondary)] select-none cursor-pointer w-fit">
+                    <input
+                      type="checkbox"
+                      checked={pendingFileRename.rememberAlways}
+                      onChange={(e) =>
+                        setPendingFileRename((prev) =>
+                          prev ? { ...prev, rememberAlways: e.target.checked } : null,
+                        )
+                      }
+                      className="w-3.5 h-3.5 rounded-[3px] accent-[var(--accent)] cursor-pointer"
+                    />
+                    <span>以后都这样</span>
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={renamingOriginalFile}
+                      onClick={() => void handleConfirmFileRename(targetAsset)}
+                      className="charkle-pressable px-2.5 py-1 rounded-[var(--win-radius-control)] bg-[var(--accent)] text-[var(--accent-text)] text-[11.5px] font-medium hover:brightness-95 cursor-pointer disabled:opacity-50"
+                    >
+                      重命名文件
+                    </button>
+                    <button
+                      type="button"
+                      disabled={renamingOriginalFile}
+                      onClick={() => setPendingFileRename(null)}
+                      className="charkle-pressable px-2.5 py-1 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-[11.5px] font-medium cursor-pointer"
+                    >
+                      保持原文件名
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="flex items-center gap-[3px]">
                 {[1, 2, 3, 4, 5].map((star) => {
                   const filled = star <= targetAsset.rating;
@@ -2126,23 +2217,31 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     type="button"
                     aria-label="拷贝"
                     onClick={() =>
-                      void transport
-                        .copyAssetsToClipboard([targetAsset.id])
-                        .then(() =>
-                          pushToast({ message: '已拷贝到剪贴板', tone: 'success' }),
-                        )
-                        .catch((err) =>
-                          pushToast({
-                            message: err instanceof Error ? err.message : '无法拷贝该素材文件',
-                            tone: 'error',
-                          }),
-                        )
+                      void useLibraryStore.getState().copyAssetsWithFeedback([targetAsset.id])
                     }
                     className="charkle-pressable win-control-elevation w-[28px] h-[28px] rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
                   >
                     <Copy16Regular className="w-3.5 h-3.5" />
                   </button>
                 </Tooltip>
+
+                {targetAsset.mediaKind !== 'webBookmark' && (
+                  <Tooltip content="用默认应用打开 (Ctrl+O)">
+                    <button
+                      type="button"
+                      aria-label="用默认应用打开"
+                      data-testid="inspector-open-default-app"
+                      onClick={() =>
+                        void useLibraryStore
+                          .getState()
+                          .openAssetsWithDefaultApp([targetAsset.id], { preferStackPrimary: false })
+                      }
+                      className="charkle-pressable win-control-elevation w-[28px] h-[28px] rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <Open16Regular className="w-3.5 h-3.5" />
+                    </button>
+                  </Tooltip>
+                )}
 
                 <Tooltip content="在文件资源管理器中显示">
                   <button
@@ -5103,20 +5202,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   <button
                     type="button"
                     onClick={() =>
-                      void transport
-                        .copyAssetsToClipboard(ids)
-                        .then((n) =>
-                          pushToast({
-                            message: `已拷贝 ${n} 项文件到剪贴板`,
-                            tone: 'success',
-                          }),
-                        )
-                        .catch((err) =>
-                          pushToast({
-                            message: err instanceof Error ? err.message : '无法拷贝素材文件',
-                            tone: 'error',
-                          }),
-                        )
+                      void useLibraryStore.getState().copyAssetsWithFeedback(ids)
                     }
                     className="charkle-pressable win-control-elevation px-2.5 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer"
                   >

@@ -1,9 +1,11 @@
 package com.charkle.android.ui.detail
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
@@ -102,12 +104,15 @@ import com.charkle.android.ui.detail.player.CharkleVideoPlayerController
 import com.charkle.android.ui.detail.player.LocalFullscreenVideoHost
 import com.charkle.android.ui.detail.player.NativeFullscreenVideoPayload
 import com.charkle.android.core.AssetDto
+import com.charkle.android.core.ExternalOpenResult
 import com.charkle.android.core.Model3DMeshParser
 import com.charkle.android.core.Parsed3DMesh
 import com.charkle.android.core.documentFormatLabel
 import com.charkle.android.core.formatFileSizeShort
 import com.charkle.android.core.formatSocialDisplayHandle
 import com.charkle.android.core.resolveMimeTypeForAsset
+import com.charkle.android.store.AppToastTone
+import com.charkle.android.store.CharkleAppStore
 import com.charkle.android.designsystem.FluentButton
 import com.charkle.android.designsystem.FluentButtonSize
 import com.charkle.android.designsystem.FluentButtonVariant
@@ -797,18 +802,143 @@ private fun PdfPageCard(
     }
 }
 
-/** Opens a local file in an external Android app via FileProvider `ACTION_VIEW`. */
-fun openFileInExternalApp(context: Context, file: File, mimeType: String): Boolean {
-    return runCatching {
+internal data class ExternalOpenPlan(
+    val file: File,
+    val displayName: String,
+    val mimeType: String,
+    val readOnlyGrant: Boolean = true,
+)
+
+internal fun interface ExternalOpenDispatcher {
+    fun open(plan: ExternalOpenPlan): ExternalOpenResult
+}
+
+internal fun buildExternalOpenPlan(asset: AssetDto, originalFile: File): ExternalOpenPlan {
+    val mime = resolveMimeTypeForAsset(asset, originalFile.name)
+    return ExternalOpenPlan(
+        file = originalFile,
+        displayName = originalFile.name.ifBlank { asset.fileName },
+        mimeType = mime.ifBlank { "*/*" },
+        readOnlyGrant = true,
+    )
+}
+
+internal suspend fun openAssetOriginalExternally(
+    asset: AssetDto,
+    resolveOriginal: suspend (String) -> Result<File>,
+    dispatcher: ExternalOpenDispatcher,
+): ExternalOpenResult {
+    if (asset.mediaKind == "webBookmark" && !com.charkle.android.core.hasPlayableBoundVideo(asset)) {
+        return ExternalOpenResult.OriginalUnavailable("网页书签不支持作为本地文件打开")
+    }
+    val resolved = resolveOriginal(asset.id).getOrElse { err ->
+        if (err is kotlinx.coroutines.CancellationException) throw err
+        return ExternalOpenResult.OriginalUnavailable(err.message)
+    }
+    if (!com.charkle.android.core.isVerifiedOriginalFile(resolved)) {
+        return ExternalOpenResult.OriginalUnavailable("原文件不可读取")
+    }
+    val plan = buildExternalOpenPlan(asset, resolved)
+    return dispatcher.open(plan)
+}
+
+/** Opens a local original file in an external Android app via read-only FileProvider `ACTION_VIEW`. */
+fun openFileInExternalAppWithResult(
+    context: Context,
+    file: File,
+    mimeType: String,
+): ExternalOpenResult {
+    if (!file.isFile || !file.canRead()) {
+        return ExternalOpenResult.OriginalUnavailable("原文件不可读取")
+    }
+    return try {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, mimeType.ifBlank { "*/*" })
+        val resolvedMime = mimeType.ifBlank { "*/*" }
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, resolvedMime)
+            clipData = ClipData.newRawUri(file.name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(Intent.createChooser(intent, "用其他应用打开"))
-        true
-    }.getOrDefault(false)
+        val pm = context.packageManager
+        val handlers = pm.queryIntentActivities(viewIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        if (handlers.isEmpty() && resolvedMime != "*/*") {
+            val wildcardIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "*/*")
+                clipData = ClipData.newRawUri(file.name, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (pm.queryIntentActivities(wildcardIntent, PackageManager.MATCH_DEFAULT_ONLY).isEmpty()) {
+                return ExternalOpenResult.NoHandler
+            }
+            val chooser = Intent.createChooser(wildcardIntent, "用其他应用打开").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(chooser)
+            return ExternalOpenResult.Opened
+        }
+        if (handlers.isEmpty()) {
+            return ExternalOpenResult.NoHandler
+        }
+        val chooser = Intent.createChooser(viewIntent, "用其他应用打开").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(chooser)
+        ExternalOpenResult.Opened
+    } catch (_: ActivityNotFoundException) {
+        ExternalOpenResult.NoHandler
+    } catch (error: Throwable) {
+        ExternalOpenResult.Failed(error.message)
+    }
+}
+
+/** Opens a local file in an external Android app via FileProvider `ACTION_VIEW`. */
+fun openFileInExternalApp(context: Context, file: File, mimeType: String): Boolean =
+    openFileInExternalAppWithResult(context, file, mimeType) is ExternalOpenResult.Opened
+
+/** Resolves (or downloads on demand) the actual original file and opens it externally with clean feedback. */
+suspend fun openAssetInExternalApp(
+    context: Context,
+    store: CharkleAppStore,
+    asset: AssetDto,
+    onPreparingChanged: (Boolean) -> Unit = {},
+): ExternalOpenResult {
+    onPreparingChanged(true)
+    val result = try {
+        openAssetOriginalExternally(
+            asset = asset,
+            resolveOriginal = { id ->
+                store.resolveActualOriginalForExternalOpen(id, assetHint = asset)
+            },
+            dispatcher = ExternalOpenDispatcher { plan ->
+                openFileInExternalAppWithResult(context, plan.file, plan.mimeType)
+            },
+        )
+    } catch (_: kotlinx.coroutines.CancellationException) {
+        return ExternalOpenResult.OriginalUnavailable("已取消")
+    } finally {
+        onPreparingChanged(false)
+    }
+    when (result) {
+        ExternalOpenResult.Opened -> Unit
+        ExternalOpenResult.NoHandler -> {
+            store.showToast("没有可用于打开此文件的应用", tone = AppToastTone.Warning)
+        }
+        is ExternalOpenResult.OriginalUnavailable -> {
+            store.showToast(
+                com.charkle.android.core.OriginalShareContract.EXTERNAL_OPEN_UNAVAILABLE_MESSAGE,
+                tone = AppToastTone.Warning,
+            )
+        }
+        is ExternalOpenResult.Failed -> {
+            val suffix = result.detail?.takeIf { it.isNotBlank() }?.let { "：$it" }.orEmpty()
+            store.showToast("无法打开原文件$suffix", tone = AppToastTone.Warning)
+        }
+    }
+    return result
 }
 
 /** Renders a single PDF page bitmap on IO threads for PDF visual diff (Red-Cyan overlay / Curtain). */

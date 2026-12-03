@@ -242,30 +242,8 @@ export const JumpAnywhereModal: React.FC = () => {
   const copyAssetPrimary = async (match: QuickJumpMatch) => {
     if (match.kind !== 'asset' || !match.targetUUID) return;
     const assetId = match.targetUUID;
-    const lib = useLibraryStore.getState();
-    const record =
-      lib.allAssets.find((a) => a.id === assetId) ??
-      lib.assets.find((a) => a.id === assetId) ??
-      null;
-    const gid = record?.richMetadata?.versionStack?.groupID;
-    const isVersionStacked = Boolean(gid && (lib.versionStacksByGroupId[gid]?.length ?? 0) >= 2);
-    const displayTitle = match.title || record?.title || '素材';
-
     setOpen(false);
-    try {
-      await getTransport().copyAssetsToClipboard([assetId]);
-      pushToast({
-        message: isVersionStacked
-          ? `已拷贝「${displayTitle}」主版本到剪贴板`
-          : `已拷贝「${displayTitle}」到剪贴板`,
-        tone: 'success',
-      });
-    } catch (err) {
-      pushToast({
-        message: err instanceof Error ? err.message : '无法拷贝该素材文件',
-        tone: 'error',
-      });
-    }
+    await useLibraryStore.getState().copyAssetsWithFeedback([assetId]);
   };
 
   const activeRow = selectableRows[activeIndex];

@@ -837,6 +837,14 @@ fun foldVersionStackedAssets(
     rawAssets: List<AssetDto>,
     allAssets: List<AssetDto>,
     scope: String = "allItems"
+): List<AssetDto> = foldVersionStackedAssets(
+    rawAssets, buildVersionStacksByGroupId(allAssets.ifEmpty { rawAssets }), scope
+)
+
+fun foldVersionStackedAssets(
+    rawAssets: List<AssetDto>,
+    allByGroup: Map<String, List<AssetDto>>,
+    scope: String
 ): List<AssetDto> {
     if (rawAssets.isEmpty()) return emptyList()
     val inListByGroup = linkedMapOf<String, MutableList<AssetDto>>()
@@ -846,7 +854,6 @@ fun foldVersionStackedAssets(
     }
     if (inListByGroup.isEmpty()) return rawAssets
 
-    val allByGroup = buildVersionStacksByGroupId(if (allAssets.isNotEmpty()) allAssets else rawAssets)
     val emittedGroups = hashSetOf<String>()
     val out = mutableListOf<AssetDto>()
 
@@ -938,13 +945,23 @@ fun extensionFromMimeFallback(mimeType: String?): String? {
     }
 }
 
-fun resolveMimeTypeForAsset(asset: AssetDto): String {
+fun resolveMimeTypeForAsset(asset: AssetDto, resolvedFileName: String? = null): String {
     val existing = asset.mimeType.trim()
-    if (existing.isNotEmpty() && existing != "application/octet-stream") {
+    if (existing.isNotEmpty() && existing != "application/octet-stream" && existing != "*/*") {
         return existing
     }
     val ext = FILE_EXT_RE.find(asset.fileName)?.groupValues?.getOrNull(1)?.lowercase(Locale.ROOT)
+        ?: resolvedFileName?.let { FILE_EXT_RE.find(it)?.groupValues?.getOrNull(1)?.lowercase(Locale.ROOT) }
     return when (ext) {
+        "png" -> "image/png"
+        "jpg", "jpeg" -> "image/jpeg"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
+        "heic" -> "image/heic"
+        "heif" -> "image/heif"
+        "avif" -> "image/avif"
+        "bmp" -> "image/bmp"
+        "tif", "tiff" -> "image/tiff"
         "pdf" -> "application/pdf"
         "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         "doc" -> "application/msword"
@@ -962,6 +979,8 @@ fun resolveMimeTypeForAsset(asset: AssetDto): String {
         "epub" -> "application/epub+zip"
         "svg" -> "image/svg+xml"
         "psd" -> "image/vnd.adobe.photoshop"
+        "ai", "eps" -> "application/postscript"
+        "sketch", "fig", "xd" -> "application/octet-stream"
         "glb" -> "model/gltf-binary"
         "gltf" -> "model/gltf+json"
         "obj" -> "model/obj"
@@ -970,10 +989,11 @@ fun resolveMimeTypeForAsset(asset: AssetDto): String {
         "mp3" -> "audio/mpeg"
         "wav" -> "audio/wav"
         "flac" -> "audio/flac"
-        "m4a" -> "audio/mp4"
-        "ogg" -> "audio/ogg"
-        "mp4" -> "video/mp4"
+        "m4a", "aac" -> "audio/mp4"
+        "ogg", "opus" -> "audio/ogg"
+        "mp4", "m4v" -> "video/mp4"
         "mov" -> "video/quicktime"
+        "mkv" -> "video/x-matroska"
         "webm" -> "video/webm"
         else -> "*/*"
     }

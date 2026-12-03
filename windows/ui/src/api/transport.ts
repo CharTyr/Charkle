@@ -1,7 +1,7 @@
 //! Pluggable `CharkleTransport` seam with `TauriTransport` (Windows desktop IPC +
 //! zero-copy `charkle-media://` URLs) and `InMemoryMockTransport` (Vitest / browser preview).
 
-import { invoke as rawTauriInvoke } from '@tauri-apps/api/core';
+import { Channel, invoke as rawTauriInvoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 
@@ -55,6 +55,7 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
 import {
   areMediaKindsStackCompatible,
   backendLocationSummary,
+  computeOriginalFileNameForTitle,
   enabledCloudBackends,
   extractableLinkAttachments,
   hasLocalVideoOriginal,
@@ -69,6 +70,7 @@ import {
   type AIConnectionTestResult,
   type AIProviderConfig,
   type AIProviderStateDto,
+  type AppPreferences,
   type AppReleaseUpdate,
   type AssetBatchPatch,
   type AssetRecord,
@@ -79,9 +81,11 @@ import {
   type CaptureSessionInfo,
   type ChatGPTAccountSession,
   type ClientRect,
+  type ClipboardCopyResult,
   type ClipboardPreview,
   type CloudAIUsageCategory,
   type CloudAIUsageSummary,
+  type CollectClipboardResult,
   type DeepLinkPayload,
   type DeduplicationCleanupResult,
   type DeduplicationResolutionPlan,
@@ -117,6 +121,8 @@ import {
   type HotkeyConfig,
   type ICloudDriveAvailability,
   type InboxTriageRecommendation,
+  type LocalImportMode,
+  type LocalImportMoveReport,
   type MaterialPackageImportResult,
   type MediaKind,
   type MintExternalAgentTokenDto,
@@ -127,6 +133,10 @@ import {
   type MoodboardProposal,
   type MoodboardSummary,
   type OcrDiagnostics,
+  type OpenWithDefaultAppResult,
+  type OriginalDownloadBackgroundStatusEvent,
+  type OriginalDownloadBatchSnapshot,
+  type OriginalDownloadSummaryEvent,
   type PinterestAccount,
   type PinterestBatchImportReport,
   type PinterestBoard,
@@ -225,7 +235,7 @@ export interface CharkleEventHandlers {
   onShelfSettings?: (settings: ShelfSettings) => void;
   onShelfDragHover?: (payload: { active: boolean; count: number }) => void;
   onShelfDropStatus?: (payload: { phase: 'processing' | 'done' | 'error'; message: string }) => void;
-  onMainOpenAsset?: (payload: { assetId: string; openQuickLook: boolean }) => void;
+  onMainOpenAsset?: (payload: { assetId: string; openQuickLook: boolean }) => void | Promise<void>;
   onDeepLinkNavigate?: (payload: DeepLinkPayload) => void;
   onMoodboardAgentStep?: (step: MoodboardAgentStep) => void;
   onSurfaceState?: (state: WindowSurfaceState) => void;
@@ -239,6 +249,12 @@ export interface CharkleEventHandlers {
   onVideoAuthChanged?: (event: VideoAuthChangedEvent) => void;
   onVideoToolsInstallProgress?: (progress: VideoToolInstallProgress) => void;
   onVideoStreamMetadata?: (event: VideoStreamMetadataEvent) => void;
+  onSyncContentConflictsResolved?: (payload: { count: number }) => void;
+  onAppPreferencesChanged?: (prefs: AppPreferences) => void;
+  onLocalImportMoveReport?: (report: LocalImportMoveReport) => void;
+  onOriginalDownloadBatches?: (batches: OriginalDownloadBatchSnapshot[]) => void;
+  onOriginalDownloadSummary?: (event: OriginalDownloadSummaryEvent) => void;
+  onOriginalDownloadBackgroundStatus?: (event: OriginalDownloadBackgroundStatusEvent) => void;
 }
 
 export interface CharkleTransport {
@@ -350,7 +366,7 @@ export interface CharkleTransport {
   quickJump(query: string, limit?: number): Promise<QuickJumpMatch[]>;
   fetchBoards(): Promise<MoodboardSummary[]>;
   fetchBoard(id: string): Promise<MoodboardDocument | null>;
-  saveBoard(doc: MoodboardDocument): Promise<MoodboardDocument>;
+  saveBoard(doc: MoodboardDocument, base?: MoodboardDocument): Promise<MoodboardDocument>;
   deleteBoard(id: string): Promise<void>;
   setBoardPinnedOffline(id: string, pinned: boolean): Promise<MoodboardDocument>;
   seedSampleLibraryIfEmpty(): Promise<boolean>;
@@ -459,11 +475,36 @@ export interface CharkleTransport {
   focusMainWindow(): Promise<void>;
   openMainWindow(): Promise<void>;
   openAssetInMainWindow(assetId: string, openQuickLook?: boolean): Promise<void>;
-  copyAssetsToClipboard(assetIds: string[], opts?: { exactVersion?: boolean }): Promise<number>;
+  copyAssetsToClipboard(
+    assetIds: string[],
+    opts?: { exactVersion?: boolean; source?: 'copy' | 'cut' },
+  ): Promise<ClipboardCopyResult>;
+  getOriginalDownloadBatches(): Promise<OriginalDownloadBatchSnapshot[]>;
+  cancelOriginalDownloadBatch(batchId: string): Promise<void>;
+  retryOriginalDownloadBatch(batchId: string): Promise<void>;
+  dismissOriginalDownloadBatch(batchId: string): Promise<void>;
+  takeSelfOutboundDrop(): Promise<string[] | null>;
   getShelfSettings(): Promise<ShelfSettings>;
   saveShelfSettings(settings: ShelfSettings): Promise<ShelfSettings>;
   setMinimalMode(enabled: boolean): Promise<ShelfSettings>;
   setShelfAllowActivate(allow: boolean): Promise<void>;
+  // Readable Originals, Default App Launch, Preferences & Local Import Mode
+  renameOriginalFile(id: string, toTitle: string): Promise<AssetRecord>;
+  openAssetsWithDefaultApp(assetIds: string[]): Promise<OpenWithDefaultAppResult>;
+  getAppPreferences(): Promise<AppPreferences>;
+  setAppPreferences(preferences: AppPreferences): Promise<AppPreferences>;
+  readClipboardFilePaths(): Promise<string[]>;
+  takeMainDropModifierOverride(): Promise<LocalImportMode | null>;
+  filterMovableImportSources(paths: string[]): Promise<string[]>;
+  trashVerifiedImportSources(
+    sources: string[],
+    importedHashes: string[],
+  ): Promise<LocalImportMoveReport>;
+  collectClipboardWithMode(
+    targetFolderId?: string | null,
+    targetBoardId?: string | null,
+    overrideMode?: LocalImportMode | null,
+  ): Promise<CollectClipboardResult>;
 
   // M4 Moodboard Studio, Curator Harness & Exporters
   curateMoodboard(request: MoodboardCurationRequest): Promise<MoodboardProposal>;
@@ -577,7 +618,7 @@ export interface CharkleTransport {
   pinterestCancelBoardImport(): Promise<void>;
 
   // Live Events
-  subscribeEvents(handlers: CharkleEventHandlers): Promise<() => void>;
+  subscribeEvents(handlers: CharkleEventHandlers, signal?: AbortSignal): Promise<() => void>;
 }
 
 export function isTauriRuntime(): boolean {
@@ -585,6 +626,7 @@ export function isTauriRuntime(): boolean {
 }
 
 export class TauriTransport implements CharkleTransport {
+  private mainActionDrain = Promise.resolve();
   readonly kind = 'tauri' as const;
 
   thumbnailUrl(assetId: string, tier: ThumbnailTier = 'grid520'): string {
@@ -597,7 +639,7 @@ export class TauriTransport implements CharkleTransport {
 
   originalUrl(assetId: string, opts?: { cachedOnly?: boolean }): string {
     const suffix = opts?.cachedOnly ? '?cachedOnly=1' : '';
-    return `http://charkle-media.localhost/original/${encodeURIComponent(assetId)}${suffix}`;
+    return `https://charkle-media.localhost/original/${encodeURIComponent(assetId)}${suffix}`;
   }
 
   captureFrameUrl(token: string): string {
@@ -615,10 +657,24 @@ export class TauriTransport implements CharkleTransport {
     return `http://charkle-media.localhost/proxy-video-stream?${params.toString()}`;
   }
 
-  fetchAssets(criteria: FilterCriteria): Promise<AssetRecord[]> {
+  async fetchAssets(criteria: FilterCriteria): Promise<AssetRecord[]> {
     const wireCriteria: FilterCriteria =
       criteria.sortBy === 'custom' ? { ...criteria, sortBy: 'newest' } : criteria;
-    return invoke('fetch_assets', { criteria: wireCriteria });
+    const assets: AssetRecord[] = [];
+    let receivedPages = 0;
+    let expectedPages: number | undefined;
+    let finish: () => void = () => {};
+    const allPages = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const onPage = new Channel<AssetRecord[]>((page) => {
+      assets.push(...page);
+      receivedPages += 1;
+      if (receivedPages === expectedPages) finish();
+    });
+    expectedPages = await invoke<number>('fetch_assets', { criteria: wireCriteria, onPage });
+    if (receivedPages !== expectedPages) await allPages;
+    return assets;
   }
 
   fetchAsset(id: string): Promise<AssetRecord | null> {
@@ -915,8 +971,8 @@ export class TauriTransport implements CharkleTransport {
     return invoke('fetch_board', { id });
   }
 
-  saveBoard(document: MoodboardDocument): Promise<MoodboardDocument> {
-    return invoke('save_board', { document });
+  saveBoard(document: MoodboardDocument, base?: MoodboardDocument): Promise<MoodboardDocument> {
+    return invoke('save_board', { document, base });
   }
 
   deleteBoard(id: string): Promise<void> {
@@ -1284,12 +1340,33 @@ export class TauriTransport implements CharkleTransport {
 
   copyAssetsToClipboard(
     assetIds: string[],
-    opts?: { exactVersion?: boolean },
-  ): Promise<number> {
+    opts?: { exactVersion?: boolean; source?: 'copy' | 'cut' },
+  ): Promise<ClipboardCopyResult> {
     return invoke('copy_assets_to_clipboard', {
       assetIds,
       exactVersion: opts?.exactVersion ?? false,
+      source: opts?.source ?? 'copy',
     });
+  }
+
+  getOriginalDownloadBatches(): Promise<OriginalDownloadBatchSnapshot[]> {
+    return invoke('get_original_download_batches');
+  }
+
+  cancelOriginalDownloadBatch(batchId: string): Promise<void> {
+    return invoke('cancel_original_download_batch', { batchId });
+  }
+
+  retryOriginalDownloadBatch(batchId: string): Promise<void> {
+    return invoke('retry_original_download_batch', { batchId });
+  }
+
+  dismissOriginalDownloadBatch(batchId: string): Promise<void> {
+    return invoke('dismiss_original_download_batch', { batchId });
+  }
+
+  takeSelfOutboundDrop(): Promise<string[] | null> {
+    return invoke('take_self_outbound_drop');
   }
 
   getShelfSettings(): Promise<ShelfSettings> {
@@ -1306,6 +1383,53 @@ export class TauriTransport implements CharkleTransport {
 
   setShelfAllowActivate(allow: boolean): Promise<void> {
     return invoke('set_shelf_allow_activate', { allow });
+  }
+
+  renameOriginalFile(id: string, toTitle: string): Promise<AssetRecord> {
+    return invoke('rename_original_file', { id, toTitle });
+  }
+
+  openAssetsWithDefaultApp(assetIds: string[]): Promise<OpenWithDefaultAppResult> {
+    return invoke('open_assets_with_default_app', { assetIds });
+  }
+
+  getAppPreferences(): Promise<AppPreferences> {
+    return invoke('get_app_preferences');
+  }
+
+  setAppPreferences(preferences: AppPreferences): Promise<AppPreferences> {
+    return invoke('set_app_preferences', { preferences });
+  }
+
+  readClipboardFilePaths(): Promise<string[]> {
+    return invoke('read_clipboard_file_paths');
+  }
+
+  takeMainDropModifierOverride(): Promise<LocalImportMode | null> {
+    return invoke('take_main_drop_modifier_override');
+  }
+
+  filterMovableImportSources(paths: string[]): Promise<string[]> {
+    return invoke('filter_movable_import_sources', { paths });
+  }
+
+  trashVerifiedImportSources(
+    sources: string[],
+    importedHashes: string[],
+  ): Promise<LocalImportMoveReport> {
+    return invoke('trash_verified_import_sources', { sources, importedHashes });
+  }
+
+  collectClipboardWithMode(
+    targetFolderId?: string | null,
+    targetBoardId?: string | null,
+    overrideMode?: LocalImportMode | null,
+  ): Promise<CollectClipboardResult> {
+    return invoke('collect_clipboard_with_mode', {
+      targetFolderId: targetFolderId ?? null,
+      targetBoardId: targetBoardId ?? null,
+      overrideMode: overrideMode ?? null,
+    });
   }
 
   curateMoodboard(request: MoodboardCurationRequest): Promise<MoodboardProposal> {
@@ -1624,7 +1748,7 @@ export class TauriTransport implements CharkleTransport {
     return invoke('pinterest_cancel_board_import');
   }
 
-  async subscribeEvents(handlers: CharkleEventHandlers): Promise<() => void> {
+  async subscribeEvents(handlers: CharkleEventHandlers, signal?: AbortSignal): Promise<() => void> {
     let disposed = false;
     const unsubs: UnlistenFn[] = [];
     const cleanup = () => {
@@ -1640,6 +1764,42 @@ export class TauriTransport implements CharkleTransport {
     };
 
     const registrations: Array<() => Promise<UnlistenFn>> = [];
+    const receivesMainActions = handlers.onMainOpenAsset || handlers.onDeepLinkNavigate || handlers.onMainCheckUpdates;
+    type MainWindowAction =
+      | { type: 'openAsset'; assetId: string; openQuickLook: boolean }
+      | { type: 'navigate'; destination: DeepLinkPayload }
+      | { type: 'checkUpdates' };
+    const drainMainActions = () => {
+      this.mainActionDrain = this.mainActionDrain.then(async () => {
+        if (disposed || signal?.aborted) return;
+        type PendingAction = { id: number; action: MainWindowAction };
+        let pending = await invoke<PendingAction | null>('pending_main_actions');
+        while (pending && !disposed && !signal?.aborted) {
+          const { id, action } = pending;
+          switch (action.type) {
+            case 'openAsset':
+              await handlers.onMainOpenAsset?.({
+                assetId: action.assetId,
+                openQuickLook: action.openQuickLook,
+              });
+              break;
+            case 'navigate':
+              handlers.onDeepLinkNavigate?.(action.destination);
+              break;
+            case 'checkUpdates':
+              handlers.onMainCheckUpdates?.();
+              break;
+          }
+          if (disposed || signal?.aborted) return;
+          pending = await invoke<PendingAction | null>('pending_main_actions', { acknowledgedId: id });
+        }
+      }).catch((err: unknown) => {
+        console.warn('Failed to receive main window actions', err);
+      });
+    };
+    if (receivesMainActions) {
+      registrations.push(() => listen('main:actions-available', drainMainActions));
+    }
     if (handlers.onLibraryChanged) {
       registrations.push(() =>
         listen('library:changed', () => {
@@ -1652,6 +1812,51 @@ export class TauriTransport implements CharkleTransport {
         listen<SyncStatus>('sync:status', (e) => {
           if (!disposed) handlers.onSyncStatus?.(e.payload);
         }),
+      );
+    }
+    if (handlers.onSyncContentConflictsResolved) {
+      registrations.push(() =>
+        listen<{ count: number }>('sync:content-conflicts-resolved', (e) => {
+          if (!disposed) handlers.onSyncContentConflictsResolved?.(e.payload);
+        }),
+      );
+    }
+    if (handlers.onAppPreferencesChanged) {
+      registrations.push(() =>
+        listen<AppPreferences>('app:preferences-changed', (e) => {
+          if (!disposed) handlers.onAppPreferencesChanged?.(e.payload);
+        }),
+      );
+    }
+    if (handlers.onLocalImportMoveReport) {
+      registrations.push(() =>
+        listen<LocalImportMoveReport>('local-import:move-report', (e) => {
+          if (!disposed) handlers.onLocalImportMoveReport?.(e.payload);
+        }),
+      );
+    }
+    if (handlers.onOriginalDownloadBatches) {
+      registrations.push(() =>
+        listen<OriginalDownloadBatchSnapshot[]>('original-download:state', (e) => {
+          if (!disposed) handlers.onOriginalDownloadBatches?.(e.payload);
+        }),
+      );
+    }
+    if (handlers.onOriginalDownloadSummary) {
+      registrations.push(() =>
+        listen<OriginalDownloadSummaryEvent>('original-download:summary', (e) => {
+          if (!disposed) handlers.onOriginalDownloadSummary?.(e.payload);
+        }),
+      );
+    }
+    if (handlers.onOriginalDownloadBackgroundStatus) {
+      registrations.push(() =>
+        listen<OriginalDownloadBackgroundStatusEvent>(
+          'original-download:background-status',
+          (e) => {
+            if (!disposed) handlers.onOriginalDownloadBackgroundStatus?.(e.payload);
+          },
+        ),
       );
     }
     if (handlers.onSyncProgressiveMetadata) {
@@ -1746,20 +1951,6 @@ export class TauriTransport implements CharkleTransport {
         ),
       );
     }
-    if (handlers.onMainOpenAsset) {
-      registrations.push(() =>
-        listen<{ assetId: string; openQuickLook: boolean }>('main:open-asset', (e) => {
-          if (!disposed) handlers.onMainOpenAsset?.(e.payload);
-        }),
-      );
-    }
-    if (handlers.onDeepLinkNavigate) {
-      registrations.push(() =>
-        listen<DeepLinkPayload>('deep-link:navigate', (e) => {
-          if (!disposed) handlers.onDeepLinkNavigate?.(e.payload);
-        }),
-      );
-    }
     if (handlers.onMoodboardAgentStep) {
       registrations.push(() =>
         listen<MoodboardAgentStep>('moodboard:agent-step', (e) => {
@@ -1785,13 +1976,6 @@ export class TauriTransport implements CharkleTransport {
       registrations.push(() =>
         listen<string>('updater:phase', (e) => {
           if (!disposed) handlers.onUpdatePhase?.(e.payload);
-        }),
-      );
-    }
-    if (handlers.onMainCheckUpdates) {
-      registrations.push(() =>
-        listen('main:check-updates', () => {
-          if (!disposed) handlers.onMainCheckUpdates?.();
         }),
       );
     }
@@ -1865,6 +2049,7 @@ export class TauriTransport implements CharkleTransport {
       throw err;
     }
 
+    if (receivesMainActions) drainMainActions();
     return cleanup;
   }
 }
@@ -2843,8 +3028,35 @@ export class InMemoryMockTransport implements CharkleTransport {
     return this.boards.find((b) => b.id === id) ?? null;
   }
 
-  async saveBoard(doc: MoodboardDocument): Promise<MoodboardDocument> {
+  async saveBoard(doc: MoodboardDocument, base?: MoodboardDocument): Promise<MoodboardDocument> {
     const idx = this.boards.findIndex((b) => b.id === doc.id);
+    if (base) {
+      if (base.id !== doc.id || idx < 0) throw new Error('Invalid board edit baseline');
+      const current = this.boards[idx];
+      const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+      const applyCollection = <T extends { id: string }>(before: T[], after: T[], latest: T[]) => {
+        const beforeById = new Map(before.map((item) => [item.id, item]));
+        const afterIds = new Set(after.map((item) => item.id));
+        const merged = new Map(latest.map((item) => [item.id, item]));
+        for (const item of before) {
+          if (!afterIds.has(item.id)) merged.delete(item.id);
+        }
+        for (const item of after) {
+          if (!equal(item, beforeById.get(item.id))) merged.set(item.id, item);
+        }
+        return [...merged.values()];
+      };
+      const { nodes, connectors, inkStrokes, ...fields } = doc;
+      doc = {
+        ...current,
+        ...Object.fromEntries(
+          Object.entries(fields).filter(([key, value]) => !equal(value, base[key as keyof typeof base])),
+        ),
+        nodes: applyCollection(base.nodes, nodes, current.nodes),
+        connectors: applyCollection(base.connectors, connectors, current.connectors),
+        inkStrokes: applyCollection(base.inkStrokes, inkStrokes, current.inkStrokes),
+      };
+    }
     if (idx >= 0) this.boards[idx] = doc;
     else this.boards.push(doc);
     return doc;
@@ -4857,15 +5069,93 @@ export class InMemoryMockTransport implements CharkleTransport {
 
   async openAssetInMainWindow(): Promise<void> {}
 
+  public mockOriginalDownloadBatches: OriginalDownloadBatchSnapshot[] = [];
+  public mockCancelledDownloadBatchIds: string[] = [];
+  public mockRetriedDownloadBatchIds: string[] = [];
+  public mockDismissedDownloadBatchIds: string[] = [];
+  public mockSelfOutboundDropIds: string[] | null = null;
+  public mockCopyAssetsHandler:
+    | ((
+        assetIds: string[],
+        opts?: { exactVersion?: boolean; source?: 'copy' | 'cut' },
+      ) => ClipboardCopyResult | Promise<ClipboardCopyResult>)
+    | null = null;
+  private originalDownloadBatchListeners = new Set<
+    (batches: OriginalDownloadBatchSnapshot[]) => void
+  >();
+  private originalDownloadSummaryListeners = new Set<
+    (event: OriginalDownloadSummaryEvent) => void
+  >();
+  private originalDownloadBgListeners = new Set<
+    (event: OriginalDownloadBackgroundStatusEvent) => void
+  >();
+
+  public emitOriginalDownloadBatches(batches: OriginalDownloadBatchSnapshot[]): void {
+    this.mockOriginalDownloadBatches = batches.map((b) => ({
+      ...b,
+      items: b.items.map((i) => ({ ...i })),
+    }));
+    for (const listener of this.originalDownloadBatchListeners) {
+      listener(this.mockOriginalDownloadBatches);
+    }
+  }
+
+  public emitOriginalDownloadSummary(event: OriginalDownloadSummaryEvent): void {
+    for (const listener of this.originalDownloadSummaryListeners) {
+      listener(event);
+    }
+  }
+
+  public emitOriginalDownloadBackgroundStatus(event: OriginalDownloadBackgroundStatusEvent): void {
+    for (const listener of this.originalDownloadBgListeners) {
+      listener(event);
+    }
+  }
+
   async copyAssetsToClipboard(
     assetIds: string[],
-    opts?: { exactVersion?: boolean },
-  ): Promise<number> {
+    opts?: { exactVersion?: boolean; source?: 'copy' | 'cut' },
+  ): Promise<ClipboardCopyResult> {
     const resolved = Array.from(
       new Set(assetIds.map((id) => this.resolvePrimaryForMock(id, opts?.exactVersion))),
     );
     this.lastCopiedAssetIds = resolved;
-    return resolved.length;
+    if (this.mockCopyAssetsHandler) {
+      return await this.mockCopyAssetsHandler(resolved, opts);
+    }
+    return {
+      copied: resolved.length,
+      failed: 0,
+      cancelled: false,
+    };
+  }
+
+  async getOriginalDownloadBatches(): Promise<OriginalDownloadBatchSnapshot[]> {
+    return this.mockOriginalDownloadBatches.map((b) => ({
+      ...b,
+      items: b.items.map((i) => ({ ...i })),
+    }));
+  }
+
+  async cancelOriginalDownloadBatch(batchId: string): Promise<void> {
+    this.mockCancelledDownloadBatchIds.push(batchId);
+  }
+
+  async retryOriginalDownloadBatch(batchId: string): Promise<void> {
+    this.mockRetriedDownloadBatchIds.push(batchId);
+  }
+
+  async dismissOriginalDownloadBatch(batchId: string): Promise<void> {
+    this.mockDismissedDownloadBatchIds.push(batchId);
+    this.emitOriginalDownloadBatches(
+      this.mockOriginalDownloadBatches.filter((b) => !(b.id === batchId && !b.isActive)),
+    );
+  }
+
+  async takeSelfOutboundDrop(): Promise<string[] | null> {
+    const next = this.mockSelfOutboundDropIds;
+    this.mockSelfOutboundDropIds = null;
+    return next ? [...next] : null;
   }
 
   async getShelfSettings(): Promise<ShelfSettings> {
@@ -4889,6 +5179,161 @@ export class InMemoryMockTransport implements CharkleTransport {
   }
 
   async setShelfAllowActivate(): Promise<void> {}
+
+  // Readable Originals, Default App Launch, Preferences & Local Import Mode mock state
+  public mockAppPreferences: AppPreferences = {
+    localImportMode: 'ask',
+    renameFileWithTitle: 'ask',
+  };
+  public mockClipboardFilePaths: string[] = [];
+  public mockMainDropModifierOverride: LocalImportMode | null = null;
+  public mockOpenedWithDefaultAppIds: string[][] = [];
+  public mockOpenWithDefaultAppHandler:
+    | ((assetIds: string[]) => OpenWithDefaultAppResult | Promise<OpenWithDefaultAppResult>)
+    | null = null;
+  public mockRenameOriginalFileError: string | null = null;
+  public mockMovableSourceFilter: ((paths: string[]) => string[]) | null = null;
+  public mockTrashVerifiedHandler:
+    | ((sources: string[], importedHashes: string[]) => LocalImportMoveReport)
+    | null = null;
+  public mockTrashedBatches: Array<{ sources: string[]; importedHashes: string[] }> = [];
+  public mockCollectClipboardWithModeCalls: Array<{
+    targetFolderId: string | null;
+    targetBoardId: string | null;
+    overrideMode: LocalImportMode | null;
+  }> = [];
+  private syncConflictListeners = new Set<(payload: { count: number }) => void>();
+  private appPreferencesListeners = new Set<(prefs: AppPreferences) => void>();
+  private localImportMoveListeners = new Set<(report: LocalImportMoveReport) => void>();
+
+  public emitSyncContentConflictsResolved(count: number): void {
+    for (const listener of this.syncConflictListeners) {
+      listener({ count });
+    }
+  }
+
+  public emitLocalImportMoveReport(report: LocalImportMoveReport): void {
+    for (const listener of this.localImportMoveListeners) {
+      listener(report);
+    }
+  }
+
+  public seedAssetsForTest(items: AssetRecord[]): void {
+    this.assets = items.map((a) => ({ ...a }));
+  }
+
+  async renameOriginalFile(id: string, toTitle: string): Promise<AssetRecord> {
+    if (this.mockRenameOriginalFileError) {
+      throw new Error(this.mockRenameOriginalFileError);
+    }
+    const idx = this.assets.findIndex((a) => a.id === id);
+    if (idx < 0) {
+      throw new Error('Asset not found');
+    }
+    const existing = this.assets[idx];
+    const nextFileName = computeOriginalFileNameForTitle(existing.fileName, toTitle);
+    const updated: AssetRecord = {
+      ...existing,
+      fileName: nextFileName,
+      updatedAt: msToCocoaSeconds(Date.now()),
+    };
+    this.assets[idx] = updated;
+    return { ...updated };
+  }
+
+  async openAssetsWithDefaultApp(assetIds: string[]): Promise<OpenWithDefaultAppResult> {
+    this.mockOpenedWithDefaultAppIds.push([...assetIds]);
+    if (this.mockOpenWithDefaultAppHandler) {
+      return await this.mockOpenWithDefaultAppHandler(assetIds);
+    }
+    let opened = 0;
+    let failed = 0;
+    let error: string | null = null;
+    for (const id of assetIds) {
+      const found = this.assets.find((a) => a.id === id);
+      if (found && found.mediaKind !== 'webBookmark') {
+        opened += 1;
+      } else {
+        failed += 1;
+        if (!error) error = '原文件不可用';
+      }
+    }
+    return { opened, failed, error };
+  }
+
+  async getAppPreferences(): Promise<AppPreferences> {
+    return { ...this.mockAppPreferences };
+  }
+
+  async setAppPreferences(preferences: AppPreferences): Promise<AppPreferences> {
+    this.mockAppPreferences = { ...preferences };
+    for (const listener of this.appPreferencesListeners) {
+      listener({ ...this.mockAppPreferences });
+    }
+    return { ...this.mockAppPreferences };
+  }
+
+  async readClipboardFilePaths(): Promise<string[]> {
+    return [...this.mockClipboardFilePaths];
+  }
+
+  async takeMainDropModifierOverride(): Promise<LocalImportMode | null> {
+    const val = this.mockMainDropModifierOverride;
+    this.mockMainDropModifierOverride = null;
+    return val;
+  }
+
+  async filterMovableImportSources(paths: string[]): Promise<string[]> {
+    if (this.mockMovableSourceFilter) {
+      return this.mockMovableSourceFilter(paths);
+    }
+    return [...paths];
+  }
+
+  async trashVerifiedImportSources(
+    sources: string[],
+    importedHashes: string[],
+  ): Promise<LocalImportMoveReport> {
+    this.mockTrashedBatches.push({
+      sources: [...sources],
+      importedHashes: [...importedHashes],
+    });
+    if (this.mockTrashVerifiedHandler) {
+      return this.mockTrashVerifiedHandler(sources, importedHashes);
+    }
+    return { moved: sources.length, unverified: 0, failed: 0 };
+  }
+
+  async collectClipboardWithMode(
+    targetFolderId?: string | null,
+    targetBoardId?: string | null,
+    overrideMode?: LocalImportMode | null,
+  ): Promise<CollectClipboardResult> {
+    this.mockCollectClipboardWithModeCalls.push({
+      targetFolderId: targetFolderId ?? null,
+      targetBoardId: targetBoardId ?? null,
+      overrideMode: overrideMode ?? null,
+    });
+    if (this.mockClipboardFilePaths.length > 0) {
+      const created = await this.ingestFiles(
+        this.mockClipboardFilePaths,
+        targetFolderId ?? null,
+      );
+      const shouldMove =
+        overrideMode === 'move' ||
+        (overrideMode == null && this.mockAppPreferences.localImportMode === 'move');
+      const moveReport =
+        shouldMove && created.length > 0
+          ? await this.trashVerifiedImportSources(
+              this.mockClipboardFilePaths,
+              created.map((a) => a.contentHash),
+            )
+          : null;
+      return { count: created.length, moveReport };
+    }
+    const count = await this.collectClipboardNow(targetFolderId ?? null);
+    return { count, moveReport: null };
+  }
 
   // Native GitHub Releases Updater mock state
   private mockUpdatePrefs: UpdatePreferencesDto = {
@@ -5065,6 +5510,30 @@ export class InMemoryMockTransport implements CharkleTransport {
     if (videoToolsHandler) {
       this.videoToolsProgressListeners.add(videoToolsHandler);
     }
+    const syncConflictHandler = handlers?.onSyncContentConflictsResolved;
+    if (syncConflictHandler) {
+      this.syncConflictListeners.add(syncConflictHandler);
+    }
+    const appPrefsHandler = handlers?.onAppPreferencesChanged;
+    if (appPrefsHandler) {
+      this.appPreferencesListeners.add(appPrefsHandler);
+    }
+    const localMoveHandler = handlers?.onLocalImportMoveReport;
+    if (localMoveHandler) {
+      this.localImportMoveListeners.add(localMoveHandler);
+    }
+    const dlBatchesHandler = handlers?.onOriginalDownloadBatches;
+    if (dlBatchesHandler) {
+      this.originalDownloadBatchListeners.add(dlBatchesHandler);
+    }
+    const dlSummaryHandler = handlers?.onOriginalDownloadSummary;
+    if (dlSummaryHandler) {
+      this.originalDownloadSummaryListeners.add(dlSummaryHandler);
+    }
+    const dlBgHandler = handlers?.onOriginalDownloadBackgroundStatus;
+    if (dlBgHandler) {
+      this.originalDownloadBgListeners.add(dlBgHandler);
+    }
     return () => {
       if (surfaceHandler) {
         this.surfaceListeners.delete(surfaceHandler);
@@ -5083,6 +5552,24 @@ export class InMemoryMockTransport implements CharkleTransport {
       }
       if (videoToolsHandler) {
         this.videoToolsProgressListeners.delete(videoToolsHandler);
+      }
+      if (syncConflictHandler) {
+        this.syncConflictListeners.delete(syncConflictHandler);
+      }
+      if (appPrefsHandler) {
+        this.appPreferencesListeners.delete(appPrefsHandler);
+      }
+      if (localMoveHandler) {
+        this.localImportMoveListeners.delete(localMoveHandler);
+      }
+      if (dlBatchesHandler) {
+        this.originalDownloadBatchListeners.delete(dlBatchesHandler);
+      }
+      if (dlSummaryHandler) {
+        this.originalDownloadSummaryListeners.delete(dlSummaryHandler);
+      }
+      if (dlBgHandler) {
+        this.originalDownloadBgListeners.delete(dlBgHandler);
       }
     };
   }

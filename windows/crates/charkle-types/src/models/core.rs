@@ -1737,6 +1737,37 @@ fn default_pixel_height() -> i32 {
 }
 
 impl AssetRecord {
+    /// True when desktop double-click should prefer opening the original in the system default app
+    /// (design files and non-PDF documents), matching `AssetRecord.prefersExternalOpenOnDoubleClick`.
+    pub fn prefers_external_open_on_double_click(&self) -> bool {
+        match self.media_kind {
+            MediaKind::DesignFile => true,
+            MediaKind::Document => {
+                let ext = std::path::Path::new(&self.file_name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                ext != "pdf"
+            }
+            _ => false,
+        }
+    }
+
+    /// Computes the sanitized logical storage filename when renaming the stored original from a
+    /// user-committed title, preserving the current extension's case.
+    /// Matches `AssetRecord.originalFileName(forTitle:)`.
+    pub fn original_file_name_for_title(&self, title: &str) -> String {
+        let ext = std::path::Path::new(&self.file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty());
+        match ext {
+            Some(ext) => storage_file_name(&format!("{title}.{ext}")),
+            None => storage_file_name(title),
+        }
+    }
+
     /// True when this asset's original file is a video (including a `.mp4`/`.webm`/`.mov`
     /// downloaded and combined directly onto a website or social `WebBookmark` asset).
     pub fn has_attached_video_file(&self) -> bool {
@@ -2538,4 +2569,308 @@ pub struct FolderSuggestion {
     pub folder_name: String,
     pub confidence: f64,
     pub reason: String,
+}
+
+// =============================================================================
+// Readable Originals Storage Naming & Local Import Modes (Cross-Platform Spec)
+// =============================================================================
+
+/// User preference for importing external local files (`ask` | `copy` | `move`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalImportMode {
+    #[default]
+    Ask,
+    Copy,
+    Move,
+}
+
+impl LocalImportMode {
+    pub fn parse_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "copy" => Self::Copy,
+            "move" => Self::Move,
+            _ => Self::Ask,
+        }
+    }
+
+    pub fn raw_value(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Copy => "copy",
+            Self::Move => "move",
+        }
+    }
+
+    pub fn localized_title(self) -> &'static str {
+        match self {
+            Self::Ask => "每次询问",
+            Self::Copy => "复制",
+            Self::Move => "移动",
+        }
+    }
+}
+
+/// User preference for renaming the stored original file after a manual single-asset title edit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RenameFileWithTitleMode {
+    #[default]
+    Ask,
+    Always,
+}
+
+impl RenameFileWithTitleMode {
+    pub fn parse_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "always" => Self::Always,
+            _ => Self::Ask,
+        }
+    }
+
+    pub fn raw_value(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Always => "always",
+        }
+    }
+}
+
+/// Outcome counters after moving verified local import sources to the system Recycle Bin / Trash.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalImportMoveReport {
+    pub moved: usize,
+    pub unverified: usize,
+    pub failed: usize,
+}
+
+impl LocalImportMoveReport {
+    pub fn has_unmoved(self) -> bool {
+        self.unverified > 0 || self.failed > 0
+    }
+}
+
+fn is_grapheme_extender(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0020..=0xE007F
+            | 0xE0100..=0xE01EF
+    )
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    matches!(c as u32, 0x1F1E6..=0x1F1FF)
+}
+
+/// Truncates `input` on extended grapheme-like cluster boundaries so the result fits within
+/// `max_utf8_bytes` and `max_utf16_units`.
+pub fn truncate_utf8_graphemes(input: &str, max_utf8_bytes: usize, max_utf16_units: usize) -> &str {
+    if input.len() <= max_utf8_bytes && input.encode_utf16().count() <= max_utf16_units {
+        return input;
+    }
+    let mut chars = input.char_indices().peekable();
+    let mut end_byte = 0usize;
+    let mut used_utf16 = 0usize;
+
+    while let Some((start, first)) = chars.next() {
+        let mut cluster_end = start + first.len_utf8();
+        let mut cluster_utf16 = first.len_utf16();
+
+        if is_regional_indicator(first) {
+            if let Some(&(next_idx, next_ch)) = chars.peek() {
+                if is_regional_indicator(next_ch) {
+                    chars.next();
+                    cluster_end = next_idx + next_ch.len_utf8();
+                    cluster_utf16 += next_ch.len_utf16();
+                }
+            }
+        }
+
+        loop {
+            match chars.peek().copied() {
+                Some((idx, '\u{200D}')) => {
+                    chars.next();
+                    cluster_end = idx + '\u{200D}'.len_utf8();
+                    cluster_utf16 += 1;
+                    if let Some((joined_idx, joined_ch)) = chars.next() {
+                        cluster_end = joined_idx + joined_ch.len_utf8();
+                        cluster_utf16 += joined_ch.len_utf16();
+                    }
+                }
+                Some((idx, ch)) if is_grapheme_extender(ch) => {
+                    chars.next();
+                    cluster_end = idx + ch.len_utf8();
+                    cluster_utf16 += ch.len_utf16();
+                }
+                _ => break,
+            }
+        }
+
+        if cluster_end > max_utf8_bytes || used_utf16 + cluster_utf16 > max_utf16_units {
+            break;
+        }
+        end_byte = cluster_end;
+        used_utf16 += cluster_utf16;
+    }
+
+    &input[..end_byte]
+}
+
+fn split_valid_storage_extension(cleaned: &str) -> (&str, &str) {
+    if let Some(dot) = cleaned.rfind('.') {
+        if dot > 0 {
+            let ext = &cleaned[dot + 1..];
+            if !ext.is_empty() && ext.len() <= 16 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                return (&cleaned[..dot], &cleaned[dot..]);
+            }
+        }
+    }
+    (cleaned, "")
+}
+
+/// Cross-platform canonical storage filename matching Swift `MediaPipeline.storageFileName(for:)`.
+///
+/// Replaces `/`, `:`, `\`, and control characters with `-`, trims surrounding whitespace/newlines,
+/// preserves a valid 1–16 ASCII alphanumeric extension with its original case, strips leading dots
+/// and whitespace from the stem, caps the total length to 255 UTF-8 bytes on grapheme boundaries,
+/// and falls back to `"Original"` (+ extension) when the stem is empty.
+pub fn storage_file_name(file_name: &str) -> String {
+    let replaced: String = file_name
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | ':' | '\\') || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = replaced.trim();
+    let (raw_stem, suffix) = split_valid_storage_extension(cleaned);
+    let trimmed_stem = raw_stem.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
+    let max_stem_bytes = 255usize.saturating_sub(suffix.len());
+    let bounded_stem = truncate_utf8_graphemes(trimmed_stem, max_stem_bytes, usize::MAX);
+    if bounded_stem.is_empty() {
+        format!("Original{suffix}")
+    } else {
+        format!("{bounded_stem}{suffix}")
+    }
+}
+
+fn is_windows_reserved_device_stem(stem: &str) -> bool {
+    let prefix = stem.split('.').next().unwrap_or(stem).trim_end_matches(' ');
+    let upper = prefix.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Deterministic Win32 local-disk component mapping derived strictly from the logical storage name
+/// (`ORIGINALS_AND_IMPORT_SYNC_SPEC.md` §6.1).
+///
+/// This is applied ONLY to the local filesystem path inside `Originals/<UUID>/` on Windows and
+/// NEVER modifies the logical synced `AssetRecord.file_name`.
+pub fn windows_disk_storage_file_name(logical_name: &str, max_component_utf16: usize) -> String {
+    let base = storage_file_name(logical_name);
+    let win_cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | '"' | '|' | '?' | '*' => '-',
+            _ => c,
+        })
+        .collect();
+    let (raw_stem, suffix) = split_valid_storage_extension(&win_cleaned);
+    let mut stem = raw_stem
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end_matches(['.', ' '])
+        .to_string();
+    if stem.is_empty() {
+        stem = "Original".to_string();
+    }
+    if is_windows_reserved_device_stem(&stem) {
+        stem.insert(0, '_');
+    }
+
+    let utf16_cap = max_component_utf16.max(32);
+    let suffix_utf16 = suffix.encode_utf16().count();
+    let max_stem_bytes = 255usize.saturating_sub(suffix.len());
+    let max_stem_utf16 = utf16_cap.saturating_sub(suffix_utf16);
+    let bounded =
+        truncate_utf8_graphemes(&stem, max_stem_bytes, max_stem_utf16).trim_end_matches(['.', ' ']);
+    let final_stem = if bounded.is_empty() {
+        "Original".to_string()
+    } else if is_windows_reserved_device_stem(bounded) {
+        let mut prefixed = format!("_{bounded}");
+        let rebounded = truncate_utf8_graphemes(&prefixed, max_stem_bytes, max_stem_utf16)
+            .trim_end_matches(['.', ' '])
+            .to_string();
+        if rebounded.is_empty() {
+            "Original".to_string()
+        } else {
+            prefixed = rebounded;
+            prefixed
+        }
+    } else {
+        bounded.to_string()
+    };
+
+    format!("{final_stem}{suffix}")
+}
+
+/// Returns true iff a directory entry name inside `Originals/<UUID>/` is a valid candidate
+/// original file rather than hidden/lock/temporary/safe-save editor junk.
+/// Matches Swift `MediaPipeline.isOriginalCandidate(name:)`.
+pub fn is_original_candidate(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('.') || name.starts_with("~$") || name.ends_with('~') {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".tmp") || lower.ends_with(".swp") {
+        return false;
+    }
+    // Reject Apple / cross-platform safe-save temp suffix `\.sb-[0-9a-fA-F]{8}-[a-zA-Z0-9]{6}$`.
+    let bytes = name.as_bytes();
+    if bytes.len() >= 19 {
+        let tail = &bytes[bytes.len() - 19..];
+        if &tail[0..4] == b".sb-"
+            && tail[4..12].iter().all(u8::is_ascii_hexdigit)
+            && tail[12] == b'-'
+            && tail[13..19].iter().all(u8::is_ascii_alphanumeric)
+        {
+            return false;
+        }
+    }
+    true
 }
