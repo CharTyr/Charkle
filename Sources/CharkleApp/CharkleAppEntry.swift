@@ -13,13 +13,82 @@ private let appLogger = Logger(subsystem: "com.charkle.app", category: "Lifecycl
 public final class CharkleRuntime {
     public static let shared = CharkleRuntime()
 
-    public let engine: any CharkleEngineProtocol
+    public private(set) var state: CharkleRuntimeState
+    public private(set) var isRetryingLibraryOpen: Bool = false
     public let coordinator: AppCoordinatorStore
-    public let library: LibraryStore
-    public let moodboards: MoodboardStore
-    public let syncAndAI: SyncAndAIStore
-    public let extensionBridge: ExtensionBridgeController
     public let appUpdater: AppUpdateStore
+
+    @ObservationIgnored private let libraryDirectory: URL
+    @ObservationIgnored private let engineFactory: @Sendable () throws -> any CharkleEngineProtocol
+    @ObservationIgnored private let useIsolatedTestServices: Bool
+
+    public var activeSession: CharkleLiveSession? {
+        if case .ready(let session) = state { return session }
+        return nil
+    }
+
+    public var recoveryFailure: LibraryStartupFailure? {
+        if case .recovery(let failure) = state { return failure }
+        return nil
+    }
+
+    public var isReady: Bool {
+        activeSession != nil
+    }
+
+    public var shouldBypassWindowCloseGuard: Bool {
+        isTerminating || isTransitioningMinimalMode
+    }
+
+    public var hasUnsavedMoodboardChanges: Bool {
+        guard let session = activeSession else { return false }
+        session.leaveGuard.flushEditingDraftsSynchronously()
+        return session.moodboards.hasUnsavedChanges
+    }
+
+    public func guardLeavingActiveMoodboardIfNeeded(
+        onPromptWillShow: (@MainActor () -> Void)? = nil,
+        onProceed: @escaping @MainActor () -> Void,
+        onStay: (@MainActor () -> Void)? = nil
+    ) {
+        guard let session = activeSession else {
+            onProceed()
+            return
+        }
+        session.leaveGuard.guardLeavingIfNeeded(
+            onPromptWillShow: onPromptWillShow,
+            onProceed: onProceed,
+            onStay: onStay
+        )
+    }
+
+    public func guardLeavingActiveMoodboardForTermination(sender: NSApplication) {
+        guard let session = activeSession else {
+            sender.reply(toApplicationShouldTerminate: true)
+            return
+        }
+        var didReply = false
+        let replyOnce: @MainActor (Bool) -> Void = { [weak self] shouldTerminate in
+            guard !didReply else { return }
+            didReply = true
+            if shouldTerminate {
+                self?.isTerminating = true
+            }
+            sender.reply(toApplicationShouldTerminate: shouldTerminate)
+        }
+        session.leaveGuard.guardLeavingIfNeeded(
+            preferNativeAlertWhenNoVisibleWindow: true,
+            ensureMainWindowVisible: { [weak self] in
+                self?.activateMainWindow()
+            },
+            onProceed: {
+                replyOnce(true)
+            },
+            onStay: {
+                replyOnce(false)
+            }
+        )
+    }
 
     private var notchController: NotchShelfController?
     private let hotkeyManager = GlobalHotkeyManager()
@@ -60,45 +129,34 @@ public final class CharkleRuntime {
     @ObservationIgnored
     private nonisolated(unsafe) var externalRefreshDebounceTask: Task<Void, Never>?
 
-    public init() {
-        let resolvedEngine: any CharkleEngineProtocol
-        var startupError: String?
-        do {
-            resolvedEngine = try CharkleEngineFactory.makeDefault()
-        } catch {
-            appLogger.error("Default engine init failed (\(error.localizedDescription, privacy: .public)); falling back to PlaceholderCharkleEngine")
-            startupError = error.localizedDescription
-            resolvedEngine = PlaceholderCharkleEngine()
+    public init(
+        libraryDirectory: URL = CharkleEngineFactory.defaultLibraryDirectory(),
+        useIsolatedTestServices: Bool = false,
+        engineFactory: (@Sendable () throws -> any CharkleEngineProtocol)? = nil
+    ) {
+        let resolvedFactory: @Sendable () throws -> any CharkleEngineProtocol = engineFactory ?? {
+            try CharkleEngineFactory.makeDefault(appSupportDirectory: libraryDirectory)
         }
-
-        self.engine = resolvedEngine
-        self.coordinator = AppCoordinatorStore()
-        self.coordinator.engineStartupError = startupError
-        let libraryStore = LibraryStore(engine: resolvedEngine, coordinator: self.coordinator)
-        let moodboardStore = MoodboardStore(engine: resolvedEngine)
-        let syncStore = SyncAndAIStore(engine: resolvedEngine)
-        self.library = libraryStore
-        self.moodboards = moodboardStore
-        self.syncAndAI = syncStore
-        let coordinatorStore = self.coordinator
-        let bridge = ExtensionBridgeController(engine: resolvedEngine) { createdCount, targetBoardID, isMCPMutation in
-            await libraryStore.refreshAll()
-            if targetBoardID != nil || isMCPMutation {
-                await moodboardStore.refreshBoards()
-            }
-            if createdCount > 0 {
-                coordinatorStore.showToast(
-                    "浏览器扩展已导入 \(createdCount) 项素材",
-                    icon: "safari",
-                    tone: .success
-                )
-            }
-        }
-        self.extensionBridge = bridge
-        syncStore.onExternalAgentConfigChanged = { [weak bridge] cfg in
-            bridge?.applyHTTPMCPConfig(cfg)
-        }
+        self.libraryDirectory = libraryDirectory
+        self.engineFactory = resolvedFactory
+        self.useIsolatedTestServices = useIsolatedTestServices
+        let coordinatorStore = AppCoordinatorStore()
+        self.coordinator = coordinatorStore
         self.appUpdater = AppUpdateStore()
+
+        do {
+            let resolvedEngine = try resolvedFactory()
+            self.state = .ready(
+                CharkleLiveSession(
+                    engine: resolvedEngine,
+                    coordinator: coordinatorStore,
+                    useIsolatedTestServices: useIsolatedTestServices
+                )
+            )
+        } catch {
+            appLogger.error("Default engine init failed (\(error.localizedDescription, privacy: .public)); entering blocking recovery state")
+            self.state = .recovery(LibraryStartupFailure.from(error: error, libraryDirectory: libraryDirectory))
+        }
 
         // IMPORTANT (macOS 15 compatibility):
         // Never instantiate `NSHostingView` / `NSPanel` (NotchShelfController) or touch `NSApp`
@@ -106,6 +164,41 @@ public final class CharkleRuntime {
         // `AppGraph.init` / scene construction clears thread-local `AGSubgraph.current`, causing an
         // immediate `AttributeGraph/Attribute.swift:485: attempting to create attribute with no subgraph`
         // trap. AppKit services are started strictly after launch via `startAppKitServicesIfNeeded()`.
+    }
+
+    /// Re-attempts opening the real library engine when in `.recovery` state.
+    /// On success, rebuilds a fresh `CharkleLiveSession`, transitions to `.ready`, and starts AppKit services.
+    @discardableResult
+    public func retryOpenLibrary() async -> Bool {
+        if isReady { return true }
+        guard !isRetryingLibraryOpen else { return false }
+        isRetryingLibraryOpen = true
+        defer { isRetryingLibraryOpen = false }
+
+        let factory = self.engineFactory
+        let result: Result<any CharkleEngineProtocol, any Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                return .success(try factory())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch result {
+        case .success(let resolvedEngine):
+            let session = CharkleLiveSession(
+                engine: resolvedEngine,
+                coordinator: coordinator,
+                useIsolatedTestServices: useIsolatedTestServices
+            )
+            state = .ready(session)
+            startAppKitServicesIfNeeded()
+            return true
+        case .failure(let error):
+            appLogger.error("Retry library open failed (\(error.localizedDescription, privacy: .public))")
+            state = .recovery(LibraryStartupFailure.from(error: error, libraryDirectory: libraryDirectory))
+            return false
+        }
     }
 
     deinit {
@@ -139,23 +232,26 @@ public final class CharkleRuntime {
 
     /// Starts AppKit windows (`NotchShelfController`), Carbon hotkeys, notification observers,
     /// and Dock icon customization strictly after `NSApplication` & `AppGraph` have finished launching.
+    /// No-ops while in `.recovery` state so zero background writes or capture hooks can run.
     public func startAppKitServicesIfNeeded() {
         guard !hasStartedAppKitServices else { return }
+        guard !useIsolatedTestServices else { return }
+        guard let session = activeSession else { return }
         guard NSApp != nil else { return }
         hasStartedAppKitServices = true
 
-        setupNotchAndHotkeys()
+        setupNotchAndHotkeys(session: session)
         setupExternalAgentLiveRefresh()
         setupRemoteSyncObservers()
         setupOnboardingFocusObserver()
         setupWindowCloseObserver()
-        extensionBridge.startIfEnabled()
+        session.extensionBridge.startIfEnabled()
         CharkleAppIconManager.shared.applyCurrentIcon(updateBundleFileIcon: false)
         if coordinator.isMinimalCaptureMode || coordinator.launchInMinimalCaptureMode {
             applyMinimalCaptureMode(announce: false)
         }
         appUpdater.checkForUpdatesIfDueOnLaunch { [weak self] update in
-            guard let self else { return }
+            guard let self, self.isReady else { return }
             self.coordinator.showToast(
                 "发现新版本 \(update.tagName)",
                 icon: "arrow.down.circle.fill",
@@ -171,9 +267,11 @@ public final class CharkleRuntime {
 
     public func markTerminating() {
         isTerminating = true
-        library.stopOriginalsWatcherForTermination()
-        moodboards.triggerImmediateSaveFlush()
-        extensionBridge.stop()
+        if let session = activeSession {
+            session.library.stopOriginalsWatcherForTermination()
+            session.moodboards.triggerImmediateSaveFlush()
+            session.extensionBridge.stop()
+        }
         appUpdater.cancelBackgroundWorkForTermination()
     }
 
@@ -209,11 +307,15 @@ public final class CharkleRuntime {
     }
 
     public func enterMinimalCaptureMode() {
+        guard isReady else { return }
         startAppKitServicesIfNeeded()
-        applyMinimalCaptureMode(announce: true)
+        guardLeavingActiveMoodboardIfNeeded { [weak self] in
+            self?.applyMinimalCaptureMode(announce: true)
+        }
     }
 
     private func applyMinimalCaptureMode(announce: Bool) {
+        guard let session = activeSession else { return }
         if !coordinator.notchShelfEnabled {
             coordinator.notchShelfEnabled = true
         }
@@ -226,8 +328,8 @@ public final class CharkleRuntime {
         coordinator.closeSmartDeduplication()
 
         notchController?.setMinimalCaptureMode(true)
-        library.enterMinimalCaptureMode()
-        moodboards.enterMinimalCaptureMode()
+        session.library.enterMinimalCaptureMode()
+        session.moodboards.enterMinimalCaptureMode()
         RemoteImageMemoryCache.shared.clearAll()
         URLCache.shared.removeAllCachedResponses()
 
@@ -242,9 +344,9 @@ public final class CharkleRuntime {
         }
 
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.library.refreshMinimalMetadataOnly()
-            await self.moodboards.refreshBoards()
+            guard let self, let currentSession = self.activeSession else { return }
+            await currentSession.library.refreshMinimalMetadataOnly()
+            await currentSession.moodboards.refreshBoards()
         }
 
         if announce {
@@ -253,10 +355,11 @@ public final class CharkleRuntime {
     }
 
     public func exitMinimalCaptureMode(openMainWindow: Bool = true) {
+        guard let session = activeSession else { return }
         let wasMinimal = coordinator.isMinimalCaptureMode
         coordinator.isMinimalCaptureMode = false
         notchController?.setMinimalCaptureMode(false)
-        library.exitMinimalCaptureMode()
+        session.library.exitMinimalCaptureMode()
 
         if let app = NSApp {
             if app.activationPolicy() != .regular {
@@ -272,18 +375,19 @@ public final class CharkleRuntime {
 
         if wasMinimal {
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                await self.library.refreshAll()
-                await self.moodboards.refreshBoards()
-                await self.syncAndAI.loadAll()
+                guard let self, let currentSession = self.activeSession else { return }
+                await currentSession.library.refreshAll()
+                await currentSession.moodboards.refreshBoards()
+                await currentSession.syncAndAI.loadAll()
                 if self.coordinator.activeMoodboardID == nil {
-                    self.coordinator.activeMoodboardID = self.moodboards.boards.first?.id
+                    self.coordinator.activeMoodboardID = currentSession.moodboards.boards.first?.id
                 }
             }
         }
     }
 
     public func toggleMinimalCaptureMode() {
+        guard isReady else { return }
         startAppKitServicesIfNeeded()
         if coordinator.isMinimalCaptureMode {
             exitMinimalCaptureMode(openMainWindow: true)
@@ -305,6 +409,7 @@ public final class CharkleRuntime {
     }
 
     public func rerunOnboarding() {
+        guard isReady else { return }
         startAppKitServicesIfNeeded()
         coordinator.presentOnboarding()
     }
@@ -337,9 +442,9 @@ public final class CharkleRuntime {
             let thumbnailIDs = notification.userInfo?[CharkleSyncNotifications.thumbnailAssetIDsKey] as? [UUID]
             let hasBoards = notification.userInfo?[CharkleSyncNotifications.hasBoardsKey] as? Bool ?? false
             MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self, let session = self.activeSession else { return }
                 if kind == CharkleSyncNotifications.progressKindThumbnails, let thumbnailIDs, !thumbnailIDs.isEmpty {
-                    self.library.thumbnailLoader.invalidate(assetIDs: thumbnailIDs)
+                    session.library.thumbnailLoader.invalidate(assetIDs: thumbnailIDs)
                     return
                 }
                 if kind == CharkleSyncNotifications.progressKindMetadata {
@@ -352,21 +457,21 @@ public final class CharkleRuntime {
                     }
                     self.progressiveMetadataRefreshTask = Task { @MainActor [weak self] in
                         defer { self?.progressiveMetadataRefreshTask = nil }
-                        while let self, !Task.isCancelled {
+                        while let self, !Task.isCancelled, let currentSession = self.activeSession {
                             self.progressiveMetadataNeedsAnotherPass = false
                             let refreshBoards = self.progressiveMetadataPendingBoards
                             self.progressiveMetadataPendingBoards = false
                             if self.coordinator.isMinimalCaptureMode {
-                                await self.library.refreshMinimalMetadataOnly()
+                                await currentSession.library.refreshMinimalMetadataOnly()
                                 if refreshBoards {
-                                    await self.moodboards.refreshBoards()
+                                    await currentSession.moodboards.refreshBoards()
                                 }
                             } else {
-                                await self.library.refreshAll()
+                                await currentSession.library.refreshAll()
                                 if refreshBoards {
-                                    await self.moodboards.refreshBoards()
-                                    if let activeBoardID = self.moodboards.activeBoard?.id {
-                                        await self.moodboards.reloadActiveBoardIfNeeded(id: activeBoardID)
+                                    await currentSession.moodboards.refreshBoards()
+                                    if let activeBoardID = currentSession.moodboards.activeBoard?.id {
+                                        await currentSession.moodboards.reloadActiveBoardIfNeeded(id: activeBoardID)
                                     }
                                 }
                             }
@@ -389,18 +494,18 @@ public final class CharkleRuntime {
             let renames = notification.userInfo?[CharkleSyncNotifications.reconciledRenamesKey] as? Int ?? 0
             let boards = notification.userInfo?[CharkleSyncNotifications.updatedBoardsKey] as? Int ?? 0
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, let session = self.activeSession else { return }
                 if self.coordinator.isMinimalCaptureMode {
-                    await self.library.refreshMinimalMetadataOnly()
-                    await self.moodboards.refreshBoards()
+                    await session.library.refreshMinimalMetadataOnly()
+                    await session.moodboards.refreshBoards()
                     return
                 }
-                await self.library.refreshAll()
-                await self.moodboards.refreshBoards()
-                if let activeBoardID = self.moodboards.activeBoard?.id {
-                    await self.moodboards.reloadActiveBoardIfNeeded(id: activeBoardID)
+                await session.library.refreshAll()
+                await session.moodboards.refreshBoards()
+                if let activeBoardID = session.moodboards.activeBoard?.id {
+                    await session.moodboards.reloadActiveBoardIfNeeded(id: activeBoardID)
                 }
-                await self.syncAndAI.refreshSyncStatus()
+                await session.syncAndAI.refreshSyncStatus()
                 if discovered > 0 {
                     self.coordinator.showToast("从云端目录发现并导入 \(discovered) 项新素材", icon: "icloud.and.arrow.down.fill", tone: .success)
                 } else if downloaded > 0 || boards > 0 || renames > 0 {
@@ -415,8 +520,8 @@ public final class CharkleRuntime {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, !self.coordinator.isMinimalCaptureMode else { return }
-                await self.library.refreshAll()
+                guard let self, let session = self.activeSession, !self.coordinator.isMinimalCaptureMode else { return }
+                await session.library.refreshAll()
                 self.coordinator.showToast(
                     "发现同步冲突，已把两个版本都保留在「历史版本」里",
                     icon: "square.stack.3d.up.fill",
@@ -442,21 +547,21 @@ public final class CharkleRuntime {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, !self.coordinator.isMinimalCaptureMode else { return }
+                guard let self, let session = self.activeSession, !self.coordinator.isMinimalCaptureMode else { return }
                 let now = Date()
                 // Avoid poking network/NFS mounts immediately upon Mac sleep wake
                 guard now.timeIntervalSince(self.lastSystemWakeDate) >= 15 else { return }
                 guard let cooldown = DriveSyncConfig.foregroundSyncCooldownSeconds(
-                    for: self.syncAndAI.syncConfig.autoSyncIntervalSeconds
+                    for: session.syncAndAI.syncConfig.autoSyncIntervalSeconds
                 ) else { return }
                 // Share a single cooldown clock with background and manual sync completions.
                 let lastSync = max(
                     self.lastForegroundSyncDate,
-                    self.syncAndAI.syncStatus.lastSyncedAt ?? .distantPast
+                    session.syncAndAI.syncStatus.lastSyncedAt ?? .distantPast
                 )
                 guard now.timeIntervalSince(lastSync) >= cooldown else { return }
                 self.lastForegroundSyncDate = now
-                _ = await self.syncAndAI.syncQuietlyIfReady()
+                _ = await session.syncAndAI.syncQuietlyIfReady()
             }
         }
 
@@ -464,9 +569,9 @@ public final class CharkleRuntime {
         // Charkle was closed are automatically ingested without blocking first-paint.
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(2.5))
-            guard let self, !self.coordinator.isMinimalCaptureMode else { return }
+            guard let self, let session = self.activeSession, !self.coordinator.isMinimalCaptureMode else { return }
             self.lastForegroundSyncDate = Date()
-            _ = await self.syncAndAI.syncQuietlyIfReady()
+            _ = await session.syncAndAI.syncQuietlyIfReady()
         }
     }
 
@@ -481,21 +586,21 @@ public final class CharkleRuntime {
             let summary = info?["summary"] as? String
             let boardID = boardIDString.flatMap(UUID.init(uuidString:))
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.isReady else { return }
                 self.externalRefreshDebounceTask?.cancel()
                 self.externalRefreshDebounceTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(150))
-                    guard !Task.isCancelled, let self else { return }
+                    guard !Task.isCancelled, let self, let session = self.activeSession else { return }
                     self.externalRefreshDebounceTask = nil
                     if self.coordinator.isMinimalCaptureMode {
-                        await self.library.refreshMinimalMetadataOnly()
-                        await self.moodboards.refreshBoards()
+                        await session.library.refreshMinimalMetadataOnly()
+                        await session.moodboards.refreshBoards()
                         return
                     }
-                    await self.library.refreshAll()
-                    await self.moodboards.refreshBoards()
+                    await session.library.refreshAll()
+                    await session.moodboards.refreshBoards()
                     if let boardID {
-                        await self.moodboards.reloadActiveBoardIfNeeded(id: boardID)
+                        await session.moodboards.reloadActiveBoardIfNeeded(id: boardID)
                     }
                     if let summary, !summary.isEmpty {
                         self.coordinator.showToast(summary, icon: "bolt.horizontal.circle.fill")
@@ -505,11 +610,11 @@ public final class CharkleRuntime {
         }
     }
 
-    private func setupNotchAndHotkeys() {
+    private func setupNotchAndHotkeys(session: CharkleLiveSession) {
         notchController = NotchShelfController(
             coordinator: coordinator,
-            library: library,
-            moodboards: moodboards,
+            library: session.library,
+            moodboards: session.moodboards,
             onCaptureArea: { [weak self] in
                 self?.captureRegionScreenshot()
             },
@@ -521,10 +626,10 @@ public final class CharkleRuntime {
             }
         )
 
-        library.originalDownloads.onBackgroundStatus = { [weak self] message, isActive in
-            guard let self else { return }
+        session.library.originalDownloads.onBackgroundStatus = { [weak self] message, isActive in
+            guard let self, let currentSession = self.activeSession else { return }
             if !isActive {
-                guard !library.originalDownloads.batches.contains(where: \.isActive) else { return }
+                guard !currentSession.library.originalDownloads.batches.contains(where: \.isActive) else { return }
                 notchController?.clearOriginalDownloadProcessing()
             }
             guard coordinator.notchShelfEnabled,
@@ -545,9 +650,9 @@ public final class CharkleRuntime {
     }
 
     public func syncHotkeys(enabled: Bool) {
-        if enabled {
+        if enabled && isReady {
             hotkeyManager.register { [weak self] action in
-                guard let self else { return }
+                guard let self, self.isReady else { return }
                 switch action {
                 case .captureArea:
                     self.captureRegionScreenshot()
@@ -563,6 +668,7 @@ public final class CharkleRuntime {
     }
 
     public func toggleNotchShelf() {
+        guard isReady else { return }
         startAppKitServicesIfNeeded()
         notchController?.toggle()
     }
@@ -573,7 +679,7 @@ public final class CharkleRuntime {
 
     public func activateMainWindow() {
         startAppKitServicesIfNeeded()
-        if coordinator.isMinimalCaptureMode {
+        if isReady && coordinator.isMinimalCaptureMode {
             exitMinimalCaptureMode(openMainWindow: true)
             return
         }
@@ -604,19 +710,20 @@ public final class CharkleRuntime {
     }
 
     public func captureRegionScreenshot() {
+        guard let session = activeSession else { return }
         Task {
             guard let url = await ScreenshotCapturer.capture(mode: .area) else { return }
-            let (folderID, boardID, destLabel) = currentCaptureTarget()
-            let created = await library.ingest([.fileURL(url)], targetFolderID: folderID, targetBoardID: boardID)
+            let (folderID, boardID, destLabel) = currentCaptureTarget(session: session)
+            let created = await session.library.ingest([.fileURL(url)], targetFolderID: folderID, targetBoardID: boardID)
             if let boardID, !created.isEmpty {
                 if !coordinator.isMinimalCaptureMode {
-                    await moodboards.reloadActiveBoardIfNeeded(id: boardID)
+                    await session.moodboards.reloadActiveBoardIfNeeded(id: boardID)
                 }
-                await moodboards.refreshBoards()
+                await session.moodboards.refreshBoards()
             }
             try? FileManager.default.removeItem(at: url)
             guard !created.isEmpty else {
-                let errMsg = library.lastError ?? "截图保存失败"
+                let errMsg = session.library.lastError ?? "截图保存失败"
                 coordinator.showToast(errMsg, icon: "exclamationmark.triangle", tone: .warning)
                 notchController?.flashConfirmation(errMsg)
                 return
@@ -628,12 +735,13 @@ public final class CharkleRuntime {
     }
 
     public func collectClipboard() {
+        guard let session = activeSession else { return }
         let inputs = ClipboardCollector.extractInputs(from: .general)
         guard !inputs.isEmpty else {
             coordinator.showToast("剪贴板暂无可收藏的图片、链接或文本", icon: "doc.on.clipboard", tone: .warning)
             return
         }
-        let override: LocalImportMode? = library.internalPasteboardAssets() == nil ? nil : .copy
+        let override: LocalImportMode? = session.library.internalPasteboardAssets() == nil ? nil : .copy
         let hasSocialPost = inputs.contains { input in
             if case .webURL(let url, _, _) = input { return SocialPostURLParser.parse(url) != nil }
             return false
@@ -648,7 +756,7 @@ public final class CharkleRuntime {
             }
             return false
         }
-        let (folderID, boardID, destLabel) = currentCaptureTarget()
+        let (folderID, boardID, destLabel) = currentCaptureTarget(session: session)
         if hasSocialPost {
             notchController?.showProcessing("正在保存推文及媒体…")
         } else if hasGitHubRepo {
@@ -659,17 +767,17 @@ public final class CharkleRuntime {
         }
         Task {
             guard let plan = await LocalFileImportCoordinator.prepare(
-                inputs, surface: .background, override: override, coordinator: coordinator, library: library
+                inputs, surface: .background, override: override, coordinator: coordinator, library: session.library
             ) else { return }
-            let created = await library.ingest(plan.inputs, targetFolderID: folderID, targetBoardID: boardID)
+            let created = await session.library.ingest(plan.inputs, targetFolderID: folderID, targetBoardID: boardID)
             if let boardID, !created.isEmpty {
                 if !coordinator.isMinimalCaptureMode {
-                    await moodboards.reloadActiveBoardIfNeeded(id: boardID)
+                    await session.moodboards.reloadActiveBoardIfNeeded(id: boardID)
                 }
-                await moodboards.refreshBoards()
+                await session.moodboards.refreshBoards()
             }
             guard !created.isEmpty else {
-                let errMsg = library.lastError ?? "收藏失败或该素材已存在"
+                let errMsg = session.library.lastError ?? "收藏失败或该素材已存在"
                 coordinator.showToast(errMsg, icon: "exclamationmark.triangle", tone: .warning)
                 notchController?.flashConfirmation(errMsg)
                 return
@@ -700,6 +808,7 @@ public final class CharkleRuntime {
     }
 
     public func presentMaterialPackageImportPanel(targetFolderID: UUID? = nil) {
+        guard let session = activeSession else { return }
         activateMainWindow()
         let panel = NSOpenPanel()
         panel.title = "导入素材包 / PureRef 场景（.eaglepack / .library / .pur）"
@@ -748,13 +857,13 @@ public final class CharkleRuntime {
         Task {
             let purResults = pureRefURLs.isEmpty
                 ? []
-                : await library.importPureRefScenes(urls: pureRefURLs, targetFolderID: resolvedFolderID, createMoodboard: true)
+                : await session.library.importPureRefScenes(urls: pureRefURLs, targetFolderID: resolvedFolderID, createMoodboard: true)
             if !purResults.isEmpty {
-                await moodboards.refreshBoards()
+                await session.moodboards.refreshBoards()
             }
             let results = packageURLs.isEmpty
                 ? []
-                : await library.importMaterialPackages(
+                : await session.library.importMaterialPackages(
                     urls: packageURLs,
                     targetFolderID: resolvedFolderID
                 )
@@ -762,14 +871,17 @@ public final class CharkleRuntime {
                 + purResults.reduce(0) { $0 + $1.importedAssets.count }
             let totalFolders = results.reduce(0) { $0 + $1.createdFolderCount } + purResults.count
             guard (!results.isEmpty || !purResults.isEmpty), (totalAssets > 0 || totalFolders > 0) else {
-                let err = library.lastError ?? "未在所选文件中发现可导入的素材内容"
+                let err = session.library.lastError ?? "未在所选文件中发现可导入的素材内容"
                 coordinator.showToast(err, icon: "exclamationmark.triangle", tone: .warning)
                 return
             }
 
             if results.count == 1 && purResults.isEmpty, let rootID = results[0].rootFolderID {
-                coordinator.selectedDestination = .folder(rootID)
-                await library.applyDestination(.folder(rootID))
+                guardLeavingActiveMoodboardIfNeeded { [weak runtime = self] in
+                    guard let runtime, let currentSession = runtime.activeSession else { return }
+                    runtime.coordinator.selectedDestination = .folder(rootID)
+                    Task { await currentSession.library.applyDestination(.folder(rootID)) }
+                }
             }
             let summary: String
             if results.count == 1 && purResults.isEmpty {
@@ -787,6 +899,7 @@ public final class CharkleRuntime {
     }
 
     public func presentPureRefImportPanel(targetFolderID: UUID? = nil) {
+        guard isReady else { return }
         activateMainWindow()
         let panel = NSOpenPanel()
         panel.title = "导入 PureRef 场景（.pur）"
@@ -813,6 +926,7 @@ public final class CharkleRuntime {
     }
 
     private func importPureRefURLs(_ urls: [URL], targetFolderID: UUID?) {
+        guard let session = activeSession else { return }
         coordinator.showToast(
             urls.count == 1
                 ? "正在解析 PureRef「\(urls[0].deletingPathExtension().lastPathComponent)」…"
@@ -820,18 +934,18 @@ public final class CharkleRuntime {
             icon: "square.grid.2x2"
         )
         Task {
-            let results = await library.importPureRefScenes(
+            let results = await session.library.importPureRefScenes(
                 urls: urls,
                 targetFolderID: targetFolderID,
                 createMoodboard: true
             )
-            await moodboards.refreshBoards()
+            await session.moodboards.refreshBoards()
 
             let totalAssets = results.reduce(0) { $0 + $1.importedAssets.count }
             let totalNotes = results.reduce(0) { $0 + $1.importedNoteCount }
             guard !results.isEmpty, (totalAssets > 0 || totalNotes > 0) else {
                 coordinator.showToast(
-                    library.lastError ?? "未能从所选 .pur 文件中提取到有效图片或便签",
+                    session.library.lastError ?? "未能从所选 .pur 文件中提取到有效图片或便签",
                     icon: "exclamationmark.triangle",
                     tone: .warning
                 )
@@ -842,22 +956,26 @@ public final class CharkleRuntime {
                 let notePart = first.importedNoteCount > 0 ? "、\(first.importedNoteCount) 条便签" : ""
                 let msg = "已导入 PureRef「\(first.sceneName)」：\(first.importedAssets.count) 张图\(notePart)"
                 if let boardID = first.createdBoardID {
-                    let coord = coordinator
                     coordinator.showToast(
                         msg,
                         icon: "square.grid.2x2.fill",
                         tone: .success,
                         actionTitle: "打开情绪板",
-                        onAction: {
-                            coord.openMoodboard(boardID)
+                        onAction: { [weak runtime = self] in
+                            runtime?.guardLeavingActiveMoodboardIfNeeded { [weak runtime] in
+                                runtime?.coordinator.openMoodboard(boardID)
+                            }
                         }
                     )
                 } else {
                     coordinator.showToast(msg, icon: "square.grid.2x2.fill", tone: .success)
                 }
                 if let rootID = first.rootFolderID {
-                    coordinator.selectedDestination = .folder(rootID)
-                    await library.applyDestination(.folder(rootID))
+                    guardLeavingActiveMoodboardIfNeeded { [weak runtime = self] in
+                        guard let runtime, let currentSession = runtime.activeSession else { return }
+                        runtime.coordinator.selectedDestination = .folder(rootID)
+                        Task { await currentSession.library.applyDestination(.folder(rootID)) }
+                    }
                 }
             } else {
                 coordinator.showToast(
@@ -870,21 +988,22 @@ public final class CharkleRuntime {
     }
 
     public func syncNowFromMenuBar() {
+        guard let session = activeSession else { return }
         Task {
-            if let report = await syncAndAI.syncNow() {
+            if let report = await session.syncAndAI.syncNow() {
                 if coordinator.isMinimalCaptureMode {
-                    await library.refreshMinimalMetadataOnly()
+                    await session.library.refreshMinimalMetadataOnly()
                 } else {
-                    await library.refreshAll()
+                    await session.library.refreshAll()
                 }
-                await moodboards.refreshBoards()
+                await session.moodboards.refreshBoards()
                 let msg = "同步完成：上传 \(report.uploadedOps) / 拉取 \(report.downloadedOps) / 新发现 \(report.discoveredRemoteAssets)"
                 coordinator.showToast(msg, icon: "checkmark.icloud.fill", tone: .success)
                 if coordinator.isMinimalCaptureMode {
                     notchController?.flashConfirmation("云端同步完成")
                 }
             } else {
-                let err = syncAndAI.errorMessage ?? "同步未完成，请检查存储与同步设置"
+                let err = session.syncAndAI.errorMessage ?? "同步未完成，请检查存储与同步设置"
                 coordinator.showToast(err, icon: "exclamationmark.icloud", tone: .warning)
                 if coordinator.isMinimalCaptureMode {
                     notchController?.flashConfirmation(err)
@@ -893,7 +1012,7 @@ public final class CharkleRuntime {
         }
     }
 
-    private func currentCaptureTarget() -> (folderID: UUID?, boardID: UUID?, label: String) {
+    private func currentCaptureTarget(session: CharkleLiveSession) -> (folderID: UUID?, boardID: UUID?, label: String) {
         guard let state = notchController?.shelfState else {
             return (nil, nil, "收件箱")
         }
@@ -902,13 +1021,13 @@ public final class CharkleRuntime {
             return (nil, nil, "收件箱")
         case .folder:
             let fid = state.selectedFolderID
-                ?? library.folderHierarchyRoots.first?.folder.id
-                ?? library.folders.first?.id
-            let name = fid.flatMap { library.folder(byID: $0)?.name } ?? "收件箱"
+                ?? session.library.folderHierarchyRoots.first?.folder.id
+                ?? session.library.folders.first?.id
+            let name = fid.flatMap { session.library.folder(byID: $0)?.name } ?? "收件箱"
             return (fid, nil, name)
         case .activeMoodboard:
-            let bid = coordinator.activeMoodboardID ?? moodboards.boards.first?.id
-            let name = moodboards.boards.first(where: { $0.id == bid })?.title ?? "活跃情绪板"
+            let bid = coordinator.activeMoodboardID ?? session.moodboards.boards.first?.id
+            let name = session.moodboards.boards.first(where: { $0.id == bid })?.title ?? "活跃情绪板"
             return (nil, bid, name)
         }
     }
@@ -916,8 +1035,11 @@ public final class CharkleRuntime {
 
 final class CharkleAppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
-        if UserDefaults.standard.bool(forKey: "charkle.launchInMinimalCaptureMode") {
+        if CharkleRuntime.shared.isReady,
+           UserDefaults.standard.bool(forKey: "charkle.launchInMinimalCaptureMode") {
             NSApp.setActivationPolicy(.accessory)
+        } else {
+            NSApp.setActivationPolicy(.regular)
         }
     }
 
@@ -940,6 +1062,15 @@ final class CharkleAppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let runtime = CharkleRuntime.shared
+        guard runtime.hasUnsavedMoodboardChanges else {
+            return .terminateNow
+        }
+        runtime.guardLeavingActiveMoodboardForTermination(sender: sender)
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         CharkleRuntime.shared.markTerminating()
     }
@@ -952,37 +1083,58 @@ private struct MainWindowSceneHost: View {
 
     var body: some View {
         let accentSource = runtime.coordinator.accentSource
-        MainWindowView(
-            coordinator: runtime.coordinator,
-            library: runtime.library,
-            moodboards: runtime.moodboards,
-            syncAndAI: runtime.syncAndAI,
-            onToggleNotch: { runtime.toggleNotchShelf() },
-            onCaptureArea: { runtime.captureRegionScreenshot() },
-            onCollectClipboard: { runtime.collectClipboard() },
-            onSyncHotkeysEnabled: { runtime.syncHotkeys(enabled: $0) },
-            onSyncDefaultNotchTarget: { runtime.syncDefaultNotchTarget($0) },
-            onEnterMinimalCaptureMode: { runtime.enterMinimalCaptureMode() },
-            onImportMaterialPackage: { runtime.presentMaterialPackageImportPanel() },
-            onImportPureRef: { runtime.presentPureRefImportPanel() },
-            onAppReady: { runtime.startAppKitServicesIfNeeded() }
-        )
+        Group {
+            switch runtime.state {
+            case .recovery(let failure):
+                LibraryRecoveryView(
+                    failure: failure,
+                    isRetrying: runtime.isRetryingLibraryOpen,
+                    onRetry: {
+                        Task { await runtime.retryOpenLibrary() }
+                    },
+                    onRevealLocation: {
+                        LibraryRecoveryActions.revealLibraryLocation(for: failure)
+                    },
+                    onQuit: {
+                        NSApplication.shared.terminate(nil)
+                    }
+                )
+            case .ready(let session):
+                MainWindowView(
+                    coordinator: runtime.coordinator,
+                    library: session.library,
+                    moodboards: session.moodboards,
+                    syncAndAI: session.syncAndAI,
+                    onToggleNotch: { runtime.toggleNotchShelf() },
+                    onCaptureArea: { runtime.captureRegionScreenshot() },
+                    onCollectClipboard: { runtime.collectClipboard() },
+                    onSyncHotkeysEnabled: { runtime.syncHotkeys(enabled: $0) },
+                    onSyncDefaultNotchTarget: { runtime.syncDefaultNotchTarget($0) },
+                    onEnterMinimalCaptureMode: { runtime.enterMinimalCaptureMode() },
+                    onImportMaterialPackage: { runtime.presentMaterialPackageImportPanel() },
+                    onImportPureRef: { runtime.presentPureRefImportPanel() },
+                    onAppReady: { runtime.startAppKitServicesIfNeeded() }
+                )
+                .id(session.id)
+                .environment(\.charkleExtensionBridge, session.extensionBridge)
+                .sheet(
+                    isPresented: Binding(
+                        get: { runtime.appUpdater.isUpdateSheetPresented },
+                        set: { runtime.appUpdater.isUpdateSheetPresented = $0 }
+                    )
+                ) {
+                    AppUpdateSheetView(
+                        appUpdater: runtime.appUpdater,
+                        onPrepareQuitForUpdate: { runtime.markTerminating() }
+                    )
+                    .environment(\.charkleAccentSource, accentSource)
+                    .tint(CharkleTheme.accent(for: colorScheme, source: accentSource))
+                }
+            }
+        }
         .environment(\.charkleAccentSource, accentSource)
         .environment(\.charkleAppUpdater, runtime.appUpdater)
         .tint(CharkleTheme.accent(for: colorScheme, source: accentSource))
-        .sheet(
-            isPresented: Binding(
-                get: { runtime.appUpdater.isUpdateSheetPresented },
-                set: { runtime.appUpdater.isUpdateSheetPresented = $0 }
-            )
-        ) {
-            AppUpdateSheetView(
-                appUpdater: runtime.appUpdater,
-                onPrepareQuitForUpdate: { runtime.markTerminating() }
-            )
-            .environment(\.charkleAccentSource, accentSource)
-            .tint(CharkleTheme.accent(for: colorScheme, source: accentSource))
-        }
         .onAppear {
             runtime.openMainWindowHandler = {
                 openWindow(id: "main")
@@ -995,12 +1147,12 @@ private struct CharkleMenuBarContentView: View {
     @Environment(\.openWindow) private var openWindow
     let runtime: CharkleRuntime
 
-    private var menuBarSyncLabel: String {
-        let enabled = runtime.syncAndAI.syncConfig.enabledBackends
+    private func menuBarSyncLabel(session: CharkleLiveSession) -> String {
+        let enabled = session.syncAndAI.syncConfig.enabledBackends
         if enabled.count > 1 {
             return "立即同步全部后端（\(enabled.count)）"
         }
-        switch runtime.syncAndAI.syncConfig.mode {
+        switch session.syncAndAI.syncConfig.mode {
         case .localOnly: return "立即扫描本地素材库"
         case .iCloudDrive: return "立即同步 iCloud Drive"
         case .webDAV: return "立即同步 WebDAV"
@@ -1015,62 +1167,74 @@ private struct CharkleMenuBarContentView: View {
     }
 
     var body: some View {
-        if runtime.coordinator.isMinimalCaptureMode {
-            Button("恢复 Charkle 主窗口（退出极简模式）") {
-                registerWindowOpener()
-                runtime.exitMinimalCaptureMode(openMainWindow: true)
+        if let session = runtime.activeSession {
+            if runtime.coordinator.isMinimalCaptureMode {
+                Button("恢复 Charkle 主窗口（退出极简模式）") {
+                    registerWindowOpener()
+                    runtime.exitMinimalCaptureMode(openMainWindow: true)
+                }
+                Text("极简刘海模式运行中（低资源占用）")
+            } else {
+                Button("打开 Charkle 主窗口") {
+                    registerWindowOpener()
+                    runtime.activateMainWindow()
+                }
+                Button("切换至极简刘海模式（仅保留刘海采集）") {
+                    registerWindowOpener()
+                    runtime.enterMinimalCaptureMode()
+                }
             }
-            Text("极简刘海模式运行中（低资源占用）")
+            Divider()
+            Button("展开 / 收起刘海浮窗 (⌥⇧S)") {
+                runtime.toggleNotchShelf()
+            }
+            Button("区域截图采集 (⌥⇧A)") {
+                runtime.captureRegionScreenshot()
+            }
+            Button("收藏当前剪贴板 (⌥⇧V)") {
+                runtime.collectClipboard()
+            }
+            Divider()
+            Button("快速生成情绪板…") {
+                registerWindowOpener()
+                runtime.activateMainWindow()
+                runtime.coordinator.presentMoodboardGenerator(entry: .prompt)
+            }
+            Button(menuBarSyncLabel(session: session)) {
+                runtime.syncNowFromMenuBar()
+            }
+            Button("重新运行首次引导…") {
+                registerWindowOpener()
+                runtime.activateMainWindow()
+                runtime.rerunOnboarding()
+            }
+            Button("检查更新…") {
+                registerWindowOpener()
+                runtime.activateMainWindow()
+                runtime.appUpdater.checkForUpdatesManually(presentSheet: true)
+            }
+            Button("设置…") {
+                registerWindowOpener()
+                runtime.activateMainWindow()
+                runtime.coordinator.openSettings()
+            }
+            Divider()
+            Button("退出 Charkle") {
+                NSApplication.shared.terminate(nil)
+            }
+            .keyboardShortcut("q", modifiers: .command)
         } else {
-            Button("打开 Charkle 主窗口") {
+            Text("素材库无法打开")
+            Button("显示恢复窗口") {
                 registerWindowOpener()
                 runtime.activateMainWindow()
             }
-            Button("切换至极简刘海模式（仅保留刘海采集）") {
-                registerWindowOpener()
-                runtime.enterMinimalCaptureMode()
+            Divider()
+            Button("退出 Charkle") {
+                NSApplication.shared.terminate(nil)
             }
+            .keyboardShortcut("q", modifiers: .command)
         }
-        Divider()
-        Button("展开 / 收起刘海浮窗 (⌥⇧S)") {
-            runtime.toggleNotchShelf()
-        }
-        Button("区域截图采集 (⌥⇧A)") {
-            runtime.captureRegionScreenshot()
-        }
-        Button("收藏当前剪贴板 (⌥⇧V)") {
-            runtime.collectClipboard()
-        }
-        Divider()
-        Button("快速生成情绪板…") {
-            registerWindowOpener()
-            runtime.activateMainWindow()
-            runtime.coordinator.presentMoodboardGenerator(entry: .prompt)
-        }
-        Button(menuBarSyncLabel) {
-            runtime.syncNowFromMenuBar()
-        }
-        Button("重新运行首次引导…") {
-            registerWindowOpener()
-            runtime.activateMainWindow()
-            runtime.rerunOnboarding()
-        }
-        Button("检查更新…") {
-            registerWindowOpener()
-            runtime.activateMainWindow()
-            runtime.appUpdater.checkForUpdatesManually(presentSheet: true)
-        }
-        Button("设置…") {
-            registerWindowOpener()
-            runtime.activateMainWindow()
-            runtime.coordinator.openSettings()
-        }
-        Divider()
-        Button("退出 Charkle") {
-            runtime.markTerminating()
-            NSApplication.shared.terminate(nil)
-        }
-        .keyboardShortcut("q", modifiers: .command)
     }
 }
 
@@ -1111,78 +1275,97 @@ struct CharkleApp: App {
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("检查更新…") {
+                    guard runtime.isReady else { return }
                     runtime.activateMainWindow()
                     runtime.appUpdater.checkForUpdatesManually(presentSheet: true)
                 }
+                .disabled(!runtime.isReady)
             }
 
             CommandGroup(replacing: .appSettings) {
                 Button("设置…") {
+                    guard runtime.isReady else { return }
                     runtime.activateMainWindow()
                     runtime.coordinator.openSettings()
                 }
                 .keyboardShortcut(",", modifiers: .command)
+                .disabled(!runtime.isReady)
             }
 
             CommandGroup(after: .help) {
                 Button("重新运行首次使用引导…") {
+                    guard runtime.isReady else { return }
                     runtime.activateMainWindow()
                     runtime.rerunOnboarding()
                 }
+                .disabled(!runtime.isReady)
             }
 
             CommandGroup(replacing: .newItem) {
                 Button("快速生成情绪板…") {
+                    guard runtime.isReady else { return }
                     runtime.activateMainWindow()
                     runtime.coordinator.presentMoodboardGenerator(entry: .prompt)
                 }
                 .keyboardShortcut("n", modifiers: .command)
+                .disabled(!runtime.isReady)
 
                 Button("新建空白情绪板") {
+                    guard runtime.isReady else { return }
                     runtime.activateMainWindow()
-                    Task {
-                        if let doc = await runtime.moodboards.createBlankBoard(title: "未命名情绪板") {
-                            runtime.coordinator.openMoodboard(doc.id)
+                    runtime.guardLeavingActiveMoodboardIfNeeded {
+                        guard let session = runtime.activeSession else { return }
+                        Task {
+                            if let doc = await session.moodboards.createBlankBoard(title: "未命名情绪板") {
+                                runtime.coordinator.openMoodboard(doc.id)
+                            }
                         }
                     }
                 }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(!runtime.isReady)
 
                 Divider()
 
                 Button("用默认应用打开") {
-                    let selection = runtime.library.selectedAssetIDs
-                    let ordered = runtime.library.assets.compactMap { selection.contains($0.id) ? $0.id : nil }
+                    guard let session = runtime.activeSession else { return }
+                    let selection = session.library.selectedAssetIDs
+                    let ordered = session.library.assets.compactMap { selection.contains($0.id) ? $0.id : nil }
                     let ids = ordered.count == selection.count ? ordered : Array(selection)
-                    Task { await runtime.library.openWithDefaultApp(ids) }
+                    Task { await session.library.openWithDefaultApp(ids) }
                 }
                 .keyboardShortcut("o", modifiers: .command)
-                .disabled(runtime.library.selectedAssetIDs.isEmpty)
+                .disabled(runtime.activeSession?.library.selectedAssetIDs.isEmpty ?? true)
 
                 Button("导入素材包（.eaglepack / .library / .pur）…") {
                     runtime.presentMaterialPackageImportPanel()
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
+                .disabled(!runtime.isReady)
 
                 Button("导入 PureRef 场景（.pur）…") {
                     runtime.presentPureRefImportPanel()
                 }
+                .disabled(!runtime.isReady)
 
                 Button("智能去重（全媒体，保留最高质量）…") {
+                    guard runtime.isReady else { return }
                     runtime.activateMainWindow()
                     runtime.coordinator.presentSmartDeduplication()
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
+                .disabled(!runtime.isReady)
             }
 
             CommandGroup(replacing: .undoRedo) {
                 Button("撤销") {
                     if Self.isEditingTextInKeyWindow() {
                         _ = NSApp?.sendAction(Selector(("undo:")), to: nil, from: nil)
-                    } else if runtime.coordinator.isViewingMoodboard
+                    } else if let session = runtime.activeSession,
+                        runtime.coordinator.isViewingMoodboard
                         && !runtime.coordinator.isModalOverlayPresented
-                        && runtime.moodboards.canUndo {
-                        runtime.moodboards.undo()
+                        && session.moodboards.canUndo {
+                        session.moodboards.undo()
                     } else {
                         _ = NSApp?.sendAction(Selector(("undo:")), to: nil, from: nil)
                     }
@@ -1192,10 +1375,11 @@ struct CharkleApp: App {
                 Button("重做") {
                     if Self.isEditingTextInKeyWindow() {
                         _ = NSApp?.sendAction(Selector(("redo:")), to: nil, from: nil)
-                    } else if runtime.coordinator.isViewingMoodboard
+                    } else if let session = runtime.activeSession,
+                        runtime.coordinator.isViewingMoodboard
                         && !runtime.coordinator.isModalOverlayPresented
-                        && runtime.moodboards.canRedo {
-                        runtime.moodboards.redo()
+                        && session.moodboards.canRedo {
+                        session.moodboards.redo()
                     } else {
                         _ = NSApp?.sendAction(Selector(("redo:")), to: nil, from: nil)
                     }
@@ -1205,6 +1389,7 @@ struct CharkleApp: App {
 
             CommandGroup(after: .pasteboard) {
                 Button("粘贴并移动") {
+                    guard runtime.isReady else { return }
                     pasteAndMove?()
                 }
                 .keyboardShortcut("v", modifiers: [.command, .option])
@@ -1212,36 +1397,38 @@ struct CharkleApp: App {
                 // text field, so that check would leave the item stuck disabled. pasteAndMove() itself
                 // ignores the request while text is being edited, and the main window's key monitor
                 // consumes ⌘⌥V before this menu shortcut can fire twice.
-                .disabled(pasteAndMove == nil)
+                .disabled(!runtime.isReady || pasteAndMove == nil)
 
                 Button("粘贴并连接") {
+                    guard runtime.isReady else { return }
                     pasteAndLink?()
                 }
                 .keyboardShortcut("v", modifiers: [.command, .option, .control])
-                .disabled(pasteAndLink == nil)
+                .disabled(!runtime.isReady || pasteAndLink == nil)
 
                 Button("移至废纸篓") {
                     if Self.isEditingTextInKeyWindow() {
                         _ = NSApp?.sendAction(#selector(NSResponder.deleteToBeginningOfLine(_:)), to: nil, from: nil)
                         return
                     }
-                    let selectedSet = runtime.library.selectedAssetIDs
-                    let ordered = runtime.library.assets.compactMap { selectedSet.contains($0.id) ? $0.id : nil }
+                    guard let session = runtime.activeSession else { return }
+                    let selectedSet = session.library.selectedAssetIDs
+                    let ordered = session.library.assets.compactMap { selectedSet.contains($0.id) ? $0.id : nil }
                     let ids = ordered.count == selectedSet.count ? ordered : Array(selectedSet)
                     guard !ids.isEmpty else { return }
                     let nextFocusID = MasonryLayoutEngine.nextFocusAssetIDAfterDeleting(
                         deletedIDs: Set(ids),
-                        in: runtime.library.assets.map(\.id)
+                        in: session.library.assets.map(\.id)
                     )
                     Task {
-                        await runtime.library.trashAssets(ids)
-                        if runtime.library.selectedAssetIDs.isEmpty,
+                        await session.library.trashAssets(ids)
+                        if session.library.selectedAssetIDs.isEmpty,
                            let nextID = nextFocusID,
-                           runtime.library.assets.contains(where: { $0.id == nextID }) {
+                           session.library.assets.contains(where: { $0.id == nextID }) {
                             var transaction = Transaction(animation: nil)
                             transaction.disablesAnimations = true
                             withTransaction(transaction) {
-                                runtime.library.selectedAssetIDs = [nextID]
+                                session.library.selectedAssetIDs = [nextID]
                                 runtime.coordinator.focusedStageAssetID = nextID
                             }
                         }
@@ -1251,7 +1438,7 @@ struct CharkleApp: App {
                             actionTitle: "撤销",
                             onAction: {
                                 Task {
-                                    await runtime.library.restoreAssets(ids)
+                                    await session.library.restoreAssets(ids)
                                     runtime.coordinator.showToast(
                                         ids.count == 1 ? "已放回原处" : "已放回原处 (\(ids.count) 项)",
                                         icon: "arrow.uturn.backward",
@@ -1264,7 +1451,8 @@ struct CharkleApp: App {
                 }
                 .keyboardShortcut(.delete, modifiers: .command)
                 .disabled(
-                    runtime.library.selectedAssetIDs.isEmpty
+                    !runtime.isReady
+                        || (runtime.activeSession?.library.selectedAssetIDs.isEmpty ?? true)
                         || runtime.coordinator.isViewingMoodboard
                         || runtime.coordinator.selectedDestination == .trash
                         || runtime.coordinator.isModalOverlayPresented
@@ -1273,7 +1461,7 @@ struct CharkleApp: App {
 
             CommandMenu("灵感采集") {
                 Button("快速跳转…") {
-                    guard !runtime.coordinator.isOnboardingPresented else { return }
+                    guard runtime.isReady, !runtime.coordinator.isOnboardingPresented else { return }
                     let willOpen = !runtime.coordinator.isJumpAnywherePresented
                     if willOpen {
                         runtime.coordinator.closeQuickLook()
@@ -1283,9 +1471,11 @@ struct CharkleApp: App {
                     runtime.coordinator.isJumpAnywherePresented = willOpen
                 }
                 .keyboardShortcut("j", modifiers: .command)
+                .disabled(!runtime.isReady)
 
                 Button("显示 / 隐藏筛选面板") {
-                    guard !runtime.coordinator.isViewingMoodboard,
+                    guard runtime.isReady,
+                          !runtime.coordinator.isViewingMoodboard,
                           runtime.coordinator.selectedDestination != .moodboardsHome,
                           runtime.coordinator.selectedDestination != .pinterest,
                           !runtime.coordinator.isModalOverlayPresented else {
@@ -1294,20 +1484,26 @@ struct CharkleApp: App {
                     runtime.coordinator.isVisualFilterBarPresented.toggle()
                 }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
+                .disabled(!runtime.isReady)
 
                 Button("显示 / 隐藏右侧检查器") {
+                    guard runtime.isReady else { return }
                     runtime.coordinator.isInspectorVisible.toggle()
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
+                .disabled(!runtime.isReady)
 
                 Button("收起 / 展开侧边栏为仅图标") {
+                    guard runtime.isReady else { return }
                     runtime.coordinator.isSidebarCollapsed.toggle()
                 }
                 .keyboardShortcut("\\", modifiers: .command)
+                .disabled(!runtime.isReady)
 
                 Menu("画廊视图排布") {
                     ForEach(Array(GalleryLayoutMode.allCases.enumerated()), id: \.element) { idx, mode in
                         Button {
+                            guard runtime.isReady else { return }
                             runtime.activateMainWindow()
                             runtime.coordinator.selectGalleryLayoutModeForCurrentDestination(mode)
                         } label: {
@@ -1319,6 +1515,7 @@ struct CharkleApp: App {
                         }
                     }
                 }
+                .disabled(!runtime.isReady)
 
                 Divider()
 
@@ -1327,14 +1524,17 @@ struct CharkleApp: App {
                 Button("区域截图采集 (\(GlobalHotkeyManager.displayString(for: .captureArea, fallback: "⌥⇧A")))") {
                     runtime.captureRegionScreenshot()
                 }
+                .disabled(!runtime.isReady)
 
                 Button("采集剪贴板内容 (\(GlobalHotkeyManager.displayString(for: .collectClipboard, fallback: "⌥⇧V")))") {
                     runtime.collectClipboard()
                 }
+                .disabled(!runtime.isReady)
 
                 Button("展开 / 收起刘海浮窗 (\(GlobalHotkeyManager.displayString(for: .toggleNotchShelf, fallback: "⌥⇧S")))") {
                     runtime.toggleNotchShelf()
                 }
+                .disabled(!runtime.isReady)
 
                 Divider()
 
@@ -1342,6 +1542,7 @@ struct CharkleApp: App {
                     runtime.toggleMinimalCaptureMode()
                 }
                 .keyboardShortcut("m", modifiers: [.option, .shift])
+                .disabled(!runtime.isReady)
             }
         }
 

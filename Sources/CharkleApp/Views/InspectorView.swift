@@ -175,13 +175,14 @@ public struct InspectorView: View {
             Button("彻底删除", role: .destructive) {
                 let ids = pendingPermanentDeleteIDs
                 pendingPermanentDeleteIDs = []
-                if let qlID = coordinator.quickLookAssetID, ids.contains(qlID) {
-                    onRequestCloseQuickLook?()
-                    coordinator.closeQuickLook()
-                }
                 Task {
-                    await library.permanentlyDeleteAssets(ids)
-                    coordinator.showToast("已彻底删除 \(ids.count) 项素材", icon: "trash.slash")
+                    let result = await library.permanentlyDeleteAssets(ids)
+                    if let qlID = coordinator.quickLookAssetID,
+                       result?.deletedIDs.contains(qlID) == true {
+                        onRequestCloseQuickLook?()
+                        coordinator.closeQuickLook()
+                    }
+                    coordinator.showPermanentDeleteToast(for: result, fallbackError: library.lastError)
                 }
             }
         } message: {
@@ -1144,13 +1145,14 @@ public struct InspectorView: View {
                         arrowEdge: .bottom
                     ) {
                         let id = asset.id
-                        if coordinator.quickLookAssetID == id {
-                            onRequestCloseQuickLook?()
-                            coordinator.closeQuickLook()
-                        }
                         Task {
-                            await library.permanentlyDeleteAssets([id])
-                            coordinator.showToast("已彻底删除素材", icon: "trash.slash")
+                            let result = await library.permanentlyDeleteAssets([id])
+                            if coordinator.quickLookAssetID == id,
+                               result?.deletedIDs.contains(id) == true {
+                                onRequestCloseQuickLook?()
+                                coordinator.closeQuickLook()
+                            }
+                            coordinator.showPermanentDeleteToast(for: result, fallbackError: library.lastError)
                         }
                     }
                 }
@@ -1443,12 +1445,14 @@ public struct InspectorView: View {
                                         copyInspectorText("#\(tag)", toast: "已复制标签「#\(tag)」")
                                     },
                                     onFilterByTag: {
-                                        if isQuickLookHosted {
-                                            onRequestCloseQuickLook?()
-                                            coordinator.closeQuickLook()
+                                        coordinator.guardLeavingActiveMoodboardIfNeeded {
+                                            if isQuickLookHosted {
+                                                onRequestCloseQuickLook?()
+                                                coordinator.closeQuickLook()
+                                            }
+                                            coordinator.selectedDestination = .tag(tag)
+                                            Task { await library.applyDestination(.tag(tag)) }
                                         }
-                                        coordinator.selectedDestination = .tag(tag)
-                                        Task { await library.applyDestination(.tag(tag)) }
                                     },
                                     onRemove: {
                                         Task { await library.removeTag(tag, from: [asset.id]) }
@@ -2474,10 +2478,12 @@ public struct InspectorView: View {
                     } else {
                         VStack(spacing: 7) {
                             Button {
-                                Task {
-                                    if let board = await moodboards.createBoardFromSelection(assetIDs: ids, title: "灵感合集 (\(ids.count))") {
-                                        coordinator.openMoodboard(board.id)
-                                        coordinator.showToast("已用 \(ids.count) 项素材生成情绪板", icon: "sparkles.rectangle.stack")
+                                coordinator.guardLeavingActiveMoodboardIfNeeded {
+                                    Task {
+                                        if let board = await moodboards.createBoardFromSelection(assetIDs: ids, title: "灵感合集 (\(ids.count))") {
+                                            coordinator.openMoodboard(board.id)
+                                            coordinator.showToast("已用 \(ids.count) 项素材生成情绪板", icon: "sparkles.rectangle.stack")
+                                        }
                                     }
                                 }
                             } label: {
@@ -2745,6 +2751,8 @@ public struct InspectorView: View {
                             RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
                                 .strokeBorder(isBoardSubtitleFocused ? accentBorder : Color.clear, lineWidth: 1)
                         )
+
+                    MoodboardInspectorSaveStatusRow(moodboards: moodboards)
 
                     HStack(spacing: 6) {
                         Button {
@@ -3101,6 +3109,9 @@ public struct InspectorView: View {
             }
         }
         .onDisappear {
+            commitBoardHeader(board)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AppCoordinatorStore.willCheckMoodboardUnsavedChangesNotification)) { _ in
             commitBoardHeader(board)
         }
     }

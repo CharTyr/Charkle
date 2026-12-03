@@ -911,12 +911,20 @@ public struct MoodboardGeneratorSheet: View {
                     let subtitle = moodboards.proposal?.draftDocument.subtitle.isEmpty == false
                         ? (moodboards.proposal?.draftDocument.subtitle ?? promptText)
                         : promptText
-                    if let created = await moodboards.confirmProposal(title: finalTitle, subtitle: subtitle) {
-                        guard !Task.isCancelled else { return }
-                        coordinator.openMoodboard(created.id)
-                        coordinator.showToast("已创建「\(created.title)」", icon: "sparkles.rectangle.stack")
-                        dismiss()
-                    }
+                    coordinator.guardLeavingActiveMoodboardIfNeeded(
+                        onPromptWillShow: {
+                            dismiss()
+                        },
+                        onProceed: {
+                            Task {
+                                if let created = await moodboards.confirmProposal(title: finalTitle, subtitle: subtitle) {
+                                    coordinator.openMoodboard(created.id)
+                                    coordinator.showToast("已创建「\(created.title)」", icon: "sparkles.rectangle.stack")
+                                    dismiss()
+                                }
+                            }
+                        }
+                    )
                 }
             }
             .buttonStyle(.charkle(.accent, size: .sm))

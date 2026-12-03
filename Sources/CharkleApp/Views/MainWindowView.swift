@@ -270,11 +270,13 @@ public struct MainWindowView: View {
                     panelWidth: effectiveInspectorWidth,
                     onCopyHex: { copyColorHex($0) },
                     onFilterByColor: { hex in
-                        Task {
-                            coordinator.selectedDestination = .allItems
-                            await library.applyDestination(.allItems)
-                            await library.filterByColorHex(hex)
-                            coordinator.isVisualFilterBarPresented = true
+                        coordinator.guardLeavingActiveMoodboardIfNeeded {
+                            Task {
+                                coordinator.selectedDestination = .allItems
+                                await library.applyDestination(.allItems)
+                                await library.filterByColorHex(hex)
+                                coordinator.isVisualFilterBarPresented = true
+                            }
                         }
                     },
                     onOpenQuickLook: { asset in
@@ -396,11 +398,13 @@ public struct MainWindowView: View {
                     },
                     onCopyHex: { copyColorHex($0) },
                     onFilterByColor: { hex in
-                        Task {
-                            coordinator.selectedDestination = .allItems
-                            await library.applyDestination(.allItems)
-                            await library.filterByColorHex(hex)
-                            coordinator.isVisualFilterBarPresented = true
+                        coordinator.guardLeavingActiveMoodboardIfNeeded {
+                            Task {
+                                coordinator.selectedDestination = .allItems
+                                await library.applyDestination(.allItems)
+                                await library.filterByColorHex(hex)
+                                coordinator.isVisualFilterBarPresented = true
+                            }
                         }
                     }
                 )
@@ -485,15 +489,17 @@ public struct MainWindowView: View {
                     && !isMainWorkspaceOverlayPresented
                 let showSidebarChrome = isSidebarVisible && !isMainWorkspaceOverlayPresented
                 OriginalDownloadActivityView(center: library.originalDownloads) { ids in
-                    coordinator.selectedDestination = .allItems
-                    coordinator.applySavedLayoutMode(for: .allItems)
-                    searchDebounceTask?.cancel()
-                    searchDraft = ""
-                    Task {
-                        await library.applyDestination(.allItems)
-                        guard coordinator.selectedDestination == .allItems else { return }
-                        library.selectedAssetIDs = Set(ids)
-                        coordinator.focusedStageAssetID = ids.first
+                    coordinator.guardLeavingActiveMoodboardIfNeeded {
+                        coordinator.selectedDestination = .allItems
+                        coordinator.applySavedLayoutMode(for: .allItems)
+                        searchDebounceTask?.cancel()
+                        searchDraft = ""
+                        Task {
+                            await library.applyDestination(.allItems)
+                            guard coordinator.selectedDestination == .allItems else { return }
+                            library.selectedAssetIDs = Set(ids)
+                            coordinator.focusedStageAssetID = ids.first
+                        }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -507,6 +513,22 @@ public struct MainWindowView: View {
                 )
                 .zIndex(290)
             }
+
+            if let leavePrompt = coordinator.pendingMoodboardLeavePrompt {
+                MoodboardLeaveConfirmationOverlay(
+                    prompt: leavePrompt,
+                    onRetrySave: {
+                        coordinator.moodboardLeaveGuard?.retrySaveFromPrompt()
+                    },
+                    onDiscardChanges: {
+                        coordinator.moodboardLeaveGuard?.discardChangesFromPrompt()
+                    },
+                    onStay: {
+                        coordinator.moodboardLeaveGuard?.stayOnBoardFromPrompt()
+                    }
+                )
+                .zIndex(400)
+            }
         }
         .coordinateSpace(name: "mainWorkspace")
         .environment(\.charkleAccentSource, coordinator.accentSource)
@@ -514,6 +536,20 @@ public struct MainWindowView: View {
         .background {
             ZStack {
                 CharkleWindowChromeBridge()
+                MainWindowCloseGuardBridge { window, proxy in
+                    guard !CharkleRuntime.shared.shouldBypassWindowCloseGuard else { return false }
+                    guard let leaveGuard = coordinator.moodboardLeaveGuard else { return false }
+                    leaveGuard.flushEditingDraftsSynchronously()
+                    guard moodboards.hasUnsavedChanges else { return false }
+                    leaveGuard.guardLeavingIfNeeded(
+                        onProceed: { [weak window, weak proxy] in
+                            proxy?.allowNextCloseWithoutPrompt = true
+                            window?.close()
+                            proxy?.allowNextCloseWithoutPrompt = false
+                        }
+                    )
+                    return true
+                }
                 WindowKeyEventBridge { event, hostWindow in
                     handleMainWindowKeyDown(event, in: hostWindow)
                 }
@@ -605,30 +641,12 @@ public struct MainWindowView: View {
                 pendingPermanentDeleteIDs = []
                 pendingPermanentDeleteIsEmptyTrash = false
                 Task {
-                    await library.permanentlyDeleteAssets(ids)
-                    coordinator.showToast("已彻底删除 \(ids.count) 项素材", icon: "trash.slash")
+                    let result = await library.permanentlyDeleteAssets(ids)
+                    coordinator.showPermanentDeleteToast(for: result, fallbackError: library.lastError)
                 }
             }
         } message: {
             Text("彻底删除后无法恢复。")
-        }
-        .alert(
-            "素材库数据库初始化失败",
-            isPresented: Binding(
-                get: { coordinator.engineStartupError != nil },
-                set: { if !$0 { coordinator.engineStartupError = nil } }
-            )
-        ) {
-            Button("在访达中打开数据目录") {
-                let dir = ExternalAgentConfigStore.defaultDirectory()
-                NSWorkspace.shared.open(dir)
-                coordinator.engineStartupError = nil
-            }
-            Button("知道了", role: .cancel) {
-                coordinator.engineStartupError = nil
-            }
-        } message: {
-            Text("当前已临时回退至内存占位模式，新导入的内容在退出后不会保存。错误原因：\(coordinator.engineStartupError ?? "未知错误")")
         }
         .task {
             onAppReady()
@@ -2972,10 +2990,12 @@ public struct MainWindowView: View {
                     .buttonStyle(CharkleButtonStyle(.destructive, size: .xs, cornerRadius: 999))
                 } else {
                     Button {
-                        Task {
-                            if let board = await moodboards.createBoardFromSelection(assetIDs: ids, title: "精选情绪板 (\(ids.count))") {
-                                coordinator.openMoodboard(board.id)
-                                coordinator.showToast("已用 \(ids.count) 项生成情绪板", icon: "sparkles.rectangle.stack")
+                        coordinator.guardLeavingActiveMoodboardIfNeeded {
+                            Task {
+                                if let board = await moodboards.createBoardFromSelection(assetIDs: ids, title: "精选情绪板 (\(ids.count))") {
+                                    coordinator.openMoodboard(board.id)
+                                    coordinator.showToast("已用 \(ids.count) 项生成情绪板", icon: "sparkles.rectangle.stack")
+                                }
                             }
                         }
                     } label: {
@@ -3297,9 +3317,11 @@ public struct MainWindowView: View {
                     .charkleTooltip("导入 PureRef (.pur)", group: "moodboards-home-header", edge: .bottom)
 
                     Button {
-                        Task {
-                            if let blank = await moodboards.createBlankBoard(title: "新情绪板") {
-                                coordinator.openMoodboard(blank.id)
+                        coordinator.guardLeavingActiveMoodboardIfNeeded {
+                            Task {
+                                if let blank = await moodboards.createBlankBoard(title: "新情绪板") {
+                                    coordinator.openMoodboard(blank.id)
+                                }
                             }
                         }
                     } label: {
@@ -3327,9 +3349,11 @@ public struct MainWindowView: View {
                             .font(CharkleTheme.text(.headline, weight: .semibold))
                         HStack(spacing: 10) {
                             Button("空白画布") {
-                                Task {
-                                    if let blank = await moodboards.createBlankBoard(title: "新情绪板") {
-                                        coordinator.openMoodboard(blank.id)
+                                coordinator.guardLeavingActiveMoodboardIfNeeded {
+                                    Task {
+                                        if let blank = await moodboards.createBlankBoard(title: "新情绪板") {
+                                            coordinator.openMoodboard(blank.id)
+                                        }
                                     }
                                 }
                             }
@@ -3399,7 +3423,7 @@ public struct MainWindowView: View {
         let cardShape = RoundedRectangle(cornerRadius: cardOuterRadius, style: .continuous)
 
         return Button {
-            coordinator.openMoodboard(board.id)
+            navigate(to: .moodboard(board.id))
         } label: {
             VStack(alignment: .leading, spacing: 10) {
                 // 2x2 Preview Mosaic
@@ -3503,6 +3527,7 @@ public struct MainWindowView: View {
                 canUndo: moodboards.canUndo,
                 canRedo: moodboards.canRedo,
                 isOverlayPresented: isMainWorkspaceOverlayPresented,
+                showsSaveStatusBanner: moodboards.showsPersistentUnsavedIndicator,
                 pasteAndMoveRequest: moodboardPasteAndMoveRequest,
                 heroNamespace: heroNamespace,
                 callbacks: MoodboardCanvasCallbacks(
@@ -3628,11 +3653,13 @@ public struct MainWindowView: View {
                     },
                     onCopyColorHex: { copyColorHex($0) },
                     onSearchByColorHex: { hex in
-                        Task {
-                            coordinator.selectedDestination = .allItems
-                            await library.applyDestination(.allItems)
-                            await library.filterByColorHex(hex)
-                            coordinator.isVisualFilterBarPresented = true
+                        coordinator.guardLeavingActiveMoodboardIfNeeded {
+                            Task {
+                                coordinator.selectedDestination = .allItems
+                                await library.applyDestination(.allItems)
+                                await library.filterByColorHex(hex)
+                                coordinator.isVisualFilterBarPresented = true
+                            }
                         }
                     },
                     onCopyExportedImage: { options in
@@ -3726,31 +3753,37 @@ public struct MainWindowView: View {
                 )
             )
             .overlay(alignment: .topTrailing) {
-                Button {
-                    coordinator.isInspectorVisible.toggle()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "sidebar.right")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .symbolVariant(coordinator.isInspectorVisible ? .fill : .none)
-                            .foregroundStyle(coordinator.isInspectorVisible ? activeAccent : CharkleTheme.secondaryInk(for: colorScheme))
-                        if galleryViewportWidth >= 520 {
-                            Text(coordinator.isInspectorVisible ? "收起面板" : "画板面板")
-                                .font(CharkleTheme.text(.caption, weight: .medium))
-                                .lineLimit(1)
+                CharkleGlassContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        MoodboardUnsavedStatusPill(moodboards: moodboards)
+
+                        Button {
+                            coordinator.isInspectorVisible.toggle()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "sidebar.right")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .symbolVariant(coordinator.isInspectorVisible ? .fill : .none)
+                                    .foregroundStyle(coordinator.isInspectorVisible ? activeAccent : CharkleTheme.secondaryInk(for: colorScheme))
+                                if galleryViewportWidth >= 520 {
+                                    Text(coordinator.isInspectorVisible ? "收起面板" : "画板面板")
+                                        .font(CharkleTheme.text(.caption, weight: .medium))
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, galleryViewportWidth >= 520 ? 10 : 8)
+                            .frame(height: 34)
+                            .charkleLiquidGlass(.regular, in: Capsule(style: .continuous), interactive: true)
                         }
+                        .buttonStyle(CharkleTactileButtonStyle())
+                        .charkleTooltip(
+                            coordinator.isInspectorVisible ? "收起面板" : "画板面板",
+                            shortcut: "⌥⌘I",
+                            group: "topbar-actions",
+                            edge: .bottom
+                        )
                     }
-                    .padding(.horizontal, galleryViewportWidth >= 520 ? 10 : 8)
-                    .frame(height: 34)
-                    .charkleLiquidGlass(.regular, in: Capsule(style: .continuous), interactive: true)
                 }
-                .buttonStyle(CharkleTactileButtonStyle())
-                .charkleTooltip(
-                    coordinator.isInspectorVisible ? "收起面板" : "画板面板",
-                    shortcut: "⌥⌘I",
-                    group: "topbar-actions",
-                    edge: .bottom
-                )
                 .padding(.top, 10)
                 .padding(.trailing, 14)
             }
@@ -3762,6 +3795,23 @@ public struct MainWindowView: View {
     // MARK: - Actions & Navigation
 
     private func navigate(to destination: SidebarDestination) {
+        let isLeavingCurrentBoard: Bool = {
+            guard let activeID = moodboards.activeBoard?.id else { return false }
+            if case .moodboard(let destID) = destination, destID == activeID {
+                return false
+            }
+            return true
+        }()
+        if isLeavingCurrentBoard {
+            coordinator.guardLeavingActiveMoodboardIfNeeded {
+                performNavigate(to: destination)
+            }
+        } else {
+            performNavigate(to: destination)
+        }
+    }
+
+    private func performNavigate(to destination: SidebarDestination) {
         let wasSame = coordinator.selectedDestination == destination
         coordinator.selectedDestination = destination
         switch destination {
@@ -3796,11 +3846,13 @@ public struct MainWindowView: View {
             coordinator.showToast("打开过至少两个文件夹后，可用 ⌃Tab 快速来回切换", icon: "folder")
             return
         }
-        coordinator.dismissCollapsedFolderPeekImmediately()
-        withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
-            navigate(to: .folder(targetID))
+        coordinator.guardLeavingActiveMoodboardIfNeeded {
+            coordinator.dismissCollapsedFolderPeekImmediately()
+            withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
+                performNavigate(to: .folder(targetID))
+            }
+            coordinator.showToast("已切换到「\(targetFolder.name)」", icon: "folder")
         }
-        coordinator.showToast("已切换到「\(targetFolder.name)」", icon: "folder")
     }
 
     /// Jumps from a Moodboard asset node straight to that asset's actual location in the Library
@@ -3812,6 +3864,13 @@ public struct MainWindowView: View {
             return
         }
 
+        coordinator.guardLeavingActiveMoodboardIfNeeded {
+            performRevealAssetInLibrary(asset)
+        }
+    }
+
+    private func performRevealAssetInLibrary(_ asset: AssetRecord) {
+        let assetID = asset.id
         let sourceBoardID = moodboards.activeBoard?.id
         coordinator.closeQuickLook()
 
@@ -3904,6 +3963,11 @@ public struct MainWindowView: View {
 
         // 0. Top-down Escape dismissal for ZStack overlays (works even when no SwiftUI descendant has focus)
         if event.keyCode == 53, primaryModifiers.isEmpty, event.window === hostWindow, !isComposingIME(in: hostWindow) {
+            if coordinator.pendingMoodboardLeavePrompt != nil {
+                if event.isARepeat { return nil }
+                coordinator.moodboardLeaveGuard?.stayOnBoardFromPrompt()
+                return nil
+            }
             if coordinator.isOnboardingPresented {
                 if event.isARepeat { return nil }
                 resignTextFocusIfNeeded()
@@ -4595,7 +4659,7 @@ public struct MainWindowView: View {
                             tone: .success,
                             actionTitle: "打开情绪板",
                             onAction: {
-                                coordinator.openMoodboard(boardID)
+                                navigate(to: .moodboard(boardID))
                             }
                         )
                     } else {
@@ -5008,15 +5072,17 @@ public struct MainWindowView: View {
             if let tag = match.tagName { navigate(to: .tag(tag)) }
         case .asset:
             if let id = match.targetUUID {
-                coordinator.selectedDestination = .allItems
-                coordinator.applySavedLayoutMode(for: .allItems)
-                Task {
-                    await library.applyDestination(.allItems)
-                    let visibleID = library.primaryVersionAssetID(for: id)
-                    library.selectedAssetIDs = [visibleID]
-                    coordinator.requestRevealAssetInGallery(visibleID)
-                    if let asset = library.allAssetsByID[id] ?? library.assets.first(where: { $0.id == visibleID }) {
-                        openQuickLook(asset)
+                coordinator.guardLeavingActiveMoodboardIfNeeded {
+                    coordinator.selectedDestination = .allItems
+                    coordinator.applySavedLayoutMode(for: .allItems)
+                    Task {
+                        await library.applyDestination(.allItems)
+                        let visibleID = library.primaryVersionAssetID(for: id)
+                        library.selectedAssetIDs = [visibleID]
+                        coordinator.requestRevealAssetInGallery(visibleID)
+                        if let asset = library.allAssetsByID[id] ?? library.assets.first(where: { $0.id == visibleID }) {
+                            openQuickLook(asset)
+                        }
                     }
                 }
             }
