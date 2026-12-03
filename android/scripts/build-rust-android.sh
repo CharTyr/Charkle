@@ -59,10 +59,14 @@ cargo run --locked --bin uniffi-bindgen -- generate \
 popd >/dev/null
 
 NDK_STRIP="$(ls "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/"*/bin/llvm-strip 2>/dev/null | head -n 1 || true)"
-if [[ -n "$NDK_STRIP" && "$PROFILE" != "release" ]]; then
-  echo "==> Stripping debug info from dev .so to speed up APK install"
+if [[ -n "$NDK_STRIP" ]]; then
+  STRIP_MODE=--strip-debug
+  if [[ "$PROFILE" == "release" ]]; then
+    STRIP_MODE=--strip-unneeded
+  fi
+  echo "==> Stripping packaged native libraries after UniFFI generation"
   for abi in "${TARGET_ABIS[@]}"; do
-    "$NDK_STRIP" --strip-debug "$JNI_LIBS_DIR/$abi/libcharkle_android_ffi.so"
+    "$NDK_STRIP" "$STRIP_MODE" "$JNI_LIBS_DIR/$abi/libcharkle_android_ffi.so"
   done
 fi
 

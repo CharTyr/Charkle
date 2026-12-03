@@ -36,4 +36,5 @@ tempfile = "3"
 opt-level = "z"
 lto = true
 codegen-units = 1
-strip = "symbols"
+# UniFFI bindgen reads the symbol table before the build script strips the packaged copy.
+strip = "debuginfo"
