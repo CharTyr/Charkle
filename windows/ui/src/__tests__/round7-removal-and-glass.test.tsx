@@ -37,7 +37,7 @@ async function loadTokensCss(): Promise<string> {
     resolve: (...segments: string[]) => string;
   };
   const cwd = (globalThis as { process?: { cwd: () => string } }).process?.cwd() ?? '.';
-  return fs.readFileSync(path.resolve(cwd, 'src/design-system/tokens.css'), 'utf8');
+  return fs.readFileSync(path.resolve(cwd, 'src/design-system/tokens.css'), 'utf8').replace(/\r\n/g, '\n');
 }
 
 function realPointerClick(el: HTMLElement) {
