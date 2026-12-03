@@ -677,9 +677,10 @@ async fn rename_sync_mounted_collision_and_in_memory_rename() {
             };
             assert_eq!(saved.file_name, expected);
             let cached = engine.cached_original_path(&saved).unwrap();
+            let expected_disk_name = engine.media().disk_storage_file_name(&expected);
             assert_eq!(
                 cached.file_name().and_then(|n| n.to_str()),
-                Some(expected.as_str())
+                Some(expected_disk_name.as_str())
             );
             expected_names.insert(expected);
         }
@@ -1563,9 +1564,11 @@ fn local_import_transfer_filters_verifies_whole_partial_and_trash_failure() {
     let two = nested.join("two.txt");
     fs::write(&one, b"one").unwrap();
     fs::write(&two, b"two").unwrap();
-    for junk in [".DS_Store", "._two.txt", "Icon\r", ".localized"] {
+    for junk in [".DS_Store", "._two.txt", ".localized"] {
         fs::write(nested.join(junk), b"").unwrap();
     }
+    #[cfg(not(windows))]
+    fs::write(nested.join("Icon\r"), b"").unwrap();
     let hashes = HashSet::from([
         MediaPipeline::digests(&one).unwrap().sha256,
         MediaPipeline::digests(&two).unwrap().sha256,
