@@ -1,0 +1,5 @@
+{"file": ".trellis/tasks/12-03-cross-platform-data-safety-failure-states/prd.md", "reason": "Verify every AC (AC1, AC1b, AC3, AC4, AC5, AC6, AC8) and decisions D1-D4 are satisfied"}
+{"file": ".trellis/spec/ios/index.md", "reason": "Verify pbxproj 4-section registration, iOS Simulator build command, custom order handoff invariant, and MobileUIParityRegressionTests rules"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Verify Swift 6 strict zero-warning build and full test suite pass"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "Verify atomic writes, no silent try?/try!, and zero raw secret/path leakage"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "Verify zero /.charkle/ wire contract regressions and repository purity"}

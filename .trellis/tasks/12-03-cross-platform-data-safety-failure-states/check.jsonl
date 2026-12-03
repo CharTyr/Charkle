@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "验收四端行为一致：恢复页、未保存确认、回收站删除守卫"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "验收核心 API 变更在 UI、FFI、Tauri 命令各层的传递"}

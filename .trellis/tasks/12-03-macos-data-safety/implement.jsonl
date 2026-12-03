@@ -1,0 +1,9 @@
+{"file": ".trellis/tasks/12-03-cross-platform-data-safety-failure-states/prd.md", "reason": "父任务需求全集、用户锁定决策 D1/D2/D3 与跨端验收 ID（AC1/AC1b/AC3/AC6/AC8）"}
+{"file": ".trellis/spec/backend/index.md", "reason": "CharkleCore 协议契约、PlaceholderEngine 同步与 iOS 兼容性约束"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "SQLite 事务回滚、删除抑制指纹与中文错误文案规范"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Swift 6 并发安全、零警告编译门禁与 MCP 安全边界"}
+{"file": ".trellis/spec/frontend/index.md", "reason": "CharkleApp / CharkleCanvas 前端总纲与视图交互约束"}
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "@Observable Store 职责边界、@ObservationIgnored 与 isolated deinit 清理规范"}
+{"file": ".trellis/spec/frontend/component-guidelines.md", "reason": "SwiftUI 组件、刘海契约与无闪烁切换规范"}
+{"file": ".trellis/spec/macos/native-design-system.md", "reason": "恢复页与画布常驻未保存提示的原生视觉 Token、按钮变体、全出血与 <1% 空闲 CPU 红线"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "同步删除墓碑契约、纯 MCP v2 安全边界与仓库纯净度要求"}

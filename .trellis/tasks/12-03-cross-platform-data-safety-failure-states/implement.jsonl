@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "四端共享核心与跨端契约，父任务集成审查依据"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "核心层错误类型、部分失败与删除守卫约定"}

@@ -1,0 +1,31 @@
+{
+  "id": "cross-platform-data-safety-failure-states",
+  "name": "cross-platform-data-safety-failure-states",
+  "title": "跨端数据安全与失败状态打磨",
+  "description": "收口 macOS / iOS / Windows / Android 四端 2026-12-03 打磨审查发现的丢数据（P0）与失败伪装成空/成功（P1）问题；父任务持有需求全集、子任务映射与跨端验收",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": "macos",
+  "priority": "P2",
+  "creator": "CharTyr",
+  "assignee": "CharTyr",
+  "createdAt": "2026-12-03",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-03-macos-data-safety",
+    "12-03-windows-data-safety",
+    "12-03-ios-data-safety",
+    "12-03-android-data-safety"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

@@ -1,0 +1,5 @@
+{"file": ".trellis/tasks/12-03-cross-platform-data-safety-failure-states/prd.md", "reason": "父级 PRD：R1/R2/R4 需求定义、D1–D4 核心决策与跨端验收标准（AC1、AC1b、AC2、AC3、AC6、AC8）的单一事实来源。"}
+{"file": ".trellis/spec/android/index.md", "reason": "Android 架构与 UniFFI 线程安全契约（严禁修改 windows/Cargo.toml 成员列表、单 Tokio 运行时、主线程零磁盘 IO）。"}
+{"file": ".trellis/spec/android/m3-expressive-design-system.md", "reason": "恢复页、情绪板常驻未保存胶囊与阻断确认弹窗的 M3 Expressive 视觉、中性画布、减弱动画降级与禁用中点分隔符规范。"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "跨端同步、删除 tombstone 与仓库纯度红线（零外部竞品/作者提及、零个人绝对路径）。"}
+{"file": "android/README.md", "reason": "Android Rust 交叉编译、UniFFI Kotlin 绑定重生成与完整验证门禁脚本说明。"}

@@ -1,0 +1,4 @@
+{"file": ".trellis/tasks/12-03-cross-platform-data-safety-failure-states/prd.md", "reason": "逐条核验 AC1、AC1b、AC3、AC6、AC7、AC8 及决策 D1/D2/D3 落地一致性"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "验收 R4 核心 API 在 SQLite 事务、媒体磁盘清理、Tauri IPC、Android FFI 与 React Store 各层的数据流闭合"}
+{"file": ".trellis/spec/windows/fluent2-design-system.md", "reason": "验收 R1/R2 新增界面满足 Fluent 2 Token、实色降级、平实文案与零空闲轮询红线"}
+{"file": ".trellis/spec/windows/index.md", "reason": "验收 Windows fmt/clippy/test、UI typecheck/test/build 与无外部产品名/绝对路径残留"}

@@ -1,0 +1,6 @@
+{"file": ".trellis/tasks/12-03-cross-platform-data-safety-failure-states/prd.md", "reason": "对照父任务 AC1、AC1b、AC3、AC6、AC8 及 D1/D2/D3 决策逐项核验"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "核验 R4 删除事务守卫、指纹不误写及错误描述不含敏感信息"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "核验 -warnings-as-errors 编译、全量 swift test、MCP 零永久删除与跨平台兼容"}
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "核验 MoodboardStore 与 CharkleRuntime 状态机、Task/Observer 在 isolated deinit 完整清理"}
+{"file": ".trellis/spec/macos/native-design-system.md", "reason": "核验恢复页与情绪板常驻状态 UI 符合原生规范、Light/Dark/无障碍降级与静息 <1% CPU"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "核验零个人路径/零外部产品提及与同步/MCP 跨端不变量"}
