@@ -87,6 +87,7 @@ Charkle/
 │   │   │                                # WebDAVTransport, MountedVolumeTransport, GoogleOAuthClient, GDirectIntegration
 │   │   ├── Intelligence/                # ColorExtractor, VisionAnalyzer, MoodboardCurator, MoodboardAgentHarness,
 │   │   │                                # CloudAIProvider, ChatGPTSignInClient, VisualGrounding, ExternalAgent/Pure MCP v2
+│   │   ├── Onboarding/                  # QuickstartHints (跨端共享一次性情境提示 ID 与老用户免打扰资格账本)
 │   │   ├── Services/                    # LocalExtensionBridgeServer, GitHubReleaseUpdater, Pinterest/*
 │   │   └── LiveCharkleEngine.swift      # 统一引擎编排入口（含 LiveCharkleEngine+Documents）
 │   ├── CharkleCanvas/                   # macOS 高帧率渲染（AppKit 虚拟化瀑布流、Metal 3D 环形画廊、双模情绪板、文档视觉对比、Figma 导出）

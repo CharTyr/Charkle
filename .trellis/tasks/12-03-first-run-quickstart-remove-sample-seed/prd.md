@@ -18,10 +18,10 @@
 
 | 子任务 | 端 | 执行方 | 状态 |
 | :--- | :--- | :--- | :--- |
-| `12-03-macos-first-run-quickstart` | macOS | 本线程实现，作为参考实现先行 | completed |
-| `12-03-ios-first-run-quickstart` | iOS / iPadOS | 本线程实现，排在 macOS 之后；负责 Swift 核心示例种子的最终删除 | completed |
-| `12-03-windows-first-run-quickstart` | Windows | 只提出需求与验收，推送到 GitHub 由 Windows 开发者领取；实现方式不干预 | open |
-| `12-03-android-first-run-quickstart` | Android | 只提出需求与验收，推送到 GitHub 由 Android 开发者领取；实现方式不干预 | open |
+| `12-03-macos-first-run-quickstart` | macOS | 本线程已实现并归档（`9abf9bd`，归档路径 `.trellis/tasks/archive/2026-12/12-03-macos-first-run-quickstart/`），作为桌面端参考实现 | completed |
+| `12-03-ios-first-run-quickstart` | iOS / iPadOS | 本线程已实现并归档（`3b4f758` / `d3077b2`，归档路径 `.trellis/tasks/archive/2026-12/12-03-ios-first-run-quickstart/`），已完成 Swift 核心示例种子删除与移动端参考实现 | completed |
+| `12-03-windows-first-run-quickstart` | Windows | 只提出需求与验收，已推送到 `origin/dev` 由 Windows 开发者领取；实现方式不干预 | open |
+| `12-03-android-first-run-quickstart` | Android | 只提出需求与验收，已推送到 `origin/dev` 由 Android 开发者领取；实现方式不干预 | open |
 
 Web 端当前暂缓，不建子任务。
 
@@ -126,6 +126,14 @@ Web 端当前暂缓，不建子任务。
 - [ ] AC8（R4）：macOS、Windows 首次启动的向导只有存储与托盘介绍两屏；不出现 AI、外观、权限、快捷键配置；在向导里改的存储位置与存储方式真实生效；每屏可跳过。
 - [ ] AC9（R5）：上述 5 个动效时刻在各端都自然流畅；开启减弱动态效果后无位移 / 缩放 / 弹簧残留；空闲时无持续动画。
 - [ ] AC10：各端子任务自身验收全部通过，父任务做一次跨端文案与行为一致性复核。
+
+### 跨端落地与一致性复核记录（2026-12-03）
+
+- **macOS + iOS / iPadOS + Swift 核心（已完成并归档）**：
+  - 提交：`9abf9bd`（macOS 两屏向导 + 空库上手卡片 + H1–H3 情境胶囊）、`3b4f758`（移除 iOS 示例入口与 `CharkleCore` 示例种子，测试迁至 `SampleLibraryFixture`）、`d3077b2`（iOS 空库上手卡片 + 相册/链接采集焦点直达 + 长按一次性小提示）。
+  - 跨端一致性复核通过：双端共享 `Sources/CharkleCore/Onboarding/QuickstartHints.swift`（`charkle.quickstart.eligibility` 单次锁定、老用户永久免打扰、`charkle.quickstart.seenHints` 做过即看过），空库判定统一采用含回收站在内的整库计数 `libraryAssetCount == 0`，动效统一经 `CharkleMotion.accessible` / `MobileMotion.accessible` 降级且空闲零轮询。
+- **Windows + Android + Rust 核心（待对应端认领落地）**：
+  - `12-03-windows-first-run-quickstart` 与 `12-03-android-first-run-quickstart` 已补齐参考实现指引，待两端落地并协同移除 `windows/crates/charkle-core` 示例种子后，勾选上方跨端 AC1–AC10 并归档本父任务。
 
 ## Out of Scope
 
