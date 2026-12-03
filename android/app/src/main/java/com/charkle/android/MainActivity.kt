@@ -1,26 +1,77 @@
 package com.charkle.android
 
+import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.charkle.android.ui.shell.AdaptiveRootShell
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+
+    private var activeTrashRequestId: String? = null
+
+    private val recoverableTrashLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val reqId = activeTrashRequestId
+        activeTrashRequestId = null
+        if (reqId != null) {
+            val confirmed = result.resultCode == Activity.RESULT_OK
+            (application as? CharkleApplication)?.store?.onRecoverableTrashResult(reqId, confirmed)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        activeTrashRequestId = savedInstanceState?.getString(KEY_ACTIVE_TRASH_REQUEST_ID)
 
         val app = application as CharkleApplication
         if (savedInstanceState == null) {
             handleLaunchIntent(intent, app)
         }
 
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                app.store.state
+                    .map { it.pendingRecoverableTrashRequest }
+                    .distinctUntilChanged()
+                    .collect { req ->
+                        if (req == null) return@collect
+                        if (activeTrashRequestId == req.requestId) return@collect
+                        activeTrashRequestId = req.requestId
+                        val launched = runCatching {
+                            recoverableTrashLauncher.launch(
+                                IntentSenderRequest.Builder(req.intentSender).build()
+                            )
+                            true
+                        }.getOrDefault(false)
+                        if (!launched) {
+                            activeTrashRequestId = null
+                            app.store.onRecoverableTrashResult(req.requestId, confirmed = false)
+                        }
+                    }
+            }
+        }
+
         setContent {
             AdaptiveRootShell(store = app.store)
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        activeTrashRequestId?.let { outState.putString(KEY_ACTIVE_TRASH_REQUEST_ID, it) }
     }
 
     override fun onResume() {
@@ -91,5 +142,6 @@ class MainActivity : ComponentActivity() {
         private const val SCHEME_CHARKLE = "charkle-android"
         private const val HOST_OAUTH = "oauth"
         private const val HOST_ASSET = "asset"
+        private const val KEY_ACTIVE_TRASH_REQUEST_ID = "charkle.active_trash_request_id"
     }
 }

@@ -72,11 +72,15 @@ import androidx.compose.material.icons.rounded.Compare
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Flip
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -91,6 +95,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -105,6 +110,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -119,7 +125,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import com.charkle.android.core.AssetDto
@@ -221,6 +226,8 @@ fun AssetDetailScreen(
         )
     }
     var visualComparePair by remember(initialAssetId) { mutableStateOf<Pair<String, String>?>(null) }
+    var isPreparingExternalOpen by remember(initialAssetId) { mutableStateOf(false) }
+    var showTopMoreMenu by remember(initialAssetId) { mutableStateOf(false) }
 
     BackHandler(onBack = onDismiss)
     BackHandler(enabled = visualComparePair != null) { visualComparePair = null }
@@ -230,16 +237,24 @@ fun AssetDetailScreen(
     // - Video playback stays isolated on the opened video (no horizontal swipe switching or filmstrip).
     // - Non-video browsing (images, animated images, design files, etc.) skips video items so swiping
     //   switches images cleanly without landing on a swipe-locked video page.
-    val resolvedBaseAssets = remember(assets, initialAssetId, state.allAssets) {
-        val fallback = if (assets.any { it.id.equals(initialAssetId, ignoreCase = true) }) {
-            null
-        } else {
-            store.getAssetById(initialAssetId)
+    val hasInitialAsset = remember(assets, initialAssetId) {
+        assets.any { it.id.equals(initialAssetId, ignoreCase = true) }
+    }
+    var initialAssetFallback by remember(initialAssetId) { mutableStateOf<AssetDto?>(null) }
+    var lookedUpInitialAsset by remember(initialAssetId, hasInitialAsset) { mutableStateOf(false) }
+    LaunchedEffect(initialAssetId, hasInitialAsset) {
+        if (!hasInitialAsset) {
+            initialAssetFallback = store.loadDetailAsset(initialAssetId)
+            lookedUpInitialAsset = true
         }
+    }
+    if (!hasInitialAsset && !lookedUpInitialAsset) return
+
+    val resolvedBaseAssets = remember(assets, initialAssetId, initialAssetFallback) {
         resolveDetailPagerAssets(
             assets = assets,
             initialAssetId = initialAssetId,
-            fallbackInitialAsset = fallback
+            fallbackInitialAsset = initialAssetFallback
         )
     }
 
@@ -250,19 +265,24 @@ fun AssetDetailScreen(
 
     val assetOverrides = remember { mutableStateMapOf<String, AssetDto>() }
     val activeVersionIdBySlot = remember { mutableStateMapOf<String, String>() }
-    val allById = remember(state.allAssets) {
-        state.allAssets.associateBy { it.id.uppercase(Locale.ROOT) }
+    val versionsById = remember(state.versionStacksByGroupId) {
+        state.versionStacksByGroupId.values.asSequence().flatten().associateBy { it.id.uppercase(Locale.ROOT) }
     }
 
-    val effectiveAssets = resolvedBaseAssets.map { slotAsset ->
-        val switchedId = activeVersionIdBySlot[slotAsset.id]
-        val resolved = if (switchedId != null) {
-            allById[switchedId.uppercase(Locale.ROOT)] ?: store.getAssetById(switchedId) ?: slotAsset
-        } else {
-            allById[slotAsset.id.uppercase(Locale.ROOT)] ?: slotAsset
+    val effectiveAssets by remember(resolvedBaseAssets, versionsById) {
+        derivedStateOf {
+            resolvedBaseAssets.map { slotAsset ->
+                val switchedId = activeVersionIdBySlot[slotAsset.id] ?: slotAsset.id
+                val version = versionsById[switchedId.uppercase(Locale.ROOT)]
+                val resolved = if (version != null && (switchedId != slotAsset.id || version.updatedAt >= slotAsset.updatedAt)) {
+                    version
+                } else {
+                    assetOverrides[switchedId].takeIf { switchedId != slotAsset.id } ?: slotAsset
+                }
+                val local = assetOverrides[resolved.id]
+                if (local != null && local.updatedAt >= resolved.updatedAt) local else resolved
+            }
         }
-        val local = assetOverrides[resolved.id]
-        if (local != null && local.updatedAt >= resolved.updatedAt) local else resolved
     }
 
     val initialIndex = remember(initialAssetId, resolvedBaseAssets) {
@@ -278,9 +298,8 @@ fun AssetDetailScreen(
     val currentIsVideo = isVideoDetailAsset(currentAsset)
     val showFilmstrip = !currentIsVideo && effectiveAssets.size > 1
     val showQuickChipStrip = !currentIsVideo
-    val currentSiblings = remember(currentAsset.id, state.allAssets) {
-        val raw = store.getVersionStackSiblings(currentAsset.id)
-        if (raw.isNotEmpty()) sortedVersionStack(raw) else listOf(currentAsset)
+    val currentSiblings = remember(currentAsset, state.versionStacksByGroupId) {
+        store.getVersionStackSiblings(currentAsset)
     }
 
     // Trigger visual compare immediately when launched with an explicit pair on a visual asset
@@ -362,32 +381,7 @@ fun AssetDetailScreen(
     )
 
     fun shareAsset(target: AssetDto) {
-        coroutineScope.launch {
-            val isOnlineOnlyBookmark = target.mediaKind == "webBookmark" && !hasPlayableBoundVideo(target)
-            if (isOnlineOnlyBookmark && !target.sourceUrl.isNullOrBlank()) {
-                val ok = shareTextLink(context = context, title = target.title, url = target.sourceUrl)
-                if (!ok) {
-                    store.showToast("无法分享该链接，请稍后重试", tone = AppToastTone.Error)
-                }
-                return@launch
-            }
-            val file = store.resolveOriginalFile(target.id)
-            if (file != null) {
-                val ok = shareLocalFile(
-                    context = context,
-                    file = file,
-                    mimeType = resolveMimeTypeForAsset(target),
-                    title = target.title
-                )
-                if (!ok) {
-                    store.showToast("无法分享该文件，请稍后重试", tone = AppToastTone.Error)
-                }
-            } else if (!target.sourceUrl.isNullOrBlank()) {
-                shareTextLink(context = context, title = target.title, url = target.sourceUrl)
-            } else {
-                store.showToast("原文件尚未缓存到本地", tone = AppToastTone.Warning)
-            }
-        }
+        store.shareAsset(hostContext = context, asset = target, exactVersion = true)
     }
 
     // Full-screen Visual Version Compare overlay for multi-version images/design files
@@ -438,9 +432,8 @@ fun AssetDetailScreen(
                 )
 
             if (isDocStudio) {
-                val pageSiblings = remember(pageAsset.id, state.allAssets) {
-                    val raw = store.getVersionStackSiblings(pageAsset.id)
-                    if (raw.isNotEmpty()) sortedVersionStack(raw) else listOf(pageAsset)
+                val pageSiblings = remember(pageAsset, state.versionStacksByGroupId) {
+                    store.getVersionStackSiblings(pageAsset)
                 }
                 DocumentVersionStudioStage(
                     asset = pageAsset,
@@ -451,6 +444,7 @@ fun AssetDetailScreen(
                     initialTargetId = if (isActivePage) requestedComparePair?.second else null,
                     onDismiss = onDismiss,
                     onSelectVersion = { picked ->
+                        assetOverrides[picked.id] = picked
                         activeVersionIdBySlot[slotAsset.id] = picked.id
                         requestedDocMode = "read"
                         requestedComparePair = null
@@ -713,7 +707,78 @@ fun AssetDetailScreen(
                                 modifier = Modifier.size(19.dp)
                             )
                         }
+                        if (currentAsset.mediaKind != "webBookmark") {
+                            Box {
+                                IconButton(
+                                    onClick = { showTopMoreMenu = true },
+                                    modifier = Modifier.size(38.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.MoreVert,
+                                        contentDescription = "更多操作",
+                                        tint = scheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showTopMoreMenu,
+                                    onDismissRequest = { showTopMoreMenu = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("用其他应用打开") },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        },
+                                        enabled = !isPreparingExternalOpen,
+                                        onClick = {
+                                            showTopMoreMenu = false
+                                            coroutineScope.launch {
+                                                openAssetInExternalApp(
+                                                    context = context,
+                                                    store = store,
+                                                    asset = currentAsset,
+                                                    onPreparingChanged = { isPreparingExternalOpen = it }
+                                                )
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                        }
                     }
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = isPreparingExternalOpen,
+            enter = fadeIn(M3Motion.fastEffects(reduceMotion)),
+            exit = fadeOut(M3Motion.fastEffects(reduceMotion)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 62.dp)
+        ) {
+            M3FloatingDockSurface(shape = CircleShape, shadowElevation = 6.dp) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = scheme.primary
+                    )
+                    Text(
+                        text = "正在准备原文件…",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = scheme.onSurface
+                    )
                 }
             }
         }
@@ -797,19 +862,21 @@ fun AssetDetailScreen(
                                     )
                                 }
                             }
-                            if (currentAsset.mediaKind in setOf("designFile", "model3D", "audio")) {
+                            if (currentAsset.mediaKind != "webBookmark") {
                                 item(key = "open_external") {
                                     FluentFilterChip(
-                                        label = "外部打开",
-                                        selected = false,
+                                        label = if (isPreparingExternalOpen) "正在准备原文件…" else "用其他应用打开",
+                                        selected = isPreparingExternalOpen,
                                         leadingIcon = Icons.AutoMirrored.Rounded.OpenInNew,
                                         onClick = {
-                                            coroutineScope.launch {
-                                                val file = store.resolveOriginalFile(currentAsset.id)
-                                                if (file != null) {
-                                                    openFileInExternalApp(context, file, resolveMimeTypeForAsset(currentAsset))
-                                                } else {
-                                                    store.showToast("原文件尚未缓存到本地", tone = AppToastTone.Warning)
+                                            if (!isPreparingExternalOpen) {
+                                                coroutineScope.launch {
+                                                    openAssetInExternalApp(
+                                                        context = context,
+                                                        store = store,
+                                                        asset = currentAsset,
+                                                        onPreparingChanged = { isPreparingExternalOpen = it }
+                                                    )
                                                 }
                                             }
                                         }
@@ -920,6 +987,29 @@ fun AssetDetailScreen(
             }
         }
 
+        // M3 Expressive Floating Download Activity Overlay (avoids bottom dock, chips & nav bars)
+        val downloadOverlayBottomClearance = when {
+            currentIsDocumentStudio -> 18.dp
+            !isChromeVisible -> 18.dp
+            showQuickChipStrip && showFilmstrip -> 184.dp
+            showQuickChipStrip || showFilmstrip -> 138.dp
+            else -> 90.dp
+        }
+        com.charkle.android.ui.shell.OriginalDownloadActivityOverlay(
+            batches = state.downloadBatches,
+            onCancelBatch = { store.cancelOriginalDownloadBatch(it) },
+            onDismissBatch = { store.dismissOriginalDownloadBatch(it) },
+            onRetryFailed = { store.retryFailedOriginalDownloadBatch(it) },
+            onSelectFailedInGallery = { failedIds ->
+                onDismiss()
+                store.selectFailedAssetsInGallery(failedIds)
+            },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(start = 16.dp, end = 16.dp, bottom = downloadOverlayBottomClearance)
+        )
+
         // Two-Stage (`PartiallyExpanded` / `Expanded`) `28dp` M3 ModalBottomSheet Inspector
         if (showInspectorSheet) {
             val inspectorSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
@@ -950,6 +1040,7 @@ fun AssetDetailScreen(
                         }
                     },
                     onSelectVersion = { picked ->
+                        assetOverrides[picked.id] = picked
                         activeVersionIdBySlot[currentSlotAsset.id] = picked.id
                         requestedDocMode = "read"
                         requestedComparePair = null
@@ -964,7 +1055,8 @@ fun AssetDetailScreen(
                             visualComparePair = baseId to targetId
                         }
                     },
-                    onShareAsset = { shareAsset(it) }
+                    onShareAsset = { shareAsset(it) },
+                    onAssetUpdated = { updated -> assetOverrides[updated.id] = updated }
                 )
             }
         }
@@ -1416,6 +1508,7 @@ fun AssetInspectorPanel(
     onSelectVersion: ((AssetDto) -> Unit)? = null,
     onCompareVersionPair: ((baseId: String, targetId: String) -> Unit)? = null,
     onShareAsset: ((AssetDto) -> Unit)? = null,
+    onAssetUpdated: ((AssetDto) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val c = LocalCharkleFluentColors.current
@@ -1428,6 +1521,7 @@ fun AssetInspectorPanel(
     var lastSyncedTitle by remember(asset.id) { mutableStateOf(asset.title) }
     var lastSyncedNotes by remember(asset.id) { mutableStateOf(asset.notes) }
     var lastSubmittedKey by remember(asset.id) { mutableStateOf<Pair<String, String>?>(null) }
+    var titleHadFocus by remember(asset.id) { mutableStateOf(false) }
     var newTagDraft by remember(asset.id) { mutableStateOf("") }
     var similarItems by remember(asset.id) { mutableStateOf<List<ScoredAssetDto>?>(null) }
 
@@ -1447,9 +1541,9 @@ fun AssetInspectorPanel(
     val notesChanged = notesDraft != asset.notes
     val isDirty = titleChanged || notesChanged
 
-    fun commitDraftIfNeeded() {
+    fun commitDraftIfNeeded(includeTitle: Boolean = true) {
         val cleanTitle = titleDraft.trim()
-        val hasTitleChange = cleanTitle.isNotEmpty() && cleanTitle != asset.title
+        val hasTitleChange = includeTitle && cleanTitle.isNotEmpty() && cleanTitle != asset.title
         val hasNotesChange = notesDraft != asset.notes
         if (!hasTitleChange && !hasNotesChange) return
         val submitPair = (if (hasTitleChange) cleanTitle else asset.title) to notesDraft
@@ -1458,18 +1552,20 @@ fun AssetInspectorPanel(
         store.updateAssetDetails(
             assetId = asset.id,
             title = if (hasTitleChange) cleanTitle else null,
-            notes = if (hasNotesChange) notesDraft else null
+            notes = if (hasNotesChange) notesDraft else null,
+            manualTitleCommit = hasTitleChange,
+            onAssetSaved = { updated -> onAssetUpdated?.invoke(updated) }
         )
     }
 
-    LaunchedEffect(asset.id, titleDraft, notesDraft) {
-        if (isDirty && !isTitleInvalid) {
+    LaunchedEffect(asset.id, notesDraft) {
+        if (notesChanged && !isTitleInvalid) {
             delay(900)
-            commitDraftIfNeeded()
+            commitDraftIfNeeded(includeTitle = false)
         }
     }
 
-    val latestCommit by rememberUpdatedState(::commitDraftIfNeeded)
+    val latestCommit by rememberUpdatedState { commitDraftIfNeeded(includeTitle = true) }
     DisposableEffect(asset.id) {
         onDispose { latestCommit() }
     }
@@ -1654,7 +1750,15 @@ fun AssetInspectorPanel(
                         supportingText = if (isTitleInvalid) "标题不能为空" else null,
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { commitDraftIfNeeded() })
+                        keyboardActions = KeyboardActions(onDone = { commitDraftIfNeeded(includeTitle = true) }),
+                        modifier = Modifier.onFocusChanged { focusState ->
+                            if (focusState.isFocused) {
+                                titleHadFocus = true
+                            } else if (titleHadFocus) {
+                                titleHadFocus = false
+                                commitDraftIfNeeded(includeTitle = true)
+                            }
+                        }
                     )
 
                     FluentTextField(
@@ -1678,7 +1782,7 @@ fun AssetInspectorPanel(
                                 color = if (isTitleInvalid) scheme.error else scheme.onSurfaceVariant
                             )
                             FluentButton(
-                                onClick = { commitDraftIfNeeded() },
+                                onClick = { commitDraftIfNeeded(includeTitle = true) },
                                 enabled = !isTitleInvalid,
                                 variant = FluentButtonVariant.Accent,
                                 size = FluentButtonSize.Xs
@@ -2067,33 +2171,6 @@ private fun M3SimilarAssetCard(
             modifier = Modifier.padding(horizontal = 4.dp)
         )
     }
-}
-
-private fun shareLocalFile(context: Context, file: File, mimeType: String, title: String): Boolean {
-    return runCatching {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = mimeType.ifBlank { "*/*" }
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, title)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(Intent.createChooser(shareIntent, "分享素材"))
-        true
-    }.getOrDefault(false)
-}
-
-private fun shareTextLink(context: Context, title: String, url: String): Boolean {
-    return runCatching {
-        val body = if (title.isNotBlank()) "$title\n$url" else url
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, title)
-            putExtra(Intent.EXTRA_TEXT, body)
-        }
-        context.startActivity(Intent.createChooser(shareIntent, "分享视频链接"))
-        true
-    }.getOrDefault(false)
 }
 
 internal fun openUrlInCustomTab(context: Context, url: String) {

@@ -1,14 +1,21 @@
 package com.charkle.android.store
 
 import android.content.Context
+import android.content.IntentSender
 import android.net.Uri
+import android.os.Build
+import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import com.charkle.android.core.AndroidLocalImportTransfer
 import com.charkle.android.core.AndroidVideoMediaHelper
 import com.charkle.android.core.AssetDto
+import com.charkle.android.core.BatchOriginalShareOutcome
 import com.charkle.android.core.CacheStatsDto
 import com.charkle.android.core.CachedMediaPathsDto
 import com.charkle.android.core.CharkleRepository
+import com.charkle.android.core.ContentResolverImportSourceProvider
 import com.charkle.android.core.DocumentComparisonReportDto
 import com.charkle.android.core.DocumentMergeDecisionDto
 import com.charkle.android.core.DriveSyncConfigDto
@@ -17,10 +24,24 @@ import com.charkle.android.core.FigmaBridgeExportReportDto
 import com.charkle.android.core.FilterCriteriaDto
 import com.charkle.android.core.FolderDto
 import com.charkle.android.core.FolderSuggestionDto
+import com.charkle.android.core.ImportSourceCandidate
+import com.charkle.android.core.LocalImportMode
 import com.charkle.android.core.MoodboardDocumentDto
 import com.charkle.android.core.MoodboardSummaryDto
+import com.charkle.android.core.MoveVerificationPlan
+import com.charkle.android.core.OriginalCacheLeaseBackend
+import com.charkle.android.core.OriginalDownloadBatch
+import com.charkle.android.core.OriginalDownloadCanceller
+import com.charkle.android.core.OriginalDownloadCenter
+import com.charkle.android.core.OriginalDownloadExecutor
+import com.charkle.android.core.OriginalDownloadFile
+import com.charkle.android.core.OriginalDownloadSource
+import com.charkle.android.core.OriginalShareContract
+import com.charkle.android.core.PendingTitleFileRename
 import com.charkle.android.core.QuickJumpMatchDto
 import com.charkle.android.core.ReleaseLocalVideoReportDto
+import com.charkle.android.core.RenameFileWithTitlePreference
+import com.charkle.android.core.SYNC_CONFLICT_NOTICE_TEXT
 import com.charkle.android.core.ScoredAssetDto
 import com.charkle.android.core.SemanticSearchReportDto
 import com.charkle.android.core.SmartFolderDto
@@ -30,6 +51,7 @@ import com.charkle.android.core.SyncBackendProfileDto
 import com.charkle.android.core.SyncStatusDto
 import com.charkle.android.core.SynthesizeDocumentResultDto
 import com.charkle.android.core.TagCountDto
+import com.charkle.android.core.TimedOriginalLeaseManager
 import com.charkle.android.core.VersionStackCandidateDto
 import com.charkle.android.core.VersionStackMutationDto
 import com.charkle.android.core.VideoClipAnnotationInputDto
@@ -39,12 +61,15 @@ import com.charkle.android.core.VideoPlatformAccountStatusDto
 import com.charkle.android.core.VideoQualityOptionDto
 import com.charkle.android.core.VideoStreamPlaybackPlanDto
 import com.charkle.android.core.buildVersionStacksByGroupId
+import com.charkle.android.core.executeUnifiedOriginalShare
 import com.charkle.android.core.extensionFromMimeFallback
 import com.charkle.android.core.foldVersionStackedAssets
 import com.charkle.android.core.foregroundSyncCooldownMs
 import com.charkle.android.core.formatVideoTimestamp
-import com.charkle.android.core.getVersionStackSiblingsFromPool
 import com.charkle.android.core.isGoogleDriveBackendMode
+import com.charkle.android.core.isVerifiedOriginalFile
+import com.charkle.android.core.launchOriginalSharePayload
+import com.charkle.android.core.normalizeAssetKey
 import com.charkle.android.core.resolvedBackends
 import com.charkle.android.core.synchronizePrimaryFields
 import com.charkle.android.designsystem.CharkleAppearanceMode
@@ -66,6 +91,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -123,6 +150,19 @@ data class PendingVersionCandidatePrompt(
     val candidate: VersionStackCandidateDto
 )
 
+data class PendingLocalImportPrompt(
+    val requestId: String,
+    val itemCount: Int
+)
+
+data class PendingRecoverableTrashRequest(
+    val requestId: String,
+    val intentSender: IntentSender,
+    val candidateCount: Int,
+    val unverifiedCount: Int,
+    val preFailedCount: Int
+)
+
 data class IngestProgressState(
     val active: Boolean = false,
     val progress: Float = 0f,
@@ -136,8 +176,8 @@ data class CharkleUiState(
     val isLoading: Boolean = true,
     val activeTab: PrimaryTab = PrimaryTab.Library,
     val scope: LibraryScope = LibraryScope.AllItems,
-    val assets: List<AssetDto> = emptyList(),
-    val allAssets: List<AssetDto> = emptyList(),
+    val loadedAssets: List<AssetDto> = emptyList(),
+    val loadedAssetsScope: LibraryScope = LibraryScope.AllItems,
     val versionStacksByGroupId: Map<String, List<AssetDto>> = emptyMap(),
     val pendingVersionCandidate: PendingVersionCandidatePrompt? = null,
     val inboxAssets: List<AssetDto> = emptyList(),
@@ -170,6 +210,11 @@ data class CharkleUiState(
     val defaultColorProofing: Boolean = false,
     val autoRotateVideoFullscreen: Boolean = true,
     val preferredVideoQualityMode: String = "auto",
+    val localImportMode: LocalImportMode = LocalImportMode.Ask,
+    val renameFileWithTitle: RenameFileWithTitlePreference = RenameFileWithTitlePreference.Ask,
+    val pendingTitleFileRename: PendingTitleFileRename? = null,
+    val pendingLocalImportPrompt: PendingLocalImportPrompt? = null,
+    val pendingRecoverableTrashRequest: PendingRecoverableTrashRequest? = null,
     val syncConfig: DriveSyncConfigDto = DriveSyncConfigDto(),
     val syncStatus: SyncStatusDto = SyncStatusDto(),
     val hasGoogleOAuthClient: Boolean = false,
@@ -183,10 +228,14 @@ data class CharkleUiState(
     val isSyncing: Boolean = false,
     val isIngesting: Boolean = false,
     val ingestProgress: IngestProgressState = IngestProgressState(),
+    val downloadBatches: List<OriginalDownloadBatch> = emptyList(),
     val mediaCacheRevision: Long = 0L,
     val toast: AppToast? = null,
     val engineVersion: String = "0.1.0"
 ) {
+    val assets: List<AssetDto>
+        get() = if (loadedAssetsScope == scope) loadedAssets else emptyList()
+
     val currentScopeTitle: String
         get() = when (val s = scope) {
             LibraryScope.AllItems -> "全部素材"
@@ -268,6 +317,10 @@ internal class MediaPathCache(
 
     fun invalidate(assetIds: Collection<String>) {
         assetIds.forEach { entries.remove(normalizeUuidKey(it)) }
+    }
+
+    fun invalidateMissingThumbnails() {
+        entries.entries.removeIf { it.value.gridThumbPath == null && it.value.previewThumbPath == null }
     }
 
     fun size(): Int = entries.size
@@ -507,6 +560,32 @@ internal fun applyPrimaryGoogleDriveSettings(
     return current.copy(backends = updatedBackends).synchronizePrimaryFields()
 }
 
+internal sealed interface ManualTitleRenameDecision {
+    data object Skip : ManualTitleRenameDecision
+    data class RenameImmediately(val rename: PendingTitleFileRename) : ManualTitleRenameDecision
+    data class PromptUser(val rename: PendingTitleFileRename) : ManualTitleRenameDecision
+}
+
+internal fun evaluateManualTitleRename(
+    asset: AssetDto,
+    suggestedFileName: String,
+    preference: RenameFileWithTitlePreference,
+): ManualTitleRenameDecision {
+    if (asset.mediaKind == "webBookmark") return ManualTitleRenameDecision.Skip
+    if (suggestedFileName.isBlank() || suggestedFileName == asset.fileName) {
+        return ManualTitleRenameDecision.Skip
+    }
+    val pending = PendingTitleFileRename(
+        assetId = asset.id,
+        title = asset.title,
+        fileName = suggestedFileName,
+    )
+    return when (preference) {
+        RenameFileWithTitlePreference.Always -> ManualTitleRenameDecision.RenameImmediately(pending)
+        RenameFileWithTitlePreference.Ask -> ManualTitleRenameDecision.PromptUser(pending)
+    }
+}
+
 class CharkleAppStore(
     private val context: Context,
     val repository: CharkleRepository,
@@ -534,6 +613,10 @@ class CharkleAppStore(
             defaultColorProofing = prefs.getBoolean("default_color_proofing", false),
             autoRotateVideoFullscreen = prefs.getBoolean("auto_rotate_video_fullscreen", true),
             preferredVideoQualityMode = prefs.getString("preferred_video_quality_mode", "auto") ?: "auto",
+            localImportMode = LocalImportMode.fromWire(prefs.getString("local_import_mode", null)),
+            renameFileWithTitle = RenameFileWithTitlePreference.fromWire(
+                prefs.getString("rename_file_with_title", null)
+            ),
             engineVersion = repository.engineVersion()
         )
     )
@@ -541,11 +624,14 @@ class CharkleAppStore(
 
     private val bootstrapped = AtomicBoolean(false)
     private val syncInFlight = AtomicBoolean(false)
+    private val syncConfigMutex = Mutex()
     private val lastSyncCompletedAtMs = AtomicLong(0L)
+    private val lastConflictNoticeAtMs = AtomicLong(0L)
     private val activeIngestCount = AtomicInteger(0)
     private val libraryGeneration = AtomicLong(0L)
     private val assetsGeneration = AtomicLong(0L)
     private val inboxGeneration = AtomicLong(0L)
+    private val boardsGeneration = AtomicLong(0L)
 
     private var toastJob: Job? = null
     private var searchDebounceJob: Job? = null
@@ -553,11 +639,32 @@ class CharkleAppStore(
     private var inboxLoadJob: Job? = null
     private var libraryLoadJob: Job? = null
     private var eventReloadCoalesceJob: Job? = null
+    private var eventReloadNeedsStructure = false
+    private var boardLoadJob: Job? = null
     private var widgetRefreshJob: Job? = null
     private var highlightJob: Job? = null
     private var mediaPrefetchJob: Job? = null
     private var googleLoopbackJob: Job? = null
     private val pendingPrefetchIds = ConcurrentHashMap.newKeySet<String>()
+    private val pendingImportSessions = ConcurrentHashMap<String, PendingLocalImportSession>()
+    private val pendingTrashSessions = ConcurrentHashMap<String, PendingTrashSession>()
+
+    private data class PendingLocalImportSession(
+        val requestId: String,
+        val uris: List<Uri>,
+        val treeUris: List<Uri>,
+        val targetFolderId: String?,
+        val onReleasePermissions: (() -> Unit)?,
+        val onStartImport: (() -> Unit)?,
+        val onError: (String) -> Unit,
+        val onDone: () -> Unit,
+    )
+
+    private data class PendingTrashSession(
+        val requestId: String,
+        val plan: MoveVerificationPlan,
+        val onReleasePermissions: (() -> Unit)?,
+    )
 
     @Volatile
     private var pendingGooglePkce: PendingPkceSession? = null
@@ -570,10 +677,51 @@ class CharkleAppStore(
 
     private var googleOAuthResumeCheckJob: Job? = null
 
+    private val originalLeaseBackend = object : OriginalCacheLeaseBackend {
+        override suspend fun beginLease(assetIds: List<String>): String? =
+            repository.beginOriginalCacheLease(assetIds)
+
+        override suspend fun endLease(token: String) {
+            repository.endOriginalCacheLease(token)
+        }
+    }
+
+    private val originalLeaseManager = TimedOriginalLeaseManager(
+        scope = scope,
+        backend = originalLeaseBackend,
+    )
+
+    val originalDownloadCenter: OriginalDownloadCenter = OriginalDownloadCenter(
+        scope = scope,
+        executor = OriginalDownloadExecutor { assetId, consumerId, onProgress ->
+            val path = repository.downloadOriginalWithProgress(
+                assetId = assetId,
+                consumerId = consumerId,
+                onProgress = onProgress,
+            )
+            val file = File(path)
+            check(isVerifiedOriginalFile(file)) { "原文件不可用" }
+            mediaPathCache.updateOriginalPath(assetId, file.absolutePath)
+            bumpMediaCacheRevision()
+            file
+        },
+        canceller = OriginalDownloadCanceller { consumerId ->
+            repository.cancelOriginalDownloadConsumer(consumerId)
+        },
+        leaseBackend = originalLeaseBackend,
+        parallelism = 4,
+        onSummary = { summary -> showToast(summary, tone = AppToastTone.Success) },
+    )
+
     init {
         scope.launch {
             repository.events.collect { rawEvent ->
                 handleEngineEvent(rawEvent)
+            }
+        }
+        scope.launch {
+            originalDownloadCenter.batches.collect { batches ->
+                _state.update { it.copy(downloadBatches = batches) }
             }
         }
     }
@@ -593,23 +741,45 @@ class CharkleAppStore(
             "syncProgressiveThumbnails" -> {
                 val ids = envelope.payload?.let(repository::decodeUuidList).orEmpty()
                 if (ids.isNotEmpty()) {
-                    scope.launch {
-                        warmMediaPaths(ids)
-                        bumpMediaCacheRevision()
-                    }
+                    mediaPathCache.invalidate(ids)
+                    bumpMediaCacheRevision()
                 }
             }
+            "syncConflictsResolved" -> {
+                notifySyncConflictsResolved()
+            }
+            "assetEnriched" -> scheduleCoalescedLibraryReload(refreshStructure = false)
+            "boardUpdated" -> scheduleBoardsReload()
             else -> {
                 scheduleCoalescedLibraryReload()
             }
         }
     }
 
-    private fun scheduleCoalescedLibraryReload() {
-        eventReloadCoalesceJob?.cancel()
+    private fun scheduleCoalescedLibraryReload(refreshStructure: Boolean = true) {
+        eventReloadNeedsStructure = eventReloadNeedsStructure || refreshStructure
+        if (eventReloadCoalesceJob?.isActive == true) return
         eventReloadCoalesceJob = scope.launch {
             delay(80)
-            reloadLibrary(quiet = true)
+            val needsStructure = eventReloadNeedsStructure
+            eventReloadNeedsStructure = false
+            val refreshStructure = needsStructure || libraryLoadJob?.isActive == true
+            reloadLibrary(quiet = true, refreshStructure = refreshStructure)
+        }
+    }
+
+    private fun scheduleBoardsReload() {
+        val generation = boardsGeneration.incrementAndGet()
+        boardLoadJob?.cancel()
+        boardLoadJob = scope.launch {
+            delay(80)
+            val boards = readLibraryQuery { repository.fetchBoards() }
+            if (generation != boardsGeneration.get()) return@launch
+            if (boards != null) {
+                _state.update { it.copy(boards = boards) }
+            } else {
+                showLibraryReadError { scheduleBoardsReload() }
+            }
         }
     }
 
@@ -636,9 +806,21 @@ class CharkleAppStore(
                 showToast("初始化本地素材库失败：${initResult.exceptionOrNull()?.message ?: "未知错误"}")
                 return@launch
             }
+            val drainedConflicts = runCatching { repository.drainPendingContentConflicts() }
+                .getOrDefault(emptyList())
+            if (drainedConflicts.isNotEmpty()) {
+                notifySyncConflictsResolved()
+            }
             reloadLibrary(quiet = false)
             loadSyncAndStorage()
-            ensureBackgroundSyncSchedule(_state.value.syncConfig, replaceExisting = false)
+            scope.launch(Dispatchers.IO) {
+                val moved = runCatching { repository.migrateOriginalsToReadableLayout() }.getOrDefault(0L)
+                if (moved > 0L) {
+                    mediaPathCache.clearOriginalPaths()
+                    bumpMediaCacheRevision()
+                }
+            }
+            reconcileBackgroundSyncSchedule()
             syncQuietlyIfReady(respectAutoSyncEnabled = true)
         }
     }
@@ -965,23 +1147,296 @@ class CharkleAppStore(
         }
     }
 
-    suspend fun resolveOriginalFile(assetId: String): File? = withContext(Dispatchers.IO) {
-        val cached = repository.cachedOriginalPathAsync(assetId)?.let(::File)?.takeIf { it.isFile }
-        if (cached != null) {
-            mediaPathCache.updateOriginalPath(assetId, cached.absolutePath)
-            return@withContext cached
+    fun setLocalImportMode(mode: LocalImportMode) {
+        prefs.edit().putString("local_import_mode", mode.wireValue).apply()
+        _state.update { it.copy(localImportMode = mode) }
+    }
+
+    fun setRenameFileWithTitle(preference: RenameFileWithTitlePreference) {
+        prefs.edit().putString("rename_file_with_title", preference.wireValue).apply()
+        _state.update { it.copy(renameFileWithTitle = preference) }
+    }
+
+    private fun notifySyncConflictsResolved() {
+        mediaPathCache.clearOriginalPaths()
+        bumpMediaCacheRevision()
+        scheduleCoalescedLibraryReload(refreshStructure = true)
+        val now = System.currentTimeMillis()
+        val prev = lastConflictNoticeAtMs.get()
+        if (now - prev >= 2_500L && lastConflictNoticeAtMs.compareAndSet(prev, now)) {
+            showToast(SYNC_CONFLICT_NOTICE_TEXT, tone = AppToastTone.Warning)
         }
-        val downloaded = runCatching {
-            val path = repository.originalPathOrDownload(assetId)
-            File(path).takeIf { it.isFile }
-        }.getOrNull()
-        if (downloaded != null) {
-            mediaPathCache.updateOriginalPath(assetId, downloaded.absolutePath)
-            bumpMediaCacheRevision()
-            return@withContext downloaded
+    }
+
+    /**
+     * Strictly resolves ONLY a verified cached or cloud-downloaded real original file.
+     * NEVER falls back to `Grid520` / `Preview1400` thumbnails.
+     *
+     * When [source] is non-null (e.g. `OpenExternal` or `Share`), missing cloud originals are
+     * fetched through [originalDownloadCenter] so the M3 Download Activity Card displays live
+     * progress, speed/ETA, cancellation and retry actions, and a 5-minute `OriginalCacheLease` is
+     * retained so external apps can stream from `FileProvider` without LRU eviction.
+     */
+    suspend fun resolveStrictOriginalFile(
+        assetId: String,
+        source: OriginalDownloadSource? = null,
+        assetHint: AssetDto? = null,
+    ): Result<File> = withContext(Dispatchers.IO) {
+        val canonicalId = normalizeAssetKey(assetId)
+        val leaseToken = originalLeaseManager.acquire(listOf(canonicalId))
+        var leaseRetained = false
+        try {
+            val cached = repository.cachedOriginalPathAsync(canonicalId)
+                ?.let(::File)
+                ?.takeIf { isVerifiedOriginalFile(it) }
+            if (cached != null) {
+                mediaPathCache.updateOriginalPath(canonicalId, cached.absolutePath)
+                runCatching { repository.touchCachedOriginals(listOf(canonicalId)) }
+                if (source != null) {
+                    originalLeaseManager.retainFor(
+                        token = leaseToken,
+                        durationMs = OriginalShareContract.SHARE_LEASE_TTL_MS,
+                        slotKey = "single_${source.name}",
+                    )
+                    leaseRetained = true
+                }
+                return@withContext Result.success(cached)
+            }
+
+            if (source != null) {
+                val asset = assetHint ?: lookupAssetsById(listOf(canonicalId))[canonicalId]
+                val downloadFile = asset?.let { OriginalDownloadFile.fromAsset(it) }
+                    ?: OriginalDownloadFile(id = canonicalId, name = canonicalId, sizeBytes = 0L)
+                val batchResult = originalDownloadCenter.downloadBatch(
+                    files = listOf(downloadFile),
+                    source = source,
+                    showsSuccessSummary = false,
+                )
+                if (batchResult.cancelled) {
+                    return@withContext Result.failure(CancellationException("已取消"))
+                }
+                val file = batchResult.resolved[canonicalId]?.takeIf { isVerifiedOriginalFile(it) }
+                if (file != null) {
+                    mediaPathCache.updateOriginalPath(canonicalId, file.absolutePath)
+                    bumpMediaCacheRevision()
+                    originalLeaseManager.retainFor(
+                        token = leaseToken,
+                        durationMs = OriginalShareContract.SHARE_LEASE_TTL_MS,
+                        slotKey = "single_${source.name}",
+                    )
+                    leaseRetained = true
+                    return@withContext Result.success(file)
+                }
+                val reason = batchResult.failed[canonicalId] ?: "原文件不可用"
+                return@withContext Result.failure(IllegalStateException(reason))
+            }
+
+            runCatching {
+                val path = repository.originalPathOrDownload(canonicalId)
+                val file = File(path)
+                check(isVerifiedOriginalFile(file)) { "原文件不可用" }
+                mediaPathCache.updateOriginalPath(canonicalId, file.absolutePath)
+                bumpMediaCacheRevision()
+                file
+            }
+        } finally {
+            if (!leaseRetained) {
+                originalLeaseManager.releaseNow(leaseToken)
+            }
         }
+    }
+
+    /**
+     * Resolves strictly the actual cached or cloud-downloaded original file for external open
+     * (wired through [originalDownloadCenter] with a 5-minute eviction lease, never thumbnails).
+     */
+    suspend fun resolveActualOriginalForExternalOpen(
+        assetId: String,
+        assetHint: AssetDto? = null,
+    ): Result<File> = resolveStrictOriginalFile(
+        assetId = assetId,
+        source = OriginalDownloadSource.OpenExternal,
+        assetHint = assetHint,
+    )
+
+    /**
+     * Resolves the highest-fidelity image strictly for in-app visual display (falling back to cached
+     * preview/grid thumbnails when offline). MUST NEVER be used for sharing or external app open.
+     */
+    suspend fun resolveDisplayPreviewFile(assetId: String): File? = withContext(Dispatchers.IO) {
+        val strict = resolveStrictOriginalFile(assetId, source = null).getOrNull()
+        if (strict != null) return@withContext strict
         warmMediaPaths(listOf(assetId))
         mediaPathCache.originalOrThumbPath(assetId)?.let(::File)
+    }
+
+    /**
+     * Unified single-item & uncapped multi-select batch original share pipeline.
+     */
+    fun shareAssets(
+        hostContext: Context,
+        assetIds: List<String>,
+        exactVersion: Boolean = false,
+        exitMultiSelectOnSuccess: Boolean = false,
+    ) {
+        if (assetIds.isEmpty()) return
+        scope.launch {
+            val outcome = executeUnifiedOriginalShare(
+                selectedAssetIds = assetIds,
+                exactVersion = exactVersion,
+                deduplicateIds = { ids, exact ->
+                    repository.deduplicateExportAssetIds(ids, exactVersion = exact)
+                },
+                fetchAssetsById = { ids -> lookupAssetsById(ids) },
+                acquireLease = { ids -> originalLeaseManager.acquire(ids) },
+                retainLease = { token, durationMs ->
+                    originalLeaseManager.retainFor(
+                        token = token,
+                        durationMs = durationMs,
+                        slotKey = "share",
+                    )
+                },
+                releaseLease = { token -> originalLeaseManager.releaseNow(token) },
+                lookupCachedOriginals = { ids -> repository.cachedOriginalPaths(ids) },
+                touchCachedOriginals = { ids -> repository.touchCachedOriginals(ids) },
+                downloadMissingOriginals = { missingFiles ->
+                    originalDownloadCenter.downloadBatch(
+                        files = missingFiles,
+                        source = OriginalDownloadSource.Share,
+                        showsSuccessSummary = false,
+                    )
+                },
+                onOriginalsMaterialized = { filesById ->
+                    filesById.forEach { (id, file) ->
+                        mediaPathCache.updateOriginalPath(id, file.absolutePath)
+                    }
+                    bumpMediaCacheRevision()
+                },
+                dispatchShare = { payload ->
+                    launchOriginalSharePayload(hostContext, payload)
+                },
+            )
+
+            when (outcome) {
+                BatchOriginalShareOutcome.EmptySelection,
+                BatchOriginalShareOutcome.Cancelled -> Unit
+                is BatchOriginalShareOutcome.Shared -> {
+                    if (exitMultiSelectOnSuccess && outcome.failedCount == 0) {
+                        toggleMultiSelect(false)
+                    }
+                    outcome.warningMessage?.let { msg ->
+                        showToast(msg, tone = AppToastTone.Warning)
+                    }
+                }
+                is BatchOriginalShareOutcome.AllFailed -> {
+                    showToast(outcome.warningMessage, tone = AppToastTone.Warning)
+                }
+                is BatchOriginalShareOutcome.DispatchFailed -> {
+                    showToast(outcome.warningMessage, tone = AppToastTone.Error)
+                }
+            }
+        }
+    }
+
+    fun shareAsset(
+        hostContext: Context,
+        asset: AssetDto,
+        exactVersion: Boolean = true,
+    ) {
+        shareAssets(
+            hostContext = hostContext,
+            assetIds = listOf(asset.id),
+            exactVersion = exactVersion,
+            exitMultiSelectOnSuccess = false,
+        )
+    }
+
+    fun cancelOriginalDownloadBatch(batchId: String) {
+        originalDownloadCenter.cancelBatch(batchId)
+    }
+
+    fun dismissOriginalDownloadBatch(batchId: String) {
+        originalDownloadCenter.dismissBatch(batchId)
+    }
+
+    fun retryFailedOriginalDownloadBatch(batchId: String) {
+        originalDownloadCenter.retryFailed(batchId)
+    }
+
+    fun selectFailedAssetsInGallery(assetIds: List<String>) {
+        val canonical = assetIds.map(::normalizeAssetKey).filter { it.isNotEmpty() }.distinct()
+        if (canonical.isEmpty()) return
+
+        val snapshot = _state.value
+        val visibleById = snapshot.assets.associateBy { normalizeAssetKey(it.id) }
+        val allVisibleInCurrentScope = snapshot.activeTab == PrimaryTab.Library &&
+            canonical.all { visibleById.containsKey(it) }
+
+        if (allVisibleInCurrentScope) {
+            val matchedOriginalIds = canonical.mapNotNull { visibleById[it]?.id }.toSet()
+            _state.update {
+                it.copy(
+                    activeMoodboardId = null,
+                    showPinterestExplore = false,
+                    isMultiSelectMode = true,
+                    selectedAssetIds = matchedOriginalIds,
+                    inspectedAssetId = matchedOriginalIds.firstOrNull() ?: it.inspectedAssetId,
+                    highlightedAssetId = matchedOriginalIds.firstOrNull(),
+                )
+            }
+            return
+        }
+
+        searchDebounceJob?.cancel()
+        highlightJob?.cancel()
+        val needsReload = snapshot.scope != LibraryScope.AllItems || snapshot.criteria != FilterCriteriaDto()
+        _state.update {
+            it.copy(
+                activeTab = PrimaryTab.Library,
+                scope = LibraryScope.AllItems,
+                criteria = FilterCriteriaDto(),
+                activeMoodboardId = null,
+                showPinterestExplore = false,
+                isMultiSelectMode = true,
+                selectedAssetIds = canonical.toSet(),
+                inspectedAssetId = canonical.firstOrNull(),
+                highlightedAssetId = canonical.firstOrNull(),
+            )
+        }
+        if (needsReload) {
+            highlightJob = scope.launch {
+                reloadAssetsNow()
+                val loadedById = _state.value.assets.associateBy { normalizeAssetKey(it.id) }
+                val matchedIds = canonical.mapNotNull { loadedById[it]?.id }.ifEmpty { canonical }
+                _state.update {
+                    it.copy(
+                        isMultiSelectMode = true,
+                        selectedAssetIds = matchedIds.toSet(),
+                        inspectedAssetId = matchedIds.firstOrNull(),
+                        highlightedAssetId = matchedIds.firstOrNull(),
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun lookupAssetsById(assetIds: List<String>): Map<String, AssetDto> {
+        val snapshot = _state.value
+        val index = LinkedHashMap<String, AssetDto>()
+        snapshot.assets.forEach { index[normalizeAssetKey(it.id)] = it }
+        snapshot.inboxAssets.forEach { index.putIfAbsent(normalizeAssetKey(it.id), it) }
+        snapshot.versionStacksByGroupId.values.forEach { siblings ->
+            siblings.forEach { index.putIfAbsent(normalizeAssetKey(it.id), it) }
+        }
+        val result = LinkedHashMap<String, AssetDto>(assetIds.size)
+        for (raw in assetIds) {
+            val key = normalizeAssetKey(raw)
+            val found = index[key] ?: runCatching { repository.fetchAsset(key) }.getOrNull()
+            if (found != null) {
+                result[key] = found
+            }
+        }
+        return result
     }
 
     suspend fun runQuickJump(query: String): List<QuickJumpMatchDto> {
@@ -1006,7 +1461,9 @@ class CharkleAppStore(
         title: String? = null,
         notes: String? = null,
         addTags: List<String> = emptyList(),
-        removeTags: List<String> = emptyList()
+        removeTags: List<String> = emptyList(),
+        manualTitleCommit: Boolean = false,
+        onAssetSaved: ((AssetDto) -> Unit)? = null
     ) {
         scope.launch {
             runCatching {
@@ -1017,12 +1474,85 @@ class CharkleAppStore(
                     addTags = addTags,
                     removeTags = removeTags
                 )
-            }.onSuccess {
+                if (manualTitleCommit && !title.isNullOrBlank()) {
+                    repository.fetchAsset(assetId)
+                } else {
+                    null
+                }
+            }.onSuccess { savedAsset ->
                 reloadLibrary(quiet = true)
                 showToast("已保存素材信息")
+                if (savedAsset != null) {
+                    onAssetSaved?.invoke(savedAsset)
+                    handleManualTitleSaved(savedAsset, onRenamed = onAssetSaved)
+                }
             }.onFailure {
                 showToast("保存失败：${it.message}")
             }
+        }
+    }
+
+    private fun handleManualTitleSaved(
+        savedAsset: AssetDto,
+        onRenamed: ((AssetDto) -> Unit)? = null,
+    ) {
+        if (savedAsset.mediaKind == "webBookmark") return
+        scope.launch {
+            val suggested = runCatching {
+                repository.suggestedFileNameForTitle(savedAsset.fileName, savedAsset.title)
+            }.getOrNull() ?: return@launch
+            when (val decision = evaluateManualTitleRename(savedAsset, suggested, _state.value.renameFileWithTitle)) {
+                ManualTitleRenameDecision.Skip -> Unit
+                is ManualTitleRenameDecision.RenameImmediately -> {
+                    performTitleFileRename(decision.rename, onRenamed = onRenamed)
+                }
+                is ManualTitleRenameDecision.PromptUser -> {
+                    _state.update { it.copy(pendingTitleFileRename = decision.rename) }
+                }
+            }
+        }
+    }
+
+    fun confirmTitleFileRename(
+        rename: PendingTitleFileRename,
+        rememberAlways: Boolean = false,
+        onRenamed: ((AssetDto) -> Unit)? = null,
+    ) {
+        _state.update { current ->
+            if (current.pendingTitleFileRename == rename) {
+                current.copy(pendingTitleFileRename = null)
+            } else {
+                current
+            }
+        }
+        if (rememberAlways) {
+            setRenameFileWithTitle(RenameFileWithTitlePreference.Always)
+        }
+        scope.launch {
+            performTitleFileRename(rename, onRenamed = onRenamed)
+        }
+    }
+
+    fun dismissTitleFileRename() {
+        _state.update { it.copy(pendingTitleFileRename = null) }
+    }
+
+    private suspend fun performTitleFileRename(
+        rename: PendingTitleFileRename,
+        onRenamed: ((AssetDto) -> Unit)? = null,
+    ) {
+        val current = runCatching { repository.fetchAsset(rename.assetId) }.getOrNull() ?: return
+        if (current.title != rename.title || current.mediaKind == "webBookmark") return
+        runCatching {
+            repository.renameOriginalFile(rename.assetId, rename.title)
+        }.onSuccess { updated ->
+            mediaPathCache.invalidate(listOf(updated.id))
+            bumpMediaCacheRevision()
+            reloadLibrary(quiet = true)
+            onRenamed?.invoke(updated)
+            showToast("已将文件重命名为「${updated.fileName}」", tone = AppToastTone.Success)
+        }.onFailure { err ->
+            showToast("无法重命名文件：${err.message ?: "未知错误"}", tone = AppToastTone.Error)
         }
     }
 
@@ -1068,36 +1598,25 @@ class CharkleAppStore(
         }
     }
 
-    fun upsertSyncBackend(profile: SyncBackendProfileDto, webdavPassword: String? = null) {
-        scope.launch {
-            val updated = mergeSyncBackendUpsert(_state.value.syncConfig, profile)
-            runCatching {
-                repository.saveSyncConfig(updated)
+    fun upsertSyncBackend(
+        profile: SyncBackendProfileDto,
+        webdavPassword: String? = null,
+        onComplete: (String?) -> Unit = {}
+    ) {
+        updateSyncConfig(
+            successMessage = "已保存同步后端「${profile.name}」",
+            onComplete = onComplete,
+            afterSave = {
                 if (!webdavPassword.isNullOrBlank() && profile.mode == "webDAV") {
                     repository.saveBackendWebDavPassword(profile.id, webdavPassword)
                 }
-            }.onSuccess {
-                loadSyncAndStorage()
-                ensureBackgroundSyncSchedule(_state.value.syncConfig, replaceExisting = false)
-                showToast("已保存同步后端「${profile.name}」", tone = AppToastTone.Success)
-            }.onFailure {
-                showToast("保存后端失败：${it.message}", tone = AppToastTone.Error)
             }
-        }
+        ) { mergeSyncBackendUpsert(it, profile) }
     }
 
     fun removeSyncBackend(backendId: String) {
-        scope.launch {
-            val updated = removeSyncBackendFromConfig(_state.value.syncConfig, backendId)
-            runCatching { repository.saveSyncConfig(updated) }
-                .onSuccess {
-                    loadSyncAndStorage()
-                    ensureBackgroundSyncSchedule(_state.value.syncConfig, replaceExisting = false)
-                    showToast("已移除同步后端")
-                }
-                .onFailure {
-                    showToast("移除同步后端失败：${it.message}", tone = AppToastTone.Error)
-                }
+        updateSyncConfig(successMessage = "已移除同步后端") {
+            removeSyncBackendFromConfig(it, backendId)
         }
     }
 
@@ -1230,7 +1749,7 @@ class CharkleAppStore(
                     }
                 }
                 loadSyncAndStorage()
-                ensureBackgroundSyncSchedule(_state.value.syncConfig, replaceExisting = false)
+                reconcileBackgroundSyncSchedule()
                 val signedInEmail = updatedStatus.signedInGoogleAccount()?.email
                     ?.takeIf { it.isNotBlank() }
                 showToast(
@@ -1429,7 +1948,7 @@ class CharkleAppStore(
                         )
                     }.onSuccess {
                         loadSyncAndStorage()
-                        ensureBackgroundSyncSchedule(_state.value.syncConfig, replaceExisting = false)
+                        reconcileBackgroundSyncSchedule()
                         showToast("Google Drive 登录成功", tone = AppToastTone.Success)
                         syncNow()
                     }.onFailure {
@@ -1484,42 +2003,69 @@ class CharkleAppStore(
         rootFolderName: String? = null,
         sharedFolderUrlOrId: String? = null
     ) {
-        scope.launch {
-            val updated = applyPrimaryGoogleDriveSettings(
-                current = _state.value.syncConfig,
+        updateSyncConfig(successMessage = "已更新 Google Drive 路径设置") { current ->
+            applyPrimaryGoogleDriveSettings(
+                current = current,
                 rootFolderName = rootFolderName,
                 sharedFolderUrlOrId = sharedFolderUrlOrId
             )
-            runCatching { repository.saveSyncConfig(updated) }
-                .onSuccess {
-                    loadSyncAndStorage()
-                    showToast("已更新 Google Drive 路径设置", tone = AppToastTone.Success)
-                }
-                .onFailure {
-                    showToast("保存失败：${it.message}", tone = AppToastTone.Error)
-                }
         }
     }
 
     fun updateBackgroundSyncIntervalMinutes(minutes: Long) {
-        scope.launch {
-            val updated = _state.value.syncConfig.copy(autoSyncIntervalSeconds = (minutes * 60L).toInt())
-            runCatching { repository.saveSyncConfig(updated) }
-            ensureBackgroundSyncSchedule(updated, replaceExisting = true)
-            loadSyncAndStorage()
-            showToast(if (minutes <= 0L) "已切为手动同步" else "已设为每 $minutes 分钟后台增量同步")
+        updateSyncConfig(
+            successMessage = if (minutes <= 0L) "已切为手动同步" else "已设为每 $minutes 分钟后台增量同步",
+            replaceSchedule = true
+        ) {
+            it.copy(autoSyncIntervalSeconds = (minutes * 60L).toInt())
         }
     }
 
     fun updateSyncFlags(syncThumbnails: Boolean? = null, syncEmbeddings: Boolean? = null) {
-        scope.launch {
-            val cur = _state.value.syncConfig
-            val next = cur.copy(
-                syncThumbnails = syncThumbnails ?: cur.syncThumbnails,
-                syncEmbeddings = syncEmbeddings ?: cur.syncEmbeddings
+        updateSyncConfig { current ->
+            current.copy(
+                syncThumbnails = syncThumbnails ?: current.syncThumbnails,
+                syncEmbeddings = syncEmbeddings ?: current.syncEmbeddings
             )
-            runCatching { repository.saveSyncConfig(next) }
-            loadSyncAndStorage()
+        }
+    }
+
+    private fun updateSyncConfig(
+        successMessage: String? = null,
+        replaceSchedule: Boolean = false,
+        afterSave: suspend () -> Unit = {},
+        onComplete: (String?) -> Unit = {},
+        transform: (DriveSyncConfigDto) -> DriveSyncConfigDto
+    ) {
+        scope.launch {
+            var saved = false
+            var failure: String? = null
+            try {
+                syncConfigMutex.withLock {
+                    val committed = repository.updateSyncConfig(transform)
+                    saved = true
+                    _state.update { it.copy(syncConfig = committed) }
+                    val credentialError = try {
+                        afterSave()
+                        null
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        error
+                    }
+                    ensureBackgroundSyncSchedule(committed, replaceExisting = replaceSchedule)
+                    if (credentialError != null) throw credentialError
+                }
+                loadSyncAndStorage()
+                successMessage?.let { showToast(it, tone = AppToastTone.Success) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                val message = if (saved) "同步设置已保存，但后续配置失败" else "保存同步设置失败"
+                failure = error.message?.let { "$message：$it" } ?: message
+                showToast(failure, tone = AppToastTone.Error)
+            }
+            onComplete(failure)
         }
     }
 
@@ -1647,9 +2193,7 @@ class CharkleAppStore(
     }
 
     suspend fun prefetchMediaPaths(assetIds: Collection<String>) {
-        if (assetIds.isEmpty()) return
-        warmMediaPaths(assetIds)
-        bumpMediaCacheRevision()
+        if (warmMediaPaths(assetIds)) bumpMediaCacheRevision()
     }
 
     private fun enqueueMediaPathPrefetch(assetId: String) {
@@ -1659,29 +2203,25 @@ class CharkleAppStore(
         if (mediaPrefetchJob?.isActive == true) return
         mediaPrefetchJob = scope.launch {
             delay(16)
-            val batch = mutableListOf<String>()
-            val iterator = pendingPrefetchIds.iterator()
-            while (iterator.hasNext()) {
-                val item = iterator.next()
-                iterator.remove()
-                batch.add(item)
-            }
-            if (batch.isNotEmpty()) {
-                warmMediaPaths(batch)
-                bumpMediaCacheRevision()
+            while (pendingPrefetchIds.isNotEmpty()) {
+                val batch = pendingPrefetchIds.take(48)
+                pendingPrefetchIds.removeAll(batch.toSet())
+                if (warmMediaPaths(batch)) bumpMediaCacheRevision()
             }
         }
     }
 
-    private suspend fun warmMediaPaths(assetIds: Collection<String>) {
-        val unique = assetIds
-            .map(::normalizeUuidKey)
-            .filter { it.isNotEmpty() }
-            .distinct()
-        if (unique.isEmpty()) return
-        val resolved = runCatching { repository.resolveMediaPaths(unique) }.getOrNull() ?: return
-        mediaPathCache.markResolvedEmpty(unique, resolved)
-    }
+    private suspend fun warmMediaPaths(assetIds: Collection<String>): Boolean =
+        withContext(Dispatchers.IO) {
+            val unique = assetIds.map(::normalizeUuidKey).filter(String::isNotEmpty).distinct()
+            var updated = false
+            for (batch in unique.chunked(48)) {
+                val resolved = readLibraryQuery { repository.resolveMediaPaths(batch) } ?: break
+                mediaPathCache.markResolvedEmpty(batch, resolved)
+                updated = true
+            }
+            updated
+        }
 
     private fun bumpMediaCacheRevision() {
         _state.update { it.copy(mediaCacheRevision = it.mediaCacheRevision + 1L) }
@@ -1711,7 +2251,7 @@ class CharkleAppStore(
         val targetKey = normalizeUuidKey(updated.id)
         _state.update { current ->
             current.copy(
-                assets = current.assets.map { if (normalizeUuidKey(it.id) == targetKey) updated else it },
+                loadedAssets = current.loadedAssets.map { if (normalizeUuidKey(it.id) == targetKey) updated else it },
                 inboxAssets = current.inboxAssets.map { if (normalizeUuidKey(it.id) == targetKey) updated else it },
                 mediaCacheRevision = current.mediaCacheRevision + 1L
             )
@@ -2119,6 +2659,295 @@ class CharkleAppStore(
         }
     }
 
+    /**
+     * Entry point for user-initiated local file picker (`OpenMultipleDocuments`) and external
+     * drag-and-drop imports governed by `localImportMode` (`ask | copy | move`).
+     * Preserves original URIs and temporary permissions until post-ingest verification & trash complete.
+     */
+    fun requestLocalFileImport(
+        uris: List<Uri>,
+        treeUris: List<Uri> = emptyList(),
+        targetFolderId: String? = null,
+        onReleasePermissions: (() -> Unit)? = null,
+        onStartImport: (() -> Unit)? = null,
+        onError: (String) -> Unit = {},
+        onDone: () -> Unit = {}
+    ) {
+        if (uris.isEmpty() && treeUris.isEmpty()) {
+            onReleasePermissions?.invoke()
+            onError("未选择可导入的文件")
+            return
+        }
+        val requestId = java.util.UUID.randomUUID().toString()
+        val session = PendingLocalImportSession(
+            requestId = requestId,
+            uris = uris,
+            treeUris = treeUris,
+            targetFolderId = targetFolderId,
+            onReleasePermissions = onReleasePermissions,
+            onStartImport = onStartImport,
+            onError = onError,
+            onDone = onDone,
+        )
+        scope.launch {
+            val candidates = buildImportCandidates(uris, treeUris)
+            val promptCount = withContext(Dispatchers.IO) {
+                val provider = ContentResolverImportSourceProvider(context)
+                val protectedRoots = ContentResolverImportSourceProvider.buildProtectedRoots(
+                    context,
+                    _state.value.syncConfig
+                )
+                AndroidLocalImportTransfer.filterMovableSources(
+                    requested = candidates,
+                    provider = provider,
+                    protectedRoots = protectedRoots,
+                ).promptItemCount
+            }
+            when (_state.value.localImportMode) {
+                LocalImportMode.Ask -> {
+                    if (promptCount > 0) {
+                        pendingImportSessions[requestId] = session
+                        _state.update {
+                            it.copy(
+                                pendingLocalImportPrompt = PendingLocalImportPrompt(
+                                    requestId = requestId,
+                                    itemCount = promptCount,
+                                )
+                            )
+                        }
+                    } else {
+                        session.onStartImport?.invoke()
+                        executeLocalFileImport(session, moveAfterIngest = false)
+                    }
+                }
+                LocalImportMode.Copy -> {
+                    session.onStartImport?.invoke()
+                    executeLocalFileImport(session, moveAfterIngest = false)
+                }
+                LocalImportMode.Move -> {
+                    session.onStartImport?.invoke()
+                    executeLocalFileImport(session, moveAfterIngest = promptCount > 0)
+                }
+            }
+        }
+    }
+
+    fun confirmLocalFileImportPrompt(requestId: String, moveAfterIngest: Boolean) {
+        val session = pendingImportSessions.remove(requestId)
+        _state.update { current ->
+            if (current.pendingLocalImportPrompt?.requestId == requestId) {
+                current.copy(pendingLocalImportPrompt = null)
+            } else {
+                current
+            }
+        }
+        if (session == null) return
+        session.onStartImport?.invoke()
+        scope.launch {
+            executeLocalFileImport(session, moveAfterIngest = moveAfterIngest)
+        }
+    }
+
+    fun cancelLocalFileImportPrompt(requestId: String) {
+        val session = pendingImportSessions.remove(requestId)
+        _state.update { current ->
+            if (current.pendingLocalImportPrompt?.requestId == requestId) {
+                current.copy(pendingLocalImportPrompt = null)
+            } else {
+                current
+            }
+        }
+        session?.onReleasePermissions?.invoke()
+    }
+
+    fun onRecoverableTrashResult(requestId: String, confirmed: Boolean) {
+        val session = pendingTrashSessions.remove(requestId)
+        _state.update { current ->
+            if (current.pendingRecoverableTrashRequest?.requestId == requestId) {
+                current.copy(pendingRecoverableTrashRequest = null)
+            } else {
+                current
+            }
+        }
+        if (session == null) return
+        runCatching { session.onReleasePermissions?.invoke() }
+        val summary = AndroidLocalImportTransfer.finalizeMoveResult(
+            plan = session.plan,
+            trashConfirmedBySystem = confirmed,
+        )
+        showToast(
+            message = summary.formatMessage(),
+            tone = if (summary.hasWarnings) AppToastTone.Warning else AppToastTone.Success,
+        )
+    }
+
+    private fun buildImportCandidates(uris: List<Uri>, treeUris: List<Uri>): List<ImportSourceCandidate> {
+        val list = mutableListOf<ImportSourceCandidate>()
+        for (uri in uris) {
+            list.add(
+                ImportSourceCandidate(
+                    uriString = uri.toString(),
+                    isTree = DocumentsContract.isTreeUri(uri) && !DocumentsContract.isDocumentUri(context, uri),
+                )
+            )
+        }
+        for (tree in treeUris) {
+            list.add(
+                ImportSourceCandidate(
+                    uriString = tree.toString(),
+                    isTree = true,
+                )
+            )
+        }
+        return list
+    }
+
+    private suspend fun executeLocalFileImport(
+        session: PendingLocalImportSession,
+        moveAfterIngest: Boolean,
+    ) {
+        var permissionsTransferredToTrash = false
+        try {
+            val provider = ContentResolverImportSourceProvider(context)
+            val stageableUris = withContext(Dispatchers.IO) {
+                provider.collectStageableFileUris(session.uris, session.treeUris)
+            }
+            if (stageableUris.isEmpty()) {
+                val msg = "未找到可导入的文件"
+                showToast(msg)
+                session.onError(msg)
+                return
+            }
+            beginIngest(
+                stageLabel = if (stageableUris.size > 1) "准备读取 ${stageableUris.size} 项文件…" else "正在读取文件…",
+                totalItems = stageableUris.size,
+                initialProgress = 0.06f
+            )
+            try {
+                val result = stageAndIngestUris(stageableUris, targetFolderId = session.targetFolderId)
+                result.onSuccess { imported ->
+                    if (imported.isNotEmpty()) {
+                        updateIngestProgress(
+                            progress = 0.88f,
+                            stageLabel = "正在生成预览与刷新素材库…",
+                            completedItems = imported.size,
+                            totalItems = stageableUris.size
+                        )
+                        warmMediaPaths(imported.map { it.id })
+                        reloadLibrary(quiet = true)
+                        loadSyncAndStorage()
+                        updateIngestProgress(
+                            progress = 0.98f,
+                            stageLabel = "导入完成",
+                            completedItems = imported.size,
+                            totalItems = stageableUris.size
+                        )
+                        if (moveAfterIngest) {
+                            val candidates = buildImportCandidates(session.uris, session.treeUris)
+                            val plan = withContext(Dispatchers.IO) {
+                                val protectedRoots = ContentResolverImportSourceProvider.buildProtectedRoots(
+                                    context,
+                                    _state.value.syncConfig
+                                )
+                                AndroidLocalImportTransfer.planPostIngestMove(
+                                    requested = candidates,
+                                    createdAssets = imported,
+                                    provider = provider,
+                                    protectedRoots = protectedRoots,
+                                    supportsMediaStoreTrash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
+                                )
+                            }
+                            if (plan.trashableMediaStoreUris.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                val trashUris = plan.trashableMediaStoreUris.map(Uri::parse)
+                                val pendingIntent = runCatching {
+                                    MediaStore.createTrashRequest(context.contentResolver, trashUris, true)
+                                }.getOrNull()
+                                if (pendingIntent != null) {
+                                    val trashReqId = java.util.UUID.randomUUID().toString()
+                                    pendingTrashSessions[trashReqId] = PendingTrashSession(
+                                        requestId = trashReqId,
+                                        plan = plan,
+                                        onReleasePermissions = session.onReleasePermissions,
+                                    )
+                                    permissionsTransferredToTrash = true
+                                    _state.update {
+                                        it.copy(
+                                            pendingRecoverableTrashRequest = PendingRecoverableTrashRequest(
+                                                requestId = trashReqId,
+                                                intentSender = pendingIntent.intentSender,
+                                                candidateCount = trashUris.size,
+                                                unverifiedCount = plan.unverifiedCount,
+                                                preFailedCount = plan.preFailedCount,
+                                            )
+                                        )
+                                    }
+                                } else {
+                                    val summary = AndroidLocalImportTransfer.finalizeMoveResult(
+                                        plan = plan,
+                                        trashConfirmedBySystem = false,
+                                    )
+                                    showToast(
+                                        message = summary.formatMessage(),
+                                        tone = if (summary.hasWarnings) AppToastTone.Warning else AppToastTone.Success,
+                                    )
+                                }
+                            } else {
+                                val summary = AndroidLocalImportTransfer.finalizeMoveResult(
+                                    plan = plan,
+                                    trashConfirmedBySystem = false,
+                                )
+                                showToast(
+                                    message = summary.formatMessage(),
+                                    tone = if (summary.hasWarnings) AppToastTone.Warning else AppToastTone.Success,
+                                )
+                            }
+                        } else {
+                            showToast("已收藏 ${imported.size} 项素材", tone = AppToastTone.Success)
+                        }
+                        if (imported.size <= 3) {
+                            val probe = imported.firstOrNull { it.richMetadata?.versionStack == null }
+                            if (probe != null) {
+                                scope.launch {
+                                    val candidate = runCatching {
+                                        repository.detectVersionStackCandidate(
+                                            assetId = probe.id,
+                                            targetFolderId = session.targetFolderId ?: probe.folderId
+                                        )
+                                    }.getOrNull()
+                                    if (candidate != null) {
+                                        _state.update {
+                                            it.copy(
+                                                pendingVersionCandidate = PendingVersionCandidatePrompt(
+                                                    importedAsset = probe,
+                                                    candidate = candidate
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        session.onDone()
+                    } else {
+                        val msg = "未能导入所选文件"
+                        showToast(msg)
+                        session.onError(msg)
+                    }
+                }.onFailure { err ->
+                    val msg = err.message?.takeIf { it.isNotBlank() } ?: "未能读取所选文件"
+                    showToast(msg)
+                    session.onError(msg)
+                }
+            } finally {
+                endIngest()
+            }
+        } finally {
+            if (!permissionsTransferredToTrash) {
+                runCatching { session.onReleasePermissions?.invoke() }
+            }
+        }
+    }
+
     fun ingestContentUris(
         uris: List<Uri>,
         targetFolderId: String? = null,
@@ -2373,14 +3202,20 @@ class CharkleAppStore(
 
     fun getAssetById(assetId: String): AssetDto? {
         val s = _state.value
-        return s.allAssets.firstOrNull { it.id.equals(assetId, ignoreCase = true) }
-            ?: s.assets.firstOrNull { it.id.equals(assetId, ignoreCase = true) }
+        return s.assets.firstOrNull { it.id.equals(assetId, ignoreCase = true) }
             ?: s.inboxAssets.firstOrNull { it.id.equals(assetId, ignoreCase = true) }
+            ?: s.versionStacksByGroupId.values.asSequence().flatten()
+                .firstOrNull { it.id.equals(assetId, ignoreCase = true) }
     }
 
-    fun getVersionStackSiblings(assetId: String): List<AssetDto> {
-        val pool = _state.value.allAssets.ifEmpty { _state.value.assets }
-        return getVersionStackSiblingsFromPool(pool, assetId)
+    suspend fun loadDetailAsset(assetId: String): AssetDto? =
+        getAssetById(assetId) ?: readLibraryQuery { repository.fetchAsset(assetId) }
+
+    fun getVersionStackSiblings(asset: AssetDto): List<AssetDto> {
+        val groupId = asset.richMetadata?.versionStack?.groupId ?: return listOf(asset)
+        return _state.value.versionStacksByGroupId[groupId].orEmpty()
+            .filter { it.isTrashed == asset.isTrashed }
+            .ifEmpty { listOf(asset) }
     }
 
     fun cachedAssetText(assetId: String): String? = assetTextCache[normalizeUuidKey(assetId)]
@@ -2415,7 +3250,7 @@ class CharkleAppStore(
     }
 
     suspend fun detectVersionStackCandidate(assetId: String): VersionStackCandidateDto? {
-        val asset = getAssetById(assetId)
+        val asset = loadDetailAsset(assetId)
         return runCatching {
             repository.detectVersionStackCandidate(
                 assetId = assetId,
@@ -2608,7 +3443,7 @@ class CharkleAppStore(
                 initialProgress = 0.06f
             )
             try {
-                val targetAsset = getAssetById(targetAssetId)
+                val targetAsset = getAssetById(targetAssetId) ?: repository.fetchAsset(targetAssetId)
                 val targetGroupOrId = targetAsset?.richMetadata?.versionStack?.groupId ?: targetAssetId
                 val ingestResult = stageAndIngestUris(uris, targetFolderId = targetAsset?.folderId)
                 ingestResult.onSuccess { imported ->
@@ -2675,6 +3510,7 @@ class CharkleAppStore(
     suspend fun resolvePrimaryAssetForExport(assetId: String): AssetDto? {
         return runCatching { repository.resolvePrimaryStackAsset(assetId) }.getOrNull()
             ?: getAssetById(assetId)
+            ?: readLibraryQuery { repository.fetchAsset(assetId) }
     }
 
     private fun invalidateDocumentCaches(assetIds: Collection<String>) {
@@ -2748,7 +3584,19 @@ class CharkleAppStore(
         }
     }
 
-    private fun ensureBackgroundSyncSchedule(
+    private suspend fun reconcileBackgroundSyncSchedule() {
+        try {
+            syncConfigMutex.withLock {
+                ensureBackgroundSyncSchedule(repository.syncConfig(), replaceExisting = true)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            showToast("更新后台同步任务失败：${error.message}", tone = AppToastTone.Error)
+        }
+    }
+
+    private suspend fun ensureBackgroundSyncSchedule(
         config: DriveSyncConfigDto,
         replaceExisting: Boolean
     ) {
@@ -2757,9 +3605,7 @@ class CharkleAppStore(
         } else {
             0L
         }
-        runCatching {
-            CharkleSyncWorker.schedule(context, minutes, replaceExisting = replaceExisting)
-        }
+        CharkleSyncWorker.schedule(context, minutes, replaceExisting = replaceExisting)
     }
 
     fun syncQuietlyIfReady(respectAutoSyncEnabled: Boolean = true) {
@@ -2772,7 +3618,9 @@ class CharkleAppStore(
                 if (report != null) {
                     lastSyncCompletedAtMs.set(System.currentTimeMillis())
                     loadSyncAndStorage()
-                    if (report.pulledOps > 0 ||
+                    if (report.contentConflicts.isNotEmpty()) {
+                        notifySyncConflictsResolved()
+                    } else if (report.pulledOps > 0 ||
                         report.discoveredRemoteAssets > 0 ||
                         report.updatedBoards > 0 ||
                         report.downloadedThumbnails > 0
@@ -2796,15 +3644,19 @@ class CharkleAppStore(
                         lastSyncCompletedAtMs.set(System.currentTimeMillis())
                         reloadLibrary(quiet = true)
                         loadSyncAndStorage()
-                        val discovered = if (report.discoveredRemoteAssets > 0) {
-                            "，新发现 ${report.discoveredRemoteAssets} 项"
+                        if (report.contentConflicts.isNotEmpty()) {
+                            notifySyncConflictsResolved()
                         } else {
-                            ""
+                            val discovered = if (report.discoveredRemoteAssets > 0) {
+                                "，新发现 ${report.discoveredRemoteAssets} 项"
+                            } else {
+                                ""
+                            }
+                            showToast(
+                                message = "同步完成：拉取 ${report.pulledOps} / 上传 ${report.pushedOps}$discovered",
+                                tone = AppToastTone.Success
+                            )
                         }
-                        showToast(
-                            message = "同步完成：拉取 ${report.pulledOps} / 上传 ${report.pushedOps}$discovered",
-                            tone = AppToastTone.Success
-                        )
                     }
                     .onFailure {
                         loadSyncAndStorage()
@@ -2902,89 +3754,67 @@ class CharkleAppStore(
         _state.update { it.copy(toast = null) }
     }
 
-    fun reloadLibrary(quiet: Boolean = false) {
+    fun reloadLibrary(quiet: Boolean = false) = reloadLibrary(quiet, refreshStructure = true)
+
+    private fun reloadLibrary(quiet: Boolean, refreshStructure: Boolean) {
         val gen = libraryGeneration.incrementAndGet()
         val assetsGen = assetsGeneration.incrementAndGet()
         val inboxGen = inboxGeneration.incrementAndGet()
+        val boardsGen = if (refreshStructure) boardsGeneration.incrementAndGet() else null
         libraryLoadJob?.cancel()
         assetsLoadJob?.cancel()
         inboxLoadJob?.cancel()
+        if (refreshStructure) boardLoadJob?.cancel()
 
         libraryLoadJob = scope.launch {
             if (!quiet) _state.update { it.copy(isLoading = true) }
             try {
-                val snapshotScope = _state.value.scope
-                val snapshotCriteria = _state.value.criteria
-
+                val start = _state.value
                 val snapshot = coroutineScope {
-                    val fDef = async { runCatching { repository.fetchFolders() }.getOrDefault(emptyList()) }
-                    val sfDef = async { runCatching { repository.fetchSmartFolders() }.getOrDefault(emptyList()) }
-                    val bDef = async { runCatching { repository.fetchBoards() }.getOrDefault(emptyList()) }
-                    val tDef = async { runCatching { repository.fetchTagCounts() }.getOrDefault(emptyList()) }
-                    val allDef = async {
-                        runCatching {
-                            repository.fetchAssets(FilterCriteriaDto(includeTrashed = true, includeSubfolders = true))
-                        }.getOrDefault(emptyList())
-                    }
-                    val aDef = async { fetchAssetsForScope(snapshotScope, snapshotCriteria) }
-                    val iDef = async {
-                        runCatching {
-                            repository.fetchAssets(FilterCriteriaDto(onlyInbox = true, includeSubfolders = false))
-                        }.getOrDefault(emptyList())
-                    }
+                    val folders = async { if (refreshStructure) readLibraryQuery { repository.fetchFolders() } else null }
+                    val smartFolders = async { if (refreshStructure) readLibraryQuery { repository.fetchSmartFolders() } else null }
+                    val boards = async { if (refreshStructure) readLibraryQuery { repository.fetchBoards() } else null }
+                    val tags = async { readLibraryQuery { repository.fetchTagCounts() } }
+                    val stacked = async { readLibraryQuery { repository.fetchStackedAssets() } }
+                    val assets = async { readLibraryQuery { fetchAssetsForScope(start.scope, start.criteria) } }
+                    val inbox = async { readLibraryQuery { fetchInboxAssets() } }
                     LibraryReloadSnapshot(
-                        folders = fDef.await(),
-                        smartFolders = sfDef.await(),
-                        boards = bDef.await(),
-                        tagCounts = tDef.await(),
-                        allAssets = allDef.await(),
-                        assets = aDef.await(),
-                        inboxAssets = iDef.await()
+                        folders.await(), smartFolders.await(), boards.await(), tags.await(),
+                        stacked.await(), assets.await(), inbox.await()
                     )
                 }
-
-                if (gen != libraryGeneration.get()) return@launch
-
-                val allAssets = snapshot.allAssets
-                val versionStacksByGroupId = buildVersionStacksByGroupId(allAssets)
-                val foldedAssets = foldVersionStackedAssets(
-                    rawAssets = snapshot.assets,
-                    allAssets = allAssets,
-                    scope = foldScopeKey(snapshotScope)
-                )
-                val foldedInbox = foldVersionStackedAssets(
-                    rawAssets = snapshot.inboxAssets,
-                    allAssets = allAssets,
-                    scope = "inbox"
-                )
-
-                val idsToWarm = buildList(foldedAssets.size + foldedInbox.size + snapshot.boards.size * 4) {
-                    foldedAssets.forEach { add(it.id) }
-                    foldedInbox.forEach { add(it.id) }
-                    snapshot.boards.forEach { board -> addAll(board.previewAssetIDs) }
+                val (groups, foldedAssets, foldedInbox) = withContext(Dispatchers.Default) {
+                    val groups = snapshot.stackedAssets?.let(::buildVersionStacksByGroupId)
+                        ?: start.versionStacksByGroupId
+                    Triple(
+                        groups,
+                        snapshot.assets?.let { foldVersionStackedAssets(it, groups, foldScopeKey(start.scope)) },
+                        snapshot.inboxAssets?.let { foldVersionStackedAssets(it, groups, "inbox") }
+                    )
                 }
-                warmMediaPaths(idsToWarm)
-
                 if (gen != libraryGeneration.get()) return@launch
 
+                mediaPathCache.invalidateMissingThumbnails()
                 _state.update { current ->
+                    val applyAssets = foldedAssets != null && assetsGen == assetsGeneration.get() &&
+                        current.scope == start.scope && current.criteria == start.criteria
+                    val nextInbox = foldedInbox?.takeIf { inboxGen == inboxGeneration.get() }
                     current.copy(
-                        folders = snapshot.folders,
-                        smartFolders = snapshot.smartFolders,
-                        boards = snapshot.boards,
-                        tagCounts = snapshot.tagCounts,
-                        allAssets = allAssets,
-                        versionStacksByGroupId = versionStacksByGroupId,
-                        assets = if (assetsGen == assetsGeneration.get()) foldedAssets else current.assets,
-                        inboxAssets = if (inboxGen == inboxGeneration.get()) foldedInbox else current.inboxAssets,
-                        inboxCount = if (inboxGen == inboxGeneration.get()) foldedInbox.size else current.inboxCount,
+                        folders = snapshot.folders ?: current.folders,
+                        smartFolders = snapshot.smartFolders ?: current.smartFolders,
+                        boards = snapshot.boards?.takeIf { boardsGen == boardsGeneration.get() } ?: current.boards,
+                        tagCounts = snapshot.tagCounts ?: current.tagCounts,
+                        versionStacksByGroupId = groups,
+                        loadedAssets = if (applyAssets) checkNotNull(foldedAssets) else current.loadedAssets,
+                        loadedAssetsScope = if (applyAssets) start.scope else current.loadedAssetsScope,
+                        inboxAssets = nextInbox ?: current.inboxAssets,
+                        inboxCount = nextInbox?.size ?: current.inboxCount,
                         mediaCacheRevision = current.mediaCacheRevision + 1L,
                         isLoading = false
                     )
                 }
-                scheduleWidgetRefresh()
-            } catch (ce: CancellationException) {
-                throw ce
+                if (snapshot.hasFailure(refreshStructure)) showLibraryReadError { reloadLibrary(quiet = true) }
+                if (foldedAssets != null || foldedInbox != null || snapshot.boards != null) scheduleWidgetRefresh()
             } finally {
                 if (gen == libraryGeneration.get() && _state.value.isLoading) {
                     _state.update { it.copy(isLoading = false) }
@@ -2995,29 +3825,29 @@ class CharkleAppStore(
 
     private fun scheduleAssetsReload() {
         assetsLoadJob?.cancel()
-        assetsLoadJob = scope.launch {
-            reloadAssetsNow()
-        }
+        assetsLoadJob = scope.launch { reloadAssetsNow() }
     }
 
     private suspend fun reloadAssetsNow() {
         val gen = assetsGeneration.incrementAndGet()
-        val snapshotScope = _state.value.scope
-        val snapshotCriteria = _state.value.criteria
-        val rawFetched = fetchAssetsForScope(snapshotScope, snapshotCriteria)
-        val fetched = foldVersionStackedAssets(
-            rawAssets = rawFetched,
-            allAssets = _state.value.allAssets,
-            scope = foldScopeKey(snapshotScope)
-        )
+        val start = _state.value
+        val raw = readLibraryQuery { fetchAssetsForScope(start.scope, start.criteria) }
+        val fetched = raw?.let {
+            withContext(Dispatchers.Default) {
+                foldVersionStackedAssets(it, _state.value.versionStacksByGroupId, foldScopeKey(start.scope))
+            }
+        }
         if (gen != assetsGeneration.get()) return
-        warmMediaPaths(fetched.map { it.id })
-        if (gen != assetsGeneration.get()) return
-        _state.update {
-            it.copy(
-                assets = fetched,
-                mediaCacheRevision = it.mediaCacheRevision + 1L
-            )
+        if (fetched == null) {
+            showLibraryReadError { scheduleAssetsReload() }
+            return
+        }
+        _state.update { current ->
+            if (current.scope == start.scope && current.criteria == start.criteria) {
+                current.copy(loadedAssets = fetched, loadedAssetsScope = start.scope)
+            } else {
+                current
+            }
         }
     }
 
@@ -3025,45 +3855,51 @@ class CharkleAppStore(
         targetScope: LibraryScope,
         baseCriteria: FilterCriteriaDto
     ): List<AssetDto> {
-        val effectiveCriteria = buildEffectiveCriteria(targetScope, baseCriteria)
-        return runCatching {
-            when (targetScope) {
-                is LibraryScope.SmartFolder -> repository.fetchSmartFolderAssets(
-                    smartFolderId = targetScope.smartFolderId,
-                    criteria = effectiveCriteria
-                )
-                else -> repository.fetchAssets(effectiveCriteria)
-            }
-        }.getOrDefault(emptyList())
+        val criteria = buildEffectiveCriteria(targetScope, baseCriteria)
+        return when (targetScope) {
+            is LibraryScope.SmartFolder -> repository.fetchSmartFolderAssets(targetScope.smartFolderId, criteria)
+            else -> repository.fetchAssets(criteria)
+        }
     }
+
+    private suspend fun fetchInboxAssets(): List<AssetDto> = repository.fetchAssets(
+        FilterCriteriaDto(onlyInbox = true, includeSubfolders = false)
+    )
 
     private fun scheduleInboxReload() {
         inboxLoadJob?.cancel()
         inboxLoadJob = scope.launch {
             val gen = inboxGeneration.incrementAndGet()
-            val inboxCriteria = FilterCriteriaDto(onlyInbox = true, includeSubfolders = false)
-            val rawFetched = runCatching { repository.fetchAssets(inboxCriteria) }.getOrDefault(emptyList())
-            val fetched = foldVersionStackedAssets(
-                rawAssets = rawFetched,
-                allAssets = _state.value.allAssets,
-                scope = "inbox"
-            )
+            val fetched = readLibraryQuery { fetchInboxAssets() }?.let {
+                withContext(Dispatchers.Default) {
+                    foldVersionStackedAssets(it, _state.value.versionStacksByGroupId, "inbox")
+                }
+            }
             if (gen != inboxGeneration.get()) return@launch
-            warmMediaPaths(fetched.map { it.id })
-            if (gen != inboxGeneration.get()) return@launch
-            _state.update {
-                it.copy(
-                    inboxAssets = fetched,
-                    inboxCount = fetched.size,
-                    mediaCacheRevision = it.mediaCacheRevision + 1L
-                )
+            if (fetched == null) {
+                showLibraryReadError { scheduleInboxReload() }
+            } else {
+                _state.update { it.copy(inboxAssets = fetched, inboxCount = fetched.size) }
             }
         }
     }
 
-    private suspend fun loadSyncAndStorage() {
+    private suspend fun <T> readLibraryQuery(query: suspend () -> T): T? = try {
+        query()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        android.util.Log.w("CharkleLibrary", "Library read failed: ${error.javaClass.simpleName}")
+        null
+    }
+
+    private fun showLibraryReadError(retry: () -> Unit) {
+        showToast("部分素材库数据加载失败", actionLabel = "重试", onAction = retry, tone = AppToastTone.Error)
+    }
+
+    private suspend fun loadSyncAndStorage() = syncConfigMutex.withLock {
         val snapshot = coroutineScope {
-            val cfgDef = async { runCatching { repository.syncConfig() }.getOrDefault(DriveSyncConfigDto()) }
+            val cfgDef = async { runCatching { repository.syncConfig() }.getOrNull() }
             val stDef = async { runCatching { repository.syncStatus() }.getOrDefault(SyncStatusDto()) }
             val statsDef = async { runCatching { repository.cacheStats() }.getOrDefault(CacheStatsDto()) }
             val oauthSummaryDef = async { runCatching { repository.googleOAuthClientSummary() }.getOrNull() }
@@ -3079,7 +3915,7 @@ class CharkleAppStore(
         }
         _state.update {
             it.copy(
-                syncConfig = snapshot.config,
+                syncConfig = snapshot.config ?: it.syncConfig,
                 syncStatus = snapshot.status,
                 cacheStats = snapshot.cacheStats,
                 hasGoogleOAuthClient = snapshot.hasGoogleOAuthClient,
@@ -3108,17 +3944,21 @@ class CharkleAppStore(
     }
 
     private data class LibraryReloadSnapshot(
-        val folders: List<FolderDto>,
-        val smartFolders: List<SmartFolderDto>,
-        val boards: List<MoodboardSummaryDto>,
-        val tagCounts: List<TagCountDto>,
-        val allAssets: List<AssetDto>,
-        val assets: List<AssetDto>,
-        val inboxAssets: List<AssetDto>
-    )
+        val folders: List<FolderDto>?,
+        val smartFolders: List<SmartFolderDto>?,
+        val boards: List<MoodboardSummaryDto>?,
+        val tagCounts: List<TagCountDto>?,
+        val stackedAssets: List<AssetDto>?,
+        val assets: List<AssetDto>?,
+        val inboxAssets: List<AssetDto>?
+    ) {
+        fun hasFailure(refreshStructure: Boolean): Boolean =
+            (refreshStructure && (folders == null || smartFolders == null || boards == null)) ||
+                tagCounts == null || stackedAssets == null || assets == null || inboxAssets == null
+    }
 
     private data class SyncAndStorageSnapshot(
-        val config: DriveSyncConfigDto,
+        val config: DriveSyncConfigDto?,
         val status: SyncStatusDto,
         val cacheStats: CacheStatsDto,
         val hasGoogleOAuthClient: Boolean,

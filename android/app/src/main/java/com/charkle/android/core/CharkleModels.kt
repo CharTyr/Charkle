@@ -985,6 +985,50 @@ data class SemanticSearchReportDto(
     val hits: List<SemanticSearchHitDto> = emptyList()
 )
 
+const val SYNC_CONFLICT_NOTICE_TEXT = "发现同步冲突，已把两个版本都保留在「历史版本」里"
+
+enum class LocalImportMode(val wireValue: String, val label: String) {
+    Ask("ask", "每次询问"),
+    Copy("copy", "复制"),
+    Move("move", "移动");
+
+    companion object {
+        fun fromWire(raw: String?): LocalImportMode =
+            entries.firstOrNull { it.wireValue == raw?.trim() } ?: Ask
+    }
+}
+
+enum class RenameFileWithTitlePreference(val wireValue: String, val label: String) {
+    Ask("ask", "每次询问"),
+    Always("always", "总是");
+
+    companion object {
+        fun fromWire(raw: String?): RenameFileWithTitlePreference =
+            entries.firstOrNull { it.wireValue == raw?.trim() } ?: Ask
+    }
+}
+
+data class PendingTitleFileRename(
+    val assetId: String,
+    val title: String,
+    val fileName: String
+)
+
+sealed interface ExternalOpenResult {
+    data object Opened : ExternalOpenResult
+    data object NoHandler : ExternalOpenResult
+    data class OriginalUnavailable(val detail: String? = null) : ExternalOpenResult
+    data class Failed(val detail: String? = null) : ExternalOpenResult
+}
+
+@Serializable
+data class SyncContentConflictDto(
+    @SerialName("existingID") val existingId: String,
+    @SerialName("conflictID") val conflictId: String,
+    val localModifiedAt: Double = 0.0,
+    val remoteModifiedAt: Double? = null
+)
+
 @Serializable
 data class SyncReportDto(
     @SerialName("downloadedOps") val pulledOps: Int = 0,
@@ -993,6 +1037,7 @@ data class SyncReportDto(
     val updatedBoards: Int = 0,
     val reconciledRenames: Int = 0,
     val downloadedThumbnails: Int = 0,
+    val contentConflicts: List<SyncContentConflictDto> = emptyList(),
     val durationSeconds: Double = 0.0
 )
 

@@ -19,39 +19,50 @@ if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
 fi
 
 PROFILE="${CHARKLE_RUST_PROFILE:-release}"
-TARGET_ABIS="${CHARKLE_ANDROID_ABIS:-arm64-v8a}"
+DEFAULT_ABIS="$(tr '\n' ' ' < "$ROOT_DIR/gradle/native-abis.txt")"
+read -r -a TARGET_ABIS <<< "${CHARKLE_ANDROID_ABIS:-$DEFAULT_ABIS}"
+if [[ ${#TARGET_ABIS[@]} -eq 0 ]]; then
+  echo "ERROR: CHARKLE_ANDROID_ABIS must contain at least one supported ABI" >&2
+  exit 1
+fi
+for abi in "${TARGET_ABIS[@]}"; do
+  if ! grep -Fxq -- "$abi" "$ROOT_DIR/gradle/native-abis.txt"; then
+    echo "ERROR: unsupported Android ABI: $abi" >&2
+    exit 1
+  fi
+done
 
-echo "==> Building charkle-android-ffi ($PROFILE) for ABIs: $TARGET_ABIS"
+echo "==> Building charkle-android-ffi ($PROFILE) for ABIs: ${TARGET_ABIS[*]}"
 echo "    ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
 
 mkdir -p "$JNI_LIBS_DIR" "$KOTLIN_OUT_DIR"
 
 CARGO_NDK_ARGS=(-o "$JNI_LIBS_DIR" --platform 26)
-for abi in $TARGET_ABIS; do
+for abi in "${TARGET_ABIS[@]}"; do
   CARGO_NDK_ARGS+=(-t "$abi")
 done
 
 pushd "$FFI_DIR" >/dev/null
 if [[ "$PROFILE" == "release" ]]; then
-  cargo ndk "${CARGO_NDK_ARGS[@]}" build --release
-  FIRST_LIB="$JNI_LIBS_DIR/$(echo "$TARGET_ABIS" | awk '{print $1}')/libcharkle_android_ffi.so"
+  cargo ndk "${CARGO_NDK_ARGS[@]}" build --locked --release
 else
-  cargo ndk "${CARGO_NDK_ARGS[@]}" build
-  FIRST_LIB="$JNI_LIBS_DIR/$(echo "$TARGET_ABIS" | awk '{print $1}')/libcharkle_android_ffi.so"
+  cargo ndk "${CARGO_NDK_ARGS[@]}" build --locked
 fi
+FIRST_LIB="$JNI_LIBS_DIR/${TARGET_ABIS[0]}/libcharkle_android_ffi.so"
 
 echo "==> Generating UniFFI Kotlin bindings from $FIRST_LIB"
-cargo run --bin uniffi-bindgen -- generate \
+cargo run --locked --bin uniffi-bindgen -- generate \
   --library "$FIRST_LIB" \
   --language kotlin \
+  --no-format \
   --out-dir "$KOTLIN_OUT_DIR"
 popd >/dev/null
 
 NDK_STRIP="$(ls "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/"*/bin/llvm-strip 2>/dev/null | head -n 1 || true)"
 if [[ -n "$NDK_STRIP" && "$PROFILE" != "release" ]]; then
   echo "==> Stripping debug info from dev .so to speed up APK install"
-  for lib in "$JNI_LIBS_DIR"/*/libcharkle_android_ffi.so; do
-    "$NDK_STRIP" --strip-debug "$lib"
+  for abi in "${TARGET_ABIS[@]}"; do
+    "$NDK_STRIP" --strip-debug "$JNI_LIBS_DIR/$abi/libcharkle_android_ffi.so"
   done
 fi
 

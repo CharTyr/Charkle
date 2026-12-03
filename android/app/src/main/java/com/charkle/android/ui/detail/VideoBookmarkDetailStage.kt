@@ -225,7 +225,7 @@ fun VideoBookmarkDetailStage(
             return@LaunchedEffect
         }
         loadingLocalVideo = true
-        val resolved = store.resolveOriginalFile(asset.id)
+        val resolved = store.resolveStrictOriginalFile(asset.id).getOrNull()
         localVideoFile = resolved
         loadingLocalVideo = false
         if (resolved != null && isActivePage) {

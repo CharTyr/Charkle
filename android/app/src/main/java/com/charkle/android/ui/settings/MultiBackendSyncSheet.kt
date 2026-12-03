@@ -5,8 +5,6 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Environment
-import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabsClient
@@ -116,6 +114,7 @@ import com.charkle.android.store.AppToastTone
 import com.charkle.android.store.CharkleAppStore
 import com.charkle.android.store.CharkleUiState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -673,10 +672,9 @@ fun MultiBackendSyncContent(
             isNew = isCreatingNew,
             store = store,
             onDismiss = { editingProfile = null },
-            onSave = { updated, webdavPwd ->
+            onSaved = { updated ->
                 val createdNewGoogle = isCreatingNew &&
                     (updated.mode == "directAPIWithGDirect" || updated.mode == "gdirectMount")
-                store.upsertSyncBackend(updated, webdavPassword = webdavPwd)
                 editingProfile = null
                 if (createdNewGoogle && googleAccount == null && !state.hasGoogleOAuthClient) {
                     oauthModalAutoSignIn = true
@@ -1531,7 +1529,7 @@ private fun BackendEditorDialog(
     isNew: Boolean,
     store: CharkleAppStore,
     onDismiss: () -> Unit,
-    onSave: (SyncBackendProfileDto, String?) -> Unit,
+    onSaved: (SyncBackendProfileDto) -> Unit,
     onDelete: () -> Unit
 ) {
     val context = LocalContext.current
@@ -1552,6 +1550,8 @@ private fun BackendEditorDialog(
     var localDirCheck by remember(initial.id) { mutableStateOf<LocalDirCheck?>(null) }
 
     var isTesting by remember(initial.id) { mutableStateOf(false) }
+    var isSaving by remember(initial.id) { mutableStateOf(false) }
+    var saveError by remember(initial.id) { mutableStateOf<String?>(null) }
     var testSuccessMessage by remember(initial.id) { mutableStateOf<String?>(null) }
     var testErrorMessage by remember(initial.id) { mutableStateOf<String?>(null) }
     var confirmDelete by remember(initial.id) { mutableStateOf(false) }
@@ -1566,7 +1566,7 @@ private fun BackendEditorDialog(
     LaunchedEffect(localPath, initial.mode) {
         if (initial.mode == "localOnly") {
             val trimmed = localPath.trim()
-            if (trimmed.isEmpty()) {
+            if (trimmed.isEmpty() || trimmed.startsWith("content://")) {
                 localDirCheck = null
             } else {
                 localDirCheck = withContext(Dispatchers.IO) {
@@ -1585,13 +1585,20 @@ private fun BackendEditorDialog(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
         if (treeUri != null) {
-            val resolved = resolveTreeUriToFilePath(treeUri)
-            if (resolved != null) {
-                localPath = resolved
-                testSuccessMessage = null
-                testErrorMessage = null
-            } else {
-                testErrorMessage = "所选外部存储位置暂不支持直接路径映射，请手动输入路径或选择内置存储目录。"
+            coroutineScope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        com.charkle.android.core.persistSyncTreePermission(context.contentResolver, treeUri)
+                        com.charkle.android.core.AndroidDocumentTreeBridgeImpl(context).root(treeUri.toString())
+                    }
+                    localPath = treeUri.toString()
+                    testSuccessMessage = null
+                    testErrorMessage = null
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    testErrorMessage = "无法使用所选目录：${error.message}"
+                }
             }
         }
     }
@@ -1631,10 +1638,11 @@ private fun BackendEditorDialog(
 
     FluentDialogShell(
         title = if (isNew) "添加${backendModeLabel(initial.mode)}" else "编辑同步后端",
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSaving) onDismiss() },
         dismissButton = {
             FluentButton(
                 onClick = onDismiss,
+                enabled = !isSaving,
                 variant = FluentButtonVariant.Standard,
                 size = FluentButtonSize.Sm
             ) {
@@ -1643,19 +1651,26 @@ private fun BackendEditorDialog(
         },
         confirmButton = {
             FluentButton(
-                enabled = isFormValid && !isTesting,
+                enabled = isFormValid && !isTesting && !isSaving,
                 onClick = {
                     val err = localPathError ?: webdavUrlValidation?.error
                     if (err != null) {
                         testErrorMessage = err
                     } else {
-                        onSave(currentDraft(), webdavPwd.takeIf { it.isNotBlank() })
+                        val draft = currentDraft()
+                        isSaving = true
+                        saveError = null
+                        store.upsertSyncBackend(draft, webdavPwd.takeIf { it.isNotBlank() }) { error ->
+                            isSaving = false
+                            saveError = error
+                            if (error == null) onSaved(draft)
+                        }
                     }
                 },
                 variant = FluentButtonVariant.Accent,
                 size = FluentButtonSize.Sm
             ) {
-                Text("保存", style = MaterialTheme.typography.labelLarge)
+                Text(if (isSaving) "正在保存…" else "保存", style = MaterialTheme.typography.labelLarge)
             }
         }
     ) {
@@ -1753,6 +1768,7 @@ private fun BackendEditorDialog(
                     val check = localDirCheck
                     val localHint = when {
                         localPath.isBlank() -> "可点按下方按钮选择目录或使用应用专属同步目录"
+                        localPath.startsWith("content://") -> "使用系统目录授权"
                         check == null -> null
                         check.exists && !check.isDirectory -> "该路径不是文件夹，请重新指定"
                         check.exists && check.canWrite -> "目录存在且可读写"
@@ -1827,6 +1843,8 @@ private fun BackendEditorDialog(
                 }
             }
 
+            saveError?.let { FluentErrorBanner(message = it) }
+
             // Inline test connection result banner
             if (testSuccessMessage != null) {
                 Row(
@@ -1861,7 +1879,7 @@ private fun BackendEditorDialog(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 FluentButton(
-                    enabled = !isTesting && isFormValid,
+                    enabled = !isSaving && !isTesting && isFormValid,
                     variant = FluentButtonVariant.Standard,
                     size = FluentButtonSize.Sm,
                     onClick = {
@@ -1895,6 +1913,7 @@ private fun BackendEditorDialog(
                     if (confirmDelete) {
                         FluentButton(
                             onClick = onDelete,
+                            enabled = !isSaving,
                             variant = FluentButtonVariant.Danger,
                             size = FluentButtonSize.Sm
                         ) {
@@ -1903,6 +1922,7 @@ private fun BackendEditorDialog(
                     } else {
                         FluentButton(
                             onClick = { confirmDelete = true },
+                            enabled = !isSaving,
                             variant = FluentButtonVariant.Subtle,
                             size = FluentButtonSize.Sm
                         ) {
@@ -2075,19 +2095,6 @@ internal fun formatDriveQuotaBytes(bytes: Long): String {
     } else {
         String.format(Locale.US, "%.1f %s", value, units[idx])
     }
-}
-
-private fun resolveTreeUriToFilePath(treeUri: Uri): String? {
-    val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return null
-    val parts = docId.split(':', limit = 2)
-    if (parts.isEmpty()) return null
-    val volume = parts[0]
-    val relative = parts.getOrNull(1).orEmpty().trimStart('/')
-    if (volume.equals("primary", ignoreCase = true)) {
-        val base = Environment.getExternalStorageDirectory().absolutePath
-        return if (relative.isEmpty()) base else "$base/$relative"
-    }
-    return null
 }
 
 private fun backendModeLabel(mode: String): String = when (mode) {

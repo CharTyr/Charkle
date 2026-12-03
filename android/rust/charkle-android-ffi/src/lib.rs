@@ -1,8 +1,10 @@
 //! UniFFI bridge exposing the platform-agnostic `charkle-core` engine to Android (Kotlin / Compose).
 
+mod document_tree;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -51,6 +53,7 @@ use charkle_core::traits::{
     SecretVault, ShellThumbnailProvider,
 };
 use charkle_core::wire::swift_codec::format_swift_uuid;
+use document_tree::{AndroidDocumentTreeBridge, DocumentTreeTransportFactory};
 
 const PINTEREST_BROWSER_UA: &str = "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
@@ -64,6 +67,10 @@ pub enum CharkleFfiError {
     InvalidArgument { detail: String },
     #[error("Internal error: {detail}")]
     Internal { detail: String },
+    #[error("Not found: {detail}")]
+    NotFound { detail: String },
+    #[error("{detail}")]
+    Cancelled { detail: String },
 }
 
 impl From<CoreError> for CharkleFfiError {
@@ -107,6 +114,12 @@ pub trait AndroidThumbnailBridge: Send + Sync {
 #[uniffi::export(callback_interface)]
 pub trait AndroidEngineEventListener: Send + Sync {
     fn on_event(&self, event_json: String);
+}
+
+/// Strictly monotonic byte-level progress callback for on-demand original downloads.
+#[uniffi::export(callback_interface)]
+pub trait AndroidOriginalDownloadProgressListener: Send + Sync {
+    fn on_progress(&self, asset_id: String, received_bytes: i64, expected_bytes: Option<i64>);
 }
 
 /// PKCE authorization session returned to Kotlin for launching Chrome Custom Tabs.
@@ -373,6 +386,8 @@ pub struct AndroidEngineHandle {
     runtime: &'static Runtime,
     http: Client,
     loopback_auth: Arc<TokioMutex<LoopbackSessionSlot>>,
+    sync_config_write: Arc<SyncMutex<()>>,
+    original_download_consumers: Arc<SyncMutex<HashMap<String, watch::Sender<bool>>>>,
 }
 
 #[uniffi::export]
@@ -394,6 +409,17 @@ impl AndroidEngineHandle {
         vault: Box<dyn AndroidSecretVault>,
         ocr: Option<Box<dyn AndroidOcrBridge>>,
         thumbnails: Option<Box<dyn AndroidThumbnailBridge>>,
+    ) -> Result<Arc<Self>, CharkleFfiError> {
+        Self::open_with_platform_bridges(data_dir, vault, ocr, thumbnails, None)
+    }
+
+    #[uniffi::constructor]
+    pub fn open_with_platform_bridges(
+        data_dir: String,
+        vault: Box<dyn AndroidSecretVault>,
+        ocr: Option<Box<dyn AndroidOcrBridge>>,
+        thumbnails: Option<Box<dyn AndroidThumbnailBridge>>,
+        document_tree: Option<Box<dyn AndroidDocumentTreeBridge>>,
     ) -> Result<Arc<Self>, CharkleFfiError> {
         let root = PathBuf::from(data_dir.trim());
         if root.as_os_str().is_empty() {
@@ -425,14 +451,20 @@ impl AndroidEngineHandle {
             None => Arc::new(NoopOcrProvider),
         };
 
-        let engine = Arc::new(LiveCharkleEngine::new(
+        let engine = LiveCharkleEngine::new(
             db,
             media,
             vault_arc,
             ocr_arc,
             Arc::new(BasicVolumeMountInspector),
             None,
-        ));
+        );
+        let engine = Arc::new(match document_tree {
+            Some(bridge) => engine.with_local_folder_transport_factory(Arc::new(
+                DocumentTreeTransportFactory(Arc::from(bridge)),
+            )),
+            None => engine,
+        });
 
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(12))
@@ -447,29 +479,66 @@ impl AndroidEngineHandle {
             runtime,
             http,
             loopback_auth: Arc::new(TokioMutex::new(LoopbackSessionSlot::default())),
+            sync_config_write: Arc::new(SyncMutex::new(())),
+            original_download_consumers: Arc::new(SyncMutex::new(HashMap::new())),
         }))
     }
 
     /// Registers a listener receiving live engine / sync events as camelCase JSON strings.
     pub fn subscribe_events(&self, listener: Box<dyn AndroidEngineEventListener>) {
         let mut rx = self.engine.subscribe_events();
+        let mut conflict_rx = self.engine.subscribe_conflict_resolutions();
         let listener: Arc<dyn AndroidEngineEventListener> = Arc::from(listener);
         self.runtime.spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(event) => {
-                        if let Ok(json) = serde_json::to_string(&event) {
-                            let cb = Arc::clone(&listener);
-                            let _ = tokio::task::spawn_blocking(move || cb.on_event(json)).await;
+            let mut events_open = true;
+            let mut conflicts_open = true;
+            while events_open || conflicts_open {
+                tokio::select! {
+                    res = rx.recv(), if events_open => {
+                        match res {
+                            Ok(event) => {
+                                if let Ok(json) = serde_json::to_string(&event) {
+                                    let cb = Arc::clone(&listener);
+                                    let _ = tokio::task::spawn_blocking(move || cb.on_event(json)).await;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if let Ok(json) = serde_json::to_string(&EngineEvent::LibraryChanged) {
+                                    let cb = Arc::clone(&listener);
+                                    let _ = tokio::task::spawn_blocking(move || cb.on_event(json)).await;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                events_open = false;
+                            }
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        if let Ok(json) = serde_json::to_string(&EngineEvent::LibraryChanged) {
-                            let cb = Arc::clone(&listener);
-                            let _ = tokio::task::spawn_blocking(move || cb.on_event(json)).await;
+                    res = conflict_rx.recv(), if conflicts_open => {
+                        match res {
+                            Ok(count) if count > 0 => {
+                                let json = serde_json::json!({
+                                    "type": "syncConflictsResolved",
+                                    "payload": { "count": count },
+                                })
+                                .to_string();
+                                let cb = Arc::clone(&listener);
+                                let _ = tokio::task::spawn_blocking(move || cb.on_event(json)).await;
+                            }
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                let json = serde_json::json!({
+                                    "type": "syncConflictsResolved",
+                                    "payload": { "count": 1 },
+                                })
+                                .to_string();
+                                let cb = Arc::clone(&listener);
+                                let _ = tokio::task::spawn_blocking(move || cb.on_event(json)).await;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                conflicts_open = false;
+                            }
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -500,6 +569,27 @@ impl AndroidEngineHandle {
             Some(asset) => Some(serde_json::to_string(&asset)?),
             None => None,
         })
+    }
+
+    pub fn fetch_stacked_assets_json(&self) -> Result<String, CharkleFfiError> {
+        Ok(serde_json::to_string(
+            &self.engine.database().fetch_stacked_assets()?,
+        )?)
+    }
+
+    pub fn fetch_version_link_candidates_json(
+        &self,
+        anchor_id: String,
+        query: String,
+    ) -> Result<String, CharkleFfiError> {
+        let Some(anchor) = self.engine.fetch_asset(parse_uuid(&anchor_id)?)? else {
+            return Ok("[]".into());
+        };
+        let candidates = self
+            .engine
+            .database()
+            .fetch_version_link_candidates(&anchor, &query, 60)?;
+        Ok(serde_json::to_string(&candidates)?)
     }
 
     pub fn update_assets_json(&self, patch_json: String) -> Result<String, CharkleFfiError> {
@@ -858,8 +948,7 @@ impl AndroidEngineHandle {
     // Media Paths & Cache Budget
     // =========================================================================
 
-    /// Batch-resolves cached grid thumbnail, preview thumbnail, and original file paths
-    /// in a single O(M + N) pass so Android UI never executes synchronous FFI/stat calls on main thread.
+    /// Batch-resolves grid, preview, and original paths for the requested assets.
     pub fn resolve_media_paths_json(
         &self,
         asset_ids: Vec<String>,
@@ -868,30 +957,30 @@ impl AndroidEngineHandle {
             return Ok("{}".to_string());
         }
         let media = self.engine.media();
-        let originals_by_id: HashMap<Uuid, PathBuf> = media
-            .original_entries()
-            .into_iter()
-            .map(|entry| (entry.id, entry.path))
+        let ids: HashSet<Uuid> = asset_ids
+            .iter()
+            .filter_map(|raw| Uuid::parse_str(raw.trim()).ok())
             .collect();
-
-        let mut resolved: BTreeMap<String, CachedMediaPathsDto> = BTreeMap::new();
-        for raw_id in asset_ids {
-            let Ok(id) = Uuid::parse_str(raw_id.trim()) else {
-                continue;
-            };
-            let canonical_key = format_swift_uuid(&id);
-            if resolved.contains_key(&canonical_key) {
-                continue;
+        let mut originals = HashMap::new();
+        for asset in self
+            .engine
+            .database()
+            .fetch_assets_by_ids(&ids.iter().copied().collect::<Vec<_>>())?
+        {
+            if let Some(path) = media.cached_original(&asset) {
+                originals.insert(asset.id, path);
             }
+        }
+        let mut resolved: BTreeMap<String, CachedMediaPathsDto> = BTreeMap::new();
+        for id in ids {
+            let canonical_key = format_swift_uuid(&id);
             let grid = media
                 .display_thumbnail_url(id, ThumbnailTier::Grid520)
                 .map(|p| p.to_string_lossy().into_owned());
             let preview = media
                 .display_thumbnail_url(id, ThumbnailTier::Preview1400)
                 .map(|p| p.to_string_lossy().into_owned());
-            let original = originals_by_id
-                .get(&id)
-                .map(|p| p.to_string_lossy().into_owned());
+            let original = originals.get(&id).map(|p| p.to_string_lossy().into_owned());
             resolved.insert(
                 canonical_key,
                 CachedMediaPathsDto {
@@ -952,6 +1041,145 @@ impl AndroidEngineHandle {
     pub fn touch_active_original(&self, asset_id: String) -> Result<(), CharkleFfiError> {
         self.engine.touch_active_original(parse_uuid(&asset_id)?);
         Ok(())
+    }
+
+    /// Resolves and deduplicates selected asset IDs in selection order with no count cap.
+    /// When `exact_version == false`, maps each asset to its Version Stack primary.
+    pub fn deduplicate_export_asset_ids(
+        &self,
+        asset_ids: Vec<String>,
+        exact_version: bool,
+    ) -> Result<Vec<String>, CharkleFfiError> {
+        if asset_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let parsed: Vec<Uuid> = asset_ids
+            .iter()
+            .map(|raw| parse_uuid(raw))
+            .collect::<Result<_, _>>()?;
+        let deduplicated = self
+            .engine
+            .deduplicated_export_asset_ids(&parsed, exact_version)?;
+        Ok(deduplicated.iter().map(format_swift_uuid).collect())
+    }
+
+    /// Acquires a token-managed eviction-protection lease covering `asset_ids`.
+    pub fn begin_original_cache_lease(
+        &self,
+        asset_ids: Vec<String>,
+    ) -> Result<Option<String>, CharkleFfiError> {
+        if asset_ids.is_empty() {
+            return Ok(None);
+        }
+        let parsed: Vec<Uuid> = asset_ids
+            .iter()
+            .map(|raw| parse_uuid(raw))
+            .collect::<Result<_, _>>()?;
+        Ok(self
+            .engine
+            .begin_original_cache_lease(parsed)
+            .map(|token| format_swift_uuid(&token)))
+    }
+
+    /// Releases a previously acquired eviction-protection lease token.
+    pub fn end_original_cache_lease(&self, lease_token: String) -> Result<(), CharkleFfiError> {
+        self.engine
+            .end_original_cache_lease(parse_uuid(&lease_token)?);
+        Ok(())
+    }
+
+    /// Updates `original_cache` access timestamps for all `asset_ids` in a single SQLite transaction.
+    pub fn touch_cached_originals(&self, asset_ids: Vec<String>) -> Result<(), CharkleFfiError> {
+        if asset_ids.is_empty() {
+            return Ok(());
+        }
+        let parsed: Vec<Uuid> = asset_ids
+            .iter()
+            .map(|raw| parse_uuid(raw))
+            .collect::<Result<_, _>>()?;
+        self.engine.touch_cached_originals(&parsed)?;
+        Ok(())
+    }
+
+    /// Batch-resolves ONLY verified cached original file paths (strictly never returns thumbnails).
+    pub fn cached_original_paths_json(
+        &self,
+        asset_ids: Vec<String>,
+    ) -> Result<String, CharkleFfiError> {
+        if asset_ids.is_empty() {
+            return Ok("{}".to_string());
+        }
+        let mut parsed = Vec::with_capacity(asset_ids.len());
+        let mut seen = HashSet::with_capacity(asset_ids.len());
+        for raw in &asset_ids {
+            if let Ok(id) = Uuid::parse_str(raw.trim()) {
+                if seen.insert(id) {
+                    parsed.push(id);
+                }
+            }
+        }
+        let media = self.engine.media();
+        let mut resolved: BTreeMap<String, String> = BTreeMap::new();
+        for asset in self.engine.database().fetch_assets_by_ids(&parsed)? {
+            if let Some(path) = media.cached_original(&asset) {
+                resolved.insert(
+                    format_swift_uuid(&asset.id),
+                    path.to_string_lossy().into_owned(),
+                );
+            }
+        }
+        Ok(serde_json::to_string(&resolved)?)
+    }
+
+    // =========================================================================
+    // Readable Originals Migration, Title-to-File Rename & Sync Conflicts
+    // =========================================================================
+
+    /// Migrates legacy flat cached originals to `Originals/<UUID>/<storageFileName>` if needed.
+    pub async fn migrate_originals_to_readable_layout(&self) -> Result<u64, CharkleFfiError> {
+        let engine = Arc::clone(&self.engine);
+        let moved = self
+            .runtime
+            .spawn(async move { engine.migrate_originals_to_readable_layout_if_needed().await })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Readable originals migration task failed: {e}"),
+            })?;
+        Ok(moved as u64)
+    }
+
+    /// Drains any pending sync content conflicts into version stacks and returns resolved items as JSON.
+    pub async fn drain_pending_content_conflicts_json(&self) -> Result<String, CharkleFfiError> {
+        let engine = Arc::clone(&self.engine);
+        let resolved = self
+            .runtime
+            .spawn(async move { engine.resolve_pending_content_conflicts().await })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Conflict resolution task failed: {e}"),
+            })?;
+        Ok(serde_json::to_string(&resolved)?)
+    }
+
+    /// Computes the sanitized target `fileName` for a manual title rename while preserving extension case.
+    pub fn suggested_file_name_for_title(
+        &self,
+        current_file_name: String,
+        to_title: String,
+    ) -> String {
+        LiveCharkleEngine::suggested_original_file_name(&current_file_name, &to_title)
+    }
+
+    /// Renames an asset's `fileName` and local cached original to match a manually edited title.
+    pub fn rename_original_file_json(
+        &self,
+        asset_id: String,
+        to_title: String,
+    ) -> Result<String, CharkleFfiError> {
+        let updated = self
+            .engine
+            .rename_original_file(parse_uuid(&asset_id)?, &to_title)?;
+        Ok(serde_json::to_string(&updated)?)
     }
 
     // =========================================================================
@@ -1026,13 +1254,30 @@ impl AndroidEngineHandle {
     // =========================================================================
 
     pub fn sync_config_json(&self) -> Result<String, CharkleFfiError> {
-        Ok(serde_json::to_string(&self.engine.sync_config())?)
+        Ok(serde_json::to_string(&self.engine.read_sync_config()?)?)
     }
 
     pub fn save_sync_config_json(&self, config_json: String) -> Result<(), CharkleFfiError> {
         let config: DriveSyncConfig = serde_json::from_str(&config_json)?;
+        let _guard = lock_sync_config(&self.sync_config_write)?;
         self.engine.save_sync_config(config)?;
         Ok(())
+    }
+
+    /// Returns the committed config, or None when another writer changed the snapshot.
+    pub fn compare_and_save_sync_config_json(
+        &self,
+        expected_json: String,
+        updated_json: String,
+    ) -> Result<Option<String>, CharkleFfiError> {
+        let expected: DriveSyncConfig = serde_json::from_str(&expected_json)?;
+        let updated: DriveSyncConfig = serde_json::from_str(&updated_json)?;
+        let _guard = lock_sync_config(&self.sync_config_write)?;
+        if self.engine.read_sync_config()? != expected {
+            return Ok(None);
+        }
+        self.engine.save_sync_config(updated)?;
+        self.sync_config_json().map(Some)
     }
 }
 
@@ -1203,6 +1448,120 @@ impl AndroidEngineHandle {
         Ok(path.to_string_lossy().into_owned())
     }
 
+    /// Downloads (or returns cached) original for `asset_id` with strictly ordered monotonic byte
+    /// progress callbacks and per-consumer cancellation isolated from other active consumers.
+    pub async fn download_original_with_progress(
+        &self,
+        asset_id: String,
+        consumer_id: String,
+        listener: Option<Box<dyn AndroidOriginalDownloadProgressListener>>,
+    ) -> Result<String, CharkleFfiError> {
+        let id = parse_uuid(&asset_id)?;
+        let asset_id_upper = format_swift_uuid(&id);
+        let consumer_key = if consumer_id.trim().is_empty() {
+            format_swift_uuid(&Uuid::new_v4())
+        } else {
+            consumer_id.trim().to_string()
+        };
+
+        struct ConsumerCancellationGuard {
+            consumers: Arc<SyncMutex<HashMap<String, watch::Sender<bool>>>>,
+            key: String,
+            tx: watch::Sender<bool>,
+        }
+        impl Drop for ConsumerCancellationGuard {
+            fn drop(&mut self) {
+                self.tx.send_replace(true);
+                let mut guard = self
+                    .consumers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.remove(&self.key);
+            }
+        }
+
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        {
+            let mut guard = self
+                .original_download_consumers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = guard.insert(consumer_key.clone(), cancel_tx.clone()) {
+                prev.send_replace(true);
+            }
+        }
+        let _cancel_guard = ConsumerCancellationGuard {
+            consumers: Arc::clone(&self.original_download_consumers),
+            key: consumer_key,
+            tx: cancel_tx,
+        };
+
+        let progress_reporter: Option<charkle_core::sync::OriginalProgressReporter> =
+            listener.map(|cb| {
+                let cb: Arc<dyn AndroidOriginalDownloadProgressListener> = Arc::from(cb);
+                let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<(i64, Option<i64>)>();
+                let aid = asset_id_upper.clone();
+                self.runtime.spawn(async move {
+                    while let Some((received, expected)) = prx.recv().await {
+                        let cb_clone = Arc::clone(&cb);
+                        let aid_clone = aid.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            cb_clone.on_progress(aid_clone, received, expected);
+                        })
+                        .await;
+                    }
+                });
+                Arc::new(move |received: i64, expected: Option<i64>| {
+                    let _ = ptx.send((received, expected));
+                }) as charkle_core::sync::OriginalProgressReporter
+            });
+
+        let engine = Arc::clone(&self.engine);
+        let path = self
+            .runtime
+            .spawn(async move {
+                let wait_cancelled = async {
+                    if *cancel_rx.borrow() {
+                        return;
+                    }
+                    loop {
+                        if cancel_rx.changed().await.is_err() || *cancel_rx.borrow() {
+                            return;
+                        }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled => Err(CharkleFfiError::Cancelled {
+                        detail: "已取消原文件下载".to_string(),
+                    }),
+                    res = engine.original_path_or_download_with_progress(id, progress_reporter) => {
+                        res.map_err(CharkleFfiError::from)
+                    }
+                }
+            })
+            .await
+            .map_err(|e| CharkleFfiError::Internal {
+                detail: format!("Download task failed: {e}"),
+            })??;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    /// Cancels an active per-consumer original download started via `download_original_with_progress`.
+    pub fn cancel_original_download_consumer(&self, consumer_id: String) {
+        let key = consumer_id.trim();
+        if key.is_empty() {
+            return;
+        }
+        let guard = self
+            .original_download_consumers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.get(key) {
+            tx.send_replace(true);
+        }
+    }
+
     pub async fn sync_status_json(&self) -> Result<String, CharkleFfiError> {
         let engine = Arc::clone(&self.engine);
         let status = self
@@ -1227,6 +1586,28 @@ impl AndroidEngineHandle {
             .await
             .map_err(|e| CharkleFfiError::Internal {
                 detail: format!("Sync task failed: {e}"),
+            })??;
+        Ok(serde_json::to_string(&report)?)
+    }
+
+    pub async fn sync_scheduled_json(&self) -> Result<String, CharkleFfiError> {
+        // Keep the signal in the UniFFI future so Kotlin cancellation reaches the
+        // Rust task, which finishes any current transfer before it releases the lock.
+        struct CancelOnDrop(watch::Sender<bool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.send_replace(true);
+            }
+        }
+        let (signal, cancellation) = watch::channel(false);
+        let _cancel = CancelOnDrop(signal);
+        let engine = Arc::clone(&self.engine);
+        let report = self
+            .runtime
+            .spawn(async move { engine.sync_scheduled(cancellation).await })
+            .await
+            .map_err(|error| CharkleFfiError::Internal {
+                detail: format!("Scheduled sync task failed: {error}"),
             })??;
         Ok(serde_json::to_string(&report)?)
     }
@@ -1524,6 +1905,7 @@ impl AndroidEngineHandle {
             });
         }
         let engine = Arc::clone(&self.engine);
+        let sync_config_write = Arc::clone(&self.sync_config_write);
         let http = self.http.clone();
         let slot = Arc::clone(&self.loopback_auth);
         let status_json = self
@@ -1591,7 +1973,10 @@ impl AndroidEngineHandle {
                 )
                 .await?;
                 engine.oauth().save_token(&token).await?;
-                ensure_google_drive_backend_enabled(&engine);
+                {
+                    let _guard = lock_sync_config(&sync_config_write)?;
+                    ensure_google_drive_backend_enabled(&engine)?;
+                }
                 sync_signed_in_google_account(&engine).await;
                 let mut status = engine.sync_status().await;
                 hydrate_persisted_google_account(&engine, &mut status).await;
@@ -1770,6 +2155,7 @@ impl AndroidEngineHandle {
             });
         }
         let engine = Arc::clone(&self.engine);
+        let sync_config_write = Arc::clone(&self.sync_config_write);
         let http = self.http.clone();
         self.runtime
             .spawn(async move {
@@ -1788,7 +2174,10 @@ impl AndroidEngineHandle {
                 )
                 .await?;
                 engine.oauth().save_token(&token).await?;
-                ensure_google_drive_backend_enabled(&engine);
+                {
+                    let _guard = lock_sync_config(&sync_config_write)?;
+                    ensure_google_drive_backend_enabled(&engine)?;
+                }
                 sync_signed_in_google_account(&engine).await;
                 Ok::<(), CoreError>(())
             })
@@ -2906,12 +3295,16 @@ fn is_placeholder_local_library_path(raw: &str) -> bool {
     trimmed.is_empty() || trimmed == "./Charkle"
 }
 
-/// Ensures that once a user successfully signs in to Google Drive on Android, `driveConfig`
-/// has an explicit, enabled Google Drive backend profile persisted in `backends` (preserving
-/// `LEGACY_PRIMARY_ID` for legacy single-backend configs so existing remote sync cursors remain
-/// intact, while also recovering cleanly from pure-local or previously-disabled states).
-fn ensure_google_drive_backend_enabled(engine: &LiveCharkleEngine) -> DriveSyncConfig {
-    let mut cfg = engine.sync_config();
+fn lock_sync_config(lock: &SyncMutex<()>) -> Result<std::sync::MutexGuard<'_, ()>, CoreError> {
+    lock.lock()
+        .map_err(|_| CoreError::InvalidOperation("同步配置写入锁不可用".into()))
+}
+
+/// Enables Google Drive after sign-in, preserving existing backend IDs and sync cursors.
+fn ensure_google_drive_backend_enabled(
+    engine: &LiveCharkleEngine,
+) -> Result<DriveSyncConfig, CoreError> {
+    let mut cfg = engine.read_sync_config()?;
     let mut changed = false;
 
     if cfg.backends.is_empty() {
@@ -2971,10 +3364,10 @@ fn ensure_google_drive_backend_enabled(engine: &LiveCharkleEngine) -> DriveSyncC
     }
 
     if changed {
-        let _ = engine.save_sync_config(cfg);
-        engine.sync_config()
+        engine.save_sync_config(cfg)?;
+        engine.read_sync_config()
     } else {
-        cfg
+        Ok(cfg)
     }
 }
 
@@ -3719,7 +4112,7 @@ mod tests {
     use std::sync::Mutex;
 
     #[derive(Default)]
-    struct TestVault {
+    pub(super) struct TestVault {
         map: Mutex<HashMap<String, String>>,
     }
 
@@ -4279,12 +4672,35 @@ mod tests {
             .expect("quiet sync without token")
             .is_none());
 
-        let materialized = ensure_google_drive_backend_enabled(&handle.engine);
+        let stale_snapshot = handle.sync_config_json().unwrap();
+        let materialized = ensure_google_drive_backend_enabled(&handle.engine).unwrap();
         assert_eq!(materialized.backends.len(), 1);
         assert_eq!(materialized.backends[0].id, SyncBackendProfile::LEGACY_PRIMARY_ID);
         assert_eq!(materialized.backends[0].mode, DriveTransportMode::DirectApiWithGDirect);
         assert!(materialized.backends[0].is_enabled);
         assert!(materialized.backends[0].is_primary);
+
+        let mut interval_change = default_cfg;
+        interval_change.auto_sync_interval_seconds = 900;
+        assert!(handle
+            .compare_and_save_sync_config_json(
+                stale_snapshot,
+                serde_json::to_string(&interval_change).unwrap(),
+            )
+            .unwrap()
+            .is_none());
+        let current_snapshot = handle.sync_config_json().unwrap();
+        interval_change.backends = materialized.backends;
+        let committed = handle
+            .compare_and_save_sync_config_json(
+                current_snapshot,
+                serde_json::to_string(&interval_change).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        let committed: DriveSyncConfig = serde_json::from_str(&committed).unwrap();
+        assert_eq!(committed.auto_sync_interval_seconds, 900);
+        assert_eq!(committed.backends.len(), 1);
 
         // 2) Pure local-only config recovers cleanly to enabled Google Drive backend
         let local_only = DriveSyncConfig {
@@ -4296,7 +4712,7 @@ mod tests {
         handle
             .save_sync_config_json(serde_json::to_string(&local_only).unwrap())
             .expect("save local only");
-        let from_local = ensure_google_drive_backend_enabled(&handle.engine);
+        let from_local = ensure_google_drive_backend_enabled(&handle.engine).unwrap();
         assert_eq!(from_local.mode, DriveTransportMode::DirectApiWithGDirect);
         assert_eq!(from_local.backends.len(), 1);
         assert_eq!(from_local.backends[0].id, SyncBackendProfile::LEGACY_PRIMARY_ID);
@@ -4308,7 +4724,7 @@ mod tests {
         handle
             .save_sync_config_json(serde_json::to_string(&disabled_google).unwrap())
             .expect("save disabled google");
-        let reenabled = ensure_google_drive_backend_enabled(&handle.engine);
+        let reenabled = ensure_google_drive_backend_enabled(&handle.engine).unwrap();
         assert_eq!(reenabled.backends.len(), 1);
         assert!(reenabled.backends[0].is_enabled);
 
@@ -4332,7 +4748,7 @@ mod tests {
         handle
             .save_sync_config_json(serde_json::to_string(&webdav_only).unwrap())
             .expect("save webdav only");
-        let dual = ensure_google_drive_backend_enabled(&handle.engine);
+        let dual = ensure_google_drive_backend_enabled(&handle.engine).unwrap();
         assert_eq!(dual.backends.len(), 2);
         assert!(dual.backends.iter().any(|b| b.id == webdav_id && b.is_primary && b.is_enabled));
         assert!(dual.backends.iter().any(|b| {
@@ -4383,6 +4799,40 @@ mod tests {
             .await
             .expect("manual quiet sync")
             .is_none());
+    }
+
+    #[test]
+    fn version_picker_queries_compatible_assets_by_filename_and_bounds_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = AndroidEngineHandle::open(
+            dir.path().to_string_lossy().into_owned(),
+            Box::new(TestVault::default()),
+            None,
+        )
+        .unwrap();
+        let db = handle.engine.database();
+        let anchor = AssetRecord::new("Anchor", "cover.png");
+        db.put_asset(&anchor).unwrap();
+        let mut matching = AssetRecord::new("Untitled", "Sketch ÉTÉ.png");
+        matching.media_kind = MediaKind::DesignFile;
+        db.put_asset(&matching).unwrap();
+        let mut incompatible = AssetRecord::new("Untitled", "Sketch ÉTÉ.pdf");
+        incompatible.media_kind = MediaKind::Document;
+        db.put_asset(&incompatible).unwrap();
+        for i in 0..62 {
+            db.put_asset(&AssetRecord::new(format!("File {i}"), "unused.png"))
+                .unwrap();
+        }
+        let fetch = |query: &str| -> Vec<AssetRecord> {
+            let json = handle
+                .fetch_version_link_candidates_json(anchor.id.to_string(), query.into())
+                .unwrap();
+            serde_json::from_str(&json).unwrap()
+        };
+        assert_eq!(fetch("").len(), 60);
+        let candidates = fetch("etch été");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, matching.id);
     }
 
     #[tokio::test]
@@ -4669,5 +5119,108 @@ mod tests {
         let note_assets: Vec<AssetRecord> = serde_json::from_str(&note_json).unwrap();
         assert_eq!(note_assets.len(), 1);
         assert_eq!(note_assets[0].media_kind.raw_value(), "document");
+    }
+
+    #[tokio::test]
+    async fn batch_export_ffi_deduplicates_primaries_leases_cache_and_strictly_resolves_originals() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let handle = AndroidEngineHandle::open(
+            tmp.path().to_string_lossy().into_owned(),
+            Box::new(TestVault::default()),
+            None,
+        )
+        .expect("open handle");
+
+        // Create 40+ local assets (> old 32-item cap) including a 2-version stack with pinned v1.
+        let src_dir = tmp.path().join("src_batch");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let mut paths = Vec::new();
+        for idx in 0..40 {
+            let p = src_dir.join(format!("item_{idx:02}.txt"));
+            std::fs::write(&p, format!("Unique original payload #{idx}")).unwrap();
+            paths.push(p.to_string_lossy().into_owned());
+        }
+        let ingested_json = handle
+            .ingest_local_files_json(paths, None, None)
+            .await
+            .expect("ingest 40 items");
+        let ingested: Vec<AssetRecord> = serde_json::from_str(&ingested_json).unwrap();
+        assert_eq!(ingested.len(), 40);
+
+        let v1_id = charkle_core::wire::swift_codec::format_swift_uuid(&ingested[0].id);
+        let v2_id = charkle_core::wire::swift_codec::format_swift_uuid(&ingested[1].id);
+        let join_mutation = json!({
+            "action": "join",
+            "assetIDs": [v2_id],
+            "targetAssetOrGroupID": v1_id,
+            "pinAsPrimary": false,
+            "adoptTargetFolder": true
+        });
+        let _ = handle
+            .manage_version_stack_json(join_mutation.to_string())
+            .await
+            .expect("join stack");
+        // Explicitly pin v1 as primary so v2 maps to v1 when exact_version == false.
+        let pin_mutation = json!({
+            "action": "setPrimary",
+            "assetIDs": [v1_id],
+            "primaryAssetID": v1_id
+        });
+        let _ = handle
+            .manage_version_stack_json(pin_mutation.to_string())
+            .await
+            .expect("pin v1 primary");
+
+        // Select v2 first, then items 2..40, plus duplicate v1 at the end (41 inputs -> 39 unique primaries, no 32 cap).
+        let mut selection: Vec<String> = Vec::new();
+        selection.push(v2_id.clone());
+        for item in &ingested[2..] {
+            selection.push(charkle_core::wire::swift_codec::format_swift_uuid(&item.id));
+        }
+        selection.push(v1_id.clone());
+
+        let deduped = handle
+            .deduplicate_export_asset_ids(selection.clone(), false)
+            .expect("dedup primaries");
+        assert_eq!(deduped.len(), 39);
+        assert_eq!(deduped[0], v1_id, "v2 should map to pinned primary v1 in first-seen position");
+
+        let exact = handle
+            .deduplicate_export_asset_ids(selection, true)
+            .expect("dedup exact");
+        assert_eq!(exact.len(), 40);
+        assert_eq!(exact[0], v2_id);
+        assert_eq!(exact[39], v1_id);
+
+        // Lease, batch touch, and strict cached original lookup (never returns thumbnails).
+        let lease_token = handle
+            .begin_original_cache_lease(deduped.clone())
+            .expect("begin lease")
+            .expect("non-empty lease token");
+        handle
+            .touch_cached_originals(deduped.clone())
+            .expect("batch touch");
+        let cached_json = handle
+            .cached_original_paths_json(deduped.clone())
+            .expect("cached original paths");
+        let cached_map: BTreeMap<String, String> = serde_json::from_str(&cached_json).unwrap();
+        assert_eq!(cached_map.len(), 39);
+        for path in cached_map.values() {
+            assert!(
+                !path.contains("/Thumbnails/") && !path.contains("/Previews/"),
+                "strict cached original lookup must never return thumbnail path: {path}"
+            );
+            assert!(std::path::Path::new(path).is_file());
+        }
+        handle
+            .end_original_cache_lease(lease_token)
+            .expect("end lease");
+
+        // Local cached hit via download_original_with_progress resolves cleanly.
+        let resolved = handle
+            .download_original_with_progress(v1_id.clone(), "consumer-1".to_string(), None)
+            .await
+            .expect("cached fast-path download");
+        assert!(std::path::Path::new(&resolved).is_file());
     }
 }

@@ -856,7 +856,7 @@ private fun InboxVideoHeroContent(
         }
         loadingLocalVideo = true
         val resolved = withContext(Dispatchers.IO) {
-            store.resolveOriginalFile(asset.id)
+            store.resolveStrictOriginalFile(asset.id).getOrNull()
         }
         localVideoFile = resolved
         resolvedLocalToken = localRetryToken
