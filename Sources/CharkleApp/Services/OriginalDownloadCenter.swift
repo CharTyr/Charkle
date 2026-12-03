@@ -41,6 +41,18 @@ final class OriginalDownloadCenter {
 
         let file: File
         var status = Status.waiting
+        var delivery: MasonryDragFeedback.Outcome?
+        var canRetryDownload: Bool {
+            if case .failed = status { return true }
+            return delivery == .timedOut
+        }
+        var hasIssue: Bool {
+            if canRetryDownload { return true }
+            return switch delivery {
+            case .writeFailed, .savedWithDifferentName: true
+            default: false
+            }
+        }
         var startedAt: Date?
         var bytes: Int64 = 0
         var expected: Int64?
@@ -55,9 +67,11 @@ final class OriginalDownloadCenter {
         let showsSuccessSummary: Bool
         let startedAt = Date()
         var items: [Item]
-        var isActive: Bool { items.contains { $0.status.isActive } }
+        var awaitingDelivery: Bool
+        var hasPendingDownloads: Bool { items.contains { $0.status.isActive } }
+        var isActive: Bool { awaitingDelivery || hasPendingDownloads }
         var activeItems: [Item] { items.filter { if case .downloading = $0.status { true } else { false } } }
-        var failedItems: [Item] { items.filter { if case .failed = $0.status { true } else { false } } }
+        var failedItems: [Item] { items.filter(\.hasIssue) }
         var completed: Int { items.count(where: { if case .completed = $0.status { true } else { false } }) }
     }
 
@@ -85,7 +99,9 @@ final class OriginalDownloadCenter {
         work = OriginalDownloadWork(parallelism: max(1, parallelism), download: download)
     }
 
-    func start(_ files: [File], source: Source, showsSuccessSummary: Bool = false) -> Request {
+    func start(
+        _ files: [File], source: Source, showsSuccessSummary: Bool = false, awaitingDelivery: Bool = false
+    ) -> Request {
         var seen = Set<UUID>()
         let files = files.filter { seen.insert($0.id).inserted }
         let id = UUID()
@@ -102,8 +118,8 @@ final class OriginalDownloadCenter {
         let request = Request(id: id, tickets: Dictionary(uniqueKeysWithValues: submissions.map { ($0.0.id, $0.1) }))
         guard !files.isEmpty else { return request }
         batches.append(Batch(
-            id: id, source: source, showsSuccessSummary: showsSuccessSummary || source == .drag,
-            items: files.map { Item(file: $0) }
+            id: id, source: source, showsSuccessSummary: showsSuccessSummary || (source == .drag && !awaitingDelivery),
+            items: files.map { Item(file: $0) }, awaitingDelivery: awaitingDelivery
         ))
         requests[id] = request
         Task.detached { await work.submit(submissions, batchID: id) }
@@ -114,15 +130,28 @@ final class OriginalDownloadCenter {
 
     @discardableResult
     func retry(_ id: UUID) -> Request? {
-        guard let batch = batches.first(where: { $0.id == id }), !batch.isActive, !batch.failedItems.isEmpty else {
-            return nil
+        guard let batch = batches.first(where: { $0.id == id }), !batch.isActive else { return nil }
+        let files = batch.failedItems.filter(\.canRetryDownload).map(\.file)
+        guard !files.isEmpty else { return nil }
+        batches.removeAll { $0.id == id && !$0.failedItems.contains(where: { !$0.canRetryDownload }) }
+        if let index = batches.firstIndex(where: { $0.id == id }) {
+            batches[index].items.removeAll(where: \.canRetryDownload)
         }
-        dismiss(id)
-        return start(batch.failedItems.map(\.file), source: batch.source, showsSuccessSummary: true)
+        return start(files, source: batch.source, showsSuccessSummary: true)
     }
 
     func dismiss(_ id: UUID) {
         batches.removeAll { $0.id == id && !$0.isActive }
+    }
+
+    func finishDelivery(_ id: UUID, outcomes: [UUID: MasonryDragFeedback.Outcome]) {
+        guard let index = batches.firstIndex(where: { $0.id == id }), batches[index].awaitingDelivery else { return }
+        batches[index].awaitingDelivery = false
+        for itemIndex in batches[index].items.indices {
+            let fileID = batches[index].items[itemIndex].id
+            batches[index].items[itemIndex].delivery = outcomes[fileID]
+        }
+        updateBatch(at: index)
     }
 
     private func update(_ event: OriginalDownloadTicket.Event, batchID: UUID, fileID: UUID) {
@@ -150,21 +179,38 @@ final class OriginalDownloadCenter {
             item.status = .cancelled
         }
         batches[batchIndex].items[index] = item
-        let batch = batches[batchIndex]
-        if batch.isActive {
+        updateBatch(at: batchIndex)
+    }
+
+    private func updateBatch(at index: Int) {
+        let batch = batches[index]
+        if batch.hasPendingDownloads {
             if Date().timeIntervalSince(lastBackgroundUpdate) >= 1 {
                 lastBackgroundUpdate = Date()
                 onBackgroundStatus?("正在准备原文件 \(batch.completed)/\(batch.items.count)…", true)
             }
             return
         }
-        requests.removeValue(forKey: batchID)
+        if batch.awaitingDelivery {
+            onBackgroundStatus?("正在交付原文件…", true)
+            return
+        }
+        requests.removeValue(forKey: batch.id)
         if !batch.failedItems.isEmpty {
-            onBackgroundStatus?("\(batch.failedItems.count) 项原文件下载失败", false)
+            let downloadFailures = batch.items.count { if case .failed = $0.status { true } else { false } }
+            let deliveryIssues = batch.failedItems.count - downloadFailures
+            let messages = [
+                downloadFailures > 0 ? "\(downloadFailures) 项原文件下载失败" : nil,
+                deliveryIssues > 0 ? "\(deliveryIssues) 项原文件交付需处理" : nil
+            ].compactMap { $0 }
+            onBackgroundStatus?(messages.joined(separator: "；"), false)
+        } else if batch.items.contains(where: { $0.delivery == .cancelled }) {
+            onBackgroundStatus?("已取消原文件交付", false)
         } else if batch.completed == batch.items.count {
-            batches.remove(at: batchIndex)
-            let message = "已下载 \(batch.completed) 项原文件"
-            if batch.showsSuccessSummary { onSummary?(message) }
+            batches.remove(at: index)
+            let delivered = batch.items.count { $0.delivery == .delivered }
+            let message = delivered > 0 ? "已导出 \(delivered) 项原文件" : "已下载 \(batch.completed) 项原文件"
+            if batch.showsSuccessSummary || delivered == batch.items.count { onSummary?(message) }
             onBackgroundStatus?(message, false)
         } else {
             onBackgroundStatus?("已取消原文件下载", false)

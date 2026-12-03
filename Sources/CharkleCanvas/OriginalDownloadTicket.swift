@@ -22,6 +22,7 @@ package nonisolated final class OriginalDownloadTicket: Sendable {
     private struct State {
         var result: Result<URL, Error>?
         var waiters: [CheckedContinuation<URL, Error>] = []
+        var completionObservers: [@Sendable () -> Void] = []
         var bytes: Int64 = 0
         var expected: Int64?
         var progress: Progress?
@@ -92,14 +93,15 @@ package nonisolated final class OriginalDownloadTicket: Sendable {
 
     @discardableResult
     package func finish(_ result: Result<URL, Error>, bytes: Int64 = 0) -> Bool {
-        let waiters = state.withLock { state -> [CheckedContinuation<URL, Error>]? in
+        let listeners = state.withLock { state -> ([CheckedContinuation<URL, Error>], [@Sendable () -> Void])? in
             guard state.result == nil else { return nil }
             state.result = result
-            let waiters = state.waiters
+            let listeners = (state.waiters, state.completionObservers)
             state.waiters.removeAll()
-            return waiters
+            state.completionObservers.removeAll()
+            return listeners
         }
-        guard let waiters else { return false }
+        guard let (waiters, observers) = listeners else { return false }
         switch result {
         case .success: didUpdate(.completed(bytes))
         case .failure(is CancellationError): didUpdate(.cancelled)
@@ -108,7 +110,17 @@ package nonisolated final class OriginalDownloadTicket: Sendable {
         pending.leave()
         CFRunLoopWakeUp(CFRunLoopGetMain())
         for waiter in waiters { waiter.resume(with: result) }
+        for observer in observers { observer() }
         return true
+    }
+
+    func observeCompletion(_ observer: @escaping @Sendable () -> Void) {
+        let completed = state.withLock {
+            guard $0.result == nil else { return true }
+            $0.completionObservers.append(observer)
+            return false
+        }
+        if completed { observer() }
     }
 
     package func cancel() {
@@ -132,7 +144,7 @@ package nonisolated final class OriginalDownloadTicket: Sendable {
         return state.withLock { $0.result }
     }
 
-    /// Timed wait used off the main thread or when a nested re-entrant request shares an active wait.
+    /// Timed wait used by background callers and when the main loop has no event sources.
     func wait(until deadline: Date) -> Result<URL, Error>? {
         if let existing = currentResult { return existing }
         let remaining = deadline.timeIntervalSinceNow

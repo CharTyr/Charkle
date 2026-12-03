@@ -1600,14 +1600,16 @@ public final class LibraryStore {
             asset: { [weak self] id in self?.allAssetsByID[id] },
             leaseOriginals: { [engine] ids in engine.leaseOriginals(for: ids) },
             cachedOriginal: { [engine] asset in engine.cachedOriginalURL(for: asset) },
-            prefetch: { [weak self] assets in
-                guard let self, !assets.isEmpty else { return [:] }
+            prepareCloudDrag: { [weak self] assets in
+                guard let self else { return nil }
                 let files = assets.map { OriginalDownloadCenter.File(id: $0.id, asset: $0) }
-                return originalDownloads.start(files, source: .drag).tickets
-            },
-            onIncomplete: { [weak coordinator] report in
-                guard let toast = Self.dragIncompleteToast(for: report) else { return }
-                coordinator?.showToast(toast.message, icon: toast.icon, tone: toast.tone)
+                let request = originalDownloads.start(files, source: .drag, awaitingDelivery: true)
+                return MasonryDragFeedback(tickets: request.tickets, onDelivery: { [weak self] outcomes in
+                    self?.originalDownloads.finishDelivery(request.id, outcomes: outcomes)
+                }, onIncomplete: { [weak coordinator] report in
+                    guard let toast = Self.dragIncompleteToast(for: report) else { return }
+                    coordinator?.showToast(toast.message, icon: toast.icon, tone: toast.tone)
+                })
             }
         )
     }
@@ -1616,6 +1618,7 @@ public final class LibraryStore {
         var messages: [String] = []
         let downloadFailures = max(0, report.failed - report.renamed.count)
         if downloadFailures > 0 { messages.append("\(downloadFailures) 项原文件下载失败，未导出") }
+        if report.writeFailed > 0 { messages.append("\(report.writeFailed) 项原文件无法写入目标位置") }
         if report.timedOut > 0 { messages.append("\(report.timedOut) 项原文件还在下载，下载完成后再拖一次即可") }
         messages.append(contentsOf: report.renamed)
         if report.downloading > 0, report.downloaded > 0 {
@@ -1626,7 +1629,7 @@ public final class LibraryStore {
             messages.append("\(report.downloaded) 项原文件已下载，再拖一次即可")
         }
         guard !messages.isEmpty else { return nil }
-        let isWarning = report.failed > 0 || report.timedOut > 0 || !report.renamed.isEmpty
+        let isWarning = report.failed > 0 || report.writeFailed > 0 || report.timedOut > 0 || !report.renamed.isEmpty
         return (
             message: messages.joined(separator: "；"),
             icon: isWarning ? "exclamationmark.triangle" : "arrow.down.circle",
@@ -1762,7 +1765,7 @@ public final class LibraryStore {
     }
 
     @concurrent
-    private static func cachedPasteboardFiles(
+    static func cachedPasteboardFiles(
         _ candidates: [(AssetRecord, [URL])],
         engine: any CharkleEngineProtocol
     ) async -> ([UUID: URL], [UUID]) {
@@ -1770,11 +1773,15 @@ public final class LibraryStore {
         var cachedIDs: [UUID] = []
         for (asset, syncFiles) in candidates {
             guard !Task.isCancelled else { break }
-            if let syncFile = syncFiles.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
-                urls[asset.id] = syncFile
-            } else if let original = engine.cachedOriginalURL(for: asset) {
+            if let original = engine.cachedOriginalURL(for: asset) {
                 urls[asset.id] = original
                 cachedIDs.append(asset.id)
+            } else if !asset.contentHash.isEmpty, let syncFile = syncFiles.first(where: { url in
+                !Task.isCancelled
+                    && (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                    && (try? LocalImportTransfer.sha256Hex(of: url)) == asset.contentHash
+            }) {
+                urls[asset.id] = syncFile
             }
         }
         return (urls, cachedIDs)

@@ -119,8 +119,7 @@ struct OriginalDownloadCenterTests {
         #expect(pasteboard.string(forType: .fileURL) == nil)
         #expect(ContinuousClock.now - pbHoverStart < .milliseconds(100))
 
-        // Allow the async re-arm block to run before mouse-up drop.
-        try await Task.sleep(for: .milliseconds(30))
+        // Mouse-up and download completion can arrive before the queued rearm gets a turn.
         mouseDown.withLock { $0 = false }
         ticket.finish(.success(source))
 
@@ -287,8 +286,7 @@ struct OriginalDownloadCenterTests {
         #expect(failureToast.message == "1 项原文件下载失败，未导出")
         #expect(failureToast.tone == .warning)
 
-        // 2. Re-entrancy guard: a second `.fileURL` request arriving on MainActor while the session
-        // is already pumping reuses the shared deadline without starting a nested pump.
+        // The nested request must service main-run-loop work under the shared deadline.
         let assetA = AssetRecord(title: "A", fileName: "a.png")
         let assetB = AssetRecord(title: "B", fileName: "b.png")
         let ticketA = OriginalDownloadTicket(lease: nil, didUpdate: { _ in }, didCancel: {})
@@ -298,7 +296,7 @@ struct OriginalDownloadCenterTests {
             tickets: [assetA.id: ticketA, assetB.id: ticketB],
             settleDelay: .milliseconds(40)
         ) { reentrantReports.append($0) }
-        let sharedWaiter = MasonryDragFileURLWaiter(timeout: 5)
+        let sharedWaiter = MasonryDragFileURLWaiter(timeout: 1)
         let writerA = MasonryOriginalFilePromise(
             asset: assetA,
             ticket: ticketA,
@@ -322,22 +320,19 @@ struct OriginalDownloadCenterTests {
         // on the main run loop) so it fires re-entrantly inside writerA's run-loop pump.
         CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
             sawPumping.withLock { $0 = sharedWaiter.isPumping && MasonryDragFileURLWaiter.isWaitingOnMainThread }
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+                ticketB.finish(.success(fileB))
+                ticketA.finish(.success(fileA))
+            }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
             let resolvedB = writerB.pasteboardPropertyList(forType: .fileURL) as? String
             nestedResult.withLock { $0 = resolvedB }
         }
         CFRunLoopWakeUp(CFRunLoopGetMain())
-        let finishTask = Task.detached {
-            try? await Task.sleep(for: .milliseconds(40))
-            ticketB.finish(.success(fileB))
-            try? await Task.sleep(for: .milliseconds(40))
-            ticketA.finish(.success(fileA))
-        }
 
         let resolvedA = writerA.pasteboardPropertyList(forType: .fileURL) as? String
-        await finishTask.value
 
         #expect(sawPumping.withLock { $0 } == true)
-        #expect(sharedWaiter.pumpEntryCount == 1)
         #expect(!MasonryDragFileURLWaiter.isWaitingOnMainThread)
         #expect(resolvedA == fileA.absoluteString)
         #expect(nestedResult.withLock { $0 } == fileB.absoluteString)
@@ -388,6 +383,7 @@ struct OriginalDownloadCenterTests {
         #expect(error.withLock { ($0 as? CocoaError)?.code } == .fileWriteFileExists)
         #expect(try Data(contentsOf: promised) == Data([2]))
         #expect(try Data(contentsOf: renamed) == Data([1]))
+        feedback.dragEnded()
         try await waitUntil { !reports.isEmpty }
         #expect(reports == [MasonryDragReport(
             failed: 1,
@@ -398,25 +394,149 @@ struct OriginalDownloadCenterTests {
         #expect(toast.tone == .warning)
     }
 
-    @Test func laterDragFailureGetsANewIncrementalReport() async throws {
+    @Test func waitsForQueuedAndSequentialPromisesBeforeReportingFailuresOnce() async throws {
         let first = UUID()
         let second = UUID()
-        let firstTicket = OriginalDownloadTicket(lease: nil, didUpdate: { _ in }, didCancel: {})
-        let secondTicket = OriginalDownloadTicket(lease: nil, didUpdate: { _ in }, didCancel: {})
+        let third = UUID()
+        let ticket = OriginalDownloadTicket(lease: nil, didUpdate: { _ in }, didCancel: {})
         var reports: [MasonryDragReport] = []
-        // Exercise the real 2-second settle window so a failure arriving >2s later emits a new incremental report.
-        let feedback = MasonryDragFeedback(tickets: [first: firstTicket, second: secondTicket]) { report in
-            reports.append(report)
-        }
+        let feedback = MasonryDragFeedback(
+            tickets: [first: ticket, second: ticket, third: ticket],
+            settleDelay: .milliseconds(20),
+            requestWindow: .seconds(15)
+        ) { reports.append($0) }
+
         feedback.begin(first)
         feedback.end(first, outcome: .failed)
-        try await waitUntil { reports.count == 1 }
-        #expect(reports[0] == MasonryDragReport(failed: 1))
+        feedback.markRequested(second)
+        feedback.dragEnded()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(reports.isEmpty)
 
-        feedback.begin(second)
+        feedback.begin(second, promise: true)
         feedback.end(second, outcome: .failed)
-        try await waitUntil { reports.count == 2 }
-        #expect(reports.map(\.failed) == [1, 1])
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(reports.isEmpty)
+
+        feedback.begin(third)
+        feedback.end(third, outcome: .failed)
+        try await waitUntil { reports.count == 1 }
+        #expect(reports == [MasonryDragReport(failed: 3)])
+    }
+
+    @Test func acceptedDropWaitsForTheFirstDelayedRequest() async throws {
+        let id = UUID()
+        let ticket = OriginalDownloadTicket(lease: nil, didUpdate: { _ in }, didCancel: {})
+        var reports: [MasonryDragReport] = []
+        let feedback = MasonryDragFeedback(
+            tickets: [id: ticket], settleDelay: .milliseconds(20), requestWindow: .seconds(10)
+        ) { reports.append($0) }
+
+        feedback.dragEnded(acceptedByTarget: true)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(reports.isEmpty)
+        feedback.begin(id)
+        feedback.end(id, outcome: .failed)
+        try await waitUntil { reports.count == 1 }
+        #expect(reports == [MasonryDragReport(failed: 1)])
+    }
+
+    @Test func activityKeepsDeliveryTimeoutAfterDownloadCompletes() async throws {
+        let id = UUID()
+        let (ready, completion) = AsyncStream<Void>.makeStream()
+        defer { completion.finish() }
+        let center = OriginalDownloadCenter { _ in
+            var iterator = ready.makeAsyncIterator()
+            _ = await iterator.next()
+            return URL(fileURLWithPath: "/unused/charkle-original")
+        }
+        let request = center.start(
+            [OriginalDownloadCenter.File(id: id, asset: nil)], source: .drag, awaitingDelivery: true
+        )
+        center.finishDelivery(request.id, outcomes: [id: .timedOut])
+        #expect(center.batches.first?.failedItems.first?.delivery == .timedOut)
+        #expect(center.batches.first?.hasPendingDownloads == true)
+
+        completion.yield()
+        try await waitUntil { center.batches.first?.isActive == false }
+        #expect(center.batches.first?.completed == 1)
+        #expect(center.batches.first?.failedItems.first?.delivery == .timedOut)
+    }
+
+    @Test func holdsDownloadActivityUntilDeliveryAndRetainsWriteFailure() async throws {
+        let folder = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let original = folder.appending(path: "original.png")
+        try Data([1, 2, 3]).write(to: original)
+        let asset = AssetRecord(title: "Original", fileName: "original.png")
+        let center = OriginalDownloadCenter { _ in original }
+        var summaries: [String] = []
+        var reports: [MasonryDragReport] = []
+        center.onSummary = { summaries.append($0) }
+        let request = center.start(
+            [OriginalDownloadCenter.File(id: asset.id, asset: asset)], source: .drag, awaitingDelivery: true
+        )
+        let ticket = try #require(request.tickets[asset.id])
+        _ = try await ticket.value()
+        try await waitUntil { center.batches.first?.completed == 1 }
+        #expect(center.batches.first?.isActive == true)
+        #expect(summaries.isEmpty)
+
+        let feedback = MasonryDragFeedback(tickets: request.tickets, onDelivery: { outcomes in
+            center.finishDelivery(request.id, outcomes: outcomes)
+        }, onIncomplete: { reports.append($0) })
+        let writer = MasonryOriginalFilePromise(asset: asset, ticket: ticket, internalIDs: nil, feedback: feedback)
+        let delegate = try #require(writer.delegate)
+        let destination = folder.appending(path: "missing-parent/original.png")
+        let error = Mutex<(any Error)?>(nil)
+        delegate.filePromiseProvider(writer, writePromiseTo: destination) { completion in
+            error.withLock { $0 = completion }
+        }
+        feedback.dragEnded()
+        try await waitUntil { !reports.isEmpty }
+
+        #expect(error.withLock { $0 != nil })
+        #expect(!FileManager.default.fileExists(atPath: destination.path))
+        #expect(summaries.isEmpty)
+        #expect(reports == [MasonryDragReport(writeFailed: 1)])
+        let batch = try #require(center.batches.first)
+        let item = try #require(batch.failedItems.first)
+        #expect(!batch.isActive)
+        #expect(item.id == asset.id)
+        #expect(!item.canRetryDownload)
+        guard case .writeFailed(let reason) = item.delivery else {
+            Issue.record("Expected a delivery write failure")
+            return
+        }
+        #expect(!reason.isEmpty)
+    }
+
+    @Test func clipboardPreparationPrefersSelectedCacheAndValidatesSyncFallback() async throws {
+        let folder = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = folder.appending(path: "Cover.txt")
+        let synced = folder.appending(path: "Sync/Inbox/Cover.txt")
+        try FileManager.default.createDirectory(at: synced.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("selected original".utf8).write(to: source)
+        try Data("unrelated contents".utf8).write(to: synced)
+        let engine = try BackendFixture.makeEngine(folder.appending(path: "Library"))
+        let imported = try await engine.ingest([.fileURL(source)], targetFolderID: nil, targetBoardID: nil)
+        let asset = try #require(imported.first)
+        let original = try #require(engine.cachedOriginalURL(for: asset))
+
+        let (cached, touched) = await LibraryStore.cachedPasteboardFiles([(asset, [synced])], engine: engine)
+        #expect(cached[asset.id] == original)
+        #expect(touched == [asset.id])
+
+        try FileManager.default.removeItem(at: original)
+        let (rejected, _) = await LibraryStore.cachedPasteboardFiles([(asset, [synced])], engine: engine)
+        #expect(rejected.isEmpty)
+
+        try FileManager.default.copyItem(at: source, to: synced.deletingLastPathComponent().appending(path: "verified.txt"))
+        let verified = synced.deletingLastPathComponent().appending(path: "verified.txt")
+        let (accepted, cacheHits) = await LibraryStore.cachedPasteboardFiles([(asset, [synced, verified])], engine: engine)
+        #expect(accepted[asset.id] == verified)
+        #expect(cacheHits.isEmpty)
     }
 
     @Test func unrequestedCloudDragReportsDownloadingOrDownloadedOnce() async throws {
@@ -502,7 +622,7 @@ struct OriginalDownloadCenterTests {
         var combinedReports: [MasonryDragReport] = []
         let combinedFeedback = MasonryDragFeedback(
             tickets: [brokenID: brokenTicket, waitingID: waitingTicket],
-            settleDelay: .milliseconds(60)
+            requestWindow: .milliseconds(60)
         ) { combinedReports.append($0) }
         combinedFeedback.begin(brokenID)
         combinedFeedback.end(brokenID, outcome: .failed)

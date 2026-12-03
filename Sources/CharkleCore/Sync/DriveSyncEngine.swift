@@ -1096,10 +1096,8 @@ public final actor DriveSyncEngine {
         defer { try? FileManager.default.removeItem(at: target) }
         try await transport.downloadFile(fileID: remote, to: target)
         try Task.checkCancellation()
-        if remoteFileIDOverride != nil, !asset.contentHash.isEmpty,
-           try MediaPipeline.digests(target).sha256 != asset.contentHash {
-            throw DriveTransportError.invalidResponse("副后端原件内容与素材记录不一致。")
-        }
+        let downloadedHash = try await Self.downloadedOriginalHash(target)
+        try Task.checkCancellation()
         return try await database.transaction { [media] store in
             guard var current = try store.asset(id: assetID),
                   (remoteFileIDOverride != nil || current.driveFileID == remote) else {
@@ -1107,9 +1105,12 @@ public final actor DriveSyncEngine {
             }
             if try store.pendingContentAssetIDs(matching: assetID).contains(assetID) {
                 if let cached = media.cachedOriginal(for: current) { return cached }
-                guard try MediaPipeline.digests(target).sha256 == current.contentHash else {
+                guard downloadedHash == current.contentHash else {
                     throw Self.missingPendingOriginal
                 }
+            }
+            guard current.contentHash.isEmpty || downloadedHash == current.contentHash else {
+                throw DriveTransportError.invalidResponse("原文件内容与素材记录不一致，请同步素材库后重试。")
             }
             let url = try media.installOriginal(target, for: current)
             current.isLocalOriginalCached = true
@@ -1117,6 +1118,11 @@ public final actor DriveSyncEngine {
             try store.touchOriginal(assetID)
             return url
         }
+    }
+
+    @concurrent
+    private static func downloadedOriginalHash(_ file: URL) async throws -> String {
+        try MediaPipeline.digests(file).sha256
     }
 
     /// Executes a single-request Google Drive `changes.list` check when the transport supports a global

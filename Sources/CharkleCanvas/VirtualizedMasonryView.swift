@@ -4640,10 +4640,7 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
         let lease = export?.leaseOriginals(Set(exportAssets.map(\.id)))
         let originals = exportAssets.map { ($0, export?.cachedOriginal($0)) }
         let uncached = originals.compactMap { asset, url in url == nil ? asset : nil }
-        let downloads = callbacks.dragExport?.prefetch(uncached) ?? [:]
-        let feedback = (!downloads.isEmpty ? callbacks.dragExport : nil).map {
-            MasonryDragFeedback(tickets: downloads, onIncomplete: $0.onIncomplete)
-        }
+        let feedback = uncached.isEmpty ? nil : export?.prepareCloudDrag(uncached)
         let fileURLWaiter = MasonryDragFileURLWaiter()
 
         // Keep all selected IDs on item 0. File export uses only the deduplicated primaries.
@@ -4656,7 +4653,7 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
                 item.setString(url.absoluteString, forType: .fileURL)
                 if let internalIDs { item.setString(internalIDs, forType: CharkleDragIdentifiers.internalPasteboardType) }
                 writers.append((asset.id, item))
-            } else if let ticket = downloads[asset.id], let feedback {
+            } else if let feedback, let ticket = feedback.tickets[asset.id] {
                 writers.append((asset.id, MasonryOriginalFilePromise(
                     asset: asset,
                     ticket: ticket,
@@ -4718,7 +4715,7 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
             }
             if let feedback = active.feedback {
                 let droppedInApp = operation == .move || Self.isPointInsideOwnWindow(screenPoint)
-                feedback.dragEnded(droppedInApp: droppedInApp)
+                feedback.dragEnded(droppedInApp: droppedInApp, acceptedByTarget: !operation.isEmpty)
             }
         }
         clearDragReorderState()

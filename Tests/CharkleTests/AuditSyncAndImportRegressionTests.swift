@@ -135,6 +135,40 @@ struct AuditSyncAndImportRegressionTests {
         #expect(try Data(contentsOf: result) == bytes)
     }
 
+    @Test("An original download rejects stale remote bytes without seeding the cache")
+    func originalDownloadRejectsAContentHashMismatch() async throws {
+        let directory = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let remote = InMemoryDriveTransport()
+        let engine = try BackendFixture.makeEngine(directory.appending(path: "Library"), transport: remote)
+        try await engine.saveSyncConfig(BackendFixture.syncConfig())
+        let asset = try #require(try await engine.ingest(
+            [.textSnippet(title: "Draft", text: "Expected original", sourceURL: nil)],
+            targetFolderID: nil, targetBoardID: nil
+        ).first)
+        _ = try await engine.syncNow()
+        let bound = try #require(try await engine.fetchAsset(id: asset.id))
+        let binding = try #require(bound.driveFileID)
+        let original = try await engine.originalURL(for: asset.id)
+        let originalBytes = try Data(contentsOf: original)
+        let media = await engine.media
+        try media.removeOriginalEntry(at: original)
+
+        let root = try await remote.findOrCreateFolder(named: "Charkle", parentID: "root")
+        let inbox = try await remote.findOrCreateFolder(named: "Inbox", parentID: root.id)
+        _ = try await remote.uploadData(Data("New remote bytes".utf8), name: bound.fileName,
+                                        mimeType: bound.mimeType, parentID: inbox.id, existingFileID: binding)
+        await #expect(throws: DriveTransportError.self) {
+            try await engine.originalURL(for: asset.id)
+        }
+        #expect(engine.cachedOriginalURL(for: bound) == nil)
+
+        _ = try await remote.uploadData(originalBytes, name: bound.fileName, mimeType: bound.mimeType,
+                                        parentID: inbox.id, existingFileID: binding)
+        let restored = try await engine.originalURL(for: asset.id)
+        #expect(try Data(contentsOf: restored) == originalBytes)
+    }
+
     @Test("P0: Retargeting secondary backend from Dir A to Dir B initializes B and never deletes old originals in A")
     func secondaryBackendRootSwitchPreservesOldRootAndInitializesNewRoot() async throws {
         let root = try makeTempDir("charkle-audit-retarget")

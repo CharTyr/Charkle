@@ -44,10 +44,10 @@ struct OriginalDownloadActivityView: View {
                 Label(batch.source.rawValue, systemImage: "arrow.down.circle")
                     .font(CharkleTheme.text(.body, weight: .semibold))
                 Spacer()
-                if batch.isActive {
+                if batch.hasPendingDownloads {
                     Button("取消") { center.cancel(batch.id) }
                         .buttonStyle(CharkleButtonStyle(.subtle, size: .xs))
-                } else {
+                } else if !batch.isActive {
                     Button {
                         center.dismiss(batch.id)
                         expanded.remove(batch.id)
@@ -66,7 +66,9 @@ struct OriginalDownloadActivityView: View {
             HStack {
                 Text(summary)
                 Spacer()
-                if batch.isActive, hasBytes, transferred > 0 {
+                if batch.awaitingDelivery, !batch.hasPendingDownloads {
+                    Text("正在交付原文件…")
+                } else if batch.hasPendingDownloads, hasBytes, transferred > 0 {
                     let rate = Double(transferred) / max(1, now.timeIntervalSince(batch.startedAt))
                     if useBytes, total > transferred {
                         let remainingSeconds = Double(total - transferred) / rate
@@ -99,12 +101,14 @@ struct OriginalDownloadActivityView: View {
             if !batch.failedItems.isEmpty {
                 detailRows(batch.failedItems)
                 HStack(spacing: 8) {
-                    Button("重试失败项") {
-                        expanded.remove(batch.id)
-                        center.retry(batch.id)
+                    if batch.failedItems.contains(where: \.canRetryDownload) {
+                        Button("重试失败项") {
+                            expanded.remove(batch.id)
+                            center.retry(batch.id)
+                        }
+                        .buttonStyle(CharkleButtonStyle(.accent, size: .xs))
+                        .disabled(batch.isActive)
                     }
-                    .buttonStyle(CharkleButtonStyle(.accent, size: .xs))
-                    .disabled(batch.isActive)
                     Button("在画廊中选中失败项") { onSelect(batch.failedItems.map(\.id)) }
                         .buttonStyle(CharkleButtonStyle(.standard, size: .xs))
                 }
@@ -145,10 +149,18 @@ struct OriginalDownloadActivityView: View {
     }
 
     private func status(of item: OriginalDownloadCenter.Item) -> String {
-        switch item.status {
+        switch item.delivery {
+        case .writeFailed(let reason): return "写入失败（\(reason)）"
+        case .savedWithDifferentName(let reason): return reason
+        case .timedOut: return "交付超时"
+        case .cancelled: return "已取消"
+        case .delivered: return "已交付"
+        case .failed, nil: break
+        }
+        return switch item.status {
         case .waiting: "等待"
         case .downloading: "下载中"
-        case .completed: "完成"
+        case .completed: "已下载"
         case .failed(let reason): "失败（\(reason)）"
         case .cancelled: "已取消"
         }

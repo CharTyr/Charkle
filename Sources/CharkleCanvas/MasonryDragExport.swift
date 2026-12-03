@@ -8,6 +8,7 @@ private nonisolated let originalDragLogger = Logger(subsystem: "com.charkle.app"
 
 package nonisolated struct MasonryDragReport: Equatable, Sendable {
     package var failed: Int
+    package var writeFailed: Int
     package var timedOut: Int
     package var renamed: [String]
     package var downloading: Int
@@ -15,12 +16,14 @@ package nonisolated struct MasonryDragReport: Equatable, Sendable {
 
     package init(
         failed: Int = 0,
+        writeFailed: Int = 0,
         timedOut: Int = 0,
         renamed: [String] = [],
         downloading: Int = 0,
         downloaded: Int = 0
     ) {
         self.failed = failed
+        self.writeFailed = writeFailed
         self.timedOut = timedOut
         self.renamed = renamed
         self.downloading = downloading
@@ -28,7 +31,7 @@ package nonisolated struct MasonryDragReport: Equatable, Sendable {
     }
 
     package var isEmpty: Bool {
-        failed == 0 && timedOut == 0 && renamed.isEmpty && downloading == 0 && downloaded == 0
+        failed == 0 && writeFailed == 0 && timedOut == 0 && renamed.isEmpty && downloading == 0 && downloaded == 0
     }
 }
 
@@ -37,171 +40,164 @@ package struct MasonryDragExport {
     package var asset: (UUID) -> AssetRecord?
     package var leaseOriginals: (Set<UUID>) -> OriginalCacheLease?
     package var cachedOriginal: (AssetRecord) -> URL?
-    package var prefetch: ([AssetRecord]) -> [UUID: OriginalDownloadTicket]
-    package var onIncomplete: @MainActor @Sendable (MasonryDragReport) -> Void
+    package var prepareCloudDrag: ([AssetRecord]) -> MasonryDragFeedback?
 
     package init(
         primaryID: @escaping (UUID) -> UUID,
         asset: @escaping (UUID) -> AssetRecord?,
         leaseOriginals: @escaping (Set<UUID>) -> OriginalCacheLease?,
         cachedOriginal: @escaping (AssetRecord) -> URL?,
-        prefetch: @escaping ([AssetRecord]) -> [UUID: OriginalDownloadTicket],
-        onIncomplete: @escaping @MainActor @Sendable (MasonryDragReport) -> Void
+        prepareCloudDrag: @escaping ([AssetRecord]) -> MasonryDragFeedback?
     ) {
         self.primaryID = primaryID
         self.asset = asset
         self.leaseOriginals = leaseOriginals
         self.cachedOriginal = cachedOriginal
-        self.prefetch = prefetch
-        self.onIncomplete = onIncomplete
+        self.prepareCloudDrag = prepareCloudDrag
     }
 }
 
-nonisolated final class MasonryDragFeedback: Sendable {
-    enum Outcome {
+package nonisolated final class MasonryDragFeedback: Sendable {
+    package enum Outcome: Equatable, Sendable {
+        case cancelled
         case timedOut
         case failed
+        case writeFailed(String)
         case delivered
         case savedWithDifferentName(String)
 
         var priority: Int {
             switch self {
-            case .timedOut: 0
-            case .failed: 1
-            case .delivered: 2
-            case .savedWithDifferentName: 3
+            case .cancelled: 0
+            case .timedOut: 1
+            case .failed: 2
+            case .writeFailed: 3
+            case .delivered: 4
+            case .savedWithDifferentName: 5
             }
         }
     }
 
     private struct State {
         var pending = 0
-        var revision = 0
-        var requested: Set<UUID> = []
+        var queuedPromises: Set<UUID> = []
         var outcomes: [UUID: Outcome] = [:]
-        var reported: [UUID: Int] = [:]
-        var unrequestedReported: Set<UUID> = []
         var dragEnded = false
         var droppedInApp = false
+        var requestWindowClosed = false
+        var finished = false
     }
 
     private let state = Mutex(State())
-    private let tickets: [UUID: OriginalDownloadTicket]
+    package let tickets: [UUID: OriginalDownloadTicket]
     private let settleDelay: DispatchTimeInterval
+    private let requestWindow: DispatchTimeInterval
+    private let onDelivery: @MainActor @Sendable ([UUID: Outcome]) -> Void
     private let onIncomplete: @MainActor @Sendable (MasonryDragReport) -> Void
 
-    init(
+    package init(
         tickets: [UUID: OriginalDownloadTicket],
         settleDelay: DispatchTimeInterval = .seconds(2),
+        requestWindow: DispatchTimeInterval = .seconds(45),
+        onDelivery: @escaping @MainActor @Sendable ([UUID: Outcome]) -> Void = { _ in },
         onIncomplete: @escaping @MainActor @Sendable (MasonryDragReport) -> Void
     ) {
         self.tickets = tickets
         self.settleDelay = settleDelay
+        self.requestWindow = requestWindow
+        self.onDelivery = onDelivery
         self.onIncomplete = onIncomplete
     }
 
     func markRequested(_ id: UUID) {
-        state.withLock {
-            _ = $0.requested.insert(id)
-        }
+        state.withLock { _ = $0.queuedPromises.insert(id) }
     }
 
-    func begin(_ id: UUID) {
+    func begin(_ id: UUID, promise: Bool = false) {
         state.withLock {
-            _ = $0.requested.insert(id)
+            if promise { $0.queuedPromises.remove(id) }
             $0.pending += 1
         }
     }
 
-    func end(_ id: UUID, outcome: Outcome?) {
-        let completion = state.withLock { state -> (Int, Bool)? in
-            state.pending = max(0, state.pending - 1)
-            if let outcome, state.outcomes[id].map({ $0.priority < outcome.priority }) != false {
-                state.outcomes[id] = outcome
+    func end(_ id: UUID, outcome: Outcome) {
+        state.withLock {
+            $0.pending -= 1
+            if $0.outcomes[id].map({ $0.priority < outcome.priority }) ?? true {
+                $0.outcomes[id] = outcome
             }
-            state.revision += 1
-            let allCompleted = !tickets.isEmpty && state.outcomes.count == tickets.count
-            return state.pending == 0 ? (state.revision, allCompleted) : nil
         }
-        guard let (revision, allCompleted) = completion else { return }
-        scheduleReport(revision: revision, immediate: allCompleted)
+        finishIfReady()
     }
 
-    func dragEnded(droppedInApp: Bool = false) {
-        let revision = state.withLock { state -> Int? in
-            state.dragEnded = true
-            state.droppedInApp = droppedInApp
-            guard !droppedInApp, state.pending == 0, state.requested.count < tickets.count else { return nil }
-            state.revision += 1
-            return state.revision
+    func dragEnded(droppedInApp: Bool = false, acceptedByTarget: Bool = false) {
+        state.withLock {
+            $0.dragEnded = true
+            $0.droppedInApp = droppedInApp
         }
-        guard let revision else { return }
-        scheduleReport(revision: revision, immediate: false)
+        finishIfReady()
+        guard !state.withLock({ $0.finished }) else { return }
+        // AppKit does not announce the last request. Give a target that accepted the drag
+        // time to start reading. An unaccepted drop with no outstanding request can settle earlier.
+        if !acceptedByTarget {
+            DispatchQueue.global().asyncAfter(deadline: .now() + settleDelay) {
+                self.finishIfReady(closeWindowIfIdle: true)
+            }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + requestWindow) {
+            self.finishIfReady(closeWindow: true)
+        }
     }
 
-    private func scheduleReport(revision: Int, immediate: Bool) {
-        // Recipients may request a subset of promises or ignore file promises altogether,
-        // with no end-of-requests callback. Give sequential requests time to settle before summarizing.
-        let delay: DispatchTimeInterval = immediate ? .seconds(0) : settleDelay
-        DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
-            let report = self.state.withLock { state -> MasonryDragReport? in
-                guard state.pending == 0, state.revision == revision else { return nil }
-                var failed = 0
-                var timedOut = 0
-                var renamed: [String] = []
-                for (id, outcome) in state.outcomes where (state.reported[id] ?? -1) < outcome.priority {
-                    switch outcome {
-                    case .timedOut:
-                        timedOut += 1
-                    case .failed:
-                        failed += 1
-                    case .savedWithDifferentName(let reason):
-                        failed += 1
-                        renamed.append(reason)
-                    case .delivered:
-                        break
-                    }
-                    state.reported[id] = outcome.priority
-                }
-
-                var downloading = 0
-                var downloaded = 0
-                if state.dragEnded && !state.droppedInApp {
-                    for (id, ticket) in self.tickets
-                    where !state.requested.contains(id) && !state.unrequestedReported.contains(id) {
-                        switch ticket.downloadState {
-                        case .inProgress:
-                            downloading += 1
-                            state.unrequestedReported.insert(id)
-                        case .completed:
-                            downloaded += 1
-                            state.unrequestedReported.insert(id)
-                        case .failed, .cancelled:
-                            break
-                        }
-                    }
-                }
-
-                let report = MasonryDragReport(
-                    failed: failed,
-                    timedOut: timedOut,
-                    renamed: renamed.sorted(),
-                    downloading: downloading,
-                    downloaded: downloaded
-                )
-                return report.isEmpty ? nil : report
+    private func finishIfReady(closeWindow: Bool = false, closeWindowIfIdle: Bool = false) {
+        let completion = state.withLock { state -> (MasonryDragReport, [UUID: Outcome])? in
+            guard state.dragEnded, !state.finished else { return nil }
+            if closeWindow || (closeWindowIfIdle && state.outcomes.isEmpty && state.pending == 0 && state.queuedPromises.isEmpty) {
+                state.requestWindowClosed = true
             }
-            if let report {
-                Task { @MainActor in self.onIncomplete(report) }
+            guard state.pending == 0, state.queuedPromises.isEmpty,
+                  state.droppedInApp || state.requestWindowClosed || state.outcomes.count == tickets.count else { return nil }
+            state.finished = true
+            guard !state.droppedInApp else { return (MasonryDragReport(), [:]) }
+
+            var report = MasonryDragReport()
+            for outcome in state.outcomes.values {
+                switch outcome {
+                case .timedOut:
+                    report.timedOut += 1
+                case .failed:
+                    report.failed += 1
+                case .writeFailed:
+                    report.writeFailed += 1
+                case .savedWithDifferentName(let reason):
+                    report.failed += 1
+                    report.renamed.append(reason)
+                case .delivered, .cancelled:
+                    break
+                }
             }
+            report.renamed.sort()
+            for (id, ticket) in tickets where state.outcomes[id] == nil {
+                switch ticket.downloadState {
+                case .inProgress: report.downloading += 1
+                case .completed: report.downloaded += 1
+                case .failed, .cancelled: break
+                }
+            }
+            return (report, state.outcomes)
+        }
+        guard let (report, outcomes) = completion else { return }
+        Task { @MainActor in
+            self.onDelivery(outcomes)
+            if !report.isEmpty { self.onIncomplete(report) }
         }
     }
 }
 
 /// Coordinates drop-time `.fileURL` waits across all cloud items in one drag session.
 /// Shares a single deadline starting from the first drop-time wait, pumps the main run loop in
-/// `.modalPanel` mode so UI/progress stays responsive without dequeuing user input, and prevents
-/// nested run-loop pumps or nested drag sessions.
+/// `.modalPanel` mode so UI/progress stays responsive without dequeuing user input.
+/// Reentrant pasteboard requests keep pumping under the same deadline.
 nonisolated final class MasonryDragFileURLWaiter: Sendable {
     enum WaitResult: Sendable {
         case finished(Result<URL, Error>)
@@ -210,8 +206,7 @@ nonisolated final class MasonryDragFileURLWaiter: Sendable {
 
     private struct State {
         var deadline: Date?
-        var isPumping = false
-        var pumpEntryCount = 0
+        var pumpDepth = 0
     }
 
     private static let mainThreadWaitDepth = Mutex(0)
@@ -229,11 +224,7 @@ nonisolated final class MasonryDragFileURLWaiter: Sendable {
     }
 
     var isPumping: Bool {
-        state.withLock { $0.isPumping }
-    }
-
-    var pumpEntryCount: Int {
-        state.withLock { $0.pumpEntryCount }
+        state.withLock { $0.pumpDepth > 0 }
     }
 
     func wait(for ticket: OriginalDownloadTicket) -> WaitResult {
@@ -252,24 +243,13 @@ nonisolated final class MasonryDragFileURLWaiter: Sendable {
             }
             return .timedOut
         }
-        // Re-entrancy guard: a second request arriving on the main thread while pumping must not
-        // start another nested pump for this session — just wait directly on the shared deadline.
-        let becamePumper = state.withLock { state -> Bool in
-            if state.isPumping { return false }
-            state.isPumping = true
-            state.pumpEntryCount += 1
-            return true
-        }
-        guard becamePumper else {
-            if let result = ticket.wait(until: deadline) {
-                return .finished(result)
-            }
-            return .timedOut
-        }
+        // AppKit can fulfill the next item while the first is still on the stack.
+        // Keep processing main-run-loop work, since the nested request may need it to finish.
+        state.withLock { $0.pumpDepth += 1 }
         Self.mainThreadWaitDepth.withLock { $0 += 1 }
         defer {
-            Self.mainThreadWaitDepth.withLock { $0 = max(0, $0 - 1) }
-            state.withLock { $0.isPumping = false }
+            Self.mainThreadWaitDepth.withLock { $0 -= 1 }
+            state.withLock { $0.pumpDepth -= 1 }
         }
 
         while true {
@@ -418,7 +398,7 @@ nonisolated final class MasonryOriginalFilePromise: NSFilePromiseProvider {
                 feedback.end(id, outcome: .delivered)
                 return url
             case .finished(.failure(is CancellationError)):
-                feedback.end(id, outcome: nil)
+                feedback.end(id, outcome: .cancelled)
                 return nil
             case .finished(.failure):
                 feedback.end(id, outcome: .failed)
@@ -434,7 +414,12 @@ nonisolated final class MasonryOriginalFilePromise: NSFilePromiseProvider {
     private nonisolated final class LazyFileURLDataProvider: NSObject, NSPasteboardItemDataProvider, @unchecked Sendable {
         private let resolver: LazyFileURLResolver
         private let expectedChangeCount: Int
-        private let resolved = Mutex(false)
+        private struct State {
+            var resolved = false
+            var observingCompletion = false
+        }
+
+        private let state = Mutex(State())
 
         init(resolver: LazyFileURLResolver, expectedChangeCount: Int) {
             self.resolver = resolver
@@ -448,23 +433,30 @@ nonisolated final class MasonryOriginalFilePromise: NSFilePromiseProvider {
         ) {
             guard type == .fileURL else { return }
             if resolver.isMouseDown() {
-                // Hover probe while the mouse button is down: return immediately without setting
-                // data and re-arm the lazy `.fileURL` promise on the next run-loop turn so a real
-                // drop after mouse-up still invokes lazy resolution.
-                if let pasteboard, pasteboard.changeCount == expectedChangeCount {
-                    let pbBox = WeakPasteboardBox(pasteboard)
-                    let itemBox = UncheckedSendableBox(value: item)
-                    let expected = expectedChangeCount
-                    DispatchQueue.main.async {
-                        guard !self.resolved.withLock({ $0 }),
-                              let pasteboard = pbBox.pasteboard,
-                              pasteboard.changeCount == expected else { return }
-                        _ = itemBox.value.setDataProvider(self, forTypes: [type])
-                    }
+                // AppKit consumes an empty promise after this callback returns. Rearm in the
+                // common modes so the drag tracking loop can service it before the next request.
+                guard let pasteboard, pasteboard.changeCount == expectedChangeCount else { return }
+                let pasteboardRef = WeakPasteboardBox(pasteboard)
+                let itemRef = UncheckedSendableBox(value: item)
+                let rearm: @Sendable () -> Void = { [weak self] in
+                    guard let self, !self.state.withLock({ $0.resolved }),
+                          let pasteboard = pasteboardRef.pasteboard,
+                          pasteboard.changeCount == self.expectedChangeCount else { return }
+                    _ = itemRef.value.setDataProvider(self, forTypes: [.fileURL])
                 }
+                CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue, rearm)
+                CFRunLoopWakeUp(CFRunLoopGetMain())
+
+                // A download can finish after the hover read but before a queued main-loop block runs.
+                let observeCompletion = state.withLock {
+                    guard !$0.observingCompletion else { return false }
+                    $0.observingCompletion = true
+                    return true
+                }
+                if observeCompletion { resolver.ticket.observeCompletion(rearm) }
                 return
             }
-            resolved.withLock { $0 = true }
+            state.withLock { $0.resolved = true }
             if let url = resolver.resolveForDrop() {
                 item.setString(url.absoluteString, forType: type)
             }
@@ -508,7 +500,7 @@ nonisolated final class MasonryOriginalFilePromise: NSFilePromiseProvider {
             writePromiseTo url: URL,
             completionHandler: @escaping (Error?) -> Void
         ) {
-            feedback.begin(id)
+            feedback.begin(id, promise: true)
             let progress = Progress(totalUnitCount: size > 0 ? size : -1)
             progress.kind = .file
             progress.fileURL = url
@@ -522,9 +514,11 @@ nonisolated final class MasonryOriginalFilePromise: NSFilePromiseProvider {
                 ticket.detachProgress()
             }
 
+            var downloaded = false
             do {
                 guard let result = ticket.wait() else { throw CocoaError(.fileReadUnknown) }
                 let original = try result.get()
+                downloaded = true
                 guard !progress.isCancelled else { throw CancellationError() }
                 let writtenURL = try OriginalExport.copy(original, to: url) { progress.isCancelled }
                 guard writtenURL == url else {
@@ -540,7 +534,15 @@ nonisolated final class MasonryOriginalFilePromise: NSFilePromiseProvider {
                 feedback.end(id, outcome: .delivered)
                 completionHandler(nil)
             } catch {
-                feedback.end(id, outcome: error is CancellationError ? nil : .failed)
+                let outcome: MasonryDragFeedback.Outcome
+                if error is CancellationError {
+                    outcome = .cancelled
+                } else if downloaded {
+                    outcome = .writeFailed(error.localizedDescription)
+                } else {
+                    outcome = .failed
+                }
+                feedback.end(id, outcome: outcome)
                 completionHandler(error)
             }
         }
