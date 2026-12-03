@@ -57,6 +57,7 @@
 		A10000320000000000000001 /* MobileAITaggingSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000320000000000000001 /* MobileAITaggingSettingsView.swift */; };
 		A10000330000000000000001 /* MobileQuickstartHintStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000330000000000000001 /* MobileQuickstartHintStore.swift */; };
 		A10000340000000000000001 /* MobileQuickstartViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000340000000000000001 /* MobileQuickstartViews.swift */; };
+		A10000350000000000000001 /* MobileLibraryRecoveryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000350000000000000001 /* MobileLibraryRecoveryView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -137,6 +138,7 @@
 		B10000320000000000000001 /* MobileAITaggingSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileAITaggingSettingsView.swift; sourceTree = "<group>"; };
 		B10000330000000000000001 /* MobileQuickstartHintStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileQuickstartHintStore.swift; sourceTree = "<group>"; };
 		B10000340000000000000001 /* MobileQuickstartViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileQuickstartViews.swift; sourceTree = "<group>"; };
+		B10000350000000000000001 /* MobileLibraryRecoveryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileLibraryRecoveryView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -222,6 +224,7 @@
 		G10000050000000000000001 /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				B10000350000000000000001 /* MobileLibraryRecoveryView.swift */,
 				B10000340000000000000001 /* MobileQuickstartViews.swift */,
 				B10000320000000000000001 /* MobileAITaggingSettingsView.swift */,
 				B10000300000000000000001 /* MobileGalleryReorder.swift */,
@@ -390,6 +393,7 @@
 				A10000070000000000000001 /* MobileAppStore.swift in Sources */,
 				A10000330000000000000001 /* MobileQuickstartHintStore.swift in Sources */,
 				A10000340000000000000001 /* MobileQuickstartViews.swift in Sources */,
+				A10000350000000000000001 /* MobileLibraryRecoveryView.swift in Sources */,
 				A10000320000000000000001 /* MobileAITaggingSettingsView.swift in Sources */,
 				A10000310000000000000001 /* MobileAppStore+AITagging.swift in Sources */,
 				A10000300000000000000001 /* MobileGalleryReorder.swift in Sources */,
