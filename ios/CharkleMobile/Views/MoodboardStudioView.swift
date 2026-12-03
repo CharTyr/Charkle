@@ -14,6 +14,7 @@ struct MoodboardStudioView: View {
     let boardID: UUID
     let onOpenAsset: (AssetRecord) -> Void
     let onRevealAssetInLibrary: (UUID) -> Void
+    var onRequestBack: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -39,8 +40,6 @@ struct MoodboardStudioView: View {
     @State private var groupTintDraft: GroupTint = .sage
     @State private var exportedImageURL: URL?
     @State private var isExporting = false
-    @State private var saveDebounceTask: Task<Void, Never>?
-    @State private var hasPendingSave: Bool = false
     @State private var dragStartFrames: [UUID: BoardRect] = [:]
     @State private var activeDraggingNodeID: UUID? = nil
     @State private var didPushGestureUndo: Bool = false
@@ -84,6 +83,10 @@ struct MoodboardStudioView: View {
 
     private let inkColors = ["#2A60E0", "#E05A47", "#249A4B", "#C98212", "#18191C", "#FFFFFF"]
 
+    private var shouldInterceptCompactBack: Bool {
+        onRequestBack != nil && store.isActiveMoodboardUnsaved(boardID)
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             MobileTheme.galleryGround(for: colorScheme)
@@ -95,12 +98,23 @@ struct MoodboardStudioView: View {
                         boardPaletteRibbon(doc.extractedPalette)
                     }
 
+                    if store.shouldShowMoodboardSaveBanner(for: boardID) {
+                        moodboardSaveStatusBanner
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+
                     if case .autoEditorial(let config) = doc.mode {
                         autoEditorialCanvas(doc: doc, config: config)
                     } else {
                         freeformInteractiveCanvas(doc: doc)
                     }
                 }
+                .animation(
+                    MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion),
+                    value: store.shouldShowMoodboardSaveBanner(for: boardID)
+                )
 
                 VStack(spacing: 8) {
                     if let selID = selectedNodeID,
@@ -129,7 +143,24 @@ struct MoodboardStudioView: View {
         }
         .navigationTitle(document?.title ?? "情绪板")
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(shouldInterceptCompactBack)
         .toolbar {
+            if shouldInterceptCompactBack {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        MobileHaptics.light()
+                        onRequestBack?()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 16, weight: .semibold))
+                            Text("返回")
+                                .font(.system(size: 15, weight: .regular))
+                        }
+                    }
+                    .disabled(store.isFlushingMoodboardLeave)
+                }
+            }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if let doc = document {
                     Menu {
@@ -167,7 +198,27 @@ struct MoodboardStudioView: View {
             }
         }
         .task(id: boardID) {
-            await flushPendingSaveAsync()
+            if store.activeMoodboardID == boardID,
+               store.moodboardSaveGuard.hasUnsavedChanges,
+               let draft = store.activeMoodboardDraft {
+                // Keep in-memory unsaved edits across size-class or split-view rebuilds without DB overwrite.
+                document = draft
+                assetsByID = await store.fetchAssetsByID(draft.referencedAssetIDs)
+                if lastFittedBoardID != boardID, viewportSize.width > 10, viewportSize.height > 10 {
+                    fitCanvasToViewport(viewportSize)
+                    lastFittedBoardID = boardID
+                }
+                return
+            }
+
+            if store.activeMoodboardID != nil,
+               store.activeMoodboardID != boardID,
+               store.moodboardSaveGuard.hasUnsavedChanges {
+                guard await flushPendingSaveAsync() else {
+                    return
+                }
+            }
+
             undoStack.removeAll()
             redoStack.removeAll()
             selectedNodeID = nil
@@ -178,8 +229,14 @@ struct MoodboardStudioView: View {
                 lastFittedBoardID = boardID
             }
         }
-        .onDisappear {
-            flushPendingSave()
+        .onChange(of: store.activeMoodboardDraft?.extractedPalette) { _, updatedPalette in
+            guard let updatedPalette,
+                  store.activeMoodboardID == boardID,
+                  document?.id == boardID,
+                  document?.extractedPalette != updatedPalette else {
+                return
+            }
+            document?.extractedPalette = updatedPalette
         }
         .background {
             moodboardKeyboardShortcutsBridge
@@ -273,7 +330,50 @@ struct MoodboardStudioView: View {
         }
     }
 
-    // MARK: - Top Board Palette Ribbon
+    // MARK: - Top Board Palette Ribbon & Persistent Unsaved Indicator
+
+    private var moodboardSaveStatusBanner: some View {
+        let isSavingNow: Bool = {
+            if case .saving = store.moodboardSaveGuard.status { return true }
+            return false
+        }()
+        return HStack(spacing: 8) {
+            if isSavingNow {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("正在保存")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+            } else {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(MobileTheme.warning(for: colorScheme))
+                Text("未保存")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Rectangle()
+                    .fill(MobileTheme.hairline(for: colorScheme))
+                    .frame(width: MobileTheme.hairlineWidth, height: 14)
+                Button("重试") {
+                    MobileHaptics.light()
+                    Task { _ = await store.retryActiveMoodboardSaveNow() }
+                }
+                .buttonStyle(MobileButtonStyle(.accent, size: .xs))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(
+            MobileTheme.warning(for: colorScheme).opacity(isSavingNow ? 0.08 : 0.14),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule().strokeBorder(
+                MobileTheme.warning(for: colorScheme).opacity(isSavingNow ? 0.18 : 0.30),
+                lineWidth: MobileTheme.hairlineWidth
+            )
+        )
+    }
 
     private func boardPaletteRibbon(_ colors: [LabColor]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -871,49 +971,24 @@ struct MoodboardStudioView: View {
 
     private func loadBoard() async {
         guard let loaded = await store.fetchBoardDocument(id: boardID) else { return }
+        if store.activeMoodboardID == boardID && store.moodboardSaveGuard.hasUnsavedChanges {
+            return
+        }
         document = loaded
+        store.activateMoodboardSession(boardID: boardID, document: loaded)
         assetsByID = await store.fetchAssetsByID(loaded.referencedAssetIDs)
     }
 
     private func scheduleSave() {
         guard let current = document else { return }
-        hasPendingSave = true
-        saveDebounceTask?.cancel()
-        saveDebounceTask = Task {
-            try? await Task.sleep(for: .milliseconds(320))
-            guard !Task.isCancelled else { return }
-            hasPendingSave = false
-            if await store.saveBoardDocument(current, quiet: true) == nil {
-                // Keep the edit marked as unsaved so the next flush retries instead of dropping it.
-                hasPendingSave = true
-            }
-        }
-    }
-
-    private func flushPendingSave() {
-        guard hasPendingSave, let current = document else { return }
-        hasPendingSave = false
-        saveDebounceTask?.cancel()
-        saveDebounceTask = nil
-        Task {
-            if await store.saveBoardDocument(current, quiet: true) == nil {
-                hasPendingSave = true
-            }
-        }
+        store.markActiveMoodboardEdited(current)
     }
 
     /// Saves pending canvas edits; `false` means they are still unsaved.
     @discardableResult
     private func flushPendingSaveAsync() async -> Bool {
-        guard hasPendingSave, let current = document else { return true }
-        hasPendingSave = false
-        saveDebounceTask?.cancel()
-        saveDebounceTask = nil
-        guard await store.saveBoardDocument(current, quiet: true) != nil else {
-            hasPendingSave = true
-            return false
-        }
-        return true
+        guard store.activeMoodboardID == boardID || store.hasUnsavedActiveMoodboard else { return true }
+        return await store.flushActiveMoodboardNow()
     }
 
     private func handleNodeDoubleTap(_ node: BoardNode) {

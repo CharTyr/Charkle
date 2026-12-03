@@ -96,8 +96,15 @@ struct CharkleMobileApp: App {
                         Task { await store.handleIncomingURL(url) }
                     }
                     .onChange(of: scenePhase) { _, newPhase in
-                        if newPhase == .active {
+                        switch newPhase {
+                        case .active:
                             Task { await store.handleBecameActive() }
+                        case .inactive:
+                            store.pauseMoodboardAutoRetry()
+                        case .background:
+                            store.handleEnteredBackground()
+                        @unknown default:
+                            break
                         }
                     }
 

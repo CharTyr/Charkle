@@ -17,6 +17,35 @@ enum MobileScope: Hashable, Sendable {
     case tag(String)
 }
 
+/// Deferred navigation target intercepted when leaving an active moodboard with unsaved edits (R1 / D2 / C3).
+enum PendingMoodboardLeaveAction: Equatable {
+    case popCompactBoard
+    case selectScope(MobileScope)
+    case openBoard(UUID)
+    case revealAssetInLibrary(UUID, UUID)
+    case filterByTag(String)
+    case openSettingsRoute(MobileSettingsRoute)
+    case navigateCompactScope(MobileScope)
+}
+
+/// Owns a single `UIApplication` background task so background moodboard flush and expiration handler
+/// end it idempotently at most once (R1 / C3).
+private final class MoodboardBackgroundTaskToken {
+    private var identifier = UIBackgroundTaskIdentifier.invalid
+
+    func begin() {
+        identifier = UIApplication.shared.beginBackgroundTask(withName: "CharkleMoodboardFlush") { [self] in
+            end()
+        }
+    }
+
+    func end() {
+        guard identifier != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(identifier)
+        identifier = .invalid
+    }
+}
+
 struct MobileToast: Identifiable, Equatable {
     enum Tone {
         case info
@@ -199,6 +228,29 @@ final class MobileAppStore {
     /// and remain preserved in place awaiting explicit user Retry / Discard in the gallery banner (D6).
     var exhaustedShareCaptureCount: Int = 0
     var isRetryingExhaustedShareCaptures: Bool = false
+
+    // MARK: - Active Moodboard Save Guard & Leave Interception (R1 / D2 / C1-C3)
+    var activeMoodboardID: UUID? = nil
+    var activeMoodboardDraft: MoodboardDocument? = nil
+    var moodboardSaveGuard = MoodboardSaveGuardState()
+    var isMoodboardLeaveConfirmPresented: Bool = false
+    var isFlushingMoodboardLeave: Bool = false
+    var isManualMoodboardRetryInFlight: Bool = false
+
+    @ObservationIgnored
+    var pendingMoodboardLeaveAction: PendingMoodboardLeaveAction? = nil
+    @ObservationIgnored
+    private var pendingMoodboardLeaveExecutor: (() -> Void)? = nil
+    @ObservationIgnored
+    private var moodboardSessionToken = UUID()
+    @ObservationIgnored
+    private var moodboardDebounceTask: Task<Void, Never>? = nil
+    @ObservationIgnored
+    private var moodboardRetryTask: Task<Void, Never>? = nil
+    @ObservationIgnored
+    private var moodboardInFlightSaveTask: Task<Bool, Never>? = nil
+    @ObservationIgnored
+    private var isMoodboardAutoRetryPaused: Bool = false
 
     private static let defaultLayoutDefaultsKey = "com.charkle.mobile.defaultGalleryLayoutMode"
     private static let scopeLayoutDefaultsKey = "com.charkle.mobile.scopeGalleryLayoutOverrides"
@@ -928,6 +980,7 @@ final class MobileAppStore {
     }
 
     func handleBecameActive() async {
+        resumeMoodboardAutoRetryAndRetryIfNeeded()
         await drainPendingShareCaptures()
         await drainPasteboardShareEnvelopeIfPresent()
         refreshExhaustedShareCaptureCount()
@@ -941,6 +994,10 @@ final class MobileAppStore {
                 await syncNow(quiet: true)
             }
         }
+    }
+
+    func handleEnteredBackground() {
+        flushActiveMoodboardForBackground()
     }
 
     func handleIncomingURL(_ url: URL) async {
@@ -3389,7 +3446,299 @@ final class MobileAppStore {
         return RevealResult(asset: asset, scope: scope, locationLabel: label)
     }
 
-    // MARK: - Moodboards (1:1 Bidirectional /.charkle/boards/ Sync)
+    // MARK: - Moodboards (1:1 Bidirectional /.charkle/boards/ Sync + R1 Save Guard)
+
+    enum MoodboardSaveTrigger {
+        case debounced
+        case autoRetry
+        case manualRetry
+        case leaveFlush
+        case backgroundFlush
+    }
+
+    var hasUnsavedActiveMoodboard: Bool {
+        activeMoodboardID != nil && moodboardSaveGuard.hasUnsavedChanges
+    }
+
+    var moodboardLeaveErrorSummary: String {
+        moodboardSaveGuard.lastError ?? "无法写入素材库"
+    }
+
+    func isActiveMoodboardUnsaved(_ boardID: UUID) -> Bool {
+        activeMoodboardID == boardID && moodboardSaveGuard.hasUnsavedChanges
+    }
+
+    func shouldShowMoodboardSaveBanner(for boardID: UUID) -> Bool {
+        guard activeMoodboardID == boardID else { return false }
+        switch moodboardSaveGuard.status {
+        case .failed:
+            return true
+        case .saving:
+            return moodboardSaveGuard.consecutiveFailures > 0 || isManualMoodboardRetryInFlight
+        case .clean, .dirtyPending:
+            return moodboardSaveGuard.showsPersistentUnsavedIndicator
+        }
+    }
+
+    func activateMoodboardSession(boardID: UUID, document: MoodboardDocument) {
+        moodboardDebounceTask?.cancel()
+        moodboardDebounceTask = nil
+        moodboardRetryTask?.cancel()
+        moodboardRetryTask = nil
+        moodboardSessionToken = UUID()
+        activeMoodboardID = boardID
+        activeMoodboardDraft = document
+        moodboardSaveGuard.resetForLoadedBoard()
+        isManualMoodboardRetryInFlight = false
+    }
+
+    func deactivateMoodboardSessionIfClean() {
+        guard !moodboardSaveGuard.hasUnsavedChanges else { return }
+        moodboardDebounceTask?.cancel()
+        moodboardDebounceTask = nil
+        moodboardRetryTask?.cancel()
+        moodboardRetryTask = nil
+        moodboardSessionToken = UUID()
+        activeMoodboardID = nil
+        activeMoodboardDraft = nil
+        moodboardSaveGuard.resetForLoadedBoard()
+        isManualMoodboardRetryInFlight = false
+    }
+
+    func discardUnsavedMoodboardDraft() {
+        moodboardDebounceTask?.cancel()
+        moodboardDebounceTask = nil
+        moodboardRetryTask?.cancel()
+        moodboardRetryTask = nil
+        moodboardSessionToken = UUID()
+        moodboardSaveGuard.discardUnsavedChanges()
+        activeMoodboardID = nil
+        activeMoodboardDraft = nil
+        isManualMoodboardRetryInFlight = false
+    }
+
+    /// Marks content edits on the active moodboard and schedules a debounced save.
+    /// Pure viewport operations (pan/zoom/fit) must NEVER call this method (C2).
+    func markActiveMoodboardEdited(_ document: MoodboardDocument) {
+        if activeMoodboardID != document.id {
+            moodboardSessionToken = UUID()
+            activeMoodboardID = document.id
+            moodboardSaveGuard.resetForLoadedBoard()
+        }
+        activeMoodboardDraft = document
+        _ = moodboardSaveGuard.markEdited()
+        moodboardRetryTask?.cancel()
+        moodboardRetryTask = nil
+        moodboardDebounceTask?.cancel()
+
+        let token = moodboardSessionToken
+        moodboardDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled, let self, self.moodboardSessionToken == token else { return }
+            _ = await self.persistActiveMoodboard(trigger: .debounced)
+        }
+    }
+
+    @discardableResult
+    func flushActiveMoodboardNow() async -> Bool {
+        await persistActiveMoodboard(trigger: .leaveFlush)
+    }
+
+    @discardableResult
+    func retryActiveMoodboardSaveNow() async -> Bool {
+        await persistActiveMoodboard(trigger: .manualRetry)
+    }
+
+    func pauseMoodboardAutoRetry() {
+        isMoodboardAutoRetryPaused = true
+        moodboardRetryTask?.cancel()
+        moodboardRetryTask = nil
+        moodboardDebounceTask?.cancel()
+        moodboardDebounceTask = nil
+    }
+
+    func resumeMoodboardAutoRetryAndRetryIfNeeded() {
+        isMoodboardAutoRetryPaused = false
+        guard moodboardSaveGuard.hasUnsavedChanges else { return }
+        let token = moodboardSessionToken
+        Task { [weak self] in
+            guard let self, self.moodboardSessionToken == token, !self.isMoodboardAutoRetryPaused else { return }
+            _ = await self.persistActiveMoodboard(trigger: .autoRetry)
+        }
+    }
+
+    /// Attempts one immediate save under `UIApplication.beginBackgroundTask` when entering `.background` (C3).
+    /// If saving still fails, the latest draft stays intact in memory until foreground return.
+    func flushActiveMoodboardForBackground() {
+        pauseMoodboardAutoRetry()
+        guard moodboardSaveGuard.hasUnsavedChanges else { return }
+        let backgroundToken = MoodboardBackgroundTaskToken()
+        backgroundToken.begin()
+        Task { [weak self] in
+            defer { backgroundToken.end() }
+            guard let self else { return }
+            _ = await self.persistActiveMoodboard(trigger: .backgroundFlush)
+        }
+    }
+
+    /// Unified C3 + D2 leave gate: if the active moodboard has unsaved edits, attempts one synchronous save
+    /// before leaving; proceeds immediately on success, or blocks and presents the 3-button confirmation alert on failure.
+    func requestLeaveActiveMoodboard(
+        _ action: PendingMoodboardLeaveAction,
+        perform: @escaping () -> Void
+    ) {
+        guard hasUnsavedActiveMoodboard else {
+            deactivateMoodboardSessionIfClean()
+            perform()
+            return
+        }
+        guard !isFlushingMoodboardLeave else { return }
+        isFlushingMoodboardLeave = true
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isFlushingMoodboardLeave = false }
+            let saved = await self.flushActiveMoodboardNow()
+            if saved {
+                self.deactivateMoodboardSessionIfClean()
+                perform()
+            } else {
+                self.pendingMoodboardLeaveAction = action
+                self.pendingMoodboardLeaveExecutor = perform
+                MobileHaptics.warning()
+                self.isMoodboardLeaveConfirmPresented = true
+            }
+        }
+    }
+
+    func retrySaveAndCompletePendingMoodboardLeave() async {
+        guard !isFlushingMoodboardLeave else { return }
+        isFlushingMoodboardLeave = true
+        defer { isFlushingMoodboardLeave = false }
+
+        let saved = await flushActiveMoodboardNow()
+        if saved {
+            let executor = pendingMoodboardLeaveExecutor
+            pendingMoodboardLeaveAction = nil
+            pendingMoodboardLeaveExecutor = nil
+            isMoodboardLeaveConfirmPresented = false
+            deactivateMoodboardSessionIfClean()
+            MobileHaptics.success()
+            executor?()
+        } else {
+            MobileHaptics.error()
+            // SwiftUI dismissed the alert on button tap; yield one turn so re-presenting it renders reliably.
+            await Task.yield()
+            if pendingMoodboardLeaveAction != nil {
+                isMoodboardLeaveConfirmPresented = true
+            }
+        }
+    }
+
+    func discardChangesAndCompletePendingMoodboardLeave() {
+        let executor = pendingMoodboardLeaveExecutor
+        pendingMoodboardLeaveAction = nil
+        pendingMoodboardLeaveExecutor = nil
+        isMoodboardLeaveConfirmPresented = false
+        discardUnsavedMoodboardDraft()
+        executor?()
+    }
+
+    func cancelPendingMoodboardLeave() {
+        pendingMoodboardLeaveAction = nil
+        pendingMoodboardLeaveExecutor = nil
+        isMoodboardLeaveConfirmPresented = false
+    }
+
+    private func persistActiveMoodboard(trigger: MoodboardSaveTrigger) async -> Bool {
+        moodboardDebounceTask?.cancel()
+        moodboardDebounceTask = nil
+        moodboardRetryTask?.cancel()
+        moodboardRetryTask = nil
+
+        if let existingTask = moodboardInFlightSaveTask {
+            _ = await existingTask.value
+            if !moodboardSaveGuard.hasUnsavedChanges {
+                return true
+            }
+        }
+
+        guard moodboardSaveGuard.hasUnsavedChanges else { return true }
+        let token = moodboardSessionToken
+        if trigger == .manualRetry {
+            isManualMoodboardRetryInFlight = true
+        }
+
+        let task = Task<Bool, Never> { [weak self] in
+            guard let self else { return false }
+            defer {
+                if self.moodboardSessionToken == token {
+                    self.moodboardInFlightSaveTask = nil
+                    self.isManualMoodboardRetryInFlight = false
+                }
+            }
+
+            while self.moodboardSessionToken == token {
+                guard let revision = self.moodboardSaveGuard.beginSave(),
+                      let snapshot = self.activeMoodboardDraft else {
+                    return !self.moodboardSaveGuard.hasUnsavedChanges
+                }
+                let wasAlreadyFailed = self.moodboardSaveGuard.consecutiveFailures > 0
+                let result = await self.saveBoardDocumentDetailed(snapshot, quiet: true, showErrorToast: false)
+                guard self.moodboardSessionToken == token else { return false }
+
+                switch result {
+                case .success(let saved):
+                    if self.activeMoodboardID == saved.id && self.moodboardSaveGuard.editRevision == revision {
+                        self.activeMoodboardDraft?.extractedPalette = saved.extractedPalette
+                        self.activeMoodboardDraft?.updatedAt = saved.updatedAt
+                    }
+                    let needsFollowUp = self.moodboardSaveGuard.completeSaveSuccess(for: revision)
+                    if needsFollowUp {
+                        continue
+                    }
+                    if trigger == .manualRetry {
+                        MobileHaptics.success()
+                    }
+                    return true
+
+                case .failure(let error):
+                    let delay = self.moodboardSaveGuard.completeSaveFailure(
+                        for: revision,
+                        error: error.localizedDescription
+                    )
+                    // C1: automatic retries never spam repeated error toasts; only update persistent unsaved UI.
+                    if trigger == .debounced && !wasAlreadyFailed {
+                        self.showToast("情绪板保存失败，将自动重试：\(error.localizedDescription)", tone: .error)
+                    } else if trigger == .manualRetry {
+                        MobileHaptics.error()
+                        self.showToast("保存情绪板失败：\(error.localizedDescription)", tone: .error)
+                    }
+                    if !self.isMoodboardAutoRetryPaused {
+                        self.scheduleMoodboardAutoRetry(after: delay, sessionToken: token)
+                    }
+                    return false
+                }
+            }
+            return false
+        }
+
+        moodboardInFlightSaveTask = task
+        return await task.value
+    }
+
+    private func scheduleMoodboardAutoRetry(after delay: Duration, sessionToken: UUID) {
+        moodboardRetryTask?.cancel()
+        guard !isMoodboardAutoRetryPaused, moodboardSaveGuard.hasUnsavedChanges else { return }
+        moodboardRetryTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            guard self.moodboardSessionToken == sessionToken,
+                  !self.isMoodboardAutoRetryPaused,
+                  self.moodboardSaveGuard.hasUnsavedChanges else { return }
+            _ = await self.persistActiveMoodboard(trigger: .autoRetry)
+        }
+    }
 
     func fetchBoardDocument(id: UUID) async -> MoodboardDocument? {
         try? await engine.fetchBoard(id: id)
@@ -3504,6 +3853,19 @@ final class MobileAppStore {
 
     @discardableResult
     func saveBoardDocument(_ document: MoodboardDocument, quiet: Bool = true) async -> MoodboardDocument? {
+        switch await saveBoardDocumentDetailed(document, quiet: quiet, showErrorToast: true) {
+        case .success(let saved):
+            return saved
+        case .failure:
+            return nil
+        }
+    }
+
+    func saveBoardDocumentDetailed(
+        _ document: MoodboardDocument,
+        quiet: Bool = true,
+        showErrorToast: Bool
+    ) async -> Result<MoodboardDocument, any Error> {
         do {
             var next = document
             let ids = next.referencedAssetIDs
@@ -3519,16 +3881,21 @@ final class MobileAppStore {
             if hasConnectedCloudBackend {
                 Task { await self.syncNow(quiet: true) }
             }
-            return saved
+            return .success(saved)
         } catch {
-            showToast("保存情绪板失败：\(error.localizedDescription)", tone: .error)
-            return nil
+            if showErrorToast {
+                showToast("保存情绪板失败：\(error.localizedDescription)", tone: .error)
+            }
+            return .failure(error)
         }
     }
 
     func deleteBoard(id: UUID) async {
         do {
             try await engine.deleteBoard(id: id)
+            if activeMoodboardID == id {
+                discardUnsavedMoodboardDraft()
+            }
             if case .moodboard(let current) = scope, current == id {
                 scope = .moodboardsHome
             }
