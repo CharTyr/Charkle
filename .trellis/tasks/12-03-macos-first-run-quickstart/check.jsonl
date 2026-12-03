@@ -1,0 +1,4 @@
+{"file": ".trellis/tasks/12-03-first-run-quickstart-remove-sample-seed/prd.md", "reason": "按父 PRD AC1–AC8 与 D3/D6 逐条核对"}
+{"file": ".trellis/spec/frontend/quality-guidelines.md", "reason": "macOS 前端质量检查清单"}
+{"file": ".trellis/spec/macos/native-design-system.md", "reason": "覆盖层安全区、键盘事件桥、减弱动态效果核查"}
+{"file": ".trellis/spec/ios/index.md", "reason": "CharkleCore 新增文件不得破坏 iOS 编译（无 SwiftUI/未守卫 AppKit）"}

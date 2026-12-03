@@ -1,0 +1,2 @@
+{"file": ".trellis/tasks/12-03-first-run-quickstart-remove-sample-seed/prd.md", "reason": "按父 PRD AC1–AC8 逐条核对"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "Rust 核心删除种子后 Windows / Android 双端兼容核查"}
