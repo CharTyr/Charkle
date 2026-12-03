@@ -294,7 +294,7 @@ struct QuickstartHintLedgerTests {
         #expect(!MainWindowView.isAssetContextMenu(sortMenu))
     }
 
-    @Test("OnboardingView is slimmed to two screens with one-shot notch illustration and no infinite animation loop")
+    @Test("OnboardingView is slimmed to two screens with step-scoped looping notch demo and Reduce Motion fallback")
     func onboardingSlimmingContracts() throws {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -311,7 +311,8 @@ struct QuickstartHintLedgerTests {
         #expect(!onboarding.contains("case welcome"))
         #expect(!onboarding.contains("case ready"))
         #expect(!onboarding.contains("QuickAIPreset"))
-        #expect(!onboarding.contains("while !Task.isCancelled"))
+        #expect(onboarding.contains("while !Task.isCancelled && currentStep == .notchShelf"))
+        #expect(onboarding.contains("if reduceMotion"))
         #expect(onboarding.contains("LocalImportModePicker"))
         #expect(onboarding.contains("预览一下"))
         #expect(onboarding.contains("开始使用"))

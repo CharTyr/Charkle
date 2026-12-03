@@ -5,7 +5,7 @@ import SwiftUI
 
 /// First-launch and re-runnable two-screen onboarding studio for Charkle:
 /// 1. Storage (welcome header, library location, and local file import mode)
-/// 2. Notch Shelf introduction (one-shot illustration, live preview, enable switch)
+/// 2. Notch Shelf introduction (looping demo illustration, live preview, enable switch)
 public struct OnboardingView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -31,10 +31,11 @@ public struct OnboardingView: View {
 
     private enum NotchDemoPhase: Equatable {
         case idle
-        case approaching
-        case enteringNotch
-        case captured
-        case resting
+        case notchOpened
+        case cardDropped
+        case confirmed
+        case retracting
+        case resetting
     }
 
     @Namespace private var stepPillNamespace
@@ -44,7 +45,7 @@ public struct OnboardingView: View {
     @State private var heroEntered: Bool = false
     @State private var isSkipButtonHovered: Bool = false
 
-    // One-shot notch illustration state (plays once per entry to `.notchShelf`, then rests at 0% CPU)
+    // Live looping mini-notch demo state on Screen 2 (auto-cancels when leaving step or closing onboarding)
     @State private var demoPhase: NotchDemoPhase = .idle
 
     // Real storage configuration drafts synced immediately on user edits
@@ -587,7 +588,7 @@ public struct OnboardingView: View {
             hero: {
                 VStack(spacing: 14) {
                     Spacer(minLength: 4)
-                    miniNotchOneShotIllustration
+                    miniNotchAnimatedDemo
 
                     Button {
                         onToggleNotchPreview()
@@ -637,72 +638,79 @@ public struct OnboardingView: View {
                 )
             }
         )
-        .task(id: currentStep == .notchShelf) {
+        .task(id: "\(currentStep == .notchShelf)-\(reduceMotion)") {
             guard currentStep == .notchShelf else { return }
-            await playNotchOneShotIllustration()
+            await runNotchDemoLoop()
         }
     }
 
-    private func playNotchOneShotIllustration() async {
+    private func runNotchDemoLoop() async {
         if reduceMotion {
-            demoPhase = .captured
+            demoPhase = .confirmed
             return
         }
         demoPhase = .idle
-        try? await Task.sleep(for: .milliseconds(100))
-        guard !Task.isCancelled, currentStep == .notchShelf else { return }
+        while !Task.isCancelled && currentStep == .notchShelf {
+            try? await Task.sleep(for: .milliseconds(550))
+            guard !Task.isCancelled, currentStep == .notchShelf else { break }
 
-        // Card arcs toward the top notch while notch opens smoothly (notchMorphSpring)
-        withAnimation(CharkleMotion.enterMd) {
-            demoPhase = .approaching
-        }
-        try? await Task.sleep(for: .milliseconds(220))
-        guard !Task.isCancelled, currentStep == .notchShelf else { return }
+            withAnimation(CharkleMotion.notchMorphSpring) {
+                demoPhase = .notchOpened
+            }
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled, currentStep == .notchShelf else { break }
 
-        withAnimation(CharkleMotion.notchMorphSpring) {
-            demoPhase = .enteringNotch
-        }
-        try? await Task.sleep(for: .milliseconds(260))
-        guard !Task.isCancelled, currentStep == .notchShelf else { return }
+            withAnimation(CharkleMotion.enterMd) {
+                demoPhase = .cardDropped
+            }
+            try? await Task.sleep(for: .milliseconds(520))
+            guard !Task.isCancelled, currentStep == .notchShelf else { break }
 
-        withAnimation(CharkleMotion.settleStrong) {
-            demoPhase = .captured
-        }
-        try? await Task.sleep(for: .milliseconds(340))
-        guard !Task.isCancelled, currentStep == .notchShelf else { return }
+            withAnimation(CharkleMotion.settleStrong) {
+                demoPhase = .confirmed
+            }
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled, currentStep == .notchShelf else { break }
 
-        // Retract notch smoothly to resting state; total elapsed ~920ms (<= 1.2s), then completely idle.
-        withAnimation(CharkleMotion.notchMorphSpring) {
-            demoPhase = .resting
+            withAnimation(CharkleMotion.notchMorphSpring) {
+                demoPhase = .retracting
+            }
+            try? await Task.sleep(for: .milliseconds(360))
+            guard !Task.isCancelled, currentStep == .notchShelf else { break }
+
+            demoPhase = .resetting
+            try? await Task.sleep(for: .milliseconds(30))
+            guard !Task.isCancelled, currentStep == .notchShelf else { break }
+
+            withAnimation(CharkleMotion.enterSm) {
+                demoPhase = .idle
+            }
         }
     }
 
-    private var miniNotchOneShotIllustration: some View {
-        let isExpanded = reduceMotion || demoPhase == .enteringNotch || demoPhase == .captured
-        let isConfirmed = reduceMotion || demoPhase == .captured
+    private var miniNotchAnimatedDemo: some View {
+        let isExpanded = reduceMotion || demoPhase == .notchOpened || demoPhase == .cardDropped || demoPhase == .confirmed
+        let isConfirmed = reduceMotion || demoPhase == .confirmed || demoPhase == .retracting
 
         let cardOffset: CGSize = switch demoPhase {
-        case .idle:
-            CGSize(width: -36, height: 96)
-        case .approaching:
-            CGSize(width: -18, height: 54)
-        case .enteringNotch:
-            CGSize(width: 0, height: 24)
-        case .captured, .resting:
-            CGSize(width: 0, height: 18)
+        case .idle, .notchOpened, .resetting:
+            CGSize(width: 0, height: 96)
+        case .cardDropped:
+            CGSize(width: 0, height: 28)
+        case .confirmed, .retracting:
+            CGSize(width: 0, height: 20)
         }
         let cardOpacity: Double = {
             if reduceMotion { return 0 }
             switch demoPhase {
-            case .idle, .approaching, .enteringNotch: return 1
-            case .captured, .resting: return 0
+            case .idle, .notchOpened, .cardDropped: return 1
+            case .confirmed, .retracting, .resetting: return 0
             }
         }()
         let cardScale: CGFloat = switch demoPhase {
-        case .idle: 1.0
-        case .approaching: 0.96
-        case .enteringNotch: 0.92
-        case .captured, .resting: 0.92
+        case .idle, .notchOpened: 1.0
+        case .cardDropped, .confirmed, .retracting: 0.92
+        case .resetting: 0.96
         }
 
         return ZStack(alignment: .top) {
