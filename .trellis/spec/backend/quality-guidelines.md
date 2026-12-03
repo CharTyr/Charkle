@@ -138,3 +138,17 @@ Run these suites when changing the [Apple Core originals contract](./index.md#sc
 | [`DriveSyncTests`](../../../Tests/CharkleTests/DriveSyncTests.swift#L435) | `pendingContentReplacesOriginal`, `secondaryContentReplacement`, `concurrentContentVersions` (both time orderings, stack note, and later upload), `conflictRecoveryAtLaunch` (eviction protection and restart drain), `missingPendingContent`, and `changedAgainPendingContent`. |
 | [`ExternalEditRefreshTests`](../../../Tests/CharkleTests/ExternalEditRefreshTests.swift) | Ignore internal writes, preserve concurrent user changes, distinguish render failure from previewless assets, and protect unrefreshed edits and Save As siblings. |
 | [`LocalImportTransferTests`](../../../Tests/CharkleTests/LocalImportTransferTests.swift) | Source eligibility, hash mismatch, full and partial directories, recoverable Trash failure, preference persistence, modifier routing, and background copy for `.ask`. |
+
+---
+
+## Data Safety & Keychain Test Isolation Regression Tests
+
+Run [`MacOSDataSafetyTests`](../../../Tests/CharkleTests/MacOSDataSafetyTests.swift) when changing permanent delete guards, `CharkleRuntime` startup/recovery, `MoodboardStore` persistence, or window/app exit interception:
+
+| Area | Assertions to preserve |
+| --- | --- |
+| **R4 Core Guard & Toasts** | `permanentlyDeleteTrashedAssets` & legacy `permanentlyDeleteAssets` skip active assets with zero DB/file/tombstone side effects; mixed batches partition `deletedIDs` / `skippedNonTrashedIDs` / `missingIDs` accurately; `resolveDuplicateGroups(..., disposal: .permanentlyDelete)` retains its internal exemption; `PlaceholderCharkleEngine` matches; `LibraryStore` evicts only `deletedIDs` and formats C5 toast copy (counting `missingIDs` into skipped count `M`). |
+| **R1 Moodboard Save & Leave Guard** | `MoodboardStore` retains in-memory edits on `saveBoard` failure, resists stale `reloadActiveBoardIfNeeded` overwrites, serializes concurrent edits, retries on C1 backoff (`3s -> 6s -> 12s -> 30s` capped, pause when inactive/hidden, immediate retry on foreground return), keeps `persistViewportQuietly` silent (C2), runs 1-shot C3 save before blocking board switches, and supports `discardUnsavedChanges()` + chained `MainWindowCloseGuardDelegate`. |
+| **R2 Blocking Recovery** | `CharkleRuntime` enters `.recovery` with `activeSession == nil` and zero background service startup on engine failure, classifies readonly/corrupt/schema errors via `LibraryStartupFailure.from(error:libraryDirectory:)`, and rebuilds a live `.ready(session)` on `retryOpenLibrary()`. |
+
+> **Keychain ACL Test Isolation Rule**: Unsigned `swift test` binaries (`swiftpm-testing-helper`) MUST NEVER instantiate `ExtensionBridgeController`, `CharkleLiveSession`, or `CharkleRuntime` using the production `KeychainStore()` service (`com.charkle.app`), or macOS Keychain ACL prompts will deadlock the test process on `@MainActor`. Always pass `useIsolatedTestServices: true` (for `CharkleRuntime` / `CharkleLiveSession`) or inject ephemeral `keychain`, `defaults`, and `initialToken` in `ExtensionBridgeController.init`.

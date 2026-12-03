@@ -10,8 +10,8 @@
 Sources/
 ├── CharkleCore/                      # nonisolated Swift 6.2 domain engine
 │   ├── Contracts/                    # Shared value types & protocol boundaries
-│   │   ├── CoreModels.swift          # AssetRecord, FolderRecord, SmartFolderRule, FilterCriteria, SocialPostMetadata, GitHubRepoMetadata
-│   │   ├── CoreServiceProtocols.swift# CharkleEngineProtocol, CharkleCoreNotifications
+│   │   ├── CoreModels.swift          # AssetRecord, FolderRecord, SmartFolderRule, FilterCriteria, PermanentDeleteResult, SocialPostMetadata, GitHubRepoMetadata
+│   │   ├── CoreServiceProtocols.swift# CharkleEngineProtocol, CharkleEngineFactory, CharkleCoreNotifications
 │   │   ├── MediaModels.swift         # CaptureInput, MediaKind, ThumbnailTier, CacheStats
 │   │   ├── MoodboardModels.swift     # MoodboardDocument, BoardNode, BoardConnector, AutoLayoutConfig
 │   │   └── SyncModels.swift          # DriveSyncConfig, SyncStatus, SyncReport, WebDAV/GDirect configs
@@ -52,7 +52,7 @@ Sources/
 │   │   ├── SyncOperations.swift      # CRDT-friendly op records & vector shard encoding
 │   │   └── InMemoryDriveTransport.swift # Deterministic in-memory transport for tests
 │   ├── Stubs/
-│   │   └── PlaceholderEngine.swift   # In-memory CharkleEngineProtocol stub (must track protocol changes)
+│   │   └── PlaceholderEngine.swift   # Test/preview-only in-memory CharkleEngineProtocol stub (must track protocol changes; NEVER production fallback)
 │   └── LiveCharkleEngine.swift       # Top-level actor implementing CharkleEngineProtocol
 ├── CharkleCLI/
 │   ├── CharkleCLI.swift              # CLI dispatcher & non-blocking MCP stdio server (20 safe tools, soft-trash only)

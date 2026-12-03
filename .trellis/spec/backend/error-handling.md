@@ -42,9 +42,12 @@ All user-facing error descriptions should be clear Chinese messages (matching Ch
 - Skip hidden files/directories (`.` / `._` AppleDouble), symlinks (`isSymbolicLink == true`), and noise directories (`.git`, `.svn`, `.hg`, `node_modules`, `__MACOSX`, `.Trash`, `.build`, `DerivedData`).
 - Skip macOS packages (`isPackage == true`) from directory expansion so `.app` / `.rtfd` / `.key` bundles aren't exploded into raw files.
 
-### Deletion Suppression Fingerprints (`LiveCharkleEngine.permanentlyDeleteAssets`)
-- Permanent deletion records both `deleted.drive.<remoteID>` and content fingerprints (`deleted.content.<sha256>`, `deleted.md5.<md5>`) in `sync_state` so deleted files never respawn on subsequent syncs across Direct API, Mounted Volume, or WebDAV transports.
-- Re-importing the same content intentionally clears prior `deleted.content.*` / `deleted.md5.*` keys inside `LiveCharkleEngine.commit(...)`.
+### Trash-Only Permanent Delete Guard & Deletion Suppression (`LiveCharkleEngine`)
+- **Trash-only enforcement (R4)**: Public permanent deletion (`permanentlyDeleteTrashedAssets(ids:) -> PermanentDeleteResult`, `LiveCharkleEngine.swift:2798`, and legacy wrapper `permanentlyDeleteAssets(ids:)`, `:2802`) delegates to `performPermanentDelete(ids:requireTrashed: true)` (`:2806`). Inside `database.transaction`, every requested ID is classified into `deletedIDs` (`isTrashed == true`), `skippedNonTrashedIDs` (`isTrashed == false`), or `missingIDs` (not found).
+- **Zero side-effects on skipped assets (C4)**: Non-trashed and missing IDs MUST NEVER trigger SQLite row deletion, MD5 hashing, deletion tombstones (`deleted.drive.*`, `deleted.content.*`, `deleted.md5.*`), `deleteAsset` sync ops, or local media / clip-thumbnail removal.
+- **Single internal exemption**: `resolveDuplicateGroups(..., disposal: .permanentlyDelete)` (`LiveCharkleEngine.swift:3191`) is the only path authorized to pass `requireTrashed: false` internally so duplicate copies can be purged after lossless metadata/board-ref merging onto the survivor. Never expose a `requireTrashed` or `force` flag on `CharkleEngineProtocol`.
+- **Deletion suppression & re-import**: For assets actually deleted, permanent deletion records `deleted.drive.<remoteID>` and content fingerprints (`deleted.content.<sha256>`, `deleted.md5.<md5>`) in `sync_state` so deleted files never respawn across Direct API, Mounted Volume, or WebDAV transports. Re-importing the same content intentionally clears prior `deleted.content.*` / `deleted.md5.*` keys inside `LiveCharkleEngine.commit(...)`.
+- **Canonical library paths**: Resolve default storage paths through `CharkleEngineFactory.defaultLibraryDirectory()` and `CharkleEngineFactory.databaseFileURL(in:)` (`CoreServiceProtocols.swift:590,598`) instead of duplicating path strings across app layers.
 
 ### Network Resolver Resilience (`GitHubRepoResolver`, `SocialPostResolver`, `XPostResolver`)
 - Always enforce explicit request (`8s`) and resource (`10s–15s`) timeouts on ephemeral `URLSession`s.

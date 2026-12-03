@@ -303,3 +303,24 @@ See [Readable Originals, External Edits & Local Import Sync Specification](../..
 3. **External edits**: Where in-place editing is supported, debounce candidate events and exclude recent internal writes. Revalidate the original and merge derived fields into the latest record after SHA-256 changes. Preserve user-authored fields, unknown metadata and local bytes awaiting upload.
 4. **Open and rename**: Open the resolved original using the system handler. On desktop, design files and non-PDF documents prefer external open on double-click with Quick Look fallback. A successful manual single-asset title edit may separately rename its file using the local `ask | always` preference.
 5. **Local import**: Honor the local `ask | copy | move` intent for eligible sources. Background `ask` resolves to copy. Move means verified import followed by recoverable trash of the still-matching source. Protected, unverified and unsupported sources stay in place. Keep provider permissions, local preferences and watcher state local to the device.
+
+---
+
+## 8. P0 Data Safety & Failure States Contracts (R1 / R2 / R4 · C1–C6)
+
+See [Cross-Platform Data Safety PRD](../../tasks/12-03-cross-platform-data-safety-failure-states/prd.md) for full cross-platform requirements (Apple Core + macOS landed in `feat/macos-data-safety`; iOS shell, Windows/Rust Core, and Android follow-up tasks track alignment).
+
+1. **R4 / C4–C5 — Core Trash-Only Permanent Delete Guard**:
+   - Every core engine MUST enforce `isTrashed == true` inside the delete transaction for public permanent-delete APIs (`CharkleEngineProtocol.permanentlyDeleteTrashedAssets(ids:) -> PermanentDeleteResult` in Swift Core; Rust Core equivalent pending), returning exact `{ deletedIDs, skippedNonTrashedIDs, missingIDs }`.
+   - Non-trashed and missing IDs MUST produce zero side effects (no DB row deletion, no MD5 hashing, no deletion tombstones or `deleteAsset` sync ops, no media/clip-thumbnail removal).
+   - Smart deduplication (`resolveDuplicateGroups(..., disposal: .permanentlyDelete)`) retains the sole internal exemption (`requireTrashed: false`, never exposed publicly) so merged duplicate copies can still be purged.
+   - UI layers evict only `result.deletedIDs` and format C5 toast copy consistently: partial skip counts both `skippedNonTrashedIDs` and `missingIDs` into skipped count `M` (`已永久删除 N 项；已跳过 M 项（需先移入废纸篓或已不存在）`), and all-skipped non-trashed items explain that assets must be trashed first (`未执行永久删除：所选素材尚未移入废纸篓`).
+2. **R2 / C6 / D1 / D5 — Blocking Library Recovery & Zero-Write Isolation**:
+   - When opening or migrating the local library fails at launch, clients MUST NEVER silently fall back to an in-memory/empty placeholder engine.
+   - Enter an explicit blocking recovery state with zero background writes, no stores, no sync/watchers, no global hotkeys, and no extension/MCP server listeners.
+   - Present plain Chinese recovery guidance (`无法打开素材库`, user-facing cause classification, expandable monospaced technical details without secrets, read-only monospaced library path) and platform-appropriate actions: Desktop (`重试` / `打开所在位置` / `退出`); Mobile (`重试` / `导出数据库备份` / platform restart guidance).
+3. **R1 / C1–C3 / D2 — Moodboard Draft Retention, Auto-Retry & Leave Interception**:
+   - On `saveBoard` failure, retain the latest in-memory `MoodboardDocument`, block stale background reloads from overwriting unsaved edits, and surface a persistent quiet `"未保存"` indicator with manual `"重试"`.
+   - **C1 Backoff**: Auto-retry continuously along `3s → 6s → 12s → 30s` (30s cap, no hard max attempts), pausing when the app is inactive/hidden/backgrounded, retrying once immediately on foreground return, and NEVER spamming repeated error toasts.
+   - **C2 Silent Viewport**: Pure camera pan/zoom (`persistViewportQuietly`) is excluded from unsaved dirty state, failure badges, and leave interception.
+   - **C3 / D2 Leave Interception**: Leaving an unsaved moodboard (switch/create board, switch destination, enter minimal shelf mode, close window, quit/update relaunch) first flushes active text drafts and makes one immediate save attempt; only if that fails does it present the blocking 3-button confirmation (`重试保存` / `放弃修改` / `留在此处`).

@@ -468,3 +468,13 @@ public func guardLeavingActiveMoodboardIfNeeded(
 
 - **数据层零破坏**：R4 仅在删除前增加校验、不改 SQLite schema 与同步 wire 格式；R1/R2 均为纯客户端运行态与 UI 改动，不产生不可逆磁盘迁移。
 - **按段回滚**：实施按「R4 Core → R2 Recovery → R1 Moodboard → Tests」分段落地；任意阶段均可独立回退对应文件，不影响用户现有 `Library.sqlite3` 与 `/.charkle/` 云同步数据。
+
+---
+
+## 8. 实施记录与细微偏差（`feat/macos-data-safety`）
+
+代码与测试已按阶段落地并提交（`b7759df` R4、`9ef82d4` R2+R1、`83a8f97` Tests；`swift build --build-tests -Xswiftc -warnings-as-errors` 0 警告，`swift test --skip-build --no-parallel` 535/535 通过）。实际实现相对本设计稿存在以下 3 处低风险工程微调（产品行为零变更）：
+
+1. **恢复页字号对齐设计系统 4 级阶梯**：`LibraryRecoveryView.swift` 标题与等宽技术详情使用 `CharkleTheme.text(.title, weight: .semibold)`（`20pt`）与 `CharkleTheme.text(.caption, design: .monospaced)`（`12pt`），替代初稿中的原始 `22pt / 11.5pt`，以满足 `SwarmMacOSAuditTests` 的最小 `12pt` 与禁止裸 `.font(.system(size:))` 门禁。
+2. **文件模块化拆分与独立关窗桥接**：为最小化与并发任务 `12-03-macos-first-run-quickstart` 在共享文件上的合并冲突，运行时会话（`Runtime/CharkleRuntimeSession.swift`）、离开拦截与链式关窗代理（`Runtime/MoodboardLeaveGuard.swift`，通过独立 `MainWindowCloseGuardBridge` 挂接而非修改 `CharkleTheme.swift` 内的 `CharkleWindowChromeBridge`）、C5 Toast 格式化（`Stores/LibraryStore+PermanentDeleteToast.swift`）、画布通知（`CharkleCanvas/MoodboardCanvasNotifications.swift`）及未保存 UI 组件（`Views/MoodboardUnsavedGuardViews.swift`）均独立成文件。
+3. **测试隔离与既有源码断言适配**：为避免未签名 `swift test` 进程触发 macOS Keychain ACL 弹窗挂起，`ExtensionBridgeController.init` 新增带默认值的 `keychain` / `defaults` / `initialToken` 参数，`CharkleLiveSession` 与 `CharkleRuntime` 新增默认 `false` 的 `useIsolatedTestServices` 参数；因 `CharkleAppEntry.swift` 重构移除了 `self.syncAndAI` 直接持有，同步更新 `SyncFastPathAndCooldownTests.swift:387` 的字面量断言。
