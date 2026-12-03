@@ -42,3 +42,16 @@
 
 - 删除核心 API 是破坏性改动，但所有调用方（macOS、iOS）都在本仓库并由本任务链收口；Windows / Android 用 Rust 核心，不受影响。
 - 回滚：按"入口移除 / 核心删除 / 夹具迁移 / UI"分提交，可逐个还原。
+
+## 动效编排（I4 / 父 PRD R5）
+
+只用 `ios/CharkleMobile/DesignSystem/MobileTheme.swift` 中 `MobileMotion` 已有 Token，全部经 `MobileMotion.accessible(_:reduced:)` 包裹。
+
+| 时刻 | 动效 | 减弱动态效果 |
+| :--- | :--- | :--- |
+| 上手卡片分层显现（启动后首次出现、库变空时） | 插画 → 标题与说明 → 入口逐个（间隔 40ms）；每层 `opacity 0→1` + `offset y 10→0`，`settleStrong`；切换 Tab / 文件夹回来时不重播 | 同时淡入 |
+| 入口按压 | 沿用现有按压样式（`hoverPress`，缩放 0.97） | 去掉缩放 |
+| 第一件素材入库 | 卡片 `opacity→0` + 缩放 0.97（`exitSm`），瀑布流 `opacity 0→1`（`enterMd`，延迟约 80ms），无布局跳动 | 交叉淡入淡出 |
+| 提示胶囊 | 入场 `opacity` + `offset y 10→0`（`enterSm`）；退场 `exitSm`；轻扫可关闭，跟手后以 `gestureSpring` 收回 | 仅淡入淡出 |
+
+与 macOS 参考实现的节奏保持一致；走查按 `DESIGN.md` §8 门禁。

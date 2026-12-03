@@ -89,3 +89,21 @@ public struct QuickstartHintLedger {
 - 新增 UserDefaults 键无迁移需求；回滚即还原提交，遗留键无害。
 - 老用户：`hasCompletedOnboarding` 为真 → 不弹向导、资格判为 `ineligible`，界面除空库卡片外无变化（老用户库非空，看不到卡片）。
 - iOS 仍可调用 Swift 核心种子 API，iOS 编译不受影响。
+
+## 动效编排（M5 / 父 PRD R5）
+
+只用 `CharkleMotion` 已有 Token，全部经 `CharkleMotion.accessible(_:reduced:)` 包裹；不新增贝塞尔值，不用 `TimelineView` 常驻动画，只动 `opacity` / `offset` / `scaleEffect`。
+
+| 时刻 | 入场 | 退场 / 衔接 | 减弱动态效果 |
+| :--- | :--- | :--- | :--- |
+| 向导两屏切换 | 新屏自前进方向 24pt 位移 + 淡入，`onboardingStepSlide`（280ms）；步骤胶囊沿用 `matchedGeometryEffect` | 旧屏反向 24pt + 淡出，`exitMd`（170ms）；后退方向镜像 | 仅交叉淡入淡出 `reducedMotionFade` |
+| 向导结束 → 主界面 | — | 向导覆盖层淡出 + 缩放至 0.98，`enterLg`（280ms）；上手卡片在约 120ms 后开始分层显现，读作"向导让位、卡片接手" | 覆盖层直接淡出 |
+| 上手卡片分层显现 | 插画 → 标题与说明 → 四个入口（每个间隔 40ms）→ 底部操作行；每层 `opacity 0→1` + `offset y 8→0`，`settleStrong`（220ms）；总时长 ≤ 520ms | — | 全部同时淡入，无位移、无间隔 |
+| 侧栏切回"全部素材" | 属高频切页：不做分层显现，直接显示（或 `hoverPress` 级 120ms 淡入） | — | 同左 |
+| 入口悬停 / 按压 | 悬停背景与描边微亮，`hoverPress`（120ms）；按压沿用 `CharkleTactileButtonStyle`（0.97） | — | 保留颜色变化，去掉缩放 |
+| 拖放接收态 | 卡片描边转强调色 + 背景淡强调色，内容 `scaleEffect 1→1.01`，`settleStrong` | 离开时 `exitSm`（130ms）复原 | 只保留颜色变化 |
+| 第一件素材入库 | 图库容器 `opacity 0→1`，`enterMd`（240ms），延迟约 80ms | 卡片 `opacity→0` + 缩放 0.97，`exitMd`（170ms）；只对容器做透明度，不让 SwiftUI 动画驱动 `VirtualizedMasonryView` 布局（遵守 `AGENTS.md` 零闪烁约束） | 直接交叉淡入淡出 |
+| 提示胶囊 | `opacity 0→1` + `offset y 8→0` + 缩放 0.96→1，`enterSm`（180ms） | `opacity→0` + `offset y 4`，`exitSm`（130ms）；自动淡出同此 | 仅淡入淡出 |
+| 托盘介绍示意 | 进入该屏后播放一次：一张小卡片沿弧线移向顶部刘海轮廓，刘海以 `notchMorphSpring` 展开接住再收回，总长 ≤ 1.2s，然后静止；重新进入该屏会重播 | — | 显示静态示意图，不播放 |
+
+走查时按 `DESIGN.md` §8 视觉与动效门禁逐项核对（含"减弱动态效果"与"降低透明度"）。
