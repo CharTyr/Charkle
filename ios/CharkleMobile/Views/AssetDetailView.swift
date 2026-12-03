@@ -93,6 +93,8 @@ struct AssetDetailView: View {
     @State private var selectedInspectorTab: DetailInspectorTab
     @State private var shareFileURL: URL?
     @State private var isPreparingShare = false
+    @State private var isPreparingOpenIn = false
+    @State private var openInFileURL: URL?
     @State private var previewTransform = PreviewTransformState()
     @State private var isChromeVisible: Bool = true
     @State private var activeUtilityDrawer: ActiveUtilityDrawer? = nil
@@ -409,6 +411,7 @@ struct AssetDetailView: View {
                         onFilterByColor: onFilterByColor,
                         onFilterByTag: onFilterByTag,
                         onDismissDetail: { dismiss() },
+                        onTitleSaved: handleSavedTitle,
                         onReleaseLocalVideo: releaseCurrentVideoFromDetail,
                         clipStudio: clipStudio,
                         onClipAction: handleInspectorClipAction,
@@ -520,6 +523,7 @@ struct AssetDetailView: View {
                         isCompactInspectorPresented = false
                         dismiss()
                     },
+                    onTitleSaved: handleSavedTitle,
                     onReleaseLocalVideo: {
                         isCompactInspectorPresented = false
                         releaseCurrentVideoFromDetail()
@@ -543,6 +547,9 @@ struct AssetDetailView: View {
                 }
             }
             .presentationDetents([.medium, .large])
+            .mobileTitleFileRenameConfirmation(
+                store: store, enabled: isCompactInspectorPresented, onRenamed: rememberUpdatedAsset
+            )
         }
         .sheet(isPresented: Binding(
             get: { shareFileURL != nil },
@@ -570,12 +577,16 @@ struct AssetDetailView: View {
         } message: {
             Text("彻底删除后将无法从回收站恢复。")
         }
+        .mobileTitleFileRenameConfirmation(
+            store: store, enabled: !isCompactInspectorPresented, onRenamed: rememberUpdatedAsset
+        )
         .onChange(of: pagedAssetID) { _, nextID in
             if let nextID, nextID != currentAssetID {
                 currentAssetID = nextID
             }
         }
         .onChange(of: currentAssetID) { oldID, nextID in
+            openInFileURL = nil
             if pagedAssetID != nextID {
                 pagedAssetID = nextID
             }
@@ -719,6 +730,17 @@ struct AssetDetailView: View {
             .accessibilityLabel(isCinemaMode ? "退出影院模式" : "影院模式")
 
             Menu {
+                if currentAsset.mediaKind != .webBookmark || currentAsset.hasPlayableBoundVideo {
+                    Button(
+                        isPreparingOpenIn ? "正在准备原文件…" : "用其他应用打开",
+                        systemImage: "square.and.arrow.up.on.square"
+                    ) {
+                        let target = currentAsset
+                        Task { await openOriginalInOtherApp(target) }
+                    }
+                    .disabled(isPreparingOpenIn || openInFileURL != nil)
+                }
+
                 Menu("加入情绪板", systemImage: "rectangle.3.group") {
                     ForEach(store.boards) { board in
                         Button(board.title) {
@@ -898,6 +920,16 @@ struct AssetDetailView: View {
                     .charkleFloatingCapsule()
             }
             .accessibilityLabel("更多操作")
+            .background {
+                OriginalOpenInMenu(url: openInFileURL) { presented in
+                    openInFileURL = nil
+                    if !presented {
+                        store.showToast("无法打开：原文件不可用", tone: .warning)
+                    }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -1674,6 +1706,129 @@ struct AssetDetailView: View {
             shareFileURL = url
         } else {
             store.showToast("暂无法获取可分享的文件", tone: .warning)
+        }
+    }
+
+    private func openOriginalInOtherApp(_ asset: AssetRecord) async {
+        guard !isPreparingOpenIn, openInFileURL == nil else { return }
+        isPreparingOpenIn = true
+        defer { isPreparingOpenIn = false }
+        let url = try? await store.resolveOriginalURL(for: asset)
+        guard isDetailOnScreen, currentAssetID == asset.id else { return }
+        guard let url, FileManager.default.isReadableFile(atPath: url.path) else {
+            store.showToast("无法打开：原文件不可用", tone: .warning)
+            return
+        }
+        openInFileURL = url
+    }
+
+    private func handleSavedTitle(_ asset: AssetRecord) {
+        store.applyHydratedAsset(asset)
+        rememberUpdatedAsset(asset)
+        guard asset.mediaKind != .webBookmark else { return }
+        let fileName = asset.originalFileName(forTitle: asset.title)
+        guard fileName != asset.fileName else { return }
+        let rename = MobileTitleFileRename(assetID: asset.id, title: asset.title, fileName: fileName)
+        if store.renameFileWithTitle == .always {
+            Task {
+                if let updated = await store.renameOriginalFile(rename) {
+                    rememberUpdatedAsset(updated)
+                }
+            }
+        } else {
+            store.pendingTitleFileRename = rename
+        }
+    }
+
+    private func rememberUpdatedAsset(_ asset: AssetRecord) {
+        localHydratedAssets[asset.id] = asset
+    }
+}
+
+extension View {
+    func mobileTitleFileRenameConfirmation(
+        store: MobileAppStore,
+        enabled: Bool,
+        onRenamed: @escaping (AssetRecord) -> Void = { _ in }
+    ) -> some View {
+        confirmationDialog(
+            "把文件也改名为「\(store.pendingTitleFileRename?.fileName ?? "")」？",
+            isPresented: Binding(
+                get: { enabled && store.pendingTitleFileRename != nil },
+                set: { if !$0, enabled { store.pendingTitleFileRename = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: enabled ? store.pendingTitleFileRename : nil
+        ) { rename in
+            Button("重命名文件") {
+                Task {
+                    if let updated = await store.renameOriginalFile(rename) { onRenamed(updated) }
+                }
+            }
+            Button("总是重命名") {
+                store.renameFileWithTitle = .always
+                Task {
+                    if let updated = await store.renameOriginalFile(rename) { onRenamed(updated) }
+                }
+            }
+            Button("保持原文件名", role: .cancel) {}
+        }
+    }
+}
+
+private struct OriginalOpenInMenu: UIViewControllerRepresentable {
+    let url: URL?
+    let onFinished: (Bool) -> Void
+
+    func makeUIViewController(context: Context) -> Controller {
+        Controller()
+    }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.update(url: url, onFinished: onFinished)
+    }
+
+    static func dismantleUIViewController(_ controller: Controller, coordinator: ()) {
+        controller.update(url: nil) { _ in }
+    }
+
+    final class Controller: UIViewController, UIDocumentInteractionControllerDelegate {
+        private var requestedURL: URL?
+        private var interaction: UIDocumentInteractionController?
+        private var onFinished: ((Bool) -> Void)?
+
+        func update(url: URL?, onFinished: @escaping (Bool) -> Void) {
+            self.onFinished = onFinished
+            guard requestedURL != url else { return }
+            requestedURL = url
+            let previous = interaction
+            interaction = nil
+            previous?.dismissMenu(animated: false)
+            if url != nil {
+                // Present after SwiftUI finishes updating the menu's anchor view.
+                DispatchQueue.main.async { [weak self] in self?.presentIfReady() }
+            }
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            presentIfReady()
+        }
+
+        private func presentIfReady() {
+            guard let requestedURL, interaction == nil, view.window != nil else { return }
+            let controller = UIDocumentInteractionController(url: requestedURL)
+            controller.delegate = self
+            interaction = controller
+            if !controller.presentOpenInMenu(from: view.bounds, in: view, animated: true) {
+                onFinished?(false)
+            }
+        }
+
+        func documentInteractionControllerDidDismissOpenInMenu(_ controller: UIDocumentInteractionController) {
+            if interaction === controller {
+                onFinished?(true)
+            }
         }
     }
 }
@@ -4386,6 +4541,7 @@ private struct DetailInspectorPanel: View {
     let onFilterByColor: (String) -> Void
     let onFilterByTag: (String) -> Void
     let onDismissDetail: () -> Void
+    let onTitleSaved: (AssetRecord) -> Void
     var onReleaseLocalVideo: (() -> Void)? = nil
     var clipStudio: MobileClipStudioModel? = nil
     var onClipAction: ((MobileInspectorClipAction) -> Void)? = nil
@@ -4625,11 +4781,7 @@ private struct DetailInspectorPanel: View {
         let nextNotes: String? = notesChanged ? notesDraft : nil
         if titleChanged { loadedTitleBaseline = trimmedTitle }
         if notesChanged { loadedNotesBaseline = notesDraft }
-        Task {
-            await store.patchAssets(
-                AssetBatchPatch(assetIDs: [targetID], title: nextTitle, notes: nextNotes)
-            )
-        }
+        saveDrafts(assetID: targetID, title: nextTitle, notes: nextNotes)
     }
 
     private var inspectorCustomizationSheet: some View {
@@ -5906,9 +6058,21 @@ private struct DetailInspectorPanel: View {
         let trimmed = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != asset.title else { return }
         loadedTitleBaseline = trimmed
-        let targetID = asset.id
+        saveDrafts(assetID: asset.id, title: trimmed, notes: nil, successToast: "标题已更新")
+    }
+
+    private func saveDrafts(assetID: UUID, title: String?, notes: String?, successToast: String? = nil) {
+        if title != nil, store.pendingTitleFileRename?.assetID == assetID {
+            store.pendingTitleFileRename = nil
+        }
         Task {
-            await store.patchAssets(AssetBatchPatch(assetIDs: [targetID], title: trimmed), successToast: "标题已更新")
+            let outcome = await store.patchAssets(
+                AssetBatchPatch(assetIDs: [assetID], title: title, notes: notes),
+                successToast: successToast
+            )
+            if let title, let updated = outcome?.updatedAssets.first(where: { $0.id == assetID }), updated.title == title {
+                onTitleSaved(updated)
+            }
         }
     }
 }

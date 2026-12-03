@@ -178,8 +178,10 @@ struct BoardAssetNodeView: View {
     let onToggleHero: () -> Void
     let onTriggerSwap: () -> Void
     let onOpenQuickLook: () -> Void
+    let onDoubleClick: () -> Void
     let onRevealInLibrary: () -> Void
     let onRevealInFinder: () -> Void
+    let onOpenWithDefaultApp: () -> Void
     let onCopy: () -> Void
     let onCut: () -> Void
     let onPaste: () -> Void
@@ -237,6 +239,7 @@ struct BoardAssetNodeView: View {
                     y: node.flipVertical ? -1 : 1
                 )
                 .matchedGeometryEffect(id: "board-\(node.id.uuidString)", in: heroNamespace)
+                .onTapGesture(count: 2, perform: onDoubleClick)
             } else {
                 ZStack {
                     CanvasSurface.subtleCard(for: colorScheme)
@@ -394,6 +397,9 @@ struct BoardAssetNodeView: View {
                     onRevealInFinder()
                 } label: {
                     Label("在访达中显示", systemImage: "folder")
+                }
+                Button(action: onOpenWithDefaultApp) {
+                    Label("用默认应用打开", systemImage: "arrow.up.right.square")
                 }
                 Divider()
             }

@@ -17,13 +17,18 @@ import Synchronization
 import UniformTypeIdentifiers
 
 private nonisolated final class OriginalDirectoryIndex: Sendable {
+    private struct Entry {
+        var directory: String?
+        var legacyFile: String?
+    }
+
     private struct State {
         var modSec: Int = -1
         var modNsec: Int = -1
         var ctimeSec: Int = -1
         var ctimeNsec: Int = -1
         var dirSize: Int64 = -1
-        var byStem: [String: String] = [:]
+        var byStem: [String: Entry] = [:]
         var valid: Bool = false
     }
 
@@ -33,7 +38,7 @@ private nonisolated final class OriginalDirectoryIndex: Sendable {
         state.withLock { $0.valid = false }
     }
 
-    func lookup(stem: String, in directory: URL) -> URL? {
+    func lookup(stem: String, in directory: URL, legacyOnly: Bool = false) -> URL? {
         var dirStat = stat()
         let statOK = directory.withUnsafeFileSystemRepresentation { path -> Bool in
             guard let path else { return false }
@@ -47,6 +52,10 @@ private nonisolated final class OriginalDirectoryIndex: Sendable {
         let ctimeNsec = dirStat.st_ctimespec.tv_nsec
         let dirSize = dirStat.st_size
 
+        func matchingName(_ entry: Entry?) -> String? {
+            legacyOnly ? entry?.legacyFile : (entry?.directory ?? entry?.legacyFile)
+        }
+
         let cachedName: String?? = state.withLock { st in
             guard st.valid,
                   st.modSec == modSec,
@@ -56,7 +65,7 @@ private nonisolated final class OriginalDirectoryIndex: Sendable {
                   st.dirSize == dirSize else {
                 return nil
             }
-            return .some(st.byStem[stem])
+            return .some(matchingName(st.byStem[stem]))
         }
 
         if let resolved = cachedName {
@@ -75,13 +84,13 @@ private nonisolated final class OriginalDirectoryIndex: Sendable {
             st.byStem = scanned
             st.valid = true
         }
-        guard let fileName = scanned[stem] else { return nil }
+        guard let fileName = matchingName(scanned[stem]) else { return nil }
         let candidate = directory.appending(path: fileName)
         return MediaPipeline.fileExistsFast(candidate) ? candidate : nil
     }
 
-    private static func scanDirectory(_ directory: URL) -> [String: String] {
-        var map: [String: String] = [:]
+    private static func scanDirectory(_ directory: URL) -> [String: Entry] {
+        var map: [String: Entry] = [:]
         directory.withUnsafeFileSystemRepresentation { path in
             guard let path, let dir = opendir(path) else { return }
             defer { closedir(dir) }
@@ -91,15 +100,17 @@ private nonisolated final class OriginalDirectoryIndex: Sendable {
                         String(cString: cStr)
                     }
                 }
-                if name == "." || name == ".." { continue }
-                let stem: String
-                if let dot = name.lastIndex(of: "."), dot != name.startIndex {
-                    stem = String(name[..<dot])
-                } else {
-                    stem = name
-                }
-                if map[stem] == nil {
-                    map[stem] = name
+                guard !name.hasPrefix(".") else { continue }
+                let type = Int32(entryPtr.pointee.d_type)
+                if type == DT_DIR ||
+                    (type == DT_UNKNOWN && MediaPipeline.isDirectory(directory.appending(path: name))) {
+                    map[name, default: Entry()].directory = name
+                } else if type == DT_REG ||
+                            (type == DT_UNKNOWN && MediaPipeline.isRegularFile(directory.appending(path: name))) {
+                    let stem = name.lastIndex(of: ".").map { String(name[..<$0]) } ?? name
+                    if map[stem]?.legacyFile == nil {
+                        map[stem, default: Entry()].legacyFile = name
+                    }
                 }
             }
         }
@@ -135,6 +146,24 @@ private nonisolated final class CheckedOpaqueAlphaCache: @unchecked Sendable {
     }
 }
 
+nonisolated final class RecentInternalWrites: Sendable {
+    private let timestamps = Mutex<[UUID: ContinuousClock.Instant]>([:])
+
+    func stamp(_ id: UUID) {
+        timestamps.withLock { $0[id] = .now }
+    }
+
+    func contains(_ id: UUID, within interval: TimeInterval) -> Bool {
+        guard interval >= 0 else { return false }
+        return timestamps.withLock { timestamps in
+            guard let timestamp = timestamps[id] else { return false }
+            if interval.isInfinite { return true }
+            let elapsed = timestamp.duration(to: .now).components
+            return Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18 <= interval
+        }
+    }
+}
+
 public nonisolated struct MediaPipeline: Sendable {
     public let directory: URL
     let originals: URL
@@ -144,6 +173,8 @@ public nonisolated struct MediaPipeline: Sendable {
     private let clipThumbnails: URL
     private let originalIndex = OriginalDirectoryIndex()
     private let checkedOpaqueAlpha = CheckedOpaqueAlphaCache()
+    private let originalMutations = NSLock()
+    let recentInternalWrites = RecentInternalWrites()
 
     public init(directory: URL) throws {
         self.directory = directory
@@ -201,12 +232,11 @@ public nonisolated struct MediaPipeline: Sendable {
         return Self.fileExistsFast(url) ? url : nil
     }
 
-    /// O(1) memory-indexed check for legacy alpha-capable local originals that have not yet been
-    /// probed for transparency (avoids DB/disk overhead for JPEGs and already-verified opaque PNGs).
+    /// Checks the indexed local original only for assets that still need an alpha probe.
     public func hasPotentiallyUncheckedAlphaOriginal(for id: UUID) -> Bool {
         guard !checkedOpaqueAlpha.contains(id),
               alphaThumbnailURL(for: id, tier: .grid520) == nil,
-              let orig = originalIndex.lookup(stem: id.uuidString, in: originals) else {
+              let orig = originalFile(forID: id) else {
             return false
         }
         return Self.mayHaveAlphaExtension(fileName: orig.lastPathComponent)
@@ -422,78 +452,413 @@ public nonisolated struct MediaPipeline: Sendable {
         return bounded.isEmpty ? "Bookmark" : bounded
     }
 
+    private static let unsafeFileNameCharacters = CharacterSet(charactersIn: "/:\\").union(.controlCharacters)
+
+    static func storageFileName(for fileName: String) -> String {
+        let cleaned = fileName.components(separatedBy: unsafeFileNameCharacters).joined(separator: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var stem = cleaned
+        var suffix = ""
+        if let dot = cleaned.lastIndex(of: "."), dot != cleaned.startIndex {
+            let ext = cleaned[cleaned.index(after: dot)...]
+            if !ext.isEmpty, ext.utf8.count <= 16, ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+                stem = String(cleaned[..<dot])
+                suffix = "." + ext
+            }
+        }
+        stem = String(stem.drop(while: { $0 == "." || $0.isWhitespace }))
+        var remaining = 255 - suffix.utf8.count
+        if !stem.isEmpty, stem.utf8.count <= remaining { return stem + suffix }
+        let bounded = stem.prefix { character in
+            remaining -= String(character).utf8.count
+            return remaining >= 0
+        }
+        return (bounded.isEmpty ? "Original" : String(bounded)) + suffix
+    }
+
+    static func isOriginalCandidate(name: String) -> Bool {
+        guard !name.isEmpty, !name.hasPrefix("."), !name.hasPrefix("~$"), !name.hasSuffix("~") else {
+            return false
+        }
+        let lowercased = name.lowercased()
+        return !lowercased.hasSuffix(".tmp") && !lowercased.hasSuffix(".swp")
+            && name.firstMatch(of: /\.sb-[0-9a-fA-F]{8}-[a-zA-Z0-9]{6}$/) == nil
+    }
+
+    package static func originalEditAssetID(forPath path: String, in originalsPath: String) -> UUID? {
+        let prefix = originalsPath + "/"
+        guard path.hasPrefix(prefix) else { return nil }
+        let parts = path.dropFirst(prefix.count).split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, isOriginalCandidate(name: String(parts[1])) else { return nil }
+        return UUID(uuidString: String(parts[0]))
+    }
+
+    private static func fileType(_ url: URL) -> mode_t? {
+        url.withUnsafeFileSystemRepresentation { path in
+            var info = stat()
+            guard let path, lstat(path, &info) == 0 else { return nil }
+            return info.st_mode & S_IFMT
+        }
+    }
+
+    fileprivate static func isDirectory(_ url: URL) -> Bool {
+        fileType(url) == S_IFDIR
+    }
+
+    fileprivate static func isRegularFile(_ url: URL) -> Bool {
+        fileType(url) == S_IFREG
+    }
+
+    func originalDirectory(for id: UUID) -> URL {
+        originals.appending(path: id.uuidString, directoryHint: .isDirectory)
+    }
+
     func originalPath(for asset: AssetRecord) -> URL {
-        let ext = (asset.fileName as NSString).pathExtension.lowercased()
+        originalDirectory(for: asset.id).appending(path: Self.storageFileName(for: asset.fileName))
+    }
+
+    private func legacyOriginalPath(for id: UUID, fileName: String) -> URL {
+        let ext = (fileName as NSString).pathExtension.lowercased()
         let safe = ext.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
-        let name = asset.id.uuidString + (safe.isEmpty ? "" : "." + safe.prefix(16))
+        let name = id.uuidString + (safe.isEmpty ? "" : "." + safe.prefix(16))
         return originals.appending(path: name)
+    }
+
+    private func indexedLegacyOriginal(for id: UUID) -> URL? {
+        guard let url = originalIndex.lookup(stem: id.uuidString, in: originals, legacyOnly: true),
+              Self.isRegularFile(url) else { return nil }
+        return url
+    }
+
+    private func originalFile(forID id: UUID) -> URL? {
+        guard let url = originalIndex.lookup(stem: id.uuidString, in: originals) else { return nil }
+        if Self.isDirectory(url) {
+            return Self.resolveOriginal(from: Self.originalFiles(in: url)) ?? indexedLegacyOriginal(for: id)
+        }
+        return Self.isRegularFile(url) ? url : nil
+    }
+
+    private static func regularFiles(in directory: URL) -> [URL] {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys)) ?? []
+        return files.filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+    }
+
+    private static func preservedSiblingList(in directory: URL) -> URL {
+        directory.appending(path: ".charkle-preserved-siblings")
+    }
+
+    /// Keep files left by Save As out of original resolution after the actual original is evicted.
+    /// A present but unreadable list leaves these files untouched.
+    private static func preservedSiblingNames(in directory: URL) -> Set<String>? {
+        let list = preservedSiblingList(in: directory)
+        guard fileExistsFast(list) else { return [] }
+        guard let data = try? Data(contentsOf: list) else { return nil }
+        return try? JSONDecoder().decode(Set<String>.self, from: data)
+    }
+
+    private static func originalFiles(in directory: URL) -> [URL] {
+        guard let preserved = preservedSiblingNames(in: directory) else { return [] }
+        return regularFiles(in: directory).filter { !preserved.contains($0.lastPathComponent.lowercased()) }
+    }
+
+    private static func isUnpreservedOriginal(_ url: URL) -> Bool {
+        guard isRegularFile(url), isDirectory(url.deletingLastPathComponent()),
+              let preserved = preservedSiblingNames(in: url.deletingLastPathComponent()) else { return false }
+        return !preserved.contains(url.lastPathComponent.lowercased())
+    }
+
+    private static func resolveOriginal(from files: [URL], expectedName: String? = nil) -> URL? {
+        if let expectedName, let exact = files.first(where: { $0.lastPathComponent == expectedName }) {
+            return exact
+        }
+        let candidates = files.filter { isOriginalCandidate(name: $0.lastPathComponent) }
+        if candidates.count <= 1 { return candidates.first }
+        return candidates.map { file in
+            let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                ?? .distantPast
+            return (url: file, modified: modified)
+        }.max { ($0.modified, $0.url.lastPathComponent) < ($1.modified, $1.url.lastPathComponent) }?.url
     }
 
     public func cachedOriginal(for asset: AssetRecord) -> URL? {
         let url = originalPath(for: asset)
-        if Self.fileExistsFast(url) { return url }
-        // Drive can rename an existing file's extension while the old cache entry is still useful.
-        return originalIndex.lookup(stem: asset.id.uuidString, in: originals)
+        if Self.isUnpreservedOriginal(url) { return url }
+        let legacy = legacyOriginalPath(for: asset.id, fileName: asset.fileName)
+        if Self.isRegularFile(legacy) { return legacy }
+        return originalFile(forID: asset.id)
+    }
+
+    func originalSiblingNames(for asset: AssetRecord) -> Set<String> {
+        originalMutations.withLock {
+            let originalName = cachedOriginal(for: asset)?.lastPathComponent
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: originalDirectory(for: asset.id).path)) ?? []
+            return Set(names.lazy.filter { $0 != originalName }.map { $0.lowercased() })
+        }
+    }
+
+    func renameCachedOriginal(from asset: AssetRecord, to renamed: AssetRecord) throws {
+        try originalMutations.withLock {
+            guard let source = cachedOriginal(for: asset) else { return }
+            let destination = originalPath(for: renamed)
+            guard source != destination else { return }
+
+            let directory = originalDirectory(for: asset.id)
+            let displaced = try prepareOriginalDirectory(directory)
+            recentInternalWrites.stamp(asset.id)
+            defer { originalIndex.invalidate() }
+            // If an extensionless legacy file occupied the directory path, its backup is the source.
+            try FileManager.default.moveItem(at: displaced ?? source, to: destination)
+        }
     }
 
     func installOriginal(_ source: URL, for asset: AssetRecord, moveSource: Bool = false) throws -> URL {
         let destination = originalPath(for: asset)
-        if source == destination { return destination }
-        let previous = cachedOriginal(for: asset)
-        let fm = FileManager.default
-        defer { originalIndex.invalidate() }
-        if moveSource {
-            if fm.fileExists(atPath: destination.path) {
-                _ = try fm.replaceItemAt(destination, withItemAt: source)
-            } else {
-                try fm.moveItem(at: source, to: destination)
-            }
-            if let previous, previous != destination { try? fm.removeItem(at: previous) }
+        if source == destination ||
+            (Self.isRegularFile(destination) && source.resolvingSymlinksInPath() == destination.resolvingSymlinksInPath()) {
             return destination
         }
-        let temporary = staging.appending(path: UUID().uuidString)
-        try fm.copyItem(at: source, to: temporary)
-        defer { try? fm.removeItem(at: temporary) }
-        if fm.fileExists(atPath: destination.path) {
-            _ = try fm.replaceItemAt(destination, withItemAt: temporary)
-        } else {
-            try fm.moveItem(at: temporary, to: destination)
-        }
-        if let previous, previous != destination { try? fm.removeItem(at: previous) }
-        return destination
-    }
+        let fm = FileManager.default
+        let temporary = moveSource ? source : staging.appending(path: UUID().uuidString)
+        defer { if !moveSource { try? fm.removeItem(at: temporary) } }
+        if !moveSource { try fm.copyItem(at: source, to: temporary) }
 
-    func removeFiles(for asset: AssetRecord) {
-        let orig = cachedOriginal(for: asset)
-        for url in [
-            orig,
-            thumbnailURL(for: asset.id, tier: .grid520),
-            thumbnailURL(for: asset.id, tier: .preview1400),
-            alphaThumbnailURL(for: asset.id, tier: .grid520),
-            alphaThumbnailURL(for: asset.id, tier: .preview1400)
-        ].compactMap({ $0 }) {
-            try? FileManager.default.removeItem(at: url)
-        }
-        checkedOpaqueAlpha.remove(asset.id)
-        try? removeAllClipThumbnails(for: asset.id)
-        if orig != nil { originalIndex.invalidate() }
-    }
-
-    func removeFiles(forIDs ids: Set<UUID>) throws {
-        var removedOriginal = false
-        for entry in originalEntries() where ids.contains(entry.id) {
-            try removeIfPresent(entry.url)
-            removedOriginal = true
-        }
-        if removedOriginal { originalIndex.invalidate() }
-        for id in ids {
-            for tier in [ThumbnailTier.grid520, .preview1400] {
-                try removeIfPresent(thumbnailPath(id, tier: tier))
-                try removeIfPresent(alphaThumbnailPath(id, tier: tier))
+        return try originalMutations.withLock {
+            let previous = cachedOriginal(for: asset)
+            let directory = originalDirectory(for: asset.id)
+            recentInternalWrites.stamp(asset.id)
+            defer { originalIndex.invalidate() }
+            if Self.isRegularFile(destination), !Self.isUnpreservedOriginal(destination) {
+                throw CocoaError(.fileWriteFileExists, userInfo: [NSURLErrorKey: destination])
             }
-            checkedOpaqueAlpha.remove(id)
-            try removeAllClipThumbnails(for: id)
+            let sourceIsExtensionlessLegacy = moveSource && temporary.resolvingSymlinksInPath().path
+                == directory.resolvingSymlinksInPath().path
+            let displacedLegacy = try prepareOriginalDirectory(directory)
+            let installSource = sourceIsExtensionlessLegacy ? (displacedLegacy ?? temporary) : temporary
+            if Self.isRegularFile(destination) {
+                _ = try fm.replaceItemAt(destination, withItemAt: installSource)
+            } else {
+                try fm.moveItem(at: installSource, to: destination)
+            }
+            if let displacedLegacy { try? removeIfPresent(displacedLegacy) }
+            if let previous, previous.path != directory.path, previous != destination {
+                try? removeIfPresent(previous)
+            }
+            return destination
         }
+    }
+
+    func migrateLegacyOriginals(_ assets: [(id: UUID, fileName: String)]) -> (moved: Int, failed: Int) {
+        let fm = FileManager.default
+        var moved = 0
+        var failed = 0
+        defer { invalidateOriginalIndex() }
+
+        // Snapshot alternate legacy names before per-asset directory writes invalidate root metadata.
+        guard let locations = try? storedOriginalLocations() else { return (0, 1) }
+        let flatFiles = locations.filter { !$0.isDirectory }
+        let legacyByID = Dictionary(flatFiles.map { ($0.id, $0.url) }, uniquingKeysWith: { first, _ in first })
+        for (id, fileName) in assets {
+            guard !Task.isCancelled else { break }
+            do {
+                let didMove = try originalMutations.withLock {
+                    let exactLegacy = legacyOriginalPath(for: id, fileName: fileName)
+                    guard let source = Self.isRegularFile(exactLegacy) ? exactLegacy : legacyByID[id],
+                          Self.isRegularFile(source) else { return false }
+                    let directory = originalDirectory(for: id)
+                    let destination = directory.appending(path: Self.storageFileName(for: fileName))
+                    recentInternalWrites.stamp(id)
+                    let displacedLegacy = try prepareOriginalDirectory(directory)
+                    let legacy = source.lastPathComponent == id.uuidString ? (displacedLegacy ?? source) : source
+                    if Self.isRegularFile(destination) {
+                        guard Self.isUnpreservedOriginal(destination) else {
+                            throw CocoaError(.fileWriteFileExists, userInfo: [NSURLErrorKey: destination])
+                        }
+                        try fm.removeItem(at: legacy)
+                        return false
+                    }
+                    try fm.moveItem(at: legacy, to: destination)
+                    return true
+                }
+                if didMove { moved += 1 }
+            } catch {
+                failed += 1
+            }
+        }
+        return (moved, failed)
+    }
+
+    private func prepareOriginalDirectory(_ directory: URL) throws -> URL? {
+        let fm = FileManager.default
+        var displacedLegacy: URL?
+        let flatPath = originals.appending(path: directory.lastPathComponent, directoryHint: .notDirectory)
+        // An extensionless legacy original occupies the directory's future path. Keep it discoverable
+        // as a flat entry until the new original is in place, including after an interrupted migration.
+        if Self.isRegularFile(flatPath) {
+            let backup = originals.appending(path: directory.lastPathComponent + ".readable-originals-legacy")
+            try fm.moveItem(at: flatPath, to: backup)
+            displacedLegacy = backup
+        }
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        guard Self.isDirectory(directory) else { throw CocoaError(.fileWriteInvalidFileName) }
+        return displacedLegacy
+    }
+
+    func removeOriginalEntry(at url: URL) throws {
+        try originalMutations.withLock {
+            defer { originalIndex.invalidate() }
+            guard Self.isRegularFile(url) else { throw CocoaError(.fileNoSuchFile) }
+            let parent = url.deletingLastPathComponent()
+            let isInOriginalDirectory = parent.deletingLastPathComponent().resolvingSymlinksInPath().path
+                == originals.resolvingSymlinksInPath().path
+            if isInOriginalDirectory, let id = UUID(uuidString: parent.lastPathComponent) {
+                recentInternalWrites.stamp(id)
+                guard Self.isUnpreservedOriginal(url) else { throw CocoaError(.fileNoSuchFile) }
+                let siblings = try FileManager.default.contentsOfDirectory(atPath: parent.path)
+                    .filter { $0 != url.lastPathComponent && Self.isOriginalCandidate(name: $0) }
+                if !siblings.isEmpty {
+                    let preserved = (Self.preservedSiblingNames(in: parent) ?? []).union(siblings.map { $0.lowercased() })
+                    try JSONEncoder().encode(preserved).write(to: Self.preservedSiblingList(in: parent), options: .atomic)
+                }
+                try unlinkOriginalFileIfPresent(url)
+                if siblings.isEmpty { try removeOriginalDirectoryIfOnlyJunk(parent) }
+            } else {
+                if let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent) {
+                    recentInternalWrites.stamp(id)
+                }
+                try FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    func removeFiles(for asset: AssetRecord, trash: (URL) throws -> Void = Self.trashOriginalSibling) {
+        originalMutations.withLock {
+            recentInternalWrites.stamp(asset.id)
+            defer { originalIndex.invalidate() }
+            let legacy = legacyOriginalPath(for: asset.id, fileName: asset.fileName)
+            if let flat = Self.isRegularFile(legacy) ? legacy : indexedLegacyOriginal(for: asset.id) {
+                try? removeIfPresent(flat)
+            }
+            try? removeOriginalDirectory(originalDirectory(for: asset.id), fileName: asset.fileName, trash: trash)
+        }
+        try? removeDerivedFiles(for: asset.id)
+    }
+
+    func removeFiles(forIDs ids: Set<UUID>, fileNames: [UUID: String]) throws {
+        try originalMutations.withLock {
+            defer { originalIndex.invalidate() }
+            for id in ids { recentInternalWrites.stamp(id) }
+            for entry in try storedOriginalLocations() where ids.contains(entry.id) {
+                if entry.isDirectory {
+                    try removeOriginalDirectory(entry.url, fileName: fileNames[entry.id], trash: Self.trashOriginalSibling)
+                } else {
+                    try removeIfPresent(entry.url)
+                }
+            }
+        }
+        for id in ids {
+            try removeDerivedFiles(for: id)
+        }
+    }
+
+    private static func trashOriginalSibling(_ url: URL) throws {
+        #if os(macOS)
+        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        #else
+        // Other apps cannot save into the iOS app container (no opening in place), so every file here
+        // belongs to the deleted asset.
+        try FileManager.default.removeItem(at: url)
+        #endif
+    }
+
+    private func removeOriginalDirectory(_ directory: URL, fileName: String?, trash: (URL) throws -> Void) throws {
+        guard Self.isDirectory(directory) else { return }
+        if let fileName, !fileName.isEmpty {
+            let exact = directory.appending(path: Self.storageFileName(for: fileName))
+            if Self.isUnpreservedOriginal(exact) { try unlinkOriginalFileIfPresent(exact) }
+        }
+        let fm = FileManager.default
+        for url in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            where Self.isOriginalCandidate(name: url.lastPathComponent) {
+            do { try trash(url) }
+            catch { return } // Leave the directory and remaining files in place if Trash is unavailable.
+        }
+        try removeOriginalDirectoryIfOnlyJunk(directory)
+    }
+
+    private func removeOriginalDirectoryIfOnlyJunk(_ directory: URL) throws {
+        let entries = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        guard entries.allSatisfy({ !Self.isOriginalCandidate(name: $0.lastPathComponent) }) else { return }
+        for entry in entries where !Self.isDirectory(entry) {
+            try unlinkOriginalFileIfPresent(entry)
+        }
+        // A concurrent Save As or a nested user directory must survive cleanup.
+        try directory.withUnsafeFileSystemRepresentation { path in
+            guard let path else { throw CocoaError(.fileWriteInvalidFileName) }
+            guard rmdir(path) != 0 else { return }
+            let code = errno
+            if code != ENOTEMPTY && code != EEXIST && code != ENOENT {
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            }
+        }
+    }
+
+    private func unlinkOriginalFileIfPresent(_ url: URL) throws {
+        try url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { throw CocoaError(.fileWriteInvalidFileName) }
+            guard unlink(path) != 0 else { return }
+            let code = errno
+            if code != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+        }
+    }
+
+    private func derivedThumbnailPaths(_ id: UUID) -> [URL] {
+        [thumbnailPath(id), alphaThumbnailPath(id),
+         thumbnailPath(id, tier: .preview1400), alphaThumbnailPath(id, tier: .preview1400)]
+    }
+
+    func publishRefreshedThumbnails(for id: UUID, staged: MediaPipeline) throws {
+        let fm = FileManager.default
+        let backup = staged.directory.appending(path: "PreviousThumbnails", directoryHint: .isDirectory)
+        let pending = staged.directory.appending(path: "PreparingBackup", directoryHint: .isDirectory)
+        try fm.createDirectory(at: pending, withIntermediateDirectories: false)
+        let destinations = derivedThumbnailPaths(id)
+        for (index, destination) in destinations.enumerated() where Self.fileExistsFast(destination) {
+            try fm.copyItem(at: destination, to: pending.appending(path: String(index)))
+        }
+        // The completed backup is the rollback marker, including when no previous thumbnails existed.
+        try fm.moveItem(at: pending, to: backup)
+        for (source, destination) in zip(staged.derivedThumbnailPaths(id), destinations) {
+            try replaceDerivedThumbnail(at: destination, from: source)
+        }
+        if staged.checkedOpaqueAlpha.contains(id) { checkedOpaqueAlpha.insert(id) }
+        else { checkedOpaqueAlpha.remove(id) }
+    }
+
+    func restoreThumbnailsAfterFailedRefresh(for id: UUID, staged: MediaPipeline) {
+        let backup = staged.directory.appending(path: "PreviousThumbnails", directoryHint: .isDirectory)
+        guard Self.isDirectory(backup) else { return }
+        for (index, destination) in derivedThumbnailPaths(id).enumerated() {
+            try? replaceDerivedThumbnail(at: destination, from: backup.appending(path: String(index)))
+        }
+        checkedOpaqueAlpha.remove(id)
+    }
+
+    private func replaceDerivedThumbnail(at destination: URL, from source: URL) throws {
+        if Self.fileExistsFast(source) {
+            try Data(contentsOf: source).write(to: destination, options: .atomic)
+        } else {
+            try removeIfPresent(destination)
+        }
+    }
+
+    private func removeDerivedFiles(for id: UUID) throws {
+        for tier in [ThumbnailTier.grid520, .preview1400] {
+            try removeIfPresent(thumbnailPath(id, tier: tier))
+            try removeIfPresent(alphaThumbnailPath(id, tier: tier))
+        }
+        checkedOpaqueAlpha.remove(id)
+        try removeAllClipThumbnails(for: id)
     }
 
     private func removeIfPresent(_ url: URL) throws {
@@ -690,7 +1055,19 @@ public nonisolated struct MediaPipeline: Sendable {
 
     @concurrent
     func refreshed(_ asset: AssetRecord, from file: URL) async throws -> AssetRecord {
+        try await refreshed(asset, from: file, requiringValidSource: false).asset
+    }
+
+    @concurrent
+    func refreshed(_ asset: AssetRecord, from file: URL, requiringValidSource: Bool) async throws -> Import {
         var result = asset
+        var document: DocumentParserEngine.ParsedDocumentBundle?
+        if requiringValidSource {
+            result.mimeType = Self.mimeType(fileName: file.lastPathComponent)
+            result.richMetadata?.photoExif = nil
+            result.richMetadata?.aiGeneration = nil
+            result.richMetadata?.textExcerpt = nil
+        }
         // This result supplies incoming fields to the refresh merge. A failed probe must not
         // override a specification that arrived while the original was being read.
         result.richMetadata?.videoMetadata = nil
@@ -708,13 +1085,18 @@ public nonisolated struct MediaPipeline: Sendable {
                 try writeCustomPoster(poster, for: &result)
             }
         } else {
-            try await render(file, for: &result, preferredTitle: asset.mediaKind == .webBookmark ? nil : asset.title)
+            document = try await render(
+                file, for: &result, preferredTitle: asset.mediaKind == .webBookmark ? nil : asset.title,
+                requiringValidSource: requiringValidSource
+            )
         }
-        return result
+        return Import(asset: result, original: file, parsedDocument: document)
     }
 
     @discardableResult
-    private func render(_ file: URL, for asset: inout AssetRecord, preferredTitle: String?) async throws -> DocumentParserEngine.ParsedDocumentBundle? {
+    private func render(
+        _ file: URL, for asset: inout AssetRecord, preferredTitle: String?, requiringValidSource: Bool = false
+    ) async throws -> DocumentParserEngine.ParsedDocumentBundle? {
         let ext = (asset.fileName as NSString).pathExtension.lowercased()
         var render: MediaRender? = nil
         var parsedDocument: DocumentParserEngine.ParsedDocumentBundle? = nil
@@ -763,12 +1145,16 @@ public nonisolated struct MediaPipeline: Sendable {
                 }
             }
         case .document:
-            parsedDocument = try? await DocumentParserEngine.parse(
-                fileURL: file,
-                assetID: asset.id,
-                preferredTitle: preferredTitle ?? asset.title,
-                performOCRIfScanned: false
-            )
+            do {
+                parsedDocument = try await DocumentParserEngine.parse(
+                    fileURL: file,
+                    assetID: asset.id,
+                    preferredTitle: preferredTitle ?? asset.title,
+                    performOCRIfScanned: requiringValidSource
+                )
+            } catch {
+                if requiringValidSource { throw error }
+            }
             var rich = asset.richMetadata ?? AssetRichMetadata()
             if var docMeta = parsedDocument?.richMetadata {
                 // Preserve existing diffSummary if re-rendering an already-stacked version
@@ -841,6 +1227,10 @@ public nonisolated struct MediaPipeline: Sendable {
             rich.model3DFormat = ext.uppercased()
             asset.richMetadata = rich
             render = await Self.model3D(file, title: asset.title, format: ext)
+        }
+        if requiringValidSource, render == nil, videoMetadata == nil,
+           !(asset.mediaKind == .audio && asset.durationSeconds != nil) {
+            throw LibraryDatabaseError("无法读取「\(asset.fileName)」的新内容。")
         }
         if let render {
             asset.pixelWidth = render.width
@@ -1288,11 +1678,61 @@ public nonisolated struct MediaPipeline: Sendable {
         }.reduce(0) { $0 + Self.bytes($1) }
     }
 
-    func originalEntries() -> [(id: UUID, url: URL, bytes: Int64)] {
-        ((try? FileManager.default.contentsOfDirectory(at: originals, includingPropertiesForKeys: [.fileSizeKey])) ?? [])
-            .compactMap { url in
-                UUID(uuidString: url.deletingPathExtension().lastPathComponent).map { ($0, url, Self.bytes(url)) }
+    private func storedOriginalLocations() throws -> [(id: UUID, url: URL, isDirectory: Bool)] {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey]
+        let locations = try FileManager.default.contentsOfDirectory(at: originals, includingPropertiesForKeys: Array(keys))
+        return locations.compactMap { url in
+            guard let values = try? url.resourceValues(forKeys: keys) else { return nil }
+            if values.isDirectory == true, let id = UUID(uuidString: url.lastPathComponent) {
+                return (id, url, true)
             }
+            if values.isRegularFile == true, let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent) {
+                return (id, url, false)
+            }
+            return nil
+        }
+    }
+
+    private typealias OriginalEntry = (id: UUID, url: URL, bytes: Int64)
+
+    private func scanOriginalEntries() -> (resolved: [OriginalEntry], needsName: [(id: UUID, files: [URL])]) {
+        var resolved: [OriginalEntry] = []
+        var needsName: [(id: UUID, files: [URL])] = []
+        for entry in (try? storedOriginalLocations()) ?? [] {
+            if !entry.isDirectory {
+                resolved.append((entry.id, entry.url, Self.bytes(entry.url)))
+                continue
+            }
+            let files = Self.originalFiles(in: entry.url)
+            if files.count == 1, let file = files.first, Self.isOriginalCandidate(name: file.lastPathComponent) {
+                resolved.append((entry.id, file, Self.bytes(file)))
+            } else if !files.isEmpty {
+                needsName.append((entry.id, files))
+            }
+        }
+        return (resolved, needsName)
+    }
+
+    private func resolveOriginalEntries(
+        _ entries: [(id: UUID, files: [URL])], expectedNames: [UUID: String] = [:]
+    ) -> [OriginalEntry] {
+        entries.compactMap { id, files in
+            guard let file = Self.resolveOriginal(from: files, expectedName: expectedNames[id]) else { return nil }
+            return (id, file, Self.bytes(file))
+        }
+    }
+
+    func originalEntries() -> [(id: UUID, url: URL, bytes: Int64)] {
+        let scan = scanOriginalEntries()
+        return scan.resolved + resolveOriginalEntries(scan.needsName)
+    }
+
+    func originalEntries(in database: LibraryDatabase) async throws -> [(id: UUID, url: URL, bytes: Int64)] {
+        let scan = scanOriginalEntries()
+        guard !scan.needsName.isEmpty else { return scan.resolved }
+        let assets = try await database.assets(ids: scan.needsName.map(\.id))
+        let expectedNames = Dictionary(uniqueKeysWithValues: assets.map { ($0.id, Self.storageFileName(for: $0.fileName)) })
+        return scan.resolved + resolveOriginalEntries(scan.needsName, expectedNames: expectedNames)
     }
 
     private static func bytes(_ url: URL) -> Int64 {

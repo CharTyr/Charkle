@@ -26,7 +26,7 @@ Managed by Trellis. Edits outside this block are preserved; edits inside may be 
 - **Canonical Authority**:
   - Root `DESIGN.md` (cross-platform visual, typography, motion & interaction language), `CONTRIBUTING.md` (team collaboration & PR gates), `docs/ARCHITECTURE.md` (current five-platform architecture), and `.trellis/spec/cross-platform/index.md` (`/.charkle/` sync wire contract, `.charkleboard`, MCP safety, interaction parity).
   - **macOS & Apple Core**: `.trellis/spec/backend/index.md`, `.trellis/spec/frontend/index.md`, `.trellis/spec/macos/native-design-system.md`.
-  - **iOS / iPadOS**: `ios/README.md` (shares `Sources/CharkleCore` directly via root SwiftPM; keep `CharkleCore` free of unguarded macOS-only AppKit APIs and `SwiftUI`).
+  - **iOS / iPadOS**: `ios/README.md` and `.trellis/spec/ios/index.md` (shares `Sources/CharkleCore` directly via root SwiftPM; keep `CharkleCore` free of unguarded macOS-only AppKit APIs and `SwiftUI`; register every new iOS source file in `project.pbxproj`).
   - **Windows & Rust Core**: `.trellis/spec/windows/index.md`, `.trellis/spec/windows/fluent2-design-system.md`, and `windows/AGENTS.md` (Fluent 2 shell, Win32/OLE guardrails, local visual engine invariants).
   - **Android**: `android/README.md`, `.trellis/spec/android/index.md`, and `.trellis/spec/android/m3-expressive-design-system.md` (Kotlin + Jetpack Compose M3 Expressive; consumes `windows/crates/charkle-core` via standalone UniFFI crate `android/rust/charkle-android-ffi` without modifying `windows/Cargo.toml` members).
   - **Web / Cloudflare Workers**: `web/README.md`, `.trellis/spec/web/index.md`, and `.trellis/spec/web/dual-runtime-guidelines.md`.

@@ -16,6 +16,8 @@ public struct CharklePopconfirmCard: View {
     public let message: String
     public let confirmTitle: String
     public let tone: CharklePopconfirmTone
+    private let cancelTitle: String
+    private let toggle: (title: String, isOn: Binding<Bool>)?
     public let onCancel: () -> Void
     public let onConfirm: () -> Void
 
@@ -24,6 +26,8 @@ public struct CharklePopconfirmCard: View {
         message: String,
         confirmTitle: String,
         tone: CharklePopconfirmTone = .destructive,
+        cancelTitle: String = "取消",
+        toggle: (title: String, isOn: Binding<Bool>)? = nil,
         onCancel: @escaping () -> Void,
         onConfirm: @escaping () -> Void
     ) {
@@ -31,6 +35,8 @@ public struct CharklePopconfirmCard: View {
         self.message = message
         self.confirmTitle = confirmTitle
         self.tone = tone
+        self.cancelTitle = cancelTitle
+        self.toggle = toggle
         self.onCancel = onCancel
         self.onConfirm = onConfirm
     }
@@ -68,11 +74,19 @@ public struct CharklePopconfirmCard: View {
                         .font(CharkleTheme.text(.body, weight: .semibold))
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(message)
-                        .font(CharkleTheme.text(.caption))
-                        .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
-                        .fixedSize(horizontal: false, vertical: true)
+                    if !message.isEmpty {
+                        Text(message)
+                            .font(CharkleTheme.text(.caption))
+                            .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+            }
+
+            if let toggle {
+                Toggle(toggle.title, isOn: toggle.isOn)
+                    .toggleStyle(.checkbox)
+                    .font(CharkleTheme.text(.caption))
             }
 
             CharkleHairlineDivider()
@@ -80,7 +94,7 @@ public struct CharklePopconfirmCard: View {
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
 
-                Button("取消") {
+                Button(cancelTitle) {
                     onCancel()
                 }
                 .buttonStyle(CharkleButtonStyle(.standard, size: .xs))

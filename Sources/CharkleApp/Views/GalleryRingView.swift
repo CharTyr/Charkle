@@ -20,9 +20,11 @@ public struct GalleryRingView: View {
     @Binding public var selectedAssetIDs: Set<UUID>
     public let topContentInset: CGFloat
     public let onOpenQuickLook: (AssetRecord) -> Void
+    public let onDoubleClickAsset: (AssetRecord) -> Void
     public let onMarkOpened: (UUID) -> Void
     public let onCopyAssets: ([UUID]) -> Void
     public let onRevealInFinder: (UUID) -> Void
+    public let onOpenWithDefaultApp: ([UUID]) -> Void
     public let onAddToMoodboard: ([UUID], UUID?) -> Void
     public let onMoveToFolder: ([UUID], UUID?) -> Void
     public let onTogglePinOffline: ([UUID], Bool) -> Void
@@ -79,9 +81,11 @@ public struct GalleryRingView: View {
         selectedAssetIDs: Binding<Set<UUID>>,
         topContentInset: CGFloat,
         onOpenQuickLook: @escaping (AssetRecord) -> Void,
+        onDoubleClickAsset: ((AssetRecord) -> Void)? = nil,
         onMarkOpened: @escaping (UUID) -> Void,
         onCopyAssets: @escaping ([UUID]) -> Void,
         onRevealInFinder: @escaping (UUID) -> Void,
+        onOpenWithDefaultApp: @escaping ([UUID]) -> Void = { _ in },
         onAddToMoodboard: @escaping ([UUID], UUID?) -> Void,
         onMoveToFolder: @escaping ([UUID], UUID?) -> Void,
         onTogglePinOffline: @escaping ([UUID], Bool) -> Void,
@@ -110,9 +114,11 @@ public struct GalleryRingView: View {
         self._selectedAssetIDs = selectedAssetIDs
         self.topContentInset = topContentInset
         self.onOpenQuickLook = onOpenQuickLook
+        self.onDoubleClickAsset = onDoubleClickAsset ?? onOpenQuickLook
         self.onMarkOpened = onMarkOpened
         self.onCopyAssets = onCopyAssets
         self.onRevealInFinder = onRevealInFinder
+        self.onOpenWithDefaultApp = onOpenWithDefaultApp
         self.onAddToMoodboard = onAddToMoodboard
         self.onMoveToFolder = onMoveToFolder
         self.onTogglePinOffline = onTogglePinOffline
@@ -173,10 +179,12 @@ public struct GalleryRingView: View {
                     },
                     onOpenQuickLook: { asset in
                         selectedAssetIDs = [asset.id]
-                        onOpenQuickLook(asset)
+                        onDoubleClickAsset(asset)
                     },
                     onContextMenuRequest: { asset, hostView, point in
-                        selectedAssetIDs = [asset.id]
+                        if !selectedAssetIDs.contains(asset.id) {
+                            selectedAssetIDs = [asset.id]
+                        }
                         presentContextMenu(for: asset, in: hostView, at: point)
                     }
                 )
@@ -474,6 +482,9 @@ public struct GalleryRingView: View {
         let menu = NSMenu()
         let isDark = colorScheme == .dark
         let targets = [asset.id]
+        let openTargets = selectedAssetIDs.contains(asset.id)
+            ? assets.compactMap { selectedAssetIDs.contains($0.id) ? $0.id : nil }
+            : targets
 
         let addActionImage: (String, NSImage?, @escaping () -> Void) -> NSMenuItem = { title, image, handler in
             let target = RingMenuActionTarget(handler: handler)
@@ -512,6 +523,9 @@ public struct GalleryRingView: View {
         }
         menu.addItem(addAction("在访达中显示", "folder") {
             onRevealInFinder(asset.id)
+        })
+        menu.addItem(addAction("用默认应用打开", "arrow.up.right.square") {
+            onOpenWithDefaultApp(openTargets)
         })
 
         // 2. Trashed vs Active Operations

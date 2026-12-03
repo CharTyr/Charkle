@@ -1127,11 +1127,9 @@ public nonisolated struct CharkleExternalAgentService: Sendable {
                             "height": (crop.height * 1000).rounded() / 1000
                         ]
                     }
-                    if !context.isRemoteHTTP && detail != .compact {
-                        let candidateOriginal = engine.media.originalPath(for: asset)
-                        if FileManager.default.fileExists(atPath: candidateOriginal.path) {
-                            summary["localOriginalPath"] = candidateOriginal.path
-                        }
+                    if !context.isRemoteHTTP, detail != .compact,
+                       let localOriginal = engine.media.cachedOriginal(for: asset) {
+                        summary["localOriginalPath"] = localOriginal.path
                     }
                     cardRefs.append(summary)
                 }
@@ -2523,9 +2521,8 @@ public nonisolated struct CharkleExternalAgentService: Sendable {
         guard let cropBox, cropBox.isMeaningfulSubregion else {
             return tools.preparedTypeSafeJPEG(for: asset, targetLongSide: targetLongSide)
         }
-        let originalURL = engine.media.originalPath(for: asset)
         let candidateURLs: [URL] = [
-            (asset.mediaKind == .image && FileManager.default.fileExists(atPath: originalURL.path)) ? originalURL : nil,
+            asset.mediaKind == .image ? engine.media.cachedOriginal(for: asset) : nil,
             engine.media.thumbnailURL(for: asset.id, tier: .preview1400),
             engine.media.thumbnailURL(for: asset.id, tier: .grid520)
         ].compactMap { $0 }
@@ -3266,8 +3263,7 @@ public nonisolated struct CharkleExternalAgentService: Sendable {
         context: ExternalAgentRequestContext,
         includeDownloadURL: Bool
     ) async -> [String: Any] {
-        let candidateOriginal = engine.media.originalPath(for: asset)
-        let localOriginal = FileManager.default.fileExists(atPath: candidateOriginal.path) ? candidateOriginal.path : nil
+        let localOriginal = engine.media.cachedOriginal(for: asset)?.path
 
         var dict = serializeAssetSummary(asset, folderPathByID: folderPathByID, detail: .standard)
         dict["mimeType"] = asset.mimeType

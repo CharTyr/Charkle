@@ -13,6 +13,7 @@ private let engineLogger = Logger(subsystem: "com.charkle.core", category: "Live
 public final actor LiveCharkleEngine: CharkleEngineProtocol {
     let database: LibraryDatabase
     let media: MediaPipeline
+    public nonisolated var libraryDataDirectory: URL { media.directory }
     let intelligence: IntelligenceEngine
     let curator: MoodboardCurator
     let driveSync: DriveSyncEngine
@@ -30,11 +31,16 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     private var cachedClosedSetFunnel: (funnel: ClosedSetTagFunnel, builtAt: ContinuousClock.Instant)?
     private var seeding = false
     private var isMigrating = false
+    private var isMigratingReadableOriginals = false
+    private var verifiedOriginals: [UUID: VerifiedOriginal] = [:]
+
+    package nonisolated var originalsDirectory: URL { media.originals }
     private var isUpgradingXHSCovers = false
     var isUpgradingOfficeThumbnails = false
     var attemptedOfficeThumbnailUpgradeIDs: Set<UUID> = []
     private var didHealSplitVersionStacks = false
     private var healSplitVersionStacksTask: Task<[AssetRecord], Error>?
+    private var resolveContentConflictsTask: Task<[SyncContentConflict], Never>?
     private var cachedWebDAVPassword: String?
     private var hasLoadedWebDAVPassword = false
 
@@ -703,6 +709,238 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         return merged
     }
 
+    func resolvePendingContentConflicts() async -> [SyncContentConflict] {
+        if let resolveContentConflictsTask { return await resolveContentConflictsTask.value }
+        let task = Task { await self.drainPendingContentConflicts() }
+        resolveContentConflictsTask = task
+        defer { resolveContentConflictsTask = nil }
+        return await task.value
+    }
+
+    private func drainPendingContentConflicts() async -> [SyncContentConflict] {
+        let key = SyncContentConflict.pendingStateKey
+        let pending: [SyncContentConflict]
+        do {
+            pending = try await database.state(key) ?? []
+        } catch {
+            engineLogger.error("Unable to read pending sync conflicts: \(error.localizedDescription, privacy: .private)")
+            return []
+        }
+        guard !pending.isEmpty else { return [] }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        var resolved: [SyncContentConflict] = []
+        for conflict in pending {
+            do {
+                let existing = try await database.asset(id: conflict.existingID)
+                let copy = try await database.asset(id: conflict.conflictID)
+                if let existing, let copy {
+                    // Joining again after a partial drain would renumber a version already in the stack.
+                    if existing.versionGroupID == nil || existing.versionGroupID != copy.versionGroupID {
+                        let joined = try await manageVersionStack(.join(
+                            assetID: copy.id, targetAssetOrGroupID: existing.versionGroupID ?? existing.id,
+                            adoptTargetFolder: false
+                        ))
+                        guard joined.contains(where: { $0.id == copy.id }),
+                              joined.contains(where: { $0.id == existing.id }) else { continue }
+                    }
+                    let remoteIsNewer = conflict.remoteModifiedAt.map { $0 > conflict.localModifiedAt } ?? false
+                    let primary = remoteIsNewer ? copy.id : existing.id
+                    let other = remoteIsNewer ? existing.id : copy.id
+                    let stack = try await manageVersionStack(.init(action: .setPrimary, assetIDs: [primary]))
+                    guard stack.contains(where: { $0.id == other }) else { continue }
+
+                    let note: String
+                    if remoteIsNewer {
+                        note = "同步冲突 · 本机于 \(formatter.string(from: conflict.localModifiedAt)) 保存"
+                    } else if let remoteModifiedAt = conflict.remoteModifiedAt {
+                        note = "同步冲突 · 另一台设备于 \(formatter.string(from: remoteModifiedAt)) 保存"
+                    } else {
+                        note = "同步冲突 · 另一台设备保存（时间未知）"
+                    }
+                    let updated = try await manageVersionStack(.init(action: .updateMeta, assetIDs: [other], changeNote: note))
+                    guard updated.contains(where: { $0.id == other }) else { continue }
+                }
+                try await database.transaction { store in
+                    let remaining: [SyncContentConflict] = try store.state(key) ?? []
+                    let filtered = remaining.filter { $0.conflictID != conflict.conflictID }
+                    try store.setState(key, filtered.isEmpty ? nil : filtered)
+                }
+                if existing != nil, copy != nil { resolved.append(conflict) }
+            } catch {
+                engineLogger.error("Unable to resolve a pending sync conflict: \(error.localizedDescription, privacy: .private)")
+            }
+        }
+        if !resolved.isEmpty {
+            NotificationCenter.default.post(name: CharkleCoreNotifications.libraryDidEnrichInBackground, object: nil)
+            NotificationCenter.default.post(
+                name: CharkleSyncNotifications.didResolveContentConflicts, object: nil,
+                userInfo: [CharkleSyncNotifications.resolvedContentConflictCountKey: resolved.count]
+            )
+        }
+        return resolved
+    }
+
+    public func migrateOriginalsToReadableLayoutIfNeeded() async -> Int {
+        guard !isMigratingReadableOriginals else { return 0 }
+        isMigratingReadableOriginals = true
+        defer { isMigratingReadableOriginals = false }
+
+        let key = "migration.readableOriginalsV1"
+        var moved = 0
+        do {
+            if try await database.state(key, as: Bool.self) == true { return 0 }
+            let assets = try await database.fetchAssets(matching: FilterCriteria(includeTrashed: true))
+            let result = await Self.migrateOriginalsOffActor(media: media, assets: assets.map { ($0.id, $0.fileName) })
+            moved = result.moved
+            if result.failed == 0, !Task.isCancelled {
+                try await database.setState(key, true)
+            } else if result.failed > 0 {
+                engineLogger.error("Readable originals migration failed for \(result.failed, privacy: .public) entries")
+            }
+        } catch {
+            engineLogger.error("Readable originals migration could not access its database state: \(error.localizedDescription, privacy: .private)")
+        }
+        return moved
+    }
+
+    struct OriginalFileState: Equatable, Sendable {
+        let size: Int64
+        let modificationDate: Date
+
+        init(_ file: URL) throws {
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            guard let size = attributes[.size] as? NSNumber, let date = attributes[.modificationDate] as? Date else {
+                throw CocoaError(.fileReadUnknown, userInfo: [NSURLErrorKey: file])
+            }
+            self.size = size.int64Value
+            modificationDate = date
+        }
+    }
+
+    private struct VerifiedOriginal: Equatable {
+        let path: String
+        let fileState: OriginalFileState
+        let contentHash: String
+    }
+
+    public func refreshOriginalAfterExternalEdit(assetID: UUID) async throws -> AssetRecord? {
+        guard !media.recentInternalWrites.contains(assetID, within: 15),
+              let asset = try await database.asset(id: assetID),
+              !asset.isTrashed, asset.mediaKind != .webBookmark,
+              let file = media.cachedOriginal(for: asset) else { return nil }
+
+        let fileState = try OriginalFileState(file)
+        let verified = VerifiedOriginal(path: file.path, fileState: fileState, contentHash: asset.contentHash)
+        guard verifiedOriginals[assetID] != verified else { return nil }
+        let digest = try await Self.digestOriginalOffActor(file)
+        guard digest.bytes == fileState.size, try OriginalFileState(file) == fileState else { return nil }
+        guard digest.sha256 != asset.contentHash else {
+            verifiedOriginals[assetID] = verified
+            return nil
+        }
+
+        let staged = try MediaPipeline(directory: media.staging.appending(path: UUID().uuidString, directoryHint: .isDirectory))
+        defer { try? FileManager.default.removeItem(at: staged.directory) }
+        var edited = asset
+        edited.contentHash = digest.sha256
+        edited.fileSizeBytes = digest.bytes
+        var publishesThumbnails = true
+        let render: MediaPipeline.Import
+        do {
+            render = try await staged.refreshed(edited, from: file, requiringValidSource: true)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // A file that rendered before and fails now is treated as half-written or corrupt: keep the
+            // previous state so a broken save never replaces the synced copy. A format that never had a
+            // preview (no thumbnail) still needs its new bytes synced, so record hash and size only.
+            guard !FileManager.default.fileExists(atPath: media.thumbnailPath(assetID).path) else { throw error }
+            guard try OriginalFileState(file) == fileState else { return nil }
+            render = MediaPipeline.Import(asset: edited, original: file, parsedDocument: nil)
+            publishesThumbnails = false
+        }
+        let analysis = publishesThumbnails
+            ? await DriveSyncEngine.analyzeRenderedMedia(
+                render.asset, media: staged, intelligence: intelligence, includeOCR: false
+            )
+            : LocalAnalysisResult()
+        let saved = try await Self.persistExternalOriginalRefresh(
+            render, analysis: analysis, previous: asset, fileState: fileState, staged: staged,
+            publishesThumbnails: publishesThumbnails, media: media, in: database
+        )
+        if let saved {
+            verifiedOriginals[assetID] = VerifiedOriginal(path: file.path, fileState: fileState, contentHash: saved.contentHash)
+            NotificationCenter.default.post(name: CharkleCoreNotifications.libraryDidEnrichInBackground, object: nil)
+        }
+        return saved
+    }
+
+    @concurrent
+    private static func digestOriginalOffActor(_ file: URL) async throws -> (sha256: String, md5: String, bytes: Int64) {
+        try MediaPipeline.digests(file)
+    }
+
+    static func persistExternalOriginalRefresh(
+        _ render: MediaPipeline.Import, analysis: LocalAnalysisResult,
+        previous: AssetRecord, fileState: OriginalFileState, staged: MediaPipeline,
+        publishesThumbnails: Bool = true, media: MediaPipeline, in database: isolated LibraryDatabase
+    ) throws -> AssetRecord? {
+        let updated = render.asset
+        do {
+            return try database.transaction { store in
+                try Task.checkCancellation()
+                guard var current = try store.asset(id: updated.id),
+                      !current.isTrashed, current.mediaKind != .webBookmark,
+                      current.contentHash == previous.contentHash,
+                      !media.recentInternalWrites.contains(current.id, within: 15),
+                      let file = media.cachedOriginal(for: current), file == render.original,
+                      try OriginalFileState(file) == fileState else { return nil }
+
+                current.contentHash = updated.contentHash
+                current.fileSizeBytes = updated.fileSizeBytes
+                current.mimeType = updated.mimeType
+                current.pixelWidth = updated.pixelWidth
+                current.pixelHeight = updated.pixelHeight
+                current.durationSeconds = updated.durationSeconds
+                current.waveformPeaks = updated.waveformPeaks
+                current.dominantColors = updated.dominantColors
+                if let incoming = updated.richMetadata {
+                    current.richMetadata = DriveSyncEngine.mergeRefreshedRichMetadata(incoming: incoming, into: current.richMetadata)
+                    if render.parsedDocument != nil { current.richMetadata?.textExcerpt = incoming.textExcerpt }
+                }
+                let saved = try store.saveAssetLocally(current, projectLocation: true)
+                try Self.cacheDocumentContent(render.parsedDocument, for: saved, in: store)
+                try store.touchOriginal(current.id)
+                let config = (try? store.state("driveConfig", as: DriveSyncConfig.self)) ?? DriveSyncConfig()
+                if let print = analysis.featurePrintData {
+                    let vector = AssetVector(featurePrint: print)
+                    if config.syncEmbeddings { try store.record(.vector(current.id, vector)) }
+                    else { try store.saveVector(vector, for: current.id) }
+                }
+                if publishesThumbnails {
+                    if config.syncThumbnails { try store.markProjection("thumbnails", id: current.id) }
+                    try media.publishRefreshedThumbnails(for: current.id, staged: staged)
+                }
+                return saved
+            }
+        } catch {
+            media.restoreThumbnailsAfterFailedRefresh(for: updated.id, staged: staged)
+            throw error
+        }
+    }
+
+    @concurrent
+    private static func migrateOriginalsOffActor(
+        media: MediaPipeline,
+        assets: [(id: UUID, fileName: String)]
+    ) async -> (moved: Int, failed: Int) {
+        media.migrateLegacyOriginals(assets)
+    }
+
     /// Automatically migrates previously imported Xiaohongshu social-bookmark assets whose covers
     /// were rendered with legacy dimensions (`800x920`, `800x620`, or footer-less `900x1200`) to the
     /// native Xiaohongshu feed card (`900x1440`: vertical 3:4 `900x1200` cover + bold title/author footer).
@@ -783,15 +1021,12 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             }
 
             // 2. Fallback to cached local video/image original if present.
-            if embeddedPoster == nil {
-                let originalFile = media.originalPath(for: asset)
-                if FileManager.default.fileExists(atPath: originalFile.path) {
-                    let ext = originalFile.pathExtension.lowercased()
-                    if ["mp4", "mov", "m4v", "webm"].contains(ext) {
-                        embeddedPoster = await MediaPipeline.videoPosterFrame(originalFile)
-                    } else if ["jpg", "jpeg", "png", "webp", "heic"].contains(ext) {
-                        embeddedPoster = MediaPipeline.raster(originalFile)?.poster
-                    }
+            if embeddedPoster == nil, let originalFile = media.cachedOriginal(for: asset) {
+                let ext = originalFile.pathExtension.lowercased()
+                if ["mp4", "mov", "m4v", "webm"].contains(ext) {
+                    embeddedPoster = await MediaPipeline.videoPosterFrame(originalFile)
+                } else if ["jpg", "jpeg", "png", "webp", "heic"].contains(ext) {
+                    embeddedPoster = MediaPipeline.raster(originalFile)?.poster
                 }
             }
 
@@ -1688,7 +1923,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         )
     }
 
-    private static let skippedDirectoryNames: Set<String> = [
+    static let skippedDirectoryNames: Set<String> = [
         ".git", ".svn", ".hg", "node_modules", "__MACOSX", ".Trash", ".build", "DerivedData"
     ]
 
@@ -2376,20 +2611,23 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         )
     }
 
+    private static func cacheDocumentContent(
+        _ document: DocumentParserEngine.ParsedDocumentBundle?, for asset: AssetRecord,
+        in store: isolated LibraryDatabase
+    ) throws {
+        guard let document else { return }
+        var payload = document.payload
+        payload.assetID = asset.id
+        payload.title = asset.title
+        try store.upsertDocumentContentCache(
+            assetID: asset.id, contentHash: asset.contentHash, payload: payload, simhash64: document.simhash64
+        )
+    }
+
     private static func commit(_ prepared: PreparedAsset, in store: isolated LibraryDatabase,
                                syncConfig: DriveSyncConfig) throws -> AssetRecord {
         let asset = try store.saveAssetLocally(prepared.asset)
-        if let docBundle = prepared.parsedDocument {
-            var hydratedPayload = docBundle.payload
-            hydratedPayload.assetID = asset.id
-            hydratedPayload.title = asset.title
-            try store.upsertDocumentContentCache(
-                assetID: asset.id,
-                contentHash: asset.contentHash,
-                payload: hydratedPayload,
-                simhash64: docBundle.simhash64
-            )
-        }
+        try cacheDocumentContent(prepared.parsedDocument, for: asset, in: store)
         if !asset.contentHash.isEmpty {
             // Re-importing the same content intentionally clears prior deletion suppression fingerprints.
             if let oldFP = try store.state("deleted.content." + asset.contentHash, as: DeletedAssetFingerprint.self),
@@ -3283,6 +3521,23 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         }
         if let lastError { throw lastError }
         throw DriveTransportError.fileNotFound(assetID.uuidString)
+    }
+
+    public func renameOriginalFile(assetID: UUID, toTitle title: String) async throws -> AssetRecord {
+        try await database.transaction { [media] store in
+            guard var asset = try store.asset(id: assetID) else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            guard asset.mediaKind != .webBookmark else { return asset }
+            let fileName = asset.originalFileName(forTitle: title)
+            guard fileName != asset.fileName else { return asset }
+
+            let before = asset
+            asset.fileName = fileName
+            let updated = try store.saveAssetLocally(asset)
+            try media.renameCachedOriginal(from: before, to: updated)
+            return updated
+        }
     }
 
     public func beginPlaybackLease(for assetID: UUID) async -> UUID {
@@ -5026,11 +5281,10 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         guard let asset = try await database.asset(id: assetID) else {
             throw DriveTransportError.fileNotFound(assetID.uuidString)
         }
-        let originalURL = media.originalPath(for: asset)
         let candidateURLs: [URL] = [
             media.thumbnailURL(for: assetID, tier: targetLongSide > 520 ? .preview1400 : .grid520),
             media.thumbnailURL(for: assetID, tier: .grid520),
-            FileManager.default.fileExists(atPath: originalURL.path) ? originalURL : nil
+            media.cachedOriginal(for: asset)
         ].compactMap { $0 }
 
         if let payload = await Self.loadVisualGroundingPayloadOffActor(
@@ -5436,7 +5690,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         var previousPending = Int.max
         for _ in 0..<maxDrainPasses {
             try Task.checkCancellation()
-            _ = try await driveSync.sync(using: targetTransport, config: targetConfig, allowLocalFolderSync: true)
+            _ = try await syncAndResolveContentConflicts(using: targetTransport, config: targetConfig, allowLocalFolderSync: true)
             let remaining = try await database.pendingOpCount()
             if remaining == 0 || remaining >= previousPending {
                 break
@@ -5651,6 +5905,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             var statuses = await self.mergedBackendStatuses(for: config)
             var aggregated = SyncReport()
             var discoveredIDSet = Set<UUID>()
+            var reportedConflictIDs = Set<UUID>()
             var firstError: Error?
             var failedBackendNames: [String] = []
             var anyPassSucceeded = false
@@ -5713,6 +5968,9 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                         }
                         aggregated.updatedBoards += report.updatedBoards
                         aggregated.reconciledRenames += report.reconciledRenames
+                        for conflict in report.contentConflicts where reportedConflictIDs.insert(conflict.conflictID).inserted {
+                            aggregated.contentConflicts.append(conflict)
+                        }
 
                         let latestStatus = await driveSync.status()
                         if let sIdx = statuses.firstIndex(where: { $0.backendID == profile.id }) {
@@ -5963,7 +6221,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             baseConfig: baseConfig,
             allowLocalFolder: true
         )
-        let report = try await driveSync.sync(
+        let report = try await syncAndResolveContentConflicts(
             using: backendTransport,
             config: singleConfig,
             allowLocalFolderSync: profile.mode == .localOnly,
@@ -5982,6 +6240,28 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             try? await database.setState("googleDirectAccount", account)
         }
         return report
+    }
+
+    private func syncAndResolveContentConflicts(
+        using transport: any DriveTransport,
+        config: DriveSyncConfig,
+        allowLocalFolderSync: Bool,
+        quietErrors: Bool = false,
+        options: SyncExecutionOptions = .init()
+    ) async throws -> SyncReport {
+        do {
+            var report = try await driveSync.sync(
+                using: transport, config: config, allowLocalFolderSync: allowLocalFolderSync,
+                quietErrors: quietErrors, options: options
+            )
+            let resolved = await resolvePendingContentConflicts()
+            let reported = Set(report.contentConflicts.map(\.conflictID))
+            report.contentConflicts += resolved.filter { !reported.contains($0.conflictID) }
+            return report
+        } catch {
+            _ = await resolvePendingContentConflicts()
+            throw error
+        }
     }
 
     private func transport(
@@ -6272,6 +6552,7 @@ public extension LiveCharkleEngine {
         Task { [weak engine] in
             guard let engine else { return }
             await engine.healSplitVersionStacksIfNeeded()
+            _ = await engine.resolvePendingContentConflicts()
             if startAutoSync {
                 await engine.refreshAutoSync(config: engine.syncConfig())
             }

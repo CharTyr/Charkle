@@ -123,3 +123,18 @@ if Task.isCancelled {
    - `CharkleCLI` MCP server exposes only safe read/organize/enrich/soft-trash tools (20 tools, 4+2 resources, 4 prompts) and MUST NEVER expose permanent deletion or folder deletion (`ExternalAgentMCPTests.swift`).
 5. **Cross-Platform & Repo Hygiene**:
    - Follow [Cross-Platform Contracts](../cross-platform/index.md) for `/.charkle/` sync wire compatibility, `.charkleboard` Figma Bridge ZIPs, and zero external inspiration/author mentions.
+
+---
+
+## Original Files, Content Sync & Local Import Regression Tests
+
+Run these suites when changing the [Apple Core originals contract](./index.md#scenario-original-files-content-sync--local-import).
+
+| Test suite | Assertions to preserve |
+| --- | --- |
+| [`ReadableOriginalsLayoutTests`](../../../Tests/CharkleTests/ReadableOriginalsLayoutTests.swift) | Storage names and candidate filtering, both layouts and read-only fallback, partial migration retry, replacement and removal. |
+| [`OriginalOpenAndRenameTests`](../../../Tests/CharkleTests/OriginalOpenAndRenameTests.swift) | Double-click routing, local and cloud-only rename, title patch behavior, and preservation of an occupied file. |
+| [`RenameSyncTests`](../../../Tests/CharkleTests/RenameSyncTests.swift) | Rename the bound remote object in place and reserve distinct names for parallel colliding moves. |
+| [`DriveSyncTests`](../../../Tests/CharkleTests/DriveSyncTests.swift#L435) | `pendingContentReplacesOriginal`, `secondaryContentReplacement`, `concurrentContentVersions` (both time orderings, stack note, and later upload), `conflictRecoveryAtLaunch` (eviction protection and restart drain), `missingPendingContent`, and `changedAgainPendingContent`. |
+| [`ExternalEditRefreshTests`](../../../Tests/CharkleTests/ExternalEditRefreshTests.swift) | Ignore internal writes, preserve concurrent user changes, distinguish render failure from previewless assets, and protect unrefreshed edits and Save As siblings. |
+| [`LocalImportTransferTests`](../../../Tests/CharkleTests/LocalImportTransferTests.swift) | Source eligibility, hash mismatch, full and partial directories, recoverable Trash failure, preference persistence, modifier routing, and background copy for `.ask`. |

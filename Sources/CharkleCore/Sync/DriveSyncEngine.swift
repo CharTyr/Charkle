@@ -326,17 +326,23 @@ public final actor DriveSyncEngine {
             currentStatus.pendingOpCount = pending.count
             updateProgress(phase: .scanning, detail: "正在比对云端与本地目录…", progress: 0.46, forceBroadcast: true)
             let inventory = try await inventoryTask
+            let conflictCheckpointKey = scope + ".capturedConflicts"
+            let capturedConflicts: [String: RemoteDriveFile] = try await database.state(conflictCheckpointKey) ?? [:]
             let reconciled = try await reconcile(
                 inventory,
                 layout: layout,
                 transport: transport,
                 config: config,
                 pending: pending,
+                afterContentSeq: cursorSeq,
+                capturedConflicts: capturedConflicts,
+                conflictCheckpointKey: conflictCheckpointKey,
                 remoteThumbnails: remoteThumbnails
             )
             report.discoveredRemoteAssets = reconciled.discovered
             report.discoveredAssetIDs = reconciled.discoveredIDs
             report.reconciledRenames = reconciled.renames
+            report.contentConflicts = reconciled.conflicts
             var savedFiles = inventory.current.files
             for removedID in reconciled.removedFileIDs {
                 savedFiles.removeValue(forKey: removedID)
@@ -347,8 +353,12 @@ public final actor DriveSyncEngine {
             let inventoryUnchanged = inventory.previousStartPageToken == inventory.current.startPageToken
                 && savedFiles == inventory.previous
                 && state.deferredFileIDs == inventory.current.deferredFileIDs
-            if !inventoryUnchanged {
-                try await database.setState(scope + ".inventory", state)
+            if !inventoryUnchanged || !capturedConflicts.isEmpty || !reconciled.conflicts.isEmpty {
+                let reconciledInventory = state
+                try await database.transaction { store in
+                    try store.setState(scope + ".inventory", reconciledInventory)
+                    try store.setState(conflictCheckpointKey, Optional<[String: RemoteDriveFile]>.none)
+                }
             }
 
             if !pending.isEmpty {
@@ -370,6 +380,11 @@ public final actor DriveSyncEngine {
                 }
                 if !uploadResult.renamedPrefixes.isEmpty {
                     savedFiles = Self.applyingRenamedPrefixes(uploadResult.renamedPrefixes, to: savedFiles)
+                    inventoryMutated = true
+                }
+                for (oldID, file) in uploadResult.movedFiles {
+                    savedFiles.removeValue(forKey: oldID)
+                    savedFiles[file.id] = file
                     inventoryMutated = true
                 }
                 if inventoryMutated {
@@ -726,9 +741,10 @@ public final actor DriveSyncEngine {
                 var parentListingCache: [String: [RemoteDriveFile]] = [:]
                 var boundRemoteIDs = Set(remoteAssets.values.map(\.id))
                 let unmappedCached = activeAssets.filter { asset in
-                    let replacement = asset.mediaKind == .webBookmark && changedContent.contains(asset.id)
-                    return (remoteAssets[asset.id.uuidString]?.contentHash == nil || replacement)
-                        && media.cachedOriginal(for: asset) != nil
+                    // Without a local original there is nothing to mirror. Skip this asset rather than
+                    // failing the whole backend; the remote copy keeps its previous content.
+                    guard media.cachedOriginal(for: asset) != nil else { return false }
+                    return remoteAssets[asset.id.uuidString]?.contentHash == nil || changedContent.contains(asset.id)
                 }
                 if !unmappedCached.isEmpty {
                     let total = unmappedCached.count
@@ -748,6 +764,9 @@ public final actor DriveSyncEngine {
                         let safeName = DriveFiles.sanitizedFileName(asset.fileName)
                         let shortID = String(asset.id.uuidString.lowercased().prefix(8))
                         let hash = try MediaPipeline.digests(localURL)
+                        // The file changed again after its content op. The next refresh records a newer op
+                        // that a later sync mirrors; skipping keeps one asset from blocking the backend.
+                        if changedContent.contains(asset.id), hash.sha256 != asset.contentHash { continue }
                         let assetKey = asset.id.uuidString
                         if let binding = remoteAssets[assetKey] {
                             let remoteID = binding.id
@@ -1005,6 +1024,12 @@ public final actor DriveSyncEngine {
             guard var current = try store.asset(id: assetID),
                   (remoteFileIDOverride != nil || current.driveFileID == remote) else {
                 throw DriveTransportError.fileNotFound(assetID.uuidString)
+            }
+            if try store.pendingContentAssetIDs(matching: assetID).contains(assetID) {
+                if let cached = media.cachedOriginal(for: current) { return cached }
+                guard try MediaPipeline.digests(target).sha256 == current.contentHash else {
+                    throw Self.missingPendingOriginal
+                }
             }
             let url = try media.installOriginal(target, for: current)
             current.isLocalOriginalCached = true
@@ -1445,13 +1470,35 @@ public final actor DriveSyncEngine {
                 } else {
                     let batch = pendingBatch
                     let updatedCursors = cursors
+                    let updatedAssetIDs = Set(batch.compactMap { Self.contentAssetID(for: $0.line.operation) })
                     try await database.transaction { store in
+                        let protectedIDs = updatedAssetIDs.isEmpty
+                            ? [] : try store.pendingContentAssetIDs().intersection(updatedAssetIDs)
+                        let localContent = try protectedIDs.compactMap { try store.asset(id: $0) }
                         for item in batch {
                             if case .vector = item.line.operation.change, !syncEmbeddings {
                                 try store.setState("disabled.vector.\(item.device).\(item.line.seq)", item.line.operation)
                             } else {
                                 try store.apply(item.line.operation)
                             }
+                        }
+                        // A newer remote HLC must not publish stale technical metadata for a queued local file.
+                        // Apply the other device's user fields normally and re-stamp the local content fields.
+                        for local in localContent {
+                            guard var current = try store.asset(id: local.id), current.contentHash != local.contentHash else { continue }
+                            current.contentHash = local.contentHash
+                            current.fileSizeBytes = local.fileSizeBytes
+                            current.mimeType = local.mimeType
+                            current.mediaKind = local.mediaKind
+                            current.pixelWidth = local.pixelWidth
+                            current.pixelHeight = local.pixelHeight
+                            current.durationSeconds = local.durationSeconds
+                            current.waveformPeaks = local.waveformPeaks
+                            current.dominantColors = local.dominantColors
+                            if let technical = local.richMetadata {
+                                current.richMetadata = Self.mergeRefreshedRichMetadata(incoming: technical, into: current.richMetadata)
+                            }
+                            _ = try store.saveAssetLocally(current)
                         }
                         try store.setState(scope + ".deviceCursors", updatedCursors)
                     }
@@ -1476,6 +1523,11 @@ public final actor DriveSyncEngine {
             }
         }
         return (downloaded, boards)
+    }
+
+    private nonisolated static func contentAssetID(for operation: SyncOperation) -> UUID? {
+        guard case .asset(let delta) = operation.change, delta.touchesContent else { return nil }
+        return delta.id
     }
 
     private func pushOps(
@@ -2613,6 +2665,7 @@ extension DriveSyncEngine {
         let file: RemoteDriveFile
         let folderID: UUID?
         let existing: AssetRecord?
+        var isConflict = false
     }
 
     private struct PreparedRemoteAsset: Sendable {
@@ -2623,6 +2676,7 @@ extension DriveSyncEngine {
         let temporaryURL: URL
         let rendered: AssetRecord
         let analysis: LocalAnalysisResult
+        let isConflict: Bool
     }
 
     private enum RemoteDownloadOutcome: Sendable {
@@ -2638,11 +2692,17 @@ extension DriveSyncEngine {
         transport: any DriveTransport,
         config: DriveSyncConfig,
         pending: [(Int64, SyncOperation)],
+        afterContentSeq: Int64,
+        capturedConflicts: [String: RemoteDriveFile],
+        conflictCheckpointKey: String,
         remoteThumbnails: [String: RemoteDriveFile]? = nil
-    ) async throws -> (discovered: Int, discoveredIDs: [UUID], renames: Int, deferredFileIDs: Set<String>, removedFileIDs: Set<String>) {
+    ) async throws -> (
+        discovered: Int, discoveredIDs: [UUID], renames: Int, deferredFileIDs: Set<String>,
+        removedFileIDs: Set<String>, conflicts: [SyncContentConflict]
+    ) {
         let isMountedTransport = transport is MountedVolumeTransport
         var pendingMoves = Set<UUID>()
-        var pendingContent = Set<UUID>()
+        let pendingContent = try await database.pendingContentAssetIDs(afterSeq: afterContentSeq)
         var pendingFolders = Set<UUID>()
         var pendingDeletedDriveIDs = Set<String>()
         var pendingDeletedFolderDriveIDs = Set<String>()
@@ -2650,7 +2710,6 @@ extension DriveSyncEngine {
             switch op.change {
             case .asset(let delta) where op.projectLocation != false:
                 if delta.touchesLocation { pendingMoves.insert(delta.id) }
-                if delta.touchesContent { pendingContent.insert(delta.id) }
             case .folder(let folder) where op.projectLocation != false:
                 pendingFolders.insert(folder.id)
             case .deleteAsset(let id, let driveID):
@@ -2838,6 +2897,8 @@ extension DriveSyncEngine {
         var discoveredIDs: [UUID] = []
         var renames = 0
         var deferredFileIDs = Set<String>()
+        var conflicts: [SyncContentConflict] = []
+        var conflictDownloadIDs = Set<String>()
 
         // Preload bindings, assets, and deletion/hidden marker prefixes in 4 bulk reads
         // instead of issuing O(N) individual SQLite queries during fresh-install reconciliation.
@@ -2911,8 +2972,16 @@ extension DriveSyncEngine {
             let previous = update.previous[file.id]
             let folderID = file.parents.first.flatMap { folderIDs[$0] }
             let existing = linked[file.id].flatMap { assetsByID[$0] }
-            // A queued bookmark replacement owns the current local original until it is uploaded.
-            if let existing, existing.mediaKind == .webBookmark, pendingContent.contains(existing.id) { continue }
+            // Keep the queued local original. A changed remote file becomes a separate version.
+            if let existing, pendingContent.contains(existing.id) {
+                if existing.mediaKind != .webBookmark,
+                   Self.contentChanged(before: previous, after: file, existing: existing),
+                   capturedConflicts[file.id].map({ Self.contentChanged(before: $0, after: file) }) ?? true {
+                    conflictDownloadIDs.insert(file.id)
+                    downloadJobs.append(RemoteDownloadJob(file: file, folderID: existing.folderID, existing: existing, isConflict: true))
+                }
+                continue
+            }
             if existing == nil,
                let md5 = file.md5Checksum, !md5.isEmpty,
                let deleted = deletedMD5s[md5],
@@ -2958,13 +3027,8 @@ extension DriveSyncEngine {
                     || thumbnails[existing.id.uuidString.lowercased() + ".jpg"] != nil { continue }
                 if let cached = media.cachedOriginal(for: existing) {
                     let rendered = try await media.refreshed(existing, from: cached)
-                    let analysis: LocalAnalysisResult
-                    if rendered.mediaKind != .audio, let thumbnail = media.thumbnailURL(for: rendered.id, tier: .grid520) {
-                        analysis = await intelligence.analyze(thumbnailURL: thumbnail, includeColors: false)
-                    } else {
-                        analysis = LocalAnalysisResult()
-                    }
-                    _ = try await persistRemoteMedia(rendered, matching: existing, temporary: nil, analysis: analysis, config: config)
+                    let analysis = await Self.analyzeRenderedMedia(rendered, media: media, intelligence: intelligence)
+                    _ = try await persistRemoteMedia(rendered, matching: existing, temporary: nil, analysis: analysis, config: config, afterContentSeq: afterContentSeq)
                     continue
                 }
                 // Fast-path for already-synced Charkle assets missing `.charkle/thumbnails/<uuid>.jpg`:
@@ -3058,6 +3122,7 @@ extension DriveSyncEngine {
             let concurrency = Self.concurrencyLimit(for: transport, directDefault: 6)
             let totalDownloads = downloadJobs.count
             var completedDownloads = 0
+            var unpreservedConflictName: String?
             var sinceLastProgressiveNotify = 0
             var lastProgressiveNotifyAt = ContinuousClock.now
             let database = self.database
@@ -3101,12 +3166,24 @@ extension DriveSyncEngine {
                     switch outcome {
                     case .prepared(let prepared):
                         defer { try? FileManager.default.removeItem(at: prepared.folderURL) }
+                        if prepared.isConflict {
+                            if let conflict = try await persistConflict(prepared, config: config, checkpointKey: conflictCheckpointKey) {
+                                conflicts.append(conflict)
+                            }
+                            updateProgress(
+                                phase: .downloading(completed: completedDownloads, total: totalDownloads),
+                                detail: "保留冲突版本：\(prepared.file.name)",
+                                progress: ratio
+                            )
+                            continue
+                        }
                         let saved = try await persistRemoteMedia(
                             prepared.rendered,
                             matching: prepared.matching,
                             temporary: prepared.temporaryURL,
                             analysis: prepared.analysis,
                             config: config,
+                            afterContentSeq: afterContentSeq,
                             moveTemporary: true
                         )
                         if let saved {
@@ -3138,6 +3215,10 @@ extension DriveSyncEngine {
                             progress: ratio
                         )
                     case .deferred(let fileID, let fileName):
+                        // Leave the pre-conflict inventory and local ops intact until the remote bytes are saved.
+                        if conflictDownloadIDs.contains(fileID) {
+                            unpreservedConflictName = unpreservedConflictName ?? fileName
+                        }
                         deferredFileIDs.insert(fileID)
                         updateProgress(
                             phase: .downloading(completed: completedDownloads, total: totalDownloads),
@@ -3155,6 +3236,9 @@ extension DriveSyncEngine {
                         )
                     }
                 }
+            }
+            if let unpreservedConflictName {
+                throw LibraryDatabaseError("无法保留「\(unpreservedConflictName)」的云端冲突版本。请重试同步。")
             }
             if sinceLastProgressiveNotify > 0 {
                 notifyProgressiveMetadata(hasBoards: false)
@@ -3193,7 +3277,7 @@ extension DriveSyncEngine {
                 _ = try store.saveAssetLocally(asset, projectLocation: false)
             }
         }
-        return (discovered, discoveredIDs, renames, deferredFileIDs, removedFileIDs)
+        return (discovered, discoveredIDs, renames, deferredFileIDs, removedFileIDs, conflicts)
     }
 
     private static func contentChanged(before: RemoteDriveFile?, after: RemoteDriveFile, existing: AssetRecord? = nil) -> Bool {
@@ -3247,7 +3331,13 @@ extension DriveSyncEngine {
             try await transport.downloadFile(file, to: temporary)
             let hash = try MediaPipeline.digests(temporary)
             let matching: AssetRecord?
-            if let existing = job.existing {
+            if job.isConflict {
+                if hash.sha256 == job.existing?.contentHash {
+                    try? FileManager.default.removeItem(at: folder)
+                    return .skipped(fileName: file.name)
+                }
+                matching = nil
+            } else if let existing = job.existing {
                 matching = existing
             } else {
                 let sameHashAssets = try await database.assets(contentHash: hash.sha256)
@@ -3283,13 +3373,13 @@ extension DriveSyncEngine {
                     }
                 }
             }
-            if matching == nil,
+            if !job.isConflict, matching == nil,
                try await database.state("deleted.content." + hash.sha256, as: DeletedAssetFingerprint.self) != nil,
                (try await database.assets(contentHash: hash.sha256)).isEmpty {
                 try? FileManager.default.removeItem(at: folder)
                 return .deletedLocally(fileID: file.id, fileName: file.name)
             }
-            var id = matching?.id ?? DriveFiles.stableUUID("asset:" + file.id)
+            var id = job.isConflict ? UUID() : (matching?.id ?? DriveFiles.stableUUID("asset:" + file.id))
             if try await database.isTombstoned("asset", id: id) {
                 if matching == nil, Self.isPathBasedTransport(transport) {
                     id = UUID()
@@ -3307,13 +3397,9 @@ extension DriveSyncEngine {
             asset.fileName = filename
             asset.foldRemote(fileID: file.id, folderID: job.folderID, kind: MediaKind.detect(fileExtension: ext, mimeType: mime),
                              mime: mime, hash: hash.sha256, size: hash.bytes)
+            if job.isConflict { asset.driveFileID = nil }
             let rendered = try await media.refreshed(asset, from: temporary)
-            let analysis: LocalAnalysisResult
-            if rendered.mediaKind != .audio, let thumbnail = media.thumbnailURL(for: rendered.id, tier: .grid520) {
-                analysis = await intelligence.analyze(thumbnailURL: thumbnail, includeColors: false)
-            } else {
-                analysis = LocalAnalysisResult()
-            }
+            let analysis = await Self.analyzeRenderedMedia(rendered, media: media, intelligence: intelligence)
             return .prepared(PreparedRemoteAsset(
                 file: file,
                 existing: job.existing,
@@ -3321,13 +3407,24 @@ extension DriveSyncEngine {
                 folderURL: folder,
                 temporaryURL: temporary,
                 rendered: rendered,
-                analysis: analysis
+                analysis: analysis,
+                isConflict: job.isConflict
             ))
         } catch {
             try? FileManager.default.removeItem(at: folder)
             if Self.isFatalSyncError(error) { throw error }
             return .deferred(fileID: file.id, fileName: file.name)
         }
+    }
+
+    nonisolated static func analyzeRenderedMedia(
+        _ asset: AssetRecord, media: MediaPipeline, intelligence: IntelligenceEngine, includeOCR: Bool = true
+    ) async -> LocalAnalysisResult {
+        guard asset.mediaKind != .audio, let thumbnail = media.thumbnailURL(for: asset.id, tier: .grid520) else {
+            return LocalAnalysisResult()
+        }
+        // Rendering already extracts dominant colors from the grid image.
+        return await intelligence.analyze(thumbnailURL: thumbnail, includeColors: false, includeOCR: includeOCR)
     }
 
     nonisolated static func mergeRefreshedRichMetadata(
@@ -3356,6 +3453,7 @@ extension DriveSyncEngine {
         temporary: URL?,
         analysis: LocalAnalysisResult,
         config: DriveSyncConfig,
+        afterContentSeq: Int64,
         moveTemporary: Bool = false
     ) async throws -> AssetRecord? {
         try await database.transaction { [media] store in
@@ -3366,6 +3464,11 @@ extension DriveSyncEngine {
                 // while still allowing legitimate re-binding from nil or an obsolete/old-transport driveFileID.
                 if let matching, current.driveFileID != matching.driveFileID {
                     return nil
+                }
+                if matching?.driveFileID != nil,
+                   rendered.contentHash != current.contentHash,
+                   try store.pendingContentAssetIDs(afterSeq: afterContentSeq, matching: current.id).contains(current.id) {
+                    throw LibraryDatabaseError("本机原文件在同步期间有新改动。请重试同步。")
                 }
                 // Start from the latest committed record inside the transaction and apply ONLY
                 // original-refresh-owned technical fields so concurrent user edits (videoClipAnnotations,
@@ -3415,8 +3518,64 @@ extension DriveSyncEngine {
         }
     }
 
-    private func uploadPhysical(for operations: [SyncOperation], layout: Layout, transport: any DriveTransport,
-                                scope: String) async throws -> (removedFiles: Set<String>, removedFolders: Set<String>, renamedPrefixes: [(old: String, new: String)]) {
+    private func persistConflict(
+        _ prepared: PreparedRemoteAsset, config: DriveSyncConfig, checkpointKey: String
+    ) async throws -> SyncContentConflict? {
+        guard let existing = prepared.existing else { return nil }
+        do {
+            let conflict = try await database.transaction { [media] store -> SyncContentConflict? in
+                guard let latest = try store.asset(id: existing.id), latest.driveFileID == prepared.file.id else { return nil }
+                var copy = prepared.rendered
+                copy.folderID = latest.folderID
+                _ = try media.installOriginal(prepared.temporaryURL, for: copy, moveSource: true)
+                copy.isLocalOriginalCached = true
+                copy.ocrText = copy.ocrText ?? prepared.analysis.ocrText
+                _ = try store.saveAssetLocally(copy, projectLocation: true)
+                try store.touchOriginal(copy.id)
+                if let print = prepared.analysis.featurePrintData {
+                    let vector = AssetVector(featurePrint: print)
+                    if config.syncEmbeddings { try store.record(.vector(copy.id, vector)) }
+                    else { try store.saveVector(vector, for: copy.id) }
+                }
+                if config.syncThumbnails { try store.markProjection("thumbnails", id: copy.id) }
+
+                let localModifiedAt = media.cachedOriginal(for: latest).flatMap {
+                    try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                } ?? latest.updatedAt
+                let conflict = SyncContentConflict(
+                    existingID: latest.id, conflictID: copy.id,
+                    localModifiedAt: localModifiedAt, remoteModifiedAt: prepared.file.modifiedTime
+                )
+                var pending: [SyncContentConflict] = try store.state(SyncContentConflict.pendingStateKey) ?? []
+                pending.append(conflict)
+                try store.setState(SyncContentConflict.pendingStateKey, pending)
+
+                // A crash before the full inventory is committed must not capture these bytes twice.
+                var captured: [String: RemoteDriveFile] = try store.state(checkpointKey) ?? [:]
+                captured[prepared.file.id] = prepared.file
+                try store.setState(checkpointKey, captured)
+                return conflict
+            }
+            if conflict == nil { media.removeFiles(for: prepared.rendered) }
+            return conflict
+        } catch {
+            media.removeFiles(for: prepared.rendered)
+            throw error
+        }
+    }
+
+    private nonisolated static var missingPendingOriginal: LibraryDatabaseError {
+        LibraryDatabaseError("待同步的原文件不可用或内容已变化。恢复原文件后请重试同步。")
+    }
+
+    private func uploadPhysical(
+        for operations: [SyncOperation], layout: Layout, transport: any DriveTransport, scope: String
+    ) async throws -> (
+        removedFiles: Set<String>,
+        removedFolders: Set<String>,
+        renamedPrefixes: [(old: String, new: String)],
+        movedFiles: [(oldID: String, file: RemoteDriveFile)]
+    ) {
         var changedFolders = Set<UUID>()
         var movedAssets = Set<UUID>()
         var changedContent = Set<UUID>()
@@ -3424,6 +3583,7 @@ extension DriveSyncEngine {
         var removedFiles = Set<String>()
         var removedFolders = Set<String>()
         var renamedPrefixes: [(old: String, new: String)] = []
+        var movedFiles: [(oldID: String, file: RemoteDriveFile)] = []
         for operation in operations where operation.projectLocation != false {
             switch operation.change {
             case .folder(let value): changedFolders.insert(value.id)
@@ -3457,11 +3617,11 @@ extension DriveSyncEngine {
         let orderedAssets = visitedAssets.sorted(by: { $0.uuidString < $1.uuidString })
 
         struct MoveJob: Sendable {
-            let assetID: UUID
+            let asset: AssetRecord
             let remoteID: String
             let oldParent: String?
             let newParent: String
-            let newName: String?
+            let preferredName: String
         }
         struct PendingUploadAsset: Sendable {
             let asset: AssetRecord
@@ -3476,26 +3636,38 @@ extension DriveSyncEngine {
         for id in orderedAssets {
             guard let asset = try await database.asset(id: id) else { continue }
             let remote = asset.driveFileID.flatMap { effectiveInventoryFiles[$0] }
-            let replacesOriginal = asset.mediaKind == .webBookmark && changedContent.contains(id)
+            var replacementURL: URL?
+            if remote != nil, changedContent.contains(id) {
+                // Upload only the exact bytes the content op describes. A missing original or one that
+                // changed again is skipped instead of failing the whole push: there is nothing valid to
+                // upload, and a later refresh records a newer content op for the new bytes.
+                if let url = media.cachedOriginal(for: asset),
+                   (try? MediaPipeline.digests(url).sha256) == asset.contentHash {
+                    replacementURL = url
+                }
+            }
+            let replacesOriginal = replacementURL != nil
             if remote != nil, !movedAssets.contains(id), !replacesOriginal { continue }
             let parent = if let folder = asset.folderID {
                 try await resolveFolder(folder, layout: layout, transport: transport, path: [], resolved: &parents, renamedPrefixes: &renamedPrefixes)
             } else { layout.inbox }
-            if let remote, replacesOriginal, let url = media.cachedOriginal(for: asset) {
+            if let remote, let url = replacementURL {
+                // The transport cannot condition the write on the inventory snapshot. A remote edit
+                // arriving between that snapshot and this upload can still be overwritten.
                 let uploaded = try await replaceOriginal(asset, at: url, replacing: remote, parent: parent, transport: transport)
-                _ = try await bindUploadedAsset(asset: asset, uploaded: uploaded, transport: transport)
-                if remote.id != uploaded.id { renamedPrefixes.append((remote.id, uploaded.id)) }
+                let deleted = try await bindUploadedAsset(asset: asset, uploaded: uploaded, transport: transport)
+                if !deleted { movedFiles.append((remote.id, uploaded)) }
                 continue
             }
             if let remote {
                 let rename = Self.originalName(remote) == asset.fileName ? nil : asset.fileName
                 if remote.parents.first != parent || rename != nil {
                     moveJobs.append(MoveJob(
-                        assetID: id,
+                        asset: asset,
                         remoteID: remote.id,
                         oldParent: remote.parents.first,
                         newParent: parent,
-                        newName: rename
+                        preferredName: rename ?? remote.name
                     ))
                 }
                 continue
@@ -3504,11 +3676,11 @@ extension DriveSyncEngine {
                let remoteID = asset.driveFileID,
                Self.isRemoteIDCompatible(remoteID, with: transport) {
                 moveJobs.append(MoveJob(
-                    assetID: id,
+                    asset: asset,
                     remoteID: remoteID,
                     oldParent: nil,
                     newParent: parent,
-                    newName: asset.fileName
+                    preferredName: asset.fileName
                 ))
                 continue
             }
@@ -3522,33 +3694,72 @@ extension DriveSyncEngine {
 
         let apiConcurrency = Self.concurrencyLimit(for: transport, directDefault: 6)
 
-        // 1. Execute remote renames/moves in bounded parallel
+        // Reserve names before starting parallel moves so jobs targeting one parent cannot collide.
         if !moveJobs.isEmpty {
-            let movedResults = try await Self.runBounded(items: moveJobs, maxConcurrent: apiConcurrency) { job -> (UUID, String)? in
+            let targetParents = Set(moveJobs.map(\.newParent))
+            let listingPairs = try await Self.runBounded(items: Array(targetParents), maxConcurrent: apiConcurrency) { parentID in
+                (parentID, try await transport.listFiles(inFolderID: parentID))
+            }
+            let listings = Dictionary(uniqueKeysWithValues: listingPairs)
+            var takenNamesByParent = listings.mapValues { Set($0.map { $0.name.lowercased() }) }
+            let uniqueNamesByID = listings.mapValues { files in
+                let byName = Dictionary(grouping: files) { $0.name.lowercased() }
+                return Dictionary(uniqueKeysWithValues: byName.compactMap { name, entries in
+                    entries.count == 1 ? (entries[0].id, name) : nil
+                })
+            }
+            let plannedMoves = moveJobs.map { job in
+                // The source may keep its own name, including when only its case changes.
+                let ownName = uniqueNamesByID[job.newParent]?[job.remoteID]
+                if let ownName { takenNamesByParent[job.newParent, default: []].remove(ownName) }
+                let name = Self.nextAvailableFileName(
+                    preferred: job.preferredName,
+                    shortID: String(job.asset.id.uuidString.lowercased().prefix(8)),
+                    takenLowercasedNames: takenNamesByParent[job.newParent, default: []]
+                        .union(media.originalSiblingNames(for: job.asset)),
+                    startIndex: 0
+                )
+                if let ownName { takenNamesByParent[job.newParent, default: []].insert(ownName) }
+                takenNamesByParent[job.newParent, default: []].insert(name.lowercased())
+                return (job, name)
+            }
+            let movedResults = try await Self.runBounded(items: plannedMoves, maxConcurrent: apiConcurrency) {
+                (job, name) -> (MoveJob, Result<RemoteDriveFile?, any Error>) in
                 do {
                     let moved = try await transport.moveFile(
                         fileID: job.remoteID,
                         fromParentID: job.oldParent,
                         toParentID: job.newParent,
-                        newName: job.newName
+                        newName: name
                     )
-                    return moved.id != job.remoteID ? (job.assetID, moved.id) : nil
+                    return (job, .success(moved))
                 } catch DriveTransportError.fileNotFound {
-                    return nil
+                    return (job, .success(nil))
                 } catch DriveTransportError.httpError(statusCode: 404, message: _) {
-                    return nil
+                    return (job, .success(nil))
+                } catch {
+                    return (job, .failure(error))
                 }
             }
-            let updatedIDs = movedResults.compactMap { $0 }
-            if !updatedIDs.isEmpty {
-                try await database.transaction { store in
-                    for (assetID, newRemoteID) in updatedIDs {
-                        guard var current = try store.asset(id: assetID) else { continue }
-                        current.driveFileID = newRemoteID
-                        _ = try store.saveAssetLocally(current, projectLocation: false)
+            var moveError: (any Error)?
+            for (job, result) in movedResults {
+                switch result {
+                case .success(let file?):
+                    do {
+                        let deleted = try await bindUploadedAsset(
+                            asset: job.asset, uploaded: file, transport: transport, renameCachedOriginal: true
+                        )
+                        if !deleted { movedFiles.append((job.remoteID, file)) }
+                    } catch {
+                        if moveError == nil { moveError = error }
                     }
+                case .success(nil):
+                    break
+                case .failure(let error):
+                    if moveError == nil { moveError = error }
                 }
             }
+            if let moveError { throw moveError }
         }
 
         // 2. Fetch distinct parent listings + hash local files in parallel, then upload concurrently
@@ -3607,7 +3818,8 @@ extension DriveSyncEngine {
                     }
                 }
                 if let candidate, unbound {
-                    _ = try await bindUploadedAsset(asset: asset, uploaded: candidate, transport: transport)
+                    let deleted = try await bindUploadedAsset(asset: asset, uploaded: candidate, transport: transport)
+                    if !deleted { movedFiles.append((candidate.id, candidate)) }
                     alreadyBoundCount += 1
                     continue
                 }
@@ -3665,6 +3877,7 @@ extension DriveSyncEngine {
                         let deletedInFlight = try await bindUploadedAsset(asset: asset, uploaded: uploaded, transport: transport)
                         if !deletedInFlight {
                             listings[uploaded.parents.first ?? layout.inbox, default: []].append(uploaded)
+                            movedFiles.append((uploaded.id, uploaded))
                         }
                         completed += 1
                         let uploadRatio = 0.62 + 0.19 * (Double(completed) / Double(max(1, totalWork)))
@@ -3690,7 +3903,7 @@ extension DriveSyncEngine {
             inventoryFiles: effectiveInventoryFiles,
             transport: transport
         )
-        return (compatibleRemovedFiles, trashedFolders, renamedPrefixes)
+        return (compatibleRemovedFiles, trashedFolders, renamedPrefixes, movedFiles)
     }
 
     private func replaceOriginal(
@@ -3721,23 +3934,39 @@ extension DriveSyncEngine {
     private func bindUploadedAsset(
         asset: AssetRecord,
         uploaded: RemoteDriveFile,
-        transport: any DriveTransport
+        transport: any DriveTransport,
+        renameCachedOriginal: Bool = false
     ) async throws -> Bool {
-        let deletedInFlight: Bool = try await database.transaction { store in
+        let (deletedInFlight, cacheRenameError): (Bool, (any Error)?) = try await database.transaction { [media] store in
             guard var current = try store.asset(id: asset.id) else {
                 // An in-flight deletion must trash the uploaded original and prevent resurrection.
                 try store.setState("deleted.drive." + uploaded.id, true)
                 try store.record(.deleteAsset(asset.id, driveID: uploaded.id))
-                return true
+                return (true, nil)
             }
+            let before = current
             current.driveFileID = uploaded.id
-            if current.fileName == asset.fileName { current.fileName = uploaded.name }
+            if current.fileName == asset.fileName {
+                current.fileName = renameCachedOriginal ? Self.originalName(uploaded) : uploaded.name
+            }
+            guard current != before else { return (false, nil) }
+            var cacheRenameError: (any Error)?
+            if renameCachedOriginal, current.fileName != before.fileName {
+                do {
+                    try media.renameCachedOriginal(from: before, to: current)
+                } catch {
+                    // Keep the new remote identity and old local name so another push can retry.
+                    current.fileName = before.fileName
+                    cacheRenameError = error
+                }
+            }
             _ = try store.saveAssetLocally(current, projectLocation: false)
-            return false
+            return (false, cacheRenameError)
         }
         if deletedInFlight, Self.isRemoteIDCompatible(uploaded.id, with: transport) {
             try? await Self.trashIfPresentStatic(uploaded.id, transport: transport)
         }
+        if let cacheRenameError { throw cacheRenameError }
         return deletedInFlight
     }
 
@@ -3874,19 +4103,27 @@ extension DriveSyncEngine {
         if startIndex == 0 && !takenLowercasedNames.contains(preferred.lowercased()) {
             return preferred
         }
-        let firstAlt = "\(stem)-\(shortID)\(suffix)"
+        func addingSuffix(_ collisionSuffix: String) -> String {
+            var remaining = 255 - collisionSuffix.utf8.count - suffix.utf8.count
+            let boundedStem = stem.prefix { character in
+                remaining -= String(character).utf8.count
+                return remaining >= 0
+            }
+            return boundedStem + collisionSuffix + suffix
+        }
+        let firstAlt = addingSuffix("-" + shortID)
         if startIndex <= 1 && !takenLowercasedNames.contains(firstAlt.lowercased()) {
             return firstAlt
         }
         var counter = max(2, startIndex)
         while counter < 10_000 {
-            let candidate = "\(stem)-\(shortID)-\(counter)\(suffix)"
+            let candidate = addingSuffix("-\(shortID)-\(counter)")
             if !takenLowercasedNames.contains(candidate.lowercased()) {
                 return candidate
             }
             counter += 1
         }
-        return "\(stem)-\(UUID().uuidString.prefix(8).lowercased())\(suffix)"
+        return addingSuffix("-" + UUID().uuidString.prefix(8).lowercased())
     }
 }
 

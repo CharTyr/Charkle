@@ -21,13 +21,13 @@
 
 ## 2. 全平台核心功能对齐矩阵
 
-图例：`✅` 已合入 `main` | `🚧` 开发/对齐中 | `📋` 已出任务单待认领 | `—` 平台不适用
+图例：`✅` 已合入 `main` | `已实现（dev）` 实现已提交到 `dev` | `🚧` 开发/对齐中 | `📋` 已出任务单待认领 | `—` 平台不适用
 
 | 能力模块 | macOS (`main`) | iOS/iPadOS (`main`) | Windows (`main`) | Android (`alpha`) | Web / CF Workers |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **纯图虚拟化瀑布流、锚定双指/滚轮缩放与画廊拖拽自定义排序** | ✅（含边缘自动滚动与胶片条重排） | ✅（触屏长按拖拽重排 + 边缘自动滚动） | ✅（含边缘自动滚动与卡片尺寸重置） | 🚧 | ✅ |
-| **多画廊视图（瀑布流 / 等高 / 胶片 / 3D 环 / 紧凑索引）** | ✅（5 视图含 Metal 3D 环与紧凑索引） | ✅（瀑布流 + 预览胶片 + 紧凑索引） | ✅（4 视图含 3D 环；紧凑索引 📋） | 🚧（瀑布流 + 胶片条） | ✅（3 视图） |
-| **文档版本历史（`历史版本`）、原生 Office/PDF 解析与多模态差异/双向合并** | ✅ | ✅ | 🚧（`77ca01bc` 已落地原生解析/FTS5/SimHash/多模态 Diff/方案 B 合并/检查器与 QuickLook 文档工作室及视觉并排/卷帘对比；仅余第 5 视图 `compactList` UI 📋） | 📋 | 📋 |
+| **纯图虚拟化瀑布流、锚定双指/滚轮缩放与画廊拖拽自定义排序** | ✅（含边缘自动滚动与胶片条重排） | ✅（触屏长按拖拽重排 + 边缘自动滚动） | ✅（含边缘自动滚动、卡片尺寸重置与全目的地胶片条重排） | 🚧 | ✅ |
+| **多画廊视图（瀑布流 / 等高 / 胶片 / 3D 环 / 紧凑索引）** | ✅（5 视图含 Metal 3D 环与紧凑索引） | ✅（瀑布流 + 预览胶片 + 紧凑索引） | ✅（5 视图含 3D 环与紧凑索引，`Ctrl+5`，`5dfc475`） | 🚧（瀑布流 + 胶片条） | ✅（3 视图） |
+| **文档版本历史（`历史版本`）、原生 Office/PDF 解析与多模态差异/双向合并** | ✅ | ✅ | ✅（`77ca01bc` 原生解析/FTS5/SimHash/多模态 Diff/方案 B 合并/文档工作室与视觉并排/卷帘对比 + `5dfc475` 第 5 视图 `compactList` 与历史版本弹层） | 📋 | 📋 |
 | **收件箱清理台（快捷键 / 逐张归档 / 推荐目录 / 版本栈原子性）** | ✅（`1–9` 闪电归档） | ✅（逐张归档 / 瀑布流双模） | ✅（`1–9` 闪电归档） | 🚧（手势归档 + 作品主色融合） | ✅ |
 | **统一搜图（FTS5 + 拼音 + 离线 OCR + CIELAB 筛色 + 相似图）** | ✅（Apple Vision） | ✅（Apple Vision） | ✅（WinRT OCR + 本地指纹） | 🚧（ML Kit + Rust 指纹） | ✅（FTS5 + 颜色） |
 | **Quick Look 全格式预览、左侧放大/影院模式、8 类格式规则与视觉版本对比** | ✅（同步 300pt 检查器 + 影院隐藏栏 + 非文档并排/卷帘对比） | ✅（原图缩放 + Office/差异预览 + 触屏影院模式 + 8 类格式规则 + 非文档并排/卷帘对比） | ✅（同步 300px 检查器 + 影院隐藏栏 + 视觉版本并排/卷帘对比） | 🚧（Zone B 作品主色 + 原色校对） | ✅（同步 300px 检查器） |
@@ -35,8 +35,8 @@
 | **抖音社媒/视频同步（900×1440 竖卡）+ 未知平台无损容错** | ✅ | ✅ | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **视频书签零下载内联流式播放 + 设当前帧为封面** | ✅ | ✅ | ✅ | 📋 | 📋 |
 | **视频工作台（原位绑定/可回收缓存、NLE 片段标注、高画质认证/工具链）** | ✅ | ✅（本地优先播放与播放租约、片段标注与区间循环、平台登录与画质选择） | ✅ | 📋（复用 Rust Core） | 📋 |
-| **统一悬停提示、手打标签实时联想与 Drive 零变更快速短路 / 静默自动同步** | ✅（刘海空指针 `500ms` + 同步多轮排空） | ✅（Sync Core） | 🚧（Drive 零变更短路 + 后台静默同步/冷却/间隔选择器已随 `fcf2e81`/`77ca01bc` 落地；悬停标准/标签联想/右键精简 📋） | 🚧 | 📋 |
-| **侧栏/检查器定制（分组重排、板块显隐/默认折叠、预览调高、暗色透明图、低焦虑收件箱、标签复制、`⌃Tab`）** | ✅（全部齐备） | ✅（检查器定制与视频规格 + iPad 侧栏分组重排/预览调高 + 暗色透明图 + 标签复制 + 弱焦虑收件箱） | 🚧（`f20f238` 已落地暗色透明图、检查器分类折叠/预览调高与侧栏重排；余 4 项见 `11-30` 任务单 📋） | 📋 | 📋 |
+| **统一悬停提示、手打标签实时联想与 Drive 零变更快速短路 / 静默自动同步** | ✅（刘海空指针 `500ms` + 同步多轮排空） | ✅（Sync Core） | ✅（Drive 零变更短路与后台静默同步随 `fcf2e81`/`77ca01bc`；统一悬停意图、拼音/多音字标签联想、右键精简与固定宽同步指示随 `5dfc475`） | 🚧 | 📋 |
+| **侧栏/检查器定制（分组重排、板块显隐/默认折叠、预览调高、暗色透明图、低焦虑收件箱、标签复制、`⌃Tab`）** | ✅（全部齐备） | ✅（检查器定制与视频规格 + iPad 侧栏分组重排/预览调高 + 暗色透明图 + 标签复制 + 弱焦虑收件箱） | ✅（`f20f238` 暗色透明图、检查器折叠/预览调高与侧栏重排 + `5dfc475` 低焦虑收件箱计数、标签单击复制、折叠侧栏文件夹悬停预览、`Ctrl+Tab` 与检查器板块显隐） | 📋 | 📋 |
 | **TypeSafe Jev 零幻觉闭集自动打标（VLM 跳过加速）** | ✅ | ✅（设置页 + 单张/批量打标） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **双模情绪板工作室（自动 ⇄ 自由、便签、分组、连线、手绘）** | ✅ | ✅ | ✅ | 🚧 | ✅ |
 | **情绪板互通导出（高清 PNG / `.charkleboard` Figma / PureRef `.pur`）** | ✅（全部 3 种） | ✅（全部 3 种） | ✅（全部 3 种） | 🚧（复用 Rust Core） | ✅（PNG + `.charkleboard`） |
@@ -44,6 +44,10 @@
 | **无 AI 全媒体智能去重（8 类媒体、保最高质量、无损合并）** | ✅ | ✅（Core 能力） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **`.eaglepack` / `.library` 素材包无损导入** | ✅ | ✅（Core 能力） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **多后端 `/.charkle/` 同步（GDrive / iCloud / WebDAV / Local + 片段 HLC 合并）** | ✅（含 `gdirect`） | ✅（含 iCloud 原生容器） | ✅（含 Win iCloud / `gdirect`） | 🚧（GDrive / WebDAV / SAF） | ✅（GDrive / WebDAV / R2） |
+| **可读原文件、旧布局迁移与缓存保护** | 已实现（dev） | 已实现（dev，共享 Core） | 📋 | 📋 | — |
+| **原件内容替换与同步冲突入历史版本** | 已实现（dev） | 已实现（dev，共享 Core） | 📋 | 📋 | — |
+| **原位外部编辑检测与自动刷新** | 已实现（dev） | —（系统打开交接） | 📋 | —（私有原件只读交接） | — |
+| **系统打开原件、标题联动改名与本地导入复制/移动** | 已实现（dev） | 已实现（dev，系统打开方式与「文件」导入） | 📋 | 📋 | — |
 | **平台原生零摩擦采集** | ✅（3 档刘海浮窗 + 全局截图/剪贴板） | ✅（Share Extension + 相册/相机） | ✅（顶边抽屉 + OLE 拖出 + 全局截图） | 🚧（ShareActivity + 磁贴 + 微件） | ✅（浏览器扩展 / 拖拽） |
 | **同机免密浏览器扩展桥接（7 平台社媒批量采集，含抖音 `v1.4.0`）** | ✅（Safari + Chromium） | — | ✅（Chromium / Edge） | — | ✅（REST Token 连接） |
 | **Pure MCP v2（10 工具双通道 `stdio` + Streamable HTTP + `rollback_run`）** | ✅（`charkle-cli`） | — | ✅（`charkle-cli.exe`） | — | 🚧（见 Pure MCP v2 任务单） |
@@ -69,14 +73,16 @@
 
 以下任务单位于仓库 `.trellis/tasks/`，新成员可直接按需认领或查看历史交接背景：
 
-### 当前待推进 / 进行中重点任务（共 12 项）
+### 当前待推进 / 进行中重点任务（共 14 项）
 | 任务目录 | 目标平台 | 状态 | 核心内容 |
 | :--- | :--- | :--- | :--- |
-| [`11-30-windows-sidebar-inspector-calm-inbox-parity`](../.trellis/tasks/11-30-windows-sidebar-inspector-calm-inbox-parity/prd.md) | Windows | **待落地（`f20f238` 与 macOS 已双向对齐透明图/侧栏重排/检查器折叠与预览调高，Windows 余 4 项）** | 收件箱弱焦虑中性计数（移除高饱和气泡与蓝点）、点击标签文字即复制、左侧边栏收起态悬停文件夹即时弹出目录名浮层（`160ms`/`110ms`）与 `Ctrl+Tab` 最近双文件夹来回跳转 |
-| [`11-29-windows-hover-tooltip-standard`](../.trellis/tasks/11-29-windows-hover-tooltip-standard/prd.md) | Windows | **待落地（macOS 已合入 `main`，已按 `f20f238` 结构同步注记）** | 统一悬停与提示标准（Label `500/0/400/140/60`、Card `700/300`、边缘浮窗空指针 `500/400`、画廊视频/GIF 悬停预览 `500/60/250/140` + 速度门控）、检查器快捷行与 0 原生 `title=` |
-| [`11-29-windows-context-menu-tag-autocomplete-sync-fastpath`](../.trellis/tasks/11-29-windows-context-menu-tag-autocomplete-sync-fastpath/prd.md) | Windows | **部分落地（§2.4 Drive 零变更短路、后台静默巡检、统一冷却与间隔设置已随 `fcf2e81`/`77ca01bc` 全部完成；余 §2.1–2.3）** | 全画廊/情绪板/侧栏右键菜单精简与去冗余文案、底部状态栏固定宽同步指示、手动打标中英/拼音/首字母/逗号多标签实时联想 |
-| [`11-28-windows-document-stack-diff-and-compact-view-parity`](../.trellis/tasks/11-28-windows-document-stack-diff-and-compact-view-parity/prd.md) | Windows | **主体已落地（`77ca01bc` 已落地完整文档解析、FTS5/SimHash、多模态 Diff、Scheme B 合并与工作室 UI；仅余 `compactList` 画廊视图 UI）** | 第 5 画廊模式「紧凑视图（`GalleryCompactView.tsx`，单列/双列 + 垂直版本时间轴弹层 + `Ctrl+J -> Ctrl+C` 主版拷贝）」 |
-| [`11-27-windows-shelf-presentation-modes-and-core-hardening`](../.trellis/tasks/11-27-windows-shelf-presentation-modes-and-core-hardening/prd.md) | Windows | **Part 2 与流式封面已合入 `main`，Part 1 待落地** | 边缘浮窗「托盘展开形态」三档设置（始终完整 / 拖放极简 / 默认仅收集） |
+| [`12-01-windows-readable-originals-edit-sync-import-mode`](../.trellis/tasks/12-01-windows-readable-originals-edit-sync-import-mode/prd.md) | Windows | **规划待认领** | 可读原件、外改监听、冲突版本、系统打开、联动改名与回收导入 |
+| [`12-01-android-readable-originals-edit-sync-import-mode`](../.trellis/tasks/12-01-android-readable-originals-edit-sync-import-mode/prd.md) | Android | **规划待认领** | 复用 Rust Core，提供详情打开、联动改名及按权限和来源能力回收导入 |
+| [`11-30-windows-sidebar-inspector-calm-inbox-parity`](../.trellis/tasks/11-30-windows-sidebar-inspector-calm-inbox-parity/prd.md) | Windows | **已随 `5dfc475` 落地（低焦虑收件箱计数、标签单击复制、折叠文件夹悬停预览、`Ctrl+Tab`；待负责人验收归档）** | 收件箱弱焦虑中性计数（移除高饱和气泡与蓝点）、点击标签文字即复制、左侧边栏收起态悬停文件夹即时弹出目录名浮层（`160ms`/`110ms`）与 `Ctrl+Tab` 最近双文件夹来回跳转 |
+| [`11-29-windows-hover-tooltip-standard`](../.trellis/tasks/11-29-windows-hover-tooltip-standard/prd.md) | Windows | **已随 `5dfc475` 落地（`hoverIntent.ts` 统一悬停意图与速度门控、`HoverCard` 700/300ms、非原生 Tooltip；待负责人验收归档）** | 统一悬停与提示标准（Label `500/0/400/140/60`、Card `700/300`、边缘浮窗空指针 `500/400`、画廊视频/GIF 悬停预览 `500/60/250/140` + 速度门控）、检查器快捷行与 0 原生 `title=` |
+| [`11-29-windows-context-menu-tag-autocomplete-sync-fastpath`](../.trellis/tasks/11-29-windows-context-menu-tag-autocomplete-sync-fastpath/prd.md) | Windows | **已全部落地（§2.4 随 `fcf2e81`/`77ca01bc`；§2.1–2.3 右键菜单精简、固定宽同步指示与拼音标签联想随 `5dfc475`；待负责人验收归档）** | 全画廊/情绪板/侧栏右键菜单精简与去冗余文案、底部状态栏固定宽同步指示、手动打标中英/拼音/首字母/逗号多标签实时联想 |
+| [`11-28-windows-document-stack-diff-and-compact-view-parity`](../.trellis/tasks/11-28-windows-document-stack-diff-and-compact-view-parity/prd.md) | Windows | **已全部落地（`77ca01bc` 文档引擎与工作室 UI + `5dfc475` `compactList` 画廊视图；待负责人验收归档）** | 第 5 画廊模式「紧凑视图（`GalleryCompactView.tsx`，单列/双列 + 垂直版本时间轴弹层 + `Ctrl+J -> Ctrl+C` 主版拷贝）」 |
+| [`11-27-windows-shelf-presentation-modes-and-core-hardening`](../.trellis/tasks/11-27-windows-shelf-presentation-modes-and-core-hardening/prd.md) | Windows | **已全部落地（Part 2 与流式封面先行合入；Part 1 三档托盘展开形态随 `5dfc475`；待负责人验收归档）** | 边缘浮窗「托盘展开形态」三档设置（始终完整 / 拖放极简 / 默认仅收集） |
 | [`11-28-macos-ios-web-video-studio-clips-auth-cache-parity`](../.trellis/tasks/11-28-macos-ios-web-video-studio-clips-auth-cache-parity/prd.md) | Web / Android | **macOS、Windows 与 iOS（`v1.6.0`）已合入 `main`（Web / Android 待对齐）** | 视频书签原位合并与可回收临时缓存、非破坏性 NLE 视频片段打点（`videoClipAnnotations` + 区间回放 + 增量 HLC 合并）、B站/YouTube/抖音高清认证与工具链、Quick Look 影院模式 |
 | [`11-27-macos-ios-web-douyin-sync-parity`](../.trellis/tasks/11-27-macos-ios-web-douyin-sync-parity/prd.md) | Web | **macOS / iOS / Windows / Safari 扩展已合入 `main`（Web 待对齐）** | `SocialPlatform.douyin` + `unknown(String)` 无损同步容错、`prefersZeroDownloadVideoBookmark`、`DouyinPostResolver` 与 900×1440 竖卡 |
 | [`11-27-android-m3-expressive-app`](../.trellis/tasks/11-27-android-m3-expressive-app/prd.md) | Android | **主干已落地，持续完善** | Phase 0–3：UniFFI 桥接 `charkle-core` + Material 3 Expressive 原生 UI + 对齐 iOS v1.5 能力 + Android 原生分享/磁贴/Glance 微件 |
@@ -98,3 +104,7 @@
 - `11-27-windows-douyin-favorites-sync`（Windows + BrowserExtension `v1.4.0`，已随 PR #4 合入 `main`）
 - `11-28-macos-document-stack-diff-and-compact-view`（macOS + iOS/iPadOS + `CharkleCore`，已随 PR #6 合入 `main`）
 - `11-29-windows-workspace-crates-doc-preview-video-hardening-handoff`（Windows 3-Crate/文档/视频加固与 Apple 核心同步均已随 PR #13 / PR #14 合入 `main`）
+
+### 已归档历史任务单（`.trellis/tasks/archive/2026-12/`）
+- `12-01-macos-reverse-parity-and-polish` & `12-01-macos-video-metadata-parity`（macOS，已随 PR #22 合入 `v1.6.0`）
+- `12-01-ios-v160-parity-and-release` 及 5 个子任务（视频播放可靠性、视频工作台、素材库回执与自定义排序、检查器与预览、闭集打标；iOS，已随 PR #23 合入 `v1.6.0`）

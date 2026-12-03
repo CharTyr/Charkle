@@ -528,7 +528,7 @@ public struct CompactIndexGalleryView: View {
                 library.selectedAssetIDs = [asset.id]
                 lastClickedAssetID = asset.id
                 coordinator.focusedStageAssetID = asset.id
-                onOpenQuickLook(asset)
+                Task { await library.activateAssetFromDoubleClick(asset, quickLook: onOpenQuickLook) }
             },
             onToggleVersionPopover: {
                 guard let gid = groupID, siblings.count > 1 else { return }
@@ -556,8 +556,11 @@ public struct CompactIndexGalleryView: View {
             onPinPrimaryVersion: { verAsset in
                 onSetPrimaryVersion(verAsset.id)
             },
-            onOpenVersionInQuickLook: { verAsset in
-                onOpenQuickLook(verAsset)
+            onOpenVersionInQuickLook: onOpenQuickLook,
+            onDoubleClickVersion: { version in
+                Task {
+                    await library.activateAssetFromDoubleClick(version, preferStackPrimary: false, quickLook: onOpenQuickLook)
+                }
             },
             onOpenDiffPair: { baseID, targetID in
                 onOpenDiff(asset, baseID, targetID)
@@ -738,6 +741,12 @@ public struct CompactIndexGalleryView: View {
             }
         } label: {
             Label("在访达中显示", systemImage: "folder")
+        }
+
+        Button {
+            Task { await library.openWithDefaultApp(targets) }
+        } label: {
+            Label("用默认应用打开", systemImage: "arrow.up.right.square")
         }
 
         // 2. Trashed vs Active Operations
@@ -1295,6 +1304,7 @@ private struct CompactPrecisionItemCell: View {
     let onPermanentlyDeleteAsset: () -> Void
     let onPinPrimaryVersion: (AssetRecord) -> Void
     let onOpenVersionInQuickLook: (AssetRecord) -> Void
+    let onDoubleClickVersion: (AssetRecord) -> Void
     let onOpenDiffPair: (UUID?, UUID?) -> Void
     let makeDragProvider: () -> NSItemProvider
     let onDragHandleDocRectChange: (CGRect) -> Void
@@ -1702,6 +1712,7 @@ private struct CompactPrecisionItemCell: View {
                 accentSource: accentSource,
                 onPinPrimaryVersion: onPinPrimaryVersion,
                 onOpenVersionInQuickLook: onOpenVersionInQuickLook,
+                onDoubleClickVersion: onDoubleClickVersion,
                 onOpenDiffPair: onOpenDiffPair,
                 onDismiss: { isPopoverPresented = false }
             )
@@ -1742,6 +1753,7 @@ private struct VersionTimelinePopoverView: View {
     let accentSource: CharkleAccentSource
     let onPinPrimaryVersion: (AssetRecord) -> Void
     let onOpenVersionInQuickLook: (AssetRecord) -> Void
+    let onDoubleClickVersion: (AssetRecord) -> Void
     let onOpenDiffPair: (UUID?, UUID?) -> Void
     let onDismiss: () -> Void
 
@@ -1828,6 +1840,10 @@ private struct VersionTimelinePopoverView: View {
                         onDismiss()
                         onOpenVersionInQuickLook(ver)
                     },
+                    onDoubleClick: {
+                        onDismiss()
+                        onDoubleClickVersion(ver)
+                    },
                     onOpenDiffWithPrevious: {
                         guard let prevVer else { return }
                         onDismiss()
@@ -1855,6 +1871,7 @@ private struct VersionTimelineRow: View {
     let accentSource: CharkleAccentSource
     let onPinPrimary: () -> Void
     let onOpenQuickLook: () -> Void
+    let onDoubleClick: () -> Void
     let onOpenDiffWithPrevious: () -> Void
 
     @State private var isHovered: Bool = false
@@ -1975,6 +1992,10 @@ private struct VersionTimelineRow: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .highPriorityGesture(
+                    TapGesture(count: 2).onEnded { onDoubleClick() }
+                        .exclusively(before: TapGesture().onEnded { onOpenQuickLook() })
+                )
                 .charkleTooltip("预览 v\(vNum)", group: "compact-version-actions", edge: .top)
 
                 if changedCount > 0 {

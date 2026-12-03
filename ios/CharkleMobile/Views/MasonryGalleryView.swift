@@ -1569,8 +1569,7 @@ struct MasonryGalleryView: View {
                             .dropDestination(for: URL.self) { urls, _ in
                                 // Internal reordering never goes through URL drops; reject while one is active.
                                 guard !urls.isEmpty, reorderSession == nil else { return false }
-                                Task { await store.importDroppedURLs(urls) }
-                                return true
+                                return store.requestDroppedImport(urls)
                             }
                             .simultaneousGesture(
                                 dragMultiSelectGesture(snapshot: snapshot),
@@ -2995,10 +2994,7 @@ struct GalleryCardView: View {
         .dropDestination(for: URL.self) { urls, _ in
             guard !urls.isEmpty, !isReorderMode else { return false }
             let targetKey = primaryAsset.richMetadata?.versionStack?.groupID ?? primaryAsset.id
-            Task {
-                await store.importDroppedURLs(urls, ontoStackTargetID: targetKey, targetFolderID: primaryAsset.folderID)
-            }
-            return true
+            return store.requestDroppedImport(urls, ontoStackTargetID: targetKey, targetFolderID: primaryAsset.folderID)
         } isTargeted: { targeted in
             isDropTargeted = targeted
         }

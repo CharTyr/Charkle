@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "Core media pipeline, protocol + PlaceholderEngine sync rules"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "atomic original writes, partial-ingest rollback"}
+{"file": ".trellis/spec/frontend/index.md", "reason": "CharkleApp/Canvas drop + menu conventions"}
+{"file": ".trellis/spec/frontend/appkit-bridge-guidelines.md", "reason": "drag/drop internal vs external file URL rules"}
+{"file": ".trellis/spec/macos/native-design-system.md", "reason": "settings/onboarding controls, menus, SF Symbol validity"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "sync rule: re-read latest record, apply only original-refresh fields"}
+{"file": ".trellis/spec/ios/index.md", "reason": "iOS build, pbxproj registration, CharkleCore sharing rules"}
+{"file": "docs/WINDOWS_DOCUMENT_SYNC_SPEC.md", "reason": "format precedent for the new cross-platform sync doc"}

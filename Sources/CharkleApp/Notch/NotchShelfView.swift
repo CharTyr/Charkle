@@ -118,6 +118,7 @@ public struct NotchShelfView: View {
     public let moodboards: MoodboardStore
     public let onCaptureArea: () -> Void
     public let onCollectClipboard: () -> Void
+    public let onShowImportStatus: (String) -> Void
     public let onOpenMainWindow: () -> Void
     public let onToggleFullGallery: (Bool) -> Void
     public let onToggleRecentStrip: (Bool) -> Void
@@ -140,6 +141,7 @@ public struct NotchShelfView: View {
         moodboards: MoodboardStore,
         onCaptureArea: @escaping () -> Void,
         onCollectClipboard: @escaping () -> Void,
+        onShowImportStatus: @escaping (String) -> Void = { _ in },
         onOpenMainWindow: @escaping () -> Void,
         onToggleFullGallery: @escaping (Bool) -> Void = { _ in },
         onToggleRecentStrip: @escaping (Bool) -> Void = { _ in },
@@ -153,6 +155,7 @@ public struct NotchShelfView: View {
         self.moodboards = moodboards
         self.onCaptureArea = onCaptureArea
         self.onCollectClipboard = onCollectClipboard
+        self.onShowImportStatus = onShowImportStatus
         self.onOpenMainWindow = onOpenMainWindow
         self.onToggleFullGallery = onToggleFullGallery
         self.onToggleRecentStrip = onToggleRecentStrip
@@ -554,6 +557,9 @@ public struct NotchShelfView: View {
                     _ = await library.copyAssetsToPasteboard([asset.id])
                 }
             },
+            onOpenWithDefaultApp: {
+                Task { await library.openWithDefaultApp([asset.id]) }
+            },
             onOpenAssetInQuickLook: {
                 onOpenAssetInQuickLook(asset)
             },
@@ -660,7 +666,11 @@ public struct NotchShelfView: View {
                     onOpenQuickLook: { asset in
                         onOpenAssetInQuickLook(asset)
                     },
+                    onDoubleClickAsset: { asset in
+                        Task { await library.activateAssetFromDoubleClick(asset, quickLook: onOpenAssetInQuickLook) }
+                    },
                     onDropExternalInputs: { inputs in
+                        let override = LocalFileImportCoordinator.modifierOverride()
                         let folderID: UUID? = shelfState.targetMode == .folder
                             ? (shelfState.selectedFolderID ?? library.folders.first?.id)
                             : nil
@@ -668,12 +678,24 @@ public struct NotchShelfView: View {
                             ? (coordinator.activeMoodboardID ?? moodboards.boards.first?.id)
                             : nil
                         Task {
+                            guard let plan = await LocalFileImportCoordinator.prepare(
+                                inputs, surface: .background, override: override, coordinator: coordinator, library: library
+                            ) else { return }
                             let created = await library.ingest(inputs, targetFolderID: folderID, targetBoardID: boardID)
                             if let boardID {
                                 await moodboards.reloadActiveBoardIfNeeded(id: boardID)
                                 await moodboards.refreshBoards()
                             }
-                            coordinator.showToast("已收入 \(max(created.count, inputs.count)) 项素材", icon: "arrow.down.circle.fill")
+                            if created.isEmpty {
+                                let message = library.lastError ?? "未能收入内容或素材已存在"
+                                coordinator.showToast(message, icon: "exclamationmark.triangle", tone: .warning)
+                                onShowImportStatus(message)
+                            } else if plan.mode == .copy {
+                                coordinator.showToast("已收入 \(created.count) 项素材", icon: "arrow.down.circle.fill")
+                            }
+                            if let moveSummary = await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator) {
+                                onShowImportStatus(moveSummary)
+                            }
                         }
                     },
                     onAddToMoodboard: { ids in
@@ -725,6 +747,7 @@ public struct NotchShelfView: View {
                             }
                         }
                     },
+                    onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } },
                     onCopyAssets: { ids in
                         Task {
                             let count = await library.copyAssetsToPasteboard(ids)
@@ -1148,6 +1171,7 @@ private struct NotchRecentFilmstripCard: View {
     let loader: ThumbnailImageLoader
     let isMinimalCaptureOnly: Bool
     let onCopyAsset: () -> Void
+    let onOpenWithDefaultApp: () -> Void
     let onOpenAssetInQuickLook: () -> Void
     let onToggleFullGallery: () -> Void
     let makeDragProvider: () -> NSItemProvider
@@ -1220,6 +1244,13 @@ private struct NotchRecentFilmstripCard: View {
                 }
             }
             .onDrag(makeDragProvider)
+            .contextMenu {
+                Button {
+                    onOpenWithDefaultApp()
+                } label: {
+                    Label("用默认应用打开", systemImage: "arrow.up.right.square")
+                }
+            }
 
             Text(asset.title)
                 .font(CharkleTheme.text(.caption, weight: .medium))

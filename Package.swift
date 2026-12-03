@@ -80,7 +80,7 @@ let package = Package(
         ),
         .testTarget(
             name: "CharkleTests",
-            dependencies: ["CharkleCore", "CharkleCanvas"],
+            dependencies: ["CharkleCore", "CharkleCanvas", "CharkleApp"],
             path: "Tests/CharkleTests",
             swiftSettings: [
                 .enableUpcomingFeature("NonisolatedNonsendingByDefault"),

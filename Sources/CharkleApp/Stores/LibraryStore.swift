@@ -14,6 +14,7 @@ private let libraryStoreLogger = Logger(subsystem: "com.charkle.app", category: 
 public final class LibraryStore {
     public let engine: any CharkleEngineProtocol
     public let thumbnailLoader: ThumbnailImageLoader
+    @ObservationIgnored private weak var coordinator: AppCoordinatorStore?
 
     public var assets: [AssetRecord] = [] {
         didSet {
@@ -128,6 +129,8 @@ public final class LibraryStore {
     @ObservationIgnored private var activeRefreshAssetsTask: Task<Void, Never>?
     @ObservationIgnored private var enrichmentDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var enrichmentObserver: NSObjectProtocol?
+    @ObservationIgnored private var originalsWatcher: OriginalsEditWatcher?
+    @ObservationIgnored private var originalsWatcherStartup: Task<Void, Never>?
     @ObservationIgnored private var visibleAssetIndexByID: [UUID: Int] = [:]
     @ObservationIgnored private var cachedDirectActiveCountByFolder: [UUID: Int] = [:]
     @ObservationIgnored private var cachedDirectUnpinnedCountByFolder: [UUID: Int] = [:]
@@ -152,7 +155,8 @@ public final class LibraryStore {
     /// Accumulated manual/accepted tag usage frequency keyed by lowercased tag name.
     public var tagUsageFrequencies: [String: Int] { tagUsageFrequency }
 
-    public init(engine: any CharkleEngineProtocol) {
+    public init(engine: any CharkleEngineProtocol, coordinator: AppCoordinatorStore? = nil) {
+        self.coordinator = coordinator
         self.engine = engine
         self.thumbnailLoader = ThumbnailImageLoader(engine: engine)
         self.recentlyTouchedTags = UserDefaults.standard.stringArray(forKey: Self.recentTagsDefaultsKey) ?? []
@@ -184,6 +188,7 @@ public final class LibraryStore {
         activeRefreshAllTask?.cancel()
         activeRefreshAssetsTask?.cancel()
         enrichmentDebounceTask?.cancel()
+        stopOriginalsWatcherForTermination()
         if let observer = enrichmentObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -232,6 +237,7 @@ public final class LibraryStore {
             return
         }
         if hasBootstrapped && !allAssetsByID.isEmpty {
+            startOriginalsWatcherIfNeeded()
             await refreshAll()
             return
         }
@@ -241,12 +247,13 @@ public final class LibraryStore {
             _ = try await engine.seedSampleLibraryIfEmpty()
             await refreshAll()
             hasBootstrapped = true
-            Task { [weak self] in
-                guard let self else { return }
-                let upgradedXHS = await self.engine.upgradeLegacyXiaohongshuCoversIfNeeded()
-                let upgradedDocs = await self.engine.upgradeLegacyOfficeDocumentThumbnailsIfNeeded()
+            startOriginalsWatcherIfNeeded()
+            Task { [weak self, engine, originalsWatcherStartup] in
+                await originalsWatcherStartup?.value
+                let upgradedXHS = await engine.upgradeLegacyXiaohongshuCoversIfNeeded()
+                let upgradedDocs = await engine.upgradeLegacyOfficeDocumentThumbnailsIfNeeded()
                 let upgradedIDs = upgradedXHS + upgradedDocs
-                guard !upgradedIDs.isEmpty else { return }
+                guard !upgradedIDs.isEmpty, let self else { return }
                 self.thumbnailLoader.invalidate(assetIDs: upgradedIDs)
                 await self.refreshAll()
             }
@@ -256,6 +263,31 @@ public final class LibraryStore {
         }
     }
 
+    private func startOriginalsWatcherIfNeeded() {
+        guard !isMinimalCaptureMode, originalsWatcher == nil, originalsWatcherStartup == nil,
+              let liveEngine = engine as? LiveCharkleEngine else { return }
+        originalsWatcherStartup = Task { [weak self] in
+            _ = await liveEngine.migrateOriginalsToReadableLayoutIfNeeded()
+            let path = await OriginalsEditWatcher.resolvedOriginalsPath(liveEngine.originalsDirectory)
+            guard !Task.isCancelled, let self else { return }
+            self.originalsWatcherStartup = nil
+            guard !self.isMinimalCaptureMode else { return }
+            self.originalsWatcher = OriginalsEditWatcher(originalsPath: path, engine: liveEngine) { [weak self] updated in
+                self?.publishUpdatedAssetThumbnail(updated)
+            }
+            if self.originalsWatcher == nil {
+                libraryStoreLogger.error("Could not start watching originals for external edits.")
+            }
+        }
+    }
+
+    func stopOriginalsWatcherForTermination() {
+        originalsWatcherStartup?.cancel()
+        originalsWatcherStartup = nil
+        originalsWatcher?.stop()
+        originalsWatcher = nil
+    }
+
     private static let minimalRecentLimit: Int = 16
 
     /// Drops heavy in-memory full-library asset lists, search results, metadata caches, and decoded image buffers
@@ -263,6 +295,8 @@ public final class LibraryStore {
     /// remain instant at minimal RAM.
     public func enterMinimalCaptureMode() {
         isMinimalCaptureMode = true
+        originalsWatcher?.stop()
+        originalsWatcher = nil
         assetsRequestGeneration &+= 1
         fullRefreshGeneration &+= 1
         semanticSearchGeneration &+= 1
@@ -316,6 +350,7 @@ public final class LibraryStore {
         isMinimalCaptureMode = false
         minimalRefreshGeneration &+= 1
         thumbnailLoader.setLowResourceMode(false)
+        if hasBootstrapped { startOriginalsWatcherIfNeeded() }
     }
 
     /// Lightweight metadata refresh used in Minimal Capture Mode (folders, inbox count, and latest 16 recent items only).
@@ -880,19 +915,23 @@ public final class LibraryStore {
     public func refreshRichAsset(_ id: UUID) async -> AssetRecord? {
         do {
             let updated = try await engine.refreshRichAsset(id: id)
-            thumbnailLoader.invalidate(assetID: updated.id)
-            allAssetsByID[updated.id] = updated
-            if let idx = visibleAssetIndexByID[updated.id], idx < assets.count, assets[idx].id == updated.id {
-                isUpdatingAssetsInPlace = true
-                assets[idx] = updated
-                isUpdatingAssetsInPlace = false
-            }
-            rebuildRecentActivityCache()
+            publishUpdatedAssetThumbnail(updated)
             return updated
         } catch {
             lastError = error.localizedDescription
             return nil
         }
+    }
+
+    private func publishUpdatedAssetThumbnail(_ updated: AssetRecord) {
+        thumbnailLoader.invalidate(assetID: updated.id)
+        allAssetsByID[updated.id] = updated
+        if let idx = visibleAssetIndexByID[updated.id], idx < assets.count, assets[idx].id == updated.id {
+            isUpdatingAssetsInPlace = true
+            assets[idx] = updated
+            isUpdatingAssetsInPlace = false
+        }
+        rebuildRecentActivityCache()
     }
 
     @discardableResult
@@ -1485,6 +1524,35 @@ public final class LibraryStore {
     }
 
     @discardableResult
+    public func openWithDefaultApp(_ ids: [UUID], preferStackPrimary: Bool = true) async -> (opened: Int, failed: Int) {
+        var seen = Set<UUID>()
+        let resolvedIDs = preferStackPrimary ? deduplicatedPrimaryAssetIDs(for: ids) : ids.filter { seen.insert($0).inserted }
+        var opened = 0
+        for id in resolvedIDs {
+            if let url = await resolveOriginalURL(for: id), NSWorkspace.shared.open(url) {
+                opened += 1
+            }
+        }
+        let failed = resolvedIDs.count - opened
+        if failed > 0 {
+            coordinator?.showToast("无法打开：原文件不可用", icon: "exclamationmark.triangle", tone: .warning)
+        }
+        return (opened, failed)
+    }
+
+    public func activateAssetFromDoubleClick(
+        _ asset: AssetRecord,
+        preferStackPrimary: Bool = true,
+        quickLook: (AssetRecord) -> Void
+    ) async {
+        if asset.prefersExternalOpenOnDoubleClick {
+            let result = await openWithDefaultApp([asset.id], preferStackPrimary: preferStackPrimary)
+            if result.opened > 0 { return }
+        }
+        quickLook(asset)
+    }
+
+    @discardableResult
     public func copyAssetsToPasteboard(_ ids: [UUID], preferStackPrimary: Bool = true) async -> Int {
         guard !ids.isEmpty else { return 0 }
         let resolvedIDs = preferStackPrimary ? deduplicatedPrimaryAssetIDs(for: ids) : ids
@@ -1956,6 +2024,49 @@ public final class LibraryStore {
     }
 
     // MARK: - Ingestion (Single Source of Truth)
+
+    public func localImportProtectedRoots() async -> [URL] {
+        let dataDirectory = (engine as? LiveCharkleEngine)?.libraryDataDirectory
+        return await Self.resolveLocalImportProtectedRoots(dataDirectory: dataDirectory, config: engine.syncConfig())
+    }
+
+    @concurrent
+    private nonisolated static func resolveLocalImportProtectedRoots(dataDirectory: URL?, config: DriveSyncConfig) async -> [URL] {
+        let fileManager = FileManager.default
+        var roots = [
+            fileManager.temporaryDirectory,
+            URL(fileURLWithPath: "/private/var/folders", isDirectory: true),
+            URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+        ]
+        roots += fileManager.urls(for: .cachesDirectory, in: .userDomainMask)
+        if let dataDirectory {
+            roots.append(dataDirectory)
+        }
+
+        let profiles = config.resolvedBackends
+        var configuredPaths = [config.localLibraryPath, config.iCloudCustomFolderPath, config.mountPath]
+        for profile in profiles {
+            configuredPaths += [profile.localLibraryPath, profile.iCloudCustomFolderPath, profile.mountPath]
+        }
+        for rawPath in configuredPaths {
+            let path = (rawPath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+            if path.hasPrefix("/") { roots.append(URL(fileURLWithPath: path, isDirectory: true)) }
+        }
+        let cloudDocs = ICloudDriveTransport.macOSCloudDocsURL()
+        for profile in profiles {
+            let container = profile.iCloudContainerIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            let base = cloudDocs ?? (profile.mode == .iCloudDrive
+                ? fileManager.url(forUbiquityContainerIdentifier: container.isEmpty ? nil : container)?
+                    .appending(path: "Documents", directoryHint: .isDirectory)
+                : nil)
+            guard let base else { continue }
+            let segments = profile.iCloudFolderName.split(separator: "/")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && $0 != "." && $0 != ".." }
+            roots.append(base.appending(path: segments.isEmpty ? "Charkle" : segments.joined(separator: "/"), directoryHint: .isDirectory))
+        }
+        return roots
+    }
 
     @discardableResult
     public func ingest(

@@ -53,6 +53,7 @@ public struct MainWindowView: View {
     @State private var isInspectorDividerHovered: Bool = false
     @State private var isDraggingInspectorDivider: Bool = false
     @State private var isInboxTrashHovered: Bool = false
+    @State private var moodboardPasteAndMoveRequest: (id: UUID, pasteboardChangeCount: Int)?
     @FocusState private var isSubfolderFieldFocused: Bool
 
     private var activeAccent: Color {
@@ -125,7 +126,9 @@ public struct MainWindowView: View {
                     onAppReady()
                 }
         } else {
+            let pasteAndMoveAction: (@MainActor () -> Void)? = canPasteAndMove ? pasteAndMove : nil
             mainWorkspaceBody
+                .focusedSceneValue(\.pasteAndMove, pasteAndMoveAction)
         }
     }
 
@@ -172,8 +175,8 @@ public struct MainWindowView: View {
                             coordinator.showToast("已移动 \(ids.count) 项到「\(targetName)」", icon: "folder")
                         }
                     },
-                    onDropExternalOntoFolder: { inputs, folderID in
-                        handleExternalDrop(inputs, targetFolderID: folderID)
+                    onDropExternalOntoFolder: { inputs, folderID, override in
+                        handleExternalDrop(inputs, targetFolderID: folderID, override: override)
                     },
                     onDropAssetsOntoBoard: { ids, boardID in
                         let resolved = ids.compactMap { library.allAssetsByID[$0] }
@@ -186,18 +189,7 @@ public struct MainWindowView: View {
                             coordinator.showToast("已加入情绪板「\(title)」(\(resolved.count) 项)", icon: "rectangle.3.group")
                         }
                     },
-                    onDropExternalOntoBoard: { inputs, boardID in
-                        Task {
-                            let created = await library.ingest(inputs, targetFolderID: nil, targetBoardID: boardID)
-                            if created.isEmpty {
-                                coordinator.showToast(library.lastError ?? "导入失败或素材已存在", icon: "exclamationmark.triangle", tone: .warning)
-                            } else {
-                                await moodboards.reloadActiveBoardIfNeeded(id: boardID)
-                                await moodboards.refreshBoards()
-                                coordinator.showToast("已收入并上板 (\(created.count) 项)", icon: "sparkles.rectangle.stack", tone: .success)
-                            }
-                        }
-                    }
+                    onDropExternalOntoBoard: handleExternalDropOntoBoard
                 )
                 .frame(width: sidebarTargetWidth, alignment: .leading)
                 .clipped()
@@ -713,6 +705,7 @@ public struct MainWindowView: View {
                     onOpenQuickLook: { asset in
                         openQuickLook(asset)
                     },
+                    onDoubleClickAsset: { asset in activateAssetFromDoubleClick(asset) },
                     onMarkOpened: { id in
                         library.markAssetOpened(id)
                     },
@@ -730,6 +723,7 @@ public struct MainWindowView: View {
                             }
                         }
                     },
+                    onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } },
                     onAddToMoodboard: { ids, boardID in
                         let items = ids.compactMap { library.allAssetsByID[$0] }
                         guard !items.isEmpty else { return }
@@ -842,6 +836,7 @@ public struct MainWindowView: View {
                     beginPlaybackLease: { id in await library.beginPlaybackLease(for: id) },
                     endPlaybackLease: { token in await library.endPlaybackLease(token) },
                     onOpenQuickLook: { asset in openQuickLook(asset) },
+                    onDoubleClickAsset: { asset in activateAssetFromDoubleClick(asset) },
                     onMarkOpened: { id in library.markAssetOpened(id) },
                     onSetRating: { ids, rating in
                         Task { await library.setRating(rating, for: ids) }
@@ -866,6 +861,7 @@ public struct MainWindowView: View {
                             }
                         }
                     },
+                    onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } },
                     onAddToMoodboard: { ids, boardID in
                         let items = ids.compactMap { library.allAssetsByID[$0] }
                         guard !items.isEmpty else { return }
@@ -1009,8 +1005,9 @@ public struct MainWindowView: View {
                         }
                     },
                     onDropExternalInputs: { inputs in
+                        let override = LocalFileImportCoordinator.modifierOverride()
                         let folderID: UUID? = if case .folder(let id) = coordinator.selectedDestination { id } else { nil }
-                        handleExternalDrop(inputs, targetFolderID: folderID)
+                        handleExternalDrop(inputs, targetFolderID: folderID, override: override)
                     },
                     onDropFilesOntoAsset: { urls, targetAsset in
                         handleDropFilesOntoAssetForStack(urls: urls, targetAsset: targetAsset)
@@ -1080,9 +1077,11 @@ public struct MainWindowView: View {
                     },
                     callbacks: MasonryCallbacks(
                         onOpenQuickLook: { asset in openQuickLook(asset) },
+                        onDoubleClickAsset: { asset in activateAssetFromDoubleClick(asset) },
                         onDropExternalInputs: { inputs in
+                            let override = LocalFileImportCoordinator.modifierOverride()
                             let folderID: UUID? = if case .folder(let id) = coordinator.selectedDestination { id } else { nil }
-                            handleExternalDrop(inputs, targetFolderID: folderID)
+                            handleExternalDrop(inputs, targetFolderID: folderID, override: override)
                         },
                         onAddToMoodboard: { ids in
                             if let activeID = coordinator.activeMoodboardID {
@@ -1127,6 +1126,7 @@ public struct MainWindowView: View {
                                 }
                             }
                         },
+                        onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } },
                         onCopyAssets: { ids in
                             Task {
                                 let count = await library.copyAssetsToPasteboard(ids)
@@ -3452,6 +3452,7 @@ public struct MainWindowView: View {
                 canUndo: moodboards.canUndo,
                 canRedo: moodboards.canRedo,
                 isOverlayPresented: isMainWorkspaceOverlayPresented,
+                pasteAndMoveRequest: moodboardPasteAndMoveRequest,
                 heroNamespace: heroNamespace,
                 callbacks: MoodboardCanvasCallbacks(
                     onCommitDocument: { nextDoc in
@@ -3468,26 +3469,10 @@ public struct MainWindowView: View {
                         }
                         Task { await moodboards.selectSwapTarget(nodeID) }
                     },
-                    onOpenQuickLook: { asset in
-                        if asset.isExternalWebLink, let url = asset.externalWebURL {
-                            library.markAssetOpened(asset.id)
-                            NSWorkspace.shared.open(url)
-                            coordinator.showToast(
-                                "已在默认浏览器中打开 \(asset.sourceDomain ?? url.host() ?? "网页")",
-                                icon: "safari"
-                            )
-                            return
-                        }
-                        if coordinator.quickLookAssetID != nil {
-                            withAnimation(CharkleMotion.accessible(CharkleMotion.exitSm, reduced: reduceMotion)) {
-                                coordinator.closeQuickLook()
-                            }
-                        } else {
-                            resignTextFocusIfNeeded()
-                            let playlist = board.referencedAssetIDs
-                            withAnimation(CharkleMotion.accessible(CharkleMotion.enterMd, reduced: reduceMotion)) {
-                                coordinator.openQuickLook(assetID: asset.id, playlist: playlist.isEmpty ? [asset.id] : playlist)
-                            }
+                    onOpenQuickLook: { asset in openMoodboardQuickLook(asset, board: board) },
+                    onDoubleClickAsset: { asset in
+                        Task {
+                            await library.activateAssetFromDoubleClick(asset) { openMoodboardQuickLook($0, board: board) }
                         }
                     },
                     onRevealInLibrary: { assetID in
@@ -3501,6 +3486,7 @@ public struct MainWindowView: View {
                             }
                         }
                     },
+                    onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } },
                     onCopyAssets: { ids in
                         Task {
                             let count = await library.copyAssetsToPasteboard(ids)
@@ -3513,10 +3499,12 @@ public struct MainWindowView: View {
                             coordinator.showToast("已剪切 \(count) 项素材，可按 ⌘V 粘贴到其他情绪板或文件夹", icon: "scissors")
                         }
                     },
-                    onPasteIntoBoard: { dropPoint in
+                    onPasteIntoBoard: { dropPoint, forceMove in
                         let targetBoardID = board.id
+                        let internalPaste = library.internalPasteboardAssets()
+                        let inputs = internalPaste == nil ? ClipboardCollector.extractInputs(from: .general) : []
                         Task {
-                            if let internalPaste = library.internalPasteboardAssets() {
+                            if let internalPaste {
                                 let resolved = internalPaste.ids.compactMap { library.allAssetsByID[$0] }
                                 guard !resolved.isEmpty else { return }
                                 guard await placeAssetsOnBoard(resolved, boardID: targetBoardID, at: dropPoint) else {
@@ -3529,11 +3517,14 @@ public struct MainWindowView: View {
                                 }
                                 coordinator.showToast("已粘贴 \(resolved.count) 项素材到情绪板", icon: "doc.on.clipboard")
                             } else {
-                                let inputs = ClipboardCollector.extractInputs(from: .general)
                                 guard !inputs.isEmpty else {
                                     coordinator.showToast("剪贴板中没有可粘贴的图片或文件", icon: "doc.on.clipboard", tone: .warning)
                                     return
                                 }
+                                guard let plan = await LocalFileImportCoordinator.prepare(
+                                    inputs, surface: .mainWindow, override: forceMove ? .move : nil,
+                                    coordinator: coordinator, library: library
+                                ) else { return }
                                 let created = await library.ingest(inputs, targetFolderID: nil, targetBoardID: nil)
                                 guard !created.isEmpty else {
                                     coordinator.showToast(library.lastError ?? "粘贴导入失败", icon: "exclamationmark.triangle", tone: .warning)
@@ -3543,15 +3534,22 @@ public struct MainWindowView: View {
                                     coordinator.showToast("已导入 \(created.count) 项到收件箱，但加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
                                     return
                                 }
-                                coordinator.showToast("已粘贴导入并加入情绪板 (\(created.count) 项)", icon: "doc.on.clipboard", tone: .success)
+                                if plan.mode == .copy {
+                                    coordinator.showToast("已粘贴导入并加入情绪板 (\(created.count) 项)", icon: "doc.on.clipboard", tone: .success)
+                                }
+                                await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator)
                             }
                         }
                     },
-                    onDropExternalInputs: { inputs, dropPoint in
+                    onDropExternalInputs: { inputs, dropPoint, dropModifiers in
                         // Single Source of Truth: new files go into /Charkle/Inbox/ (folderID = nil) and place at dropPoint
                         let targetBoardID = board.id
                         let normalizedInputs = Self.normalizeDroppedCaptureInputs(inputs)
+                        let override = LocalFileImportCoordinator.modifierOverride(for: dropModifiers)
                         Task {
+                            guard let plan = await LocalFileImportCoordinator.prepare(
+                                normalizedInputs, surface: .mainWindow, override: override, coordinator: coordinator, library: library
+                            ) else { return }
                             let created = await library.ingest(normalizedInputs, targetFolderID: nil, targetBoardID: nil)
                             guard !created.isEmpty else {
                                 coordinator.showToast(library.lastError ?? "拖入素材导入失败", icon: "exclamationmark.triangle", tone: .warning)
@@ -3561,7 +3559,10 @@ public struct MainWindowView: View {
                                 coordinator.showToast("已导入 \(created.count) 项到收件箱，但放置到画布失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
                                 return
                             }
-                            coordinator.showToast("已入收件箱并放置在画布 (\(created.count) 项)", icon: "arrow.down.circle.fill", tone: .success)
+                            if plan.mode == .copy {
+                                coordinator.showToast("已入收件箱并放置在画布 (\(created.count) 项)", icon: "arrow.down.circle.fill", tone: .success)
+                            }
+                            await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator)
                         }
                     },
                     onDropLibraryAssetIDs: { ids, dropPoint in
@@ -3958,6 +3959,19 @@ public struct MainWindowView: View {
             }
         }
 
+        if primaryModifiers == [.command, .option],
+           event.charactersIgnoringModifiers?.lowercased() == "v",
+           event.window === hostWindow, canPasteAndMove {
+            if (isEditingText(in: hostWindow) || isComposingIME(in: hostWindow)),
+               let responder = hostWindow.firstResponder {
+                // Give the editor first access before AppKit can dispatch the app menu shortcut.
+                if !responder.performKeyEquivalent(with: event) { responder.keyDown(with: event) }
+            } else if !event.isARepeat {
+                pasteAndMove()
+            }
+            return nil
+        }
+
         // Support ⌘V paste in Gallery Filmstrip & 3D Ring Gallery (Masonry & Moodboard handle ⌘V directly)
         if primaryModifiers == [.command],
            event.charactersIgnoringModifiers?.lowercased() == "v",
@@ -4225,9 +4239,27 @@ public struct MainWindowView: View {
         return true
     }
 
-    private func pasteIntoCurrentGalleryFolder() {
+    private var canPasteAndMove: Bool {
+        !isMainWorkspaceOverlayPresented
+            && coordinator.selectedDestination != .moodboardsHome
+            && coordinator.selectedDestination != .pinterest
+            && (!coordinator.isViewingMoodboard || moodboards.activeBoard != nil)
+    }
+
+    private func pasteAndMove() {
+        guard canPasteAndMove, let window = NSApp.keyWindow, window.attachedSheet == nil,
+              NSApp.modalWindow == nil, !isEditingText(in: window), !isComposingIME(in: window) else { return }
+        if coordinator.isViewingMoodboard {
+            moodboardPasteAndMoveRequest = (UUID(), NSPasteboard.general.changeCount)
+        } else {
+            pasteIntoCurrentGalleryFolder(forceMove: true)
+        }
+    }
+
+    private func pasteIntoCurrentGalleryFolder(forceMove: Bool = false) {
         let targetFolderID: UUID? = if case .folder(let id) = coordinator.selectedDestination { id } else { nil }
-        if library.internalPasteboardAssets()?.isCut == true {
+        let internalPaste = library.internalPasteboardAssets()
+        if internalPaste?.isCut == true {
             Task {
                 let moved = await library.pasteCutAssets(toFolderID: targetFolderID)
                 let destName = targetFolderID.map { library.folderDisplayPath(for: $0) } ?? "收件箱"
@@ -4237,10 +4269,14 @@ public struct MainWindowView: View {
             let inputs = ClipboardCollector.extractInputs(from: .general)
             guard !inputs.isEmpty else { return }
             let hasWebURL = inputs.contains { if case .webURL = $0 { true } else { false } }
-            if hasWebURL {
-                coordinator.showToast("正在解析网页缩略图…", icon: "safari")
-            }
+            let override: LocalImportMode? = internalPaste != nil ? .copy : (forceMove ? .move : nil)
             Task {
+                guard let plan = await LocalFileImportCoordinator.prepare(
+                    inputs, surface: .mainWindow, override: override, coordinator: coordinator, library: library
+                ) else { return }
+                if hasWebURL {
+                    coordinator.showToast("正在解析网页缩略图…", icon: "safari")
+                }
                 let created = await library.ingestAndDetectStackPrompt(
                     inputs,
                     targetFolderID: targetFolderID,
@@ -4252,13 +4288,16 @@ public struct MainWindowView: View {
                     coordinator.showToast(library.lastError ?? "粘贴导入失败或素材已存在", icon: "exclamationmark.triangle", tone: .warning)
                     return
                 }
-                coordinator.showToast(
-                    hasWebURL
-                        ? "已收藏网页书签 (\(created.count) 项)"
-                        : "已粘贴导入 \(created.count) 项素材",
-                    icon: hasWebURL ? "safari" : "doc.on.clipboard",
-                    tone: .success
-                )
+                if plan.mode == .copy {
+                    coordinator.showToast(
+                        hasWebURL
+                            ? "已收藏网页书签 (\(created.count) 项)"
+                            : "已粘贴导入 \(created.count) 项素材",
+                        icon: hasWebURL ? "safari" : "doc.on.clipboard",
+                        tone: .success
+                    )
+                }
+                await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator)
             }
         }
     }
@@ -4298,6 +4337,33 @@ public struct MainWindowView: View {
             return "tiff"
         }
         return "png"
+    }
+
+    private func activateAssetFromDoubleClick(_ asset: AssetRecord) {
+        Task { await library.activateAssetFromDoubleClick(asset, quickLook: openQuickLook) }
+    }
+
+    private func openMoodboardQuickLook(_ asset: AssetRecord, board: MoodboardDocument) {
+        if asset.isExternalWebLink, let url = asset.externalWebURL {
+            library.markAssetOpened(asset.id)
+            NSWorkspace.shared.open(url)
+            coordinator.showToast(
+                "已在默认浏览器中打开 \(asset.sourceDomain ?? url.host() ?? "网页")",
+                icon: "safari"
+            )
+            return
+        }
+        if coordinator.quickLookAssetID != nil {
+            withAnimation(CharkleMotion.accessible(CharkleMotion.exitSm, reduced: reduceMotion)) {
+                coordinator.closeQuickLook()
+            }
+        } else {
+            resignTextFocusIfNeeded()
+            let playlist = board.referencedAssetIDs
+            withAnimation(CharkleMotion.accessible(CharkleMotion.enterMd, reduced: reduceMotion)) {
+                coordinator.openQuickLook(assetID: asset.id, playlist: playlist.isEmpty ? [asset.id] : playlist)
+            }
+        }
     }
 
     private func openQuickLook(_ asset: AssetRecord) {
@@ -4400,9 +4466,28 @@ public struct MainWindowView: View {
         }
     }
 
+    private func handleExternalDropOntoBoard(_ inputs: [CaptureInput], boardID: UUID, override: LocalImportMode?) {
+        Task {
+            guard let plan = await LocalFileImportCoordinator.prepare(
+                inputs, surface: .mainWindow, override: override, coordinator: coordinator, library: library
+            ) else { return }
+            let created = await library.ingest(inputs, targetFolderID: nil, targetBoardID: boardID)
+            guard !created.isEmpty else {
+                coordinator.showToast(library.lastError ?? "导入失败或素材已存在", icon: "exclamationmark.triangle", tone: .warning)
+                return
+            }
+            await moodboards.reloadActiveBoardIfNeeded(id: boardID)
+            await moodboards.refreshBoards()
+            if plan.mode == .copy {
+                coordinator.showToast("已收入并上板 (\(created.count) 项)", icon: "sparkles.rectangle.stack", tone: .success)
+            }
+            await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator)
+        }
+    }
+
     // MARK: - Bidirectional PureRef (.pur) Actions
 
-    private func handleExternalDrop(_ inputs: [CaptureInput], targetFolderID: UUID?) {
+    private func handleExternalDrop(_ inputs: [CaptureInput], targetFolderID: UUID?, override: LocalImportMode?) {
         var pureRefURLs: [URL] = []
         var regularInputs: [CaptureInput] = []
         for input in inputs {
@@ -4464,10 +4549,13 @@ public struct MainWindowView: View {
         }
 
         guard !regularInputs.isEmpty else { return }
-        if regularInputs.contains(where: { if case .webURL = $0 { true } else { false } }) {
-            coordinator.showToast("正在解析网页缩略图…", icon: "safari")
-        }
         Task {
+            guard let plan = await LocalFileImportCoordinator.prepare(
+                regularInputs, surface: .mainWindow, override: override, coordinator: coordinator, library: library
+            ) else { return }
+            if regularInputs.contains(where: { if case .webURL = $0 { true } else { false } }) {
+                coordinator.showToast("正在解析网页缩略图…", icon: "safari")
+            }
             let created = await library.ingestAndDetectStackPrompt(
                 regularInputs,
                 targetFolderID: targetFolderID,
@@ -4477,9 +4565,10 @@ public struct MainWindowView: View {
             )
             if created.isEmpty {
                 coordinator.showToast(library.lastError ?? "导入失败或素材已存在", icon: "exclamationmark.triangle", tone: .warning)
-            } else if coordinator.pendingVersionStackPrompt == nil {
+            } else if plan.mode == .copy, coordinator.pendingVersionStackPrompt == nil {
                 coordinator.showToast("已导入 \(created.count) 项素材", icon: "arrow.down.circle.fill", tone: .success)
             }
+            await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator)
         }
     }
 
@@ -4590,10 +4679,15 @@ public struct MainWindowView: View {
 
     private func handleDropFilesOntoAssetForStack(urls: [URL], targetAsset: AssetRecord) {
         guard !urls.isEmpty else { return }
+        let override = LocalFileImportCoordinator.modifierOverride()
+        let inputs = urls.map { CaptureInput.fileURL($0) }
         let destFolderID = targetAsset.folderID
         Task {
+            guard let plan = await LocalFileImportCoordinator.prepare(
+                inputs, surface: .mainWindow, override: override, coordinator: coordinator, library: library
+            ) else { return }
             let created = await library.ingest(
-                urls.map { .fileURL($0) },
+                inputs,
                 targetFolderID: destFolderID,
                 targetBoardID: nil
             )
@@ -4604,12 +4698,20 @@ public struct MainWindowView: View {
             var idsToMerge = created.map(\.id)
             idsToMerge.append(targetAsset.id)
             _ = await library.mergeAssetsIntoVersionStack(idsToMerge, targetAssetID: targetAsset.id)
-            let nextCount = library.versionStackSiblings(for: targetAsset.id).count
-            coordinator.showToast(
-                "已归入《\(targetAsset.title)》历史版本（共 \(nextCount) 版）",
-                icon: "square.stack.3d.up.fill",
-                tone: .success
-            )
+            let siblings = library.versionStackSiblings(for: targetAsset.id)
+            let siblingIDs = Set(siblings.map(\.id))
+            guard created.allSatisfy({ siblingIDs.contains($0.id) }) else {
+                coordinator.showToast("已导入 \(created.count) 项素材，但未能全部归入历史版本", icon: "exclamationmark.triangle", tone: .warning)
+                return
+            }
+            if plan.mode == .copy {
+                coordinator.showToast(
+                    "已归入《\(targetAsset.title)》历史版本（共 \(siblings.count) 版）",
+                    icon: "square.stack.3d.up.fill",
+                    tone: .success
+                )
+            }
+            await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator)
         }
     }
 

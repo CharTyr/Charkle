@@ -28,17 +28,20 @@ struct MobileToast: Identifiable, Equatable {
     let id = UUID()
     let message: String
     let tone: Tone
+    let lineLimit: Int?
     let actionTitle: String?
     let onAction: (() -> Void)?
 
     init(
         message: String,
         tone: Tone = .info,
+        lineLimit: Int? = 2,
         actionTitle: String? = nil,
         onAction: (() -> Void)? = nil
     ) {
         self.message = message
         self.tone = tone
+        self.lineLimit = lineLimit
         self.actionTitle = actionTitle
         self.onAction = onAction
     }
@@ -47,6 +50,7 @@ struct MobileToast: Identifiable, Equatable {
         lhs.id == rhs.id
             && lhs.message == rhs.message
             && lhs.tone == rhs.tone
+            && lhs.lineLimit == rhs.lineLimit
             && lhs.actionTitle == rhs.actionTitle
     }
 }
@@ -60,6 +64,47 @@ struct AssetPatchOutcome {
 
     var matchedRequestedCount: Int { matchedRequestedIDs.count }
     var missingCount: Int { max(0, requestedCount - matchedRequestedCount) }
+}
+
+struct MobileTitleFileRename {
+    let assetID: UUID
+    let title: String
+    let fileName: String
+}
+
+/// Owns the access granted by the picker or drop while the user decides and until the import finishes.
+final class MobileLocalImportRequest {
+    let fileCount: Int
+    private let urls: [URL]
+    private var accessedURLs: [URL]
+    private var importFiles: (([URL], LocalImportMode) async -> Void)?
+
+    init(urls: [URL], importFiles: @escaping ([URL], LocalImportMode) async -> Void) {
+        self.urls = urls
+        self.importFiles = importFiles
+        fileCount = Set(urls.filter { $0.isFileURL && !PureRefCodec.isPureRefFileURL($0) }).count
+        accessedURLs = urls.filter { $0.isFileURL && $0.startAccessingSecurityScopedResource() }
+    }
+
+    deinit {
+        Self.stopAccessing(accessedURLs)
+    }
+
+    func run(_ mode: LocalImportMode) async {
+        guard let importFiles else { return }
+        self.importFiles = nil
+        defer {
+            Self.stopAccessing(accessedURLs)
+            accessedURLs.removeAll()
+        }
+        await importFiles(urls, mode)
+    }
+
+    private nonisolated static func stopAccessing(_ urls: [URL]) {
+        for url in urls {
+            url.stopAccessingSecurityScopedResource()
+        }
+    }
 }
 
 /// Unified `@MainActor` store powering both iPadOS (`NavigationSplitView`) and iOS (`TabView`)
@@ -236,6 +281,22 @@ final class MobileAppStore {
     static let quickLookPreferencesDefaultsKey = "com.charkle.mobile.quickLookPreviewPreferences"
 
     // MARK: - Capture & UI Feedback
+    enum RenameFileWithTitle: String {
+        case ask, always
+    }
+
+    private static let localImportModeDefaultsKey = "com.charkle.mobile.localImportMode"
+    private static let renameFileWithTitleDefaultsKey = "com.charkle.mobile.renameFileWithTitle"
+    private static let contentConflictMessage = "发现同步冲突，已把两个版本都保留在「历史版本」里"
+
+    var localImportMode: LocalImportMode {
+        didSet { UserDefaults.standard.set(localImportMode.rawValue, forKey: Self.localImportModeDefaultsKey) }
+    }
+    var renameFileWithTitle: RenameFileWithTitle {
+        didSet { UserDefaults.standard.set(renameFileWithTitle.rawValue, forKey: Self.renameFileWithTitleDefaultsKey) }
+    }
+    var pendingDroppedImport: MobileLocalImportRequest?
+    var pendingTitleFileRename: MobileTitleFileRename?
     var isIngesting: Bool = false
     var isExtractingSocialMedia: Bool = false
     var toast: MobileToast?
@@ -248,6 +309,8 @@ final class MobileAppStore {
     @ObservationIgnored
     private nonisolated(unsafe) var completeSyncObserver: NSObjectProtocol?
     @ObservationIgnored
+    private nonisolated(unsafe) var contentConflictObserver: NSObjectProtocol?
+    @ObservationIgnored
     private nonisolated(unsafe) var enrichObserver: NSObjectProtocol?
     @ObservationIgnored
     private var progressiveRefreshTask: Task<Void, Never>?
@@ -258,6 +321,10 @@ final class MobileAppStore {
         self.engine = engine
         self.thumbnails = MobileThumbnailCache(engine: engine)
         let defaults = UserDefaults.standard
+        self.localImportMode = defaults.string(forKey: Self.localImportModeDefaultsKey)
+            .flatMap(LocalImportMode.init(rawValue:)) ?? .ask
+        self.renameFileWithTitle = defaults.string(forKey: Self.renameFileWithTitleDefaultsKey)
+            .flatMap(RenameFileWithTitle.init(rawValue:)) ?? .ask
         if let rawDefault = defaults.string(forKey: Self.defaultLayoutDefaultsKey),
            let parsed = GalleryLayoutMode(rawValue: rawDefault) {
             self.defaultGalleryLayoutMode = Self.normalizedMobileLayout(parsed)
@@ -320,7 +387,7 @@ final class MobileAppStore {
     }
 
     deinit {
-        for observer in [syncStatusObserver, progressiveSyncObserver, completeSyncObserver, enrichObserver].compactMap({ $0 }) {
+        for observer in [syncStatusObserver, progressiveSyncObserver, completeSyncObserver, contentConflictObserver, enrichObserver].compactMap({ $0 }) {
             NotificationCenter.default.removeObserver(observer)
         }
     }
@@ -831,6 +898,13 @@ final class MobileAppStore {
         guard !hasBootstrapped else { return }
         hasBootstrapped = true
         await reloadAll()
+        if let liveEngine = engine as? LiveCharkleEngine {
+            Task(priority: .utility) { [weak self] in
+                if await liveEngine.migrateOriginalsToReadableLayoutIfNeeded() > 0 {
+                    await self?.reloadAll()
+                }
+            }
+        }
         await loadSyncAndStorageState()
         await drainPendingShareCaptures()
         await drainPasteboardShareEnvelopeIfPresent()
@@ -2458,6 +2532,23 @@ final class MobileAppStore {
         return outcome
     }
 
+    func renameOriginalFile(_ rename: MobileTitleFileRename) async -> AssetRecord? {
+        do {
+            guard let current = try await engine.fetchAsset(id: rename.assetID), current.title == rename.title else {
+                return nil
+            }
+            let updated = try await engine.renameOriginalFile(assetID: rename.assetID, toTitle: rename.title)
+            applyHydratedAsset(updated)
+            if hasConnectedCloudBackend {
+                Task { await self.syncNow(quiet: true) }
+            }
+            return updated
+        } catch {
+            showToast("无法重命名文件：\(error.localizedDescription)", tone: .warning)
+            return nil
+        }
+    }
+
     private func requiresFullReload(for patch: AssetBatchPatch) -> Bool {
         if patch.folderAssignment != .unchanged { return true }
         if patch.isTrashed != nil { return true }
@@ -2658,24 +2749,42 @@ final class MobileAppStore {
         )
     }
 
-    func importDroppedURLs(
+    func requestLocalImport(
+        _ urls: [URL],
+        present: (MobileLocalImportRequest) -> Void,
+        importFiles: @escaping ([URL], LocalImportMode) async -> Void
+    ) {
+        guard !urls.isEmpty else { return }
+        let request = MobileLocalImportRequest(urls: urls, importFiles: importFiles)
+        let mode = request.fileCount == 0 ? .copy : localImportMode
+        if mode == .ask {
+            present(request)
+        } else {
+            Task { await request.run(mode) }
+        }
+    }
+
+    func requestDroppedImport(
         _ urls: [URL],
         ontoStackTargetID: UUID? = nil,
         targetFolderID: UUID? = nil
-    ) async {
-        guard !urls.isEmpty else { return }
-        var scopedURLs: [URL] = []
-        for url in urls where url.isFileURL {
-            if url.startAccessingSecurityScopedResource() {
-                scopedURLs.append(url)
-            }
+    ) -> Bool {
+        guard !urls.isEmpty, pendingDroppedImport == nil, !isIngesting else { return false }
+        let folderID = targetFolderID ?? activeFolderIDForCapture
+        requestLocalImport(urls) { request in
+            pendingDroppedImport = request
+        } importFiles: { [weak self] urls, mode in
+            await self?.importDroppedURLs(urls, mode: mode, ontoStackTargetID: ontoStackTargetID, targetFolderID: folderID)
         }
-        defer {
-            for url in scopedURLs {
-                url.stopAccessingSecurityScopedResource()
-            }
-        }
+        return true
+    }
 
+    private func importDroppedURLs(
+        _ urls: [URL],
+        mode: LocalImportMode,
+        ontoStackTargetID: UUID?,
+        targetFolderID: UUID?
+    ) async {
         let tempDir = FileManager.default.temporaryDirectory
             .appending(path: "charkle-drop-\(UUID().uuidString)", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -2696,48 +2805,97 @@ final class MobileAppStore {
         }
         guard !inputs.isEmpty else { return }
 
-        let effectiveFolder = targetFolderID ?? activeFolderIDForCapture
-        if let ontoStackTargetID {
-            do {
-                isIngesting = true
-                defer { isIngesting = false }
-                let created = try await engine.ingest(inputs, targetFolderID: effectiveFolder, targetBoardID: nil)
-                guard !created.isEmpty else {
-                    showToast("没有可导入的文件", tone: .warning)
-                    return
-                }
-                var joinedCount = 0
-                for item in created {
-                    dismissedStackPromptAssetIDs.insert(item.id)
-                    let joined = try await engine.manageVersionStack(
-                        .join(
-                            assetID: item.id,
-                            targetAssetOrGroupID: ontoStackTargetID,
-                            adoptTargetFolder: true
-                        )
-                    )
-                    if joined.contains(where: { $0.id == item.id }) {
-                        joinedCount += 1
-                    }
-                }
-                await reloadAll()
-                guard joinedCount > 0 else {
-                    MobileHaptics.error()
-                    showToast("已导入 \(created.count) 项，但目标版本栈已不存在", tone: .warning)
-                    return
-                }
-                MobileHaptics.success()
-                showToast("已将 \(joinedCount) 项归入历史版本", tone: .success)
-                if hasConnectedCloudBackend {
-                    Task { await self.syncNow(quiet: true) }
-                }
-            } catch {
-                MobileHaptics.error()
-                showToast("归入历史版本失败：\(error.localizedDescription)", tone: .error)
+        guard let ontoStackTargetID else {
+            let created = await ingestInputs(inputs, targetFolderID: targetFolderID)
+            if let move = await moveImportedFiles(urls, mode: mode, created: created) {
+                showToast(move.message, tone: move.tone, lineLimit: nil)
             }
-        } else {
-            _ = await ingestInputs(inputs, targetFolderID: effectiveFolder)
+            return
         }
+
+        isIngesting = true
+        defer { isIngesting = false }
+        let created: [AssetRecord]
+        do {
+            created = try await engine.ingest(inputs, targetFolderID: targetFolderID, targetBoardID: nil)
+        } catch {
+            MobileHaptics.error()
+            showToast("归入历史版本失败：\(error.localizedDescription)", tone: .error)
+            return
+        }
+        guard !created.isEmpty else {
+            showToast("没有可导入的文件", tone: .warning)
+            return
+        }
+
+        var joinedCount = 0
+        var joinError: Error?
+        do {
+            for item in created {
+                dismissedStackPromptAssetIDs.insert(item.id)
+                let joined = try await engine.manageVersionStack(
+                    .join(assetID: item.id, targetAssetOrGroupID: ontoStackTargetID, adoptTargetFolder: true)
+                )
+                if joined.contains(where: { $0.id == item.id }) {
+                    joinedCount += 1
+                }
+            }
+        } catch {
+            joinError = error
+        }
+        let move = await moveImportedFiles(urls, mode: mode, created: created)
+        await reloadAll()
+        let result: (message: String, tone: MobileToast.Tone)
+        if let joinError {
+            MobileHaptics.error()
+            result = ("已导入 \(created.count) 项，归入历史版本失败：\(joinError.localizedDescription)", .error)
+        } else if joinedCount == 0 {
+            MobileHaptics.error()
+            result = ("已导入 \(created.count) 项，但目标版本栈已不存在", .warning)
+        } else if joinedCount < created.count {
+            result = ("已导入 \(created.count) 项，其中 \(joinedCount) 项归入历史版本", .warning)
+        } else {
+            MobileHaptics.success()
+            result = ("已将 \(joinedCount) 项归入历史版本", move?.tone ?? .success)
+        }
+        let message = [result.message, move?.message].compactMap { $0 }.joined(separator: "；")
+        showToast(message, tone: result.tone, lineLimit: move == nil ? 2 : nil)
+        if hasConnectedCloudBackend {
+            Task { await self.syncNow(quiet: true) }
+        }
+    }
+
+    func moveImportedFiles(
+        _ urls: [URL], mode: LocalImportMode, created: [AssetRecord]
+    ) async -> (message: String, tone: MobileToast.Tone)? {
+        guard mode == .move, !created.isEmpty else { return nil }
+        let sources = await Self.localMoveSources(for: urls)
+        guard sources.requestedCount > 0 else { return nil }
+        let report = await LocalImportTransfer.trashVerifiedSources(
+            sources.movable, importedHashes: Set(created.map(\.contentHash))
+        )
+        let failed = report.failed + sources.requestedCount - sources.movable.count
+        var parts = ["已把 \(report.moved) 项原文件移到「最近删除」"]
+        if report.unverified > 0 { parts.append("\(report.unverified) 项与导入内容不一致，已保留原文件") }
+        if failed > 0 { parts.append("\(failed) 项无法移到「最近删除」，已保留原文件") }
+        return (parts.joined(separator: "；"), failed > 0 || report.unverified > 0 ? .warning : .success)
+    }
+
+    @concurrent
+    private nonisolated static func localMoveSources(for urls: [URL]) async -> (requestedCount: Int, movable: [URL]) {
+        let fm = FileManager.default
+        let roots = [
+            URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true),
+            fm.temporaryDirectory,
+            MobileLibraryContainer.rootDirectory(),
+        ] + fm.urls(for: .cachesDirectory, in: .userDomainMask)
+            + [MobileLibraryContainer.sharedAppGroupContainerURL()].compactMap { $0 }
+        var seenPaths = Set<String>()
+        let requested = urls.filter {
+            $0.isFileURL && !PureRefCodec.isPureRefFileURL($0) && seenPaths.insert($0.standardizedFileURL.path).inserted
+        }
+        let movable = LocalImportTransfer.movableSources(in: requested.map(CaptureInput.fileURL), protectedRoots: roots)
+        return (requested.count, movable)
     }
 
     /// Runs a version stack change; an empty result (targets deleted elsewhere) counts as a failure.
@@ -3591,7 +3749,7 @@ final class MobileAppStore {
                     MobileHaptics.error()
                     let failed = report.failedBackendNames.joined(separator: "、")
                     showToast("部分同步完成：\(failed) 同步失败，请重试", tone: .warning)
-                } else {
+                } else if report.contentConflicts.isEmpty {
                     MobileHaptics.success()
                     let summary: String
                     if report.discoveredRemoteAssets > 0 || report.uploadedOps > 0 || report.downloadedOps > 0 {
@@ -3637,14 +3795,17 @@ final class MobileAppStore {
     func showToast(
         _ message: String,
         tone: MobileToast.Tone = .info,
+        lineLimit: Int? = 2,
         actionTitle: String? = nil,
         onAction: (() -> Void)? = nil
     ) {
         toastDismissTask?.cancel()
         withAnimation(MobileMotion.enterSm) {
-            toast = MobileToast(message: message, tone: tone, actionTitle: actionTitle, onAction: onAction)
+            toast = MobileToast(
+                message: message, tone: tone, lineLimit: lineLimit, actionTitle: actionTitle, onAction: onAction
+            )
         }
-        let durationSeconds: Double = actionTitle != nil ? 5.2 : 3.0
+        let durationSeconds: Double = actionTitle != nil || lineLimit == nil ? 5.2 : 3.0
         toastDismissTask = Task {
             try? await Task.sleep(for: .seconds(durationSeconds))
             guard !Task.isCancelled else { return }
@@ -3706,6 +3867,18 @@ final class MobileAppStore {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.scheduleProgressiveReload()
+            }
+        }
+
+        contentConflictObserver = center.addObserver(
+            forName: CharkleSyncNotifications.didResolveContentConflicts,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.scheduleProgressiveReload()
+                self.showToast(Self.contentConflictMessage, tone: .warning)
             }
         }
 

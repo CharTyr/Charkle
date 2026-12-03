@@ -41,6 +41,28 @@ Before editing `Sources/CharkleApp/` or `Sources/CharkleCanvas/`:
 
 ---
 
+## Original Open, Local Import & External Edits
+
+See the [shared specification](../../../docs/ORIGINALS_AND_IMPORT_SYNC_SPEC.md) for the user-facing behavior and file lifecycle.
+
+### Open and rename
+
+- Route **用默认应用打开** from the masonry, filmstrip, ring and compact galleries, inspector, moodboard, and Notch Shelf through [`LibraryStore.openWithDefaultApp(_:preferStackPrimary:)`](../../../Sources/CharkleApp/Stores/LibraryStore.swift#L1527). Use the selection when the clicked item is selected. Cards use the stack primary and deduplicate IDs. A specific version row passes `preferStackPrimary: false`. [⌘O](../../../Sources/CharkleApp/CharkleAppEntry.swift#L1123) invokes the same action for the current selection and is disabled without one.
+- Wire `onDoubleClickAsset` to `LibraryStore.activateAssetFromDoubleClick`. It uses [`prefersExternalOpenOnDoubleClick`](../../../Sources/CharkleCore/Contracts/CoreModels.swift#L2775) for design files and non-PDF documents, then falls back to Quick Look if opening fails. Keep Space, Return, and the explicit preview action wired to `onOpenQuickLook`.
+- [`AppCoordinatorStore.renameFileWithTitle`](../../../Sources/CharkleApp/Stores/AppCoordinatorStore.swift#L469) stores `ask | always` under the local defaults key `charkle.renameFileWithTitle` (default `ask`). [`InspectorView.commitSingleAssetTitle`](../../../Sources/CharkleApp/Views/InspectorView.swift#L3408) saves the title first, then prompts or renames according to the preference.
+
+### Local import
+
+- Capture [`LocalFileImportCoordinator.modifierOverride()`](../../../Sources/CharkleApp/Services/LocalFileImportCoordinator.swift#L13) synchronously in the drop handler before any `Task` hop. If the drop callback supplies a captured modifier snapshot, pass it to `modifierOverride(for:)`. Option selects copy, Command selects move, and either both or neither uses the preference.
+- Run `prepare` → ingest → `finish(plan, created: created, coordinator: coordinator)`. A `nil` plan cancels ingest. Pass the returned created records so only their hashes authorize a move. Use `.mainWindow` for external file import into the main gallery, compact view, sidebar folders and inbox, and moodboard, including ordinary paste. Keep internal reordering on its own path. Use `.background` for Notch Shelf and global clipboard capture, where `.ask` resolves to copy.
+- [⌘⌥V / 粘贴并移动](../../../Sources/CharkleApp/CharkleAppEntry.swift#L1177) specifies `.move` for eligible external files in the main window. Preserve text editing and the existing internal copy and cut routes. [`AppCoordinatorStore.localImportMode`](../../../Sources/CharkleApp/Stores/AppCoordinatorStore.swift#L473) stores `ask | copy | move` under the local defaults key `charkle.localImportMode` (default `ask`). Settings and onboarding bind to that same preference.
+
+### Watcher lifecycle
+
+- [`LibraryStore.startOriginalsWatcherIfNeeded()`](../../../Sources/CharkleApp/Stores/LibraryStore.swift#L266) awaits the readable layout migration before starting `OriginalsEditWatcher` for the live engine. Stop the watcher in minimal capture mode and restart it on return to the full library. On termination or store teardown, cancel pending startup and stop the active watcher.
+
+---
+
 ## Quality Check (Run Before Finish)
 
 ```bash

@@ -100,6 +100,7 @@ public protocol CharkleEngineProtocol: Sendable {
         option: VideoQualityOption?,
         storagePolicy: VideoBookmarkStoragePolicy
     ) async throws -> AssetRecord
+    func migrateOriginalsToReadableLayoutIfNeeded() async -> Int
     func upgradeLegacyXiaohongshuCoversIfNeeded() async -> [UUID]
     func upgradeLegacyOfficeDocumentThumbnailsIfNeeded() async -> [UUID]
 
@@ -113,6 +114,8 @@ public protocol CharkleEngineProtocol: Sendable {
     nonisolated func cachedOriginalURL(for asset: AssetRecord) -> URL?
     func thumbnailURL(for assetID: UUID, tier: ThumbnailTier) async -> URL?
     func originalURL(for assetID: UUID) async throws -> URL
+    func refreshOriginalAfterExternalEdit(assetID: UUID) async throws -> AssetRecord?
+    func renameOriginalFile(assetID: UUID, toTitle: String) async throws -> AssetRecord
     func beginPlaybackLease(for assetID: UUID) async -> UUID
     func endPlaybackLease(_ token: UUID) async
     func cacheStats() async -> CacheStats
@@ -226,6 +229,10 @@ public protocol CharkleEngineProtocol: Sendable {
 }
 
 public extension CharkleEngineProtocol {
+    func renameOriginalFile(assetID: UUID, toTitle: String) async throws -> AssetRecord {
+        throw CocoaError(.featureUnsupported)
+    }
+
     func beginPlaybackLease(for assetID: UUID) async -> UUID { UUID() }
     func endPlaybackLease(_ token: UUID) async {}
 
@@ -432,6 +439,8 @@ public extension CharkleEngineProtocol {
         throw LibraryDatabaseError("当前存储模式不支持下载并原位绑定视频。")
     }
 
+    func migrateOriginalsToReadableLayoutIfNeeded() async -> Int { 0 }
+    func refreshOriginalAfterExternalEdit(assetID: UUID) async throws -> AssetRecord? { nil }
     func upgradeLegacyXiaohongshuCoversIfNeeded() async -> [UUID] { [] }
     func upgradeLegacyOfficeDocumentThumbnailsIfNeeded() async -> [UUID] { [] }
 

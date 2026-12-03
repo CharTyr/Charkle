@@ -436,7 +436,7 @@ extension LibraryDatabase {
             }
             try tombstone("asset", id: id, stamp: stamp)
             try removeAsset(id)
-            try setState("media.cleanup." + id.uuidString, true)
+            try setState("media.cleanup." + id.uuidString, existingAsset.map { JSONValue.string($0.fileName) } ?? .bool(true))
             try setState("deferred.vector." + id.uuidString, Optional<[SyncOperation]>.none)
             try markProjection("thumbnails", id: id)
             try markProjection("embeddings", id: id)
@@ -571,7 +571,7 @@ extension LibraryDatabase {
             try markProjection("boards", id: board.id)
         }
         try removeAsset(asset.id)
-        try setState("media.cleanup." + asset.id.uuidString, true)
+        try setState("media.cleanup." + asset.id.uuidString, asset.fileName)
     }
 
     private func resolvingAssetAliases(in document: MoodboardDocument) throws -> MoodboardDocument {
@@ -589,10 +589,16 @@ extension LibraryDatabase {
     }
 
     func removeDeletedMedia(using media: MediaPipeline) throws {
-        let removals = try states(withPrefix: "media.cleanup.", as: Bool.self)
+        let removals = try states(withPrefix: "media.cleanup.", as: JSONValue.self)
         guard !removals.isEmpty else { return }
-        let ids = Set(removals.compactMap { key, _ in UUID(uuidString: String(key.dropFirst("media.cleanup.".count))) })
-        try media.removeFiles(forIDs: ids)
-        for (key, _) in removals { try setState(key, Optional<Bool>.none) }
+        var ids = Set<UUID>()
+        var fileNames: [UUID: String] = [:]
+        for (key, value) in removals {
+            guard let id = UUID(uuidString: String(key.dropFirst("media.cleanup.".count))) else { continue }
+            ids.insert(id)
+            if case .string(let fileName) = value { fileNames[id] = fileName }
+        }
+        try media.removeFiles(forIDs: ids, fileNames: fileNames)
+        for (key, _) in removals { try setState(key, Optional<JSONValue>.none) }
     }
 }

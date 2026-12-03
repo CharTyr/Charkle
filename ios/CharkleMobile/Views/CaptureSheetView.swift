@@ -18,6 +18,7 @@ struct CaptureSheetView: View {
     @State private var stagedTags: [String] = []
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var isFileImporterPresented = false
+    @State private var pendingFileImport: MobileLocalImportRequest?
     @State private var isCameraPresented = false
     @State private var autoExtractSocialMedia = false
     @State private var isFolderPickerPresented = false
@@ -293,11 +294,12 @@ struct CaptureSheetView: View {
             ) { result in
                 switch result {
                 case .success(let urls):
-                    Task { await importFiles(urls) }
+                    importFiles(urls)
                 case .failure(let error):
                     store.showToast("选择文件失败：\(error.localizedDescription)", tone: .error)
                 }
             }
+            .mobileLocalImportConfirmation($pendingFileImport)
             .fullScreenCover(isPresented: $isCameraPresented) {
                 CameraCaptureView { image in
                     isCameraPresented = false
@@ -402,33 +404,57 @@ struct CaptureSheetView: View {
         dismiss()
     }
 
-    private func importFiles(_ urls: [URL]) async {
-        var scopedURLs: [URL] = []
-        for url in urls {
-            if url.startAccessingSecurityScopedResource() {
-                scopedURLs.append(url)
+    private func importFiles(_ urls: [URL]) {
+        let folderID = selectedFolderID
+        let tags = parsedTags
+        store.requestLocalImport(urls) { request in
+            pendingFileImport = request
+        } importFiles: { [store, dismiss] urls, mode in
+            if await Self.ingestFiles(urls, mode: mode, folderID: folderID, tags: tags, store: store) {
+                dismiss()
             }
         }
-        defer {
-            for url in scopedURLs {
-                url.stopAccessingSecurityScopedResource()
-            }
-        }
+    }
+
+    private static func ingestFiles(
+        _ urls: [URL], mode: LocalImportMode, folderID: UUID?, tags: [String], store: MobileAppStore
+    ) async -> Bool {
         let pureRefURLs = urls.filter { PureRefCodec.isPureRefFileURL($0) }
         let regularURLs = urls.filter { !PureRefCodec.isPureRefFileURL($0) }
         var didImportAny = false
 
         if !pureRefURLs.isEmpty {
-            let results = await store.importPureRefScenes(urls: pureRefURLs, targetFolderID: selectedFolderID)
+            let results = await store.importPureRefScenes(urls: pureRefURLs, targetFolderID: folderID)
             didImportAny = didImportAny || !results.isEmpty
         }
         if !regularURLs.isEmpty {
             let inputs = regularURLs.map { CaptureInput.fileURL($0) }
-            let imported = await store.ingestInputs(inputs, targetFolderID: selectedFolderID, tags: parsedTags)
+            let imported = await store.ingestInputs(inputs, targetFolderID: folderID, tags: tags)
+            if let move = await store.moveImportedFiles(regularURLs, mode: mode, created: imported) {
+                store.showToast(move.message, tone: move.tone, lineLimit: nil)
+            }
             didImportAny = didImportAny || !imported.isEmpty
         }
-        if didImportAny {
-            dismiss()
+        return didImportAny
+    }
+}
+
+extension View {
+    func mobileLocalImportConfirmation(_ pending: Binding<MobileLocalImportRequest?>) -> some View {
+        confirmationDialog(
+            "要复制还是移动这 \(pending.wrappedValue?.fileCount ?? 0) 项？",
+            isPresented: Binding(
+                get: { pending.wrappedValue != nil },
+                set: { if !$0 { pending.wrappedValue = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pending.wrappedValue
+        ) { request in
+            Button("复制") { Task { await request.run(.copy) } }
+            Button("移动") { Task { await request.run(.move) } }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("移动会在导入成功并核对一致后，把原文件移到「最近删除」。")
         }
     }
 }

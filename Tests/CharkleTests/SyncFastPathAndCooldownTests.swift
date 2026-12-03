@@ -158,6 +158,57 @@ struct SyncFastPathAndCooldownTests {
         #expect(try await drive.listFiles(inFolderID: folder.id).contains { $0.name == "concurrent" })
     }
 
+    @Test("A failed conflict download blocks replacement until the remote bytes are recovered")
+    func conflictDownloadRetry() async throws {
+        let root = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let drive = InMemoryDriveTransport()
+        let transport = CountingFastPathTransport(inner: drive)
+        let engine = try BackendFixture.makeEngine(root, transport: transport)
+        let config = BackendFixture.syncConfig()
+        try await engine.saveSyncConfig(config)
+        let asset = try #require(try await engine.ingest(
+            [.textSnippet(title: "Draft", text: "Original text", sourceURL: nil)], targetFolderID: nil, targetBoardID: nil
+        ).first)
+        _ = try await engine.syncNow()
+        let binding = try #require(try await engine.database.asset(id: asset.id)?.driveFileID)
+        let folder = try await drive.findOrCreateFolder(named: "Charkle", parentID: DriveFiles.rootID)
+        let inbox = try await drive.findOrCreateFolder(named: "Inbox", parentID: folder.id)
+        let original = try await engine.originalURL(for: asset.id)
+        let localBytes = Data("Local copy".utf8)
+        try localBytes.write(to: original)
+        let digest = try MediaPipeline.digests(original)
+        try await engine.database.transaction { store in
+            var edited = try #require(try store.asset(id: asset.id))
+            edited.contentHash = digest.sha256
+            edited.fileSizeBytes = digest.bytes
+            _ = try store.saveAssetLocally(edited)
+        }
+        let remoteBytes = Data("Remote copy".utf8)
+        _ = try await drive.uploadData(
+            remoteBytes, name: asset.fileName, mimeType: asset.mimeType, parentID: inbox.id, existingFileID: binding
+        )
+        transport.beforeDownload.withLock {
+            $0 = { id in
+                if id == binding { throw DriveTransportError.httpError(statusCode: 503, message: "temporary") }
+            }
+        }
+
+        await #expect(throws: LibraryDatabaseError.self) { try await engine.syncNow() }
+        #expect(try await drive.downloadData(fileID: binding) == remoteBytes)
+        #expect(try Data(contentsOf: original) == localBytes)
+        #expect(try await engine.database.pendingContentAssetIDs() == [asset.id])
+
+        transport.beforeDownload.withLock { $0 = nil }
+        let retry = try await engine.syncNow()
+        let conflict = try #require(retry.contentConflicts.first)
+        let copy = try #require(try await engine.database.asset(id: conflict.conflictID))
+        let copyDriveID = try #require(copy.driveFileID)
+        #expect(try await drive.downloadData(fileID: copyDriveID) == remoteBytes)
+        #expect(try await drive.downloadData(fileID: binding) == localBytes)
+        #expect(try await drive.listFiles(inFolderID: inbox.id).count == 2)
+    }
+
     @Test("A manual sync waits for a background probe, then reconciles edits added during that probe")
     func manualSyncAfterBackgroundProbe() async throws {
         let root = try BackendFixture.directory()

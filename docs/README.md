@@ -10,7 +10,7 @@
 | :--- | :--- |
 | **所有新加入成员（必读）** | 1. [产品概览](../README.md) → 2. [多人协作指南](../CONTRIBUTING.md) → 3. [系统架构全景](ARCHITECTURE.md) → 4. [跨端功能与版本矩阵](PLATFORM_MATRIX.md) |
 | **macOS 开发者（SwiftUI / AppKit / Metal）** | 1. [本地开发指南 §macOS](DEVELOPMENT.md#1-macos-原生端) → 2. [根工程护栏 `AGENTS.md`](../AGENTS.md) → 3. [macOS 设计规范](../.trellis/spec/macos/native-design-system.md) → 4. [核心层规范](../.trellis/spec/backend/index.md) & [UI/Canvas 规范](../.trellis/spec/frontend/index.md) |
-| **iOS / iPadOS 开发者（SwiftUI / UIKit）** | 1. [`ios/README.md`](../ios/README.md) → 2. [本地开发指南 §iOS](DEVELOPMENT.md#2-ios--ipados-原生端) → 3. [核心层规范](../.trellis/spec/backend/index.md) → 4. [跨端协议](../.trellis/spec/cross-platform/index.md) |
+| **iOS / iPadOS 开发者（SwiftUI / UIKit）** | 1. [`ios/README.md`](../ios/README.md) → 2. [本地开发指南 §iOS](DEVELOPMENT.md#2-ios--ipados-原生端) → 3. [iOS 工程契约](../.trellis/spec/ios/index.md) → 4. [核心层规范](../.trellis/spec/backend/index.md) → 5. [跨端协议](../.trellis/spec/cross-platform/index.md) |
 | **Windows 开发者（Tauri v2 / Rust / React）** | 1. [`windows/README.md`](../windows/README.md) → 2. [本地开发指南 §Windows](DEVELOPMENT.md#3-windows-原生端) → 3. [`windows/AGENTS.md`](../windows/AGENTS.md) → 4. [Windows 架构规范](../.trellis/spec/windows/index.md) & [Fluent 2 设计规范](../.trellis/spec/windows/fluent2-design-system.md) |
 | **Android 开发者（Kotlin / Compose / UniFFI）** | 1. [`android/README.md`](../android/README.md) → 2. [本地开发指南 §Android](DEVELOPMENT.md#4-android-原生端) → 3. [Android 架构契约](../.trellis/spec/android/index.md) & [M3 Expressive 设计规范](../.trellis/spec/android/m3-expressive-design-system.md) |
 | **Web / Cloudflare 开发者（TypeScript / Node / Workers）** | 1. [`web/README.md`](../web/README.md) → 2. [本地开发指南 §Web](DEVELOPMENT.md#5-web-与-cloudflare-workers) → 3. [Web 开发规范](../.trellis/spec/web/index.md) & [双运行时指南](../.trellis/spec/web/dual-runtime-guidelines.md) |
@@ -27,6 +27,7 @@
 2. **全平台视觉与交互宪章**：[`DESIGN.md`](../DESIGN.md)（中性画布、色彩 Token、动效原则、同魂不同壳）
 3. **平台专属工程护栏与设计系统**：
    - macOS：[`AGENTS.md`](../AGENTS.md) + [`.trellis/spec/macos/native-design-system.md`](../.trellis/spec/macos/native-design-system.md)
+   - iOS / iPadOS：[`ios/README.md`](../ios/README.md) + [`.trellis/spec/ios/index.md`](../.trellis/spec/ios/index.md)
    - Windows：[`windows/AGENTS.md`](../windows/AGENTS.md) + [`.trellis/spec/windows/fluent2-design-system.md`](../.trellis/spec/windows/fluent2-design-system.md)
    - Android：[`.trellis/spec/android/index.md`](../.trellis/spec/android/index.md) + [`.trellis/spec/android/m3-expressive-design-system.md`](../.trellis/spec/android/m3-expressive-design-system.md)
    - Web：[`.trellis/spec/web/index.md`](../.trellis/spec/web/index.md) + [`.trellis/spec/web/dual-runtime-guidelines.md`](../.trellis/spec/web/dual-runtime-guidelines.md)
@@ -64,7 +65,7 @@
 
 ### `.trellis/` 规范、任务与发版技能
 - [`.trellis/workflow.md`](../.trellis/workflow.md) — Trellis 任务生命周期与工作流状态机
-- [`.trellis/spec/`](../.trellis/spec/cross-platform/index.md) — 分层可执行编码规范（`cross-platform/`、`backend/`、`frontend/`、`macos/`、`windows/`、`android/`、`web/`、`guides/`）
+- [`.trellis/spec/`](../.trellis/spec/cross-platform/index.md) — 分层可执行编码规范（`cross-platform/`、`backend/`、`frontend/`、`macos/`、`ios/`、`windows/`、`android/`、`web/`、`guides/`）
 - `.trellis/tasks/` — 进行中的跨端对齐任务单与架构 PRD
 - [`.agents/skills/charkle-macos-ship/SKILL.md`](../.agents/skills/charkle-macos-ship/SKILL.md) — macOS 预检、签名打包与发版流水线
 - [`.agents/skills/charkle-windows-ship/SKILL.md`](../.agents/skills/charkle-windows-ship/SKILL.md) — Windows 预检、NSIS 打包与协同发版流水线

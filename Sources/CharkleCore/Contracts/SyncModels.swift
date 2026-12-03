@@ -685,6 +685,15 @@ public struct SyncStatus: Codable, Hashable, Sendable {
     }
 }
 
+public struct SyncContentConflict: Codable, Hashable, Sendable {
+    static let pendingStateKey = "sync.pendingConflictStacks"
+
+    public let existingID: UUID
+    public let conflictID: UUID
+    public let localModifiedAt: Date
+    public let remoteModifiedAt: Date?
+}
+
 public struct SyncReport: Codable, Hashable, Sendable {
     public var uploadedOps: Int
     public var downloadedOps: Int
@@ -695,9 +704,10 @@ public struct SyncReport: Codable, Hashable, Sendable {
     public var durationSeconds: Double
     public var backendStatuses: [SyncBackendStatus]
     public var failedBackendNames: [String]
+    public var contentConflicts: [SyncContentConflict]
 
     public var hasVisibleLibraryChanges: Bool {
-        discoveredRemoteAssets > 0 || downloadedOps > 0 || reconciledRenames > 0 || updatedBoards > 0
+        discoveredRemoteAssets > 0 || downloadedOps > 0 || reconciledRenames > 0 || updatedBoards > 0 || !contentConflicts.isEmpty
     }
 
     public var isPartialSuccess: Bool {
@@ -713,7 +723,8 @@ public struct SyncReport: Codable, Hashable, Sendable {
         reconciledRenames: Int = 0,
         durationSeconds: Double = 0,
         backendStatuses: [SyncBackendStatus] = [],
-        failedBackendNames: [String] = []
+        failedBackendNames: [String] = [],
+        contentConflicts: [SyncContentConflict] = []
     ) {
         self.uploadedOps = uploadedOps
         self.downloadedOps = downloadedOps
@@ -724,12 +735,13 @@ public struct SyncReport: Codable, Hashable, Sendable {
         self.durationSeconds = durationSeconds
         self.backendStatuses = backendStatuses
         self.failedBackendNames = failedBackendNames
+        self.contentConflicts = contentConflicts
     }
 
     private enum CodingKeys: String, CodingKey {
         case uploadedOps, downloadedOps, discoveredRemoteAssets, discoveredAssetIDs
         case updatedBoards, reconciledRenames, durationSeconds
-        case backendStatuses, failedBackendNames
+        case backendStatuses, failedBackendNames, contentConflicts
     }
 
     public init(from decoder: any Decoder) throws {
@@ -743,10 +755,13 @@ public struct SyncReport: Codable, Hashable, Sendable {
         durationSeconds = try c.decodeIfPresent(Double.self, forKey: .durationSeconds) ?? 0
         backendStatuses = try c.decodeIfPresent([SyncBackendStatus].self, forKey: .backendStatuses) ?? []
         failedBackendNames = try c.decodeIfPresent([String].self, forKey: .failedBackendNames) ?? []
+        contentConflicts = try c.decodeIfPresent([SyncContentConflict].self, forKey: .contentConflicts) ?? []
     }
 }
 
 public nonisolated enum CharkleSyncNotifications {
+    public static let didResolveContentConflicts = Notification.Name("com.charkle.sync.didResolveContentConflicts")
+    public static let resolvedContentConflictCountKey = "resolvedContentConflictCount"
     public static let didCompleteSync = Notification.Name("com.charkle.sync.didCompleteSync")
     public static let didUpdateSyncStatus = Notification.Name("com.charkle.sync.didUpdateSyncStatus")
     /// Posted during long syncs (especially fresh installs) as soon as metadata/folders/boards
