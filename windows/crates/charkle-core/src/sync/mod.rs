@@ -7,8 +7,15 @@ pub mod google_oauth;
 pub mod icloud_drive;
 pub mod in_memory;
 pub mod local_folder;
+pub mod original_progress;
 pub mod transport;
 pub mod webdav;
+
+pub use original_progress::{
+    current_original_download_reporter, report_original_download_progress,
+    with_original_download_progress, ByteRange, MonotonicThrottledProgress,
+    OriginalProgressReporter, TransferProgressHub, PROGRESS_THROTTLE_INTERVAL,
+};
 
 pub use direct_api::DirectAPITransport;
 pub use engine::{

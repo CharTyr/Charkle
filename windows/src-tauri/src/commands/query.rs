@@ -31,8 +31,13 @@ pub fn fetch_board(state: State<'_, AppState>, id: String) -> IpcResult<Option<M
 pub fn save_board(
     state: State<'_, AppState>,
     document: MoodboardDocument,
+    base: Option<MoodboardDocument>,
 ) -> IpcResult<MoodboardDocument> {
-    state.engine.save_board(&document).map_err(Into::into)
+    match base {
+        Some(base) => state.engine.save_board_edit(&document, &base),
+        None => state.engine.save_board(&document),
+    }
+    .map_err(Into::into)
 }
 
 #[tauri::command]

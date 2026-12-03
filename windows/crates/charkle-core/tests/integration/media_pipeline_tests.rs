@@ -690,6 +690,13 @@ async fn lru_cache_eviction_protects_pinned_assets_pinned_boards_and_local_only_
     let db = LibraryDatabase::open_in_memory().unwrap();
     let pipeline = MediaPipeline::new(tmp.path().join("media")).unwrap();
 
+    // Spec §2.3: LRU eviction only reclaims cloud-backed originals when an enabled cloud backend exists.
+    let drive_cfg = charkle_core::models::sync::DriveSyncConfig {
+        mode: charkle_core::models::sync::DriveTransportMode::DirectApiWithGDirect,
+        ..Default::default()
+    };
+    db.set_state("driveConfig", Some(&drive_cfg)).unwrap();
+
     // Helper creating an asset with a 4 KB original file
     let payload = vec![0xABu8; 4096];
     let make_asset = |name: &str, drive_id: Option<&str>, pinned: bool| -> AssetRecord {
@@ -697,6 +704,7 @@ async fn lru_cache_eviction_protects_pinned_assets_pinned_boards_and_local_only_
         a.drive_file_id = drive_id.map(String::from);
         a.pinned_offline = pinned;
         a.is_local_original_cached = true;
+        a.file_size_bytes = payload.len() as i64;
         let src = tmp.path().join(format!("{}-{name}", a.id));
         fs::write(&src, &payload).unwrap();
         pipeline.install_original(&src, &a, true).unwrap();
@@ -711,15 +719,16 @@ async fn lru_cache_eviction_protects_pinned_assets_pinned_boards_and_local_only_
     let board_protected = make_asset("board-ref.bin", Some("drv-4"), false);
     let local_unbacked = make_asset("local-only.bin", None, false);
 
-    db.touch_original(old_evictable.id, now - Duration::hours(10))
+    // Touch timestamps >= file mtime (so Spec §2.3 unrefreshed-edit guard does not treat freshly installed files as externally edited)
+    db.touch_original(old_evictable.id, now + Duration::seconds(10))
         .unwrap();
-    db.touch_original(newer_evictable.id, now - Duration::hours(1))
+    db.touch_original(newer_evictable.id, now + Duration::seconds(60))
         .unwrap();
-    db.touch_original(pinned_asset.id, now - Duration::hours(20))
+    db.touch_original(pinned_asset.id, now + Duration::seconds(5))
         .unwrap();
-    db.touch_original(board_protected.id, now - Duration::hours(20))
+    db.touch_original(board_protected.id, now + Duration::seconds(5))
         .unwrap();
-    db.touch_original(local_unbacked.id, now - Duration::hours(20))
+    db.touch_original(local_unbacked.id, now + Duration::seconds(5))
         .unwrap();
 
     // Pin a Moodboard referencing `board_protected`

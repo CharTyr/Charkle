@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use chrono::Utc;
+use crate::sync::transport::LocalFolderTransportFactory;
+use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use url::Url;
 use uuid::Uuid;
 
@@ -47,6 +48,7 @@ use crate::models::core::{
     MediaKind, QuickJumpMatch, ScoredAsset, SmartFolderRecord, SocialMediaAttachmentKind,
     SocialPlatform, TagCount, VideoClipAnnotation, VideoClipAnnotationInput, WebPageRichMetadata,
 };
+use crate::models::document::{VersionStackAction, VersionStackMutation};
 use crate::models::media::{
     cosine_similarity, AIProviderConfig, AssetVector, CacheStats, CaptureInput, ClosedSetTagOption,
     ClosedSetTaggingResult, CloudAIProviderKind, CloudEnrichmentResult, DownloadedVideoCacheItem,
@@ -58,8 +60,8 @@ use crate::models::moodboard::{
 };
 use crate::models::sync::{
     DriveAccountInfo, DriveSyncConfig, DriveTransportMode, ICloudDriveAvailability,
-    StorageMigrationReport, SyncBackendProfile, SyncBackendStatus, SyncOperationChange, SyncPhase,
-    SyncReport, SyncStatus,
+    StorageMigrationReport, SyncBackendProfile, SyncBackendStatus, SyncContentConflict,
+    SyncOperationChange, SyncPhase, SyncReport, SyncStatus,
 };
 use crate::sync::{
     probe_icloud_drive_availability, validate_drive_name, validate_path_segments,
@@ -129,6 +131,116 @@ pub enum EngineEvent {
     LibraryChanged,
     AssetEnriched(#[serde(with = "upper_uuid")] Uuid),
     BoardUpdated(#[serde(with = "upper_uuid")] Uuid),
+    ContentConflictsResolved { count: usize },
+}
+
+/// Direct filesystem stat snapshot used to detect external saves and prevent TOCTOU races.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginalFileState {
+    pub size: u64,
+    pub modified: std::time::SystemTime,
+}
+
+impl OriginalFileState {
+    pub fn read(path: &Path) -> CoreResult<Self> {
+        let meta = std::fs::metadata(path)?;
+        let modified = meta.modified()?;
+        Ok(Self {
+            size: meta.len(),
+            modified,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifiedOriginal {
+    path: PathBuf,
+    file_state: OriginalFileState,
+    content_hash: String,
+}
+
+#[derive(Debug, Clone)]
+enum TransferErrorSnapshot {
+    NotFound(String),
+    InvalidPayload(String),
+    NotConfigured(String),
+    AuthenticationRequired(String),
+    MountPathUnavailable(String),
+    Http { status_code: u16, message: String },
+    InvalidOperation(String),
+    Media(String),
+    Database(String),
+    Other(String),
+}
+
+impl TransferErrorSnapshot {
+    fn from_core_error(err: &CoreError) -> Self {
+        match err {
+            CoreError::NotFound(s) => Self::NotFound(s.clone()),
+            CoreError::InvalidPayload(s) => Self::InvalidPayload(s.clone()),
+            CoreError::NotConfigured(s) => Self::NotConfigured(s.clone()),
+            CoreError::AuthenticationRequired(s) => Self::AuthenticationRequired(s.clone()),
+            CoreError::MountPathUnavailable(s) => Self::MountPathUnavailable(s.clone()),
+            CoreError::Http {
+                status_code,
+                message,
+            } => Self::Http {
+                status_code: *status_code,
+                message: message.clone(),
+            },
+            CoreError::InvalidOperation(s) => Self::InvalidOperation(s.clone()),
+            CoreError::Media(s) => Self::Media(s.clone()),
+            CoreError::Database(s) => Self::Database(s.clone()),
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    fn into_core_error(self) -> CoreError {
+        match self {
+            Self::NotFound(s) => CoreError::NotFound(s),
+            Self::InvalidPayload(s) => CoreError::InvalidPayload(s),
+            Self::NotConfigured(s) => CoreError::NotConfigured(s),
+            Self::AuthenticationRequired(s) => CoreError::AuthenticationRequired(s),
+            Self::MountPathUnavailable(s) => CoreError::MountPathUnavailable(s),
+            Self::Http {
+                status_code,
+                message,
+            } => CoreError::Http {
+                status_code,
+                message,
+            },
+            Self::InvalidOperation(s) => CoreError::InvalidOperation(s),
+            Self::Media(s) => CoreError::Media(s),
+            Self::Database(s) => CoreError::Database(s),
+            Self::Other(s) => CoreError::Io(std::io::Error::other(s)),
+        }
+    }
+}
+
+struct InFlightOriginalTransfer {
+    id: Uuid,
+    progress: Arc<crate::sync::TransferProgressHub>,
+    consumers: std::sync::Mutex<HashSet<Uuid>>,
+    cancelled_underlying: AtomicBool,
+    finished: AtomicBool,
+    done_notify: Arc<tokio::sync::Notify>,
+    result: std::sync::Mutex<Option<Result<PathBuf, TransferErrorSnapshot>>>,
+    abort_handle: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl InFlightOriginalTransfer {
+    fn new() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            progress: Arc::new(crate::sync::TransferProgressHub::new()),
+            consumers: std::sync::Mutex::new(HashSet::new()),
+            cancelled_underlying: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            done_notify: Arc::new(tokio::sync::Notify::new()),
+            result: std::sync::Mutex::new(None),
+            abort_handle: std::sync::Mutex::new(None),
+        }
+    }
 }
 
 /// Primary engine facade owning database, media storage, sync engine, and platform trait hooks.
@@ -141,16 +253,22 @@ pub struct LiveCharkleEngine {
     ocr: Arc<dyn NativeOcrProvider>,
     mount_inspector: Arc<dyn VolumeMountInspector>,
     injected_transport: Option<Arc<dyn DriveTransport>>,
+    local_folder_transport_factory: Option<Arc<dyn LocalFolderTransportFactory>>,
     events: broadcast::Sender<EngineEvent>,
+    conflict_events: broadcast::Sender<usize>,
     dedup_cache: std::sync::Mutex<Option<HashMap<Uuid, CachedDedupFingerprintEntry>>>,
     closed_set_funnel_cache:
         std::sync::Mutex<Option<(Arc<ClosedSetTagFunnel>, std::time::Instant)>>,
     alpha_thumb_checked: std::sync::Mutex<HashSet<Uuid>>,
+    verified_originals: std::sync::Mutex<HashMap<Uuid, VerifiedOriginal>>,
     pub(crate) version_stacks_healed: AtomicBool,
     sync_run_lock: Arc<tokio::sync::Mutex<()>>,
-    original_download_locks: std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
-    active_original_leases: std::sync::Mutex<HashMap<Uuid, std::time::Instant>>,
-    last_db_original_touch: std::sync::Mutex<HashMap<Uuid, std::time::Instant>>,
+    conflict_resolution_lock: Arc<tokio::sync::Mutex<()>>,
+    is_migrating_readable_originals: Arc<AtomicBool>,
+    original_transfers: Arc<std::sync::Mutex<HashMap<Uuid, Arc<InFlightOriginalTransfer>>>>,
+    active_original_leases: Arc<std::sync::Mutex<HashMap<Uuid, std::time::Instant>>>,
+    explicit_playback_leases: Arc<std::sync::Mutex<HashMap<Uuid, Uuid>>>,
+    last_db_original_touch: Arc<std::sync::Mutex<HashMap<Uuid, std::time::Instant>>>,
     is_migrating: Arc<AtomicBool>,
     last_sync_completed_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     auto_sync_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -190,6 +308,7 @@ impl LiveCharkleEngine {
         injected_transport: Option<Arc<dyn DriveTransport>>,
     ) -> Self {
         let (events, _) = broadcast::channel(256);
+        let (conflict_events, _) = broadcast::channel(32);
         let events_for_sync = events.clone();
         let events_for_progressive = events.clone();
         let sync = Arc::new(DriveSyncEngine::with_callbacks(
@@ -220,15 +339,21 @@ impl LiveCharkleEngine {
             ocr,
             mount_inspector,
             injected_transport,
+            local_folder_transport_factory: None,
             events,
+            conflict_events,
             dedup_cache: std::sync::Mutex::new(None),
             closed_set_funnel_cache: std::sync::Mutex::new(None),
             alpha_thumb_checked: std::sync::Mutex::new(HashSet::new()),
+            verified_originals: std::sync::Mutex::new(HashMap::new()),
             version_stacks_healed: AtomicBool::new(false),
             sync_run_lock: Arc::new(tokio::sync::Mutex::new(())),
-            original_download_locks: std::sync::Mutex::new(HashMap::new()),
-            active_original_leases: std::sync::Mutex::new(HashMap::new()),
-            last_db_original_touch: std::sync::Mutex::new(HashMap::new()),
+            conflict_resolution_lock: Arc::new(tokio::sync::Mutex::new(())),
+            is_migrating_readable_originals: Arc::new(AtomicBool::new(false)),
+            original_transfers: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            active_original_leases: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            explicit_playback_leases: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            last_db_original_touch: Arc::new(std::sync::Mutex::new(HashMap::new())),
             is_migrating: Arc::new(AtomicBool::new(false)),
             last_sync_completed_at: Arc::new(std::sync::Mutex::new(None)),
             auto_sync_handle: std::sync::Mutex::new(None),
@@ -236,8 +361,496 @@ impl LiveCharkleEngine {
         }
     }
 
+    pub fn subscribe_conflict_resolutions(&self) -> broadcast::Receiver<usize> {
+        self.conflict_events.subscribe()
+    }
+
+    /// Runs startup repair in canonical order: version-stack healing -> pending conflict drain
+    /// -> background readable-originals migration (returning `(migrated_count, drained_conflicts)`).
+    pub async fn initialize_readable_originals_and_conflicts(
+        &self,
+    ) -> (usize, Vec<SyncContentConflict>) {
+        self.heal_split_version_stacks_if_needed();
+        let conflicts = self.resolve_pending_content_conflicts().await;
+        let migrated = self.migrate_originals_to_readable_layout_if_needed().await;
+        (migrated, conflicts)
+    }
+
+    /// Serialized per-library drain of `sync.pendingConflictStacks`, joining divergent remote
+    /// copies into `richMetadata.versionStack`, pinning the strictly newer remote copy (or
+    /// existing local asset on ties / unknown remote time), and writing the exact non-primary note.
+    pub async fn resolve_pending_content_conflicts(&self) -> Vec<SyncContentConflict> {
+        let _guard = self.conflict_resolution_lock.lock().await;
+        let pending: Vec<SyncContentConflict> =
+            match self.db.state(SyncContentConflict::PENDING_STATE_KEY) {
+                Ok(Some(items)) => items,
+                Ok(None) => return Vec::new(),
+                Err(err) => {
+                    tracing::warn!(%err, "Unable to read pending sync content conflicts");
+                    return Vec::new();
+                }
+            };
+        if pending.is_empty() {
+            return Vec::new();
+        }
+
+        let mut resolved = Vec::new();
+        for conflict in pending {
+            let existing = match self.db.asset(conflict.existing_id) {
+                Ok(val) => val,
+                Err(err) => {
+                    tracing::warn!(%err, "Failed to read existing asset for sync conflict");
+                    continue;
+                }
+            };
+            let copy = match self.db.asset(conflict.conflict_id) {
+                Ok(val) => val,
+                Err(err) => {
+                    tracing::warn!(%err, "Failed to read conflict copy asset");
+                    continue;
+                }
+            };
+            if let (Some(existing_asset), Some(copy_asset)) = (existing.as_ref(), copy.as_ref()) {
+                if existing_asset.version_group_id().is_none()
+                    || existing_asset.version_group_id() != copy_asset.version_group_id()
+                {
+                    let target = existing_asset
+                        .version_group_id()
+                        .unwrap_or(existing_asset.id);
+                    let joined = match self
+                        .manage_version_stack(VersionStackMutation::join(
+                            copy_asset.id,
+                            target,
+                            None,
+                            None,
+                            None,
+                            false,
+                            false,
+                        ))
+                        .await
+                    {
+                        Ok(list) => list,
+                        Err(err) => {
+                            tracing::warn!(%err, "Failed to join conflict copy into version stack");
+                            continue;
+                        }
+                    };
+                    if !joined.iter().any(|a| a.id == copy_asset.id)
+                        || !joined.iter().any(|a| a.id == existing_asset.id)
+                    {
+                        continue;
+                    }
+                }
+
+                let remote_is_newer = conflict
+                    .remote_modified_at
+                    .is_some_and(|remote_at| remote_at > conflict.local_modified_at);
+                let (primary_id, other_id) = if remote_is_newer {
+                    (copy_asset.id, existing_asset.id)
+                } else {
+                    (existing_asset.id, copy_asset.id)
+                };
+
+                let set_primary_ok = match self
+                    .manage_version_stack(VersionStackMutation {
+                        action: VersionStackAction::SetPrimary,
+                        asset_ids: vec![primary_id],
+                        target_asset_or_group_id: None,
+                        primary_asset_id: Some(primary_id),
+                        editor_name: None,
+                        change_note: None,
+                        version_label: None,
+                        pin_as_primary: true,
+                        adopt_target_folder: false,
+                    })
+                    .await
+                {
+                    Ok(stack) => stack.iter().any(|a| a.id == other_id),
+                    Err(err) => {
+                        tracing::warn!(%err, "Failed to set primary version for sync conflict");
+                        false
+                    }
+                };
+                if !set_primary_ok {
+                    continue;
+                }
+
+                let note = if remote_is_newer {
+                    let formatted = conflict
+                        .local_modified_at
+                        .with_timezone(&Local)
+                        .format("%Y-%m-%d %H:%M");
+                    format!("同步冲突 · 本机于 {formatted} 保存")
+                } else if let Some(remote_at) = conflict.remote_modified_at {
+                    let formatted = remote_at.with_timezone(&Local).format("%Y-%m-%d %H:%M");
+                    format!("同步冲突 · 另一台设备于 {formatted} 保存")
+                } else {
+                    "同步冲突 · 另一台设备保存（时间未知）".to_string()
+                };
+
+                let update_meta_ok = match self
+                    .manage_version_stack(VersionStackMutation {
+                        action: VersionStackAction::UpdateMeta,
+                        asset_ids: vec![other_id],
+                        target_asset_or_group_id: None,
+                        primary_asset_id: None,
+                        editor_name: None,
+                        change_note: Some(note),
+                        version_label: None,
+                        pin_as_primary: false,
+                        adopt_target_folder: false,
+                    })
+                    .await
+                {
+                    Ok(updated) => updated.iter().any(|a| a.id == other_id),
+                    Err(err) => {
+                        tracing::warn!(%err, "Failed to update conflict version changeNote");
+                        false
+                    }
+                };
+                if !update_meta_ok {
+                    continue;
+                }
+            }
+
+            if let Err(err) = self
+                .db
+                .remove_pending_content_conflict_tx(conflict.conflict_id)
+            {
+                tracing::warn!(%err, "Failed to remove resolved pending conflict record");
+                continue;
+            }
+            if existing.is_some() && copy.is_some() {
+                resolved.push(conflict);
+            }
+        }
+
+        if !resolved.is_empty() {
+            self.emit(EngineEvent::LibraryChanged);
+            self.emit(EngineEvent::ContentConflictsResolved {
+                count: resolved.len(),
+            });
+            let _ = self.conflict_events.send(resolved.len());
+        }
+        resolved
+    }
+
+    /// Re-entrantly migrates legacy flat `Originals/<UUID>[.<ext>]` files into readable
+    /// `Originals/<UUID>/<storageFileName>` subdirectories without touching DB records or ops.
+    pub async fn migrate_originals_to_readable_layout_if_needed(&self) -> usize {
+        if self
+            .is_migrating_readable_originals
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return 0;
+        }
+        let flag = Arc::clone(&self.is_migrating_readable_originals);
+        struct FlagGuard(Arc<AtomicBool>);
+        impl Drop for FlagGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = FlagGuard(flag);
+
+        const MIGRATION_KEY: &str = "migration.readableOriginalsV1";
+        if matches!(self.db.state::<bool>(MIGRATION_KEY), Ok(Some(true))) {
+            return 0;
+        }
+        let assets = match self.db.fetch_assets(
+            &FilterCriteria {
+                include_trashed: true,
+                ..FilterCriteria::default()
+            },
+            None,
+        ) {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(%err, "Readable originals migration could not read asset records");
+                return 0;
+            }
+        };
+        let pairs: Vec<(Uuid, String)> = assets.into_iter().map(|a| (a.id, a.file_name)).collect();
+        let media = self.media.clone();
+        let (moved, failed) =
+            tokio::task::spawn_blocking(move || media.migrate_legacy_originals(&pairs))
+                .await
+                .unwrap_or((0, 1));
+
+        if failed == 0 {
+            if let Err(err) = self.db.set_state(MIGRATION_KEY, Some(&true)) {
+                tracing::warn!(%err, "Failed to persist readable originals migration completion");
+            }
+        } else {
+            tracing::warn!(
+                moved,
+                failed,
+                "Readable originals migration completed with failures; will retry next launch"
+            );
+        }
+        moved
+    }
+
+    pub fn suggested_original_file_name(current_file_name: &str, to_title: &str) -> String {
+        MediaPipeline::original_file_name_for_title(current_file_name, to_title)
+    }
+
+    /// Returns the protected filesystem roots that local-import move must never recycle or
+    /// treat as movable ancestors (library data dir, temp dirs, local/sync roots).
+    pub fn local_import_protected_roots(&self) -> Vec<PathBuf> {
+        let config = self.sync_config();
+        crate::import::LocalImportTransfer::protected_roots(&self.media.directory, &config)
+    }
+
+    /// Renames a single non-bookmark asset's `fileName` (and locally cached original, if present)
+    /// to match `to_title` while keeping its current extension case and emitting a location delta.
+    pub fn rename_original_file(&self, asset_id: Uuid, to_title: &str) -> CoreResult<AssetRecord> {
+        let before_name = self.db.asset(asset_id)?.map(|a| a.file_name);
+        let updated = self.db.rename_original_file_tx(
+            asset_id,
+            to_title,
+            MediaPipeline::original_file_name_for_title,
+            |before, after| self.media.rename_cached_original(before, after),
+        )?;
+        if before_name.as_deref() != Some(updated.file_name.as_str()) {
+            self.emit(EngineEvent::LibraryChanged);
+        }
+        Ok(updated)
+    }
+
+    /// Re-verifies and refreshes a cached original after an external app saves changes in place.
+    ///
+    /// Enforces:
+    /// - 15-second self-write suppression window (entry & commit transaction)
+    /// - Ignoring missing records, trashed assets, web bookmarks, and uncached originals
+    /// - Process-local verified `(path, size, mtime, contentHash)` memoization (never skipping first/post-restart hash)
+    /// - Pre/post-hash stability verification
+    /// - Isolated staging render rejecting half-written files when an existing grid thumbnail exists,
+    ///   while allowing previewless formats to commit stable hash & byte size
+    /// - Transactional merge preserving concurrent user fields & unknown metadata, updating
+    ///   `document_content_cache` + FTS5, and publishing/rolling back thumbnails atomically.
+    pub async fn refresh_original_after_external_edit(
+        &self,
+        asset_id: Uuid,
+    ) -> CoreResult<Option<AssetRecord>> {
+        const SELF_WRITE_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
+
+        if self
+            .media
+            .recent_internal_writes()
+            .contains(asset_id, SELF_WRITE_WINDOW)
+        {
+            return Ok(None);
+        }
+        let Some(previous) = self.db.asset(asset_id)? else {
+            return Ok(None);
+        };
+        if previous.is_trashed || previous.media_kind == MediaKind::WebBookmark {
+            return Ok(None);
+        }
+        let Some(file) = self.media.cached_original(&previous) else {
+            return Ok(None);
+        };
+        let file_state = OriginalFileState::read(&file)?;
+        let candidate_verified = VerifiedOriginal {
+            path: file.clone(),
+            file_state: file_state.clone(),
+            content_hash: previous.content_hash.clone(),
+        };
+        if let Ok(guard) = self.verified_originals.lock() {
+            if guard.get(&asset_id) == Some(&candidate_verified) {
+                return Ok(None);
+            }
+        }
+
+        let file_for_digest = file.clone();
+        let digest = tokio::task::spawn_blocking(move || MediaPipeline::digests(&file_for_digest))
+            .await
+            .map_err(|e| CoreError::Media(format!("Digest task failed: {e}")))??;
+        if digest.bytes.max(0) as u64 != file_state.size
+            || OriginalFileState::read(&file)? != file_state
+        {
+            return Ok(None);
+        }
+        if digest.sha256 == previous.content_hash {
+            if let Ok(mut guard) = self.verified_originals.lock() {
+                guard.insert(asset_id, candidate_verified);
+            }
+            return Ok(None);
+        }
+
+        let stage_dir = self.media.staging.join(format!(
+            "ext-refresh-{}",
+            format_swift_uuid(&Uuid::new_v4())
+        ));
+        struct StageCleanup(PathBuf);
+        impl Drop for StageCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _stage_cleanup = StageCleanup(stage_dir.clone());
+        let staged = self.media.make_staging_pipeline(&stage_dir)?;
+
+        let mut edited = previous.clone();
+        edited.content_hash = digest.sha256.clone();
+        edited.file_size_bytes = digest.bytes;
+
+        let (rendered, parsed_document, publishes_thumbnails) =
+            match staged.refresh_from_file_strict(edited.clone(), &file).await {
+                Ok((rendered_asset, parsed)) => (rendered_asset, parsed, true),
+                Err(render_err) => {
+                    let has_existing_grid_thumb = self
+                        .media
+                        .thumbnail_path(asset_id, ThumbnailTier::Grid520)
+                        .is_file();
+                    if has_existing_grid_thumb {
+                        return Err(render_err);
+                    }
+                    if OriginalFileState::read(&file)? != file_state {
+                        return Ok(None);
+                    }
+                    (edited, None, false)
+                }
+            };
+
+        let saved = self.persist_external_original_refresh(
+            &rendered,
+            parsed_document.as_ref(),
+            &previous,
+            &file,
+            &file_state,
+            publishes_thumbnails,
+            &staged,
+        )?;
+        if let Some(ref updated) = saved {
+            if let Ok(mut guard) = self.verified_originals.lock() {
+                guard.insert(
+                    asset_id,
+                    VerifiedOriginal {
+                        path: file,
+                        file_state,
+                        content_hash: updated.content_hash.clone(),
+                    },
+                );
+            }
+            self.invalidate_dedup_fingerprint(updated.id);
+            if publishes_thumbnails && updated.media_kind != MediaKind::Audio {
+                let _ = self.index_local_visual_descriptor(updated);
+            }
+            self.emit(EngineEvent::AssetEnriched(updated.id));
+            self.emit(EngineEvent::LibraryChanged);
+        }
+        Ok(saved)
+    }
+
+    /// Commits a pre-staged external-edit refresh inside one SQLite transaction with rollback of
+    /// published thumbnails if the transaction aborts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_external_original_refresh(
+        &self,
+        rendered: &AssetRecord,
+        parsed_document: Option<&crate::media::document_parser::ParsedDocumentBundle>,
+        previous: &AssetRecord,
+        original_file: &Path,
+        file_state: &OriginalFileState,
+        publishes_thumbnails: bool,
+        staged: &MediaPipeline,
+    ) -> CoreResult<Option<AssetRecord>> {
+        const SELF_WRITE_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
+        let sync_thumbnails = self.sync_config().sync_thumbnails;
+        let result = self.db.persist_external_original_refresh_tx(
+            rendered,
+            parsed_document,
+            &previous.content_hash,
+            publishes_thumbnails,
+            sync_thumbnails,
+            |current| {
+                if self
+                    .media
+                    .recent_internal_writes()
+                    .contains(current.id, SELF_WRITE_WINDOW)
+                {
+                    return Ok(false);
+                }
+                let Some(resolved) = self.media.cached_original(current) else {
+                    return Ok(false);
+                };
+                if resolved != original_file {
+                    return Ok(false);
+                }
+                Ok(OriginalFileState::read(&resolved).is_ok_and(|s| &s == file_state))
+            },
+            |id| self.media.publish_refreshed_thumbnails(id, staged),
+        );
+        if result.is_err() && publishes_thumbnails {
+            self.media
+                .restore_thumbnails_after_failed_refresh(rendered.id, staged);
+        }
+        result
+    }
+
+    pub fn can_evict_cloud_originals(&self) -> bool {
+        let config = self.sync_config();
+        let primary = config.primary_backend();
+        if !primary.is_enabled || primary.mode == DriveTransportMode::LocalOnly {
+            return false;
+        }
+        if self.injected_transport.is_some() {
+            return true;
+        }
+        match primary.mode {
+            DriveTransportMode::LocalOnly => false,
+            DriveTransportMode::ICloudDrive => {
+                !primary.icloud_custom_folder_path.trim().is_empty()
+                    || crate::sync::probe_icloud_drive_availability(None).has_automatic_path()
+            }
+            DriveTransportMode::WebDav => !primary.webdav_server_url.trim().is_empty(),
+            DriveTransportMode::GDirectMount => self
+                .mount_inspector
+                .is_mount_available(Path::new(&primary.mount_path)),
+            DriveTransportMode::DirectApiWithGDirect => {
+                if self
+                    .mount_inspector
+                    .is_mount_available(Path::new(&primary.mount_path))
+                {
+                    return true;
+                }
+                // Check stored OAuth token synchronously when possible (instant for in-memory/
+                // blocking vaults), falling back to persisted authenticated Google Drive status.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                        && tokio::task::block_in_place(|| {
+                            handle.block_on(self.oauth.stored_token())
+                        })
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        return true;
+                    }
+                }
+                self.db
+                    .state::<SyncStatus>("lastSyncStatus")
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.account)
+                    .is_some_and(|a| a.is_google_direct_api())
+            }
+        }
+    }
+
     pub fn database(&self) -> &Arc<LibraryDatabase> {
         &self.db
+    }
+
+    pub fn with_local_folder_transport_factory(
+        mut self,
+        factory: Arc<dyn LocalFolderTransportFactory>,
+    ) -> Self {
+        self.local_folder_transport_factory = Some(factory);
+        self
     }
 
     pub fn media(&self) -> &MediaPipeline {
@@ -275,20 +888,63 @@ impl LiveCharkleEngine {
     pub fn fetch_assets(&self, criteria: &FilterCriteria) -> CoreResult<Vec<AssetRecord>> {
         self.heal_split_version_stacks_if_needed();
         let mut primary = self.db.fetch_assets(criteria, None)?;
-        let trimmed = criteria.search_query.trim();
-        if !trimmed.is_empty() && !criteria.only_trashed {
-            // Seamlessly fuse bilingual EN<->ZH / visual-tone / synonym / vector semantic recall
-            // right behind exact literal/FTS5/OCR/Pinyin hits (single unified search bar, zero mode switch).
-            if let Ok(sem) = self.semantic_search_local(trimmed, criteria, 60, &[], &[]) {
-                let mut seen: HashSet<Uuid> = primary.iter().map(|a| a.id).collect();
-                for hit in sem.hits {
-                    if hit.score >= 0.36 && seen.insert(hit.asset.id) {
-                        primary.push(hit.asset);
-                    }
-                }
-            }
+        if !criteria.search_query.trim().is_empty() && !criteria.only_trashed {
+            let mut seen = primary.iter().map(|a| a.id).collect();
+            primary.extend(self.semantic_asset_supplements(criteria, &mut seen));
         }
         Ok(primary)
+    }
+
+    pub fn visit_asset_pages(
+        &self,
+        criteria: &FilterCriteria,
+        mut send: impl FnMut(Vec<AssetRecord>) -> CoreResult<()>,
+    ) -> CoreResult<()> {
+        const PAGE_SIZE: usize = 128;
+        self.heal_split_version_stacks_if_needed();
+        let include_semantic = !criteria.search_query.trim().is_empty() && !criteria.only_trashed;
+        let mut seen = HashSet::new();
+        let mut page = Vec::with_capacity(PAGE_SIZE);
+        let mut push = |asset| {
+            page.push(asset);
+            if page.len() == PAGE_SIZE {
+                send(std::mem::replace(&mut page, Vec::with_capacity(PAGE_SIZE)))?;
+            }
+            Ok(())
+        };
+        self.db.visit_assets(criteria, |asset| {
+            if include_semantic {
+                seen.insert(asset.id);
+            }
+            push(asset)
+        })?;
+        if include_semantic {
+            for asset in self.semantic_asset_supplements(criteria, &mut seen) {
+                push(asset)?;
+            }
+        }
+        if !page.is_empty() {
+            send(page)?;
+        }
+        Ok(())
+    }
+
+    fn semantic_asset_supplements(
+        &self,
+        criteria: &FilterCriteria,
+        seen: &mut HashSet<Uuid>,
+    ) -> Vec<AssetRecord> {
+        let trimmed = criteria.search_query.trim();
+        self.semantic_search_local(trimmed, criteria, 60, &[], &[])
+            .map(|search| {
+                search
+                    .hits
+                    .into_iter()
+                    .filter(|hit| hit.score >= 0.36 && seen.insert(hit.asset.id))
+                    .map(|hit| hit.asset)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn fetch_asset(&self, id: Uuid) -> CoreResult<Option<AssetRecord>> {
@@ -464,7 +1120,16 @@ impl LiveCharkleEngine {
             let file_norm = search_text::normalize(&asset.file_name);
             let desc_norm = search_text::normalize(asset.ai_description.as_deref().unwrap_or(""));
             let notes_norm = search_text::normalize(&asset.notes);
-            let ocr_norm = search_text::normalize(asset.ocr_text.as_deref().unwrap_or(""));
+            let effective_doc_or_ocr = if asset.media_kind == MediaKind::Document {
+                self.db
+                    .cached_document_plain_text(asset.id, &asset.content_hash)
+                    .ok()
+                    .flatten()
+                    .or_else(|| asset.ocr_text.clone())
+            } else {
+                asset.ocr_text.clone()
+            };
+            let ocr_norm = search_text::normalize(effective_doc_or_ocr.as_deref().unwrap_or(""));
             let folder_norm = search_text::normalize(folder_path);
             let tags_norm: Vec<String> = asset
                 .tags
@@ -804,9 +1469,7 @@ impl LiveCharkleEngine {
 
         let keep_ids = self
             .merge_active_original_leases(&committed.iter().map(|a| a.id).collect::<HashSet<_>>());
-        let _ = self
-            .media
-            .cache_stats_and_evict(&self.db, true, &keep_ids, None)?;
+        self.evict_cache_after_commit(&keep_ids);
 
         self.emit(EngineEvent::LibraryChanged);
         all_committed.extend(committed);
@@ -817,7 +1480,8 @@ impl LiveCharkleEngine {
         if assets.is_empty() {
             return Ok(());
         }
-        if let Some(mut board) = self.db.board(bid)? {
+        if let Some(base) = self.db.board(bid)? {
+            let mut board = base.clone();
             let base_order = board
                 .nodes
                 .iter()
@@ -855,7 +1519,7 @@ impl LiveCharkleEngine {
                     updated_at: Utc::now(),
                 });
             }
-            let _ = self.db.save_board_locally(&board)?;
+            let _ = self.db.save_board_edit_locally(&board, &base)?;
             self.emit(EngineEvent::BoardUpdated(bid));
         }
         Ok(())
@@ -1185,9 +1849,7 @@ impl LiveCharkleEngine {
             let keep_ids = self.merge_active_original_leases(
                 &committed.iter().map(|a| a.id).collect::<HashSet<_>>(),
             );
-            let _ = self
-                .media
-                .cache_stats_and_evict(&self.db, true, &keep_ids, None)?;
+            self.evict_cache_after_commit(&keep_ids);
         }
 
         if !committed.is_empty() || created_folder_count > 0 {
@@ -1426,9 +2088,7 @@ impl LiveCharkleEngine {
         }
         if patch.pinned_offline == Some(false) {
             let keep_ids = self.recently_active_original_ids();
-            let _ = self
-                .media
-                .cache_stats_and_evict(&self.db, true, &keep_ids, None)?;
+            self.evict_cache_after_commit(&keep_ids);
         }
         if !changed.is_empty() {
             self.emit(EngineEvent::LibraryChanged);
@@ -2054,8 +2714,10 @@ impl LiveCharkleEngine {
 
         let unique_ids: HashSet<Uuid> = ids.iter().copied().collect();
         let mut precomputed_md5: HashMap<Uuid, String> = HashMap::new();
+        let mut precomputed_names: HashMap<Uuid, String> = HashMap::new();
         for &id in &unique_ids {
             if let Some(asset) = self.db.asset(id)? {
+                precomputed_names.insert(id, asset.file_name.clone());
                 if let Some(cached) = self.media.cached_original(&asset) {
                     if let Ok(digest) = MediaPipeline::digests(&cached) {
                         precomputed_md5.insert(id, digest.md5);
@@ -2068,6 +2730,9 @@ impl LiveCharkleEngine {
             self.db
                 .permanently_delete_assets_locally(ids, &root_prefix, &precomputed_md5)?;
 
+        let _ = self
+            .media
+            .remove_files_for_ids_with_names(&unique_ids, Some(&precomputed_names));
         let _ = self.media.cleanup_deleted_media(&self.db);
         if deleted > 0 {
             self.emit(EngineEvent::LibraryChanged);
@@ -3863,15 +4528,23 @@ impl LiveCharkleEngine {
         Ok(saved)
     }
 
+    pub fn save_board_edit(
+        &self,
+        document: &MoodboardDocument,
+        base: &MoodboardDocument,
+    ) -> CoreResult<MoodboardDocument> {
+        let saved = self.db.save_board_edit_locally(document, base)?;
+        self.emit(EngineEvent::BoardUpdated(saved.id));
+        Ok(saved)
+    }
+
     pub fn delete_board(&self, id: Uuid) -> CoreResult<()> {
         if self.db.board(id)?.is_none() {
             return Ok(());
         }
         self.db.record(SyncOperationChange::DeleteBoard(id), true)?;
         let keep = self.recently_active_original_ids();
-        let _ = self
-            .media
-            .cache_stats_and_evict(&self.db, true, &keep, None)?;
+        self.evict_cache_after_commit(&keep);
         self.emit(EngineEvent::LibraryChanged);
         Ok(())
     }
@@ -3881,16 +4554,15 @@ impl LiveCharkleEngine {
         id: Uuid,
         pinned: bool,
     ) -> CoreResult<MoodboardDocument> {
-        let Some(mut board) = self.db.board(id)? else {
+        let Some(base) = self.db.board(id)? else {
             return Err(CoreError::NotFound(format_swift_uuid(&id)));
         };
+        let mut board = base.clone();
         board.pinned_offline = pinned;
-        let saved = self.db.save_board_locally(&board)?;
+        let saved = self.db.save_board_edit_locally(&board, &base)?;
         if !pinned {
             let keep = self.recently_active_original_ids();
-            let _ = self
-                .media
-                .cache_stats_and_evict(&self.db, true, &keep, None)?;
+            self.evict_cache_after_commit(&keep);
         }
         self.emit(EngineEvent::BoardUpdated(saved.id));
         Ok(saved)
@@ -3899,6 +4571,18 @@ impl LiveCharkleEngine {
     // =========================================================================
     // Media Cache & Sample Seeder
     // =========================================================================
+
+    fn evict_cache_after_commit(&self, keep_ids: &HashSet<Uuid>) {
+        if let Err(err) = self.media.cache_stats_and_evict_with_options(
+            &self.db,
+            true,
+            keep_ids,
+            None,
+            self.can_evict_cloud_originals(),
+        ) {
+            tracing::warn!(%err, "Cache eviction after library commit failed");
+        }
+    }
 
     pub fn cached_thumbnail_path(&self, asset_id: Uuid, tier: ThumbnailTier) -> Option<PathBuf> {
         self.media
@@ -3996,7 +4680,110 @@ impl LiveCharkleEngine {
         }
     }
 
-    /// Returns asset IDs with an active playback/viewing lease that must be excluded from
+    /// Begins an explicit playback lease preventing even manual cache eviction from reclaiming
+    /// `asset_id`'s local original until `end_playback_lease(token)` is called.
+    pub fn begin_playback_lease(&self, asset_id: Uuid) -> Uuid {
+        let token = Uuid::new_v4();
+        let mut leases = self
+            .explicit_playback_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        leases.insert(token, asset_id);
+        token
+    }
+
+    pub fn end_playback_lease(&self, token: Uuid) {
+        let mut leases = self
+            .explicit_playback_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        leases.remove(&token);
+    }
+
+    pub fn explicit_playback_lease_asset_ids(&self) -> HashSet<Uuid> {
+        let leases = self
+            .explicit_playback_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        leases.values().copied().collect()
+    }
+
+    /// Acquires an RAII eviction-protection lease for `asset_ids` so active exports,
+    /// outbound drags, clipboard copies, and shares can never be evicted by LRU cleanup.
+    pub fn lease_originals(
+        &self,
+        asset_ids: impl IntoIterator<Item = Uuid>,
+    ) -> crate::media::OriginalCacheLease {
+        self.media.lease_originals(asset_ids)
+    }
+
+    /// Acquires a token-managed eviction-protection lease (for FFI / non-RAII callers).
+    pub fn begin_original_cache_lease(
+        &self,
+        asset_ids: impl IntoIterator<Item = Uuid>,
+    ) -> Option<Uuid> {
+        self.media.cache_leases().begin_token(asset_ids)
+    }
+
+    /// Releases a token-managed lease returned by `begin_original_cache_lease`.
+    pub fn end_original_cache_lease(&self, token: Uuid) {
+        self.media.cache_leases().end_token(token);
+    }
+
+    /// Updates `original_cache` access timestamps for all `asset_ids` in a single SQLite
+    /// transaction (zero per-item transaction overhead).
+    pub fn touch_cached_originals(&self, asset_ids: &[Uuid]) -> CoreResult<()> {
+        self.db.touch_originals_batch(asset_ids, Utc::now())
+    }
+
+    /// Resolves and deduplicates selected asset IDs in exact selection order with no count cap.
+    /// When `exact_version == false` (default), maps each asset to its Version Stack primary
+    /// (`isPinnedPrimary` preferred, otherwise highest `versionNumber`) so unreviewed historical
+    /// drafts are never mis-sent. When `exact_version == true`, preserves each requested ID.
+    pub fn deduplicated_export_asset_ids(
+        &self,
+        ids: &[Uuid],
+        exact_version: bool,
+    ) -> CoreResult<Vec<Uuid>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if exact_version {
+            return Ok(crate::media::OriginalExport::deduplicated_primary_ids(
+                ids,
+                |id| id,
+            ));
+        }
+        let mut cache: HashMap<Uuid, Uuid> = HashMap::with_capacity(ids.len());
+        let mut error: Option<CoreError> = None;
+        let out = crate::media::OriginalExport::deduplicated_primary_ids(ids, |id| {
+            if let Some(&cached) = cache.get(&id) {
+                return cached;
+            }
+            match self.resolve_primary_stack_asset(id) {
+                Ok(Some(primary)) => {
+                    cache.insert(id, primary.id);
+                    primary.id
+                }
+                Ok(None) => {
+                    cache.insert(id, id);
+                    id
+                }
+                Err(err) => {
+                    if error.is_none() {
+                        error = Some(err);
+                    }
+                    id
+                }
+            }
+        });
+        if let Some(err) = error {
+            return Err(err);
+        }
+        Ok(out)
+    }
+
+    /// Returns asset IDs with an active playback/viewing/export lease that must be excluded from
     /// automatic LRU eviction.
     pub fn recently_active_original_ids(&self) -> HashSet<Uuid> {
         let now = std::time::Instant::now();
@@ -4005,27 +4792,17 @@ impl LiveCharkleEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         leases.retain(|_, ts| now.saturating_duration_since(*ts) < ACTIVE_ORIGINAL_LEASE_TTL);
-        leases.keys().copied().collect()
+        let mut ids: HashSet<Uuid> = leases.keys().copied().collect();
+        drop(leases);
+        ids.extend(self.explicit_playback_lease_asset_ids());
+        ids.extend(self.media.cache_leases().asset_ids());
+        ids
     }
 
     fn merge_active_original_leases(&self, extra_keep: &HashSet<Uuid>) -> HashSet<Uuid> {
         let mut keep = self.recently_active_original_ids();
         keep.extend(extra_keep.iter().copied());
         keep
-    }
-
-    fn original_download_lock_for(&self, asset_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self
-            .original_download_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if locks.len() > 64 {
-            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-        }
-        locks
-            .entry(asset_id)
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
     }
 
     /// Returns `true` when `asset` has a remote original binding on either the primary backend
@@ -4069,86 +4846,459 @@ impl LiveCharkleEngine {
         Ok(None)
     }
 
-    pub async fn original_path_or_download(&self, asset_id: Uuid) -> CoreResult<PathBuf> {
-        if let Some(path) = self.try_cached_original_fast_path(asset_id)? {
-            return Ok(path);
-        }
-
-        // Single-flight per asset: Chromium `<video>` routinely fires multiple concurrent
-        // Range requests against `/original/{id}` when probing duration/seek headers. Serializing
-        // on-demand cloud downloads prevents duplicate transfers and file-replace races.
-        let download_lock = self.original_download_lock_for(asset_id);
-        let _download_guard = download_lock.lock().await;
-
-        if let Some(path) = self.try_cached_original_fast_path(asset_id)? {
-            return Ok(path);
-        }
-
-        let config = self.sync_config();
-        let mut ordered = config.enabled_backends();
-        ordered.sort_by_key(|p| i32::from(!p.is_primary));
-        let asset_id_str = format_swift_uuid(&asset_id);
-        let mut last_err: Option<CoreError> = None;
-
-        for profile in ordered {
-            let allow_local = profile.mode == DriveTransportMode::LocalOnly
-                && !profile.local_library_path.trim().is_empty();
-            let remote_override = if profile.is_primary {
-                None
-            } else {
-                let key = crate::sync::DriveSyncEngine::active_secondary_remote_assets_key(
-                    &self.db, profile.id,
-                );
-                let map: HashMap<String, crate::models::sync::SecondaryAssetBinding> =
-                    self.db.state(&key)?.unwrap_or_default();
-                let Some(mapped) = map.get(&asset_id_str) else {
-                    continue;
-                };
-                Some(mapped.id.clone())
-            };
-            match self
-                .build_transport_for_profile(&profile, &config, allow_local, None)
-                .await
-            {
-                Ok(transport) => {
-                    match self
-                        .sync
-                        .download_original_with_override(
-                            asset_id,
-                            transport.as_ref(),
-                            remote_override.as_deref(),
-                        )
-                        .await
-                    {
-                        Ok(downloaded) => {
-                            self.touch_active_original(asset_id);
-                            let mut keep = self.recently_active_original_ids();
-                            keep.insert(asset_id);
-                            let _ = self
-                                .media
-                                .cache_stats_and_evict(&self.db, true, &keep, None)?;
-                            return Ok(downloaded);
-                        }
-                        Err(err) => last_err = Some(err),
-                    }
-                }
-                Err(err) => last_err = Some(err),
+    #[allow(clippy::too_many_arguments)]
+    async fn build_detached_transport_for_profile(
+        profile: &SyncBackendProfile,
+        base_config: &DriveSyncConfig,
+        allow_local_folder: bool,
+        oauth: &Arc<GoogleOAuthClient>,
+        vault: &Arc<dyn SecretVault>,
+        mount_inspector: &Arc<dyn VolumeMountInspector>,
+        injected_transport: Option<&Arc<dyn DriveTransport>>,
+        local_folder_transport_factory: Option<&Arc<dyn LocalFolderTransportFactory>>,
+    ) -> CoreResult<Arc<dyn DriveTransport>> {
+        if let Some(injected) = injected_transport {
+            if profile.is_primary {
+                return Ok(Arc::clone(injected));
             }
         }
-        Err(last_err.unwrap_or_else(|| CoreError::NotFound(asset_id_str)))
+        match profile.mode {
+            DriveTransportMode::ICloudDrive => {
+                let transport = ICloudDriveTransport::from_config(
+                    &profile.icloud_folder_name,
+                    &profile.icloud_custom_folder_path,
+                    &profile.icloud_container_identifier,
+                )?;
+                Ok(Arc::new(transport))
+            }
+            DriveTransportMode::WebDav => {
+                let key = Self::backend_webdav_password_key(profile.id);
+                let mut password = vault
+                    .get_secret(&key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default();
+                if password.is_empty() && profile.id == SyncBackendProfile::LEGACY_PRIMARY_ID {
+                    password = vault
+                        .get_secret(WEBDAV_PASSWORD_VAULT_KEY)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                }
+                let transport = WebDAVTransport::new(
+                    &profile.webdav_server_url,
+                    &profile.webdav_username,
+                    &password,
+                    &profile.webdav_remote_path,
+                )?;
+                Ok(Arc::new(transport))
+            }
+            DriveTransportMode::LocalOnly => {
+                if !allow_local_folder {
+                    return Err(CoreError::NotConfigured(
+                        "当前为纯本地保存模式。".to_string(),
+                    ));
+                }
+                let single = profile.to_single_backend_config(base_config);
+                let raw = single.local_library_path.trim();
+                if raw.is_empty() {
+                    return Err(CoreError::NotConfigured(
+                        "请先选择一个本地文件夹作为素材库保存路径。".to_string(),
+                    ));
+                }
+                if let Some(factory) = local_folder_transport_factory {
+                    if let Some(transport) = factory.open(raw).await? {
+                        return Ok(transport);
+                    }
+                }
+                let path = PathBuf::from(raw);
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or(path);
+                Ok(Arc::new(LocalFolderTransport::new(parent)))
+            }
+            DriveTransportMode::GDirectMount => {
+                let single = profile.to_single_backend_config(base_config);
+                Ok(Arc::new(MountedVolumeTransport::new(
+                    &single.mount_path,
+                    Arc::clone(mount_inspector),
+                )))
+            }
+            DriveTransportMode::DirectApiWithGDirect => {
+                Ok(Arc::new(DirectAPITransport::new(Arc::clone(oauth), &[])))
+            }
+        }
+    }
+
+    pub async fn original_path_or_download(&self, asset_id: Uuid) -> CoreResult<PathBuf> {
+        let reporter = crate::sync::current_original_download_reporter();
+        self.original_path_or_download_with_progress(asset_id, reporter)
+            .await
+    }
+
+    /// Resolves a local cached original or downloads it on demand with multi-consumer single-flight
+    /// deduplication, replay of the latest monotonic byte progress to late joiners, and isolated
+    /// per-consumer cancellation (aborting the underlying download only when the last consumer cancels).
+    pub async fn original_path_or_download_with_progress(
+        &self,
+        asset_id: Uuid,
+        progress: Option<crate::sync::OriginalProgressReporter>,
+    ) -> CoreResult<PathBuf> {
+        if let Some(path) = self.try_cached_original_fast_path(asset_id)? {
+            return Ok(path);
+        }
+
+        let consumer_id = Uuid::new_v4();
+        let transfer = loop {
+            let cancelling_wait: Option<Arc<InFlightOriginalTransfer>> = {
+                let mut map = self
+                    .original_transfers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = map.get(&asset_id) {
+                    if existing.cancelled_underlying.load(Ordering::SeqCst) {
+                        Some(Arc::clone(existing))
+                    } else {
+                        existing
+                            .consumers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(consumer_id);
+                        existing.progress.subscribe(consumer_id, progress.clone());
+                        break Arc::clone(existing);
+                    }
+                } else {
+                    if let Some(path) = self.try_cached_original_fast_path(asset_id)? {
+                        return Ok(path);
+                    }
+
+                    let transfer = Arc::new(InFlightOriginalTransfer::new());
+                    transfer
+                        .consumers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(consumer_id);
+                    transfer.progress.subscribe(consumer_id, progress.clone());
+                    map.insert(asset_id, Arc::clone(&transfer));
+
+                    let config = self.sync_config();
+                    let mut ordered = config.enabled_backends();
+                    ordered.sort_by_key(|p| i32::from(!p.is_primary));
+                    let can_evict = self.can_evict_cloud_originals();
+                    let db = Arc::clone(&self.db);
+                    let media = self.media.clone();
+                    let sync = Arc::clone(&self.sync);
+                    let oauth = Arc::clone(&self.oauth);
+                    let vault = Arc::clone(&self.vault);
+                    let mount_inspector = Arc::clone(&self.mount_inspector);
+                    let injected_transport = self.injected_transport.clone();
+                    let local_folder_transport_factory =
+                        self.local_folder_transport_factory.clone();
+                    let active_original_leases = Arc::clone(&self.active_original_leases);
+                    let explicit_playback_leases = Arc::clone(&self.explicit_playback_leases);
+                    let last_db_original_touch = Arc::clone(&self.last_db_original_touch);
+                    let transfers_map = Arc::clone(&self.original_transfers);
+                    let transfer_for_task = Arc::clone(&transfer);
+
+                    let handle = tokio::spawn(async move {
+                        struct TransferCleanupGuard {
+                            asset_id: Uuid,
+                            transfer: Arc<InFlightOriginalTransfer>,
+                            transfers_map:
+                                Arc<std::sync::Mutex<HashMap<Uuid, Arc<InFlightOriginalTransfer>>>>,
+                        }
+                        impl Drop for TransferCleanupGuard {
+                            fn drop(&mut self) {
+                                {
+                                    let mut map = self
+                                        .transfers_map
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if map
+                                        .get(&self.asset_id)
+                                        .is_some_and(|cur| cur.id == self.transfer.id)
+                                    {
+                                        map.remove(&self.asset_id);
+                                    }
+                                }
+                                self.transfer.finished.store(true, Ordering::SeqCst);
+                                self.transfer.done_notify.notify_waiters();
+                            }
+                        }
+
+                        let _cleanup = TransferCleanupGuard {
+                            asset_id,
+                            transfer: Arc::clone(&transfer_for_task),
+                            transfers_map,
+                        };
+
+                        let hub = Arc::clone(&transfer_for_task.progress);
+                        let hub_reporter: crate::sync::OriginalProgressReporter =
+                            Arc::new(move |received, expected| hub.report(received, expected));
+                        let asset_id_str = format_swift_uuid(&asset_id);
+                        let started = std::time::Instant::now();
+                        tracing::info!(
+                            target: "OriginalDownload",
+                            asset_id = %asset_id_str,
+                            backends = ordered.len(),
+                            "Starting on-demand original download"
+                        );
+
+                        let outcome: CoreResult<PathBuf> =
+                            crate::sync::with_original_download_progress(hub_reporter, async {
+                                let mut last_err: Option<CoreError> = None;
+                                for profile in ordered {
+                                    let allow_local = profile.mode == DriveTransportMode::LocalOnly
+                                        && !profile.local_library_path.trim().is_empty();
+                                    let remote_override = if profile.is_primary {
+                                        None
+                                    } else {
+                                        let key = crate::sync::DriveSyncEngine::active_secondary_remote_assets_key(
+                                            &db, profile.id,
+                                        );
+                                        let map: HashMap<
+                                            String,
+                                            crate::models::sync::SecondaryAssetBinding,
+                                        > = db.state(&key)?.unwrap_or_default();
+                                        let Some(mapped) = map.get(&asset_id_str) else {
+                                            continue;
+                                        };
+                                        Some(mapped.id.clone())
+                                    };
+                                    match Self::build_detached_transport_for_profile(
+                                        &profile,
+                                        &config,
+                                        allow_local,
+                                        &oauth,
+                                        &vault,
+                                        &mount_inspector,
+                                        injected_transport.as_ref(),
+                                        local_folder_transport_factory.as_ref(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(transport) => {
+                                            match sync
+                                                .download_original_with_override(
+                                                    asset_id,
+                                                    transport.as_ref(),
+                                                    remote_override.as_deref(),
+                                                )
+                                                .await
+                                            {
+                                                Ok(downloaded) => {
+                                                    let now_inst = std::time::Instant::now();
+                                                    {
+                                                        let mut leases = active_original_leases
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner());
+                                                        leases.insert(asset_id, now_inst);
+                                                    }
+                                                    {
+                                                        let mut touches = last_db_original_touch
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner());
+                                                        touches.insert(asset_id, now_inst);
+                                                    }
+                                                    let _ = db.touch_original(asset_id, Utc::now());
+
+                                                    let mut keep = {
+                                                        let mut leases = active_original_leases
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner());
+                                                        leases.retain(|_, ts| {
+                                                            now_inst.saturating_duration_since(*ts)
+                                                                < ACTIVE_ORIGINAL_LEASE_TTL
+                                                        });
+                                                        leases.keys().copied().collect::<HashSet<_>>()
+                                                    };
+                                                    {
+                                                        let explicit = explicit_playback_leases
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner());
+                                                        keep.extend(explicit.values().copied());
+                                                    }
+                                                    keep.extend(media.cache_leases().asset_ids());
+                                                    keep.insert(asset_id);
+                                                    let _ = media.cache_stats_and_evict_with_options(
+                                                        &db,
+                                                        true,
+                                                        &keep,
+                                                        None,
+                                                        can_evict,
+                                                    );
+                                                    let file_bytes = std::fs::metadata(&downloaded)
+                                                        .map(|m| m.len())
+                                                        .unwrap_or(0);
+                                                    tracing::info!(
+                                                        target: "OriginalDownload",
+                                                        asset_id = %asset_id_str,
+                                                        backend = ?profile.mode,
+                                                        bytes = file_bytes,
+                                                        elapsed_ms = started.elapsed().as_millis() as u64,
+                                                        "Completed on-demand original download"
+                                                    );
+                                                    return Ok(downloaded);
+                                                }
+                                                Err(err) => {
+                                                    tracing::warn!(
+                                                        target: "OriginalDownload",
+                                                        asset_id = %asset_id_str,
+                                                        backend = ?profile.mode,
+                                                        error = %err,
+                                                        "Original download attempt failed on backend"
+                                                    );
+                                                    last_err = Some(err);
+                                                }
+                                            }
+                                        }
+                                        Err(err) => last_err = Some(err),
+                                    }
+                                }
+                                let err = last_err
+                                    .unwrap_or_else(|| CoreError::NotFound(asset_id_str.clone()));
+                                tracing::error!(
+                                    target: "OriginalDownload",
+                                    asset_id = %asset_id_str,
+                                    elapsed_ms = started.elapsed().as_millis() as u64,
+                                    error = %err,
+                                    "On-demand original download failed"
+                                );
+                                Err(err)
+                            })
+                            .await;
+
+                        let snapshot =
+                            outcome.map_err(|e| TransferErrorSnapshot::from_core_error(&e));
+                        *transfer_for_task
+                            .result
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+                    });
+
+                    *transfer
+                        .abort_handle
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(handle.abort_handle());
+                    break transfer;
+                }
+            };
+
+            if let Some(old) = cancelling_wait {
+                loop {
+                    let notified = old.done_notify.notified();
+                    if old.finished.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    notified.await;
+                }
+            }
+        };
+
+        struct ConsumerGuard {
+            asset_id: Uuid,
+            consumer_id: Uuid,
+            transfer: Arc<InFlightOriginalTransfer>,
+            transfers_map: Arc<std::sync::Mutex<HashMap<Uuid, Arc<InFlightOriginalTransfer>>>>,
+            disarmed: bool,
+        }
+
+        impl Drop for ConsumerGuard {
+            fn drop(&mut self) {
+                self.transfer.progress.unsubscribe(self.consumer_id);
+                // Lock `transfers_map` before `transfer.consumers` (same order as registration)
+                // so a newly arriving consumer can never attach right as the last consumer cancels.
+                let abort_handle = {
+                    let _map_guard = self.transfers_map.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut consumers = self
+                        .transfer
+                        .consumers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    consumers.remove(&self.consumer_id);
+                    if !self.disarmed
+                        && consumers.is_empty()
+                        && !self.transfer.finished.load(Ordering::SeqCst)
+                    {
+                        self.transfer
+                            .cancelled_underlying
+                            .store(true, Ordering::SeqCst);
+                        self.transfer
+                            .abort_handle
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(handle) = abort_handle {
+                    handle.abort();
+                    tracing::warn!(
+                        target: "OriginalDownload",
+                        asset_id = %format_swift_uuid(&self.asset_id),
+                        "Cancelled underlying original download after last consumer withdrew"
+                    );
+                }
+            }
+        }
+
+        let mut consumer_guard = ConsumerGuard {
+            asset_id,
+            consumer_id,
+            transfer: Arc::clone(&transfer),
+            transfers_map: Arc::clone(&self.original_transfers),
+            disarmed: false,
+        };
+
+        loop {
+            let notified = transfer.done_notify.notified();
+            if transfer.finished.load(Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+        consumer_guard.disarmed = true;
+        drop(consumer_guard);
+
+        let result = transfer
+            .result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match result {
+            Some(Ok(path)) => Ok(path),
+            Some(Err(err)) => Err(err.into_core_error()),
+            None => Err(CoreError::InvalidOperation("原文件下载已取消".to_string())),
+        }
     }
 
     pub fn cache_stats(&self) -> CoreResult<CacheStats> {
-        self.media
-            .cache_stats_and_evict(&self.db, false, &HashSet::new(), None)
+        let (stats, _, _) = self.media.cache_stats_and_evict_with_options(
+            &self.db,
+            false,
+            &HashSet::new(),
+            None,
+            false,
+        )?;
+        Ok(stats)
     }
 
     pub fn set_cache_budget_bytes(&self, bytes: i64) -> CoreResult<i64> {
         let clamped = MediaPipeline::set_cache_budget_bytes(&self.db, bytes)?;
         let keep = self.recently_active_original_ids();
-        let (_, reverted_ids, evicted_other) = self
-            .media
-            .cache_stats_and_evict_with_report(&self.db, true, &keep, None)?;
+        let (_, reverted_ids, evicted_other) = self.media.cache_stats_and_evict_with_options(
+            &self.db,
+            true,
+            &keep,
+            None,
+            self.can_evict_cloud_originals(),
+        )?;
         for &id in &reverted_ids {
             self.invalidate_dedup_fingerprint(id);
         }
@@ -4159,11 +5309,13 @@ impl LiveCharkleEngine {
     }
 
     pub fn evict_cache_now(&self) -> CoreResult<CacheStats> {
-        let (after, reverted_ids, evicted_other) = self.media.cache_stats_and_evict_with_report(
+        let keep = self.explicit_playback_lease_asset_ids();
+        let (after, reverted_ids, evicted_other) = self.media.cache_stats_and_evict_with_options(
             &self.db,
             true,
-            &HashSet::new(),
+            &keep,
             Some(0),
+            self.can_evict_cloud_originals(),
         )?;
         for &id in &reverted_ids {
             self.invalidate_dedup_fingerprint(id);
@@ -4355,11 +5507,11 @@ impl LiveCharkleEngine {
     // =========================================================================
 
     pub fn sync_config(&self) -> DriveSyncConfig {
-        self.db
-            .state::<DriveSyncConfig>("driveConfig")
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+        self.read_sync_config().unwrap_or_default()
+    }
+
+    pub fn read_sync_config(&self) -> CoreResult<DriveSyncConfig> {
+        Ok(self.db.state("driveConfig")?.unwrap_or_default())
     }
 
     pub fn save_sync_config(&self, mut config: DriveSyncConfig) -> CoreResult<()> {
@@ -4659,6 +5811,11 @@ impl LiveCharkleEngine {
                         "请先选择一个本地文件夹作为素材库保存路径。".to_string(),
                     ));
                 }
+                if let Some(factory) = &self.local_folder_transport_factory {
+                    if let Some(transport) = factory.open(raw).await? {
+                        return Ok(transport);
+                    }
+                }
                 let path = PathBuf::from(raw);
                 let parent = path
                     .parent()
@@ -4716,14 +5873,34 @@ impl LiveCharkleEngine {
         let backend_transport = self
             .build_transport_for_profile(profile, base_config, true, None)
             .await?;
-        self.sync
+        let res = self
+            .sync
             .sync_with_options(
                 backend_transport.as_ref(),
                 &single_config,
                 profile.mode == DriveTransportMode::LocalOnly,
                 options,
             )
-            .await
+            .await;
+        let drained = self.resolve_pending_content_conflicts().await;
+        match res {
+            Ok(mut report) => {
+                if !drained.is_empty() {
+                    let seen: HashSet<Uuid> = report
+                        .content_conflicts
+                        .iter()
+                        .map(|c| c.conflict_id)
+                        .collect();
+                    for conflict in drained {
+                        if !seen.contains(&conflict.conflict_id) {
+                            report.content_conflicts.push(conflict);
+                        }
+                    }
+                }
+                Ok(report)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Runs a single named backend profile's sync cycle.
@@ -5013,7 +6190,7 @@ impl LiveCharkleEngine {
         if self.is_migrating.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        match self.run_sync_now_locked(true).await {
+        match self.run_sync_now_locked(true, None).await {
             Ok(report) => Ok(Some(report)),
             Err(err) => {
                 tracing::debug!(error = %err, "Quiet background sync failed");
@@ -5033,6 +6210,23 @@ impl LiveCharkleEngine {
     /// silent background (`background = true`) semantics, including bounded follow-up pending-op
     /// draining when concurrent projecting mutations or >10,000-op batches remain after a pass.
     pub async fn sync_now_with_mode(&self, background: bool) -> CoreResult<SyncReport> {
+        self.sync_now_with_options(background, None).await
+    }
+
+    /// A scheduled sync observes cancellation between transfers and backend passes.
+    pub async fn sync_scheduled(
+        &self,
+        cancellation: watch::Receiver<bool>,
+    ) -> CoreResult<SyncReport> {
+        self.sync_now_with_options(true, Some(cancellation)).await
+    }
+
+    async fn sync_now_with_options(
+        &self,
+        background: bool,
+        cancellation: Option<watch::Receiver<bool>>,
+    ) -> CoreResult<SyncReport> {
+        SyncExecutionOptions::check_cancellation(cancellation.as_ref())?;
         if self.is_migrating.load(Ordering::SeqCst) {
             if background {
                 return Ok(SyncReport::default());
@@ -5060,11 +6254,22 @@ impl LiveCharkleEngine {
             ));
         }
 
-        self.run_sync_now_locked(background).await
+        self.run_sync_now_locked(background, cancellation).await
     }
 
-    async fn run_sync_now_locked(&self, background: bool) -> CoreResult<SyncReport> {
-        let config = self.sync_config();
+    async fn run_sync_now_locked(
+        &self,
+        background: bool,
+        cancellation: Option<watch::Receiver<bool>>,
+    ) -> CoreResult<SyncReport> {
+        let config = if cancellation.is_some() {
+            self.read_sync_config()?
+        } else {
+            self.sync_config()
+        };
+        if cancellation.is_some() && config.auto_sync_interval_seconds <= 0 {
+            return Ok(SyncReport::default());
+        }
         let mut enabled = config.enabled_backends();
         enabled.sort_by_key(|p| i32::from(!p.is_primary));
         if enabled.is_empty() {
@@ -5089,6 +6294,7 @@ impl LiveCharkleEngine {
         let mut prev_remaining_pending: Option<usize> = None;
 
         for pass in 0..=MAX_FOLLOW_UP_DRAIN_PASSES {
+            SyncExecutionOptions::check_cancellation(cancellation.as_ref())?;
             // In multi-backend mode, snapshot dirty projection versions before each pass so primary
             // backend does not clear shared markers before secondary backends upload the same updates.
             let initial_boards_dirty: std::collections::BTreeMap<String, String> = if is_multi {
@@ -5126,6 +6332,7 @@ impl LiveCharkleEngine {
             let mut pass_first_error: Option<CoreError> = None;
 
             for (index, profile) in enabled.iter().enumerate() {
+                SyncExecutionOptions::check_cancellation(cancellation.as_ref())?;
                 let prefix = is_multi.then(|| {
                     format!(
                         "[{}/{} {}]",
@@ -5168,6 +6375,7 @@ impl LiveCharkleEngine {
                     allow_fast_path_no_op: background && pass == 0,
                     wait_for_active_sync: true,
                     quiet_errors: background,
+                    cancellation: cancellation.clone(),
                 };
 
                 match self
@@ -5188,6 +6396,15 @@ impl LiveCharkleEngine {
                         aggregated.updated_boards += report.updated_boards;
                         aggregated.reconciled_renames += report.reconciled_renames;
                         aggregated.downloaded_thumbnails += report.downloaded_thumbnails;
+                        for conflict in report.content_conflicts {
+                            if !aggregated
+                                .content_conflicts
+                                .iter()
+                                .any(|c| c.conflict_id == conflict.conflict_id)
+                            {
+                                aggregated.content_conflicts.push(conflict);
+                            }
+                        }
 
                         let latest_status = self.sync.status().await;
                         if let Some(st) = statuses.iter_mut().find(|s| s.backend_id == profile.id) {
@@ -5202,6 +6419,7 @@ impl LiveCharkleEngine {
                         }
                     }
                     Err(err) => {
+                        SyncExecutionOptions::check_cancellation(cancellation.as_ref())?;
                         let msg = err.to_string();
                         if pass_first_error.is_none() {
                             pass_first_error = Some(err);
@@ -5420,10 +6638,13 @@ impl LiveCharkleEngine {
                 || aggregated.uploaded_ops > 0)
         {
             let keep = self.recently_active_original_ids();
-            if let Err(err) = self
-                .media
-                .cache_stats_and_evict(&self.db, true, &keep, None)
-            {
+            if let Err(err) = self.media.cache_stats_and_evict_with_options(
+                &self.db,
+                true,
+                &keep,
+                None,
+                self.can_evict_cloud_originals(),
+            ) {
                 tracing::warn!(error = %err, "Best-effort post-sync LRU eviction failed");
             }
         }
@@ -5442,10 +6663,24 @@ impl LiveCharkleEngine {
         allow_local_folder_sync: bool,
     ) -> CoreResult<SyncReport> {
         let config = self.sync_config();
-        let report = self
+        let res = self
             .sync
             .sync(transport, &config, allow_local_folder_sync)
-            .await?;
+            .await;
+        let drained = self.resolve_pending_content_conflicts().await;
+        let mut report = res?;
+        if !drained.is_empty() {
+            let seen: HashSet<Uuid> = report
+                .content_conflicts
+                .iter()
+                .map(|c| c.conflict_id)
+                .collect();
+            for conflict in drained {
+                if !seen.contains(&conflict.conflict_id) {
+                    report.content_conflicts.push(conflict);
+                }
+            }
+        }
         if report.has_visible_library_changes() {
             self.emit(EngineEvent::LibraryChanged);
         }

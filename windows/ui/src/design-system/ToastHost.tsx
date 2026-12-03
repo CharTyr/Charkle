@@ -5,6 +5,7 @@ import {
   Dismiss16Regular,
   ErrorCircle20Filled,
   Info20Filled,
+  Warning20Filled,
 } from '@fluentui/react-icons';
 import { useCoordinatorStore, type ToastItem } from '../stores/coordinatorStore';
 import { AnimatePresence, m, WIN_TRANSITION_EXIT, WIN_TRANSITION_FAST } from './MotionPrimitives';
@@ -123,6 +124,8 @@ const ToastCard: React.FC<{
         </svg>
       ) : toast.tone === 'success' ? (
         <CheckmarkCircle20Filled className="w-[18px] h-[18px] text-[var(--success)] shrink-0" />
+      ) : toast.tone === 'warning' ? (
+        <Warning20Filled className="w-[18px] h-[18px] text-[var(--warning)] shrink-0" />
       ) : toast.tone === 'error' ? (
         <ErrorCircle20Filled className="w-[18px] h-[18px] text-[var(--danger)] shrink-0" />
       ) : (

@@ -27,7 +27,8 @@ use crate::models::media::{cosine_similarity, AssetVector, EmbeddingPrecision};
 use crate::models::moodboard::{BoardNodeKind, MoodboardDocument};
 use crate::models::sync::{
     tag_map, AssetChanges, BoardChanges, DeletedAssetFingerprint, DeletedFolderFingerprint,
-    SyncClocks, SyncOperation, SyncOperationChange, SyncStamp,
+    DriveSyncConfig, DriveTransportMode, RemoteDriveFile, SyncClocks, SyncContentConflict,
+    SyncOperation, SyncOperationChange, SyncStamp,
 };
 use crate::sync::MOUNTED_PATH_ID_PREFIX;
 use crate::wire::swift_codec::{canonical_json_bytes, format_swift_uuid, SyncFields};
@@ -353,7 +354,6 @@ impl LibraryDatabase {
         Ok(row.and_then(|(hash, schema_ver, text)| {
             if schema_ver == DOCUMENT_CACHE_SCHEMA_VERSION
                 && (expected_content_hash.is_empty() || hash == expected_content_hash)
-                && !text.is_empty()
             {
                 Some(text)
             } else {
@@ -423,7 +423,11 @@ impl LibraryDatabase {
     }
 
     fn search_fields(asset: &AssetRecord, cached_document_text: Option<&str>) -> [String; 7] {
-        let mut extra_ocr = asset.ocr_text.clone().unwrap_or_default();
+        // The content-hash-scoped document cache supersedes excerpts from earlier file versions.
+        let mut extra_ocr = match cached_document_text {
+            Some(doc_text) => doc_text.trim().chars().take(64_000).collect(),
+            None => asset.ocr_text.clone().unwrap_or_default(),
+        };
         let append_block = |target: &mut String, block: String| {
             if !block.is_empty() {
                 if !target.is_empty() {
@@ -580,14 +584,6 @@ impl LibraryDatabase {
             }
         }
 
-        if let Some(doc_text) = cached_document_text {
-            let trimmed = doc_text.trim();
-            if !trimmed.is_empty() {
-                let bounded: String = trimmed.chars().take(64_000).collect();
-                append_block(&mut extra_ocr, bounded);
-            }
-        }
-
         [
             asset.title.clone(),
             asset.file_name.clone(),
@@ -642,6 +638,10 @@ impl LibraryDatabase {
 
     pub fn asset_drive_bindings(&self) -> CoreResult<Vec<(String, Uuid)>> {
         let conn = self.lock_conn()?;
+        Self::asset_drive_bindings_conn(&conn)
+    }
+
+    fn asset_drive_bindings_conn(conn: &Connection) -> CoreResult<Vec<(String, Uuid)>> {
         let mut stmt =
             conn.prepare("SELECT drive_id, id FROM assets WHERE drive_id IS NOT NULL")?;
         let rows = stmt.query_map([], |r| {
@@ -657,6 +657,14 @@ impl LibraryDatabase {
             }
         }
         Ok(out)
+    }
+
+    pub fn fetch_asset_file_names_by_ids(&self, ids: &[Uuid]) -> CoreResult<HashMap<Uuid, String>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let assets = self.fetch_assets_by_ids(ids)?;
+        Ok(assets.into_iter().map(|a| (a.id, a.file_name)).collect())
     }
 
     /// Lightweight single-query map of `asset_id -> created_at` (Cocoa seconds) so initial
@@ -1007,6 +1015,18 @@ impl LibraryDatabase {
         Self::fetch_assets_conn(&conn, criteria, limit)
     }
 
+    pub(crate) fn visit_assets(
+        &self,
+        criteria: &FilterCriteria,
+        mut visit: impl FnMut(AssetRecord) -> CoreResult<()>,
+    ) -> CoreResult<()> {
+        let conn = self.lock_conn()?;
+        Self::visit_asset_rows(&conn, criteria, None, "a.payload", |row| {
+            let bytes: Vec<u8> = row.get(0)?;
+            visit(serde_json::from_slice(&bytes)?)
+        })
+    }
+
     fn fetch_assets_conn(
         conn: &Connection,
         criteria: &FilterCriteria,
@@ -1082,6 +1102,21 @@ impl LibraryDatabase {
     where
         F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     {
+        let mut out = Vec::new();
+        Self::visit_asset_rows(conn, filters, limit, projection, |row| {
+            out.push(read(row)?);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    fn visit_asset_rows(
+        conn: &Connection,
+        filters: &FilterCriteria,
+        limit: Option<usize>,
+        projection: &str,
+        mut visit: impl FnMut(&rusqlite::Row<'_>) -> CoreResult<()>,
+    ) -> CoreResult<()> {
         let mut clauses: Vec<String> = Vec::new();
         let mut args: Vec<SqlValue> = Vec::new();
 
@@ -1176,10 +1211,32 @@ impl LibraryDatabase {
             args.push(SqlValue::Text(tag.clone()));
         }
 
-        let fts_q = search_text::fts_query(&filters.search_query);
+        let trimmed_query = filters.search_query.trim();
+        let fts_q = search_text::fts_query(trimmed_query);
         if !fts_q.is_empty() {
             clauses.push("assets_fts MATCH ?".to_string());
             args.push(SqlValue::Text(fts_q.clone()));
+        } else if !trimmed_query.is_empty() {
+            let escaped = trimmed_query
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pattern = format!("%{escaped}%");
+            clauses.push(
+                "(a.title LIKE ? ESCAPE '\\' \
+                 OR COALESCE(json_extract(CAST(a.payload AS TEXT), '$.notes'), '') LIKE ? ESCAPE '\\' \
+                 OR COALESCE(json_extract(CAST(a.payload AS TEXT), '$.fileName'), '') LIKE ? ESCAPE '\\' \
+                 OR COALESCE(\
+                     (SELECT dc.plain_text FROM document_content_cache dc \
+                      WHERE dc.asset_id=a.id AND dc.content_hash=json_extract(CAST(a.payload AS TEXT), '$.contentHash')), \
+                     json_extract(CAST(a.payload AS TEXT), '$.ocrText'), '') LIKE ? ESCAPE '\\' \
+                 OR COALESCE(json_extract(CAST(a.payload AS TEXT), '$.aiDescription'), '') LIKE ? ESCAPE '\\' \
+                 OR EXISTS (SELECT 1 FROM asset_tags t WHERE t.asset_id=a.id AND t.tag LIKE ? ESCAPE '\\'))"
+                    .to_string(),
+            );
+            for _ in 0..6 {
+                args.push(SqlValue::Text(pattern.clone()));
+            }
         }
 
         let source = if fts_q.is_empty() {
@@ -1214,12 +1271,11 @@ impl LibraryDatabase {
             "SELECT {projection} FROM {source}{filter_sql} ORDER BY {order}, a.id{limit_sql}"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |row| read(row))?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item?);
+        let mut rows = stmt.query(rusqlite::params_from_iter(args.iter()))?;
+        while let Some(row) = rows.next()? {
+            visit(row)?;
         }
-        Ok(out)
+        Ok(())
     }
 
     // =========================================================================
@@ -1637,6 +1693,15 @@ impl LibraryDatabase {
     // Local Derived Document Content Cache & Version Stack Queries
     // =========================================================================
 
+    pub fn cached_document_plain_text(
+        &self,
+        asset_id: Uuid,
+        expected_content_hash: &str,
+    ) -> CoreResult<Option<String>> {
+        let conn = self.lock_conn()?;
+        Self::cached_plain_text_conn(&conn, &format_swift_uuid(&asset_id), expected_content_hash)
+    }
+
     pub fn cached_structured_document(
         &self,
         asset_id: Uuid,
@@ -1672,36 +1737,52 @@ impl LibraryDatabase {
         payload: &StructuredDocumentPayload,
         simhash64: i64,
     ) -> CoreResult<()> {
+        self.with_transaction(|conn| {
+            Self::upsert_document_content_cache_conn(
+                conn,
+                asset_id,
+                content_hash,
+                payload,
+                simhash64,
+            )
+        })
+    }
+
+    pub(crate) fn upsert_document_content_cache_conn(
+        conn: &Connection,
+        asset_id: Uuid,
+        content_hash: &str,
+        payload: &StructuredDocumentPayload,
+        simhash64: i64,
+    ) -> CoreResult<()> {
         let json_bytes = serde_json::to_vec(payload)?;
         let updated_unix = Utc::now().timestamp_millis() as f64 / 1000.0;
         let id_str = format_swift_uuid(&asset_id);
-        self.with_transaction(|conn| {
-            conn.execute(
-                "INSERT INTO document_content_cache (asset_id, content_hash, schema_version, structured_json, plain_text, simhash64, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(asset_id) DO UPDATE SET
-                    content_hash=excluded.content_hash,
-                    schema_version=excluded.schema_version,
-                    structured_json=excluded.structured_json,
-                    plain_text=excluded.plain_text,
-                    simhash64=excluded.simhash64,
-                    updated_at=excluded.updated_at",
-                params![
-                    id_str,
-                    content_hash,
-                    DOCUMENT_CACHE_SCHEMA_VERSION,
-                    json_bytes,
-                    payload.plain_text,
-                    simhash64,
-                    updated_unix,
-                ],
-            )?;
-            if let Some(asset) = Self::asset_by_id_conn(conn, asset_id)? {
-                let fields = Self::search_fields(&asset, Some(&payload.plain_text));
-                Self::rebuild_fts_row_conn(conn, &id_str, &fields, true)?;
-            }
-            Ok(())
-        })
+        conn.execute(
+            "INSERT INTO document_content_cache (asset_id, content_hash, schema_version, structured_json, plain_text, simhash64, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(asset_id) DO UPDATE SET
+                content_hash=excluded.content_hash,
+                schema_version=excluded.schema_version,
+                structured_json=excluded.structured_json,
+                plain_text=excluded.plain_text,
+                simhash64=excluded.simhash64,
+                updated_at=excluded.updated_at",
+            params![
+                id_str,
+                content_hash,
+                DOCUMENT_CACHE_SCHEMA_VERSION,
+                json_bytes,
+                payload.plain_text,
+                simhash64,
+                updated_unix,
+            ],
+        )?;
+        if let Some(asset) = Self::asset_by_id_conn(conn, asset_id)? {
+            let fields = Self::search_fields(&asset, Some(&payload.plain_text));
+            Self::rebuild_fts_row_conn(conn, &id_str, &fields, true)?;
+        }
+        Ok(())
     }
 
     pub fn document_simhashes(
@@ -1764,6 +1845,65 @@ impl LibraryDatabase {
             out.push(serde_json::from_slice::<AssetRecord>(&bytes)?);
         }
         Ok(out)
+    }
+
+    pub fn fetch_version_link_candidates(
+        &self,
+        anchor: &AssetRecord,
+        query: &str,
+        limit: usize,
+    ) -> CoreResult<Vec<AssetRecord>> {
+        use crate::media::are_media_kinds_stack_compatible;
+
+        let conn = self.lock_conn()?;
+        let anchor_id = format_swift_uuid(&anchor.id);
+        let group_id = anchor
+            .version_stack()
+            .map(|stack| format_swift_uuid(&stack.group_id));
+        let query = query.trim().to_lowercase();
+        let visual = [
+            MediaKind::Image,
+            MediaKind::AnimatedImage,
+            MediaKind::DesignFile,
+        ];
+        let kinds = if are_media_kinds_stack_compatible(anchor.media_kind, MediaKind::Image) {
+            visual.map(|kind| kind.raw_value())
+        } else {
+            [anchor.media_kind.raw_value(); 3]
+        };
+        let mut stmt = conn.prepare(
+            "SELECT payload, title,
+                    CASE WHEN ?6 THEN json_extract(CAST(payload AS TEXT), '$.fileName') END
+             FROM assets
+             WHERE trashed=0 AND id<>?1 AND kind IN (?2, ?3, ?4)
+               AND (?5 IS NULL OR json_extract(CAST(payload AS TEXT),
+                   '$.richMetadata.versionStack.groupID') IS NOT ?5)
+             ORDER BY created DESC, id",
+        )?;
+        let mut rows = stmt.query(params![
+            anchor_id,
+            kinds[0],
+            kinds[1],
+            kinds[2],
+            group_id,
+            !query.is_empty()
+        ])?;
+        let mut candidates = Vec::new();
+        while candidates.len() < limit {
+            let Some(row) = rows.next()? else { break };
+            if !query.is_empty() {
+                let title: String = row.get(1)?;
+                let file_name: Option<String> = row.get(2)?;
+                if !title.to_lowercase().contains(&query)
+                    && !file_name.is_some_and(|name| name.to_lowercase().contains(&query))
+                {
+                    continue;
+                }
+            }
+            let payload: Vec<u8> = row.get(0)?;
+            candidates.push(serde_json::from_slice(&payload)?);
+        }
+        Ok(candidates)
     }
 
     pub fn fetch_assets_by_ids(&self, ids: &[Uuid]) -> CoreResult<Vec<AssetRecord>> {
@@ -1865,6 +2005,10 @@ impl LibraryDatabase {
 
     pub fn protected_asset_ids(&self) -> CoreResult<HashSet<Uuid>> {
         let conn = self.lock_conn()?;
+        Self::protected_asset_ids_conn(&conn)
+    }
+
+    fn protected_asset_ids_conn(conn: &Connection) -> CoreResult<HashSet<Uuid>> {
         let mut stmt = conn.prepare(
             "SELECT id FROM assets WHERE pinned=1
              UNION SELECT asset_id FROM board_assets a JOIN boards b ON a.board_id=b.id WHERE b.pinned=1",
@@ -1878,6 +2022,20 @@ impl LibraryDatabase {
             }
         }
         Ok(out)
+    }
+
+    fn is_protected_asset_conn(conn: &Connection, id: Uuid) -> CoreResult<bool> {
+        let key = format_swift_uuid(&id);
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM assets WHERE id=?1 AND pinned=1
+                 UNION SELECT 1 FROM board_assets a JOIN boards b ON a.board_id=b.id WHERE a.asset_id=?1 AND b.pinned=1
+                 LIMIT 1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
     }
 
     /// Returns all non-trashed `WebBookmark` assets currently carrying an attached video file in
@@ -2227,6 +2385,25 @@ impl LibraryDatabase {
         Self::touch_original_conn(&conn, id, now)
     }
 
+    /// Updates `original_cache` access timestamps for all `ids` inside a single SQLite transaction
+    /// so batch clipboard copies and exports never pay per-asset transaction overhead.
+    pub fn touch_originals_batch(&self, ids: &[Uuid], now: DateTime<Utc>) -> CoreResult<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let ts = now.timestamp_millis() as f64 / 1000.0;
+        let mut seen = HashSet::with_capacity(ids.len());
+        self.with_transaction(|conn| {
+            let mut stmt = conn.prepare("INSERT OR REPLACE INTO original_cache VALUES (?1, ?2)")?;
+            for &id in ids {
+                if seen.insert(id) {
+                    stmt.execute(params![format_swift_uuid(&id), ts])?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn touch_original_conn(conn: &Connection, id: Uuid, now: DateTime<Utc>) -> CoreResult<()> {
         let ts = now.timestamp_millis() as f64 / 1000.0;
         conn.execute(
@@ -2236,8 +2413,46 @@ impl LibraryDatabase {
         Ok(())
     }
 
+    pub fn pending_content_asset_ids(
+        &self,
+        after_seq: i64,
+        matching: Option<Uuid>,
+    ) -> CoreResult<HashSet<Uuid>> {
+        let conn = self.lock_conn()?;
+        Self::pending_content_asset_ids_conn(&conn, after_seq, matching)
+    }
+
+    fn pending_content_asset_ids_conn(
+        conn: &Connection,
+        after_seq: i64,
+        matching: Option<Uuid>,
+    ) -> CoreResult<HashSet<Uuid>> {
+        let mut stmt = conn.prepare("SELECT payload FROM sync_ops WHERE seq>?1 ORDER BY seq")?;
+        let rows = stmt.query_map(params![after_seq], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            let bytes = row?;
+            let Ok(op) = serde_json::from_slice::<SyncOperation>(&bytes) else {
+                continue;
+            };
+            if op.project_location == Some(false) {
+                continue;
+            }
+            if let SyncOperationChange::Asset(delta) = op.change {
+                if delta.touches_content() && matching.is_none_or(|target| target == delta.id) {
+                    out.insert(delta.id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn original_access_times(&self) -> CoreResult<HashMap<Uuid, DateTime<Utc>>> {
         let conn = self.lock_conn()?;
+        Self::original_access_times_conn(&conn)
+    }
+
+    fn original_access_times_conn(conn: &Connection) -> CoreResult<HashMap<Uuid, DateTime<Utc>>> {
         let mut stmt = conn.prepare("SELECT asset_id, accessed_at FROM original_cache")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
         let mut out = HashMap::new();
@@ -2251,6 +2466,23 @@ impl LibraryDatabase {
             }
         }
         Ok(out)
+    }
+
+    pub fn remove_original_cache_entries(&self, ids: &[Uuid]) -> CoreResult<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.with_transaction(|conn| Self::remove_original_cache_entries_conn(conn, ids))
+    }
+
+    fn remove_original_cache_entries_conn(conn: &Connection, ids: &[Uuid]) -> CoreResult<()> {
+        for id in ids {
+            conn.execute(
+                "DELETE FROM original_cache WHERE asset_id=?1",
+                params![format_swift_uuid(id)],
+            )?;
+        }
+        Ok(())
     }
 
     // =========================================================================
@@ -2556,6 +2788,26 @@ impl LibraryDatabase {
     where
         F: FnOnce(&AssetRecord) -> CoreResult<bool>,
     {
+        self.persist_remote_media_after_seq_tx(
+            rendered,
+            matching,
+            sync_thumbnails,
+            0,
+            install_original,
+        )
+    }
+
+    pub fn persist_remote_media_after_seq_tx<F>(
+        &self,
+        rendered: &AssetRecord,
+        matching: Option<&AssetRecord>,
+        sync_thumbnails: bool,
+        after_content_seq: i64,
+        install_original: F,
+    ) -> CoreResult<Option<AssetRecord>>
+    where
+        F: FnOnce(&AssetRecord) -> CoreResult<bool>,
+    {
         self.with_transaction(|conn| {
             if Self::is_tombstoned_conn(conn, "asset", rendered.id)? {
                 return Ok(None);
@@ -2566,13 +2818,33 @@ impl LibraryDatabase {
                         return Ok(None);
                     }
                 }
+                if matching.and_then(|m| m.drive_file_id.as_ref()).is_some()
+                    && rendered.content_hash != current.content_hash
+                    && Self::pending_content_asset_ids_conn(
+                        conn,
+                        after_content_seq,
+                        Some(current.id),
+                    )?
+                    .contains(&current.id)
+                {
+                    return Err(CoreError::InvalidOperation(
+                        "本机原文件在同步期间有新改动。请重试同步。".to_string(),
+                    ));
+                }
                 let mut merged = current.clone();
                 merged.drive_file_id = rendered.drive_file_id.clone();
                 merged.content_hash = rendered.content_hash.clone();
                 merged.file_size_bytes = rendered.file_size_bytes;
                 merged.mime_type = rendered.mime_type.clone();
-                merged.pixel_width = rendered.pixel_width;
-                merged.pixel_height = rendered.pixel_height;
+                if current.media_kind != MediaKind::WebBookmark
+                    || matching.is_some_and(|m| {
+                        current.pixel_width == m.pixel_width
+                            && current.pixel_height == m.pixel_height
+                    })
+                {
+                    merged.pixel_width = rendered.pixel_width;
+                    merged.pixel_height = rendered.pixel_height;
+                }
                 if rendered.duration_seconds.is_some() {
                     merged.duration_seconds = rendered.duration_seconds;
                 }
@@ -2623,16 +2895,119 @@ impl LibraryDatabase {
         })
     }
 
+    /// Atomically persists a divergent remote version as a new independent asset, appends the
+    /// pending conflict stack task (`sync.pendingConflictStacks`), and checkpoints the remote
+    /// file snapshot (`<scope>.capturedConflicts`) so restarts never capture it twice.
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_conflict_tx<F, M>(
+        &self,
+        existing_id: Uuid,
+        remote_file: &RemoteDriveFile,
+        rendered_copy: &AssetRecord,
+        sync_thumbnails: bool,
+        checkpoint_key: &str,
+        install_original: F,
+        local_modified_at: M,
+    ) -> CoreResult<Option<SyncContentConflict>>
+    where
+        F: FnOnce(&AssetRecord) -> CoreResult<()>,
+        M: FnOnce(&AssetRecord) -> Option<DateTime<Utc>>,
+    {
+        self.with_transaction(|conn| {
+            let Some(latest) = Self::asset_by_id_conn(conn, existing_id)? else {
+                return Ok(None);
+            };
+            if latest.drive_file_id.as_deref() != Some(remote_file.id.as_str()) {
+                return Ok(None);
+            }
+            let mut copy = rendered_copy.clone();
+            copy.folder_id = latest.folder_id;
+            copy.drive_file_id = None;
+            install_original(&copy)?;
+            copy.is_local_original_cached = true;
+            let _ = Self::save_asset_locally_conn(conn, &copy, true)?;
+            Self::touch_original_conn(conn, copy.id, Utc::now())?;
+            if sync_thumbnails {
+                Self::mark_projection_conn(conn, "thumbnails", copy.id)?;
+            }
+
+            let conflict = SyncContentConflict {
+                existing_id: latest.id,
+                conflict_id: copy.id,
+                local_modified_at: local_modified_at(&latest).unwrap_or(latest.updated_at),
+                remote_modified_at: remote_file.modified_time,
+            };
+            let mut pending: Vec<SyncContentConflict> =
+                Self::state_conn(conn, SyncContentConflict::PENDING_STATE_KEY)?.unwrap_or_default();
+            pending.push(conflict.clone());
+            Self::set_state_conn(conn, SyncContentConflict::PENDING_STATE_KEY, Some(&pending))?;
+
+            let mut captured: BTreeMap<String, RemoteDriveFile> =
+                Self::state_conn(conn, checkpoint_key)?.unwrap_or_default();
+            captured.insert(remote_file.id.clone(), remote_file.clone());
+            Self::set_state_conn(conn, checkpoint_key, Some(&captured))?;
+
+            Ok(Some(conflict))
+        })
+    }
+
+    pub fn commit_inventory_and_clear_conflicts_tx<T: Serialize>(
+        &self,
+        inventory_key: &str,
+        inventory: &T,
+        conflict_checkpoint_key: &str,
+    ) -> CoreResult<()> {
+        self.with_transaction(|conn| {
+            Self::set_state_conn(conn, inventory_key, Some(inventory))?;
+            Self::set_state_conn::<BTreeMap<String, RemoteDriveFile>>(
+                conn,
+                conflict_checkpoint_key,
+                None,
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn remove_pending_content_conflict_tx(&self, conflict_id: Uuid) -> CoreResult<()> {
+        self.with_transaction(|conn| {
+            let remaining: Vec<SyncContentConflict> =
+                Self::state_conn(conn, SyncContentConflict::PENDING_STATE_KEY)?.unwrap_or_default();
+            let filtered: Vec<SyncContentConflict> = remaining
+                .into_iter()
+                .filter(|c| c.conflict_id != conflict_id)
+                .collect();
+            if filtered.is_empty() {
+                Self::set_state_conn::<Vec<SyncContentConflict>>(
+                    conn,
+                    SyncContentConflict::PENDING_STATE_KEY,
+                    None,
+                )?;
+            } else {
+                Self::set_state_conn(
+                    conn,
+                    SyncContentConflict::PENDING_STATE_KEY,
+                    Some(&filtered),
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// Atomically installs a downloaded remote original and marks `is_local_original_cached = true`
-    /// on the latest committed `AssetRecord` inside a single SQLite transaction.
-    pub fn install_downloaded_original_tx<F>(
+    /// on the latest committed `AssetRecord` inside a single SQLite transaction, protecting
+    /// any pending local content bytes from being overwritten by stale remote data.
+    pub fn install_downloaded_original_tx<C, H, F>(
         &self,
         asset_id: Uuid,
         remote_id: &str,
         has_override: bool,
+        check_cached: C,
+        staged_sha256: H,
         install_fn: F,
     ) -> CoreResult<PathBuf>
     where
+        C: FnOnce(&AssetRecord) -> Option<PathBuf>,
+        H: FnOnce() -> CoreResult<String>,
         F: FnOnce(&AssetRecord) -> CoreResult<PathBuf>,
     {
         self.with_transaction(|conn| {
@@ -2640,6 +3015,17 @@ impl LibraryDatabase {
                 .ok_or_else(|| CoreError::NotFound(format_swift_uuid(&asset_id)))?;
             if !has_override && current.drive_file_id.as_deref() != Some(remote_id) {
                 return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
+            }
+            if Self::pending_content_asset_ids_conn(conn, 0, Some(asset_id))?.contains(&asset_id) {
+                if let Some(cached) = check_cached(&current) {
+                    return Ok(cached);
+                }
+                let actual = staged_sha256()?;
+                if actual != current.content_hash {
+                    return Err(CoreError::InvalidOperation(
+                        "待同步的原文件不可用或内容已变化。恢复原文件后请重试同步。".to_string(),
+                    ));
+                }
             }
             let path = install_fn(&current)?;
             current.is_local_original_cached = true;
@@ -2659,6 +3045,33 @@ impl LibraryDatabase {
         uploaded_id: &str,
         uploaded_name: &str,
     ) -> CoreResult<bool> {
+        let (deleted, err) = self.bind_uploaded_asset_with_rename_tx(
+            asset_id,
+            expected_file_name,
+            uploaded_id,
+            uploaded_name,
+            None::<fn(&AssetRecord, &AssetRecord) -> CoreResult<()>>,
+        )?;
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok(deleted)
+    }
+
+    /// Same as `bind_uploaded_asset_tx`, optionally renaming the local cached original when the
+    /// remote rename/move produced an updated actual filename. If local cache rename fails,
+    /// keeps the new remote identity and old local filename and returns the rename error.
+    pub fn bind_uploaded_asset_with_rename_tx<F>(
+        &self,
+        asset_id: Uuid,
+        expected_file_name: &str,
+        uploaded_id: &str,
+        uploaded_name: &str,
+        rename_cached_original: Option<F>,
+    ) -> CoreResult<(bool, Option<CoreError>)>
+    where
+        F: FnOnce(&AssetRecord, &AssetRecord) -> CoreResult<()>,
+    {
         self.with_transaction(|conn| {
             let Some(mut current) = Self::asset_by_id_conn(conn, asset_id)? else {
                 Self::set_state_conn(conn, &format!("deleted.drive.{uploaded_id}"), Some(&true))?;
@@ -2670,14 +3083,216 @@ impl LibraryDatabase {
                     },
                     true,
                 )?;
-                return Ok(true);
+                return Ok((true, None));
             };
+            let before = current.clone();
             current.drive_file_id = Some(uploaded_id.to_string());
             if current.file_name == expected_file_name {
                 current.file_name = uploaded_name.to_string();
             }
+            if current == before {
+                return Ok((false, None));
+            }
+            let mut cache_rename_err: Option<CoreError> = None;
+            if let Some(rename_fn) = rename_cached_original {
+                if current.file_name != before.file_name {
+                    if let Err(err) = rename_fn(&before, &current) {
+                        current.file_name = before.file_name;
+                        cache_rename_err = Some(err);
+                    }
+                }
+            }
             let _ = Self::save_asset_locally_conn(conn, &current, false)?;
-            Ok(false)
+            Ok((false, cache_rename_err))
+        })
+    }
+
+    /// Transactionally commits an external-edit refresh after off-thread hashing and staging
+    /// render: re-validates asset state, merges ONLY technical derived fields while preserving
+    /// concurrent user edits and unknown metadata keys, records a projecting content op, updates
+    /// `document_content_cache` + FTS5, touches `original_cache`, and publishes staged thumbnails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_external_original_refresh_tx<V, P>(
+        &self,
+        rendered: &AssetRecord,
+        parsed_document: Option<&crate::media::document_parser::ParsedDocumentBundle>,
+        previous_content_hash: &str,
+        publishes_thumbnails: bool,
+        sync_thumbnails: bool,
+        revalidate: V,
+        publish_thumbnails: P,
+    ) -> CoreResult<Option<AssetRecord>>
+    where
+        V: FnOnce(&AssetRecord) -> CoreResult<bool>,
+        P: FnOnce(Uuid) -> CoreResult<()>,
+    {
+        self.with_transaction(|conn| {
+            let Some(mut current) = Self::asset_by_id_conn(conn, rendered.id)? else {
+                return Ok(None);
+            };
+            if current.is_trashed
+                || current.media_kind == MediaKind::WebBookmark
+                || current.content_hash != previous_content_hash
+            {
+                return Ok(None);
+            }
+            if !revalidate(&current)? {
+                return Ok(None);
+            }
+
+            current.content_hash = rendered.content_hash.clone();
+            current.file_size_bytes = rendered.file_size_bytes;
+            if publishes_thumbnails {
+                current.mime_type = rendered.mime_type.clone();
+                current.pixel_width = rendered.pixel_width;
+                current.pixel_height = rendered.pixel_height;
+                current.duration_seconds = rendered.duration_seconds;
+                current.waveform_peaks = rendered.waveform_peaks.clone();
+                current.dominant_colors = rendered.dominant_colors.clone();
+                if let Some(ref incoming_meta) = rendered.rich_metadata {
+                    current.rich_metadata = Some(AssetRichMetadata::merge_refreshed(
+                        current.rich_metadata.as_ref(),
+                        incoming_meta,
+                    ));
+                }
+                if parsed_document.is_some() {
+                    let excerpt = rendered
+                        .rich_metadata
+                        .as_ref()
+                        .and_then(|m| m.text_excerpt.clone());
+                    current
+                        .rich_metadata
+                        .get_or_insert_with(AssetRichMetadata::default)
+                        .text_excerpt = excerpt;
+                }
+            }
+
+            let saved = Self::save_asset_locally_conn(conn, &current, true)?;
+            if let Some(parsed) = parsed_document {
+                let mut payload = parsed.payload.clone();
+                payload.asset_id = saved.id;
+                payload.title = saved.title.clone();
+                Self::upsert_document_content_cache_conn(
+                    conn,
+                    saved.id,
+                    &saved.content_hash,
+                    &payload,
+                    parsed.simhash64,
+                )?;
+            }
+            Self::touch_original_conn(conn, saved.id, Utc::now())?;
+            if publishes_thumbnails {
+                if sync_thumbnails {
+                    Self::mark_projection_conn(conn, "thumbnails", saved.id)?;
+                }
+                publish_thumbnails(saved.id)?;
+            }
+            Ok(Some(saved))
+        })
+    }
+
+    /// Transactionally renames an asset's `fileName` to match `to_title` and moves its locally
+    /// cached original in lockstep, rolling back the metadata change if the filesystem rename fails.
+    pub fn rename_original_file_tx<C, R>(
+        &self,
+        asset_id: Uuid,
+        to_title: &str,
+        compute_file_name: C,
+        rename_cached: R,
+    ) -> CoreResult<AssetRecord>
+    where
+        C: FnOnce(&str, &str) -> String,
+        R: FnOnce(&AssetRecord, &AssetRecord) -> CoreResult<()>,
+    {
+        self.with_transaction(|conn| {
+            let mut asset = Self::asset_by_id_conn(conn, asset_id)?
+                .ok_or_else(|| CoreError::NotFound(format_swift_uuid(&asset_id)))?;
+            if asset.media_kind == MediaKind::WebBookmark {
+                return Ok(asset);
+            }
+            let new_file_name = compute_file_name(&asset.file_name, to_title);
+            if new_file_name == asset.file_name {
+                return Ok(asset);
+            }
+            let before = asset.clone();
+            asset.file_name = new_file_name;
+            let updated = Self::save_asset_locally_conn(conn, &asset, true)?;
+            rename_cached(&before, &updated)?;
+            Ok(updated)
+        })
+    }
+
+    pub(crate) fn content_protected_from_eviction_conn(
+        conn: &Connection,
+        config: Option<&DriveSyncConfig>,
+        bound: &HashSet<Uuid>,
+    ) -> CoreResult<HashSet<Uuid>> {
+        let pending = Self::pending_content_asset_ids_conn(conn, 0, None)?;
+        let has_sync_destination = config.is_some_and(|cfg| {
+            cfg.enabled_backends().iter().any(|b| {
+                b.mode != DriveTransportMode::LocalOnly || !b.local_library_path.trim().is_empty()
+            })
+        });
+        if has_sync_destination {
+            Ok(pending)
+        } else {
+            Ok(pending.intersection(bound).copied().collect())
+        }
+    }
+
+    /// Executes cache eviction candidate re-verification, filesystem removal, and DB writeback
+    /// inside ONE SQLite transaction so concurrent edits or pins never race with eviction.
+    #[allow(clippy::type_complexity)]
+    pub fn evict_cache_candidates_tx<F>(
+        &self,
+        candidates: &[(Uuid, PathBuf, bool)],
+        mut evict_one: F,
+    ) -> CoreResult<(Vec<Uuid>, usize)>
+    where
+        F: FnMut(&mut AssetRecord, &Path, bool, Option<DateTime<Utc>>) -> CoreResult<Option<bool>>,
+    {
+        self.with_transaction(|conn| {
+            let sync_cfg: Option<DriveSyncConfig> = Self::state_conn(conn, "driveConfig")?;
+            let bound: HashSet<Uuid> = Self::asset_drive_bindings_conn(conn)?
+                .into_iter()
+                .map(|(_, id)| id)
+                .collect();
+            let pending_content =
+                Self::content_protected_from_eviction_conn(conn, sync_cfg.as_ref(), &bound)?;
+            let last_touched = Self::original_access_times_conn(conn)?;
+            let mut reverted_bookmarks = Vec::new();
+            let mut evicted_other = 0usize;
+            let mut uncached_ids = Vec::new();
+
+            for (asset_id, expected_path, is_bookmark_video) in candidates {
+                if pending_content.contains(asset_id) {
+                    continue;
+                }
+                let Some(mut asset) = Self::asset_by_id_conn(conn, *asset_id)? else {
+                    continue;
+                };
+                if Self::is_protected_asset_conn(conn, *asset_id)? {
+                    continue;
+                }
+                let touched = last_touched.get(asset_id).copied();
+                match evict_one(&mut asset, expected_path, *is_bookmark_video, touched)? {
+                    Some(true) => {
+                        // Reverted bookmark video to online stub
+                        let _ = Self::save_asset_locally_conn(conn, &asset, true)?;
+                        reverted_bookmarks.push(*asset_id);
+                    }
+                    Some(false) => {
+                        // Evicted cloud-backed original
+                        asset.is_local_original_cached = false;
+                        Self::put_asset_conn(conn, &asset)?;
+                        uncached_ids.push(*asset_id);
+                        evicted_other += 1;
+                    }
+                    None => {}
+                }
+            }
+            Self::remove_original_cache_entries_conn(conn, &uncached_ids)?;
+            Ok((reverted_bookmarks, evicted_other))
         })
     }
 
@@ -3018,6 +3633,28 @@ impl LibraryDatabase {
 
     pub fn save_board_locally(&self, board: &MoodboardDocument) -> CoreResult<MoodboardDocument> {
         self.with_transaction(|conn| Self::save_board_locally_conn(conn, board))
+    }
+
+    pub fn save_board_edit_locally(
+        &self,
+        board: &MoodboardDocument,
+        base: &MoodboardDocument,
+    ) -> CoreResult<MoodboardDocument> {
+        if base.id != board.id {
+            return Err(CoreError::InvalidOperation(
+                "Board edit baseline ID mismatch".into(),
+            ));
+        }
+        let delta = BoardChanges::diff(board, Some(base))?;
+        self.with_transaction(|conn| {
+            let not_found = || CoreError::NotFound(format_swift_uuid(&board.id));
+            let current = Self::board_by_id_conn(conn, board.id)?.ok_or_else(not_found)?;
+            if delta.is_empty() {
+                return Ok(current);
+            }
+            Self::record_conn(conn, SyncOperationChange::Board(delta), true)?;
+            Self::board_by_id_conn(conn, board.id)?.ok_or_else(not_found)
+        })
     }
 
     fn save_board_locally_conn(
@@ -3454,6 +4091,8 @@ impl LibraryDatabase {
     }
 
     /// Applies an entire pulled operation shard and persists updated device cursors atomically.
+    /// Protects any asset with pending local content operations so a newer remote HLC cannot
+    /// overwrite queued local technical metadata before its bytes are uploaded.
     pub fn apply_op_shard<T: Serialize>(
         &self,
         ops_to_apply: &[SyncOperation],
@@ -3461,12 +4100,55 @@ impl LibraryDatabase {
         cursor_state_key: &str,
         cursors: &T,
     ) -> CoreResult<()> {
+        let updated_content_ids: HashSet<Uuid> = ops_to_apply
+            .iter()
+            .filter_map(|op| match &op.change {
+                SyncOperationChange::Asset(delta) if delta.touches_content() => Some(delta.id),
+                _ => None,
+            })
+            .collect();
         self.with_transaction(|conn| {
+            let local_content: Vec<AssetRecord> = if updated_content_ids.is_empty() {
+                Vec::new()
+            } else {
+                let pending = Self::pending_content_asset_ids_conn(conn, 0, None)?;
+                let mut snapshots = Vec::new();
+                for id in pending.intersection(&updated_content_ids) {
+                    if let Some(local) = Self::asset_by_id_conn(conn, *id)? {
+                        snapshots.push(local);
+                    }
+                }
+                snapshots
+            };
             for op in ops_to_apply {
                 Self::apply_op_conn(conn, op)?;
             }
             for (key, op) in deferred_disabled_vectors {
                 Self::set_state_conn(conn, key, Some(op))?;
+            }
+            for local in local_content {
+                let Some(mut current) = Self::asset_by_id_conn(conn, local.id)? else {
+                    continue;
+                };
+                if current.content_hash == local.content_hash {
+                    continue;
+                }
+                current.content_hash = local.content_hash;
+                current.file_size_bytes = local.file_size_bytes;
+                current.mime_type = local.mime_type;
+                current.media_kind = local.media_kind;
+                current.pixel_width = local.pixel_width;
+                current.pixel_height = local.pixel_height;
+                current.duration_seconds = local.duration_seconds;
+                current.waveform_peaks = local.waveform_peaks;
+                current.dominant_colors = local.dominant_colors;
+                if let Some(ref technical) = local.rich_metadata {
+                    current.rich_metadata = Some(AssetRichMetadata::merge_refreshed(
+                        current.rich_metadata.as_ref(),
+                        technical,
+                    ));
+                }
+                let _ = Self::save_asset_locally_conn(conn, &current, true)?;
             }
             Self::set_state_conn(conn, cursor_state_key, Some(cursors))?;
             Ok(())
@@ -3843,7 +4525,15 @@ impl LibraryDatabase {
                 Self::tombstone_conn(conn, "asset", *id, stamp)?;
                 Self::remove_asset_conn(conn, *id)?;
                 let id_str = format_swift_uuid(id);
-                Self::set_state_conn(conn, &format!("media.cleanup.{id_str}"), Some(&true))?;
+                if let Some(ref ex) = existing {
+                    Self::set_state_conn(
+                        conn,
+                        &format!("media.cleanup.{id_str}"),
+                        Some(&ex.file_name),
+                    )?;
+                } else {
+                    Self::set_state_conn(conn, &format!("media.cleanup.{id_str}"), Some(&true))?;
+                }
                 Self::set_state_conn::<Vec<SyncOperation>>(
                     conn,
                     &format!("deferred.vector.{id_str}"),
@@ -4064,7 +4754,11 @@ impl LibraryDatabase {
             }
         }
         Self::remove_asset_conn(conn, asset.id)?;
-        Self::set_state_conn(conn, &format!("media.cleanup.{old_str}"), Some(&true))?;
+        Self::set_state_conn(
+            conn,
+            &format!("media.cleanup.{old_str}"),
+            Some(&asset.file_name),
+        )?;
         Ok(())
     }
 
@@ -4093,36 +4787,59 @@ impl LibraryDatabase {
         Ok(board)
     }
 
-    /// Returns all asset IDs queued for media cleanup and clears their `media.cleanup.*` markers.
-    pub fn drain_media_cleanup_ids(&self) -> CoreResult<HashSet<Uuid>> {
+    /// Returns all asset IDs queued for media cleanup along with optional last-known filenames
+    /// (decoding both string `fileName` markers from Swift/modern Rust and legacy `bool(true)`
+    /// markers) and clears their `media.cleanup.*` markers.
+    pub fn drain_media_cleanup_entries(&self) -> CoreResult<HashMap<Uuid, Option<String>>> {
         self.with_transaction(|conn| {
-            let entries = Self::states_with_prefix_conn::<bool>(conn, "media.cleanup.")?;
-            let mut ids = HashSet::new();
-            for (key, _) in entries {
+            let entries =
+                Self::states_with_prefix_conn::<serde_json::Value>(conn, "media.cleanup.")?;
+            let mut out = HashMap::new();
+            for (key, value) in entries {
                 if let Some(suffix) = key.strip_prefix("media.cleanup.") {
                     if let Ok(uuid) = Uuid::parse_str(suffix) {
-                        ids.insert(uuid);
+                        let file_name =
+                            value.as_str().map(str::to_string).filter(|s| !s.is_empty());
+                        out.insert(uuid, file_name);
                     }
                 }
                 Self::set_state_conn::<bool>(conn, &key, None)?;
             }
-            Ok(ids)
+            Ok(out)
+        })
+    }
+
+    /// Returns all asset IDs queued for media cleanup and clears their `media.cleanup.*` markers.
+    pub fn drain_media_cleanup_ids(&self) -> CoreResult<HashSet<Uuid>> {
+        Ok(self.drain_media_cleanup_entries()?.into_keys().collect())
+    }
+
+    /// Re-queues `media.cleanup.*` markers with optional filenames for assets whose on-disk files
+    /// were transiently locked during Windows cleanup so a subsequent sweep finishes unlinking them.
+    pub fn requeue_media_cleanup_entries(
+        &self,
+        entries: &HashMap<Uuid, Option<String>>,
+    ) -> CoreResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.with_transaction(|conn| {
+            for (id, file_name) in entries {
+                let key = format!("media.cleanup.{}", format_swift_uuid(id));
+                match file_name {
+                    Some(name) if !name.is_empty() => Self::set_state_conn(conn, &key, Some(name))?,
+                    _ => Self::set_state_conn(conn, &key, Some(&true))?,
+                }
+            }
+            Ok(())
         })
     }
 
     /// Re-queues `media.cleanup.*` markers for assets whose on-disk files were transiently locked
     /// during Windows cleanup so a subsequent sweep finishes unlinking them.
     pub fn requeue_media_cleanup_ids(&self, ids: &HashSet<Uuid>) -> CoreResult<()> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        self.with_transaction(|conn| {
-            for id in ids {
-                let key = format!("media.cleanup.{}", format_swift_uuid(id));
-                Self::set_state_conn(conn, &key, Some(&true))?;
-            }
-            Ok(())
-        })
+        let map = ids.iter().map(|&id| (id, None)).collect();
+        self.requeue_media_cleanup_entries(&map)
     }
 }
 

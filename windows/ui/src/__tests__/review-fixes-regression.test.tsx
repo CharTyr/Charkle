@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { emit } from '@tauri-apps/api/event';
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { InMemoryMockTransport, setTransport } from '../api/transport';
+import { InMemoryMockTransport, setTransport, TauriTransport } from '../api/transport';
 import {
   isAllowedVideoEmbedUrl,
   parseSafeExternalUrl,
@@ -157,8 +159,94 @@ describe('Code Review Fixes Regression Suite', () => {
   });
 
   afterEach(() => {
+    clearMocks();
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  it('updates the library index and sidebar when a filter supersedes the visible refresh', async () => {
+    const matching = makeAsset({ id: 'matching', title: 'Cobalt' });
+    const other = makeAsset({ id: 'other', title: 'Ochre' });
+    let finishIndex!: (assets: AssetRecord[]) => void;
+    let finishInbox!: (count: number) => void;
+    const index = new Promise<AssetRecord[]>((resolve) => { finishIndex = resolve; });
+    const inbox = new Promise<number>((resolve) => { finishInbox = resolve; });
+    vi.spyOn(mock, 'fetchAssets').mockImplementation(async (criteria) => {
+      if (criteria.includeTrashed) return index;
+      return criteria.searchQuery ? [matching] : [matching, other];
+    });
+    vi.spyOn(mock, 'inboxCount').mockReturnValue(inbox);
+
+    const destination = { type: 'allItems' } as const;
+    const refresh = useLibraryStore.getState().refreshAll(destination);
+    const filter = useLibraryStore.getState().setCriteria({ searchQuery: 'Cobalt' }, destination);
+    finishIndex([matching, other]);
+    finishInbox(2);
+    await Promise.all([refresh, filter]);
+
+    expect(useLibraryStore.getState().assets.map((asset) => asset.id)).toEqual(['matching']);
+    expect(useLibraryStore.getState().allAssets.map((asset) => asset.id)).toEqual(['matching', 'other']);
+    expect(useLibraryStore.getState().inboxCount).toBe(2);
+  });
+
+  it('preserves a concurrent board append across debounced edits, undo, and viewport saves', async () => {
+    const board = await useMoodboardStore.getState().createBoard('Original');
+    useMoodboardStore.getState().addNoteNode();
+    await useMoodboardStore.getState().flushPendingSaves();
+    const base = (await mock.fetchBoard(board.id))!;
+    const external = { ...base.nodes[0], id: 'external-note' };
+    await mock.saveBoard({ ...base, nodes: [...base.nodes, external] }, base);
+
+    useMoodboardStore.getState().mutateActiveBoard((doc) => ({ ...doc, title: 'Renamed' }));
+    useMoodboardStore.getState().mutateActiveBoard((doc) => ({ ...doc, nodes: [] }));
+    await useMoodboardStore.getState().flushPendingSaves();
+    expect(await mock.fetchBoard(board.id)).toMatchObject({ title: 'Renamed', nodes: [external] });
+
+    useMoodboardStore.getState().undo();
+    await useMoodboardStore.getState().flushPendingSaves();
+    useMoodboardStore.getState().persistViewportQuietly({ x: 90, y: 40 }, 1.4);
+    await useMoodboardStore.getState().flushPendingSaves();
+    const saved = await mock.fetchBoard(board.id);
+    expect(saved).toMatchObject({ viewportCenter: { x: 90, y: 40 }, viewportZoom: 1.4 });
+    expect(new Set(saved?.nodes.map((node) => node.id))).toEqual(new Set([base.nodes[0].id, external.id]));
+  });
+
+  it('receives queued main-window actions on subscription and acknowledges them in order', async () => {
+    const pending: Array<{ id: number; action: Record<string, unknown> }> = [
+      { id: 1, action: { type: 'navigate', destination: { action: 'openFolder', id: 'folder' } } },
+      { id: 2, action: { type: 'openAsset', assetId: 'asset', openQuickLook: true } },
+    ];
+    const acknowledged: number[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd !== 'pending_main_actions') throw new Error(`Unexpected command ${cmd}`);
+      const id = (args as { acknowledgedId?: number } | undefined)?.acknowledgedId;
+      if (id !== undefined) {
+        expect(id).toBe(pending.shift()?.id);
+        acknowledged.push(id);
+      }
+      return pending[0] ?? null;
+    }, { shouldMockEvents: true });
+    const navigate = vi.fn();
+    const openAsset = vi.fn();
+    const checkUpdates = vi.fn();
+    const stop = await new TauriTransport().subscribeEvents({
+      onDeepLinkNavigate: navigate,
+      onMainOpenAsset: openAsset,
+      onMainCheckUpdates: checkUpdates,
+    });
+    try {
+      await waitFor(() => expect(acknowledged).toEqual([1, 2]));
+      expect(navigate).toHaveBeenCalledExactlyOnceWith({ action: 'openFolder', id: 'folder' });
+      expect(openAsset).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        assetId: 'asset', openQuickLook: true,
+      }));
+      pending.push({ id: 3, action: { type: 'checkUpdates' } });
+      await emit('main:actions-available');
+      await waitFor(() => expect(acknowledged).toEqual([1, 2, 3]));
+      expect(checkUpdates).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+    }
   });
 
   // -------------------------------------------------------------------------

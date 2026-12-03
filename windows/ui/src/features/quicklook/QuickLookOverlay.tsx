@@ -2292,15 +2292,7 @@ export const QuickLookOverlay: React.FC = () => {
                               icon={<Copy16Regular className="w-4 h-4" />}
                               shortcut="Ctrl+C"
                               onSelect={() =>
-                                void transport
-                                  .copyAssetsToClipboard([asset.id])
-                                  .then(() => pushToast({ message: '已拷贝到剪贴板', tone: 'success' }))
-                                  .catch((err) =>
-                                    pushToast({
-                                      message: err instanceof Error ? err.message : '无法拷贝文件',
-                                      tone: 'error',
-                                    }),
-                                  )
+                                void useLibraryStore.getState().copyAssetsWithFeedback([asset.id])
                               }
                             >
                               拷贝文件

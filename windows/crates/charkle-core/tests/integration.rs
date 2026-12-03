@@ -3,6 +3,8 @@
 //! Consolidating all suites under a single Cargo integration target avoids linking
 //! 12 separate multi-hundred-MB test executables in parallel during `cargo test`.
 
+#[path = "integration/batch_original_export_tests.rs"]
+mod batch_original_export_tests;
 #[path = "integration/database_tests.rs"]
 mod database_tests;
 #[path = "integration/document_and_version_stack_tests.rs"]
@@ -17,6 +19,8 @@ mod media_pipeline_tests;
 mod pinterest_integration_tests;
 #[path = "integration/pureref_codec_tests.rs"]
 mod pureref_codec_tests;
+#[path = "integration/readable_originals_edit_sync_import_tests.rs"]
+mod readable_originals_edit_sync_import_tests;
 #[path = "integration/sync_engine_tests.rs"]
 mod sync_engine_tests;
 #[path = "integration/v150_video_web_parser_tests.rs"]

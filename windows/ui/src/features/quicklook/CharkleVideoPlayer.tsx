@@ -183,6 +183,19 @@ function platformDisplayName(platform: VideoAuthPlatform | null | undefined): st
   return '平台';
 }
 
+/**
+ * Extracts an expired/rejected HTTP status (`403` / `410`) from a Shaka error payload or thrown
+ * `player.load()` error so the caller can refresh short-lived signed CDN URLs in place.
+ */
+function extractShakaExpiredHttpStatus(err: unknown): number | undefined {
+  const detail = err as { data?: unknown[] } | null | undefined;
+  if (!detail || !Array.isArray(detail.data)) return undefined;
+  const second = detail.data[1];
+  if (second === 403 || second === 410) return second;
+  const found = detail.data.find((d) => d === 403 || d === 410);
+  return typeof found === 'number' ? found : undefined;
+}
+
 export interface CharkleVideoPlayerProps {
   /** Direct single video URL (local file, bound bookmark file, progressive MP4, or HLS `.m3u8`). */
   src?: string;
@@ -228,10 +241,16 @@ export interface CharkleVideoPlayerProps {
   fallbackDurationSeconds?: number | null;
   /** Optional timestamp (seconds) to seek to once the newly resolved stream loads metadata. */
   initialResumeTime?: number | null;
+  /**
+   * Optional continuous buffering/stall watchdog timeout (ms) for online streams. When exceeded
+   * without decoding/advancing playback, fires `onAdaptiveError('buffering-timeout')` or
+   * `onFatalError()` so callers can switch CDN mirrors or fall back to the embedded web player.
+   */
+  bufferingTimeoutMs?: number;
   /** Callback when underlying `<video>` node mounts/unmounts. */
   onVideoElementChange?: (video: HTMLVideoElement | null) => void;
-  /** Callback on native fatal `<video>` error. */
-  onFatalError?: () => void;
+  /** Callback on native fatal `<video>` error or progressive buffering stall timeout. */
+  onFatalError?: (reason?: string) => void;
   /** Callback when Shaka MSE adaptive initialization or streaming fails fatally. */
   onAdaptiveError?: (reason: string) => void;
   /** Callback when signed upstream CDN URL returns 403/410 so caller can refresh signed URLs. */
@@ -292,6 +311,7 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
   hideOverlays = false,
   fallbackDurationSeconds = null,
   initialResumeTime = null,
+  bufferingTimeoutMs,
   onVideoElementChange,
   onFatalError,
   onAdaptiveError,
@@ -311,6 +331,8 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
   const scrubbingPointerIdRef = useRef<number | null>(null);
   const pendingResumeRef = useRef<{ time: number; play: boolean } | null>(null);
   const expiredNotifiedRef = useRef(false);
+  const hasDecodedFrameRef = useRef(false);
+  const lastProgressTimeRef = useRef(0);
 
   const onVideoElementChangeRef = useRef(onVideoElementChange);
   onVideoElementChangeRef.current = onVideoElementChange;
@@ -471,6 +493,8 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
     setDecodedDims(null);
     setSwitchingQualityLabel(null);
     expiredNotifiedRef.current = false;
+    hasDecodedFrameRef.current = false;
+    lastProgressTimeRef.current = 0;
     if (initialResumeTime && initialResumeTime > 0) {
       pendingResumeRef.current = { time: initialResumeTime, play: autoPlay };
     } else {
@@ -589,22 +613,31 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
       const startAuto = pref === 'auto';
       setAdaptiveAuto(startAuto);
 
+      const retryParameters = {
+        maxAttempts: 4,
+        baseDelay: 350,
+        backoffFactor: 1.5,
+        fuzzFactor: 0.25,
+        connectionTimeout: 18_000,
+        stallTimeout: 12_000,
+        timeout: 22_000,
+      };
       player.configure({
         abr: {
           enabled: startAuto,
           defaultBandwidthEstimate: 8_000_000,
         },
+        manifest: {
+          retryParameters,
+        },
         streaming: {
-          bufferingGoal: 20,
-          rebufferingGoal: 2,
+          bufferingGoal: 12,
+          rebufferingGoal: 1.5,
           bufferBehind: 30,
-          retryParameters: {
-            maxAttempts: 2,
-            baseDelay: 400,
-            backoffFactor: 2,
-            fuzzFactor: 0.3,
-            timeout: 15_000,
-          },
+          stallEnabled: true,
+          stallThreshold: 1,
+          stallSkip: 0.1,
+          retryParameters,
         },
       });
 
@@ -619,6 +652,7 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
             if (
               (uri.startsWith('https://') || uri.startsWith('http://')) &&
               !uri.startsWith('http://charkle-media.localhost/') &&
+              !uri.startsWith('https://charkle-media.localhost/') &&
               !uri.startsWith('http://tauri.localhost/') &&
               !uri.startsWith('http://localhost:') &&
               !uri.startsWith('http://127.0.0.1:')
@@ -686,16 +720,20 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
         return sorted;
       };
 
-      const onErrorEvent = (evt: unknown) => {
-        if (cancelled || shakaPlayerRef.current !== player) return;
-        const detail = (evt as { detail?: { code?: number; severity?: number; data?: unknown[] } })
-          ?.detail;
-        const code = detail?.code;
-        const severity = detail?.severity ?? 2;
-        const httpStatus = Array.isArray(detail?.data)
-          ? detail.data.find((d) => typeof d === 'number' && (d === 403 || d === 410))
-          : undefined;
+      let recoverableNetworkErrors = 0;
 
+      const triggerAdaptiveFallback = (reason: string) => {
+        const el = videoRef.current;
+        if (el && !el.paused) {
+          const resumeAt = Number.isFinite(el.currentTime) ? Math.max(0, el.currentTime) : 0;
+          pendingResumeRef.current = { time: resumeAt, play: true };
+        }
+        setIsBuffering(false);
+        onAdaptiveErrorRef.current?.(reason);
+      };
+
+      const notifyExpiredIfMatched = (errObj: unknown): boolean => {
+        const httpStatus = extractShakaExpiredHttpStatus(errObj);
         if (httpStatus && !expiredNotifiedRef.current && onStreamExpiredRef.current) {
           expiredNotifiedRef.current = true;
           const resumeSec =
@@ -703,11 +741,49 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
               ? Math.max(0, videoRef.current.currentTime)
               : 0;
           onStreamExpiredRef.current(resumeSec);
+          return true;
+        }
+        return false;
+      };
+
+      const onErrorEvent = (evt: unknown) => {
+        if (cancelled || shakaPlayerRef.current !== player) return;
+        const detail = (
+          evt as {
+            detail?: { category?: number; code?: number; severity?: number; data?: unknown[] };
+          }
+        )?.detail;
+        const code = detail?.code;
+        const category = detail?.category;
+        const severity = detail?.severity ?? 2;
+
+        if (notifyExpiredIfMatched(detail)) {
+          return;
+        }
+        // Shaka disables failed variants one-by-one and downgrades each to RECOVERABLE (1).
+        // Bail out early if repeated network errors cascade before any frame has decoded.
+        if (severity < 2 && category === 1 && !hasDecodedFrameRef.current) {
+          recoverableNetworkErrors += 1;
+          if (recoverableNetworkErrors >= 3) {
+            triggerAdaptiveFallback(`shaka-network-cascade-${code ?? 'unknown'}`);
+          }
           return;
         }
         if (severity >= 2) {
+          triggerAdaptiveFallback(`shaka-error-${code ?? 'unknown'}`);
+        }
+      };
+
+      const onBufferingEvent = (evt: unknown) => {
+        if (cancelled || shakaPlayerRef.current !== player) return;
+        const buffering = Boolean((evt as { buffering?: boolean })?.buffering);
+        if (!buffering) {
           setIsBuffering(false);
-          onAdaptiveErrorRef.current?.(`shaka-error-${code ?? 'unknown'}`);
+          return;
+        }
+        const el = videoRef.current;
+        if (!el || !el.paused || autoPlay || pendingResumeRef.current?.play) {
+          setIsBuffering(true);
         }
       };
 
@@ -717,6 +793,7 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
       };
 
       player.addEventListener('error', onErrorEvent);
+      player.addEventListener('buffering', onBufferingEvent);
       player.addEventListener('adaptation', onAdaptation);
       player.addEventListener('variantchanged', onAdaptation);
 
@@ -771,9 +848,11 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
         }
       } catch (err) {
         if (!cancelled) {
-          setIsBuffering(false);
+          if (notifyExpiredIfMatched(err)) {
+            return;
+          }
           const msg = err instanceof Error ? err.message : 'shaka-load-failed';
-          onAdaptiveErrorRef.current?.(msg);
+          triggerAdaptiveFallback(msg);
         }
       }
     };
@@ -785,6 +864,7 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
       void destroyShaka();
     };
   }, [
+    mediaKey,
     useAdaptiveEngine,
     useShakaDash,
     useShakaHls,
@@ -796,6 +876,33 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
     resolveProxyUrl,
     destroyShaka,
   ]);
+
+  // Continuous buffering/stall watchdog for online streaming so stalled CDNs or proxies trigger
+  // fallback (next mirror -> embedded web player) instead of spinning indefinitely.
+  useEffect(() => {
+    if (!isBuffering || !bufferingTimeoutMs || bufferingTimeoutMs <= 0) return;
+    if (typeof window === 'undefined') return;
+    const timer = window.setTimeout(() => {
+      const el = videoRef.current;
+      if (!useAdaptiveEngine && el && el.paused && !autoPlay && !pendingResumeRef.current?.play) {
+        return;
+      }
+      if (useAdaptiveEngine) {
+        if (el && !el.paused) {
+          const resumeAt = Number.isFinite(el.currentTime) ? Math.max(0, el.currentTime) : 0;
+          pendingResumeRef.current = { time: resumeAt, play: true };
+        }
+        setIsBuffering(false);
+        onAdaptiveErrorRef.current?.('buffering-timeout');
+      } else {
+        setIsBuffering(false);
+        onFatalErrorRef.current?.('buffering-timeout');
+      }
+    }, bufferingTimeoutMs);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [isBuffering, bufferingTimeoutMs, useAdaptiveEngine, autoPlay, progressiveSrc, mediaKey]);
 
   // Fullscreen state tracking
   useEffect(() => {
@@ -978,11 +1085,18 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
     const el = videoRef.current;
     if (!el) return;
     if (el.paused || el.ended) {
+      if (bufferingTimeoutMs && bufferingTimeoutMs > 0 && el.readyState < 3) {
+        setIsBuffering(true);
+      }
       try {
         const p = el.play();
-        if (p && typeof p.catch === 'function') p.catch(() => {});
+        if (p && typeof p.catch === 'function') {
+          p.catch(() => {
+            setIsBuffering(false);
+          });
+        }
       } catch {
-        // Ignore
+        setIsBuffering(false);
       }
     } else {
       try {
@@ -992,7 +1106,7 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
       }
     }
     bumpControlsActivity();
-  }, [bumpControlsActivity]);
+  }, [bumpControlsActivity, bufferingTimeoutMs]);
 
   const seekToSeconds = useCallback(
     (target: number) => {
@@ -1410,7 +1524,13 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
         onTimeUpdate={(e) => {
           const el = e.currentTarget;
           if (scrubbingPointerIdRef.current === null && Number.isFinite(el.currentTime)) {
-            setCurrentTime(Math.max(0, el.currentTime));
+            const nextTime = Math.max(0, el.currentTime);
+            setCurrentTime(nextTime);
+            if (nextTime > lastProgressTimeRef.current + 0.05) {
+              lastProgressTimeRef.current = nextTime;
+              hasDecodedFrameRef.current = true;
+              setIsBuffering(false);
+            }
           }
           if (el.buffered && el.buffered.length > 0) {
             try {
@@ -1430,10 +1550,15 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
             }
           }
         }}
+        onLoadedData={() => {
+          hasDecodedFrameRef.current = true;
+          setIsBuffering(false);
+        }}
         onPlay={() => {
           setIsPlaying(true);
         }}
         onPlaying={() => {
+          hasDecodedFrameRef.current = true;
           setIsPlaying(true);
           setIsBuffering(false);
           setSwitchingQualityLabel(null);
@@ -1447,6 +1572,12 @@ export const CharkleVideoPlayer: React.FC<CharkleVideoPlayerProps> = ({
         }}
         onWaiting={() => {
           setIsBuffering(true);
+        }}
+        onStalled={(e) => {
+          const el = e.currentTarget;
+          if (!el.paused && !el.ended && el.readyState < 3) {
+            setIsBuffering(true);
+          }
         }}
         onPause={() => {
           setIsPlaying(false);

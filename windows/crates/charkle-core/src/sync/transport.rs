@@ -1,6 +1,7 @@
 //! `DriveTransport` async trait and Windows-safe filesystem filename projection helpers.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
@@ -8,6 +9,12 @@ use crate::error::{CoreError, CoreResult};
 use crate::models::sync::{DriveAccountInfo, DriveChangePage, RemoteDriveFile};
 
 pub const DRIVE_ROOT_ID: &str = "root";
+
+/// Opens platform-backed local folders for locations outside the ordinary filesystem.
+#[async_trait]
+pub trait LocalFolderTransportFactory: Send + Sync {
+    async fn open(&self, location: &str) -> CoreResult<Option<Arc<dyn DriveTransport>>>;
+}
 
 /// Validates a logical POSIX filename / folder name stored inside SQLite or `/.charkle/`.
 pub fn validate_drive_name(name: &str) -> CoreResult<()> {
@@ -100,6 +107,11 @@ fn is_windows_reserved_device_name(stem: &str) -> bool {
 #[async_trait]
 pub trait DriveTransport: Send + Sync {
     fn display_name(&self) -> &str;
+
+    /// Name of a library root selected through an opaque platform location.
+    fn local_library_root_name(&self) -> Option<&str> {
+        None
+    }
 
     /// True for mounted drive/rclone transports that require a dedicated volume mount and lower concurrency.
     fn is_mounted_volume(&self) -> bool {

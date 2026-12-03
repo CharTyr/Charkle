@@ -12,6 +12,7 @@ import {
   FolderOpen16Regular,
   Link16Regular,
   MoreHorizontal16Regular,
+  Open16Regular,
   Pin16Filled,
   Pin16Regular,
   Search16Regular,
@@ -683,24 +684,25 @@ export const VersionHistorySection: React.FC<VersionHistorySectionProps> = ({
                         设为主版本
                       </MenuItem>
                     )}
+                    {ver.mediaKind !== 'webBookmark' && (
+                      <MenuItem
+                        data-testid={`version-open-default-app-${ver.id}`}
+                        icon={<Open16Regular className="w-3.5 h-3.5" />}
+                        onClick={() => {
+                          void useLibraryStore
+                            .getState()
+                            .openAssetsWithDefaultApp([ver.id], { preferStackPrimary: false });
+                        }}
+                      >
+                        用默认应用打开
+                      </MenuItem>
+                    )}
                     <MenuItem
                       icon={<Copy16Regular className="w-3.5 h-3.5" />}
                       onClick={() => {
-                        void transport
-                          .copyAssetsToClipboard([ver.id], { exactVersion: true })
-                          .then(() =>
-                            pushToast({
-                              message: `已拷贝 v${vNum} 原文件`,
-                              tone: 'success',
-                              durationMs: 2200,
-                            }),
-                          )
-                          .catch((err) =>
-                            pushToast({
-                              message: err instanceof Error ? err.message : '拷贝失败',
-                              tone: 'error',
-                            }),
-                          );
+                        void useLibraryStore
+                          .getState()
+                          .copyAssetsWithFeedback([ver.id], { exactVersion: true });
                       }}
                     >
                       拷贝此版文件

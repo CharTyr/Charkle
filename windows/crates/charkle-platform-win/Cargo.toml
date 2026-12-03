@@ -9,13 +9,22 @@ rust-version.workspace = true
 async-trait.workspace = true
 charkle-media = { path = "../charkle-media" }
 charkle-types = { path = "../charkle-types" }
+hex.workspace = true
 image.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, features = ["Win32_Storage_IndexServer", "Win32_System_Com_StructuredStorage"] }
+windows = { workspace = true, features = [
+    "Win32_Storage_IndexServer",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+] }
 windows-core.workspace = true
 
 [dev-dependencies]

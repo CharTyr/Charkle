@@ -7,7 +7,13 @@ pub use charkle_media::{
     video_platform, video_tools, visual_fingerprint, xiaohongshu,
 };
 
+pub mod original_export;
 pub mod pipeline;
+
+pub use original_export::{
+    OriginalCacheLease, OriginalCacheLeases, OriginalExport, OriginalExportCancelToken,
+    OriginalExportResolution, DEFAULT_ORIGINAL_EXPORT_PARALLELISM,
+};
 
 pub use charkle_media::{
     analyze_audio, are_media_kinds_stack_compatible, build_http_cookie_header,

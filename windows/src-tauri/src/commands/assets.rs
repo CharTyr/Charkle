@@ -20,17 +20,42 @@ use tauri::State;
 use super::{parse_optional_uuid, parse_uuid, AppState, IpcError, IpcResult};
 
 #[tauri::command]
-pub fn fetch_assets(
+pub async fn fetch_assets(
     state: State<'_, AppState>,
     criteria: FilterCriteria,
-) -> IpcResult<Vec<AssetRecord>> {
-    state.engine.fetch_assets(&criteria).map_err(Into::into)
+    on_page: tauri::ipc::Channel<Vec<AssetRecord>>,
+) -> IpcResult<usize> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut pages = 0;
+        engine.visit_asset_pages(&criteria, |page| {
+            on_page
+                .send(page)
+                .map_err(|err| charkle_core::error::CoreError::InvalidOperation(err.to_string()))?;
+            pages += 1;
+            Ok(())
+        })?;
+        Ok(pages)
+    })
+    .await
+    .map_err(asset_query_join_error)?
 }
 
 #[tauri::command]
-pub fn fetch_asset(state: State<'_, AppState>, id: String) -> IpcResult<Option<AssetRecord>> {
+pub async fn fetch_asset(state: State<'_, AppState>, id: String) -> IpcResult<Option<AssetRecord>> {
     let uuid = parse_uuid(&id)?;
-    state.engine.fetch_asset(uuid).map_err(Into::into)
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.fetch_asset(uuid))
+        .await
+        .map_err(asset_query_join_error)?
+        .map_err(Into::into)
+}
+
+fn asset_query_join_error(err: tokio::task::JoinError) -> IpcError {
+    IpcError {
+        code: "ASSET_QUERY_FAILED",
+        message: format!("读取素材失败：{err}"),
+    }
 }
 
 #[tauri::command]
@@ -510,4 +535,90 @@ pub async fn delete_video_clip_annotation(
             message: format!("删除视频片段标注任务失败: {e}"),
         })?
         .map_err(Into::into)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenWithDefaultAppResult {
+    pub opened: usize,
+    pub failed: usize,
+    pub error: Option<String>,
+}
+
+/// Renames an asset's cached original file on disk (and its synced `file_name` metadata) to match
+/// an updated title without overwriting sibling files.
+#[tauri::command]
+pub async fn rename_original_file(
+    state: State<'_, AppState>,
+    id: String,
+    to_title: String,
+) -> IpcResult<AssetRecord> {
+    let uuid = parse_uuid(&id)?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.rename_original_file(uuid, &to_title))
+        .await
+        .map_err(|e| IpcError {
+            code: "RENAME_ORIGINAL_FAILED",
+            message: format!("重命名原文件失败：{e}"),
+        })?
+        .map_err(Into::into)
+}
+
+/// Opens one or more assets' cached originals (downloading cloud-only originals on demand first)
+/// using their registered Windows default application via `ShellExecuteExW("open")`.
+#[tauri::command]
+pub async fn open_assets_with_default_app(
+    state: State<'_, AppState>,
+    asset_ids: Vec<String>,
+) -> IpcResult<OpenWithDefaultAppResult> {
+    let mut seen = std::collections::HashSet::new();
+    let mut uuids = Vec::with_capacity(asset_ids.len());
+    for raw in asset_ids {
+        let id = parse_uuid(&raw)?;
+        if seen.insert(id) {
+            uuids.push(id);
+        }
+    }
+
+    let mut opened = 0usize;
+    let mut failed = 0usize;
+    let mut first_error: Option<String> = None;
+
+    for uuid in uuids {
+        match state.engine.original_path_or_download(uuid).await {
+            Ok(path) => {
+                let open_res = tokio::task::spawn_blocking(move || {
+                    charkle_platform_win::open_file_with_default_app(&path)
+                })
+                .await
+                .map_err(|e| format!("启动默认应用线程失败：{e}"))
+                .and_then(|r| r);
+
+                match open_res {
+                    Ok(()) => {
+                        opened += 1;
+                        let _ = state.engine.mark_asset_opened(uuid);
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                failed += 1;
+                if first_error.is_none() {
+                    first_error = Some(err.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(OpenWithDefaultAppResult {
+        opened,
+        failed,
+        error: first_error,
+    })
 }

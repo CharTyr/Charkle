@@ -9,6 +9,9 @@
 pub mod commands;
 pub mod desktop;
 pub mod events;
+pub mod original_downloads;
+#[cfg(target_os = "windows")]
+mod original_media_win;
 pub mod pinterest_bridge;
 pub mod protocol;
 pub mod video_auth_bridge;
@@ -26,14 +29,17 @@ use charkle_core::engine::LiveCharkleEngine;
 use charkle_core::intelligence::CloudAIUsageStore;
 use charkle_core::media::MediaPipeline;
 use charkle_core::wire::swift_codec::format_swift_uuid;
-use charkle_platform_win::clipboard::start_clipboard_listener;
+use charkle_platform_win::clipboard::start_clipboard_listener_with_sequence;
+use charkle_platform_win::originals_watcher::{
+    start_originals_edit_watcher, DEFAULT_DEBOUNCE_WINDOW,
+};
 use charkle_platform_win::shelf_win::{
     start_top_edge_monitor_with_trigger, sync_shelf_drop_catcher, ShelfDockEdge, ShelfMonitorConfig,
 };
 use charkle_platform_win::wake::start_library_wake_listener;
 use charkle_platform_win::{
     Win32IFilterDocumentProvider, WinCredentialVault, WinRtOcrProvider, WinShellThumbnailProvider,
-    WinVolumeMountInspector,
+    WinSiblingTrashProvider, WinVolumeMountInspector,
 };
 use tauri::{Emitter, Manager};
 use tauri_plugin_autostart::MacosLauncher;
@@ -45,7 +51,7 @@ use crate::desktop::{
     configure_main_window, ensure_shelf_window, handle_deep_link_url, hide_shelf_window,
     hide_shelf_window_immediate, read_initial_clipboard_preview, register_configured_hotkeys,
     setup_system_tray, show_or_focus_main_window, show_shelf_window_async_with_trigger,
-    CaptureFrameStore, HotkeyConfig, ShelfSettings,
+    AppPreferences, CaptureFrameStore, HotkeyConfig, ShelfSettings,
 };
 use crate::web_snapshot::TauriWebViewSnapshotter;
 
@@ -187,14 +193,10 @@ pub fn run() {
                     &request,
                 );
                 responder.respond(response);
-            } else if let Some(asset_id) = protocol::parse_on_demand_original_uuid(&request) {
-                let engine = Arc::clone(&app.state::<AppState>().engine);
-                tauri::async_runtime::spawn(async move {
-                    let response =
-                        protocol::handle_on_demand_original_request(&engine, asset_id, &request)
-                            .await;
-                    responder.respond(response);
-                });
+            } else if cfg!(target_os = "windows") && request.uri().path().starts_with("/original/")
+            {
+                #[cfg(target_os = "windows")]
+                responder.respond(protocol::redirect_original_request(&request));
             } else {
                 // Offload all disk I/O, range reads, and SQLite lookups off the Win32 WebView2 UI
                 // thread so opening the Drop Shelf or fast-scrolling never stalls message pumping.
@@ -222,7 +224,8 @@ pub fn run() {
             let media = MediaPipeline::with_shell_thumbnail_provider(&data_dir, shell_thumbs)
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?
                 .with_web_snapshotter(web_snapshotter)
-                .with_legacy_document_provider(Arc::new(Win32IFilterDocumentProvider::new()));
+                .with_legacy_document_provider(Arc::new(Win32IFilterDocumentProvider::new()))
+                .with_sibling_trash_provider(Arc::new(WinSiblingTrashProvider));
             let vault = Arc::new(WinCredentialVault::new());
             let ocr = Arc::new(WinRtOcrProvider::new());
             let mount_inspector = Arc::new(WinVolumeMountInspector::new());
@@ -238,6 +241,9 @@ pub fn run() {
 
             let hotkey_cfg = HotkeyConfig::load(&data_dir);
             let shelf_cfg = ShelfSettings::load(&data_dir);
+            let app_preferences = Arc::new(Mutex::new(AppPreferences::load(&data_dir)));
+            let last_main_drop_modifiers = Arc::new(Mutex::new(None));
+            let originals_watcher = Arc::new(Mutex::new(None));
             let shelf_enabled = Arc::new(AtomicBool::new(shelf_cfg.enabled));
             let shelf_hover_trigger = Arc::new(AtomicBool::new(shelf_cfg.hover_trigger_enabled));
             let shelf_dock_edge = Arc::new(AtomicU8::new(
@@ -254,16 +260,59 @@ pub fn run() {
             let shelf_minimal_mode = Arc::new(AtomicBool::new(false));
             let explicit_quit = Arc::new(AtomicBool::new(false));
             let latest_clipboard = Arc::new(Mutex::new(read_initial_clipboard_preview()));
+            let clipboard_coordinator = Arc::new(original_downloads::ClipboardCoordinator::new());
+            let outbound_drag_active = Arc::new(AtomicBool::new(false));
+            let outbound_drag_dropped_in_app = Arc::new(AtomicBool::new(false));
+            let outbound_drag_asset_ids = Arc::new(Mutex::new(Vec::new()));
+            let last_self_outbound_drop = Arc::new(Mutex::new(None));
+
+            let app_for_dl_batches = app.handle().clone();
+            let app_for_dl_summary = app.handle().clone();
+            let app_for_dl_bg = app.handle().clone();
+            let app_for_dl_vis = app.handle().clone();
+            let original_downloads = original_downloads::OriginalDownloadCenter::new(
+                Arc::clone(&engine),
+                original_downloads::DownloadCenterCallbacks {
+                    on_batches: Arc::new(move |batches| {
+                        let _ = app_for_dl_batches.emit("original-download:state", batches);
+                    }),
+                    on_summary: Arc::new(move |summary| {
+                        let _ = app_for_dl_summary.emit("original-download:summary", summary);
+                    }),
+                    on_background_status: Arc::new(move |status| {
+                        let _ = app_for_dl_bg.emit_to(
+                            "shelf",
+                            "original-download:background-status",
+                            status,
+                        );
+                    }),
+                    is_main_window_hidden: Arc::new(move || {
+                        app_for_dl_vis
+                            .get_webview_window("main")
+                            .map(|w| {
+                                !w.is_visible().unwrap_or(false)
+                                    || w.is_minimized().unwrap_or(false)
+                            })
+                            .unwrap_or(true)
+                    }),
+                },
+            );
 
             // Live Win32 clipboard format listener (`AddClipboardFormatListener`)
             let app_for_clip = app.handle().clone();
             let clip_slot = Arc::clone(&latest_clipboard);
-            let clipboard_listener = start_clipboard_listener(move |preview| {
-                if let Ok(mut guard) = clip_slot.lock() {
-                    *guard = Some(preview.clone());
-                }
-                let _ = app_for_clip.emit("clipboard:changed", preview);
-            });
+            let clip_coord_for_listener = Arc::clone(&clipboard_coordinator);
+            let clipboard_listener = start_clipboard_listener_with_sequence(
+                move |preview| {
+                    if let Ok(mut guard) = clip_slot.lock() {
+                        *guard = Some(preview.clone());
+                    }
+                    let _ = app_for_clip.emit("clipboard:changed", preview);
+                },
+                move |seq| {
+                    clip_coord_for_listener.on_clipboard_sequence_changed(seq);
+                },
+            );
 
             // Top-edge predictive drag & hover detector + auto-collapse + Task View/Fullscreen yield + Drop Catcher sync
             let app_for_edge_open = app.handle().clone();
@@ -390,9 +439,19 @@ pub fn run() {
 
             let engine_for_auto_sync = Arc::clone(&engine);
             let minimal_mode_for_sync = Arc::clone(&shelf_minimal_mode);
+            let engine_for_originals = Arc::clone(&engine);
+            let data_dir_for_originals = data_dir.clone();
+            let originals_watcher_slot = Arc::clone(&originals_watcher);
 
             app.manage(AppState {
                 engine: Arc::clone(&engine),
+                original_downloads,
+                clipboard_coordinator,
+                outbound_drag_active,
+                outbound_drag_dropped_in_app,
+                outbound_drag_asset_ids,
+                last_self_outbound_drop,
+                main_window_actions: Mutex::default(),
                 extension_bridge,
                 updater,
                 pinterest,
@@ -404,6 +463,9 @@ pub fn run() {
                 capture_frames: Arc::new(CaptureFrameStore::default()),
                 hotkeys: Arc::new(Mutex::new(hotkey_cfg.clone())),
                 shelf_settings: Arc::new(Mutex::new(shelf_cfg)),
+                app_preferences,
+                last_main_drop_modifiers,
+                originals_watcher,
                 shelf_enabled,
                 shelf_hover_trigger,
                 shelf_dock_edge,
@@ -424,6 +486,45 @@ pub fn run() {
             });
 
             events::spawn_event_bridge(app.handle().clone(), Arc::clone(&engine));
+
+            // Canonical startup sequence: heal split version stacks -> drain pending sync content
+            // conflicts -> migrate legacy flat Originals -> start debounced external-edit watcher.
+            tauri::async_runtime::spawn(async move {
+                let (migrated, conflicts) = engine_for_originals
+                    .initialize_readable_originals_and_conflicts()
+                    .await;
+                if migrated > 0 || !conflicts.is_empty() {
+                    tracing::info!(
+                        migrated,
+                        conflicts = conflicts.len(),
+                        "Initialized readable Originals layout and pending content conflicts"
+                    );
+                }
+                let originals_dir = engine_for_originals.media().originals.clone();
+                let engine_for_refresh = Arc::clone(&engine_for_originals);
+                let watcher_handle = start_originals_edit_watcher(
+                    data_dir_for_originals,
+                    originals_dir,
+                    DEFAULT_DEBOUNCE_WINDOW,
+                    Arc::new(move |asset_id| {
+                        let eng = Arc::clone(&engine_for_refresh);
+                        Box::pin(async move {
+                            if let Err(err) =
+                                eng.refresh_original_after_external_edit(asset_id).await
+                            {
+                                tracing::warn!(
+                                    %asset_id,
+                                    %err,
+                                    "External original edit refresh failed"
+                                );
+                            }
+                        })
+                    }),
+                );
+                if let Ok(mut guard) = originals_watcher_slot.lock() {
+                    *guard = Some(watcher_handle);
+                }
+            });
 
             // Start periodic background auto-sync loop (inside Tauri's Tokio runtime) and
             // run a non-intrusive 2.5s post-launch quiet sync matching macOS startup behavior.
@@ -495,6 +596,8 @@ pub fn run() {
             commands::assets::import_material_packages,
             commands::assets::scan_duplicates,
             commands::assets::resolve_duplicate_groups,
+            commands::assets::rename_original_file,
+            commands::assets::open_assets_with_default_app,
             // Folders, Smart Folders & Tags
             commands::folders::fetch_folders,
             commands::folders::create_folder,
@@ -574,10 +677,21 @@ pub fn run() {
             commands::native::open_main_window,
             commands::native::set_minimal_mode,
             commands::native::open_asset_in_main_window,
+            commands::native::pending_main_actions,
             commands::native::copy_assets_to_clipboard,
+            commands::native::get_original_download_batches,
+            commands::native::cancel_original_download_batch,
+            commands::native::retry_original_download_batch,
+            commands::native::dismiss_original_download_batch,
+            commands::native::take_self_outbound_drop,
             commands::native::get_shelf_settings,
             commands::native::save_shelf_settings,
             commands::native::set_shelf_allow_activate,
+            commands::native::read_clipboard_file_paths,
+            commands::native::take_main_drop_modifier_override,
+            commands::native::filter_movable_import_sources,
+            commands::native::trash_verified_import_sources,
+            commands::native::collect_clipboard_with_mode,
             // M4 Moodboard Studio, Curator Harness & Exporters
             commands::moodboard::curate_moodboard,
             commands::moodboard::solve_editorial_layout,
@@ -631,6 +745,8 @@ pub fn run() {
             commands::settings::set_extension_auto_pair,
             commands::settings::regenerate_extension_bridge_token,
             commands::settings::reveal_bundled_browser_extension,
+            commands::settings::get_app_preferences,
+            commands::settings::set_app_preferences,
             // Native GitHub Releases In-App Updater
             commands::updater::get_update_preferences,
             commands::updater::set_auto_check_updates,
@@ -683,6 +799,11 @@ pub fn run() {
             }
             tauri::RunEvent::Exit => {
                 if let Some(state) = app_handle.try_state::<AppState>() {
+                    if let Ok(mut guard) = state.originals_watcher.lock() {
+                        if let Some(mut handle) = guard.take() {
+                            handle.stop();
+                        }
+                    }
                     state.engine.stop_auto_sync();
                     state.pinterest.destroy_all_windows();
                     state.video_auth.destroy_all_windows();

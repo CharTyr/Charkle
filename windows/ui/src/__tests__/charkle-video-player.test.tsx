@@ -6,6 +6,7 @@ import {
   pickPreferredTrackIndex,
 } from '../features/quicklook/dashMpdBuilder';
 import { QuickLookOverlay } from '../features/quicklook/QuickLookOverlay';
+import { QuickLookStreamingVideoView } from '../features/quicklook/QuickLookStreamingVideoView';
 import { SocialPostViewer } from '../features/quicklook/SocialPostViewer';
 import { useCoordinatorStore, useLibraryStore } from '../stores';
 import {
@@ -457,5 +458,143 @@ describe('Charkle unified Fluent 2 video player & adaptive DASH/HLS resolution s
     });
     expect(screen.queryByTestId('charkle-player-speed-menu')).toBeNull();
     expect(useCoordinatorStore.getState().quickLookAssetId).toBe(localVideo.id);
+  });
+
+  it('auto-falls back from stalled Bilibili progressive streams to backup mirror then official web player, while skipping unplayable FLV', async () => {
+    const biliAsset = makeVideoBookmark({ id: 'BILI-STALL-FALLBACK-01' });
+    mock.seedAssets([biliAsset]);
+    mock.mockPlaybackPlans[biliAsset.id] = {
+      platform: 'bilibili',
+      directStreams: [
+        {
+          id: 'bili:flv:0',
+          url: 'https://upos-sz-mirrorcos.bilivideo.com/legacy.flv',
+          httpHeaders: { Referer: 'https://www.bilibili.com/video/BV1GJ411x7h7' },
+          isHls: false,
+          label: '720P FLV',
+          height: 720,
+          streamInfo: {
+            containerFormat: 'FLV',
+            mimeType: 'video/x-flv',
+          },
+        },
+        {
+          id: 'bili:durl:0',
+          url: 'https://upos-sz-mirrorcos.bilivideo.com/primary-720.mp4',
+          httpHeaders: { Referer: 'https://www.bilibili.com/video/BV1GJ411x7h7' },
+          isHls: false,
+          label: '720P 高清',
+          height: 720,
+          codec: 'H.264',
+        },
+        {
+          id: 'bili:durl:1',
+          url: 'https://cn-gdgz-ct-01-12.bilivideo.com/backup-720.mp4',
+          httpHeaders: { Referer: 'https://www.bilibili.com/video/BV1GJ411x7h7' },
+          isHls: false,
+          label: '720P 高清',
+          height: 720,
+          codec: 'H.264',
+        },
+      ],
+      embedPlayer: {
+        url: 'https://player.bilibili.com/player.html?bvid=BV1GJ411x7h7&cid=998877&autoplay=0',
+        referer: 'https://www.bilibili.com/',
+        useIframeWrapper: true,
+        embedHtml: '<iframe src="https://player.bilibili.com/player.html"></iframe>',
+      },
+      watchUrl: 'https://www.bilibili.com/video/BV1GJ411x7h7',
+    };
+    useLibraryStore.setState({ assets: [biliAsset], allAssets: [biliAsset] });
+
+    render(
+      <QuickLookStreamingVideoView
+        assetId={biliAsset.id}
+        playbackKey={`${biliAsset.id}:stall`}
+        coverAlt={biliAsset.title}
+        watchUrl={biliAsset.sourceURL}
+        openActionLabel="打开 B站"
+        debounceMs={0}
+        bufferingTimeoutMs={60}
+      />,
+    );
+
+    // Unplayable FLV is skipped automatically; starts on primary MP4
+    const videoEl = (await screen.findByTestId('streaming-native-video')) as HTMLVideoElement;
+    expect(videoEl.getAttribute('src')).toBe(
+      'https://upos-sz-mirrorcos.bilivideo.com/primary-720.mp4',
+    );
+    Object.defineProperty(videoEl, 'paused', { configurable: true, value: false });
+
+    // Simulate stalled buffering on primary mirror -> watchdog advances to backup mirror
+    fireEvent(videoEl, new Event('waiting'));
+    await waitFor(() => {
+      expect(screen.getByTestId('streaming-native-video').getAttribute('src')).toBe(
+        'https://cn-gdgz-ct-01-12.bilivideo.com/backup-720.mp4',
+      );
+    });
+
+    // Simulate stalled buffering on backup mirror too -> watchdog auto-falls back to web player
+    const backupEl = screen.getByTestId('streaming-native-video') as HTMLVideoElement;
+    Object.defineProperty(backupEl, 'paused', { configurable: true, value: false });
+    fireEvent(backupEl, new Event('stalled'));
+
+    const iframe = await screen.findByTestId('streaming-embed-iframe');
+    expect(iframe.getAttribute('src')).toContain('player.bilibili.com/player.html');
+    expect(
+      useCoordinatorStore
+        .getState()
+        .toasts.some((t) => t.message.includes('已自动切换至网页播放器')),
+    ).toBe(true);
+  });
+
+  it('clears the buffering watchdog cleanly once playback resumes and does not falsely fall back', async () => {
+    const biliAsset = makeVideoBookmark({ id: 'BILI-STALL-RECOVER-01' });
+    mock.seedAssets([biliAsset]);
+    mock.mockPlaybackPlans[biliAsset.id] = {
+      platform: 'bilibili',
+      directStreams: [
+        {
+          id: 'bili:durl:0',
+          url: 'https://upos-sz-mirrorcos.bilivideo.com/healthy-720.mp4',
+          httpHeaders: { Referer: 'https://www.bilibili.com/video/BV1GJ411x7h7' },
+          isHls: false,
+          label: '720P 高清',
+          height: 720,
+          codec: 'H.264',
+        },
+      ],
+      embedPlayer: {
+        url: 'https://player.bilibili.com/player.html?bvid=BV1GJ411x7h7&cid=998877&autoplay=0',
+        referer: 'https://www.bilibili.com/',
+        useIframeWrapper: true,
+        embedHtml: '<iframe src="https://player.bilibili.com/player.html"></iframe>',
+      },
+      watchUrl: 'https://www.bilibili.com/video/BV1GJ411x7h7',
+    };
+    useLibraryStore.setState({ assets: [biliAsset], allAssets: [biliAsset] });
+
+    render(
+      <QuickLookStreamingVideoView
+        assetId={biliAsset.id}
+        playbackKey={`${biliAsset.id}:recover`}
+        coverAlt={biliAsset.title}
+        watchUrl={biliAsset.sourceURL}
+        openActionLabel="打开 B站"
+        debounceMs={0}
+        bufferingTimeoutMs={80}
+      />,
+    );
+
+    const videoEl = (await screen.findByTestId('streaming-native-video')) as HTMLVideoElement;
+    Object.defineProperty(videoEl, 'paused', { configurable: true, value: false });
+
+    // Brief buffering followed quickly by playing clears watchdog
+    fireEvent(videoEl, new Event('waiting'));
+    fireEvent(videoEl, new Event('playing'));
+
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    expect(screen.getByTestId('streaming-native-video')).toBeInTheDocument();
+    expect(screen.queryByTestId('streaming-embed-iframe')).toBeNull();
   });
 });
