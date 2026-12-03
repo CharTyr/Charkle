@@ -6,6 +6,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -23,6 +24,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
 import uniffi.charkle_android_ffi.AndroidEngineEventListener
 import uniffi.charkle_android_ffi.AndroidEngineHandle
+import uniffi.charkle_android_ffi.AndroidOriginalDownloadProgressListener
 import uniffi.charkle_android_ffi.GoogleLoopbackAuthStartDto
 import uniffi.charkle_android_ffi.GoogleOAuthClientSummaryDto
 import uniffi.charkle_android_ffi.GooglePkceStartDto
@@ -101,6 +103,15 @@ class CharkleRepository(
         val raw = awaitEngine().fetchAssetsJson(json.encodeToString(criteria))
         json.decodeFromString(raw)
     }
+
+    suspend fun fetchStackedAssets(): List<AssetDto> = withContext(Dispatchers.IO) {
+        json.decodeFromString(awaitEngine().fetchStackedAssetsJson())
+    }
+
+    suspend fun fetchVersionLinkCandidates(anchorId: String, query: String): List<AssetDto> =
+        withContext(Dispatchers.IO) {
+            json.decodeFromString(awaitEngine().fetchVersionLinkCandidatesJson(anchorId, query))
+        }
 
     suspend fun fetchSmartFolderAssets(
         smartFolderId: String,
@@ -407,6 +418,74 @@ class CharkleRepository(
         awaitEngine().originalPathOrDownload(assetId)
     }
 
+    suspend fun deduplicateExportAssetIds(
+        assetIds: List<String>,
+        exactVersion: Boolean = false,
+    ): List<String> = withContext(Dispatchers.IO) {
+        if (assetIds.isEmpty()) return@withContext emptyList()
+        awaitEngine().deduplicateExportAssetIds(assetIds, exactVersion)
+    }
+
+    suspend fun beginOriginalCacheLease(assetIds: List<String>): String? = withContext(Dispatchers.IO) {
+        if (assetIds.isEmpty()) return@withContext null
+        awaitEngine().beginOriginalCacheLease(assetIds)
+    }
+
+    suspend fun endOriginalCacheLease(leaseToken: String) = withContext(Dispatchers.IO) {
+        if (leaseToken.isBlank()) return@withContext
+        awaitEngine().endOriginalCacheLease(leaseToken)
+    }
+
+    suspend fun touchCachedOriginals(assetIds: List<String>) = withContext(Dispatchers.IO) {
+        if (assetIds.isEmpty()) return@withContext
+        awaitEngine().touchCachedOriginals(assetIds)
+    }
+
+    suspend fun cachedOriginalPaths(assetIds: List<String>): Map<String, String> =
+        withContext(Dispatchers.IO) {
+            if (assetIds.isEmpty()) return@withContext emptyMap()
+            val raw = awaitEngine().cachedOriginalPathsJson(assetIds)
+            json.decodeFromString(raw)
+        }
+
+    suspend fun downloadOriginalWithProgress(
+        assetId: String,
+        consumerId: String,
+        onProgress: ((receivedBytes: Long, expectedBytes: Long?) -> Unit)? = null,
+    ): String = withContext(Dispatchers.IO) {
+        val listener = onProgress?.let { callback ->
+            object : AndroidOriginalDownloadProgressListener {
+                override fun onProgress(assetId: String, receivedBytes: Long, expectedBytes: Long?) {
+                    callback(receivedBytes, expectedBytes)
+                }
+            }
+        }
+        awaitEngine().downloadOriginalWithProgress(assetId, consumerId, listener)
+    }
+
+    fun cancelOriginalDownloadConsumer(consumerId: String) {
+        if (consumerId.isBlank()) return
+        val eng = completedEngineOrNull() ?: return
+        runCatching { eng.cancelOriginalDownloadConsumer(consumerId) }
+    }
+
+    suspend fun migrateOriginalsToReadableLayout(): Long = withContext(Dispatchers.IO) {
+        awaitEngine().migrateOriginalsToReadableLayout().toLong()
+    }
+
+    suspend fun drainPendingContentConflicts(): List<SyncContentConflictDto> = withContext(Dispatchers.IO) {
+        json.decodeFromString(awaitEngine().drainPendingContentConflictsJson())
+    }
+
+    suspend fun suggestedFileNameForTitle(currentFileName: String, toTitle: String): String =
+        withContext(Dispatchers.IO) {
+            awaitEngine().suggestedFileNameForTitle(currentFileName, toTitle)
+        }
+
+    suspend fun renameOriginalFile(assetId: String, toTitle: String): AssetDto = withContext(Dispatchers.IO) {
+        json.decodeFromString(awaitEngine().renameOriginalFileJson(assetId, toTitle))
+    }
+
     suspend fun cacheStats(): CacheStatsDto = withContext(Dispatchers.IO) {
         json.decodeFromString(awaitEngine().cacheStatsJson())
     }
@@ -423,9 +502,18 @@ class CharkleRepository(
         json.decodeFromString(awaitEngine().syncConfigJson())
     }
 
-    suspend fun saveSyncConfig(config: DriveSyncConfigDto) = withContext(Dispatchers.IO) {
-        awaitEngine().saveSyncConfigJson(json.encodeToString(config))
-    }
+    suspend fun updateSyncConfig(transform: (DriveSyncConfigDto) -> DriveSyncConfigDto): DriveSyncConfigDto =
+        withContext(Dispatchers.IO) {
+            val handle = awaitEngine()
+            var committed: String?
+            do {
+                ensureActive()
+                val expected = handle.syncConfigJson()
+                val updated = transform(json.decodeFromString(expected))
+                committed = handle.compareAndSaveSyncConfigJson(expected, json.encodeToString(updated))
+            } while (committed == null)
+            json.decodeFromString(committed)
+        }
 
     suspend fun syncStatus(): SyncStatusDto = withContext(Dispatchers.IO) {
         json.decodeFromString(awaitEngine().syncStatusJson())
@@ -433,6 +521,10 @@ class CharkleRepository(
 
     suspend fun syncNow(): SyncReportDto = withContext(Dispatchers.IO) {
         json.decodeFromString(awaitEngine().syncNowJson())
+    }
+
+    suspend fun syncScheduled(): SyncReportDto = withContext(Dispatchers.IO) {
+        json.decodeFromString(awaitEngine().syncScheduledJson())
     }
 
     suspend fun syncQuietlyIfReady(respectAutoSyncEnabled: Boolean = true): SyncReportDto? =

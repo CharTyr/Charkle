@@ -33,6 +33,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 tempfile = "3"
 
 [profile.release]
-opt-level = "s"
-lto = "thin"
+opt-level = "z"
+lto = true
+codegen-units = 1
+# UniFFI bindgen reads the symbol table before the build script strips the packaged copy.
 strip = "debuginfo"

@@ -62,7 +62,7 @@ fun rememberAssetPreviewFile(
     ) {
         if (!upgradeToOriginal) return@produceState
         val fullOrig = withContext(Dispatchers.IO) {
-            store.resolveOriginalFile(assetId)
+            store.resolveDisplayPreviewFile(assetId)
         }
         if (fullOrig != null) {
             value = fullOrig
