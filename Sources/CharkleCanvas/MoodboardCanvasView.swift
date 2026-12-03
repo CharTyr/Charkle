@@ -134,6 +134,7 @@ public struct MoodboardCanvasView: View {
     public let canUndo: Bool
     public let canRedo: Bool
     public let isOverlayPresented: Bool
+    public let showsSaveStatusBanner: Bool
     public let pasteAndMoveRequest: (id: UUID, pasteboardChangeCount: Int, mode: LocalImportMode)?
     public let heroNamespace: Namespace.ID
     public let callbacks: MoodboardCanvasCallbacks
@@ -194,6 +195,7 @@ public struct MoodboardCanvasView: View {
         canUndo: Bool,
         canRedo: Bool,
         isOverlayPresented: Bool = false,
+        showsSaveStatusBanner: Bool = false,
         pasteAndMoveRequest: (id: UUID, pasteboardChangeCount: Int, mode: LocalImportMode)? = nil,
         heroNamespace: Namespace.ID,
         callbacks: MoodboardCanvasCallbacks
@@ -205,6 +207,7 @@ public struct MoodboardCanvasView: View {
         self.canUndo = canUndo
         self.canRedo = canRedo
         self.isOverlayPresented = isOverlayPresented
+        self.showsSaveStatusBanner = showsSaveStatusBanner
         self.pasteAndMoveRequest = pasteAndMoveRequest
         self.heroNamespace = heroNamespace
         self.callbacks = callbacks
@@ -253,9 +256,12 @@ public struct MoodboardCanvasView: View {
                             .allowsHitTesting(false)
                     }
 
-                    // Top floating Board Palette Strip (positioned below window top chrome, clear of trailing button)
+                    // Top floating Board Palette Strip (positioned below window top chrome, clear of trailing controls)
                     VStack {
                         if showTopPaletteStrip && !document.extractedPalette.isEmpty {
+                            let trailingClearance: CGFloat = showsSaveStatusBanner
+                                ? (viewportSize.width < 1180 ? 276 : 14)
+                                : (viewportSize.width < 920 ? 124 : 14)
                             BoardPaletteHeaderStrip(
                                 colors: document.extractedPalette,
                                 onCopyHex: callbacks.onCopyColorHex,
@@ -263,7 +269,7 @@ public struct MoodboardCanvasView: View {
                             )
                             .padding(.top, 12)
                             .padding(.leading, 14)
-                            .padding(.trailing, viewportSize.width < 920 ? 124 : 14)
+                            .padding(.trailing, trailingClearance)
                             .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                         }
                         Spacer(minLength: 0)

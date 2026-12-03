@@ -30,7 +30,7 @@ Before editing `Sources/CharkleCore/` or `Sources/CharkleCLI/`:
 
 - [ ] Read `Sources/CharkleCore/Contracts/CoreModels.swift` and `CoreServiceProtocols.swift` before changing cross-layer models or engine methods.
 - [ ] Verify whether new `Codable` fields need backward-compatible `init(from:)` defaults for existing user SQLite payloads.
-- [ ] Keep `PlaceholderEngine.swift` in sync whenever `CharkleEngineProtocol` or `FilterCriteria` changes.
+- [ ] Keep `PlaceholderEngine.swift` in sync whenever `CharkleEngineProtocol` or `FilterCriteria` changes — and remember `PlaceholderCharkleEngine` is strictly for tests/previews, NEVER a production startup fallback.
 - [ ] Route all Apple Vision requests through `IntelligenceEngine.analyze(...)` (`VisionConcurrencyGate`), never directly onto an unbounded concurrent queue.
 - [ ] Never log or commit `Resources/GoogleOAuthClient.json`, API keys, OAuth tokens, Keychain payloads, or signing certificate identities.
 
@@ -81,6 +81,51 @@ See [Original Files, Content Sync & Local Import Regression Tests](./quality-gui
 ### 7. Wrong vs Correct
 
 Use `media.cachedOriginal(for: asset)` for an existing file. Using `media.originalPath(for: asset)` to read would miss a legacy or stale-name original. Use `media.removeOriginalEntry(at: url)` for eviction so preserved sibling names are recorded before removal.
+
+---
+
+## Scenario: Guarded Permanent Delete & Canonical Library Paths (R4)
+
+### 1. Scope / Trigger
+
+Apply these rules when modifying asset deletion, duplicate resolution, Trash emptying, or library initialization path lookup in `Sources/CharkleCore` (shared by macOS and iOS).
+
+### 2. Signatures
+
+- [`PermanentDeleteResult`](../../../Sources/CharkleCore/Contracts/CoreModels.swift#L2934): `{ deletedIDs: [UUID], skippedNonTrashedIDs: [UUID], missingIDs: [UUID] }` with `deletedCount`, `skippedNonTrashedCount`, `missingCount`, and `skippedCount` (`skippedNonTrashedCount + missingCount`).
+- [`CharkleEngineProtocol`](../../../Sources/CharkleCore/Contracts/CoreServiceProtocols.swift#L53): `permanentlyDeleteTrashedAssets(ids: [UUID]) async throws -> PermanentDeleteResult`. Default protocol extension delegates `permanentlyDeleteAssets(ids:)` (`CoreServiceProtocols.swift:583`) to `permanentlyDeleteTrashedAssets(ids:)`.
+- [`CharkleEngineFactory`](../../../Sources/CharkleCore/Contracts/CoreServiceProtocols.swift#L590): `defaultLibraryDirectory() -> URL` and `databaseFileURL(in:) -> URL` (pure Foundation, zero AppKit/UIKit dependency).
+- [`LiveCharkleEngine.performPermanentDelete`](../../../Sources/CharkleCore/LiveCharkleEngine.swift#L2806): `private func performPermanentDelete(ids: [UUID], requireTrashed: Bool) async throws -> PermanentDeleteResult`.
+
+### 3. Contracts
+
+- Partition unique requested IDs inside `database.transaction` before any destructive write: only assets with `isTrashed == true` enter `deletedIDs` when `requireTrashed == true`.
+- Never compute MD5, persist `deleted.*` tombstones, append `deleteAsset` sync ops, or call `media.removeFiles(for:)` / remove clip thumbnails for `skippedNonTrashedIDs` or `missingIDs`.
+- Only [`resolveDuplicateGroups(..., disposal: .permanentlyDelete)`](../../../Sources/CharkleCore/LiveCharkleEngine.swift#L3191) may pass `requireTrashed: false` internally after merging metadata/board references onto the survivor.
+- Keep [`PlaceholderCharkleEngine`](../../../Sources/CharkleCore/Stubs/PlaceholderEngine.swift) behaviorally aligned with `permanentlyDeleteTrashedAssets(ids:)`.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+| --- | --- |
+| All IDs are active (`isTrashed == false`) | `deletedIDs == []`, `skippedNonTrashedIDs == ids`, zero DB/file/tombstone mutations, no throw. |
+| Mixed batch (trashed + active + nonexistent) | Delete only trashed IDs; return exact 3 partitions; leave active DB row and local files intact. |
+| Smart deduplication with `.permanentlyDelete` | Internal `requireTrashed: false` deletes duplicate copies while keeping merged survivor intact. |
+| Empty `ids` | Return empty `PermanentDeleteResult()` with zero DB work. |
+
+### 5. Good / Base / Bad Cases
+
+- **Good** — UI calls `permanentlyDeleteTrashedAssets(ids:)`, evicts only `result.deletedIDs` from store caches, and shows C5 toast feedback if `result.skippedCount > 0`.
+- **Base** — Legacy callers invoking `permanentlyDeleteAssets(ids:)` (including iOS callers before shell adoption) automatically inherit the trash-only guard.
+- **Bad (prevented)** — Accepting arbitrary asset IDs without verifying `isTrashed == true` inside the transaction, or deleting local files for skipped items before checking DB state.
+
+### 6. Tests Required
+
+See [Data Safety & Keychain Test Isolation Regression Tests](./quality-guidelines.md#data-safety--keychain-test-isolation-regression-tests).
+
+### 7. Wrong vs Correct
+
+Call `permanentlyDeleteTrashedAssets(ids:)` and trust `result.deletedIDs` for UI state cleanup. Never expose `requireTrashed` on `CharkleEngineProtocol`, and never pre-evict requested IDs from UI caches before inspecting `PermanentDeleteResult`.
 
 ---
 

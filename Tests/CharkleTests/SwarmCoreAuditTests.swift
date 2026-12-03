@@ -458,6 +458,7 @@ struct SwarmCoreAuditTests {
         #expect(FileManager.default.fileExists(atPath: remotePath.path))
 
         // Permanently delete and sync once so iCloud removes the file and clears the stale path marker
+        _ = try await engine.updateAssets(AssetBatchPatch(assetIDs: [first[0].id], isTrashed: true))
         try await engine.permanentlyDeleteAssets(ids: [first[0].id])
         _ = try await engine.syncNow()
         #expect(!FileManager.default.fileExists(atPath: remotePath.path))

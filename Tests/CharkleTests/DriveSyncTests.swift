@@ -311,6 +311,7 @@ struct DriveSyncTests {
         //    soft-trashes softTrash (moving it to Inbox), and deletes orphanFolder + leftoverAsset.
         _ = try await deleter.syncNow()
         _ = try await deleter.updateAssets(AssetBatchPatch(assetIDs: [softTrash.id], folderAssignment: .inbox, isTrashed: true))
+        _ = try await deleter.updateAssets(AssetBatchPatch(assetIDs: [permDel.id, leftoverAsset.id], isTrashed: true))
         try await deleter.permanentlyDeleteAssets(ids: [permDel.id, leftoverAsset.id])
         try await deleter.deleteFolder(id: child.id)
         try await deleter.deleteFolder(id: parent.id)
@@ -395,6 +396,7 @@ struct DriveSyncTests {
         let delAsset = imported[0]
         let trashAsset = imported[1]
         _ = try await deviceA.updateAssets(AssetBatchPatch(assetIDs: [trashAsset.id], folderAssignment: .inbox, isTrashed: true))
+        _ = try await deviceA.updateAssets(AssetBatchPatch(assetIDs: [delAsset.id], isTrashed: true))
         try await deviceA.permanentlyDeleteAssets(ids: [delAsset.id])
         try await deviceA.deleteFolder(id: folderA.id)
 

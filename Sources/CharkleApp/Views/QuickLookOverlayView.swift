@@ -1645,10 +1645,12 @@ public struct QuickLookOverlayView: View {
                         arrowEdge: .top
                     ) {
                         let id = asset.id
-                        onClose()
                         Task {
-                            await library.permanentlyDeleteAssets([id])
-                            coordinator.showToast("已彻底删除素材", icon: "trash.slash")
+                            let result = await library.permanentlyDeleteAssets([id])
+                            if result?.deletedIDs.contains(id) == true {
+                                onClose()
+                            }
+                            coordinator.showPermanentDeleteToast(for: result, fallbackError: library.lastError)
                         }
                     }
                 } else {

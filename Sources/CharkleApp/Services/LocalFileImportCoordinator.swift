@@ -219,7 +219,9 @@ enum LocalFileImportCoordinator {
                             tone: .success,
                             actionTitle: "打开情绪板",
                             onAction: {
-                                coordinator.openMoodboard(boardID)
+                                coordinator.guardLeavingActiveMoodboardIfNeeded {
+                                    coordinator.openMoodboard(boardID)
+                                }
                             }
                         )
                     } else {

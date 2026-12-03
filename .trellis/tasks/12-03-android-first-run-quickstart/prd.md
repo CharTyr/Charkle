@@ -1,6 +1,6 @@
 # Android 首次使用轻量上手引导与移除示例内容
 
-> 派发任务：本任务只提出需求与验收标准，**具体实现方式由 Android 开发者自行决定**。需求全集、统一文案与跨端验收见父任务 `12-03-first-run-quickstart-remove-sample-seed/prd.md`（下称"父 PRD"）。iOS 子任务 `12-03-ios-first-run-quickstart` 完成后可作为移动端行为与文案参照。
+> 派发任务：本任务只提出需求与验收标准，**具体实现方式由 Android 开发者自行决定**。需求全集、统一文案与跨端验收见父任务 `12-03-first-run-quickstart-remove-sample-seed/prd.md`（下称"父 PRD"）。iOS 移动端参考实现已完成并合入 `dev`（提交 `3b4f758` / `d3077b2`，归档记录见 `.trellis/tasks/archive/2026-12/12-03-ios-first-run-quickstart/`；源码参照：`Sources/CharkleCore/Onboarding/QuickstartHints.swift`、`ios/CharkleMobile/Stores/MobileQuickstartHintStore.swift`、`ios/CharkleMobile/Views/MobileQuickstartViews.swift`、`ios/CharkleMobile/Views/CaptureSheetView.swift`）。
 
 ## Goal
 

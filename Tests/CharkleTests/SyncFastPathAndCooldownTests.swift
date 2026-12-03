@@ -384,7 +384,7 @@ struct SyncFastPathAndCooldownTests {
             encoding: .utf8
         )
         #expect(appEntry.contains("DriveSyncConfig.foregroundSyncCooldownSeconds"))
-        #expect(appEntry.contains("self.syncAndAI.syncStatus.lastSyncedAt"))
+        #expect(appEntry.contains("syncAndAI.syncStatus.lastSyncedAt"))
     }
 
     @Test("Reconcile non-projecting ops do not truncate publishable tail or strand upload bindings")

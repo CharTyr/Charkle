@@ -252,8 +252,33 @@ public actor PlaceholderCharkleEngine: CharkleEngineProtocol {
         return updated
     }
 
+    public func permanentlyDeleteTrashedAssets(ids: [UUID]) async throws -> PermanentDeleteResult {
+        var seen = Set<UUID>()
+        let uniqueIDs = ids.filter { seen.insert($0).inserted }
+        var deletedIDs: [UUID] = []
+        var skippedNonTrashedIDs: [UUID] = []
+        var missingIDs: [UUID] = []
+        for id in uniqueIDs {
+            guard let asset = assets[id] else {
+                missingIDs.append(id)
+                continue
+            }
+            guard asset.isTrashed else {
+                skippedNonTrashedIDs.append(id)
+                continue
+            }
+            assets.removeValue(forKey: id)
+            deletedIDs.append(id)
+        }
+        return PermanentDeleteResult(
+            deletedIDs: deletedIDs,
+            skippedNonTrashedIDs: skippedNonTrashedIDs,
+            missingIDs: missingIDs
+        )
+    }
+
     public func permanentlyDeleteAssets(ids: [UUID]) async throws {
-        for id in ids { assets.removeValue(forKey: id) }
+        _ = try await permanentlyDeleteTrashedAssets(ids: ids)
     }
 
     public func quickJump(query: String, limit: Int) async throws -> [QuickJumpMatch] {

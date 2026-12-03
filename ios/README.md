@@ -14,6 +14,7 @@ Universal native SwiftUI + UIKit client for **iPadOS 18+** and **iOS 18+**, dire
 - **Multi-Source Capture & Share Extension**：
   - 系统分享扩展 **`CharkleShareExtension`**：从小红书、抖音、X、Safari、相册与文件 App 一键保存到收件箱或任意同步文件夹。
   - 应用内采集：相册多选（图/视频）、相机速拍、文件导入、一键剪贴板、小红书/抖音/X/YouTube/B站/通用网页链接解析与批量提取。
+  - **空库轻量上手引导**：首次打开零预置示例污染，「全部素材」空库直接呈现可点上手卡片（直达相册选择、链接聚焦输入、云同步配置与系统分享指引），并在首次入库素材时提供一次性长按轻提示胶囊（做过即看过、老用户免打扰）。
 - **Browse, Document Studio & Video Preview**：
   - 全文 + 中文拼音 + 离线 OCR 检索、10 枚 `DESIGN.md` 标定色板 + 色轮 + 容差筛选、格式/比例/评分排序、Apple Vision 本机相似素材搜索。
   - **文档版本历史与差异工作室**：支持 `历史版本` 堆叠（含收件箱原子性）、真排版 Office/PDF 阅读、纸感多模态差异对比、高风险数字/日期雷达与 Scheme B 双向合并。
@@ -42,6 +43,7 @@ Universal native SwiftUI + UIKit client for **iPadOS 18+** and **iOS 18+**, dire
 ```bash
 swift test --filter MobileOAuthTests
 swift test --filter MultiBackendAndICloudTests
+swift test --filter QuickstartHintLedgerTests
 ```
 
 ---

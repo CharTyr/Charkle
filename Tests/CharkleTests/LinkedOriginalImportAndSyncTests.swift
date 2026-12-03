@@ -103,6 +103,7 @@ struct LinkedOriginalImportAndSyncTests {
 
         // Move back out of .Trash, then permanently delete the asset in Charkle -> external file MUST survive untouched.
         try FileManager.default.moveItem(at: trashedExternal, to: relocatedFile)
+        _ = try await engine.updateAssets(AssetBatchPatch(assetIDs: [imported.id], isTrashed: true))
         try await engine.permanentlyDeleteAssets(ids: [imported.id])
         #expect(try await engine.fetchAsset(id: imported.id) == nil)
         #expect(FileManager.default.fileExists(atPath: relocatedFile.path))

@@ -6,6 +6,7 @@ import SwiftUI
 /// 2. Streamable HTTP MCP (`/api/v1/mcp` + Scoped Bearer Tokens) for remote / cross-machine Agents
 public struct ExternalAgentsSettingsPane: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.charkleExtensionBridge) private var environmentExtensionBridge
 
     public let syncAndAI: SyncAndAIStore
 
@@ -24,8 +25,8 @@ public struct ExternalAgentsSettingsPane: View {
         self.syncAndAI = syncAndAI
     }
 
-    private var bridge: ExtensionBridgeController {
-        CharkleRuntime.shared.extensionBridge
+    private var bridge: ExtensionBridgeController? {
+        environmentExtensionBridge ?? CharkleRuntime.shared.activeSession?.extensionBridge
     }
 
     public var body: some View {
@@ -44,7 +45,9 @@ public struct ExternalAgentsSettingsPane: View {
         }
         """
 
-        let activeEndpoint = (draftConfig.allowRemoteHTTPMCP ? bridge.mcpRemoteEndpointURL : nil) ?? bridge.mcpLocalEndpointURL
+        let localEndpoint = bridge?.mcpLocalEndpointURL ?? "http://127.0.0.1:41937/api/v1/mcp"
+        let activeEndpoint = (draftConfig.allowRemoteHTTPMCP ? bridge?.mcpRemoteEndpointURL : nil) ?? localEndpoint
+        let isBridgeRunning = bridge?.isRunning ?? false
         let previewToken = syncAndAI.lastCreatedAgentTokenPlaintext ?? "<你的_CHARKLE_MCP_TOKEN>"
         let httpJSON = """
         {
@@ -135,15 +138,15 @@ public struct ExternalAgentsSettingsPane: View {
 
                 SettingsRow(
                     title: "HTTP MCP",
-                    subtitle: httpStatusSubtitle(enabled: draftConfig.httpMCPEnabled, isRunning: bridge.isRunning, endpoint: activeEndpoint),
-                    subtitleColor: draftConfig.httpMCPEnabled && bridge.isRunning
+                    subtitle: httpStatusSubtitle(enabled: draftConfig.httpMCPEnabled, isRunning: isBridgeRunning, endpoint: activeEndpoint),
+                    subtitleColor: draftConfig.httpMCPEnabled && isBridgeRunning
                         ? SettingsPalette.positiveInk(for: colorScheme)
                         : .secondary
                 ) {
                     HStack(spacing: 10) {
                         SettingsStatusBadge(
-                            draftConfig.httpMCPEnabled ? (bridge.isRunning ? "监听中" : "已开启") : "已关闭",
-                            tint: draftConfig.httpMCPEnabled && bridge.isRunning
+                            draftConfig.httpMCPEnabled ? (isBridgeRunning ? "监听中" : "已开启") : "已关闭",
+                            tint: draftConfig.httpMCPEnabled && isBridgeRunning
                                 ? SettingsPalette.positiveInk(for: colorScheme)
                                 : SettingsPalette.sectionLabel(for: colorScheme)
                         )

@@ -540,6 +540,7 @@ struct PerformanceAndNotchTests {
         let remoteID = try #require(syncedA.driveFileID)
         #expect(!remoteID.isEmpty)
 
+        _ = try await engine.updateAssets(AssetBatchPatch(assetIDs: [assetA.id], isTrashed: true))
         try await engine.permanentlyDeleteAssets(ids: [assetA.id])
         let syncAfterDelete = try await engine.syncNow()
         #expect(syncAfterDelete.discoveredRemoteAssets == 0)

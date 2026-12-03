@@ -2829,23 +2829,30 @@ public final class LibraryStore {
         copiedAssetIDs.removeAll { allAffected.contains($0) }
     }
 
-    public func permanentlyDeleteAssets(_ ids: [UUID]) async {
-        guard !ids.isEmpty else { return }
+    @discardableResult
+    public func permanentlyDeleteAssets(_ ids: [UUID]) async -> PermanentDeleteResult? {
+        guard !ids.isEmpty else { return PermanentDeleteResult() }
         do {
-            try await engine.permanentlyDeleteAssets(ids: ids)
-            let idSet = Set(ids)
-            suppressDerivedAssetRebuild = true
-            for id in idSet {
-                allAssetsByID.removeValue(forKey: id)
+            let result = try await engine.permanentlyDeleteTrashedAssets(ids: ids)
+            let deletedSet = Set(result.deletedIDs)
+            if !deletedSet.isEmpty {
+                suppressDerivedAssetRebuild = true
+                for id in deletedSet {
+                    allAssetsByID.removeValue(forKey: id)
+                }
+                suppressDerivedAssetRebuild = false
+                thumbnailLoader.invalidate(assetIDs: Array(deletedSet))
+                selectedAssetIDs.subtract(deletedSet)
+                cutAssetIDs.subtract(deletedSet)
+                copiedAssetIDs.removeAll { deletedSet.contains($0) }
             }
-            suppressDerivedAssetRebuild = false
-            thumbnailLoader.invalidate(assetIDs: Array(idSet))
-            selectedAssetIDs.subtract(idSet)
-            cutAssetIDs.subtract(idSet)
-            copiedAssetIDs.removeAll { idSet.contains($0) }
-            await refreshAll()
+            if !deletedSet.isEmpty || result.skippedCount > 0 {
+                await refreshAll()
+            }
+            return result
         } catch {
             lastError = error.localizedDescription
+            return nil
         }
     }
 

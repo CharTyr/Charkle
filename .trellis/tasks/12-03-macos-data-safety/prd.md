@@ -127,11 +127,11 @@
 
 ## Acceptance Criteria（映射至父任务 AC）
 
-- [ ] **AC1（R1）**：通过可注入失败的 fake 引擎或单测验证保存失败后，`MoodboardStore.activeBoard` 保持最新编辑，不被 `reloadActiveBoardIfNeeded` 覆盖；画布常驻显示「未保存」状态与「重试」按钮，按 `3s → 6s → 12s → 30s`（30s 封顶）持续自动重试，应用隐藏/非活跃时暂停、回到前台立即重试一次，自动重试失败不重弹 Toast；手动或自动重试成功后「未保存」消失且落盘内容为最新编辑；纯视口变更（`persistViewportQuietly`）失败不置位「未保存」也不阻断离开。
-- [ ] **AC1b（R1）**：保存持续失败时触发切板、离开情绪板目的地、进入极简模式、关闭主窗口（`⌘W`/红灯）、退出应用（`⌘Q`/菜单栏退出/更新重启），均先尝试保存一次，仍失败后阻断并弹出「重试保存 / 放弃修改 / 留在此处」；选「留在此处」保留全部未保存编辑且留在原画布，选「放弃修改」才丢弃并继续目标操作，选「重试保存」成功后继续目标操作。
-- [ ] **AC3（R2）**：当 `Library.sqlite3` 损坏、目录只读或引擎初始化抛错时，macOS 不进入主界面、不回退 `PlaceholderCharkleEngine`、不启动刘海/扩展桥/HTTP MCP/全局快捷键/自动同步，也不因「极简模式启动」隐身，而是展示阻断式恢复页（标题「无法打开素材库」、平实中文原因、可展开「技术详情」、等宽字体只读路径及「重试 / 打开所在位置 / 退出」）；问题排除后点「重试」可重建引擎与 Store 正常进入主界面。
-- [ ] **AC6（R4）**：`Tests/CharkleTests` 新增核心守卫测试：对未进废纸篓的素材（及混合批次）调用面向用户彻底删除时，活跃素材完好保留（含磁盘文件与同步记录），`PermanentDeleteResult` 如实返回 `deletedIDs`、`skippedNonTrashedIDs` 与 `missingIDs`；`resolveDuplicateGroups(..., disposal: .permanentlyDelete)` 回归测试通过且能正常清理未进废纸篓副本；macOS `LibraryStore` 仅驱逐实际删除项且全部 5 处 Toast 严格符合 C5 文案。
-- [ ] **AC8（工程质量）**：`swift build --build-tests -Xswiftc -warnings-as-errors` 零警告通过，`swift test --skip-build` 全量通过（含新增用例与既有套件，无 iCloud 重复 `* 2.swift` 文件）。
+- [x] **AC1（R1）**：通过可注入失败的 fake 引擎或单测验证保存失败后，`MoodboardStore.activeBoard` 保持最新编辑，不被 `reloadActiveBoardIfNeeded` 覆盖；画布常驻显示「未保存」状态与「重试」按钮，按 `3s → 6s → 12s → 30s`（30s 封顶）持续自动重试，应用隐藏/非活跃时暂停、回到前台立即重试一次，自动重试失败不重弹 Toast；手动或自动重试成功后「未保存」消失且落盘内容为最新编辑；纯视口变更（`persistViewportQuietly`）失败不置位「未保存」也不阻断离开。
+- [x] **AC1b（R1）**：保存持续失败时触发切板、离开情绪板目的地、进入极简模式、关闭主窗口（`⌘W`/红灯）、退出应用（`⌘Q`/菜单栏退出/更新重启），均先尝试保存一次，仍失败后阻断并弹出「重试保存 / 放弃修改 / 留在此处」；选「留在此处」保留全部未保存编辑且留在原画布，选「放弃修改」才丢弃并继续目标操作，选「重试保存」成功后继续目标操作。
+- [x] **AC3（R2）**：当 `Library.sqlite3` 损坏、目录只读或引擎初始化抛错时，macOS 不进入主界面、不回退 `PlaceholderCharkleEngine`、不启动刘海/扩展桥/HTTP MCP/全局快捷键/自动同步，也不因「极简模式启动」隐身，而是展示阻断式恢复页（标题「无法打开素材库」、平实中文原因、可展开「技术详情」、等宽字体只读路径及「重试 / 打开所在位置 / 退出」）；问题排除后点「重试」可重建引擎与 Store 正常进入主界面。
+- [x] **AC6（R4）**：`Tests/CharkleTests` 新增核心守卫测试：对未进废纸篓的素材（及混合批次）调用面向用户彻底删除时，活跃素材完好保留（含磁盘文件与同步记录），`PermanentDeleteResult` 如实返回 `deletedIDs`、`skippedNonTrashedIDs` 与 `missingIDs`；`resolveDuplicateGroups(..., disposal: .permanentlyDelete)` 回归测试通过且能正常清理未进废纸篓副本；macOS `LibraryStore` 仅驱逐实际删除项且全部 5 处 Toast 严格符合 C5 文案。
+- [x] **AC8（工程质量）**：`swift build --build-tests -Xswiftc -warnings-as-errors` 零警告通过，`swift test --skip-build` 全量通过（含新增用例与既有套件，无 iCloud 重复 `* 2.swift` 文件）。
 
 ---
 

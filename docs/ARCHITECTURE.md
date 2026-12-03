@@ -87,12 +87,13 @@ Charkle/
 │   │   │                                # WebDAVTransport, MountedVolumeTransport, GoogleOAuthClient, GDirectIntegration
 │   │   ├── Intelligence/                # ColorExtractor, VisionAnalyzer, MoodboardCurator, MoodboardAgentHarness,
 │   │   │                                # CloudAIProvider, ChatGPTSignInClient, VisualGrounding, ExternalAgent/Pure MCP v2
+│   │   ├── Onboarding/                  # QuickstartHints (跨端共享一次性情境提示 ID 与老用户免打扰资格账本)
 │   │   ├── Services/                    # LocalExtensionBridgeServer, GitHubReleaseUpdater, Pinterest/*
 │   │   └── LiveCharkleEngine.swift      # 统一引擎编排入口（含 LiveCharkleEngine+Documents）
 │   ├── CharkleCanvas/                   # macOS 高帧率渲染（AppKit 虚拟化瀑布流、Metal 3D 环形画廊、双模情绪板、文档视觉对比、Figma 导出）
-│   ├── CharkleApp/                      # macOS 壳层（SwiftUI 视图、@Observable Stores、Notch Shelf、Quick Look 影院/文档/视频工作室、设置页）
+│   ├── CharkleApp/                      # macOS 壳层（Runtime 恢复态隔离与离开守卫、SwiftUI 视图、@Observable Stores、Notch Shelf、Quick Look 影院/文档/视频工作室、设置页）
 │   └── CharkleCLI/                      # macOS 极薄独立 MCP stdio 助手（charkle-cli）
-├── Tests/CharkleTests/                  # Swift Testing 测试套件（51 个测试文件、353 项测试覆盖核心/同步/画布/文档/视频/性能/回归）
+├── Tests/CharkleTests/                  # Swift Testing 测试套件（71 个测试文件、548 项测试覆盖核心/同步/画布/文档/视频/数据安全/性能/回归）
 ├── ios/
 │   ├── CharkleMobile.xcodeproj/         # iOS / iPadOS Xcode 工程（直接依赖根目录 SwiftPM CharkleCore）
 │   ├── CharkleMobile/                   # 自适应主壳、Liquid Glass 变形底栏、画廊/收件箱/预览/情绪板/Pinterest/多后端同步
@@ -142,6 +143,10 @@ Charkle/
   - `asset_vectors`：跨端共享的特征向量分片；注意 Windows 本地视觉指纹存放在严格本机的 `local_visual_descriptors` 表，不污染 Apple Vision `feature_print` 列。
   - `folders` / `smart_folders` / `boards`：嵌套文件夹树、动态规则智能文件夹（`SmartFolderRule`）与情绪板文档缓存。
   - `sync_state`：各同步后端游标（如 Drive `startPageToken`）、已消费 `ops` 序号、副后端内容校验绑定、防复活删除墓碑与待重试/待上传队列。
+- **数据安全与故障隔离不变量（macOS / Swift Core 已落地）**：
+  - **核心层废纸篓永久删除守卫**：公开永久删除入口（`permanentlyDeleteTrashedAssets(ids:) -> PermanentDeleteResult`）在事务内强制校验 `isTrashed == true`，非废纸篓与缺失项零副作用跳过并返回结构化分区结果；仅智能去重 `resolveDuplicateGroups(..., disposal: .permanentlyDelete)` 保留内部豁免。
+  - **启动失败阻断恢复态**：素材库打开失败时不再回退到内存占位引擎（`PlaceholderCharkleEngine` 仅限测试/预览），macOS 进入 `.recovery(LibraryStartupFailure)` 阻断恢复页并结构性零写入（不启动业务 Store、Notch、全局快捷键、扩展/HTTP MCP 服务与同步监听），支持原地重试重建会话。
+  - **情绪板保稿与离开拦截**：`MoodboardStore` 基于修订号保稿、`3s→6s→12s→30s` 前后台感知自动重试（纯视口平移/缩放静默不入脏态），并在切板/换页/极简模式/关窗/退出与更新重启 5 类路径统一执行「先试存一次，仍失败再弹三按钮确认」。
 
 ### 3.2 全媒体管线、两级缓存与格式生态（`MediaPipeline`）
 
