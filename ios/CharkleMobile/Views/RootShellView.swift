@@ -105,6 +105,7 @@ struct RootShellView: View {
             || isFolderDrawerPresented
             || detailPresentation != nil
             || store.pendingDroppedImport != nil
+            || store.isMoodboardLeaveConfirmPresented
             || showNewFolderAlert
             || showDrawerNewFolderAlert
             || store.isMultiSelectMode
@@ -296,15 +297,35 @@ struct RootShellView: View {
                 },
                 onFilterByTag: { tag in
                     detailPresentation = nil
-                    store.selectScope(.tag(tag))
-                    if horizontalSizeClass != .regular {
-                        isBottomSearchExpanded = false
-                        compactTab = .library
+                    Task { @MainActor in
+                        if store.hasUnsavedActiveMoodboard {
+                            try? await Task.sleep(for: .milliseconds(350))
+                        }
+                        store.requestLeaveActiveMoodboard(.filterByTag(tag)) {
+                            store.selectScope(.tag(tag))
+                            if horizontalSizeClass != .regular {
+                                isBottomSearchExpanded = false
+                                compactTab = .library
+                            }
+                        }
                     }
                 }
             )
         }
         .mobileTitleFileRenameConfirmation(store: store, enabled: detailPresentation == nil)
+        .alert("情绪板尚未保存", isPresented: $store.isMoodboardLeaveConfirmPresented) {
+            Button("重试保存") {
+                Task { await store.retrySaveAndCompletePendingMoodboardLeave() }
+            }
+            Button("放弃修改", role: .destructive) {
+                store.discardChangesAndCompletePendingMoodboardLeave()
+            }
+            Button("留在此处", role: .cancel) {
+                store.cancelPendingMoodboardLeave()
+            }
+        } message: {
+            Text("最新修改尚未保存到素材库（\(store.moodboardLeaveErrorSummary)）。离开将丢失未保存的修改。")
+        }
         .alert("新建文件夹", isPresented: $showNewFolderAlert) {
             TextField("文件夹名称", text: $newFolderName)
             Button("取消", role: .cancel) { newFolderName = "" }
@@ -332,7 +353,7 @@ struct RootShellView: View {
             SidebarNavigationView(
                 store: store,
                 isCompactSheet: false,
-                onSelectScope: { store.selectScope($0) },
+                onSelectScope: { requestScopeChange($0) },
                 onOpenSyncSettings: { openIPadSettings(jumpToSync: false) },
                 onCreateFolder: { showNewFolderAlert = true },
                 onCreateMoodboard: { isCreateBoardSheetPresented = true }
@@ -373,7 +394,7 @@ struct RootShellView: View {
                     case .moodboardsHome:
                         MoodboardsListView(
                             store: store,
-                            onOpenBoard: { store.selectScope(.moodboard($0)) }
+                            onOpenBoard: { openBoard($0) }
                         )
                     case .moodboard(let boardID):
                         MoodboardStudioView(
@@ -469,8 +490,7 @@ struct RootShellView: View {
                     Button("") {
                         if let targetID = store.nextRecentFolderTarget(),
                            let folder = store.folders.first(where: { $0.id == targetID }) {
-                            store.selectScope(.folder(targetID))
-                            store.showToast("已切换到「\(folder.name)」", tone: .info)
+                            requestScopeChange(.folder(targetID), afterSwitchToast: "已切换到「\(folder.name)」")
                         } else {
                             store.showToast("打开过至少两个文件夹后，可用 ⌃Tab 快速来回切换", tone: .info)
                         }
@@ -568,8 +588,14 @@ struct RootShellView: View {
                                 store: store,
                                 boardID: boardID,
                                 onOpenAsset: { openAsset($0, from: .moodboard) },
-                                onRevealAssetInLibrary: { revealAssetInLibrary($0, sourceBoardID: boardID) }
+                                onRevealAssetInLibrary: { revealAssetInLibrary($0, sourceBoardID: boardID) },
+                                onRequestBack: { requestPopCompactBoard() }
                             )
+                        }
+                    }
+                    .onChange(of: moodboardPath) { _, path in
+                        if path.isEmpty {
+                            store.deactivateMoodboardSessionIfClean()
                         }
                     }
                 }
@@ -765,7 +791,9 @@ struct RootShellView: View {
             if horizontalSizeClass == .regular {
                 openIPadSettings(path: [route])
             } else {
-                openCompactSettings(path: [route])
+                store.requestLeaveActiveMoodboard(.openSettingsRoute(route)) {
+                    openCompactSettings(path: [route])
+                }
             }
         }
         guard detailPresentation != nil else {
@@ -815,11 +843,38 @@ struct RootShellView: View {
         }
     }
 
+    private func requestScopeChange(_ next: MobileScope, afterSwitchToast: String? = nil) {
+        guard store.scope != next else { return }
+        store.requestLeaveActiveMoodboard(.selectScope(next)) {
+            store.selectScope(next)
+            if let afterSwitchToast {
+                store.showToast(afterSwitchToast, tone: .info)
+            }
+        }
+    }
+
+    private func requestPopCompactBoard() {
+        store.requestLeaveActiveMoodboard(.popCompactBoard) {
+            if !moodboardPath.isEmpty {
+                moodboardPath.removeLast()
+            }
+        }
+    }
+
     private func navigateToScope(_ scope: MobileScope) {
         if horizontalSizeClass == .regular {
-            store.selectScope(scope)
+            requestScopeChange(scope)
             return
         }
+        if case .moodboard(let id) = scope, compactTab == .moodboards, moodboardPath.last == id {
+            return
+        }
+        store.requestLeaveActiveMoodboard(.navigateCompactScope(scope)) {
+            performNavigateToScope(scope)
+        }
+    }
+
+    private func performNavigateToScope(_ scope: MobileScope) {
         switch scope {
         case .inbox:
             compactTab = .inbox
@@ -846,6 +901,16 @@ struct RootShellView: View {
     }
 
     private func openBoard(_ id: UUID) {
+        let alreadyShowingBoard = horizontalSizeClass == .regular
+            ? store.scope == .moodboard(id)
+            : (compactTab == .moodboards && moodboardPath.last == id)
+        if alreadyShowingBoard { return }
+        store.requestLeaveActiveMoodboard(.openBoard(id)) {
+            performOpenBoard(id)
+        }
+    }
+
+    private func performOpenBoard(_ id: UUID) {
         if horizontalSizeClass == .regular {
             store.selectScope(.moodboard(id))
         } else {
@@ -858,6 +923,16 @@ struct RootShellView: View {
     }
 
     private func revealAssetInLibrary(_ assetID: UUID, sourceBoardID: UUID? = nil) {
+        if let sourceBoardID {
+            store.requestLeaveActiveMoodboard(.revealAssetInLibrary(assetID, sourceBoardID)) {
+                performRevealAssetInLibrary(assetID, sourceBoardID: sourceBoardID)
+            }
+        } else {
+            performRevealAssetInLibrary(assetID, sourceBoardID: nil)
+        }
+    }
+
+    private func performRevealAssetInLibrary(_ assetID: UUID, sourceBoardID: UUID?) {
         Task {
             guard let result = await store.revealAssetInLibrary(assetID: assetID) else { return }
             if horizontalSizeClass != .regular {

@@ -157,6 +157,69 @@ public nonisolated enum MobileLibraryContainer {
         try data.write(to: fileURL, options: .atomic)
     }
 
+    public static func localPendingCapturesDirectory() -> URL {
+        let dir = rootDirectory().appending(path: "PendingCaptures", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// Atomically updates an existing queue JSON record in place without moving or deleting its staged original file.
+    public static func updatePendingCapture(_ payload: PendingSharePayload, at fileURL: URL) throws {
+        let data = try JSONEncoder().encode(payload)
+        try data.write(to: fileURL, options: .atomic)
+    }
+
+    /// Deletes a single queue JSON entry and its associated staged media file (if any).
+    /// Must only be called after confirmed ingest success, permanent unrecoverable error, or user-confirmed discard.
+    public static func deletePendingCapture(fileURL: URL, stagedFileName: String?) {
+        try? FileManager.default.removeItem(at: fileURL)
+        if let stagedFileName, !stagedFileName.isEmpty {
+            let stagedURL = fileURL.deletingLastPathComponent().appending(path: stagedFileName)
+            try? FileManager.default.removeItem(at: stagedURL)
+        }
+    }
+
+    /// Persists a retryable direct handoff payload (deep-link or pasteboard envelope) and its optional binary data
+    /// into the app's local `PendingCaptures/` directory before clearing the pasteboard.
+    @discardableResult
+    public static func stageFailedDirectPayload(
+        _ payload: PendingSharePayload,
+        embeddedFileData: Data?
+    ) throws -> URL {
+        let dir = localPendingCapturesDirectory()
+        var storedPayload = payload
+        if let embeddedFileData {
+            let fileName: String
+            if let existing = payload.stagedFileName, !existing.isEmpty {
+                fileName = existing
+            } else {
+                fileName = "media-\(payload.id.uuidString).bin"
+                storedPayload = PendingSharePayload(
+                    id: payload.id,
+                    kind: payload.kind,
+                    stagedFileName: fileName,
+                    originalFileName: payload.originalFileName,
+                    urlString: payload.urlString,
+                    text: payload.text,
+                    title: payload.title,
+                    notes: payload.notes,
+                    tags: payload.tags,
+                    targetFolderID: payload.targetFolderID,
+                    createdAt: payload.createdAt,
+                    attemptCount: payload.attemptCount,
+                    lastAttemptAt: payload.lastAttemptAt,
+                    lastError: payload.lastError
+                )
+            }
+            let mediaURL = dir.appending(path: fileName)
+            try embeddedFileData.write(to: mediaURL, options: .atomic)
+        }
+        let jsonURL = dir.appending(path: "capture-\(storedPayload.id.uuidString).json")
+        let data = try JSONEncoder().encode(storedPayload)
+        try data.write(to: jsonURL, options: .atomic)
+        return jsonURL
+    }
+
     public static func listPendingCaptureFiles() -> [URL] {
         var result: [URL] = []
         for dir in allPendingCapturesDirectories() {
@@ -298,6 +361,9 @@ public nonisolated struct PendingSharePayload: Codable, Hashable, Identifiable, 
     public let tags: [String]
     public let targetFolderID: UUID?
     public let createdAt: Date
+    public var attemptCount: Int
+    public var lastAttemptAt: Date?
+    public var lastError: String?
 
     public init(
         id: UUID = UUID(),
@@ -310,7 +376,10 @@ public nonisolated struct PendingSharePayload: Codable, Hashable, Identifiable, 
         notes: String? = nil,
         tags: [String] = [],
         targetFolderID: UUID? = nil,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        attemptCount: Int = 0,
+        lastAttemptAt: Date? = nil,
+        lastError: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -323,5 +392,43 @@ public nonisolated struct PendingSharePayload: Codable, Hashable, Identifiable, 
         self.tags = tags
         self.targetFolderID = targetFolderID
         self.createdAt = createdAt
+        self.attemptCount = attemptCount
+        self.lastAttemptAt = lastAttemptAt
+        self.lastError = lastError
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case kind
+        case stagedFileName
+        case originalFileName
+        case urlString
+        case text
+        case title
+        case notes
+        case tags
+        case targetFolderID
+        case createdAt
+        case attemptCount
+        case lastAttemptAt
+        case lastError
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        kind = try container.decode(Kind.self, forKey: .kind)
+        stagedFileName = try container.decodeIfPresent(String.self, forKey: .stagedFileName)
+        originalFileName = try container.decodeIfPresent(String.self, forKey: .originalFileName)
+        urlString = try container.decodeIfPresent(String.self, forKey: .urlString)
+        text = try container.decodeIfPresent(String.self, forKey: .text)
+        title = try container.decodeIfPresent(String.self, forKey: .title)
+        notes = try container.decodeIfPresent(String.self, forKey: .notes)
+        tags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
+        targetFolderID = try container.decodeIfPresent(UUID.self, forKey: .targetFolderID)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        attemptCount = try container.decodeIfPresent(Int.self, forKey: .attemptCount) ?? 0
+        lastAttemptAt = try container.decodeIfPresent(Date.self, forKey: .lastAttemptAt)
+        lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
     }
 }

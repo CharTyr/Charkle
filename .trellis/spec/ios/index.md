@@ -131,20 +131,20 @@ Task {
 | :--- | :--- |
 | `setPrimaryVersion` 换主版本 | `replaceInCustomOrder(old, with: new)`：先移除 `new` 的旧位置；`old` 有位置时 `new` 接替；`old` 没有位置（在最前的未排序区）时 `new` 也留在最前 |
 | 主版本被删除、移入回收站、在其他设备上改变 | `reloadAll` 中 `handOffCustomOrderSlots(from: allActiveRepresentatives, to: globalFolded)`：同一 `groupID` 的新代表插到旧代表位置之前，旧 ID 保留（从回收站恢复时回到原位） |
-| 永久删除 | 先 `await reloadAll()` 让位置交接完成，再 `removeFromCustomOrder(Set(existingIDs))` 清理死 ID |
+| 永久删除 | 调 `engine.permanentlyDeleteTrashedAssets(ids:)`；先 `await reloadAll()` 让位置交接完成，再 `removeFromCustomOrder(deletedSet)` 仅清理 `result.deletedIDs` 死 ID |
 
 #### Wrong
 
 ```swift
-removeFromCustomOrder(Set(existingIDs))   // 先删 ID：存活版本找不到位置，跳到最前
+removeFromCustomOrder(Set(result.deletedIDs))   // 先删 ID：存活版本找不到位置，跳到最前
 await reloadAll()
 ```
 
 #### Correct
 
 ```swift
-await reloadAll()                          // 交接位置
-removeFromCustomOrder(Set(existingIDs))
+await reloadAll()                                // 交接位置
+removeFromCustomOrder(deletedSet)                // 仅清理真实删除项
 ```
 
 ### 4.3 拖拽手势
@@ -224,7 +224,7 @@ xcodebuild -project ios/CharkleMobile.xcodeproj -scheme CharkleMobile -configura
   CODE_SIGNING_ALLOWED=NO build
 ```
 
-iOS 源码契约测试：`MobileVideoPlaybackReliabilityTests`、`VideoSpecInspectorTests`、`SidebarAndInspectorCustomizationTests`、`VisualCompareAndCustomReorderTests`、`VideoStudioClipsAuthCacheTests`、`MobileLibraryOutcomesFilterSortTests`、`MobileJevClosedSetTaggingSourceTests`、`MobileVersionConsistencyTests`、`MobileUIParityRegressionTests`、`QuickstartHintLedgerTests`。
+iOS 源码契约测试：`MobileVideoPlaybackReliabilityTests`、`VideoSpecInspectorTests`、`SidebarAndInspectorCustomizationTests`、`VisualCompareAndCustomReorderTests`、`VideoStudioClipsAuthCacheTests`、`MobileLibraryOutcomesFilterSortTests`、`MobileJevClosedSetTaggingSourceTests`、`MobileVersionConsistencyTests`、`MobileUIParityRegressionTests`、`QuickstartHintLedgerTests`、`MobileDataSafetyTests`。
 
 ---
 
@@ -242,3 +242,20 @@ iOS 源码契约测试：`MobileVideoPlaybackReliabilityTests`、`VideoSpecInspe
 - **零预置示例内容**：iOS 与 `CharkleCore` 已彻底移除 `seedSampleLibrary` / `SampleLibrarySeeder`，严禁在产品代码中重新引入示例素材或示例情绪板种子；存储迁移等集成测试统一使用 `Tests/CharkleTests/Support/SampleLibraryFixture.swift`。
 - **空库上手卡片（`MobileQuickstartEmptyView`）**：仅在 `scope == .allItems && !hasActiveFilters && libraryAssetCount == 0`（含回收站在内的整库计数为 0）时替代默认空状态；「从相册添加」与「粘贴链接」通过 `MobileCaptureInitialFocus`（`.photos` / `.link`）直达对应采集动作。
 - **一次性长按轻提示（`MobileQuickstartHintStore` + `MobileQuickstartHintCapsule`）**：复用 `CharkleCore` 的 `QuickstartHintLedger`，首次加载完成时按 `isFreshUser = (libraryAssetCount == 0)` 锁定一次资格（老用户永久不弹）；整库素材数首次 `0 -> >= 1` 时提示 `QuickstartHintID.longPressActions`，并由 `QuickstartLongPressObserverBridge` 在画廊 `UIScrollView` 上非阻塞监听一次卡片长按后自动解绑。
+
+---
+
+## 11. 数据安全与失败态守卫（R1–R4 · C1–C6 · D1–D6）
+
+- **R1 情绪板保存守卫与全路径离开拦截（`MoodboardSaveGuardState`）**：
+  - `MobileAppStore` 持有单活板草稿会话（`activeMoodboardID`、`activeMoodboardDraft`、`moodboardSaveGuard`），保存失败按 `3s -> 6s -> 12s -> 30s`（30s 封顶）持续自动重试且不重复弹错误 toast，后台暂停、回前台立即重试一次，进入 `.background` 通过 `UIApplication.beginBackgroundTask(withName: "CharkleMoodboardFlush")` 尝试刷盘一次。
+  - 纯视口平移/缩放/适配（`canvasPanGesture`、`canvasPinchGesture`、`fitCanvasToViewport`）绝不调用 `scheduleSave()` 或 `markActiveMoodboardEdited`（C2）。
+  - 所有离开入口（iPhone 自定义返回与禁用侧滑、iPad 侧栏切页、新建/切换情绪板、节点「在素材库定位」、详情点标签、iPad `⌃Tab`、iPhone 深链设页与抽屉切换）均经 `requestLeaveActiveMoodboard` 先尝试保存一次，仍失败才弹出 D2 三按钮 `.alert("情绪板尚未保存")`（`重试保存` / `放弃修改` / `留在此处`）。
+- **R2 阻断式恢复页与零写入隔离（`MobileLibraryBootstrapper` + `MobileLibraryRecoveryView`）**：
+  - `CharkleMobileApp.swift` 彻底移除 `:memory:`、`CharkleFallback` 与 `try!`；打开失败进入 `.failed(LibraryOpenFailure)` 阻断态，不挂载 `RootShellView`，不运行 `bootstrap()` / `handleBecameActive()` / `onOpenURL` 写入或消费 `PendingCaptures` 与剪贴板。
+  - 恢复页遵守 C6/D5：固定标题「无法打开素材库」、平实中文原因、等宽只读路径、可折叠「技术详情」，仅提供「重试」与「复制路径与错误信息」两个按钮（无备份导出、无退出按钮）。
+- **R3 系统分享按项原位保留与 5 次重试（`ShareCaptureRetryPolicy` + `MobileLibraryContainer`）**：
+  - `PendingSharePayload` 向后兼容新增 `attemptCount` / `lastAttemptAt` / `lastError`；`isDrainingShareCaptures` 防并发重入；仅确认 `.succeeded`、永久性错误（一次提示后）或用户确认丢弃才删队列 JSON 与暂存原件；Path B 可重试失败项先落盘至本机 `PendingCaptures/` 再清空剪贴板。
+  - 连续失败满 5 次停止自动重试并原位保留（无隔离目录、无 TTL 自动清理），画廊顶部常驻「N 项分享未能导入」+「重试」+「丢弃」（丢弃前二次确认）。
+- **R4 彻底删除回收站守卫（C4 / C5）**：
+  - `MobileAppStore.permanentlyDelete(ids:)` 直接调用 `engine.permanentlyDeleteTrashedAssets(ids: uniqueIDs)`，仅对 `Set(result.deletedIDs)` 清理选择态与自定义排序（`await reloadAll()` 严格先于 `removeFromCustomOrder(deletedSet)`），零删除返回 `false`；提示文案严格遵守 C5（全删 / 部分跳过含 `skippedCount` / 全跳过 warning）。
