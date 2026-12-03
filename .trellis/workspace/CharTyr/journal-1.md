@@ -335,3 +335,37 @@ Originals stored as Originals/<UUID>/<name> with a one-time migration (real libr
 ### Status
 
 [OK] **Completed**
+
+
+## Session 10: P0 数据安全与故障态落地（macOS + iOS + Swift Core）
+<!-- trellis-session: v=2 fp=8f0dee2eff25daf8 -->
+
+**Date**: 2026-12-03
+**Task**: P0 数据安全与故障态落地（macOS + iOS + Swift Core）
+**Package**: macos
+**Branch**: `dev`
+
+### Summary
+
+完成跨端 P0 数据安全父任务中的 Swift Core、macOS 与 iOS 子任务并归档：落地事务级 permanentlyDeleteTrashedAssets 守卫与 C5 文案（R4），移除 macOS/iOS 生产态内存临时库回退并引入零写入阻断式恢复页（R2），实现 iOS 分享入库按项原位保留、5 次自动重试上限与画廊顶部接管条（R3），以及双端情绪板单调修订号保稿、C1 退避重试、C2 纯视口静默与 C3/D2 全路径离开阻断确认（R1）；全量 558 项测试（72 套件）与 iOS Simulator 构建通过。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `b7759df` | fix(macos,core): guard permanent delete to trashed assets |
+| `9ef82d4` | feat(macos): add blocking recovery page and moodboard unsaved draft guard |
+| `83a8f97` | test(macos,core): add R1/R2/R4 data safety tests and adapt trash-guard suites |
+| `e989613` | docs(spec,macos): record R1/R2/R4 data safety contracts and platform status |
+| `bda7f0c` | chore(macos,core): merge dev quickstart changes and align R1/R2 import guards |
+| `01c3a58` | feat(core): add shared pure-logic guards for iOS data safety (R1/R2/R3) |
+| `546da2a` | feat(ios): add blocking library recovery view and remove in-memory fallback (R2) |
+| `70907f2` | feat(ios): retain failed share captures with 5-attempt retry and gallery banner (R3) |
+| `4ea1c62` | feat(ios): add moodboard unsaved guard, backoff retry, and leave interception (R1) |
+| `e2b0c1c` | feat(ios): adopt guarded permanent delete and add mobile data-safety contract tests (R4) |
+| `04bab60` | docs(ios): sync data safety specs and platform matrix (R1-R4) |
+| `28bc248` | docs(cross-platform): sync data-safety matrix, architecture tree and parent references |
+
+### Status
+
+[OK] **Completed**
