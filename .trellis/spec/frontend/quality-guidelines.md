@@ -40,3 +40,16 @@
    - Moodboard Candidate Pool drag-to-canvas & Smart Group Frame `<|>` resize
    - Notch Shelf open/close morph (zero overflow), external drag smoothness, and recent-assets drag-out
    - Social post native reader (selectable text, playable video, photo/video standalone extraction)
+
+---
+
+## Isolated GUI Verification (Fresh-User / First-Run Flows)
+
+Never verify first-run or empty-library behavior against the developer's real library, preferences, keychain, or cloud account.
+
+1. **Never launch the bare SwiftPM binary** (`.build/debug/Charkle`) while the installed app's secrets exist: its new code signature hits the login keychain item `com.charkle.app.secrets`, blocks app init on a SecurityAgent prompt, and `KeychainStore.save` deletes and re-adds items on `errSecAuthFailed`, which can silently replace the installed app's tokens.
+2. Wrap the DEBUG binary in a throwaway bundle **outside iCloud-synced `~/Documents`** (e.g. `/tmp/<name>/CharkleQS.app`) with its own `CFBundleIdentifier` (separate UserDefaults domain), copy `.build/debug/*.bundle` into `Contents/Resources`, and ad-hoc sign it.
+3. Launch with `-CharkleAppSupportDirectory <tmp dir>` (DEBUG only). This also switches `KeychainStore.defaultService` to `com.charkle.app.secrets.debug-isolated` (automated `swift test` / XCTest runs similarly isolate `KeychainStore.defaultService` to an in-memory store so engine tests never block on `SecurityAgent` prompts against `com.charkle.app.secrets`).
+4. New installs default to the Google Drive transport and auto-detect an already signed-in gdirect account, so **before the first launch** pre-create the temp library and set `sync_state.driveConfig` to `{"mode":"localOnly","autoSyncIntervalSeconds":0}` (launch once, quit, write the row, relaunch). Otherwise the temp library can sync against the developer's real Drive library.
+5. To add assets without touching the clipboard or typing into the front app, use `charkle mcp --library-dir <tmp dir>` with an `external-agent.json` in that directory granting `inboxAndEnrich`, then call `ingest_assets` with `file_paths`.
+6. Clean up afterwards: quit the instance, `security delete-generic-password -s com.charkle.app.secrets.debug-isolated` until it fails, `defaults delete <test bundle id>`, and remove the temp directories.
