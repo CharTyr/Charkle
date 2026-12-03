@@ -399,10 +399,21 @@ public final actor DriveSyncEngine {
                 }
             }
 
-            if !pending.isEmpty {
+            let unboundLinkedIDs: Set<UUID> = config.mode.isCloudBacked
+                ? (try await unboundCloudLinkedAssetIDs(for: transport))
+                : []
+            if !pending.isEmpty || !unboundLinkedIDs.isEmpty {
                 revealProgressIfSilent()
-                updateProgress(phase: .uploading(completed: 0, total: pending.count), detail: "准备上传本地新增与变更…", progress: 0.68, forceBroadcast: true)
-                let uploadResult = try await uploadPhysical(for: pending.map { $0.1 }, layout: layout, transport: transport, scope: scope)
+                let totalUploadWork = max(pending.count, unboundLinkedIDs.count)
+                updateProgress(phase: .uploading(completed: 0, total: totalUploadWork), detail: "准备上传本地新增与变更…", progress: 0.68, forceBroadcast: true)
+                let uploadResult = try await uploadPhysical(
+                    for: pending.map { $0.1 },
+                    extraAssetIDs: unboundLinkedIDs,
+                    isCloudBacked: config.mode.isCloudBacked,
+                    layout: layout,
+                    transport: transport,
+                    scope: scope
+                )
                 var inventoryMutated = false
                 if !uploadResult.removedFiles.isEmpty {
                     for removedID in uploadResult.removedFiles {
@@ -779,6 +790,9 @@ public final actor DriveSyncEngine {
                 var parentListingCache: [String: [RemoteDriveFile]] = [:]
                 var boundRemoteIDs = Set(remoteAssets.values.map(\.id))
                 let unmappedCached = activeAssets.filter { asset in
+                    if !config.mode.isCloudBacked, asset.isLinkedOriginal, !media.hasStoredOriginal(for: asset) {
+                        return false
+                    }
                     // Without a local original there is nothing to mirror. Skip this asset rather than
                     // failing the whole backend; the remote copy keeps its previous content.
                     guard media.cachedOriginal(for: asset) != nil else { return false }
@@ -1165,6 +1179,9 @@ public final actor DriveSyncEngine {
             guard dirtyEmbeddings.isEmpty else { return nil }
         }
         guard !(try await hasMissingPinnedOriginals()) else { return nil }
+        if config.mode.isCloudBacked, !(try await unboundCloudLinkedAssetIDs(for: transport).isEmpty) {
+            return nil
+        }
 
         let page: DriveChangePage
         do {
@@ -3654,8 +3671,26 @@ extension DriveSyncEngine {
         LibraryDatabaseError("待同步的原文件不可用或内容已变化。恢复原文件后请重试同步。")
     }
 
+    private func unboundCloudLinkedAssetIDs(for transport: any DriveTransport) async throws -> Set<UUID> {
+        let active = try await database.fetchAssets(matching: FilterCriteria(includeTrashed: false))
+        var result = Set<UUID>()
+        for asset in active where asset.isLinkedOriginal {
+            let needsUpload = asset.driveFileID == nil
+                || !Self.isRemoteIDCompatible(asset.driveFileID!, with: transport)
+            if needsUpload, media.cachedOriginal(for: asset) != nil {
+                result.insert(asset.id)
+            }
+        }
+        return result
+    }
+
     private func uploadPhysical(
-        for operations: [SyncOperation], layout: Layout, transport: any DriveTransport, scope: String
+        for operations: [SyncOperation],
+        extraAssetIDs: Set<UUID> = [],
+        isCloudBacked: Bool = true,
+        layout: Layout,
+        transport: any DriveTransport,
+        scope: String
     ) async throws -> (
         removedFiles: Set<String>,
         removedFolders: Set<String>,
@@ -3665,7 +3700,7 @@ extension DriveSyncEngine {
         var changedFolders = Set<UUID>()
         var movedAssets = Set<UUID>()
         var changedContent = Set<UUID>()
-        var visitedAssets = Set<UUID>()
+        var visitedAssets = extraAssetIDs
         var removedFiles = Set<String>()
         var removedFolders = Set<String>()
         var renamedPrefixes: [(old: String, new: String)] = []
@@ -3721,6 +3756,10 @@ extension DriveSyncEngine {
 
         for id in orderedAssets {
             guard let asset = try await database.asset(id: id) else { continue }
+            // Linked-only originals stay strictly in their own original directory until cloud sync runs.
+            if !isCloudBacked, asset.isLinkedOriginal, !media.hasStoredOriginal(for: asset) {
+                continue
+            }
             let remote = asset.driveFileID.flatMap { effectiveInventoryFiles[$0] }
             var replacementURL: URL?
             if remote != nil, changedContent.contains(id) {
@@ -3904,7 +3943,12 @@ extension DriveSyncEngine {
                     }
                 }
                 if let candidate, unbound {
-                    let deleted = try await bindUploadedAsset(asset: asset, uploaded: candidate, transport: transport)
+                    let deleted = try await bindUploadedAsset(
+                        asset: asset,
+                        uploaded: candidate,
+                        transport: transport,
+                        uploadedDigest: (hash.sha256, hash.bytes)
+                    )
                     if !deleted { movedFiles.append((candidate.id, candidate)) }
                     alreadyBoundCount += 1
                     continue
@@ -3960,7 +4004,13 @@ extension DriveSyncEngine {
 
                     while let (asset, uploaded) = try await group.next() {
                         enqueue(&group)
-                        let deletedInFlight = try await bindUploadedAsset(asset: asset, uploaded: uploaded, transport: transport)
+                        let digest = digestsByAssetID[asset.id].map { ($0.sha256, $0.bytes) }
+                        let deletedInFlight = try await bindUploadedAsset(
+                            asset: asset,
+                            uploaded: uploaded,
+                            transport: transport,
+                            uploadedDigest: digest
+                        )
                         if !deletedInFlight {
                             listings[uploaded.parents.first ?? layout.inbox, default: []].append(uploaded)
                             movedFiles.append((uploaded.id, uploaded))
@@ -4021,7 +4071,8 @@ extension DriveSyncEngine {
         asset: AssetRecord,
         uploaded: RemoteDriveFile,
         transport: any DriveTransport,
-        renameCachedOriginal: Bool = false
+        renameCachedOriginal: Bool = false,
+        uploadedDigest: (sha256: String, bytes: Int64)? = nil
     ) async throws -> Bool {
         let (deletedInFlight, cacheRenameError): (Bool, (any Error)?) = try await database.transaction { [media] store in
             guard var current = try store.asset(id: asset.id) else {
@@ -4032,6 +4083,10 @@ extension DriveSyncEngine {
             }
             let before = current
             current.driveFileID = uploaded.id
+            if let uploadedDigest, current.contentHash == asset.contentHash {
+                current.contentHash = uploadedDigest.sha256
+                current.fileSizeBytes = uploadedDigest.bytes
+            }
             if current.fileName == asset.fileName {
                 current.fileName = renameCachedOriginal ? Self.originalName(uploaded) : uploaded.name
             }

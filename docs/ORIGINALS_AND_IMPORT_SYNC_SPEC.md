@@ -123,6 +123,14 @@
 3. 目录递归最多 16 层（根 depth 为 0，depth ≥ 16 标记未核对）。只对常规文件忽略 `.DS_Store`、`._*`、`Icon\r`（尾部为 CR）、`.localized`。其他隐藏项、链接、package、特殊素材格式、属性或枚举失败、跳过目录名 `.git`、`.svn`、`.hg`、`node_modules`、`__MACOSX`、`.Trash`、`.build`、`DerivedData` 都阻止整目录回收。至少有一个可验证文件，所有子文件都核对且复扫的文件表、目录快照仍相等时，整目录回收并计 1 项。否则只回收快照仍一致的已验证文件，目录留在原处。空/仅杂项目录计未核对，整目录回收提交失败计失败一次。参见 `Sources/CharkleCore/Import/LocalImportTransfer.swift:63`、`:147`、`Sources/CharkleCore/LiveCharkleEngine.swift:1926`。
 4. 结果先显示 `已把 <moved> 项原文件移到废纸篓`；计数为正数时用全角 `；` 追加 `<unverified> 项与导入内容不一致，已保留原文件` 和 `<failed> 项无法移到废纸篓，已保留原文件`，有任一未移动计数则使用警示样式。iOS 两处用 `「最近删除」`，失败数额外计入用户请求但没通过可移动筛选的去重文件 URL 项。iPad 堆叠拖入以实际创建记录核验，即使归入版本堆叠部分失败也会报告两类结果。参见 `Sources/CharkleApp/Services/LocalFileImportCoordinator.swift:82`、`ios/CharkleMobile/Stores/MobileAppStore.swift:2831`、`:2868`。
 
+### 5.1 macOS 连接（索引）式本地导入与仅云同步上传
+
+1. **零复制、零移动索引**：在 macOS 上，`LocalImportMode` 额外提供 `.link`（`连接`）。候选筛选 `LocalImportTransfer.linkableSources` 收集保护根与特殊归档包以外的常规文件和普通目录（允许只读卷上的文件，不要求 `isDeletableFile`；允许解析到保护根外的符号链接）。入库时走 `CaptureInput.linkedFileURL(URL)`，直接从源路径读取字节计算哈希、提取元数据并生成缩略图，**不**向 `<LibraryDataDir>/Originals/` 复制原件，也**不**移动或删除源目录原文件。
+2. **本机书签与隐私隔离**：连接原件的路径保存在 `AssetRecord.linkedOriginalPath`（列入 `SyncOperations` 的 `AssetChanges.excluded`，严禁进入 `/.charkle/ops/*.jsonl` 同步流水），并在 `<LibraryDataDir>/LinkedOriginals/<UUID>.json` 保存标准化路径与 APFS 最小书签（配合短期内存缓存避免高频解析，且自动剔除已进入 `.Trash` / `.Trashes` 的文件）。同卷移动或改名后通过书签自动寻回并回写自愈路径。
+3. **`storedOriginal` 与 `cachedOriginal` 边界**：`MediaPipeline.storedOriginal` 严格限定在 `Originals/` 目录内，所有写/改/删/淘汰操作（`installOriginal`、`renameCachedOriginal`、`removeOriginalEntry`、`removeFiles`、`evict`）仅作用于 `storedOriginal`，保证彻底删除素材或清理缓存时用户源目录原文件完好无损；`cachedOriginal` 在无库内副本时回退解析连接源路径，使快速预览、复制导出、外部打开、「在访达中显示」与云同步无缝读取原件。
+4. **仅云同步携带原件**：在非云端模式（`!DriveTransportMode.isCloudBacked`，如 `localOnly` 本地文件夹扫描）下，物理投影跳过仅具连接原件的素材，确保原件只留在用户源目录；当启用云端同步后端（`isCloudBacked == true`：Google Drive Direct / Mount、iCloud Drive、WebDAV）时，同步引擎自动扫描未绑定云端文件 ID 的连接素材并直接从源路径上传原件（上传时核对并同步最新文件摘要），源端 macOS 仍不向 `Originals/` 落地冗余副本。
+5. **修饰键与按需外改刷新**：macOS 拖拽释放支持 `⌥` 复制、`⌘` 移动、`⌘⌥` 连接，主窗口提供 `⌃⌥⌘V`「粘贴并连接」；`ask` 询问弹窗同时展示 `复制 / 移动 / 连接 / 取消`（只读源仅禁用「移动」）。不对外部任意目录建立常驻 `FSEventStream`（避免阻塞外置盘推出），而是在外部打开或选中连接素材且应用回到前台时静默执行 `refreshOriginalAfterExternalEdit`。
+
 ## 6. Windows 与 Android 实现映射
 
 | 能力 | Windows | Android |

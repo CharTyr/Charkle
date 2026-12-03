@@ -120,7 +120,7 @@ public struct LibrarySettingsPane: View {
             SettingsSection("导入与整理") {
                 SettingsRow(
                     title: "本地文件导入方式",
-                    subtitle: "移动：导入成功后原文件移到废纸篓"
+                    subtitle: "移动：核对一致后把原文件移到废纸篓；连接：原文件保留在原处，仅云同步时上传"
                 ) {
                     LocalImportModePicker(coordinator: coordinator)
                         .accessibilityLabel("本地文件导入方式")

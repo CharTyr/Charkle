@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/windows/index.md", "reason": "Windows 与 Rust Core 工程约束及 docs/ORIGINALS_AND_IMPORT_SYNC_SPEC.md §5.1 规范"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "跨端 /.charkle/ 线协议与 linkedOriginalPath 本机隔离红线"}

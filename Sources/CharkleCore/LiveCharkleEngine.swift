@@ -914,7 +914,9 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 }
                 let saved = try store.saveAssetLocally(current, projectLocation: true)
                 try Self.cacheDocumentContent(render.parsedDocument, for: saved, in: store)
-                try store.touchOriginal(current.id)
+                if media.hasStoredOriginal(for: current) {
+                    try store.touchOriginal(current.id)
+                }
                 let config = (try? store.state("driveConfig", as: DriveSyncConfig.self)) ?? DriveSyncConfig()
                 if let print = analysis.featurePrintData {
                     let vector = AssetVector(featurePrint: print)
@@ -1743,7 +1745,16 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         var queue: [ExpandedCaptureWork] = []
         for input in inputs {
             try Task.checkCancellation()
-            guard case .fileURL(let url) = input else {
+            let url: URL
+            let linkInPlace: Bool
+            switch input {
+            case .fileURL(let candidate):
+                url = candidate
+                linkInPlace = false
+            case .linkedFileURL(let candidate):
+                url = candidate
+                linkInPlace = true
+            default:
                 queue.append(ExpandedCaptureWork(input: input, folderID: defaultFolderID))
                 continue
             }
@@ -1814,7 +1825,8 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 let collected = try await collectDirectoryFiles(
                     directoryURL: resolved,
                     parentFolderID: defaultFolderID,
-                    depth: 0
+                    depth: 0,
+                    linkInPlace: linkInPlace
                 )
                 queue.append(contentsOf: collected)
             } else {
@@ -1930,7 +1942,8 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     private func collectDirectoryFiles(
         directoryURL: URL,
         parentFolderID: UUID?,
-        depth: Int
+        depth: Int,
+        linkInPlace: Bool = false
     ) async throws -> [ExpandedCaptureWork] {
         guard depth < 16 else { return [] }
         let folderName = directoryURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1963,11 +1976,13 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 let nested = try await collectDirectoryFiles(
                     directoryURL: child,
                     parentFolderID: targetFolder.id,
-                    depth: depth + 1
+                    depth: depth + 1,
+                    linkInPlace: linkInPlace
                 )
                 result.append(contentsOf: nested)
             } else if vals?.isRegularFile == true {
-                result.append(ExpandedCaptureWork(input: .fileURL(child), folderID: targetFolder.id))
+                let childInput: CaptureInput = linkInPlace ? .linkedFileURL(child) : .fileURL(child)
+                result.append(ExpandedCaptureWork(input: childInput, folderID: targetFolder.id))
             }
         }
         return result
@@ -3490,19 +3505,33 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
 
     public func originalURL(for assetID: UUID) async throws -> URL {
         try Task.checkCancellation()
-        if let url = try await database.transaction({ [media] store -> URL? in
-            guard var asset = try store.asset(id: assetID), let path = media.cachedOriginal(for: asset) else { return nil }
-            if !asset.isLocalOriginalCached {
-                asset.isLocalOriginalCached = true
-                try store.put(asset)
+        let initialAsset = try await database.asset(id: assetID)
+        if let initialAsset, let resolvedLocal = media.cachedOriginal(for: initialAsset) {
+            let hasStoredCopy = media.hasStoredOriginal(for: initialAsset)
+            if let url = try await database.transaction({ [media] store -> URL? in
+                guard var asset = try store.asset(id: assetID),
+                      let path = media.cachedOriginal(for: asset) else { return nil }
+                var mutated = false
+                if !asset.isLocalOriginalCached {
+                    asset.isLocalOriginalCached = true
+                    mutated = true
+                }
+                if asset.isLinkedOriginal, !hasStoredCopy, asset.linkedOriginalPath != path.path {
+                    asset.linkedOriginalPath = path.path
+                    mutated = true
+                }
+                if mutated {
+                    try store.put(asset)
+                }
+                try store.touchOriginal(assetID)
+                return path
+            }) {
+                // Never hold the caller on the AVFoundation spec probe: the returned path must be handed out
+                // immediately (a concurrent release may replace it). Inspector selection / `markAssetOpened`
+                // own the lazy `videoMetadata` backfill.
+                return url
             }
-            try store.touchOriginal(assetID)
-            return path
-        }) {
-            // Never hold the caller on the AVFoundation spec probe: the returned path must be handed out
-            // immediately (a concurrent release may replace it). Inspector selection / `markAssetOpened`
-            // own the lazy `videoMetadata` backfill.
-            return url
+            return resolvedLocal
         }
         let config = await syncConfig()
         let orderedBackends = config.enabledBackends.sorted { ($0.isPrimary ? 0 : 1) < ($1.isPrimary ? 0 : 1) }
@@ -3540,6 +3569,9 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 try Task.checkCancellation()
                 lastError = error
             }
+        }
+        if initialAsset?.isLinkedOriginal == true, initialAsset?.driveFileID == nil {
+            throw LibraryDatabaseError("连接的原文件不可用，请确认原存放目录或外置磁盘已就绪。")
         }
         if let lastError { throw lastError }
         throw DriveTransportError.fileNotFound(assetID.uuidString)
