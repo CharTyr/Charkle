@@ -975,7 +975,9 @@ impl VideoPlatformResolver {
     fn stream_proxy_client() -> Option<Client> {
         cached_proxy_client(&STREAM_PROXY_CLIENT, || {
             Client::builder()
+                .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(20))
+                .pool_max_idle_per_host(8)
                 .dns_resolver(crate::net_safety::public_dns_resolver())
                 .redirect(crate::net_safety::public_redirect_policy(6, true))
                 .build()
@@ -2417,7 +2419,8 @@ impl VideoPlatformResolver {
                             for att in fresh_post.metadata.effective_attachments() {
                                 if !matches!(
                                     att.kind,
-                                    SocialMediaAttachmentKind::Video | SocialMediaAttachmentKind::Gif
+                                    SocialMediaAttachmentKind::Video
+                                        | SocialMediaAttachmentKind::Gif
                                 ) {
                                     continue;
                                 }
@@ -2434,8 +2437,11 @@ impl VideoPlatformResolver {
                                 }
                                 if seen.insert(u.as_str().to_string()) {
                                     let is_hls = is_hls_url(&u);
-                                    let mut stream =
-                                        VideoDirectStream::simple(u.to_string(), headers.clone(), is_hls);
+                                    let mut stream = VideoDirectStream::simple(
+                                        u.to_string(),
+                                        headers.clone(),
+                                        is_hls,
+                                    );
                                     stream.label = Some(if is_hls {
                                         "自适应流 (HLS)".to_string()
                                     } else {
@@ -2604,8 +2610,11 @@ impl VideoPlatformResolver {
                         .await
                     {
                         if resp.status().is_success() {
-                            if let Ok(payload) =
-                                crate::net_safety::read_bounded_json::<Value>(&mut resp, 2 * 1024 * 1024).await
+                            if let Ok(payload) = crate::net_safety::read_bounded_json::<Value>(
+                                &mut resp,
+                                2 * 1024 * 1024,
+                            )
+                            .await
                             {
                                 let streams = parse_vimeo_player_config_streams(&payload, url);
                                 if !streams.is_empty() {
@@ -2621,7 +2630,11 @@ impl VideoPlatformResolver {
         // 2. Dailymotion (`dailymotion.com/video/<code>`, `dai.ly/<code>`, `geo.dailymotion.com`)
         if matches!(
             host.as_str(),
-            "dailymotion.com" | "www.dailymotion.com" | "m.dailymotion.com" | "dai.ly" | "geo.dailymotion.com"
+            "dailymotion.com"
+                | "www.dailymotion.com"
+                | "m.dailymotion.com"
+                | "dai.ly"
+                | "geo.dailymotion.com"
         ) {
             let video_code: Option<String> = if host == "dai.ly" {
                 segments.first().copied().map(str::to_string)
@@ -2647,8 +2660,11 @@ impl VideoPlatformResolver {
                         .await
                     {
                         if resp.status().is_success() {
-                            if let Ok(payload) =
-                                crate::net_safety::read_bounded_json::<Value>(&mut resp, 2 * 1024 * 1024).await
+                            if let Ok(payload) = crate::net_safety::read_bounded_json::<Value>(
+                                &mut resp,
+                                2 * 1024 * 1024,
+                            )
+                            .await
                             {
                                 let streams = parse_dailymotion_metadata_streams(&payload, url);
                                 if !streams.is_empty() {
@@ -5328,7 +5344,7 @@ fn select_bilibili_dash_pair(
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for key in ["baseUrl", "base_url", "url"] {
-            if let Some(u) = normalized_https_url(obj.get(key).and_then(Value::as_str)) {
+            if let Some(u) = normalize_bilibili_stream_url(obj.get(key).and_then(Value::as_str)) {
                 if seen.insert(u.as_str().to_string()) {
                     out.push(u);
                 }
@@ -5337,7 +5353,7 @@ fn select_bilibili_dash_pair(
         for key in ["backupUrl", "backup_url"] {
             if let Some(arr) = obj.get(key).and_then(Value::as_array) {
                 for item in arr {
-                    if let Some(u) = normalized_https_url(item.as_str()) {
+                    if let Some(u) = normalize_bilibili_stream_url(item.as_str()) {
                         if seen.insert(u.as_str().to_string()) {
                             out.push(u);
                         }
@@ -5345,7 +5361,7 @@ fn select_bilibili_dash_pair(
                 }
             }
         }
-        out
+        prioritize_bilibili_stream_urls(out)
     };
 
     let v_urls = collect_urls(chosen_video);
@@ -5531,34 +5547,103 @@ fn is_valid_dash_byte_range(raw: &str) -> bool {
     e >= s
 }
 
+/// Normalizes a Bilibili CDN stream URL to HTTPS while dropping plaintext `http://` PCDN URLs
+/// bound to explicit non-443 ports (e.g. `:80`, `:4480`) that would fail TLS handshakes if blindly
+/// rewritten to `https://`.
+fn normalize_bilibili_stream_url(raw: Option<&str>) -> Option<Url> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = if let Some(rest) = trimmed.strip_prefix("//") {
+        Url::parse(&format!("https://{rest}")).ok()?
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("HTTP://") {
+        let mut http_url = Url::parse(trimmed).ok()?;
+        if http_url.port().is_some_and(|p| p != 443) {
+            return None;
+        }
+        http_url.set_scheme("https").ok()?;
+        http_url
+    } else {
+        Url::parse(trimmed).ok()?
+    };
+    if parsed.scheme() != "https" || !SocialPostResolver::is_safe_public_media_url(&parsed) {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Scores Bilibili media CDN candidates so stable official `upos` / `bcache` mirrors are always
+/// tried before throttled or flaky PCDN/MCDN (`*.mcdn.bilivideo.*`, `*.szbdyd.com`, custom ports)
+/// nodes while keeping PCDN URLs as last-resort backups if no official CDN mirror is present.
+fn bilibili_stream_url_priority(url: &Url) -> u8 {
+    let host = url
+        .host_str()
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or_default();
+    let os_param = url
+        .query_pairs()
+        .find(|(k, _)| k.eq_ignore_ascii_case("os"))
+        .map(|(_, v)| v.trim().to_ascii_lowercase());
+
+    let is_pcdn_or_mcdn = host.contains(".mcdn.")
+        || host.starts_with("mcdn.")
+        || host == "szbdyd.com"
+        || host.ends_with(".szbdyd.com")
+        || host == "mountaintoys.cn"
+        || host.ends_with(".mountaintoys.cn")
+        || host.contains("pcdn")
+        || matches!(os_param.as_deref(), Some("mcdn" | "pcdn"))
+        || url.port().is_some_and(|p| p != 443);
+
+    if is_pcdn_or_mcdn {
+        return 1;
+    }
+    if host.starts_with("upos-") || os_param.as_deref() == Some("upos") {
+        return 4;
+    }
+    if host.ends_with(".bilivideo.com")
+        || host.ends_with(".bilivideo.cn")
+        || host.ends_with(".akamaized.net")
+        || os_param.as_deref() == Some("bcache")
+    {
+        return 3;
+    }
+    2
+}
+
+/// Stably reorders Bilibili CDN candidates from highest reliability (official UPOS/mirror) to
+/// lowest (PCDN/MCDN fallback), preserving Bilibili's relative order within each tier.
+fn prioritize_bilibili_stream_urls(mut urls: Vec<Url>) -> Vec<Url> {
+    urls.sort_by_key(|a| std::cmp::Reverse(bilibili_stream_url_priority(a)));
+    urls
+}
+
 fn collect_bilibili_dash_urls(obj: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for key in ["baseUrl", "base_url", "url"] {
-        if let Some(u) = normalized_https_url(obj.get(key).and_then(Value::as_str)) {
-            if u.scheme() == "https"
-                && SocialPostResolver::is_safe_public_media_url(&u)
-                && seen.insert(u.as_str().to_string())
-            {
-                out.push(u.to_string());
+        if let Some(u) = normalize_bilibili_stream_url(obj.get(key).and_then(Value::as_str)) {
+            if seen.insert(u.as_str().to_string()) {
+                out.push(u);
             }
         }
     }
     for key in ["backupUrl", "backup_url"] {
         if let Some(arr) = obj.get(key).and_then(Value::as_array) {
             for item in arr {
-                if let Some(u) = normalized_https_url(item.as_str()) {
-                    if u.scheme() == "https"
-                        && SocialPostResolver::is_safe_public_media_url(&u)
-                        && seen.insert(u.as_str().to_string())
-                    {
-                        out.push(u.to_string());
+                if let Some(u) = normalize_bilibili_stream_url(item.as_str()) {
+                    if seen.insert(u.as_str().to_string()) {
+                        out.push(u);
                     }
                 }
             }
         }
     }
-    out
+    prioritize_bilibili_stream_urls(out)
+        .into_iter()
+        .map(|u| u.to_string())
+        .collect()
 }
 
 fn extract_dash_segment_ranges(obj: &Value) -> Option<(String, String)> {
@@ -7243,22 +7328,21 @@ pub fn parse_bilibili_progressive_response(
 
     let mut urls = Vec::new();
     let mut seen = HashSet::new();
-    if let Some(u) = normalized_https_url(first.get("url").and_then(Value::as_str)) {
-        if SocialPostResolver::is_safe_public_media_url(&u) && seen.insert(u.as_str().to_string()) {
+    if let Some(u) = normalize_bilibili_stream_url(first.get("url").and_then(Value::as_str)) {
+        if seen.insert(u.as_str().to_string()) {
             urls.push(u);
         }
     }
     if let Some(backups) = first.get("backup_url").and_then(Value::as_array) {
         for b in backups {
-            if let Some(u) = normalized_https_url(b.as_str()) {
-                if SocialPostResolver::is_safe_public_media_url(&u)
-                    && seen.insert(u.as_str().to_string())
-                {
+            if let Some(u) = normalize_bilibili_stream_url(b.as_str()) {
+                if seen.insert(u.as_str().to_string()) {
                     urls.push(u);
                 }
             }
         }
     }
+    let urls = prioritize_bilibili_stream_urls(urls);
 
     urls.into_iter()
         .enumerate()
@@ -7631,7 +7715,24 @@ pub enum VideoStreamProxyError {
     BadRequest(&'static str),
     Forbidden(&'static str),
     TooLarge,
+    UpstreamStatus { status: u16, message: String },
     Upstream(String),
+}
+
+/// Returns the required `Origin` header for video CDN endpoints (notably Bilibili `bilivideo` /
+/// `mcdn` / mirror edge nodes) when the target host or validated `Referer` belongs to Bilibili.
+pub fn infer_stream_origin_header(
+    target: &Url,
+    safe_referer: Option<&str>,
+) -> Option<&'static str> {
+    let referer_is_bilibili = safe_referer
+        .and_then(|r| Url::parse(r).ok())
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h == "bilibili.com" || h.ends_with(".bilibili.com"));
+    if referer_is_bilibili || VideoPlatformURLParser::is_bilibili_media_host(target.host_str()) {
+        return Some("https://www.bilibili.com");
+    }
+    None
 }
 
 /// Computes a bounded upstream `Range` header so open-ended browser requests (`bytes=0-`) stream
@@ -7729,6 +7830,9 @@ pub async fn fetch_video_stream_chunk(
     if let Some(ref r) = safe_referer {
         req = req.header("Referer", r);
     }
+    if let Some(origin) = infer_stream_origin_header(&parsed, safe_referer.as_deref()) {
+        req = req.header("Origin", origin);
+    }
     if !is_head {
         if let Some(bounded_range) = compute_bounded_upstream_range(client_range) {
             req = req.header("Range", bounded_range);
@@ -7747,9 +7851,10 @@ pub async fn fetch_video_stream_chunk(
 
     let status = resp.status().as_u16();
     if status >= 400 {
-        return Err(VideoStreamProxyError::Upstream(format!(
-            "Upstream returned HTTP {status}"
-        )));
+        return Err(VideoStreamProxyError::UpstreamStatus {
+            status,
+            message: format!("Upstream returned HTTP {status}"),
+        });
     }
 
     let raw_content_type = resp
@@ -8649,7 +8754,9 @@ https://rr1---sn-demo.googlevideo.com/seg002.m4s
         assert!(dm_streams[0].is_hls);
         assert_eq!(dm_streams[1].height, Some(720));
 
-        let x_url = Url::parse("https://video.twimg.com/ext_tw_video/12345/pu/vid/avc1/1280x720/clip.mp4").unwrap();
+        let x_url =
+            Url::parse("https://video.twimg.com/ext_tw_video/12345/pu/vid/avc1/1280x720/clip.mp4")
+                .unwrap();
         assert_eq!(infer_stream_dimensions_from_url(&x_url), Some((1280, 720)));
     }
 
@@ -8742,5 +8849,154 @@ https://rr1---sn-demo.googlevideo.com/seg002.m4s
         assert_eq!(dash_meta.audio_bitrate_bps, Some(192_000));
         assert_eq!(dash_meta.overall_bitrate_bps, Some(3_392_000));
         assert!((dash_meta.frame_rate.unwrap() - 29.97).abs() < 0.05);
+    }
+
+    #[test]
+    fn bilibili_cdn_prioritization_prefers_upos_over_pcdn_drops_plaintext_custom_ports_and_infers_origin(
+    ) {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Referer".to_string(),
+            "https://www.bilibili.com/video/BV1GJ411x7h7".to_string(),
+        );
+
+        let dash_json = json!({
+            "code": 0,
+            "data": {
+                "timelength": 120000,
+                "dash": {
+                    "duration": 120,
+                    "minBufferTime": 1.5,
+                    "video": [
+                        {
+                            "id": 80,
+                            "baseUrl": "https://xy112x24x188x79xy.mcdn.bilivideo.cn:4483/v1/resource/1080.m4s?os=mcdn",
+                            "backupUrl": [
+                                "http://edge.v1d.szbdyd.com:4480/v1/resource/1080.m4s?os=pcdn",
+                                "https://cn-gdgz-ct-01-12.bilivideo.com/upgcxcode/1080.m4s?os=bcache",
+                                "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/1080.m4s?os=upos"
+                            ],
+                            "bandwidth": 3200000,
+                            "mimeType": "video/mp4",
+                            "codecs": "avc1.640032",
+                            "width": 1920,
+                            "height": 1080,
+                            "codecid": 7,
+                            "SegmentBase": { "Initialization": "0-999", "indexRange": "1000-2000" }
+                        },
+                        {
+                            "id": 32,
+                            "baseUrl": "https://xy112x24x188x79xy.mcdn.bilivideo.cn:4483/v1/resource/480.m4s?os=mcdn",
+                            "backupUrl": [],
+                            "bandwidth": 900000,
+                            "mimeType": "video/mp4",
+                            "codecs": "avc1.64001f",
+                            "width": 852,
+                            "height": 480,
+                            "codecid": 7,
+                            "SegmentBase": { "Initialization": "0-800", "indexRange": "801-1500" }
+                        }
+                    ],
+                    "audio": [
+                        {
+                            "id": 30280,
+                            "baseUrl": "https://xy112x24x188x79xy.mcdn.bilivideo.cn:4483/v1/resource/audio.m4s?os=mcdn",
+                            "backupUrl": [
+                                "https://upos-hz-mirrorakam.akamaized.net/upgcxcode/audio.m4s?os=upos"
+                            ],
+                            "bandwidth": 192000,
+                            "mimeType": "audio/mp4",
+                            "codecs": "mp4a.40.2",
+                            "SegmentBase": { "Initialization": "0-500", "indexRange": "501-1200" }
+                        }
+                    ]
+                }
+            }
+        });
+
+        let (manifest_opt, _locked) =
+            parse_bilibili_dash_playback(&dash_json, &headers, true, false);
+        let manifest = manifest_opt.expect("DASH manifest should parse");
+
+        // 1080P track: UPOS promoted to primary, bcache second, mcdn kept as last resort,
+        // plaintext http://:4480 PCDN dropped instead of brokenly rewritten to https://:4480.
+        let v1080 = manifest
+            .video_tracks
+            .iter()
+            .find(|t| t.bilibili_qn == Some(80))
+            .expect("1080P track");
+        assert!(v1080.base_url.contains("upos-sz-mirrorcos.bilivideo.com"));
+        assert_eq!(v1080.backup_urls.len(), 2);
+        assert!(v1080.backup_urls[0].contains("cn-gdgz-ct-01-12.bilivideo.com"));
+        assert!(v1080.backup_urls[1].contains("mcdn.bilivideo.cn:4483"));
+        assert!(!v1080.backup_urls.iter().any(|u| u.contains("szbdyd.com")));
+
+        // PCDN-only 480P track is still preserved as last-resort playable source.
+        let v480 = manifest
+            .video_tracks
+            .iter()
+            .find(|t| t.bilibili_qn == Some(32))
+            .expect("480P PCDN-only track");
+        assert!(v480.base_url.contains("mcdn.bilivideo.cn:4483"));
+
+        // Audio track also promotes UPOS Akamai mirror over MCDN.
+        assert!(manifest.audio_tracks[0]
+            .base_url
+            .contains("upos-hz-mirrorakam.akamaized.net"));
+        assert!(manifest.audio_tracks[0].backup_urls[0].contains("mcdn.bilivideo.cn:4483"));
+
+        // Download DASH selector also prioritizes UPOS over MCDN.
+        let (dl_video, dl_audio) =
+            select_bilibili_dash_pair(&dash_json, Some(80)).expect("dash pair");
+        assert_eq!(
+            dl_video[0].host_str(),
+            Some("upos-sz-mirrorcos.bilivideo.com")
+        );
+        assert_eq!(
+            dl_audio[0].host_str(),
+            Some("upos-hz-mirrorakam.akamaized.net")
+        );
+
+        // Progressive durl parser also prioritizes UPOS over MCDN and drops plaintext custom ports.
+        let prog_json = json!({
+            "code": 0,
+            "data": {
+                "quality": 64,
+                "format": "mp4720",
+                "timelength": 120000,
+                "video_codecid": 7,
+                "durl": [
+                    {
+                        "length": 120000,
+                        "size": 24000000,
+                        "url": "https://xy112.mcdn.bilivideo.cn:4483/v1/resource/durl.mp4?os=mcdn",
+                        "backup_url": [
+                            "http://node.szbdyd.com:4480/v1/resource/durl.mp4?os=pcdn",
+                            "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/durl.mp4?os=upos"
+                        ]
+                    }
+                ]
+            }
+        });
+        let prog = parse_bilibili_progressive_response(&prog_json, &headers, true);
+        assert_eq!(prog.len(), 2);
+        assert!(prog[0].url.contains("upos-sz-mirrorcos.bilivideo.com"));
+        assert!(prog[1].url.contains("mcdn.bilivideo.cn:4483"));
+
+        // Origin inference injects Bilibili Origin only for Bilibili CDN/Referer streams.
+        let akamai_bili =
+            Url::parse("https://upos-hz-mirrorakam.akamaized.net/upgcxcode/1080.m4s").unwrap();
+        assert_eq!(
+            infer_stream_origin_header(
+                &akamai_bili,
+                Some("https://www.bilibili.com/video/BV1GJ411x7h7")
+            ),
+            Some("https://www.bilibili.com")
+        );
+        let yt_cdn = Url::parse("https://rr1---sn-demo.googlevideo.com/videoplayback").unwrap();
+        assert_eq!(
+            infer_stream_origin_header(&yt_cdn, Some("https://www.youtube.com/")),
+            None
+        );
     }
 }

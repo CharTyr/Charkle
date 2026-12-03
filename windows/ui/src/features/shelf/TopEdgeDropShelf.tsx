@@ -26,13 +26,18 @@ import {
   buildFolderTree,
   createDefaultFilterCriteria,
   flattenFolderTree,
+  formatClipboardCopyFeedback,
+  formatLocalImportMoveSummary,
   isPlainWebBookmark,
+  normalizeClipboardCopyResult,
   normalizeShelfPresentationMode,
+  prefersExternalOpenOnDoubleClick,
   shouldShowRecentStripOnExpand,
   wireDateToMs,
   type AssetRecord,
   type ClipboardPreview,
   type FolderRecord,
+  type LocalImportMode,
   type MoodboardSummary,
   type ShelfDockEdge,
   type ShelfExpandTrigger,
@@ -361,6 +366,7 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
     count: 0,
   });
   const [processingMessage, setProcessingMessage] = useState<string | null>(null);
+  const [backgroundDownloadMessage, setBackgroundDownloadMessage] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [dismissedClipboardLabel, setDismissedClipboardLabel] = useState<string | null>(null);
   const [marquee, setMarquee] = useState<{
@@ -423,6 +429,26 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
       }, 2400);
     },
     [clearBannerTimer, cancelAutoCollapse],
+  );
+
+  const copyShelfAssets = useCallback(
+    async (ids: string[]) => {
+      if (ids.length === 0) return;
+      try {
+        const raw = await transport.copyAssetsToClipboard(ids);
+        const result = normalizeClipboardCopyResult(raw);
+        if (result.cancelled) return;
+        const feedback = formatClipboardCopyFeedback(result);
+        if (feedback) {
+          showBanner(feedback.message);
+        }
+      } catch (err) {
+        showBanner(
+          err instanceof Error && err.message ? err.message : '原文件下载失败，没有拷贝任何素材',
+        );
+      }
+    },
+    [transport, showBanner],
   );
 
   useEffect(() => {
@@ -552,6 +578,22 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
           tasks.push(transport.hideShelf().catch(() => {}));
         }
         void Promise.all(tasks).finally(done);
+        return;
+      }
+      if (prefersExternalOpenOnDoubleClick(asset)) {
+        void transport
+          .openAssetsWithDefaultApp([asset.id])
+          .then((res) => {
+            if (res.opened > 0) {
+              if (isTauriRuntime()) {
+                void transport.hideShelf().catch(() => {});
+              }
+              return;
+            }
+            return transport.openAssetInMainWindow(asset.id, true).catch(() => {});
+          })
+          .catch(() => transport.openAssetInMainWindow(asset.id, true).catch(() => {}))
+          .finally(done);
         return;
       }
       void transport
@@ -815,6 +857,17 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
             void refreshData();
           }
         },
+        onOriginalDownloadBackgroundStatus: (payload) => {
+          cancelAutoCollapse();
+          if (payload.isActive) {
+            setBackgroundDownloadMessage(payload.message);
+          } else {
+            setBackgroundDownloadMessage(null);
+            if (payload.message) {
+              showBanner(payload.message);
+            }
+          }
+        },
         onShelfState: (s) => {
           cancelAutoCollapse();
           setPinned(s.pinned);
@@ -933,12 +986,18 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
     };
   }, [expanded, reportHitRect]);
 
-  // Keyboard shortcuts inside shelf: Ctrl+V instant paste collect, Escape collapse
-  const handleCollectClipboardRef = useRef<() => Promise<void>>(async () => {});
+  // Keyboard shortcuts inside shelf: Ctrl+V paste collect, Ctrl+Alt+V paste-and-move, Escape collapse
+  const handleCollectClipboardRef = useRef<
+    (overrideMode?: LocalImportMode | null) => Promise<void>
+  >(async () => {});
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       const target = e.target as HTMLElement | null;
-      const typing = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
+      const typing =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.isContentEditable;
       if (e.key === 'Escape') {
         if (document.querySelector('[data-charkle-popover-open="true"]')) return;
         e.preventDefault();
@@ -949,25 +1008,38 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
         }
         return;
       }
-      if (!typing && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+      if (
+        !typing &&
+        !e.repeat &&
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === 'v' &&
+        !e.getModifierState?.('AltGraph')
+      ) {
         e.preventDefault();
-        void handleCollectClipboardRef.current();
+        const overrideMode: LocalImportMode | null = e.altKey ? 'move' : null;
+        void handleCollectClipboardRef.current(overrideMode);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [fullGallery, closeFullGallery, transport]);
 
-  const handleCollectClipboard = async () => {
+  const handleCollectClipboard = async (overrideMode: LocalImportMode | null = null) => {
     const { folderId, boardId } = resolvedTargetsRef.current;
     const savedLabel = clipboard?.kind === 'url' ? clipboard.label : null;
     setProcessingMessage('正在采集剪贴板…');
     try {
-      const count = await transport.collectClipboardNow(folderId, boardId);
-      if (count > 0 && savedLabel) {
+      const result = await transport.collectClipboardWithMode(folderId, boardId, overrideMode);
+      if (result.count > 0 && savedLabel) {
         setDismissedClipboardLabel(savedLabel);
       }
-      showBanner(count > 0 ? `已采集 ${count} 项剪贴板内容` : '剪贴板暂无可采集内容');
+      const moveSummary = result.moveReport
+        ? formatLocalImportMoveSummary(result.moveReport)
+        : null;
+      const baseMsg =
+        result.count > 0 ? `已采集 ${result.count} 项剪贴板内容` : '剪贴板暂无可采集内容';
+      showBanner(moveSummary ? `${baseMsg} · ${moveSummary}` : baseMsg);
       void refreshData();
     } catch (err) {
       showBanner(err instanceof Error ? err.message : '采集剪贴板失败');
@@ -1358,9 +1430,23 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
         </div>
       );
     }
+    if (backgroundDownloadMessage) {
+      return (
+        <div
+          data-testid="shelf-download-bg-status"
+          className="flex items-center gap-2 text-[12px] font-semibold text-white min-w-0 charkle-tabular"
+        >
+          <span className="w-3.5 h-3.5 rounded-full border-2 border-white/30 border-t-white animate-spin shrink-0" />
+          <span className="truncate">{backgroundDownloadMessage}</span>
+        </div>
+      );
+    }
     if (statusMessage) {
       return (
-        <div className="flex items-center gap-2 text-[12px] font-semibold text-white min-w-0">
+        <div
+          data-testid="shelf-status-banner"
+          className="flex items-center gap-2 text-[12px] font-semibold text-white min-w-0"
+        >
           <CheckmarkCircle16Filled className="w-4 h-4 text-emerald-400 shrink-0" />
           <span className="truncate">{statusMessage}</span>
         </div>
@@ -1786,14 +1872,7 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
                                   aria-label={`拷贝 ${asset.title}`}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    void transport
-                                      .copyAssetsToClipboard([asset.id])
-                                      .then(() => showBanner('已拷贝文件到剪贴板'))
-                                      .catch((err) =>
-                                        showBanner(
-                                          err instanceof Error ? err.message : '无法拷贝该素材',
-                                        ),
-                                      );
+                                    void copyShelfAssets([asset.id]);
                                   }}
                                   className="charkle-pressable w-[22px] h-[22px] rounded-[var(--win-radius-control)] bg-black/72 hover:bg-black/90 text-white inline-flex items-center justify-center cursor-pointer"
                                 >
@@ -2085,14 +2164,7 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
                                 aria-label={`拷贝 ${asset.title}`}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  void transport
-                                    .copyAssetsToClipboard([asset.id])
-                                    .then(() => showBanner('已拷贝文件到剪贴板'))
-                                    .catch((err) =>
-                                      showBanner(
-                                        err instanceof Error ? err.message : '无法拷贝该素材',
-                                      ),
-                                    );
+                                  void copyShelfAssets([asset.id]);
                                 }}
                                 className="charkle-pressable w-[22px] h-[22px] rounded-[var(--win-radius-control)] bg-black/72 hover:bg-black/90 text-white inline-flex items-center justify-center cursor-pointer"
                               >
@@ -2215,16 +2287,7 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
                         </span>
                         <button
                           type="button"
-                          onClick={() =>
-                            void transport
-                              .copyAssetsToClipboard(selectedIds)
-                              .then(() => showBanner(`已拷贝 ${selectedIds.length} 项文件`))
-                              .catch((err) =>
-                                showBanner(
-                                  err instanceof Error ? err.message : '无法拷贝所选素材',
-                                ),
-                              )
-                          }
+                          onClick={() => void copyShelfAssets(selectedIds)}
                           className="charkle-pressable px-2 py-0.5 rounded-[var(--win-radius-control)] bg-white/12 hover:bg-white/18 text-[11px] font-medium text-white/88 inline-flex items-center gap-1 cursor-pointer"
                         >
                           <Copy16Regular className="w-3 h-3" />
@@ -2281,14 +2344,7 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
                     </span>
                     <button
                       type="button"
-                      onClick={() =>
-                        void transport
-                          .copyAssetsToClipboard(selectedIds)
-                          .then(() => showBanner(`已拷贝 ${selectedIds.length} 项文件`))
-                          .catch((err) =>
-                            showBanner(err instanceof Error ? err.message : '无法拷贝所选素材'),
-                          )
-                      }
+                      onClick={() => void copyShelfAssets(selectedIds)}
                       className="charkle-pressable px-2 py-1 rounded-[var(--win-radius-control)] bg-white/12 hover:bg-white/18 text-[11px] font-medium text-white/88 inline-flex items-center gap-1 cursor-pointer"
                     >
                       <Copy16Regular className="w-3 h-3" />
@@ -2385,12 +2441,7 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
                               aria-label={`拷贝 ${asset.title}`}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                void transport
-                                  .copyAssetsToClipboard(dragIds)
-                                  .then(() => showBanner(`已拷贝 ${dragIds.length} 项文件`))
-                                  .catch((err) =>
-                                    showBanner(err instanceof Error ? err.message : '无法拷贝该素材'),
-                                  );
+                                void copyShelfAssets(dragIds);
                               }}
                               className="charkle-pressable w-6 h-6 rounded-[var(--win-radius-control)] bg-black/72 hover:bg-black/90 text-white inline-flex items-center justify-center cursor-pointer"
                             >

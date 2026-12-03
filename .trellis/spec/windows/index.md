@@ -27,7 +27,7 @@
 
 ## 2. Non-Negotiable Windows Contracts
 
-1. **Zero Base64 Media Transfer Over IPC**: Images, videos, PDFs, audio, and 3D assets MUST stream via `http://charkle-media.localhost/thumb/<uuid>/<tier>` or `/original/<uuid>` with HTTP `206 Partial Content` support — never Base64-encoded inside JSON IPC responses.
+1. **Zero Base64 Media Transfer Over IPC**. Thumbnails use `http://charkle-media.localhost/thumb/<uuid>/<tier>`. Originals use `https://charkle-media.localhost/original/<uuid>` so WebView2 can serve the file stream independently of Tauri's HTTP protocol handler. Preserve HTTP `206 Partial Content` support and keep media bytes out of JSON IPC responses.
 2. **Credential Storage Invariant**: Cloud AI API keys (`ai.provider.api_key.v1`), ChatGPT OAuth tokens (`ai.chatgpt.connection.v1`), TypeSafe keys (`ai.typesafe.api_key.v1`), Google OAuth tokens, and WebDAV passwords MUST reside exclusively in `WinCredentialVault` (DPAPI / Credential Manager).
 3. **External Agent Safety**: `charkle-cli.exe` MUST check `ExternalAgentConfigStore::load(&data_dir)` dynamically on every tool call, keep `mcpEnabled` and `cliEnabled` independent, and NEVER expose permanent deletion.
 4. **Reduced Motion & Transparency Fallbacks**: Every floating Acrylic / translucent surface (`.win-acrylic`, `.win-acrylic-header`, `.win-acrylic-dark`, and legacy `.charkle-glass` during migration) MUST disable `backdrop-filter` and degrade to crisp high-contrast neutral solid surfaces under both `@media (prefers-reduced-transparency: reduce)` and `:root[data-backdrop="solidFallback"]` (Windows 10 / Transparency Effects Off).

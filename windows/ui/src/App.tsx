@@ -2,12 +2,14 @@ import React, { useEffect, useRef, useState } from 'react';
 import { getTransport, isTauriRuntime } from './api/transport';
 import { Button, ModalShell, ToastHost } from './design-system';
 import { ErrorBoundary } from './design-system/ErrorBoundary';
+import { LocalImportAskModal } from './features/capture/LocalImportAskModal';
 import { QuickCaptureModal } from './features/capture/QuickCaptureModal';
 import { PaneResizeDivider } from './features/chrome/PaneResizeDivider';
 import { Titlebar } from './features/chrome/Titlebar';
 import { WindowResizeEdges } from './features/chrome/WindowResizeEdges';
 import { WorkspaceStatusBar } from './features/chrome/WorkspaceStatusBar';
 import { SmartDeduplicationModal } from './features/dedup/SmartDeduplicationModal';
+import { OriginalDownloadActivityPanel } from './features/downloads/OriginalDownloadActivityPanel';
 import {
   PointerDragGhostLayer,
   registerPointerDragHandlers,
@@ -41,6 +43,7 @@ import {
   useCoordinatorStore,
   useLibraryStore,
   useMoodboardStore,
+  useOriginalDownloadStore,
   usePinterestStore,
   useSyncAIStore,
 } from './stores';
@@ -303,6 +306,8 @@ export const App: React.FC = () => {
 
   const bootstrap = useLibraryStore((s) => s.bootstrap);
   const refreshAll = useLibraryStore((s) => s.refreshAll);
+  const refreshAssets = useLibraryStore((s) => s.refreshAssets);
+  const galleryDestination = useRef<typeof destination | null>(null);
   const patchSingleAssetInMemory = useLibraryStore((s) => s.patchSingleAssetInMemory);
 
   const fetchBoards = useMoodboardStore((s) => s.fetchBoards);
@@ -312,6 +317,10 @@ export const App: React.FC = () => {
   const setSyncStatus = useSyncAIStore((s) => s.setSyncStatus);
 
   const [pendingTrashDeleteIds, setPendingTrashDeleteIds] = useState<string[]>([]);
+  const nativeFilePasteCheckRef = useRef<{
+    startedAt: number;
+    promise: Promise<string[]>;
+  } | null>(null);
 
   // Window-level native OS file/folder drop router (Gallery, Sidebar Folders, Inbox, Moodboards & Canvas)
   useTauriFileDrop({
@@ -320,11 +329,52 @@ export const App: React.FC = () => {
       const lib = useLibraryStore.getState();
       const mb = useMoodboardStore.getState();
       const transport = getTransport();
+      const selfDragIds = await transport.takeSelfOutboundDrop().catch(() => null);
+      if (selfDragIds && selfDragIds.length > 0) {
+        if (target?.kind === 'moodboardCanvas' && mb.activeBoard) {
+          window.dispatchEvent(
+            new CustomEvent('charkle:canvas-file-drop', {
+              detail: {
+                assetIds: selfDragIds,
+                clientX: pos.clientX,
+                clientY: pos.clientY,
+              },
+            }),
+          );
+          return;
+        }
+        if (target?.kind === 'board') {
+          await mb.addAssetsToBoard(target.id, selfDragIds);
+          return;
+        }
+        if (target?.kind === 'folder') {
+          await lib.updateAssets(
+            { assetIDs: selfDragIds, folderAssignment: { folder: target.id } },
+            coord.destination,
+          );
+          return;
+        }
+        if (target?.kind === 'inbox') {
+          await lib.updateAssets(
+            { assetIDs: selfDragIds, folderAssignment: 'inbox' },
+            coord.destination,
+          );
+          return;
+        }
+        // Dropped back onto gallery/workspace: ignore without re-importing duplicates.
+        return;
+      }
+
+      const overrideMode = await transport.takeMainDropModifierOverride().catch(() => null);
 
       if (target?.kind === 'moodboardCanvas' && mb.activeBoard) {
         try {
-          const created = await transport.ingestFiles(paths, null, null);
-          void lib.refreshAll(coord.destination);
+          const created = await lib.importLocalFilesWithMode(paths, {
+            targetFolderId: null,
+            destination: coord.destination,
+            surface: 'mainWindow',
+            overrideMode,
+          });
           if (created.length > 0) {
             window.dispatchEvent(
               new CustomEvent('charkle:canvas-file-drop', {
@@ -351,16 +401,23 @@ export const App: React.FC = () => {
 
       if (target?.kind === 'board') {
         try {
-          const created = await transport.ingestFiles(paths, null, target.id);
-          await mb.fetchBoards();
-          if (mb.activeBoard?.id === target.id) {
-            await mb.openBoard(target.id);
-          }
-          await lib.refreshAll(coord.destination);
-          coord.pushToast({
-            message: `已导入 ${created.length} 项到情绪板「${target.label ?? '情绪板'}」`,
-            tone: 'success',
+          const created = await lib.importLocalFilesWithMode(paths, {
+            targetFolderId: null,
+            targetBoardId: target.id,
+            destination: coord.destination,
+            surface: 'mainWindow',
+            overrideMode,
           });
+          if (created.length > 0) {
+            await mb.fetchBoards();
+            if (mb.activeBoard?.id === target.id) {
+              await mb.openBoard(target.id);
+            }
+            coord.pushToast({
+              message: `已导入 ${created.length} 项到情绪板「${target.label ?? '情绪板'}」`,
+              tone: 'success',
+            });
+          }
         } catch (err) {
           coord.pushToast({
             message: `导入情绪板失败：${err instanceof Error ? err.message : String(err)}`,
@@ -379,7 +436,12 @@ export const App: React.FC = () => {
               ? coord.destination.id
               : null;
 
-      await lib.ingestFiles(paths, targetFolderId, coord.destination);
+      await lib.importLocalFilesWithMode(paths, {
+        targetFolderId,
+        destination: coord.destination,
+        surface: 'mainWindow',
+        overrideMode,
+      });
     },
   });
 
@@ -467,6 +529,7 @@ export const App: React.FC = () => {
   // Initial bootstrap + window chrome sync + live desktop event bridge
   useEffect(() => {
     void syncWindowChrome();
+    void useCoordinatorStore.getState().loadAppPreferences();
     void bootstrap(useCoordinatorStore.getState().destination);
     void fetchBoards();
     void refreshSyncAndCache();
@@ -477,6 +540,7 @@ export const App: React.FC = () => {
     }
 
     let disposed = false;
+    const subscription = new AbortController();
     let unlisten: (() => void) | null = null;
     void getTransport()
       .subscribeEvents({
@@ -500,6 +564,32 @@ export const App: React.FC = () => {
             useLibraryStore.getState().bumpMediaRevision();
             void refreshAll(useCoordinatorStore.getState().destination);
           }
+        },
+        onSyncContentConflictsResolved: ({ count }) => {
+          if (count > 0) {
+            useLibraryStore.getState().bumpMediaRevision();
+            void refreshAll(useCoordinatorStore.getState().destination);
+            useCoordinatorStore.getState().pushToast({
+              message: '发现同步冲突，已把两个版本都保留在「历史版本」里',
+              tone: 'warning',
+              durationMs: 5200,
+            });
+          }
+        },
+        onAppPreferencesChanged: (prefs) => {
+          useCoordinatorStore.getState().applyAppPreferencesFromEvent(prefs);
+        },
+        onLocalImportMoveReport: (report) => {
+          useLibraryStore.getState().showLocalImportMoveReportToast(report);
+        },
+        onOriginalDownloadBatches: (batches) => {
+          useOriginalDownloadStore.getState().setBatches(batches);
+        },
+        onOriginalDownloadSummary: (summary) => {
+          useCoordinatorStore.getState().pushToast({
+            message: summary.message,
+            tone: summary.tone === 'warning' ? 'warning' : 'info',
+          });
         },
         onSyncProgressiveMetadata: ({ hasBoards }) => {
           void refreshAll(useCoordinatorStore.getState().destination);
@@ -545,7 +635,7 @@ export const App: React.FC = () => {
             tone: 'success',
           });
         },
-        onMainOpenAsset: ({ assetId, openQuickLook }) => {
+        onMainOpenAsset: async ({ assetId, openQuickLook }) => {
           const coord = useCoordinatorStore.getState();
           const lib = useLibraryStore.getState();
           const openTarget = (resolved: ReturnType<typeof lib.assets.find>) => {
@@ -577,13 +667,13 @@ export const App: React.FC = () => {
             lib.allAssets.find((a) => a.id === assetId);
           if (!existing) {
             coord.setDestination({ type: 'allItems' }, { preserveSelection: true });
-            void lib.refreshAll({ type: 'allItems' }).then(() => {
-              const latest = useLibraryStore.getState();
-              const found =
-                latest.assets.find((a) => a.id === assetId) ??
-                latest.allAssets.find((a) => a.id === assetId);
-              openTarget(found);
-            });
+            await lib.refreshAll({ type: 'allItems' });
+            if (subscription.signal.aborted) return;
+            const latest = useLibraryStore.getState();
+            const found =
+              latest.assets.find((a) => a.id === assetId) ??
+              latest.allAssets.find((a) => a.id === assetId);
+            openTarget(found);
           } else {
             openTarget(existing);
           }
@@ -631,13 +721,14 @@ export const App: React.FC = () => {
         onPinterestBoardImportProgress: (progress) => {
           usePinterestStore.getState().handleBoardImportProgressEvent(progress);
         },
-      })
+      }, subscription.signal)
       .then((fn) => {
         if (disposed) {
           fn();
           return;
         }
         unlisten = fn;
+        void useOriginalDownloadStore.getState().refreshBatches();
       })
       .catch(() => {});
 
@@ -659,6 +750,7 @@ export const App: React.FC = () => {
 
     return () => {
       disposed = true;
+      subscription.abort();
       cancelLaunchUpdateCheck?.();
       unlisten?.();
     };
@@ -789,8 +881,12 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('resize', handleResize);
   }, []);
 
-  // Refresh assets whenever sidebar destination changes
+  // Bootstrap loads the initial destination. Sidebar navigation only needs its visible results.
   useEffect(() => {
+    if (destination === galleryDestination.current) return;
+    const initialDestination = galleryDestination.current === null;
+    galleryDestination.current = destination;
+    if (initialDestination && !useLibraryStore.getState().bootstrapped) return;
     if (destination.type === 'moodboardsHome' || destination.type === 'moodboard') {
       void fetchBoards();
       return;
@@ -798,8 +894,8 @@ export const App: React.FC = () => {
     if (destination.type === 'pinterest') {
       return;
     }
-    void refreshAll(destination);
-  }, [destination, refreshAll, fetchBoards]);
+    void (initialDestination ? refreshAll(destination) : refreshAssets(destination));
+  }, [destination, refreshAll, refreshAssets, fetchBoards]);
 
   // Global keyboard shortcuts (masking strictly against Ctrl/Meta/Alt/Shift; never breaking on CapsLock/NumLock)
   useEffect(() => {
@@ -823,6 +919,7 @@ export const App: React.FC = () => {
         coord.onboardingOpen ||
         coord.moodboardGeneratorOpen ||
         coord.dedupOpen ||
+        Boolean(coord.localImportPrompt) ||
         hasNonQuickLookModal();
       const anyBlockingModal =
         coord.jumpOpen || coord.settingsOpen || otherModalOpen;
@@ -996,7 +1093,47 @@ export const App: React.FC = () => {
         }
       }
 
-      // Ctrl+V pastes previously cut assets into current folder or Inbox
+      // Ctrl+O opens selected assets with their Windows default application
+      if (mod && !e.shiftKey && !e.altKey && lowerKey === 'o') {
+        if (!inMoodboard && coord.selectedAssetIds.length > 0) {
+          e.preventDefault();
+          void lib.openAssetsWithDefaultApp([...coord.selectedAssetIds], {
+            preferStackPrimary: true,
+          });
+          return;
+        }
+      }
+
+      // Ctrl+Alt+V pastes local clipboard files and moves verified sources to Recycle Bin
+      if (
+        mod &&
+        e.altKey &&
+        !e.shiftKey &&
+        lowerKey === 'v' &&
+        !e.getModifierState?.('AltGraph')
+      ) {
+        if (e.repeat || inMoodboard) return;
+        e.preventDefault();
+        const targetFolderId =
+          coord.destination.type === 'folder' ? coord.destination.id : null;
+        void getTransport()
+          .readClipboardFilePaths()
+          .then((filePaths) => {
+            if (filePaths.length > 0) {
+              return lib.importLocalFilesWithMode(filePaths, {
+                targetFolderId,
+                destination: coord.destination,
+                surface: 'mainWindow',
+                overrideMode: 'move',
+              });
+            }
+            return undefined;
+          })
+          .catch(() => {});
+        return;
+      }
+
+      // Ctrl+V pastes previously cut assets first; otherwise checks native clipboard file paths
       if (mod && !e.shiftKey && !e.altKey && lowerKey === 'v') {
         if (
           lib.cutAssetIds.length > 0 &&
@@ -1009,6 +1146,25 @@ export const App: React.FC = () => {
           void lib.pasteCutAssets(targetFolderId, coord.destination);
           return;
         }
+        if (!e.repeat && !inMoodboard) {
+          const targetFolderId =
+            coord.destination.type === 'folder' ? coord.destination.id : null;
+          const destSnapshot = coord.destination;
+          const promise = getTransport()
+            .readClipboardFilePaths()
+            .catch(() => [] as string[]);
+          nativeFilePasteCheckRef.current = { startedAt: Date.now(), promise };
+          void promise.then((filePaths) => {
+            if (filePaths.length > 0) {
+              void lib.importLocalFilesWithMode(filePaths, {
+                targetFolderId,
+                destination: destSnapshot,
+                surface: 'mainWindow',
+                overrideMode: null,
+              });
+            }
+          });
+        }
       }
 
       // Ctrl+C copies selected asset files to system clipboard when no text is selected
@@ -1017,20 +1173,7 @@ export const App: React.FC = () => {
         if (!hasTextSel && coord.selectedAssetIds.length > 0 && !inMoodboard) {
           e.preventDefault();
           const ids = [...coord.selectedAssetIds];
-          void getTransport()
-            .copyAssetsToClipboard(ids)
-            .then((n) => {
-              coord.pushToast({
-                message: `已拷贝 ${n} 项素材文件到剪贴板`,
-                tone: 'success',
-              });
-            })
-            .catch((err) => {
-              coord.pushToast({
-                message: err instanceof Error ? err.message : '无法拷贝素材文件',
-                tone: 'error',
-              });
-            });
+          void lib.copyAssetsWithFeedback(ids);
           return;
         }
       }
@@ -1230,6 +1373,7 @@ export const App: React.FC = () => {
         coord.onboardingOpen ||
         coord.moodboardGeneratorOpen ||
         coord.dedupOpen ||
+        Boolean(coord.localImportPrompt) ||
         document.querySelector('[role="dialog"][aria-modal="true"]')
       ) {
         return;
@@ -1239,6 +1383,28 @@ export const App: React.FC = () => {
         coord.destination.type === 'folder' ? coord.destination.id : null;
 
       try {
+        // Prioritize native clipboard file paths (`CF_HDROP`) over generic HTML5 image/text paste.
+        const inflight = nativeFilePasteCheckRef.current;
+        if (inflight && Date.now() - inflight.startedAt < 500) {
+          const handledFiles = await inflight.promise;
+          if (handledFiles.length > 0) {
+            return;
+          }
+        } else {
+          const nativeFiles = await getTransport()
+            .readClipboardFilePaths()
+            .catch(() => [] as string[]);
+          if (nativeFiles.length > 0) {
+            await lib.importLocalFilesWithMode(nativeFiles, {
+              targetFolderId,
+              destination: coord.destination,
+              surface: 'mainWindow',
+              overrideMode: null,
+            });
+            return;
+          }
+        }
+
         const items = Array.from(e.clipboardData?.items ?? []);
         const imageItem = items.find((i) => i.type.startsWith('image/'));
         if (imageItem) {
@@ -1456,6 +1622,7 @@ export const App: React.FC = () => {
       </ErrorBoundary>
       <JumpAnywhereModal />
       <QuickCaptureModal />
+      <LocalImportAskModal />
       <MoodboardGeneratorModal
         open={moodboardGeneratorOpen}
         onClose={() => setMoodboardGeneratorOpen(false)}
@@ -1493,6 +1660,7 @@ export const App: React.FC = () => {
         </p>
       </ModalShell>
       <PointerDragGhostLayer />
+      <OriginalDownloadActivityPanel />
       <ToastHost />
       <WindowResizeEdges />
     </div>

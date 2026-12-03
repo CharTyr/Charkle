@@ -35,6 +35,12 @@ pub fn spawn_event_bridge(app: AppHandle, engine: Arc<LiveCharkleEngine>) {
                 Ok(EngineEvent::BoardUpdated(id)) => {
                     let _ = app.emit("board:updated", format_swift_uuid(&id));
                 }
+                Ok(EngineEvent::ContentConflictsResolved { count }) => {
+                    let _ = app.emit(
+                        "sync:content-conflicts-resolved",
+                        serde_json::json!({ "count": count }),
+                    );
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     let _ = app.emit("library:changed", ());
                 }

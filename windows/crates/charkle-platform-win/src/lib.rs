@@ -20,7 +20,10 @@ pub mod drag_out;
 pub mod ifilter;
 pub mod mount;
 pub mod ocr;
+pub mod originals_watcher;
+pub mod recycle;
 pub mod shelf_win;
+pub mod shell_open;
 pub mod shell_thumb;
 pub mod vault;
 pub mod wake;
@@ -29,6 +32,11 @@ pub mod windowing;
 pub use ifilter::Win32IFilterDocumentProvider;
 pub use mount::WinVolumeMountInspector;
 pub use ocr::{probe_ocr_diagnostics, OcrDiagnostics, WinRtOcrProvider};
+pub use recycle::{recycle_path_recoverable, WinSiblingTrashProvider};
+pub use shell_open::{
+    launch_windows_executable, normalize_local_executable_path, open_file_with_default_app,
+    strip_windows_verbatim_prefix,
+};
 pub use shell_thumb::WinShellThumbnailProvider;
 pub use vault::WinCredentialVault;
 

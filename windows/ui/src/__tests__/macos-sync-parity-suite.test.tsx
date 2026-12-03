@@ -616,7 +616,9 @@ describe('Windows macOS Feature Sync Parity Suite', () => {
         },
       });
 
-      const copySpy = vi.spyOn(transport, 'copyAssetsToClipboard').mockResolvedValue(1);
+      const copySpy = vi
+        .spyOn(transport, 'copyAssetsToClipboard')
+        .mockResolvedValue({ copied: 1, failed: 0, cancelled: false });
       vi.spyOn(transport, 'quickJump').mockResolvedValue([
         {
           id: 'match-asset-v1',
@@ -658,9 +660,11 @@ describe('Windows macOS Feature Sync Parity Suite', () => {
         expect(copySpy).toHaveBeenCalledWith(['stack-v1']);
       });
       expect(useCoordinatorStore.getState().jumpOpen).toBe(false);
-      expect(useCoordinatorStore.getState().toasts.some((t) => t.message.includes('主版本'))).toBe(
-        true,
-      );
+      expect(
+        useCoordinatorStore
+          .getState()
+          .toasts.some((t) => t.message === '已拷贝 1 项素材到剪贴板'),
+      ).toBe(true);
 
       // 3. Re-open and test inline copy button
       copySpy.mockClear();

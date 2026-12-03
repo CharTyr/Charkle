@@ -160,3 +160,26 @@ impl VolumeMountInspector for BasicVolumeMountInspector {
         path.is_dir() && std::fs::read_dir(path).is_ok()
     }
 }
+
+/// Platform seam for moving user-created sibling files (e.g. external Save As copies) into a
+/// recoverable OS Recycle Bin / Trash during permanent asset deletion.
+///
+/// On Windows, `charkle-platform-win` supplies an `IFileOperation` (`FOFX_RECYCLEONDELETE`)
+/// implementation; headless, test, and mobile containers default to `DirectDeleteSiblingTrashProvider`.
+pub trait SiblingTrashProvider: Send + Sync {
+    fn trash_file(&self, path: &Path) -> Result<(), String>;
+}
+
+/// Default container-local file removal fallback (matching iOS/Android app-private storage).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DirectDeleteSiblingTrashProvider;
+
+impl SiblingTrashProvider for DirectDeleteSiblingTrashProvider {
+    fn trash_file(&self, path: &Path) -> Result<(), String> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+}

@@ -94,7 +94,7 @@ describe('Charkle Windows M2 Gallery, Navigation, Inspector & Quick Look', () =>
     expect(await screen.findByText('DOCX 文档')).toBeInTheDocument();
     expect(screen.queryByText(/1400 × 1400/)).not.toBeInTheDocument();
 
-    fireEvent.doubleClick(card);
+    fireEvent.keyDown(card, { key: 'Enter' });
     const viewer = await screen.findByTestId('quicklook-document-viewer');
     expect(await within(viewer).findByText('风扇根据温度调节转速。')).toBeInTheDocument();
     expect(within(viewer).queryByText('用户备注')).not.toBeInTheDocument();
@@ -245,11 +245,12 @@ describe('Charkle Windows M2 Gallery, Navigation, Inspector & Quick Look', () =>
     });
     fireEvent.keyDown(window, { key: 'Escape' });
 
-    // 3. Markdown document -> opens DocumentMarkdownViewer
+    // 3. Markdown document -> Spacebar opens Quick Look DocumentMarkdownViewer
     const mdCard = document.querySelector(
       '[data-asset-id="20000000-0000-4000-8000-000000000003"]',
     )!;
-    fireEvent.doubleClick(mdCard);
+    fireEvent.click(mdCard);
+    fireEvent.keyDown(window, { key: ' ', code: 'Space' });
     await waitFor(() => {
       const docViewer = screen.getByTestId('quicklook-document-viewer');
       expect(docViewer).toBeInTheDocument();

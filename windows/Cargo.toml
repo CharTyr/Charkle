@@ -30,7 +30,7 @@ pinyin = "0.10"
 pulldown-cmark = "0.12"
 quick-xml = "0.37"
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart", "gzip", "system-proxy"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart", "gzip", "http2", "system-proxy"] }
 resvg = "0.44"
 rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite"] }
 scraper = "0.22"

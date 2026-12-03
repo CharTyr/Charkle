@@ -647,14 +647,27 @@ impl DriveTransport for ICloudDriveTransport {
         let dst = dst_parent.join(&disk_name);
         self.ensure_within_base(&dst)?;
         if src != dst {
-            if dst.exists() {
-                if dst.is_dir() {
-                    return Err(CoreError::AlreadyExists(format!(
-                        "目标目录已存在，已拒绝覆盖：{disk_name}"
-                    )));
-                } else {
-                    fs::remove_file(&dst)?;
+            let same_entry = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    matches!(
+                        (fs::symlink_metadata(&src), fs::symlink_metadata(&dst)),
+                        (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino()
+                    )
                 }
+                #[cfg(not(unix))]
+                {
+                    matches!(
+                        (fs::canonicalize(&src), fs::canonicalize(&dst)),
+                        (Ok(a), Ok(b)) if a == b
+                    )
+                }
+            };
+            if dst.exists() && !same_entry {
+                return Err(CoreError::AlreadyExists(format!(
+                    "目标文件已存在，已拒绝覆盖：{disk_name}"
+                )));
             }
             fs::rename(&src, &dst)?;
         }

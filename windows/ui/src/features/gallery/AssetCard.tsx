@@ -752,8 +752,15 @@ export const AssetCard: React.FC<AssetCardProps> = React.memo(({
         }}
         onDoubleClick={(e) => {
           e.stopPropagation();
+          cancelHoverPreviewNow('quicklook');
           selectAsset(asset.id, orderedIds);
-          handleOpenQuickLook();
+          const rect = cardRef.current?.getBoundingClientRect();
+          void useLibraryStore.getState().activateAssetFromDoubleClick(asset, {
+            preferStackPrimary: true,
+            originRect: rect
+              ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+              : null,
+          });
         }}
         onContextMenu={(e) => {
           e.preventDefault();

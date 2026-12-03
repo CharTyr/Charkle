@@ -647,27 +647,10 @@ export const CompactIndexGalleryView: React.FC<CompactIndexGalleryViewProps> = (
   }, [marqueeActive, setSelection]);
 
   const handleCopyPrimaryFile = useCallback(
-    (asset: AssetRecord, siblings: AssetRecord[]) => {
-      void getTransport()
-        .copyAssetsToClipboard([asset.id])
-        .then((n) => {
-          if (n <= 0) {
-            pushToast({ message: '尚未找到本地原文件缓存', tone: 'error' });
-            return;
-          }
-          const primary = resolvePrimaryVersionAsset(siblings) ?? asset;
-          const vNum = primary.richMetadata?.versionStack?.versionNumber ?? 1;
-          const suffix = siblings.length > 1 ? ` (v${vNum})` : '';
-          pushToast({ message: `已拷贝「${primary.title}${suffix}」`, tone: 'success' });
-        })
-        .catch((err) => {
-          pushToast({
-            message: err instanceof Error ? err.message : '拷贝素材文件失败',
-            tone: 'error',
-          });
-        });
+    (asset: AssetRecord, _siblings: AssetRecord[]) => {
+      void useLibraryStore.getState().copyAssetsWithFeedback([asset.id]);
     },
-    [pushToast],
+    [],
   );
 
   const handleTrashAsset = useCallback(
@@ -900,7 +883,15 @@ export const CompactIndexGalleryView: React.FC<CompactIndexGalleryViewProps> = (
           onDoubleClick={(e) => {
             e.stopPropagation();
             setSelection([asset.id], asset.id);
-            openAssetPreview(asset);
+            const el = rowRefs.current.get(asset.id);
+            const rect = el?.getBoundingClientRect();
+            void useLibraryStore.getState().activateAssetFromDoubleClick(asset, {
+              preferStackPrimary: true,
+              originRect:
+                rect && rect.width > 0 && rect.height > 0
+                  ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+                  : null,
+            });
           }}
           onContextMenu={handleRowContextMenu}
           className={[
@@ -973,7 +964,15 @@ export const CompactIndexGalleryView: React.FC<CompactIndexGalleryViewProps> = (
         onDoubleClick={(e) => {
           e.stopPropagation();
           setSelection([asset.id], asset.id);
-          openAssetPreview(asset);
+          const el = rowRefs.current.get(asset.id);
+          const rect = el?.getBoundingClientRect();
+          void useLibraryStore.getState().activateAssetFromDoubleClick(asset, {
+            preferStackPrimary: true,
+            originRect:
+              rect && rect.width > 0 && rect.height > 0
+                ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+                : null,
+          });
         }}
         onContextMenu={handleRowContextMenu}
         className={[

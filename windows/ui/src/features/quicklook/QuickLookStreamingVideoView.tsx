@@ -85,6 +85,16 @@ function supportsNativeHlsPlayback(): boolean {
   }
 }
 
+function isPlayableDirectStream(stream: VideoDirectStream, canPlayHls: boolean): boolean {
+  if (stream.isHls && !canPlayHls) return false;
+  const mime = stream.streamInfo?.mimeType?.toLowerCase() ?? '';
+  const container = stream.streamInfo?.containerFormat?.toUpperCase() ?? '';
+  if (mime === 'video/x-flv' || container === 'FLV') {
+    return false;
+  }
+  return true;
+}
+
 function applyEmbedAutoplayPreference(rawUrl: string, autoPlay: boolean): string {
   try {
     const parsed = new URL(rawUrl);
@@ -271,6 +281,8 @@ export interface QuickLookStreamingVideoViewProps {
   onSetCoverFrame?: (frame: CapturedVideoFrame) => Promise<void> | void;
   onVideoElementChange?: (video: HTMLVideoElement | null) => void;
   debounceMs?: number;
+  /** Optional override for the player buffering/stall watchdog timeout (ms). */
+  bufferingTimeoutMs?: number;
 }
 
 /**
@@ -306,6 +318,7 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
   onSetCoverFrame,
   onVideoElementChange,
   debounceMs = 120,
+  bufferingTimeoutMs,
 }) => {
   const autoPlayPref = useCoordinatorStore((s) => s.quickLookPreviewPrefs.autoPlayVideo);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
@@ -354,7 +367,7 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
 
   const playableDirectStreams: VideoDirectStream[] = useMemo(() => {
     if (!plan) return [];
-    return plan.directStreams.filter((s) => !s.isHls || canPlayHls);
+    return plan.directStreams.filter((s) => isPlayableDirectStream(s, canPlayHls));
   }, [plan, canPlayHls]);
 
   // Reset per-asset state when switching to a different video asset
@@ -396,7 +409,9 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
               mseSupported &&
               buildDashMpdXml(resolved.dashManifest, resolveProxyUrl),
           );
-          const playable = resolved.directStreams.filter((s) => !s.isHls || canPlayHls);
+          const playable = resolved.directStreams.filter((s) =>
+            isPlayableDirectStream(s, canPlayHls),
+          );
 
           if (!hasDash && playable.length > 0) {
             const pref = loadPreferredStreamQuality();
@@ -610,23 +625,41 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
   const isPlayerMounted = Boolean(isTier1Active || activeEmbed);
   const hasPlayableSource = Boolean(canUseDash || playableDirectStreams.length > 0 || safeEmbedPlayer);
 
-  const handleDashError = useCallback(() => {
-    setDashFailed(true);
-    if (playableDirectStreams.length === 0 && safeEmbedPlayer) {
-      setUseEmbedMode(true);
-    }
-  }, [playableDirectStreams.length, safeEmbedPlayer]);
-
-  const handleDirectStreamError = useCallback(() => {
-    if (directStreamIndex + 1 < playableDirectStreams.length) {
-      setDirectStreamIndex((i) => i + 1);
-    } else {
-      setAllDirectStreamsFailed(true);
-      if (safeEmbedPlayer) {
+  const handleDashError = useCallback(
+    (reason?: string) => {
+      setDashFailed(true);
+      if (playableDirectStreams.length === 0 && safeEmbedPlayer) {
         setUseEmbedMode(true);
+        if (reason === 'buffering-timeout' || reason?.startsWith('shaka-network-cascade')) {
+          pushToast({
+            message: '原生流式播放缓冲超时，已自动切换至网页播放器',
+            tone: 'info',
+          });
+        }
       }
-    }
-  }, [directStreamIndex, playableDirectStreams.length, safeEmbedPlayer]);
+    },
+    [playableDirectStreams.length, safeEmbedPlayer, pushToast],
+  );
+
+  const handleDirectStreamError = useCallback(
+    (reason?: string) => {
+      if (directStreamIndex + 1 < playableDirectStreams.length) {
+        setDirectStreamIndex((i) => i + 1);
+      } else {
+        setAllDirectStreamsFailed(true);
+        if (safeEmbedPlayer) {
+          setUseEmbedMode(true);
+          if (reason === 'buffering-timeout') {
+            pushToast({
+              message: '原生流式播放缓冲超时，已自动切换至网页播放器',
+              tone: 'info',
+            });
+          }
+        }
+      }
+    },
+    [directStreamIndex, playableDirectStreams.length, safeEmbedPlayer, pushToast],
+  );
 
   const handleStreamExpired = useCallback((resumeSec: number) => {
     if (expiredRefreshCountRef.current >= 1) {
@@ -845,6 +878,7 @@ export const QuickLookStreamingVideoView: React.FC<QuickLookStreamingVideoViewPr
           clipAnnotations={clipAnnotations}
           fallbackDurationSeconds={fallbackDurationSeconds}
           initialResumeTime={resumeTimeAfterRefresh}
+          bufferingTimeoutMs={bufferingTimeoutMs ?? (activeDashManifest ? 14_000 : 10_000)}
           hideOverlays={hideControlsForCapture}
           topRightActions={floatingTopRightActions}
           onVideoElementChange={handleVideoElementChange}

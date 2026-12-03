@@ -58,12 +58,15 @@ import {
   saveVideoDownloadStoragePolicy,
   type AccentSource,
   type ActiveVideoPlaybackState,
+  type AppPreferences,
   type DeduplicationScanScope,
   type GalleryLayoutMode,
+  type LocalImportMode,
   type QuickLookAssetFormatKey,
   type QuickLookFormatModeSetting,
   type QuickLookPreviewMode,
   type QuickLookPreviewPreferences,
+  type RenameFileWithTitleMode,
   type SettingsTabId,
   type SidebarDestination,
   type VideoDownloadStoragePolicy,
@@ -75,10 +78,20 @@ import {
 export interface ToastItem {
   id: string;
   message: string;
-  tone?: 'info' | 'success' | 'error';
+  tone?: 'info' | 'success' | 'warning' | 'error';
   actionLabel?: string;
   onAction?: () => void;
   durationMs?: number;
+}
+
+export interface LocalImportPromptChoice {
+  action: 'copy' | 'move' | 'cancel';
+  remember: boolean;
+}
+
+export interface LocalImportPromptState {
+  count: number;
+  resolve: (choice: LocalImportPromptChoice) => void;
 }
 
 export interface QuickLookOriginRect {
@@ -419,6 +432,10 @@ export interface CoordinatorState {
   dedupInitialScope: DeduplicationScanScope;
   activeMoodboardId: string | null;
   destinationClearSearchNonce: number;
+  localImportMode: LocalImportMode;
+  renameFileWithTitle: RenameFileWithTitleMode;
+  appPreferencesLoaded: boolean;
+  localImportPrompt: LocalImportPromptState | null;
   toasts: ToastItem[];
 
   setThemeMode: (mode: ThemeMode) => Promise<void>;
@@ -539,6 +556,12 @@ export interface CoordinatorState {
   openDeduplication: (scope?: DeduplicationScanScope) => void;
   closeDeduplication: () => void;
   setActiveMoodboardId: (id: string | null) => void;
+  loadAppPreferences: () => Promise<AppPreferences>;
+  setLocalImportMode: (mode: LocalImportMode) => Promise<void>;
+  setRenameFileWithTitle: (mode: RenameFileWithTitleMode) => Promise<void>;
+  applyAppPreferencesFromEvent: (prefs: AppPreferences) => void;
+  promptLocalImportMode: (count: number) => Promise<LocalImportPromptChoice>;
+  resolveLocalImportPrompt: (choice: LocalImportPromptChoice) => void;
   pushToast: (toast: Omit<ToastItem, 'id'>) => string;
   dismissToast: (id: string) => void;
 }
@@ -605,6 +628,10 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
   dedupInitialScope: { type: 'allActive' },
   activeMoodboardId: null,
   destinationClearSearchNonce: 0,
+  localImportMode: 'ask',
+  renameFileWithTitle: 'ask',
+  appPreferencesLoaded: false,
+  localImportPrompt: null,
   toasts: [],
 
   async setThemeMode(mode) {
@@ -1686,6 +1713,88 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
 
   setActiveMoodboardId(id) {
     set({ activeMoodboardId: id });
+  },
+
+  async loadAppPreferences() {
+    try {
+      const prefs = await getTransport().getAppPreferences();
+      set({
+        localImportMode: prefs.localImportMode,
+        renameFileWithTitle: prefs.renameFileWithTitle,
+        appPreferencesLoaded: true,
+      });
+      return prefs;
+    } catch {
+      const fallback: AppPreferences = {
+        localImportMode: get().localImportMode,
+        renameFileWithTitle: get().renameFileWithTitle,
+      };
+      set({ appPreferencesLoaded: true });
+      return fallback;
+    }
+  },
+
+  async setLocalImportMode(mode) {
+    const next: AppPreferences = {
+      localImportMode: mode,
+      renameFileWithTitle: get().renameFileWithTitle,
+    };
+    set({ localImportMode: mode, appPreferencesLoaded: true });
+    try {
+      const saved = await getTransport().setAppPreferences(next);
+      set({
+        localImportMode: saved.localImportMode,
+        renameFileWithTitle: saved.renameFileWithTitle,
+      });
+    } catch {
+      // Keep optimistic state if transport is unavailable
+    }
+  },
+
+  async setRenameFileWithTitle(mode) {
+    const next: AppPreferences = {
+      localImportMode: get().localImportMode,
+      renameFileWithTitle: mode,
+    };
+    set({ renameFileWithTitle: mode, appPreferencesLoaded: true });
+    try {
+      const saved = await getTransport().setAppPreferences(next);
+      set({
+        localImportMode: saved.localImportMode,
+        renameFileWithTitle: saved.renameFileWithTitle,
+      });
+    } catch {
+      // Keep optimistic state if transport is unavailable
+    }
+  },
+
+  applyAppPreferencesFromEvent(prefs) {
+    set({
+      localImportMode: prefs.localImportMode,
+      renameFileWithTitle: prefs.renameFileWithTitle,
+      appPreferencesLoaded: true,
+    });
+  },
+
+  promptLocalImportMode(count) {
+    const existing = get().localImportPrompt;
+    if (existing) {
+      existing.resolve({ action: 'cancel', remember: false });
+    }
+    return new Promise<LocalImportPromptChoice>((resolve) => {
+      set({
+        localImportPrompt: {
+          count,
+          resolve,
+        },
+      });
+    });
+  },
+
+  resolveLocalImportPrompt(choice) {
+    const current = get().localImportPrompt;
+    set({ localImportPrompt: null });
+    current?.resolve(choice);
   },
 
   pushToast(toast) {

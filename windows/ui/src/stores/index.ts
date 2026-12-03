@@ -3,6 +3,7 @@ export * from './coordinatorStore';
 export * from './inspectorCategories';
 export * from './libraryStore';
 export * from './moodboardStore';
+export * from './originalDownloadStore';
 export * from './pinterestStore';
 export * from './sidebarResize';
 export * from './sidebarSections';

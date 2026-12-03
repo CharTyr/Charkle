@@ -17,24 +17,40 @@ pub mod window;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use charkle_core::bridge::LocalExtensionBridgeServer;
 use charkle_core::engine::LiveCharkleEngine;
 use charkle_core::error::CoreError;
 use charkle_core::intelligence::CloudAIUsageStore;
+use charkle_core::models::core::LocalImportMode;
 use charkle_platform_win::clipboard::{ClipboardListenerHandle, ClipboardPreview};
+use charkle_platform_win::originals_watcher::OriginalsEditWatcherHandle;
 use charkle_platform_win::shelf_win::TopEdgeDragMonitorHandle;
 use charkle_platform_win::wake::LibraryWakeHandle;
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::commands::updater::UpdaterRuntimeState;
-use crate::desktop::{CaptureFrameStore, HotkeyConfig, ShelfSettings};
+use crate::desktop::{
+    AppPreferences, CaptureFrameStore, HotkeyConfig, MainWindowActions, ShelfSettings,
+};
+use crate::original_downloads::{ClipboardCoordinator, OriginalDownloadCenter};
 use crate::pinterest_bridge::PinterestSessionBridge;
 use crate::video_auth_bridge::VideoPlatformAuthBridge;
 
+pub type SelfOutboundDropState = Arc<Mutex<Option<(Vec<String>, Instant)>>>;
+pub type MainDropModifierState = Arc<Mutex<Option<(Option<LocalImportMode>, Instant)>>>;
+
 pub struct AppState {
     pub engine: Arc<LiveCharkleEngine>,
+    pub original_downloads: Arc<OriginalDownloadCenter>,
+    pub clipboard_coordinator: Arc<ClipboardCoordinator>,
+    pub outbound_drag_active: Arc<AtomicBool>,
+    pub outbound_drag_dropped_in_app: Arc<AtomicBool>,
+    pub outbound_drag_asset_ids: Arc<Mutex<Vec<String>>>,
+    pub last_self_outbound_drop: SelfOutboundDropState,
+    pub main_window_actions: Mutex<MainWindowActions>,
     pub extension_bridge: Arc<LocalExtensionBridgeServer>,
     pub updater: Arc<UpdaterRuntimeState>,
     pub pinterest: Arc<PinterestSessionBridge>,
@@ -46,6 +62,9 @@ pub struct AppState {
     pub capture_frames: Arc<CaptureFrameStore>,
     pub hotkeys: Arc<Mutex<HotkeyConfig>>,
     pub shelf_settings: Arc<Mutex<ShelfSettings>>,
+    pub app_preferences: Arc<Mutex<AppPreferences>>,
+    pub last_main_drop_modifiers: MainDropModifierState,
+    pub originals_watcher: Arc<Mutex<Option<OriginalsEditWatcherHandle>>>,
     pub shelf_enabled: Arc<AtomicBool>,
     pub shelf_hover_trigger: Arc<AtomicBool>,
     pub shelf_dock_edge: Arc<AtomicU8>,

@@ -6,7 +6,9 @@
 #![allow(unsafe_code)]
 
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "windows"))]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 
@@ -766,6 +768,21 @@ pub fn start_clipboard_listener<F>(on_update: F) -> ClipboardListenerHandle
 where
     F: Fn(ClipboardPreview) + Send + Sync + 'static,
 {
+    start_clipboard_listener_with_sequence(on_update, |_| {})
+}
+
+/// Starts a dedicated hidden `HWND_MESSAGE` Win32 message loop registered with
+/// `AddClipboardFormatListener`, invoking `on_sequence_changed(seq)` unconditionally on every
+/// `WM_CLIPBOARDUPDATE` (for cache-lease invalidation) and `on_update(preview)` when a preview
+/// is available.
+pub fn start_clipboard_listener_with_sequence<F, S>(
+    on_update: F,
+    on_sequence_changed: S,
+) -> ClipboardListenerHandle
+where
+    F: Fn(ClipboardPreview) + Send + Sync + 'static,
+    S: Fn(u32) + Send + Sync + 'static,
+{
     let hwnd_raw = Arc::new(AtomicIsize::new(0));
     let hwnd_slot = Arc::clone(&hwnd_raw);
 
@@ -776,7 +793,8 @@ where
             use windows::core::PCWSTR;
             use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
             use windows::Win32::System::DataExchange::{
-                AddClipboardFormatListener, RemoveClipboardFormatListener,
+                AddClipboardFormatListener, GetClipboardSequenceNumber,
+                RemoveClipboardFormatListener,
             };
             use windows::Win32::System::LibraryLoader::GetModuleHandleW;
             use windows::Win32::UI::WindowsAndMessaging::{
@@ -786,7 +804,10 @@ where
                 WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WNDCLASSW,
             };
 
-            type CallbackBox = Box<dyn Fn(ClipboardPreview) + Send + Sync>;
+            struct ListenerCallbacks {
+                on_update: Box<dyn Fn(ClipboardPreview) + Send + Sync>,
+                on_sequence_changed: Box<dyn Fn(u32) + Send + Sync>,
+            }
 
             unsafe extern "system" fn wnd_proc(
                 hwnd: HWND,
@@ -799,11 +820,13 @@ where
                         match msg {
                             WM_CLIPBOARDUPDATE => {
                                 let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
-                                    as *const CallbackBox;
+                                    as *const ListenerCallbacks;
                                 if !ptr.is_null() {
+                                    let cbs = unsafe { &*ptr };
+                                    let seq = unsafe { GetClipboardSequenceNumber() };
+                                    (cbs.on_sequence_changed)(seq);
                                     if let Ok(Some(preview)) = read_current_clipboard_preview() {
-                                        let cb = unsafe { &*ptr };
-                                        cb(preview);
+                                        (cbs.on_update)(preview);
                                     }
                                 }
                                 return Some(LRESULT(0));
@@ -815,7 +838,7 @@ where
                             WM_DESTROY => {
                                 let _ = unsafe { RemoveClipboardFormatListener(hwnd) };
                                 let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) }
-                                    as *mut CallbackBox;
+                                    as *mut ListenerCallbacks;
                                 if !ptr.is_null() {
                                     let _ = unsafe { Box::from_raw(ptr) };
                                 }
@@ -863,7 +886,10 @@ where
                     return;
                 };
 
-                let boxed: Box<CallbackBox> = Box::new(Box::new(on_update));
+                let boxed = Box::new(ListenerCallbacks {
+                    on_update: Box::new(on_update),
+                    on_sequence_changed: Box::new(on_sequence_changed),
+                });
                 let raw_cb = Box::into_raw(boxed) as isize;
                 let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_cb);
                 let _ = AddClipboardFormatListener(hwnd);
@@ -885,14 +911,95 @@ where
         });
 
     #[cfg(not(target_os = "windows"))]
-    let _ = (on_update, hwnd_slot);
+    let _ = (on_update, on_sequence_changed, hwnd_slot);
 
     ClipboardListenerHandle { hwnd_raw }
 }
 
-/// Writes one or more existing local file paths to the Windows system clipboard as `CF_HDROP`
-/// so users can press `Ctrl+V` directly in Windows Explorer, Figma, Photoshop, or PowerPoint.
-pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<usize, String> {
+#[cfg(not(target_os = "windows"))]
+static MOCK_CLIPBOARD_SEQUENCE: AtomicU32 = AtomicU32::new(1);
+
+/// Returns the current system clipboard sequence number (`GetClipboardSequenceNumber()` on Windows).
+pub fn clipboard_sequence_number() -> u32 {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+        // SAFETY: Stateless Win32 query.
+        unsafe { GetClipboardSequenceNumber() }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        MOCK_CLIPBOARD_SEQUENCE.load(Ordering::SeqCst)
+    }
+}
+
+/// Advances the non-Windows mock clipboard sequence counter (used by cross-platform unit tests).
+#[cfg(not(target_os = "windows"))]
+pub fn bump_mock_clipboard_sequence() -> u32 {
+    MOCK_CLIPBOARD_SEQUENCE
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1)
+}
+
+/// Pre-encoded single-image payload (`CF_DIB` + optional `"PNG"` bytes) attached alongside `CF_HDROP`
+/// when copying a single static image so chat/design apps paste pixels while Explorer pastes files.
+#[derive(Debug, Clone)]
+pub struct SingleClipboardImage {
+    pub dib_bytes: Vec<u8>,
+    pub png_bytes: Option<Vec<u8>>,
+}
+
+/// Decodes a single static raster image file off the UI thread into `CF_DIB` (+ optional PNG)
+/// clipboard payloads. Returns `None` for non-image files, animated GIFs, or oversized (`> 32 MiB`) files.
+pub fn prepare_single_clipboard_image(path: &Path) -> Option<SingleClipboardImage> {
+    const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    if !matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" | "ico"
+    ) {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return None;
+    }
+    let raw = std::fs::read(path).ok()?;
+    let png_bytes = if ext == "png" && raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(raw.clone())
+    } else {
+        let img = image::load_from_memory(&raw).ok()?;
+        let mut encoded = Vec::new();
+        img.write_to(&mut Cursor::new(&mut encoded), ImageFormat::Png)
+            .ok()?;
+        Some(encoded)
+    };
+    let dib_bytes = png_bytes_to_dib(png_bytes.as_deref()?).ok()?;
+    Some(SingleClipboardImage {
+        dib_bytes,
+        png_bytes,
+    })
+}
+
+/// Outcome of a sequence-checked clipboard write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardWriteOutcome {
+    Written { count: usize, sequence_number: u32 },
+    SupersededByExternal,
+}
+
+/// Atomically verifies `expected_sequence` (when provided) after locking the Windows clipboard,
+/// then writes `CF_HDROP` (plus `CF_DIB` and `"PNG"` when copying a single image).
+/// If another application modified the clipboard while downloads were running, closes the
+/// clipboard without modifying it and returns `ClipboardWriteOutcome::SupersededByExternal`.
+pub fn copy_files_to_clipboard_checked(
+    paths: &[PathBuf],
+    expected_sequence: Option<u32>,
+    single_image: Option<&SingleClipboardImage>,
+) -> Result<ClipboardWriteOutcome, String> {
     let existing: Vec<PathBuf> = paths.iter().filter(|p| p.is_file()).cloned().collect();
     if existing.is_empty() {
         return Err("No cached local files available to copy".to_string());
@@ -901,14 +1008,16 @@ pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<usize, String> {
     #[cfg(target_os = "windows")]
     {
         use crate::drag_out::build_hdrop_bytes;
+        use windows::core::w;
         use windows::Win32::Foundation::{GlobalFree, HANDLE};
         use windows::Win32::System::DataExchange::{
-            CloseClipboard, EmptyClipboard, SetClipboardData,
+            CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, RegisterClipboardFormatW,
+            SetClipboardData,
         };
         use windows::Win32::System::Memory::{
             GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
         };
-        use windows::Win32::System::Ole::CF_HDROP;
+        use windows::Win32::System::Ole::{CF_DIB, CF_HDROP};
 
         let normalized: Vec<PathBuf> = existing
             .iter()
@@ -926,29 +1035,50 @@ pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<usize, String> {
             .collect();
         let hdrop_bytes = build_hdrop_bytes(&normalized);
 
-        // SAFETY: Standard Win32 clipboard ownership transfer for CF_HDROP global buffer.
+        unsafe fn set_global_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
+                .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(hmem));
+                return Err("GlobalLock failed".to_string());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            let _ = GlobalUnlock(hmem);
+            if let Err(err) = SetClipboardData(format, Some(HANDLE(hmem.0))) {
+                let _ = GlobalFree(Some(hmem));
+                return Err(format!("SetClipboardData({format}) failed: {err}"));
+            }
+            Ok(())
+        }
+
+        // SAFETY: Standard Win32 clipboard ownership transfer guarded by explicit CloseClipboard.
         unsafe {
             open_clipboard_with_retry()?;
-            let result = (|| -> Result<usize, String> {
+            let result = (|| -> Result<ClipboardWriteOutcome, String> {
+                if let Some(expected) = expected_sequence {
+                    if GetClipboardSequenceNumber() != expected {
+                        return Ok(ClipboardWriteOutcome::SupersededByExternal);
+                    }
+                }
                 EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
-                let hmem = GlobalAlloc(GMEM_MOVEABLE, hdrop_bytes.len())
-                    .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
-                let ptr = GlobalLock(hmem);
-                if ptr.is_null() {
-                    let _ = GlobalFree(Some(hmem));
-                    return Err("GlobalLock failed".to_string());
+                set_global_bytes(CF_HDROP.0 as u32, &hdrop_bytes)?;
+                if normalized.len() == 1 {
+                    if let Some(img) = single_image {
+                        let _ = set_global_bytes(CF_DIB.0 as u32, &img.dib_bytes);
+                        if let Some(ref png) = img.png_bytes {
+                            let png_fmt = RegisterClipboardFormatW(w!("PNG"));
+                            if png_fmt != 0 {
+                                let _ = set_global_bytes(png_fmt, png);
+                            }
+                        }
+                    }
                 }
-                std::ptr::copy_nonoverlapping(
-                    hdrop_bytes.as_ptr(),
-                    ptr as *mut u8,
-                    hdrop_bytes.len(),
-                );
-                let _ = GlobalUnlock(hmem);
-                if let Err(err) = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hmem.0))) {
-                    let _ = GlobalFree(Some(hmem));
-                    return Err(format!("SetClipboardData(CF_HDROP) failed: {err}"));
-                }
-                Ok(normalized.len())
+                let seq = GetClipboardSequenceNumber();
+                Ok(ClipboardWriteOutcome::Written {
+                    count: normalized.len(),
+                    sequence_number: seq,
+                })
             })();
             let _ = CloseClipboard();
             result
@@ -957,7 +1087,71 @@ pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<usize, String> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        Ok(existing.len())
+        let _ = single_image;
+        if let Some(expected) = expected_sequence {
+            if clipboard_sequence_number() != expected {
+                return Ok(ClipboardWriteOutcome::SupersededByExternal);
+            }
+        }
+        let seq = bump_mock_clipboard_sequence();
+        Ok(ClipboardWriteOutcome::Written {
+            count: existing.len(),
+            sequence_number: seq,
+        })
+    }
+}
+
+/// Writes one or more existing local file paths to the Windows system clipboard as `CF_HDROP`
+/// so users can press `Ctrl+V` directly in Windows Explorer, Figma, Photoshop, or PowerPoint.
+pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<usize, String> {
+    match copy_files_to_clipboard_checked(paths, None, None)? {
+        ClipboardWriteOutcome::Written { count, .. } => Ok(count),
+        ClipboardWriteOutcome::SupersededByExternal => Ok(0),
+    }
+}
+
+/// Reads native `CF_HDROP` file paths directly from the OS clipboard (if present), allowing
+/// main-window paste (`Ctrl+V` / `Ctrl+Alt+V`) to prioritize real local file paths over generic
+/// HTML5 image/text paste branches.
+pub fn read_clipboard_file_paths() -> Vec<PathBuf> {
+    match read_current_clipboard() {
+        Ok(Some(ClipboardSnapshot::FilePaths { paths })) => paths,
+        _ => Vec::new(),
+    }
+}
+
+/// Samples Windows `Ctrl` / `Shift` async key state at external file drop time
+/// (`ORIGINALS_AND_IMPORT_SYNC_SPEC.md` §6.1):
+/// - `Ctrl` only -> `Some(LocalImportMode::Copy)`
+/// - `Shift` only -> `Some(LocalImportMode::Move)`
+/// - `Ctrl+Shift` or neither -> `None` (follow preference; `Alt` is ignored).
+pub fn sample_async_drop_modifier_override() -> Option<charkle_types::models::core::LocalImportMode>
+{
+    #[cfg(target_os = "windows")]
+    #[allow(unsafe_code)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
+        // SAFETY: `GetAsyncKeyState` takes standard Win32 virtual-key constants.
+        let ctrl = unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+        let shift = unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+        map_windows_drop_modifiers(ctrl, shift)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Pure Windows drop-modifier mapping helper (`Ctrl` -> Copy, `Shift` -> Move, both/neither -> None).
+pub const fn map_windows_drop_modifiers(
+    ctrl: bool,
+    shift: bool,
+) -> Option<charkle_types::models::core::LocalImportMode> {
+    use charkle_types::models::core::LocalImportMode;
+    match (ctrl, shift) {
+        (true, false) => Some(LocalImportMode::Copy),
+        (false, true) => Some(LocalImportMode::Move),
+        _ => None,
     }
 }
 
@@ -1097,5 +1291,68 @@ mod tests {
         assert_eq!(parse_dib_dimensions(&dib), Some((4, 3)));
         assert_eq!(parse_png_dimensions(&png_bytes[..10]), None);
         assert_eq!(parse_dib_dimensions(&dib[..20]), None);
+    }
+
+    #[test]
+    fn maps_windows_drop_modifiers_for_local_import_override() {
+        use charkle_types::models::core::LocalImportMode;
+        assert_eq!(map_windows_drop_modifiers(false, false), None);
+        assert_eq!(
+            map_windows_drop_modifiers(true, false),
+            Some(LocalImportMode::Copy)
+        );
+        assert_eq!(
+            map_windows_drop_modifiers(false, true),
+            Some(LocalImportMode::Move)
+        );
+        assert_eq!(map_windows_drop_modifiers(true, true), None);
+    }
+
+    #[test]
+    fn prepares_single_clipboard_image_for_images_and_skips_non_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("swatch.png");
+        let mut src = RgbaImage::new(3, 2);
+        src.put_pixel(0, 0, image::Rgba([25, 130, 240, 255]));
+        DynamicImage::ImageRgba8(src).save(&img_path).unwrap();
+
+        let prepared = prepare_single_clipboard_image(&img_path).expect("prepared png/dib");
+        let png = prepared.png_bytes.as_deref().expect("prepared png bytes");
+        assert!(png.starts_with(b"\x89PNG"));
+        assert_eq!(parse_png_dimensions(png), Some((3, 2)));
+        assert_eq!(parse_dib_dimensions(&prepared.dib_bytes), Some((3, 2)));
+
+        let txt_path = dir.path().join("notes.txt");
+        std::fs::write(&txt_path, b"hello").unwrap();
+        assert!(prepare_single_clipboard_image(&txt_path).is_none());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn copy_files_to_clipboard_checked_enforces_sequence_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("a.png");
+        std::fs::write(&f1, b"png").unwrap();
+
+        let seq_before = clipboard_sequence_number();
+        let outcome =
+            copy_files_to_clipboard_checked(&[f1.clone()], Some(seq_before), None).unwrap();
+        match outcome {
+            ClipboardWriteOutcome::Written {
+                count,
+                sequence_number,
+            } => {
+                assert_eq!(count, 1);
+                assert_ne!(sequence_number, seq_before);
+            }
+            ClipboardWriteOutcome::SupersededByExternal => {
+                panic!("matching sequence number should write cleanly");
+            }
+        }
+
+        let stale_seq = clipboard_sequence_number();
+        let _external = bump_mock_clipboard_sequence();
+        let superseded = copy_files_to_clipboard_checked(&[f1], Some(stale_seq), None).unwrap();
+        assert_eq!(superseded, ClipboardWriteOutcome::SupersededByExternal);
     }
 }

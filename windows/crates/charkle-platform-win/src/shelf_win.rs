@@ -1030,21 +1030,17 @@ pub fn is_external_drag_active() -> bool {
     EXTERNAL_DRAG_ACTIVE.load(Ordering::Relaxed)
 }
 
-/// Selects the best OLE `DROPEFFECT` bitmask allowed by the drag source (preferring Copy,
-/// then Move, then Link) so Explorer files, folders, virtual/OneDrive items, and browser URLs
-/// always display an active drop cursor rather than `DROPEFFECT_NONE`.
-pub const fn select_drop_effect(allowed_effects: u32) -> u32 {
+/// The shelf copies file/text data and can collect browser links advertised as LINK.
+#[cfg(any(target_os = "windows", test))]
+const fn select_drop_effect(allowed_effects: u32, is_url: bool) -> u32 {
     const COPY: u32 = 1;
-    const MOVE: u32 = 2;
     const LINK: u32 = 4;
-    if allowed_effects == 0 || (allowed_effects & COPY) != 0 {
+    if allowed_effects & COPY != 0 {
         COPY
-    } else if (allowed_effects & MOVE) != 0 {
-        MOVE
-    } else if (allowed_effects & LINK) != 0 {
+    } else if is_url && allowed_effects & LINK != 0 {
         LINK
     } else {
-        COPY
+        0
     }
 }
 
@@ -1962,13 +1958,12 @@ where
 
                     if inside_capsule {
                         hover_tracker.reset_leave();
-                    } else if !any_drag_button_down
-                        || upward_vy < ShelfDropGeometry::APPROACH_GRACE_REVERSAL_SPEED_DIP
+                    } else if (!any_drag_button_down
+                        || upward_vy < ShelfDropGeometry::APPROACH_GRACE_REVERSAL_SPEED_DIP)
+                        && hover_tracker.evaluate_unpinned_leave(false, now_secs)
                     {
-                        if hover_tracker.evaluate_unpinned_leave(false, now_secs) {
-                            hover_tracker.reset();
-                            on_auto_collapse();
-                        }
+                        hover_tracker.reset();
+                        on_auto_collapse();
                     }
                 }
             }
@@ -2081,13 +2076,31 @@ impl ShelfDropPayload {
     }
 }
 
+/// Maps Win32 OLE `IDropTarget` `grfKeyState` flags (`MK_CONTROL = 0x0008`, `MK_SHIFT = 0x0004`)
+/// to an explicit local-import mode override (`Ctrl` -> Copy, `Shift` -> Move, `Ctrl+Shift` or
+/// neither -> `None`). `MK_ALT` never acts as a move modifier.
+pub const fn ole_drop_modifier_override(
+    grf_key_state: u32,
+) -> Option<charkle_types::models::core::LocalImportMode> {
+    const MK_SHIFT_BIT: u32 = 0x0004;
+    const MK_CONTROL_BIT: u32 = 0x0008;
+    let ctrl = (grf_key_state & MK_CONTROL_BIT) != 0;
+    let shift = (grf_key_state & MK_SHIFT_BIT) != 0;
+    crate::clipboard::map_windows_drop_modifiers(ctrl, shift)
+}
+
 /// Lifecycle events delivered by the Shelf's native Win32 OLE `IDropTarget`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShelfDropEvent {
-    Enter { count: usize },
+    Enter {
+        count: usize,
+    },
     Over,
     Leave,
-    Drop(ShelfDropPayload),
+    Drop {
+        payload: ShelfDropPayload,
+        modifier_override: Option<charkle_types::models::core::LocalImportMode>,
+    },
 }
 
 pub type ShelfDropCallback = Arc<dyn Fn(ShelfDropEvent) + Send + Sync>;
@@ -2420,8 +2433,8 @@ mod drop_target {
     struct ShelfDropTarget {
         callback: ShelfDropCallback,
         auto_hide_shelf_raw: isize,
-        enter_is_valid: Cell<bool>,
-        cursor_effect: Cell<DROPEFFECT>,
+        entered_payload: Cell<Option<(usize, bool)>>,
+        hovering: Cell<bool>,
     }
 
     impl ShelfDropTarget {
@@ -2429,8 +2442,8 @@ mod drop_target {
             Self {
                 callback,
                 auto_hide_shelf_raw,
-                enter_is_valid: Cell::new(false),
-                cursor_effect: Cell::new(DROPEFFECT_NONE),
+                entered_payload: Cell::new(None),
+                hovering: Cell::new(false),
             }
         }
     }
@@ -2445,26 +2458,23 @@ mod drop_target {
             pdweffect: *mut DROPEFFECT,
         ) -> windows::core::Result<()> {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.enter_is_valid.set(false);
-                self.cursor_effect.set(DROPEFFECT_NONE);
-
+                self.hovering.set(false);
+                self.entered_payload.set(None);
+                // SAFETY: COM supplies a valid in/out pointer for the duration of the call.
+                let Some(effect) = (unsafe { pdweffect.as_mut() }) else {
+                    return;
+                };
+                let allowed = std::mem::replace(effect, DROPEFFECT_NONE);
                 if let Some(payload) = extract_shelf_drop_payload(pdataobj.as_ref()) {
                     let count = payload.item_count();
-                    let allowed = if !pdweffect.is_null() {
-                        // SAFETY: Valid COM in/out pointer per `IDropTarget::DragEnter`.
-                        unsafe { (*pdweffect).0 }
-                    } else {
-                        0
-                    };
-                    let chosen = DROPEFFECT(select_drop_effect(allowed));
-                    self.enter_is_valid.set(true);
-                    self.cursor_effect.set(chosen);
-                    if !pdweffect.is_null() {
-                        unsafe { *pdweffect = chosen };
+                    let is_url = matches!(payload, ShelfDropPayload::Url(_));
+                    self.entered_payload.set(Some((count, is_url)));
+                    let chosen = DROPEFFECT(select_drop_effect(allowed.0, is_url));
+                    if chosen != DROPEFFECT_NONE {
+                        (self.callback)(ShelfDropEvent::Enter { count });
+                        self.hovering.set(true);
+                        *effect = chosen;
                     }
-                    (self.callback)(ShelfDropEvent::Enter { count });
-                } else if !pdweffect.is_null() {
-                    unsafe { *pdweffect = DROPEFFECT_NONE };
                 }
             }));
             Ok(())
@@ -2477,20 +2487,20 @@ mod drop_target {
             pdweffect: *mut DROPEFFECT,
         ) -> windows::core::Result<()> {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if self.enter_is_valid.get() {
-                    if !pdweffect.is_null() {
-                        let allowed = unsafe { (*pdweffect).0 };
-                        let chosen = if allowed == 0 {
-                            self.cursor_effect.get()
-                        } else {
-                            DROPEFFECT(select_drop_effect(allowed))
-                        };
-                        self.cursor_effect.set(chosen);
-                        unsafe { *pdweffect = chosen };
+                let Some(effect) = (unsafe { pdweffect.as_mut() }) else {
+                    return;
+                };
+                let allowed = std::mem::replace(effect, DROPEFFECT_NONE);
+                if let Some((count, is_url)) = self.entered_payload.get() {
+                    let chosen = DROPEFFECT(select_drop_effect(allowed.0, is_url));
+                    let accepted = chosen != DROPEFFECT_NONE;
+                    match (self.hovering.replace(accepted), accepted) {
+                        (false, true) => (self.callback)(ShelfDropEvent::Enter { count }),
+                        (true, true) => (self.callback)(ShelfDropEvent::Over),
+                        (true, false) => (self.callback)(ShelfDropEvent::Leave),
+                        (false, false) => (),
                     }
-                    (self.callback)(ShelfDropEvent::Over);
-                } else if !pdweffect.is_null() {
-                    unsafe { *pdweffect = DROPEFFECT_NONE };
+                    *effect = chosen;
                 }
             }));
             Ok(())
@@ -2498,9 +2508,8 @@ mod drop_target {
 
         fn DragLeave(&self) -> windows::core::Result<()> {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let was_valid = self.enter_is_valid.replace(false);
-                self.cursor_effect.set(DROPEFFECT_NONE);
-                if was_valid {
+                self.entered_payload.set(None);
+                if self.hovering.replace(false) {
                     (self.callback)(ShelfDropEvent::Leave);
                 }
             }));
@@ -2510,36 +2519,43 @@ mod drop_target {
         fn Drop(
             &self,
             pdataobj: windows::core::Ref<'_, IDataObject>,
-            _grfkeystate: MODIFIERKEYS_FLAGS,
+            grfkeystate: MODIFIERKEYS_FLAGS,
             _pt: &POINTL,
             pdweffect: *mut DROPEFFECT,
         ) -> windows::core::Result<()> {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let fallback_effect = self.cursor_effect.get();
-                self.enter_is_valid.set(false);
-                self.cursor_effect.set(DROPEFFECT_NONE);
+                self.entered_payload.set(None);
+                let was_hovering = self.hovering.replace(false);
+                let effect = unsafe { pdweffect.as_mut() };
+                let allowed = effect.map(|effect| {
+                    let allowed = std::mem::replace(effect, DROPEFFECT_NONE).0;
+                    (effect, allowed)
+                });
 
-                // Immediately hide the invisible Drop Catcher overlay synchronously on the UI
-                // thread so the Drop Shelf underneath is clickable again with 0ms delay.
+                // Hide the catcher on its owning thread before dispatching the import.
                 if self.auto_hide_shelf_raw != 0 {
                     sync_catcher(self.auto_hide_shelf_raw, None);
                 }
 
-                if let Some(payload) = extract_shelf_drop_payload(pdataobj.as_ref()) {
-                    if !pdweffect.is_null() {
-                        let allowed = unsafe { (*pdweffect).0 };
-                        let chosen = if allowed == 0 && fallback_effect.0 != 0 {
-                            fallback_effect
-                        } else {
-                            DROPEFFECT(select_drop_effect(allowed))
-                        };
-                        unsafe { *pdweffect = chosen };
+                if let Some((effect, allowed)) = allowed {
+                    if let Some(payload) = extract_shelf_drop_payload(pdataobj.as_ref()) {
+                        let is_url = matches!(payload, ShelfDropPayload::Url(_));
+                        // Always report COPY (or LINK for URLs) back to the OLE drag source so
+                        // Explorer never deletes files before Charkle finishes SHA-256 verification
+                        // and recoverable Recycle Bin disposal.
+                        let chosen = DROPEFFECT(select_drop_effect(allowed, is_url));
+                        if chosen != DROPEFFECT_NONE {
+                            let modifier_override = ole_drop_modifier_override(grfkeystate.0);
+                            (self.callback)(ShelfDropEvent::Drop {
+                                payload,
+                                modifier_override,
+                            });
+                            *effect = chosen;
+                            return;
+                        }
                     }
-                    (self.callback)(ShelfDropEvent::Drop(payload));
-                } else {
-                    if !pdweffect.is_null() {
-                        unsafe { *pdweffect = DROPEFFECT_NONE };
-                    }
+                }
+                if was_hovering {
                     (self.callback)(ShelfDropEvent::Leave);
                 }
             }));
@@ -3218,15 +3234,13 @@ mod tests {
     }
 
     #[test]
-    fn select_drop_effect_negotiates_copy_move_and_link() {
-        // Explorer default COPY|MOVE|LINK -> COPY (1)
-        assert_eq!(select_drop_effect(1 | 2 | 4), 1);
-        // Move-only source -> MOVE (2)
-        assert_eq!(select_drop_effect(2), 2);
-        // Link-only source (e.g., browser URL) -> LINK (4)
-        assert_eq!(select_drop_effect(4), 4);
-        // Zero / unspecified -> COPY (1)
-        assert_eq!(select_drop_effect(0), 1);
+    fn select_drop_effect_requires_copy_for_files_and_allows_browser_links() {
+        assert_eq!(select_drop_effect(1 | 2 | 4, false), 1);
+        assert_eq!(select_drop_effect(2, false), 0);
+        assert_eq!(select_drop_effect(4, false), 0);
+        assert_eq!(select_drop_effect(4, true), 4);
+        assert_eq!(select_drop_effect(2, true), 0);
+        assert_eq!(select_drop_effect(0, false), 0);
     }
 
     #[test]
@@ -3374,13 +3388,23 @@ mod tests {
             matches!(recorded.first(), Some(ShelfDropEvent::Enter { count: 2 })),
             "Expected Enter(2), got: {recorded:?}"
         );
-        assert!(
-            matches!(
-                recorded.last(),
-                Some(ShelfDropEvent::Drop(ShelfDropPayload::Files(paths)))
-                    if paths.len() == 2 && paths[0] == file_path && paths[1] == dir_path
-            ),
-            "Expected Drop(Files([file, folder])), got: {recorded:?}"
+        let Some(ShelfDropEvent::Drop {
+            payload: ShelfDropPayload::Files(paths),
+            modifier_override: None,
+        }) = recorded.last()
+        else {
+            panic!("Expected Drop(Files([file, folder])), got: {recorded:?}");
+        };
+        let actual_paths: Vec<_> = paths
+            .iter()
+            .map(|path| std::fs::canonicalize(path).unwrap())
+            .collect();
+        assert_eq!(
+            actual_paths,
+            [
+                std::fs::canonicalize(file_path).unwrap(),
+                std::fs::canonicalize(dir_path).unwrap(),
+            ]
         );
 
         let _ = DROPEFFECT(0);
@@ -3737,5 +3761,33 @@ mod tests {
             assert!(slim.x + slim.width <= placement.width);
             assert!(slim.y + slim.height <= placement.height);
         }
+    }
+
+    #[test]
+    fn maps_ole_grf_key_state_modifiers_without_alt_interference() {
+        use charkle_types::models::core::LocalImportMode;
+        const MK_SHIFT: u32 = 0x0004;
+        const MK_CONTROL: u32 = 0x0008;
+        const MK_ALT: u32 = 0x0020;
+
+        assert_eq!(ole_drop_modifier_override(0), None);
+        assert_eq!(ole_drop_modifier_override(MK_ALT), None);
+        assert_eq!(
+            ole_drop_modifier_override(MK_CONTROL),
+            Some(LocalImportMode::Copy)
+        );
+        assert_eq!(
+            ole_drop_modifier_override(MK_CONTROL | MK_ALT),
+            Some(LocalImportMode::Copy)
+        );
+        assert_eq!(
+            ole_drop_modifier_override(MK_SHIFT),
+            Some(LocalImportMode::Move)
+        );
+        assert_eq!(
+            ole_drop_modifier_override(MK_SHIFT | MK_ALT),
+            Some(LocalImportMode::Move)
+        );
+        assert_eq!(ole_drop_modifier_override(MK_CONTROL | MK_SHIFT), None);
     }
 }
