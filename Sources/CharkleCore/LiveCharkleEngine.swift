@@ -29,7 +29,6 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     private var cachedGDirectEndpoints: (endpoints: [GDirectEndpoint], fetchedAt: ContinuousClock.Instant)?
     private var cachedGDirectAccounts: (accounts: [String], defaultAccount: String?, fetchedAt: ContinuousClock.Instant)?
     private var cachedClosedSetFunnel: (funnel: ClosedSetTagFunnel, builtAt: ContinuousClock.Instant)?
-    private var seeding = false
     private var isMigrating = false
     private var isMigratingReadableOriginals = false
     private var verifiedOriginals: [UUID: VerifiedOriginal] = [:]
@@ -6533,49 +6532,6 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 _ = try? await self.syncNow(background: true)
             }
         }
-    }
-
-    public func seedSampleLibraryIfEmpty() async throws -> Bool {
-        guard !seeding else { return false }
-        seeding = true
-        defer { seeding = false }
-        guard try await database.isEmpty() else { return false }
-
-        let names = Set(SampleLibrarySeeder.sampleSpecs.map(\.folderName)).subtracting([""]).sorted()
-        let folders = names.enumerated().map { FolderRecord(name: $0.element, sortOrder: $0.offset) }
-        let byName = Dictionary(uniqueKeysWithValues: folders.map { ($0.name, $0.id) })
-        var assets: [PreparedAsset] = []
-        var didCommit = false
-        defer { if !didCommit { for asset in assets { media.removeFiles(for: asset.asset) } } }
-        for spec in SampleLibrarySeeder.sampleSpecs {
-            try Task.checkCancellation()
-            guard let artwork = SampleLibrarySeeder.renderPNG(for: spec) else {
-                throw LibraryDatabaseError("Could not render sample artwork \(spec.title).")
-            }
-            var item = try await prepare(.imageData(artwork, suggestedName: spec.fileName, sourceURL: nil),
-                                         folderID: byName[spec.folderName])
-            item.asset.title = spec.title
-            item.asset.notes = spec.notes
-            item.asset.tags = spec.tags
-            item.asset.rating = spec.rating
-            assets.append(item)
-        }
-
-        let config = await syncConfig()
-        let prepared = assets
-        didCommit = try await database.transaction { store in
-            guard try store.isEmpty() else { return false }
-            for folder in folders { try store.record(.folder(folder)) }
-            let imported = try prepared.map { try Self.commit($0, in: store, syncConfig: config) }
-            let display = [1, 2, 4, 7, 8, 9].compactMap { imported.indices.contains($0) ? imported[$0] : nil }
-            let board = MoodboardDocument(title: "光、纸与泥 · Light, Paper & Clay", subtitle: "材质与构图参考",
-                                          nodes: MoodboardCurator.editorialNodes(display),
-                                          extractedPalette: MoodboardCurator.palette(display.flatMap(\.dominantColors), count: 6),
-                                          candidateAssetIDs: imported.filter { !display.contains($0) }.map(\.id))
-            _ = try store.saveBoardLocally(board)
-            return true
-        }
-        return didCommit
     }
 
     private static func folderName(_ raw: String, parent: UUID?) throws -> String {

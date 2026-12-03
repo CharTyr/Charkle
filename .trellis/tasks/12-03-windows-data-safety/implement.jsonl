@@ -1,0 +1,5 @@
+{"file": ".trellis/tasks/12-03-cross-platform-data-safety-failure-states/prd.md", "reason": "父任务需求与锁定决策 D1/D2/D3 及跨端 AC ID 权威来源"}
+{"file": ".trellis/spec/windows/index.md", "reason": "Windows Rust crate 架构边界、charkle-core 共用契约与验证门禁"}
+{"file": ".trellis/spec/windows/fluent2-design-system.md", "reason": "R1 未保存芯片/确认弹窗与 R2 阻断式恢复页的 Fluent 2 视觉、动效与 <1% 空闲 CPU 红线"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "同步墓碑防复活、MCP 禁止永久删除与仓库纯净度契约"}
+{"file": "windows/AGENTS.md", "reason": "Windows 原生窗口、Drop Shelf、OLE 与本地引擎不可违背的工程守则"}

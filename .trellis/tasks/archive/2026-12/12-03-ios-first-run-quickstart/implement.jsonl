@@ -1,0 +1,5 @@
+{"file": ".trellis/tasks/12-03-first-run-quickstart-remove-sample-seed/prd.md", "reason": "父任务需求全集、统一文案、D1–D6 决策与跨端验收"}
+{"file": ".trellis/tasks/12-03-macos-first-run-quickstart/design.md", "reason": "QuickstartHints 核心 API 与资格判定规则（iOS 复用）"}
+{"file": ".trellis/spec/ios/index.md", "reason": "iOS 编码约定、pbxproj 登记、构建命令"}
+{"file": "DESIGN.md", "reason": "跨端视觉、排版、动效与文案语气"}
+{"file": ".trellis/spec/backend/index.md", "reason": "删除 Swift 核心种子 API 时的核心层约定与测试规范"}

@@ -298,6 +298,18 @@ struct MobileCompactIndexGalleryView: View {
                 }
                 .padding(.horizontal, horizontalPad)
                 .coordinateSpace(name: "compactContent")
+                .background(
+                    QuickstartLongPressObserverBridge(
+                        isEnabled: store.quickstartHints.shouldObserveLongPress
+                            && !isReorderModeActive(items)
+                            && !items.isEmpty,
+                        onLongPressRecognized: { point in
+                            if cellFrames.values.contains(where: { $0.insetBy(dx: -6, dy: -6).contains(point) }) {
+                                store.quickstartHints.recordLongPressActionCompleted()
+                            }
+                        }
+                    )
+                )
                 .onPreferenceChange(CompactCellFramesKey.self) { frames in
                     cellFrames = frames
                 }

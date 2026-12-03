@@ -18,6 +18,7 @@ public final class CharkleRuntime {
     public let library: LibraryStore
     public let moodboards: MoodboardStore
     public let syncAndAI: SyncAndAIStore
+    public let quickstartHints: QuickstartHintStore
     public let extensionBridge: ExtensionBridgeController
     public let appUpdater: AppUpdateStore
 
@@ -60,11 +61,29 @@ public final class CharkleRuntime {
     @ObservationIgnored
     private nonisolated(unsafe) var externalRefreshDebounceTask: Task<Void, Never>?
 
+    #if DEBUG
+    static func debugAppSupportDirectory(from arguments: [String] = ProcessInfo.processInfo.arguments) -> URL? {
+        guard let flagIndex = arguments.firstIndex(of: "-CharkleAppSupportDirectory"),
+              arguments.indices.contains(flagIndex + 1) else {
+            return nil
+        }
+        let rawPath = arguments[flagIndex + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawPath.isEmpty else { return nil }
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded, isDirectory: true)
+    }
+    #endif
+
     public init() {
         let resolvedEngine: any CharkleEngineProtocol
         var startupError: String?
         do {
+            #if DEBUG
+            let customAppSupportDir = Self.debugAppSupportDirectory()
+            resolvedEngine = try CharkleEngineFactory.makeDefault(appSupportDirectory: customAppSupportDir)
+            #else
             resolvedEngine = try CharkleEngineFactory.makeDefault()
+            #endif
         } catch {
             appLogger.error("Default engine init failed (\(error.localizedDescription, privacy: .public)); falling back to PlaceholderCharkleEngine")
             startupError = error.localizedDescription
@@ -80,6 +99,7 @@ public final class CharkleRuntime {
         self.library = libraryStore
         self.moodboards = moodboardStore
         self.syncAndAI = syncStore
+        self.quickstartHints = QuickstartHintStore()
         let coordinatorStore = self.coordinator
         let bridge = ExtensionBridgeController(engine: resolvedEngine) { createdCount, targetBoardID, isMCPMutation in
             await libraryStore.refreshAll()
@@ -699,6 +719,38 @@ public final class CharkleRuntime {
         }
     }
 
+    /// Presents a general multi-select file/folder open panel and routes chosen URLs through
+    /// the exact same main-window import pipeline used by gallery drag-and-drop.
+    public func presentFileImportPanel(targetFolderID: UUID? = nil) {
+        activateMainWindow()
+        let panel = NSOpenPanel()
+        panel.title = "选择要导入的素材"
+        panel.message = "选择一个或多个图片、视频、文档或文件夹。"
+        panel.prompt = "导入"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.treatsFilePackagesAsDirectories = false
+
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        let resolvedFolderID: UUID? = {
+            if let targetFolderID { return targetFolderID }
+            if case .folder(let currentID) = coordinator.selectedDestination {
+                return currentID
+            }
+            return nil
+        }()
+        let inputs = panel.urls.map { CaptureInput.fileURL($0) }
+        LocalFileImportCoordinator.importExternalInputs(
+            inputs,
+            targetFolderID: resolvedFolderID,
+            override: nil,
+            coordinator: coordinator,
+            library: library,
+            moodboards: moodboards
+        )
+    }
+
     public func presentMaterialPackageImportPanel(targetFolderID: UUID? = nil) {
         activateMainWindow()
         let panel = NSOpenPanel()
@@ -957,9 +1009,11 @@ private struct MainWindowSceneHost: View {
             library: runtime.library,
             moodboards: runtime.moodboards,
             syncAndAI: runtime.syncAndAI,
+            quickstartHints: runtime.quickstartHints,
             onToggleNotch: { runtime.toggleNotchShelf() },
             onCaptureArea: { runtime.captureRegionScreenshot() },
             onCollectClipboard: { runtime.collectClipboard() },
+            onChooseFiles: { runtime.presentFileImportPanel() },
             onSyncHotkeysEnabled: { runtime.syncHotkeys(enabled: $0) },
             onSyncDefaultNotchTarget: { runtime.syncDefaultNotchTarget($0) },
             onEnterMinimalCaptureMode: { runtime.enterMinimalCaptureMode() },

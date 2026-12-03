@@ -114,6 +114,7 @@ final class MobileAppStore {
     let engine: any CharkleEngineProtocol
     let thumbnails: MobileThumbnailCache
     let pinterestController = PinterestExploreController()
+    let quickstartHints = MobileQuickstartHintStore()
     private let authPresenter = GoogleAuthPresenter()
 
     // MARK: - Navigation & Library State
@@ -170,6 +171,8 @@ final class MobileAppStore {
     var boards: [MoodboardSummary] = []
     var tagCounts: [TagCount] = []
     var inboxCount: Int = 0
+    /// Whole-library asset count (including trashed items), unaffected by current scope or search filters.
+    private(set) var libraryAssetCount: Int = 0
     var isLoadingLibrary: Bool = false
     var isReloadingAssets: Bool = false
     var hasCompletedInitialLoad: Bool = false
@@ -1423,14 +1426,17 @@ final class MobileAppStore {
         async let fetchedBoards = (try? engine.fetchBoards()) ?? []
         async let fetchedTags = (try? engine.fetchTagCounts()) ?? []
         async let fetchedInboxItems = (try? engine.fetchAssets(matching: FilterCriteria(onlyInbox: true))) ?? []
-        async let fetchedAllForStacks = (try? engine.fetchAssets(matching: FilterCriteria(includeSubfolders: true))) ?? []
+        async let fetchedAllWithTrashed = (try? engine.fetchAssets(matching: FilterCriteria(includeSubfolders: true, includeTrashed: true))) ?? []
         async let fetchedStats = engine.cacheStats()
 
         folders = await fetchedFolders
         smartFolders = await fetchedSmart
         boards = await fetchedBoards
         tagCounts = await fetchedTags
-        let allActive = await fetchedAllForStacks
+        let allFetched = await fetchedAllWithTrashed
+        libraryAssetCount = allFetched.count
+        quickstartHints.observeLibraryAssetCount(allFetched.count)
+        let allActive = allFetched.filter { !$0.isTrashed }
         let (globalFolded, globalGroups) = Self.foldVersionStacks(allActive)
         stackMembersByGroupID = globalGroups
         handOffCustomOrderSlots(from: allActiveRepresentatives, to: globalFolded)
@@ -2224,21 +2230,6 @@ final class MobileAppStore {
         case (true, 0): return boundVideoToast(for: policy)
         case (true, _): return "视频已下载到原书签，另提取 \(standalone) 项\(noun)为独立素材"
         default: return "已提取 \(standalone) 项\(noun)为独立素材"
-        }
-    }
-
-    func seedSampleLibrary() async {
-        do {
-            let seeded = try await engine.seedSampleLibraryIfEmpty()
-            await reloadAll()
-            if seeded {
-                MobileHaptics.success()
-                showToast("已载入精选示例素材库", tone: .success)
-            } else {
-                showToast("当前素材库已有内容", tone: .info)
-            }
-        } catch {
-            showToast("载入示例库失败：\(error.localizedDescription)", tone: .error)
         }
     }
 

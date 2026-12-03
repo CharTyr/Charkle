@@ -1,0 +1,3 @@
+{"file": ".trellis/tasks/12-03-first-run-quickstart-remove-sample-seed/prd.md", "reason": "按父 PRD AC1–AC7 与 D3/D5/D6 逐条核对"}
+{"file": ".trellis/spec/ios/index.md", "reason": "iOS 质量检查、模拟器构建与 iCloud 副本检查"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "共享核心删除 API 后的跨端兼容核查"}

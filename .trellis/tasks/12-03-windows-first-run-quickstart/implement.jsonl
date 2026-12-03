@@ -1,0 +1,4 @@
+{"file": ".trellis/tasks/12-03-first-run-quickstart-remove-sample-seed/prd.md", "reason": "父任务需求全集、统一文案、D1–D6 决策与跨端验收"}
+{"file": ".trellis/spec/windows/index.md", "reason": "Windows 编码约定与 Rust 核心约束"}
+{"file": ".trellis/spec/windows/fluent2-design-system.md", "reason": "Fluent 2 视觉与组件规范"}
+{"file": "DESIGN.md", "reason": "跨端视觉、排版、动效与文案语气"}

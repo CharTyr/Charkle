@@ -48,6 +48,7 @@ struct RootShellView: View {
     @State private var settingsSheetPath: [MobileSettingsRoute] = []
     @State private var splitVisibility: NavigationSplitViewVisibility = .automatic
     @State private var isCapturePresented = false
+    @State private var captureInitialFocus: MobileCaptureInitialFocus = .general
     @State private var isSettingsSheetPresented = false
     @State private var isFolderDrawerPresented = false
     @State private var isCreateBoardSheetPresented = false
@@ -82,6 +83,46 @@ struct RootShellView: View {
     private var activeFolderScopeTitle: String? {
         guard let id = rememberedFolderID ?? store.activeFolderIDForCapture else { return nil }
         return store.folders.first(where: { $0.id == id })?.name
+    }
+
+    private var isMainGalleryVisibleForQuickstart: Bool {
+        if horizontalSizeClass == .regular {
+            switch store.scope {
+            case .inbox, .moodboardsHome, .moodboard, .pinterest, .trash:
+                return false
+            default:
+                return true
+            }
+        } else {
+            return compactTab == .library && !isBottomSearchExpanded && store.scope != .trash
+        }
+    }
+
+    private var isQuickstartHintOverlayPaused: Bool {
+        isCapturePresented
+            || isSettingsSheetPresented
+            || isCreateBoardSheetPresented
+            || isFolderDrawerPresented
+            || detailPresentation != nil
+            || store.pendingDroppedImport != nil
+            || showNewFolderAlert
+            || showDrawerNewFolderAlert
+            || store.isMultiSelectMode
+            || store.isReorderMode
+            || !isMainGalleryVisibleForQuickstart
+    }
+
+    private var quickstartHintTransition: AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        return .asymmetric(
+            insertion: .opacity.combined(with: .offset(y: 10)),
+            removal: .opacity.combined(with: .offset(y: 6))
+        )
+    }
+
+    private func presentCapture(_ focus: MobileCaptureInitialFocus = .general) {
+        captureInitialFocus = focus
+        isCapturePresented = true
     }
 
     var body: some View {
@@ -122,6 +163,41 @@ struct RootShellView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .zIndex(100)
             }
+
+            if let hint = store.quickstartHints.activeHint, !isQuickstartHintOverlayPaused {
+                MobileQuickstartHintCapsule(
+                    hint: hint,
+                    onAcknowledge: {
+                        store.quickstartHints.dismiss(reason: .acknowledged)
+                    },
+                    onSwipeDismiss: {
+                        store.quickstartHints.dismiss(reason: .swiped)
+                    }
+                )
+                .padding(.horizontal, MobileTheme.Space.lg)
+                .padding(
+                    .bottom,
+                    floatingBaseBottomPadding
+                        + (store.toast != nil ? 58 : 0)
+                        + (store.isEnrichingTags ? 50 : 0)
+                        + (store.pendingStackPrompts.isEmpty ? 0 : 66)
+                )
+                .transition(quickstartHintTransition)
+                .zIndex(92)
+            }
+        }
+        .animation(
+            MobileMotion.accessible(
+                store.quickstartHints.activeHint != nil ? MobileMotion.enterSm : MobileMotion.exitSm,
+                reduced: reduceMotion
+            ),
+            value: store.quickstartHints.activeHint
+        )
+        .onAppear {
+            store.quickstartHints.setOverlayPaused(isQuickstartHintOverlayPaused)
+        }
+        .onChange(of: isQuickstartHintOverlayPaused) { _, paused in
+            store.quickstartHints.setOverlayPaused(paused)
         }
         .animation(
             MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion),
@@ -137,8 +213,10 @@ struct RootShellView: View {
             openSettings(at: route)
         }
         .mobileLocalImportConfirmation($store.pendingDroppedImport)
-        .sheet(isPresented: $isCapturePresented) {
-            CaptureSheetView(store: store)
+        .sheet(isPresented: $isCapturePresented, onDismiss: {
+            captureInitialFocus = .general
+        }) {
+            CaptureSheetView(store: store, initialFocus: captureInitialFocus)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
@@ -328,8 +406,10 @@ struct RootShellView: View {
                                 openAssetDiff(asset, baseID: baseID, targetID: targetID, from: .library)
                             },
                             onFindSimilar: { openAsset($0, from: .library, inspectorTab: .similar, openInspector: true) },
-                            onOpenCapture: { isCapturePresented = true },
-                            onOpenSyncSettings: { openIPadSettings(jumpToSync: false) },
+                            onOpenCapture: { presentCapture(.general) },
+                            onOpenCapturePhotos: { presentCapture(.photos) },
+                            onOpenCaptureLink: { presentCapture(.link) },
+                            onOpenSyncSettings: { openIPadSettings(jumpToSync: true) },
                             onOpenFolders: nil,
                             onToggleSidebar: {
                                 withAnimation(MobileMotion.drawerEase) {
@@ -434,7 +514,9 @@ struct RootShellView: View {
                             openAssetDiff(asset, baseID: baseID, targetID: targetID, from: .library)
                         },
                         onFindSimilar: { openAsset($0, from: .library, inspectorTab: .similar, openInspector: true) },
-                        onOpenCapture: { isCapturePresented = true },
+                        onOpenCapture: { presentCapture(.general) },
+                        onOpenCapturePhotos: { presentCapture(.photos) },
+                        onOpenCaptureLink: { presentCapture(.link) },
                         onOpenSyncSettings: { openCompactSettings(jumpToSync: true) },
                         onOpenFolders: { isFolderDrawerPresented = true }
                     )

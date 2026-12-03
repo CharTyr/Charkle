@@ -497,8 +497,6 @@ public actor PlaceholderCharkleEngine: CharkleEngineProtocol {
     public func migrateOriginalsToReadableLayoutIfNeeded() async -> Int { 0 }
     public func refreshOriginalAfterExternalEdit(assetID: UUID) async throws -> AssetRecord? { nil }
 
-    public func seedSampleLibraryIfEmpty() async throws -> Bool { false }
-
     public func manageVersionStack(_ mutation: VersionStackMutation) async throws -> [AssetRecord] {
         switch mutation.action {
         case .setPrimary:

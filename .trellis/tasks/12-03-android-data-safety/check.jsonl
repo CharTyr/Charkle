@@ -1,0 +1,4 @@
+{"file": ".trellis/tasks/12-03-cross-platform-data-safety-failure-states/prd.md", "reason": "逐项核对 AC1、AC1b、AC2、AC3、AC6、AC8 与 D1–D3 决策在 Android 端的完整落地。"}
+{"file": ".trellis/spec/android/index.md", "reason": "核验工作区解耦红线（未改动 windows/Cargo.toml）、UniFFI 绑定一致性与主线程零阻塞 IO。"}
+{"file": ".trellis/spec/android/m3-expressive-design-system.md", "reason": "核验新增 UI 遵循 M3 Expressive 规范、高纯度中性底色、减弱动画回退且零中点分隔符。"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "核验仓库纯度（零外部提及、零本地绝对路径）与删除 tombstone 跨端一致语义。"}
