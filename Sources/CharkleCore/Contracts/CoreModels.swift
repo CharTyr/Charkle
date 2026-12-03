@@ -1679,12 +1679,19 @@ public struct AssetRecord: Codable, Hashable, Identifiable, Sendable {
     public var rating: Int
     public var pinnedOffline: Bool
     public var isLocalOriginalCached: Bool
+    /// Device-local external path when imported via Linked/Indexed mode (excluded from cloud sync wire ops).
+    public var linkedOriginalPath: String?
     public var isTrashed: Bool
     public var createdAt: Date
     public var updatedAt: Date
     public var updatedHLC: Int64
     public var lastOpenedAt: Date?
     public var richMetadata: AssetRichMetadata?
+
+    public var isLinkedOriginal: Bool {
+        guard let linkedOriginalPath else { return false }
+        return !linkedOriginalPath.isEmpty
+    }
 
     public var aspectRatio: Double {
         guard pixelWidth > 0, pixelHeight > 0 else { return 1.0 }
@@ -1830,6 +1837,7 @@ public struct AssetRecord: Codable, Hashable, Identifiable, Sendable {
         rating: Int = 0,
         pinnedOffline: Bool = false,
         isLocalOriginalCached: Bool = false,
+        linkedOriginalPath: String? = nil,
         isTrashed: Bool = false,
         createdAt: Date = Date(),
         updatedAt: Date = Date(),
@@ -1861,6 +1869,7 @@ public struct AssetRecord: Codable, Hashable, Identifiable, Sendable {
         self.rating = rating
         self.pinnedOffline = pinnedOffline
         self.isLocalOriginalCached = isLocalOriginalCached
+        self.linkedOriginalPath = linkedOriginalPath
         self.isTrashed = isTrashed
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -1895,6 +1904,7 @@ public struct AssetRecord: Codable, Hashable, Identifiable, Sendable {
         self.rating = try c.decodeIfPresent(Int.self, forKey: .rating) ?? 0
         self.pinnedOffline = try c.decodeIfPresent(Bool.self, forKey: .pinnedOffline) ?? false
         self.isLocalOriginalCached = try c.decodeIfPresent(Bool.self, forKey: .isLocalOriginalCached) ?? false
+        self.linkedOriginalPath = try c.decodeIfPresent(String.self, forKey: .linkedOriginalPath)
         self.isTrashed = try c.decodeIfPresent(Bool.self, forKey: .isTrashed) ?? false
         let now = Date()
         let created = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? now

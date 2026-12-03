@@ -1563,7 +1563,7 @@ public final class NotchShelfController {
                     directInputs, surface: .background, override: override, coordinator: coordinator, library: library
                 ) else { return }
                 let created = await library.ingestAndDetectStackPrompt(
-                    directInputs,
+                    plan.inputs,
                     targetFolderID: targetFolderID,
                     targetBoardID: targetBoardID,
                     source: .notchShelf,

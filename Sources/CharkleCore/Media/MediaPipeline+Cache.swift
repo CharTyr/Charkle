@@ -166,7 +166,7 @@ extension MediaPipeline {
                 for entry in plan.candidatesToRemove {
                     guard !pendingContent.contains(entry.id), var asset = try store.asset(id: entry.id),
                           try !store.isProtectedAsset(entry.id),
-                          let current = cachedOriginal(for: asset),
+                          let current = storedOriginal(for: asset),
                           current.resolvingSymlinksInPath().path == entry.url.resolvingSymlinksInPath().path,
                           !Self.mayHoldUnrefreshedEdit(current, asset: asset, lastTouched: lastTouched[entry.id]) else { continue }
                     if entry.isBookmarkVideo {
@@ -182,10 +182,12 @@ extension MediaPipeline {
                             try removeOriginalEntry(at: entry.url)
                             return true
                         }
-                        guard removed == true || cachedOriginal(for: asset) == nil else { continue }
-                        asset.isLocalOriginalCached = false
+                        guard removed == true || storedOriginal(for: asset) == nil else { continue }
+                        asset.isLocalOriginalCached = cachedOriginal(for: asset) != nil
                         try store.put(asset)
-                        uncached.append(entry.id)
+                        if !asset.isLocalOriginalCached {
+                            uncached.append(entry.id)
+                        }
                     }
                 }
                 try store.removeOriginalCacheEntries(uncached)

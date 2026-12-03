@@ -1787,7 +1787,7 @@ public struct InspectorView: View {
                     }
                 }
                 CharkleSpecRow("添加时间", value: Self.mediaTimestampFormatter.string(from: asset.createdAt))
-                CharkleSpecRow("原文件", value: asset.isLocalOriginalCached ? "已缓存" : "云端")
+                CharkleSpecRow("原文件", value: originalStorageStatusLabel(for: asset))
 
                 if let urlStr = asset.sourceURL, let url = URL(string: urlStr) {
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -3414,7 +3414,8 @@ public struct InspectorView: View {
             guard titleSavesInFlight[asset.id] == trimmed else { return }
             titleSavesInFlight[asset.id] = nil
             guard updated, let current = library.allAssetsByID[asset.id],
-                  current.title == trimmed, current.mediaKind != .webBookmark else { return }
+                  current.title == trimmed, current.mediaKind != .webBookmark,
+                  !current.isLinkedOriginal else { return }
             let name = current.originalFileName(forTitle: trimmed)
             guard name != current.fileName else { return }
 
@@ -3427,6 +3428,16 @@ public struct InspectorView: View {
                 pendingFileRename = rename
             }
         }
+    }
+
+    private func originalStorageStatusLabel(for asset: AssetRecord) -> String {
+        if asset.isLinkedOriginal {
+            if library.engine.cachedOriginalURL(for: asset) != nil {
+                return "已连接"
+            }
+            return asset.driveFileID != nil ? "云端（原路径未就绪）" : "原文件未找到"
+        }
+        return asset.isLocalOriginalCached ? "已缓存" : "云端"
     }
 
     private func renameOriginalFile(_ rename: TitleFileRename) async {

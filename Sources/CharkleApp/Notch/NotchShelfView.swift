@@ -681,7 +681,7 @@ public struct NotchShelfView: View {
                             guard let plan = await LocalFileImportCoordinator.prepare(
                                 inputs, surface: .background, override: override, coordinator: coordinator, library: library
                             ) else { return }
-                            let created = await library.ingest(inputs, targetFolderID: folderID, targetBoardID: boardID)
+                            let created = await library.ingest(plan.inputs, targetFolderID: folderID, targetBoardID: boardID)
                             if let boardID {
                                 await moodboards.reloadActiveBoardIfNeeded(id: boardID)
                                 await moodboards.refreshBoards()

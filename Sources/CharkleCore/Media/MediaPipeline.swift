@@ -164,14 +164,56 @@ nonisolated final class RecentInternalWrites: Sendable {
     }
 }
 
+private nonisolated struct LinkedOriginalDescriptor: Codable, Sendable {
+    var path: String
+    var bookmarkData: Data?
+}
+
+private nonisolated final class LinkedOriginalResolutionCache: Sendable {
+    private struct Entry {
+        let url: URL?
+        let expiresAt: ContinuousClock.Instant
+    }
+
+    private let entries = Mutex<[UUID: Entry]>([:])
+
+    func lookup(_ id: UUID) -> URL?? {
+        let now = ContinuousClock.now
+        return entries.withLock { map in
+            guard let entry = map[id] else { return nil }
+            guard entry.expiresAt > now else {
+                map.removeValue(forKey: id)
+                return nil
+            }
+            return .some(entry.url)
+        }
+    }
+
+    func store(_ url: URL?, for id: UUID, ttl: Duration = .seconds(2)) {
+        let expires = ContinuousClock.now + ttl
+        entries.withLock { map in
+            if map.count >= 4_096 {
+                map.removeAll(keepingCapacity: true)
+            }
+            map[id] = Entry(url: url, expiresAt: expires)
+        }
+    }
+
+    func remove(_ id: UUID) {
+        entries.withLock { _ = $0.removeValue(forKey: id) }
+    }
+}
+
 public nonisolated struct MediaPipeline: Sendable {
     public let directory: URL
     let originals: URL
+    let linkedOriginals: URL
     let staging: URL
     private let thumbnails: URL
     private let previews: URL
     private let clipThumbnails: URL
     private let originalIndex = OriginalDirectoryIndex()
+    private let linkedResolutionCache = LinkedOriginalResolutionCache()
     private let checkedOpaqueAlpha = CheckedOpaqueAlphaCache()
     private let originalMutations = NSLock()
     let recentInternalWrites = RecentInternalWrites()
@@ -179,11 +221,12 @@ public nonisolated struct MediaPipeline: Sendable {
     public init(directory: URL) throws {
         self.directory = directory
         originals = directory.appending(path: "Originals", directoryHint: .isDirectory)
+        linkedOriginals = directory.appending(path: "LinkedOriginals", directoryHint: .isDirectory)
         thumbnails = directory.appending(path: "Thumbnails", directoryHint: .isDirectory)
         previews = directory.appending(path: "Previews", directoryHint: .isDirectory)
         clipThumbnails = directory.appending(path: "ClipThumbnails", directoryHint: .isDirectory)
         staging = directory.appending(path: "Staging", directoryHint: .isDirectory)
-        for location in [originals, thumbnails, previews, clipThumbnails, staging] {
+        for location in [originals, linkedOriginals, thumbnails, previews, clipThumbnails, staging] {
             try FileManager.default.createDirectory(at: location, withIntermediateDirectories: true)
         }
         _ = EphemeralCookieFile.sweepStaleFiles(in: staging)
@@ -236,7 +279,7 @@ public nonisolated struct MediaPipeline: Sendable {
     public func hasPotentiallyUncheckedAlphaOriginal(for id: UUID) -> Bool {
         guard !checkedOpaqueAlpha.contains(id),
               alphaThumbnailURL(for: id, tier: .grid520) == nil,
-              let orig = originalFile(forID: id) else {
+              let orig = originalFile(forID: id) ?? resolveLinkedDescriptor(for: id) else {
             return false
         }
         return Self.mayHaveAlphaExtension(fileName: orig.lastPathComponent)
@@ -584,7 +627,102 @@ public nonisolated struct MediaPipeline: Sendable {
         }.max { ($0.modified, $0.url.lastPathComponent) < ($1.modified, $1.url.lastPathComponent) }?.url
     }
 
-    public func cachedOriginal(for asset: AssetRecord) -> URL? {
+    private func linkedDescriptorPath(for id: UUID) -> URL {
+        linkedOriginals.appending(path: id.uuidString + ".json")
+    }
+
+    private static func isInsideSystemTrash(_ url: URL) -> Bool {
+        let components = url.standardizedFileURL.pathComponents
+        return components.contains(".Trash") || components.contains(".Trashes")
+    }
+
+    private static func isUsableLinkedFile(_ url: URL) -> Bool {
+        guard !isInsideSystemTrash(url) else { return false }
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+        guard !isInsideSystemTrash(resolved) else { return false }
+        return resolved.withUnsafeFileSystemRepresentation { path in
+            var info = stat()
+            guard let path, stat(path, &info) == 0 else { return false }
+            return (info.st_mode & S_IFMT) == S_IFREG
+        }
+    }
+
+    func saveLinkedOriginal(_ resolvedSource: URL, bookmarkTarget: URL, for id: UUID) throws {
+        let bookmark = (try? resolvedSource.bookmarkData(
+            options: [.minimalBookmark], includingResourceValuesForKeys: nil, relativeTo: nil
+        )) ?? (try? bookmarkTarget.bookmarkData(
+            options: [.minimalBookmark], includingResourceValuesForKeys: nil, relativeTo: nil
+        ))
+        let descriptor = LinkedOriginalDescriptor(path: resolvedSource.path, bookmarkData: bookmark)
+        try originalMutations.withLock {
+            linkedResolutionCache.remove(id)
+            try JSONEncoder().encode(descriptor).write(to: linkedDescriptorPath(for: id), options: .atomic)
+        }
+    }
+
+    private func resolveLinkedDescriptor(for id: UUID) -> URL? {
+        if let cached = linkedResolutionCache.lookup(id) {
+            guard let url = cached, Self.isUsableLinkedFile(url) else { return nil }
+            return url
+        }
+        let descriptorURL = linkedDescriptorPath(for: id)
+        guard Self.fileExistsFast(descriptorURL),
+              let data = try? Data(contentsOf: descriptorURL),
+              let descriptor = try? JSONDecoder().decode(LinkedOriginalDescriptor.self, from: data) else {
+            linkedResolutionCache.store(nil, for: id)
+            return nil
+        }
+        if !descriptor.path.isEmpty {
+            let direct = URL(fileURLWithPath: descriptor.path)
+            if Self.isUsableLinkedFile(direct) {
+                let normalized = direct.resolvingSymlinksInPath().standardizedFileURL
+                linkedResolutionCache.store(normalized, for: id)
+                return normalized
+            }
+        }
+        if let bookmarkData = descriptor.bookmarkData {
+            var isStale = false
+            if let resolvedRaw = try? URL(
+                resolvingBookmarkData: bookmarkData,
+                options: [.withoutUI, .withoutMounting],
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale
+            ) {
+                let resolved = resolvedRaw.resolvingSymlinksInPath().standardizedFileURL
+                if Self.isUsableLinkedFile(resolved) {
+                    if resolved.path != descriptor.path || isStale {
+                        let refreshedBookmark = isStale
+                            ? (try? resolved.bookmarkData(options: [.minimalBookmark], includingResourceValuesForKeys: nil, relativeTo: nil))
+                            : nil
+                        let updated = LinkedOriginalDescriptor(
+                            path: resolved.path,
+                            bookmarkData: refreshedBookmark ?? bookmarkData
+                        )
+                        try? JSONEncoder().encode(updated).write(to: descriptorURL, options: .atomic)
+                    }
+                    linkedResolutionCache.store(resolved, for: id)
+                    return resolved
+                }
+            }
+        }
+        linkedResolutionCache.store(nil, for: id)
+        return nil
+    }
+
+    public func resolvedLinkedOriginal(for asset: AssetRecord) -> URL? {
+        if let rawPath = asset.linkedOriginalPath, !rawPath.isEmpty {
+            let direct = URL(fileURLWithPath: rawPath)
+            if Self.isUsableLinkedFile(direct) {
+                return direct.resolvingSymlinksInPath().standardizedFileURL
+            }
+        }
+        guard asset.isLinkedOriginal || Self.fileExistsFast(linkedDescriptorPath(for: asset.id)) else {
+            return nil
+        }
+        return resolveLinkedDescriptor(for: asset.id)
+    }
+
+    public func storedOriginal(for asset: AssetRecord) -> URL? {
         let url = originalPath(for: asset)
         if Self.isUnpreservedOriginal(url) { return url }
         let legacy = legacyOriginalPath(for: asset.id, fileName: asset.fileName)
@@ -592,9 +730,17 @@ public nonisolated struct MediaPipeline: Sendable {
         return originalFile(forID: asset.id)
     }
 
+    public func hasStoredOriginal(for asset: AssetRecord) -> Bool {
+        storedOriginal(for: asset) != nil
+    }
+
+    public func cachedOriginal(for asset: AssetRecord) -> URL? {
+        storedOriginal(for: asset) ?? resolvedLinkedOriginal(for: asset)
+    }
+
     func originalSiblingNames(for asset: AssetRecord) -> Set<String> {
         originalMutations.withLock {
-            let originalName = cachedOriginal(for: asset)?.lastPathComponent
+            let originalName = storedOriginal(for: asset)?.lastPathComponent
             let names = (try? FileManager.default.contentsOfDirectory(atPath: originalDirectory(for: asset.id).path)) ?? []
             return Set(names.lazy.filter { $0 != originalName }.map { $0.lowercased() })
         }
@@ -602,7 +748,7 @@ public nonisolated struct MediaPipeline: Sendable {
 
     func renameCachedOriginal(from asset: AssetRecord, to renamed: AssetRecord) throws {
         try originalMutations.withLock {
-            guard let source = cachedOriginal(for: asset) else { return }
+            guard let source = storedOriginal(for: asset) else { return }
             let destination = originalPath(for: renamed)
             guard source != destination else { return }
 
@@ -627,7 +773,7 @@ public nonisolated struct MediaPipeline: Sendable {
         if !moveSource { try fm.copyItem(at: source, to: temporary) }
 
         return try originalMutations.withLock {
-            let previous = cachedOriginal(for: asset)
+            let previous = storedOriginal(for: asset)
             let directory = originalDirectory(for: asset.id)
             recentInternalWrites.stamp(asset.id)
             defer { originalIndex.invalidate() }
@@ -707,10 +853,16 @@ public nonisolated struct MediaPipeline: Sendable {
         return displacedLegacy
     }
 
+    private func isInsideOriginalsDirectory(_ url: URL) -> Bool {
+        let rootPath = originals.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        return url.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(prefix)
+    }
+
     func removeOriginalEntry(at url: URL) throws {
         try originalMutations.withLock {
             defer { originalIndex.invalidate() }
-            guard Self.isRegularFile(url) else { throw CocoaError(.fileNoSuchFile) }
+            guard isInsideOriginalsDirectory(url), Self.isRegularFile(url) else { throw CocoaError(.fileNoSuchFile) }
             let parent = url.deletingLastPathComponent()
             let isInOriginalDirectory = parent.deletingLastPathComponent().resolvingSymlinksInPath().path
                 == originals.resolvingSymlinksInPath().path
@@ -737,12 +889,14 @@ public nonisolated struct MediaPipeline: Sendable {
     func removeFiles(for asset: AssetRecord, trash: (URL) throws -> Void = Self.trashOriginalSibling) {
         originalMutations.withLock {
             recentInternalWrites.stamp(asset.id)
+            linkedResolutionCache.remove(asset.id)
             defer { originalIndex.invalidate() }
             let legacy = legacyOriginalPath(for: asset.id, fileName: asset.fileName)
             if let flat = Self.isRegularFile(legacy) ? legacy : indexedLegacyOriginal(for: asset.id) {
                 try? removeIfPresent(flat)
             }
             try? removeOriginalDirectory(originalDirectory(for: asset.id), fileName: asset.fileName, trash: trash)
+            try? removeIfPresent(linkedDescriptorPath(for: asset.id))
         }
         try? removeDerivedFiles(for: asset.id)
     }
@@ -750,7 +904,11 @@ public nonisolated struct MediaPipeline: Sendable {
     func removeFiles(forIDs ids: Set<UUID>, fileNames: [UUID: String]) throws {
         try originalMutations.withLock {
             defer { originalIndex.invalidate() }
-            for id in ids { recentInternalWrites.stamp(id) }
+            for id in ids {
+                recentInternalWrites.stamp(id)
+                linkedResolutionCache.remove(id)
+                try? removeIfPresent(linkedDescriptorPath(for: id))
+            }
             for entry in try storedOriginalLocations() where ids.contains(entry.id) {
                 if entry.isDirectory {
                     try removeOriginalDirectory(entry.url, fileName: fileNames[entry.id], trash: Self.trashOriginalSibling)
@@ -930,6 +1088,34 @@ public nonisolated struct MediaPipeline: Sendable {
 
     @concurrent
     func ingest(_ input: CaptureInput, folderID: UUID?, id: UUID = UUID()) async throws -> Import {
+        if case .linkedFileURL(let url) = input {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            let resolvedSource = url.resolvingSymlinksInPath().standardizedFileURL
+            guard try resolvedSource.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw LibraryDatabaseError("Select a regular file to import.")
+            }
+            let cleanedFileName = Self.cleanFileName(url.lastPathComponent)
+            let ext = (cleanedFileName as NSString).pathExtension
+            let mime = Self.mimeType(fileName: cleanedFileName)
+            let digests = try Self.digests(resolvedSource)
+            var asset = AssetRecord(
+                id: id,
+                title: (cleanedFileName as NSString).deletingPathExtension,
+                fileName: cleanedFileName,
+                folderID: folderID,
+                contentHash: digests.sha256,
+                mediaKind: MediaKind.detect(fileExtension: ext, mimeType: mime),
+                mimeType: mime,
+                fileSizeBytes: digests.bytes,
+                isLocalOriginalCached: true,
+                linkedOriginalPath: resolvedSource.path
+            )
+            let parsedDoc = try await render(resolvedSource, for: &asset, preferredTitle: nil)
+            try saveLinkedOriginal(resolvedSource, bookmarkTarget: url, for: id)
+            return Import(asset: asset, original: resolvedSource, parsedDocument: parsedDoc)
+        }
+
         let temp = staging.appending(path: id.uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: temp) }
@@ -938,7 +1124,7 @@ public nonisolated struct MediaPipeline: Sendable {
         var source: URL?
         let file: URL
         switch input {
-        case .fileURL(let url):
+        case .fileURL(let url), .linkedFileURL(let url):
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             let source = url.resolvingSymlinksInPath()

@@ -134,6 +134,9 @@ public final class LibraryStore {
     @ObservationIgnored private var activeRefreshAssetsTask: Task<Void, Never>?
     @ObservationIgnored private var enrichmentDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var enrichmentObserver: NSObjectProtocol?
+    @ObservationIgnored private var appDidBecomeActiveObserver: NSObjectProtocol?
+    @ObservationIgnored private var linkedOriginalRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var externallyOpenedLinkedAssetIDs: Set<UUID> = []
     @ObservationIgnored private var originalsWatcher: OriginalsEditWatcher?
     @ObservationIgnored private var originalsWatcherStartup: Task<Void, Never>?
     @ObservationIgnored private var visibleAssetIndexByID: [UUID: Int] = [:]
@@ -189,6 +192,15 @@ public final class LibraryStore {
                 self.scheduleCoalescedEnrichmentRefresh()
             }
         }
+        self.appDidBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshTrackedLinkedOriginalsOnForeground()
+            }
+        }
     }
 
     isolated deinit {
@@ -199,11 +211,15 @@ public final class LibraryStore {
         activeRefreshAllTask?.cancel()
         activeRefreshAssetsTask?.cancel()
         enrichmentDebounceTask?.cancel()
+        linkedOriginalRefreshTask?.cancel()
         pasteboardPreparation?.cancel()
         pasteboardLeaseMonitor?.cancel()
         stopOriginalsWatcherForTermination()
         if let observer = enrichmentObserver {
             NotificationCenter.default.removeObserver(observer)
+        }
+        if let activeObserver = appDidBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
         }
     }
 
@@ -308,6 +324,8 @@ public final class LibraryStore {
     /// remain instant at minimal RAM.
     public func enterMinimalCaptureMode() {
         isMinimalCaptureMode = true
+        linkedOriginalRefreshTask?.cancel()
+        linkedOriginalRefreshTask = nil
         originalsWatcher?.stop()
         originalsWatcher = nil
         assetsRequestGeneration &+= 1
@@ -1444,11 +1462,17 @@ public final class LibraryStore {
 
     // MARK: - Finder Reveal, Copy, Cut & Paste Move
 
-    /// Resolves the best local file URL to reveal in Finder: prefers the human-readable file in the user's
-    /// configured local library folder if present, falling back to the cached original file.
+    /// Resolves the best local file URL to reveal in Finder: for linked originals, prefers the source file in
+    /// its own original folder; otherwise prefers the human-readable file in the configured local library folder,
+    /// falling back to the cached original file.
     public func resolveFinderFileURL(for assetID: UUID) async -> URL? {
         let syncCfg = await engine.syncConfig()
         if let asset = allAssetsByID[assetID] {
+            if asset.isLinkedOriginal,
+               let linkedURL = engine.cachedOriginalURL(for: asset),
+               let existingLinked = await Self.firstExistingFinderFile([linkedURL]) {
+                return existingLinked
+            }
             let candidates = finderFileCandidates(for: asset, syncCfg: syncCfg)
             if let url = await Self.firstExistingFinderFile(candidates) { return url }
         }
@@ -1517,6 +1541,9 @@ public final class LibraryStore {
         var opened = 0
         for id in resolvedIDs {
             if let url = await resolveOriginalURL(for: id), NSWorkspace.shared.open(url) {
+                if allAssetsByID[id]?.isLinkedOriginal == true {
+                    externallyOpenedLinkedAssetIDs.insert(id)
+                }
                 opened += 1
             }
         }
@@ -1537,6 +1564,27 @@ public final class LibraryStore {
             if result.opened > 0 { return }
         }
         quickLook(asset)
+    }
+
+    private func refreshTrackedLinkedOriginalsOnForeground() {
+        guard !isMinimalCaptureMode else { return }
+        var candidateIDs = externallyOpenedLinkedAssetIDs
+        for id in selectedAssetIDs where allAssetsByID[id]?.isLinkedOriginal == true {
+            candidateIDs.insert(id)
+        }
+        guard !candidateIDs.isEmpty else { return }
+        linkedOriginalRefreshTask?.cancel()
+        linkedOriginalRefreshTask = Task(priority: .utility) { [weak self, engine] in
+            for id in candidateIDs {
+                guard !Task.isCancelled else { return }
+                if let refreshed = try? await engine.refreshOriginalAfterExternalEdit(assetID: id),
+                   !Task.isCancelled, let self {
+                    self.publishUpdatedAssetThumbnail(refreshed)
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.linkedOriginalRefreshTask = nil
+        }
     }
 
     public struct PasteboardCopyResult: Sendable {

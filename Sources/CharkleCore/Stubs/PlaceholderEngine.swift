@@ -128,6 +128,18 @@ public actor PlaceholderCharkleEngine: CharkleEngineProtocol {
                     mediaKind: kind,
                     dominantColors: [LabColor.fromHex("#4F6D7A"), LabColor.fromHex("#D4A373")]
                 )
+            case .linkedFileURL(let url):
+                let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+                let kind = MediaKind.detect(fileExtension: resolved.pathExtension)
+                record = AssetRecord(
+                    title: url.deletingPathExtension().lastPathComponent,
+                    fileName: url.lastPathComponent,
+                    folderID: targetFolderID,
+                    mediaKind: kind,
+                    dominantColors: [LabColor.fromHex("#4F6D7A"), LabColor.fromHex("#D4A373")],
+                    isLocalOriginalCached: true,
+                    linkedOriginalPath: resolved.path
+                )
             case .imageData(let data, let suggestedName, let sourceURL):
                 record = AssetRecord(
                     title: suggestedName,
@@ -272,7 +284,17 @@ public actor PlaceholderCharkleEngine: CharkleEngineProtocol {
 
     public func thumbnailURL(for assetID: UUID, tier: ThumbnailTier) async -> URL? { nil }
 
+    public nonisolated func cachedOriginalURL(for asset: AssetRecord) -> URL? {
+        guard let path = asset.linkedOriginalPath, !path.isEmpty,
+              FileManager.default.fileExists(atPath: path) else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+
     public func originalURL(for assetID: UUID) async throws -> URL {
+        if let path = assets[assetID]?.linkedOriginalPath, !path.isEmpty,
+           FileManager.default.fileExists(atPath: path) {
+            return URL(fileURLWithPath: path)
+        }
         throw DriveTransportError.fileNotFound(assetID.uuidString)
     }
 

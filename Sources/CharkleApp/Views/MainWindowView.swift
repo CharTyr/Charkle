@@ -54,7 +54,7 @@ public struct MainWindowView: View {
     @State private var isInspectorDividerHovered: Bool = false
     @State private var isDraggingInspectorDivider: Bool = false
     @State private var isInboxTrashHovered: Bool = false
-    @State private var moodboardPasteAndMoveRequest: (id: UUID, pasteboardChangeCount: Int)?
+    @State private var moodboardPasteAndMoveRequest: (id: UUID, pasteboardChangeCount: Int, mode: LocalImportMode)?
     @FocusState private var isSubfolderFieldFocused: Bool
 
     private var activeAccent: Color {
@@ -150,8 +150,10 @@ public struct MainWindowView: View {
                 }
         } else {
             let pasteAndMoveAction: (@MainActor () -> Void)? = canPasteAndMove ? pasteAndMove : nil
+            let pasteAndLinkAction: (@MainActor () -> Void)? = canPasteAndMove ? pasteAndLink : nil
             mainWorkspaceBody
                 .focusedSceneValue(\.pasteAndMove, pasteAndMoveAction)
+                .focusedSceneValue(\.pasteAndLink, pasteAndLinkAction)
         }
     }
 
@@ -3548,7 +3550,7 @@ public struct MainWindowView: View {
                             coordinator.showToast("已剪切 \(count) 项素材，可按 ⌘V 粘贴到其他情绪板或文件夹", icon: "scissors")
                         }
                     },
-                    onPasteIntoBoard: { dropPoint, forceMove in
+                    onPasteIntoBoard: { dropPoint, importOverride in
                         let targetBoardID = board.id
                         let internalPaste = library.internalPasteboardAssets()
                         let inputs = internalPaste == nil ? ClipboardCollector.extractInputs(from: .general) : []
@@ -3571,10 +3573,10 @@ public struct MainWindowView: View {
                                     return
                                 }
                                 guard let plan = await LocalFileImportCoordinator.prepare(
-                                    inputs, surface: .mainWindow, override: forceMove ? .move : nil,
+                                    inputs, surface: .mainWindow, override: importOverride,
                                     coordinator: coordinator, library: library
                                 ) else { return }
-                                let created = await library.ingest(inputs, targetFolderID: nil, targetBoardID: nil)
+                                let created = await library.ingest(plan.inputs, targetFolderID: nil, targetBoardID: nil)
                                 guard !created.isEmpty else {
                                     coordinator.showToast(library.lastError ?? "粘贴导入失败", icon: "exclamationmark.triangle", tone: .warning)
                                     return
@@ -3599,7 +3601,7 @@ public struct MainWindowView: View {
                             guard let plan = await LocalFileImportCoordinator.prepare(
                                 normalizedInputs, surface: .mainWindow, override: override, coordinator: coordinator, library: library
                             ) else { return }
-                            let created = await library.ingest(normalizedInputs, targetFolderID: nil, targetBoardID: nil)
+                            let created = await library.ingest(plan.inputs, targetFolderID: nil, targetBoardID: nil)
                             guard !created.isEmpty else {
                                 coordinator.showToast(library.lastError ?? "拖入素材导入失败", icon: "exclamationmark.triangle", tone: .warning)
                                 return
@@ -4008,7 +4010,7 @@ public struct MainWindowView: View {
             }
         }
 
-        if primaryModifiers == [.command, .option],
+        if (primaryModifiers == [.command, .option] || primaryModifiers == [.command, .option, .control]),
            event.charactersIgnoringModifiers?.lowercased() == "v",
            event.window === hostWindow, canPasteAndMove {
             if (isEditingText(in: hostWindow) || isComposingIME(in: hostWindow)),
@@ -4016,7 +4018,11 @@ public struct MainWindowView: View {
                 // Give the editor first access before AppKit can dispatch the app menu shortcut.
                 if !responder.performKeyEquivalent(with: event) { responder.keyDown(with: event) }
             } else if !event.isARepeat {
-                pasteAndMove()
+                if primaryModifiers == [.command, .option, .control] {
+                    pasteAndLink()
+                } else {
+                    pasteAndMove()
+                }
             }
             return nil
         }
@@ -4296,16 +4302,24 @@ public struct MainWindowView: View {
     }
 
     private func pasteAndMove() {
+        pasteWithImportOverride(.move)
+    }
+
+    private func pasteAndLink() {
+        pasteWithImportOverride(.link)
+    }
+
+    private func pasteWithImportOverride(_ mode: LocalImportMode) {
         guard canPasteAndMove, let window = NSApp.keyWindow, window.attachedSheet == nil,
               NSApp.modalWindow == nil, !isEditingText(in: window), !isComposingIME(in: window) else { return }
         if coordinator.isViewingMoodboard {
-            moodboardPasteAndMoveRequest = (UUID(), NSPasteboard.general.changeCount)
+            moodboardPasteAndMoveRequest = (UUID(), NSPasteboard.general.changeCount, mode)
         } else {
-            pasteIntoCurrentGalleryFolder(forceMove: true)
+            pasteIntoCurrentGalleryFolder(importOverride: mode)
         }
     }
 
-    private func pasteIntoCurrentGalleryFolder(forceMove: Bool = false) {
+    private func pasteIntoCurrentGalleryFolder(importOverride: LocalImportMode? = nil) {
         let targetFolderID: UUID? = if case .folder(let id) = coordinator.selectedDestination { id } else { nil }
         let internalPaste = library.internalPasteboardAssets()
         if internalPaste?.isCut == true {
@@ -4318,7 +4332,7 @@ public struct MainWindowView: View {
             let inputs = ClipboardCollector.extractInputs(from: .general)
             guard !inputs.isEmpty else { return }
             let hasWebURL = inputs.contains { if case .webURL = $0 { true } else { false } }
-            let override: LocalImportMode? = internalPaste != nil ? .copy : (forceMove ? .move : nil)
+            let override: LocalImportMode? = internalPaste != nil ? .copy : importOverride
             Task {
                 guard let plan = await LocalFileImportCoordinator.prepare(
                     inputs, surface: .mainWindow, override: override, coordinator: coordinator, library: library
@@ -4327,7 +4341,7 @@ public struct MainWindowView: View {
                     coordinator.showToast("正在解析网页缩略图…", icon: "safari")
                 }
                 let created = await library.ingestAndDetectStackPrompt(
-                    inputs,
+                    plan.inputs,
                     targetFolderID: targetFolderID,
                     targetBoardID: nil,
                     source: .mainWorkspace,
@@ -4520,7 +4534,7 @@ public struct MainWindowView: View {
             guard let plan = await LocalFileImportCoordinator.prepare(
                 inputs, surface: .mainWindow, override: override, coordinator: coordinator, library: library
             ) else { return }
-            let created = await library.ingest(inputs, targetFolderID: nil, targetBoardID: boardID)
+            let created = await library.ingest(plan.inputs, targetFolderID: nil, targetBoardID: boardID)
             guard !created.isEmpty else {
                 coordinator.showToast(library.lastError ?? "导入失败或素材已存在", icon: "exclamationmark.triangle", tone: .warning)
                 return
@@ -4606,7 +4620,7 @@ public struct MainWindowView: View {
                 coordinator.showToast("正在解析网页缩略图…", icon: "safari")
             }
             let created = await library.ingestAndDetectStackPrompt(
-                regularInputs,
+                plan.inputs,
                 targetFolderID: targetFolderID,
                 targetBoardID: nil,
                 source: .mainWorkspace,
@@ -4736,7 +4750,7 @@ public struct MainWindowView: View {
                 inputs, surface: .mainWindow, override: override, coordinator: coordinator, library: library
             ) else { return }
             let created = await library.ingest(
-                inputs,
+                plan.inputs,
                 targetFolderID: destFolderID,
                 targetBoardID: nil
             )
