@@ -1512,7 +1512,7 @@ fn local_import_transfer_filters_verifies_whole_partial_and_trash_failure() {
         (ro, lf)
     };
 
-    let mut candidates = vec![
+    let candidates = vec![
         plain.clone(),
         sibling_folder.clone(),
         plain.clone(),            // duplicate
@@ -1523,9 +1523,9 @@ fn local_import_transfer_filters_verifies_whole_partial_and_trash_failure() {
         scene,
         protected_file,
         dir.path().join("missing.txt"),
+        #[cfg(unix)]
+        locked_file,
     ];
-    #[cfg(unix)]
-    candidates.push(locked_file);
 
     let movable = LocalImportTransfer::movable_sources(&candidates, &[temp, library, sync]);
     #[cfg(unix)]

@@ -190,16 +190,15 @@ async fn deduplicates_primaries_in_selection_order_without_cap() {
         .unwrap();
 
     // Build a selection of 112 IDs including duplicates and both stack members in deliberate order.
-    let mut selection = Vec::new();
-    selection.push(standalone_ids[50]);
-    selection.push(s1_v1); // resolves to s1_v2
-    selection.push(s2_v2); // resolves to pinned primary s2_v1
-    selection.push(standalone_ids[50]); // duplicate
-    selection.push(s1_v2); // duplicate primary of stack 1
-    selection.push(s2_v1); // duplicate primary of stack 2
-    for &id in &standalone_ids {
-        selection.push(id);
-    }
+    let mut selection = vec![
+        standalone_ids[50],
+        s1_v1,              // resolves to s1_v2
+        s2_v2,              // resolves to pinned primary s2_v1
+        standalone_ids[50], // duplicate
+        s1_v2,              // duplicate primary of stack 1
+        s2_v1,              // duplicate primary of stack 2
+    ];
+    selection.extend_from_slice(&standalone_ids);
 
     let primary_dedup = engine
         .deduplicated_export_asset_ids(&selection, false)

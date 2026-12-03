@@ -201,9 +201,11 @@ async fn concurrent_resolution_keeps_order_bounds_parallelism_and_cancels() {
         actual_order, expected_order,
         "resolved items must preserve selection order"
     );
-    let prog = progress_events.lock().unwrap();
-    assert_eq!(prog.first().copied(), Some((0, 15)));
-    assert_eq!(prog.last().copied(), Some((15, 15)));
+    {
+        let prog = progress_events.lock().unwrap();
+        assert_eq!(prog.first().copied(), Some((0, 15)));
+        assert_eq!(prog.last().copied(), Some((15, 15)));
+    }
 
     // Cancellation stops scheduling remaining items and returns None
     let cancel = OriginalExportCancelToken::new();
@@ -518,14 +520,16 @@ async fn multiplexed_original_transfer_shares_progress_and_isolates_consumer_can
         1,
         "only 1 underlying transfer allowed"
     );
-    let samples_b = prog_b.lock().unwrap();
-    for pair in samples_b.windows(2) {
-        assert!(
-            pair[1].0 > pair[0].0,
-            "byte samples must stay strictly monotonic"
-        );
+    {
+        let samples_b = prog_b.lock().unwrap();
+        for pair in samples_b.windows(2) {
+            assert!(
+                pair[1].0 > pair[0].0,
+                "byte samples must stay strictly monotonic"
+            );
+        }
+        assert_eq!(samples_b.last().copied(), Some((16384, Some(16384))));
     }
-    assert_eq!(samples_b.last().copied(), Some((16384, Some(16384))));
 
     // Asset 2: Cancelling the SOLE consumer aborts the underlying download; a subsequent consumer
     // starts a fresh transfer cleanly without inheriting stale cancellation!
