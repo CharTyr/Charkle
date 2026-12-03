@@ -3388,16 +3388,23 @@ mod tests {
             matches!(recorded.first(), Some(ShelfDropEvent::Enter { count: 2 })),
             "Expected Enter(2), got: {recorded:?}"
         );
-        assert!(
-            matches!(
-                recorded.last(),
-                Some(ShelfDropEvent::Drop {
-                    payload: ShelfDropPayload::Files(paths),
-                    modifier_override: None,
-                })
-                    if paths.len() == 2 && paths[0] == file_path && paths[1] == dir_path
-            ),
-            "Expected Drop(Files([file, folder])), got: {recorded:?}"
+        let Some(ShelfDropEvent::Drop {
+            payload: ShelfDropPayload::Files(paths),
+            modifier_override: None,
+        }) = recorded.last()
+        else {
+            panic!("Expected Drop(Files([file, folder])), got: {recorded:?}");
+        };
+        let actual_paths: Vec<_> = paths
+            .iter()
+            .map(|path| std::fs::canonicalize(path).unwrap())
+            .collect();
+        assert_eq!(
+            actual_paths,
+            [
+                std::fs::canonicalize(file_path).unwrap(),
+                std::fs::canonicalize(dir_path).unwrap(),
+            ]
         );
 
         let _ = DROPEFFECT(0);
