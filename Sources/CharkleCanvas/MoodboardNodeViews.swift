@@ -683,6 +683,9 @@ struct BoardNoteNodeView: View {
         .onDisappear {
             flushDraftIfDirty()
         }
+        .onReceive(NotificationCenter.default.publisher(for: MoodboardCanvasNotifications.willCheckUnsavedChanges)) { _ in
+            flushDraftIfDirty()
+        }
         .onChange(of: focusedField) { _, nextFocus in
             if nextFocus == nil {
                 flushDraftIfDirty()
@@ -907,6 +910,9 @@ struct BoardGroupFrameView: View {
             lastCommittedTitle = title
         }
         .onDisappear { flushTitleIfDirty() }
+        .onReceive(NotificationCenter.default.publisher(for: MoodboardCanvasNotifications.willCheckUnsavedChanges)) { _ in
+            flushTitleIfDirty()
+        }
         .onChange(of: isEditingTitle) { _, editing in
             if !editing { flushTitleIfDirty() }
         }

@@ -64,6 +64,16 @@ See the [shared specification](../../../docs/ORIGINALS_AND_IMPORT_SYNC_SPEC.md) 
 
 ---
 
+## Data Safety, Recovery & Unsaved Moodboard Guards (R1 / R2 / R4)
+
+See [State Management](./state-management.md#runtime-startup-state-machine--blocking-recovery-r2) for full state-machine and AppKit delegate contracts:
+
+- **R4 Permanent Delete Feedback (C5)**: [`LibraryStore.permanentlyDeleteAssets(_:)`](../../../Sources/CharkleApp/Stores/LibraryStore.swift#L2835) calls `permanentlyDeleteTrashedAssets(ids:)`, evicts only `result.deletedIDs`, and formats toasts via [`LibraryStore.permanentDeleteToast(for:fallbackError:)`](../../../Sources/CharkleApp/Stores/LibraryStore+PermanentDeleteToast.swift#L20) (counting both `skippedNonTrashedIDs` and `missingIDs` into skipped count `M`). Quick Look must dismiss/advance only when `result.deletedIDs.contains(id)`.
+- **R2 Blocking Recovery Page (C6 / D1 / D5)**: [`LibraryRecoveryView`](../../../Sources/CharkleApp/Views/LibraryRecoveryView.swift#L8) renders full-bleed with `.ignoresSafeArea(.all)`, `CharkleWindowDragArea()` (`88pt` leading traffic-light clearance), `CharkleDisclosureGroup` for expandable technical details, `CharkleTheme.text(.title)` (`20pt`) / `CharkleTheme.text(.caption, design: .monospaced)` (`12pt`) adhering to the 4-step typography audit, and the 3 desktop actions (`重试` / `打开所在位置` / `退出`).
+- **R1 Moodboard Unsaved Surfaces & Leave Paths**: [`MoodboardUnsavedGuardViews.swift`](../../../Sources/CharkleApp/Views/MoodboardUnsavedGuardViews.swift) renders the persistent top-right unsaved glass pill (`未保存 | 重试`), the Inspector hairline failure row, and the D2 blocking modal (`zIndex(400)` + `Escape` = `留在此处`), with `showsSaveStatusBanner` passed to `MoodboardCanvasView` for narrow-width palette-strip clearance. All 5 leave paths (switch/create board, leave moodboard destination, enter minimal Notch mode, close main window via `MainWindowCloseGuardBridge`, quit / update relaunch) MUST route through `MoodboardLeaveGuard`.
+
+---
+
 ## Quality Check (Run Before Finish)
 
 ```bash

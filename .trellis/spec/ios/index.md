@@ -224,7 +224,7 @@ xcodebuild -project ios/CharkleMobile.xcodeproj -scheme CharkleMobile -configura
   CODE_SIGNING_ALLOWED=NO build
 ```
 
-iOS 源码契约测试：`MobileVideoPlaybackReliabilityTests`、`VideoSpecInspectorTests`、`SidebarAndInspectorCustomizationTests`、`VisualCompareAndCustomReorderTests`、`VideoStudioClipsAuthCacheTests`、`MobileLibraryOutcomesFilterSortTests`、`MobileJevClosedSetTaggingSourceTests`、`MobileVersionConsistencyTests`、`MobileUIParityRegressionTests`。
+iOS 源码契约测试：`MobileVideoPlaybackReliabilityTests`、`VideoSpecInspectorTests`、`SidebarAndInspectorCustomizationTests`、`VisualCompareAndCustomReorderTests`、`VideoStudioClipsAuthCacheTests`、`MobileLibraryOutcomesFilterSortTests`、`MobileJevClosedSetTaggingSourceTests`、`MobileVersionConsistencyTests`、`MobileUIParityRegressionTests`、`QuickstartHintLedgerTests`。
 
 ---
 
@@ -234,3 +234,11 @@ iOS 源码契约测试：`MobileVideoPlaybackReliabilityTests`、`VideoSpecInspe
 - [`moveImportedFiles`](../../../ios/CharkleMobile/Stores/MobileAppStore.swift#L2868) 以实际创建记录核验来源，再通过 Core 送入「最近删除」。提供方拒绝回收、撤销权限，或拖放只交付受保护的临时副本时，保留来源并计入 `无法移到「最近删除」`；与入库内容不一致单独计数。详见 [本地导入规范](../../../docs/ORIGINALS_AND_IMPORT_SYNC_SPEC.md#52-可移动来源与完成条件)。
 - [`AssetDetailView.openOriginalInOtherApp`](../../../ios/CharkleMobile/Views/AssetDetailView.swift#L1712) 解析当前详情版本的可读原文件 URL，必要时按需下载。解析返回时确认详情仍显示同一项，再通过 `OriginalOpenInMenu` 持有 `UIDocumentInteractionController`，调用 `presentOpenInMenu` 并在菜单结束时清理。
 - 新增 Swift 文件遵循 [§1.1 的工程登记约定](#11-新源文件必须显式登记到-projectpbxproj)。
+
+---
+
+## 10. 首次使用轻量引导与零示例种子
+
+- **零预置示例内容**：iOS 与 `CharkleCore` 已彻底移除 `seedSampleLibrary` / `SampleLibrarySeeder`，严禁在产品代码中重新引入示例素材或示例情绪板种子；存储迁移等集成测试统一使用 `Tests/CharkleTests/Support/SampleLibraryFixture.swift`。
+- **空库上手卡片（`MobileQuickstartEmptyView`）**：仅在 `scope == .allItems && !hasActiveFilters && libraryAssetCount == 0`（含回收站在内的整库计数为 0）时替代默认空状态；「从相册添加」与「粘贴链接」通过 `MobileCaptureInitialFocus`（`.photos` / `.link`）直达对应采集动作。
+- **一次性长按轻提示（`MobileQuickstartHintStore` + `MobileQuickstartHintCapsule`）**：复用 `CharkleCore` 的 `QuickstartHintLedger`，首次加载完成时按 `isFreshUser = (libraryAssetCount == 0)` 锁定一次资格（老用户永久不弹）；整库素材数首次 `0 -> >= 1` 时提示 `QuickstartHintID.longPressActions`，并由 `QuickstartLongPressObserverBridge` 在画廊 `UIScrollView` 上非阻塞监听一次卡片长按后自动解绑。

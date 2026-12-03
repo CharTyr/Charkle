@@ -137,6 +137,7 @@ struct MultiBackendAndICloudTests {
         let wrong = try #require(try await transport.listFiles(inFolderID: remoteFolder.id).first { $0.name == "note.txt" })
         let key = "backend.remoteAssets." + mirror.id.uuidString
         try await engine.database.setState(key, [asset.id.uuidString: wrong.id])
+        _ = try await engine.updateAssets(AssetBatchPatch(assetIDs: [asset.id], isTrashed: true))
         try await engine.permanentlyDeleteAssets(ids: [asset.id])
         _ = try await engine.syncNow()
         #expect(try Data(contentsOf: preserved) == unrelated)
@@ -207,6 +208,7 @@ struct MultiBackendAndICloudTests {
         #expect(reloaded?.driveFileID?.hasPrefix(ICloudDriveTransport.pathIDPrefix) == false)
 
         // Permanently delete asset & folder and sync again: verify BOTH primary AND secondary iCloud Drive remove them cleanly!
+        _ = try await engine.updateAssets(AssetBatchPatch(assetIDs: [imported[0].id], isTrashed: true))
         try await engine.permanentlyDeleteAssets(ids: [imported[0].id])
         try await engine.deleteFolder(id: folder.id)
         _ = try await engine.syncNow()

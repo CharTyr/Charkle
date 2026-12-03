@@ -9,20 +9,20 @@
 
 ### 阶段 1：R4 Swift 核心彻底删除守卫 & 素材库路径真源（`CharkleCore` + `LibraryStore`）
 
-- [ ] **1.1 新增结果模型与统一路径方法**
+- [x] **1.1 新增结果模型与统一路径方法**
   - `Sources/CharkleCore/Contracts/CoreModels.swift`：新增 `PermanentDeleteResult`（`deletedIDs`、`skippedNonTrashedIDs`、`missingIDs` 及计数便捷属性）。
   - `Sources/CharkleCore/Contracts/CoreServiceProtocols.swift`：
     - 在 `CharkleEngineProtocol` 新增 `permanentlyDeleteTrashedAssets(ids: [UUID]) async throws -> PermanentDeleteResult`；
     - 在 `CharkleEngineProtocol` 扩展中提供 `permanentlyDeleteAssets(ids:)` 默认委托实现；
     - 在 `CharkleEngineFactory` 新增 `defaultLibraryDirectory()` 与 `databaseFileURL(in:)`。
-- [ ] **1.2 落地引擎事务守卫与去重内部豁免**
+- [x] **1.2 落地引擎事务守卫与去重内部豁免**
   - `Sources/CharkleCore/LiveCharkleEngine.swift`：
     - 抽离私有 `performPermanentDelete(ids: [UUID], requireTrashed: Bool) async throws -> PermanentDeleteResult`，在 `database.transaction` 内逐条校验 `asset.isTrashed`；
     - `permanentlyDeleteTrashedAssets(ids:)` 与 `permanentlyDeleteAssets(ids:)` 走 `requireTrashed: true`；
     - `resolveDuplicateGroups(_:disposal:mergeMetadata:)`（`:3318`）在 `.permanentlyDelete` 分支改为调用 `performPermanentDelete(ids: txOutcome.removedIDs, requireTrashed: false)`；
     - `LiveCharkleEngine.make(appSupportDirectory:startAutoSync:)`（`:6599`）复用 `CharkleEngineFactory.defaultLibraryDirectory()` 与 `databaseFileURL(in:)`。
   - `Sources/CharkleCore/Stubs/PlaceholderEngine.swift`：同步实现 `permanentlyDeleteTrashedAssets(ids:)` 与委托版 `permanentlyDeleteAssets(ids:)`。
-- [ ] **1.3 macOS Store 与全部 5 处彻底删除 Toast 接入（C4 / C5）**
+- [x] **1.3 macOS Store 与全部 5 处彻底删除 Toast 接入（C4 / C5）**
   - `Sources/CharkleApp/Stores/LibraryStore.swift`（`:2834-2852`）：`permanentlyDeleteAssets(_:)` 改调 `engine.permanentlyDeleteTrashedAssets(ids:)`，返回 `PermanentDeleteResult?`，仅驱逐 `result.deletedIDs`，新增统一 `permanentDeleteToast(for:fallbackError:)` 构造器，严格输出 C5 文案（「已彻底删除 N 项素材」/「已彻底删除 N 项素材，M 项已不在回收站，未删除」/ warning「所选素材已不在回收站，未删除」，其中 `M = result.skippedCount` 将 `missingIDs` 计入 M）。
   - 更新全部 5 处 UI 调用点按真实结果展示 Toast（并在 Quick Look / Inspector 仅确认删除目标后关闭预览）：
     - `Sources/CharkleApp/Views/MainWindowView.swift:608-609`
@@ -32,7 +32,7 @@
 
 ### 阶段 2：R2 素材库打不开 → 阻断式恢复页（`CharkleApp`）
 
-- [ ] **2.1 重构 `CharkleRuntime` 为互斥状态机**
+- [x] **2.1 重构 `CharkleRuntime` 为互斥状态机**
   - `Sources/CharkleApp/CharkleAppEntry.swift`：
     - 抽出 `CharkleLiveSession`、`LibraryStartupFailure`、`CharkleRuntimeState`（`.ready` / `.recovery`）；
     - 移除 `PlaceholderCharkleEngine()` 生产回退（`:71`）；支持可注入 `libraryDirectory` 与 `engineFactory`；
@@ -43,12 +43,12 @@
     - `CharkleMenuBarContentView` 与 `.commands` 在恢复态禁用/隐藏全部写入与工作区命令。
   - `Sources/CharkleApp/Views/Settings/ExtensionsSettingsPane.swift:22`、`ExternalAgentsSettingsPane.swift:28`：适配 `activeSession?.extensionBridge` 或显式传参。
   - `Sources/CharkleApp/Stores/AppCoordinatorStore.swift:141` 与 `Sources/CharkleApp/Views/MainWindowView.swift:615-632`：移除旧 `engineStartupError` 与可关闭初始化失败 alert。
-- [ ] **2.2 新增 `LibraryRecoveryView.swift`（C6 / D5）**
+- [x] **2.2 新增 `LibraryRecoveryView.swift`（C6 / D5）**
   - 新建 `Sources/CharkleApp/Views/LibraryRecoveryView.swift`：全出血中性画布 + 顶部 `CharkleWindowDragArea()`（避让交通灯）+ `CharkleWindowChromeBridge()` + 单层居中恢复卡片（标题「无法打开素材库」+ 平实中文原因归因 + 默认折叠的可展开「技术详情」区［使用 `CharkleDisclosureGroup` / 全行可点击，展示原始错误］+ 等宽字体只读素材库路径 + 桌面端三按钮「重试 / 打开所在位置 / 退出」）；支持 Light/Dark、Reduce Transparency、Reduce Motion。
 
 ### 阶段 3：R1 情绪板保存保稿、自动重试与全路径离开拦截（`CharkleApp` + `CharkleCanvas`）
 
-- [ ] **3.1 `MoodboardStore` 修订号保稿与退避自动重试（C1 / C2 / C3）**
+- [x] **3.1 `MoodboardStore` 修订号保稿与退避自动重试（C1 / C2 / C3）**
   - `Sources/CharkleApp/Stores/MoodboardStore.swift`：
     - 引入 `MoodboardSaveState`、`documentEditRevision` / `lastPersistedRevision`、串行 `inFlightSaveTask`、`3s → 6s → 12s → 30s`（30s 封顶持续重试，支持构造注入测试退避）`autoRetryTask`，以及 `NSApplication.didResignActiveNotification` / `didHideNotification` 暂停重试与 `didBecomeActiveNotification` 回到前台立即重试一次；自动重试失败不重弹 Toast，仅刷新常驻「未保存」标记；
     - 改造 `commitMutation` / `undo` / `redo` / `scheduleSave` / `flushPendingSave() -> Bool` / `retrySaveNow() -> Bool`（立即执行）/ `discardUnsavedChanges()`；
@@ -56,11 +56,11 @@
     - 加固 `reloadActiveBoardIfNeeded(id:)` 在 `hasUnsavedChanges` 时绝不覆盖内存 `activeBoard`；
     - 加固 `openBoard(id:)` / `createBlankBoard` / `createBoardFromSelection` / `confirmProposal` 在保存失败时拒绝切板；`deleteBoard(id:)` 清理目标板脏状态；
     - 保留 `triggerImmediateSaveFlush(waitForCompletion:)` 供终止兜底并维持 `AuditFixShellTests:90`。
-- [ ] **3.2 草稿同步提交与画布常驻「未保存」指示**
+- [x] **3.2 草稿同步提交与画布常驻「未保存」指示**
   - `Sources/CharkleCanvas/MoodboardNodeViews.swift`（`:683`、`:909`）与 `Sources/CharkleApp/Views/InspectorView.swift`（`:3103`）：监听 `willCheckMoodboardUnsavedChangesNotification` 在离开检查前同步提交便签/分组框/标题备注草稿。
   - `Sources/CharkleCanvas/MoodboardCanvasView.swift`（`:257-270`）：支持额外右侧顶栏避让，防止常驻「未保存」胶囊与 `BoardPaletteHeaderStrip` 重叠。
   - `Sources/CharkleApp/Views/MainWindowView.swift`（`:3728-3756`）与 `InspectorView.swift`（`:2715`）：接入常驻「未保存 + 重试」玻璃胶囊（自动重试失败不重弹 Toast 仅原地刷新胶囊、悬停显示错误详情、点「重试」立即执行、重试中显示紧凑进度、成功后消失）及检查器轻量 Hairline 失败提示。
-- [ ] **3.3 全路径离开阻断拦截与 D2 三按钮确认弹窗**
+- [x] **3.3 全路径离开阻断拦截与 D2 三按钮确认弹窗**
   - `Sources/CharkleApp/Stores/AppCoordinatorStore.swift` & `CharkleAppEntry.swift`：实现 `PendingMoodboardLeavePrompt` 与 `guardLeavingActiveMoodboardIfNeeded(onProceed:onStay:)`。
   - 接线全部 5 类离开路径：
     1. 切板 / 建新板（`MainWindowView`、`MoodboardGeneratorSheet`、`CharkleAppEntry` `⇧⌘N` 与 PureRef Toast）；
@@ -72,7 +72,7 @@
 
 ### 阶段 4：测试补充与既有测试适配（`Tests/CharkleTests/`）
 
-- [ ] **4.1 适配既有 9 处直接调用 `permanentlyDeleteAssets` 的核心测试（补前置 `isTrashed = true`）**
+- [x] **4.1 适配既有 9 处直接调用 `permanentlyDeleteAssets` 的核心测试（补前置 `isTrashed = true`）**
   - `Tests/CharkleTests/AuditSyncAndImportRegressionTests.swift:233`
   - `Tests/CharkleTests/DriveSyncTests.swift:314`、`:398`
   - `Tests/CharkleTests/LinkedOriginalImportAndSyncTests.swift:106`
@@ -80,7 +80,7 @@
   - `Tests/CharkleTests/MultiBackendAndICloudTests.swift:140`、`:210`
   - `Tests/CharkleTests/PerformanceAndNotchTests.swift:543`
   - `Tests/CharkleTests/SwarmCoreAuditTests.swift:461`
-- [ ] **4.2 新增 `Tests/CharkleTests/MacOSDataSafetyTests.swift`**
+- [x] **4.2 新增 `Tests/CharkleTests/MacOSDataSafetyTests.swift`**
   - 覆盖 R4 核心守卫（单活跃、混合批次、遗留签名、去重 `.permanentlyDelete` 回归、`PlaceholderCharkleEngine`、`LibraryStore` 真实计数与 C5 Toast 文案含 `missingIDs` 计入 M）；
   - 覆盖 R1 `MoodboardStore`（可控失败 Fake Engine：失败保稿、`reloadActiveBoardIfNeeded` 防覆盖、并发编辑不丢、`3s → 6s → 12s → 30s` 30s 封顶持续自动重试、隐藏/失活暂停与回到前台立即重试一次、手动「重试」立即执行、C2 `persistViewportQuietly` 失败不置「未保存」不阻断离开、C3 离开前先试存再阻断切板、`discardUnsavedChanges` 后放行）；
   - 覆盖 R2 `CharkleRuntime`（失败进入 `.recovery` 零写入隔离、只读/损坏库文件报错归类、`retryOpenLibrary()` 重建引擎进入 `.ready`）。

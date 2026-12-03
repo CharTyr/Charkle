@@ -423,8 +423,10 @@ public struct AdvancedAboutSettingsPane: View {
                     .fixedSize()
 
                     Button("安装并重启") {
-                        updater.installAndRelaunch {
-                            CharkleRuntime.shared.markTerminating()
+                        CharkleRuntime.shared.guardLeavingActiveMoodboardIfNeeded {
+                            updater.installAndRelaunch {
+                                CharkleRuntime.shared.markTerminating()
+                            }
                         }
                     }
                     .buttonStyle(SettingsPrimaryButtonStyle())

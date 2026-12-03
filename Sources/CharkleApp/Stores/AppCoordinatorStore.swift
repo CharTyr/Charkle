@@ -54,6 +54,25 @@ public struct CharkleToast: Identifiable, Equatable, Sendable {
     }
 }
 
+public nonisolated struct PendingMoodboardLeavePrompt: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let boardTitle: String
+    public let errorMessage: String
+    public var isRetrying: Bool
+
+    public init(
+        id: UUID = UUID(),
+        boardTitle: String,
+        errorMessage: String,
+        isRetrying: Bool = false
+    ) {
+        self.id = id
+        self.boardTitle = boardTitle
+        self.errorMessage = errorMessage
+        self.isRetrying = isRetrying
+    }
+}
+
 public enum InspectorDetailTab: String, CaseIterable, Sendable {
     case info = "信息"
     case similar = "类似项目"
@@ -136,9 +155,15 @@ public final class AppCoordinatorStore {
     public var isSettingsPresented: Bool = false
     public var selectedSettingsTab: CharkleSettingsTab = .general
 
-    /// Non-nil when the persistent SQLite engine failed to initialize on launch and fell back
-    /// to an in-memory placeholder, so MainWindowView can warn the user immediately.
-    public var engineStartupError: String? = nil
+    /// Blocking D2 leave confirmation when leaving an active moodboard whose save failed.
+    public var pendingMoodboardLeavePrompt: PendingMoodboardLeavePrompt? = nil
+
+    /// Weak/unowned-free bridge to the active session's leave guard so views can gate leave paths
+    /// without widening every SwiftUI view initializer.
+    @ObservationIgnored public weak var moodboardLeaveGuard: MoodboardLeaveGuard? = nil
+
+    /// Broadcast synchronously before evaluating moodboard dirty state so inline editors flush drafts.
+    public static let willCheckMoodboardUnsavedChangesNotification = MoodboardCanvasNotifications.willCheckUnsavedChanges
 
     /// First-launch & re-runnable onboarding guide presentation state.
     public var isOnboardingPresented: Bool = false
@@ -876,6 +901,23 @@ public final class AppCoordinatorStore {
             || isMoodboardGeneratorPresented
             || isSmartFolderEditorPresented
             || isSmartDeduplicationPresented
+            || pendingMoodboardLeavePrompt != nil
+    }
+
+    public func guardLeavingActiveMoodboardIfNeeded(
+        onPromptWillShow: (@MainActor () -> Void)? = nil,
+        onProceed: @escaping @MainActor () -> Void,
+        onStay: (@MainActor () -> Void)? = nil
+    ) {
+        guard let guarder = moodboardLeaveGuard else {
+            onProceed()
+            return
+        }
+        guarder.guardLeavingIfNeeded(
+            onPromptWillShow: onPromptWillShow,
+            onProceed: onProceed,
+            onStay: onStay
+        )
     }
 
     public func presentSmartDeduplication(folderID: UUID? = nil) {

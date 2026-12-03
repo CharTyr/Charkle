@@ -783,10 +783,12 @@ public struct NotchShelfView: View {
                         }
                     },
                     onPermanentlyDeleteAssets: { ids in
-                        notchSelectedIDs.subtract(ids)
                         Task {
-                            await library.permanentlyDeleteAssets(ids)
-                            coordinator.showToast("已彻底删除 \(ids.count) 项素材", icon: "trash.slash")
+                            let result = await library.permanentlyDeleteAssets(ids)
+                            if let deletedIDs = result?.deletedIDs, !deletedIDs.isEmpty {
+                                notchSelectedIDs.subtract(deletedIDs)
+                            }
+                            coordinator.showPermanentDeleteToast(for: result, fallbackError: library.lastError)
                         }
                     },
                     onOpenSourceURL: { url in

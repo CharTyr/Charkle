@@ -6,10 +6,25 @@ import os
 
 private nonisolated let boardStoreLogger = Logger(subsystem: "com.charkle.app", category: "MoodboardStore")
 
+public nonisolated enum MoodboardSaveState: Equatable, Sendable {
+    case saved
+    case pendingDebounce
+    case saving
+    case failed(message: String, retryAttempt: Int, nextRetryAt: Date?)
+}
+
 /// Domain store for Moodboards: board list, active `MoodboardDocument`, full value-type Undo/Redo stack,
-/// debounced persistence, candidate swap pool, rapid 4-entry generator, and 2× Retina export.
+/// revision-tracked persistence with C1 backoff auto-retry, candidate swap pool, rapid 4-entry generator,
+/// and 2× Retina export.
 @Observable
 public final class MoodboardStore {
+    public static let defaultRetryBackoffSchedule: [Duration] = [
+        .seconds(3),
+        .seconds(6),
+        .seconds(12),
+        .seconds(30)
+    ]
+
     public let engine: any CharkleEngineProtocol
 
     public var boards: [MoodboardSummary] = []
@@ -28,10 +43,22 @@ public final class MoodboardStore {
     public var activeBoardLastSummary: String?
     public var isSaving: Bool = false
     public var lastError: String?
+    public private(set) var saveState: MoodboardSaveState = .saved
+    public private(set) var hasFailedSaveInCurrentSession: Bool = false
 
     @ObservationIgnored private var saveDebounceTask: Task<Void, Never>?
-    @ObservationIgnored private var pendingSaveDocument: MoodboardDocument?
     @ObservationIgnored private var viewportSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var inFlightSaveTask: Task<Bool, Never>?
+    @ObservationIgnored private var inFlightAttemptedRevision: UInt64 = 0
+    @ObservationIgnored private var autoRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var documentEditRevision: UInt64 = 0
+    @ObservationIgnored private var lastPersistedRevision: UInt64 = 0
+    @ObservationIgnored private var editSessionToken: UInt64 = 0
+    @ObservationIgnored private var retryAttemptCount: Int = 0
+    @ObservationIgnored private let saveDebounceDuration: Duration
+    @ObservationIgnored private let retryBackoffSchedule: [Duration]
+    @ObservationIgnored private let isAppActiveForAutoRetry: @MainActor () -> Bool
+    @ObservationIgnored private nonisolated(unsafe) var appLifecycleObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var latestViewportOverride: (boardID: UUID, center: BoardPoint, zoom: Double)?
     @ObservationIgnored private var openRequestGeneration: UInt64 = 0
     @ObservationIgnored private var curateRequestGeneration: UInt64 = 0
@@ -39,18 +66,115 @@ public final class MoodboardStore {
     @ObservationIgnored private var candidateRefreshTask: Task<Void, Never>?
     private let maxUndoDepth: Int = 45
 
-    public init(engine: any CharkleEngineProtocol) {
+    public init(
+        engine: any CharkleEngineProtocol,
+        saveDebounceDuration: Duration = .milliseconds(220),
+        retryBackoffSchedule: [Duration] = MoodboardStore.defaultRetryBackoffSchedule,
+        isAppActiveForAutoRetry: (@MainActor () -> Bool)? = nil,
+        observeAppLifecycle: Bool = true
+    ) {
         self.engine = engine
+        self.saveDebounceDuration = saveDebounceDuration
+        self.retryBackoffSchedule = retryBackoffSchedule.isEmpty ? Self.defaultRetryBackoffSchedule : retryBackoffSchedule
+        self.isAppActiveForAutoRetry = isAppActiveForAutoRetry ?? {
+            guard let app = NSApp else { return true }
+            return app.isActive && !app.isHidden
+        }
+        if observeAppLifecycle {
+            registerAppLifecycleObservers()
+        }
     }
 
     isolated deinit {
         saveDebounceTask?.cancel()
         viewportSaveTask?.cancel()
+        inFlightSaveTask?.cancel()
+        autoRetryTask?.cancel()
         candidateRefreshTask?.cancel()
+        for observer in appLifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     public var canUndo: Bool { !undoStack.isEmpty }
     public var canRedo: Bool { !redoStack.isEmpty }
+
+    public var hasUnsavedChanges: Bool {
+        _ = saveState
+        return activeBoard != nil && documentEditRevision > lastPersistedRevision
+    }
+
+    public var unsavedBoardID: UUID? {
+        hasUnsavedChanges ? activeBoard?.id : nil
+    }
+
+    public var saveFailureMessage: String? {
+        if case .failed(let message, _, _) = saveState {
+            return message
+        }
+        return nil
+    }
+
+    /// True once a save failure has occurred for the currently dirty edits, staying true through
+    /// automatic/manual retries until persistence succeeds so the canvas pill never flickers.
+    public var showsPersistentUnsavedIndicator: Bool {
+        guard hasUnsavedChanges else { return false }
+        if case .failed = saveState { return true }
+        return hasFailedSaveInCurrentSession
+    }
+
+    /// Returns the C1 backoff delay for 1-based retry attempt `attempt`, capped at the final schedule entry (30s).
+    public func retryDelay(forAttempt attempt: Int) -> Duration {
+        let index = max(0, min(attempt - 1, retryBackoffSchedule.count - 1))
+        return retryBackoffSchedule[index]
+    }
+
+    private func registerAppLifecycleObservers() {
+        let center = NotificationCenter.default
+        let pauseNames: [Notification.Name] = [
+            NSApplication.didResignActiveNotification,
+            NSApplication.didHideNotification
+        ]
+        for name in pauseNames {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleApplicationDidPauseAutoRetry()
+                }
+            }
+            appLifecycleObservers.append(token)
+        }
+        let resumeNames: [Notification.Name] = [
+            NSApplication.didBecomeActiveNotification,
+            NSApplication.didUnhideNotification
+        ]
+        for name in resumeNames {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleApplicationDidResumeAutoRetry()
+                }
+            }
+            appLifecycleObservers.append(token)
+        }
+    }
+
+    /// Pauses scheduled automatic retries while the application is inactive or hidden (C1).
+    public func handleApplicationDidPauseAutoRetry() {
+        autoRetryTask?.cancel()
+        autoRetryTask = nil
+        if case .failed(let message, let attempt, _) = saveState {
+            saveState = .failed(message: message, retryAttempt: attempt, nextRetryAt: nil)
+        }
+    }
+
+    /// Immediately attempts one save retry when returning to the foreground with unsaved failed edits (C1).
+    public func handleApplicationDidResumeAutoRetry() {
+        guard hasUnsavedChanges, isAppActiveForAutoRetry() else { return }
+        guard inFlightSaveTask == nil else { return }
+        guard case .failed = saveState else { return }
+        autoRetryTask?.cancel()
+        autoRetryTask = nil
+        _ = startSerializedSaveTask()
+    }
 
     public func refreshBoards() async {
         do {
@@ -63,46 +187,232 @@ public final class MoodboardStore {
         }
     }
 
-    /// Collects any unsaved document or dirty viewport override and clears pending debounce timers.
-    private func consumePendingDocumentForSave() -> MoodboardDocument? {
-        saveDebounceTask?.cancel()
-        saveDebounceTask = nil
-        viewportSaveTask?.cancel()
-        viewportSaveTask = nil
-
-        var docToSave = pendingSaveDocument
-        pendingSaveDocument = nil
-
-        if let override = latestViewportOverride {
-            if var pending = docToSave, pending.id == override.boardID {
-                pending.viewportCenter = override.center
-                pending.viewportZoom = override.zoom
-                docToSave = pending
-            } else if docToSave == nil,
-                      var current = activeBoard,
-                      current.id == override.boardID,
-                      (current.viewportCenter != override.center || abs(current.viewportZoom - override.zoom) > 0.0001) {
-                current.viewportCenter = override.center
-                current.viewportZoom = override.zoom
-                docToSave = current
-            }
+    private func viewportOnlySnapshotIfDirty() -> MoodboardDocument? {
+        guard let override = latestViewportOverride,
+              var current = activeBoard,
+              current.id == override.boardID,
+              (current.viewportCenter != override.center || abs(current.viewportZoom - override.zoom) > 0.0001) else {
+            return nil
         }
-        return docToSave
+        current.viewportCenter = override.center
+        current.viewportZoom = override.zoom
+        return current
     }
 
-    /// Awaits persistence of any debounced board edit or viewport change so rapid board switches
-    /// or reloads never drop the user's latest mutations.
-    @MainActor
-    public func flushPendingSave() async {
-        guard let doc = consumePendingDocumentForSave() else { return }
-        isSaving = true
-        defer { isSaving = false }
-        do {
-            _ = try await engine.saveBoard(doc)
-        } catch {
-            lastError = error.localizedDescription
-            boardStoreLogger.error("flushPendingSave failed: \(error.localizedDescription, privacy: .public)")
+    private func resetPersistenceStateForBoardTransition() {
+        editSessionToken &+= 1
+        saveDebounceTask?.cancel()
+        saveDebounceTask = nil
+        autoRetryTask?.cancel()
+        autoRetryTask = nil
+        viewportSaveTask?.cancel()
+        viewportSaveTask = nil
+        latestViewportOverride = nil
+        documentEditRevision = 0
+        lastPersistedRevision = 0
+        inFlightAttemptedRevision = 0
+        retryAttemptCount = 0
+        hasFailedSaveInCurrentSession = false
+        saveState = .saved
+        lastError = nil
+    }
+
+    private static func timeInterval(from duration: Duration) -> TimeInterval {
+        let components = duration.components
+        return TimeInterval(components.seconds) + TimeInterval(components.attoseconds) / 1e18
+    }
+
+    private func scheduleAutoRetryAfterFailure(message: String, sessionToken: UInt64) {
+        autoRetryTask?.cancel()
+        autoRetryTask = nil
+
+        guard isAppActiveForAutoRetry() else {
+            saveState = .failed(message: message, retryAttempt: retryAttemptCount, nextRetryAt: nil)
+            return
         }
+
+        let delay = retryDelay(forAttempt: retryAttemptCount)
+        let nextRetryAt = Date().addingTimeInterval(Self.timeInterval(from: delay))
+        saveState = .failed(message: message, retryAttempt: retryAttemptCount, nextRetryAt: nextRetryAt)
+
+        autoRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            guard self.editSessionToken == sessionToken, self.hasUnsavedChanges else { return }
+            guard self.isAppActiveForAutoRetry() else {
+                if case .failed(let msg, let attempt, _) = self.saveState {
+                    self.saveState = .failed(message: msg, retryAttempt: attempt, nextRetryAt: nil)
+                }
+                return
+            }
+            let task = self.startSerializedSaveTask()
+            _ = await task.value
+        }
+    }
+
+    private func startSerializedSaveTask() -> Task<Bool, Never> {
+        autoRetryTask?.cancel()
+        autoRetryTask = nil
+        if let existing = inFlightSaveTask {
+            return existing
+        }
+
+        let task = Task<Bool, Never> { @MainActor [weak self] in
+            guard let self else { return false }
+            defer {
+                self.inFlightSaveTask = nil
+                self.isSaving = false
+            }
+
+            while true {
+                let sessionToken = self.editSessionToken
+                guard let board = self.activeBoard,
+                      self.documentEditRevision > self.lastPersistedRevision else {
+                    if self.documentEditRevision <= self.lastPersistedRevision {
+                        self.saveState = .saved
+                        self.hasFailedSaveInCurrentSession = false
+                        self.retryAttemptCount = 0
+                        self.lastError = nil
+                    }
+                    return true
+                }
+
+                let targetBoardID = board.id
+                let snapshotRevision = self.documentEditRevision
+                var snapshot = board
+                if let override = self.latestViewportOverride, override.boardID == targetBoardID {
+                    snapshot.viewportCenter = override.center
+                    snapshot.viewportZoom = override.zoom
+                }
+
+                self.inFlightAttemptedRevision = snapshotRevision
+                self.isSaving = true
+                self.saveState = .saving
+
+                do {
+                    let saved = try await self.engine.saveBoard(snapshot)
+                    guard self.editSessionToken == sessionToken,
+                          self.activeBoard?.id == targetBoardID else {
+                        return true
+                    }
+                    self.lastPersistedRevision = max(self.lastPersistedRevision, snapshotRevision)
+                    await self.syncSavedBoardSummaryIfNeeded(for: saved)
+
+                    guard self.editSessionToken == sessionToken,
+                          self.activeBoard?.id == targetBoardID else {
+                        return true
+                    }
+
+                    if self.documentEditRevision > self.lastPersistedRevision {
+                        continue
+                    }
+
+                    self.saveState = .saved
+                    self.hasFailedSaveInCurrentSession = false
+                    self.retryAttemptCount = 0
+                    self.lastError = nil
+                    self.autoRetryTask?.cancel()
+                    self.autoRetryTask = nil
+                    return true
+                } catch {
+                    guard self.editSessionToken == sessionToken,
+                          self.activeBoard?.id == targetBoardID,
+                          self.documentEditRevision > self.lastPersistedRevision else {
+                        return false
+                    }
+                    let message = error.localizedDescription
+                    self.lastError = message
+                    self.hasFailedSaveInCurrentSession = true
+                    self.retryAttemptCount += 1
+                    boardStoreLogger.error("saveBoard failed (attempt \(self.retryAttemptCount)): \(message, privacy: .public)")
+                    self.scheduleAutoRetryAfterFailure(message: message, sessionToken: sessionToken)
+                    return false
+                }
+            }
+        }
+        inFlightSaveTask = task
+        return task
+    }
+
+    @MainActor
+    private func flushPendingSaveImpl(forceRetryIfInFlightFailed: Bool) async -> Bool {
+        saveDebounceTask?.cancel()
+        saveDebounceTask = nil
+        autoRetryTask?.cancel()
+        autoRetryTask = nil
+
+        if !hasUnsavedChanges {
+            // C2: Quietly flush viewport-only drift without ever marking the board unsaved or blocking leave.
+            viewportSaveTask?.cancel()
+            viewportSaveTask = nil
+            if let doc = viewportOnlySnapshotIfDirty() {
+                do {
+                    _ = try await engine.saveBoard(doc)
+                } catch {
+                    boardStoreLogger.error("flushPendingSave viewport-only write failed: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+            return true
+        }
+
+        if let existing = inFlightSaveTask {
+            let targetRevision = documentEditRevision
+            let succeeded = await existing.value
+            if !hasUnsavedChanges {
+                return true
+            }
+            if !succeeded && !forceRetryIfInFlightFailed
+                && inFlightAttemptedRevision >= targetRevision
+                && documentEditRevision == targetRevision {
+                return false
+            }
+        }
+
+        guard hasUnsavedChanges else { return true }
+        let task = startSerializedSaveTask()
+        return await task.value
+    }
+
+    /// Immediately attempts to persist the latest `activeBoard` in serialized order.
+    /// Returns `true` only when persistence succeeds through the latest `documentEditRevision`
+    /// (or when there are no unsaved content edits).
+    @discardableResult
+    @MainActor
+    public func flushPendingSave() async -> Bool {
+        await flushPendingSaveImpl(forceRetryIfInFlightFailed: false)
+    }
+
+    /// Invoked by the user clicking the persistent canvas "重试" control or the D2 "重试保存" button.
+    /// Resets backoff and executes an immediate save pass.
+    @discardableResult
+    @MainActor
+    public func retrySaveNow() async -> Bool {
+        saveDebounceTask?.cancel()
+        saveDebounceTask = nil
+        autoRetryTask?.cancel()
+        autoRetryTask = nil
+        retryAttemptCount = 0
+        return await flushPendingSaveImpl(forceRetryIfInFlightFailed: true)
+    }
+
+    /// Invoked when the user explicitly chooses "放弃修改" or deletes the active board.
+    /// Cancels debounce/retry tasks and clears dirty state without writing to disk.
+    @MainActor
+    public func discardUnsavedChanges() {
+        editSessionToken &+= 1
+        saveDebounceTask?.cancel()
+        saveDebounceTask = nil
+        autoRetryTask?.cancel()
+        autoRetryTask = nil
+        viewportSaveTask?.cancel()
+        viewportSaveTask = nil
+        latestViewportOverride = nil
+        documentEditRevision = lastPersistedRevision
+        inFlightAttemptedRevision = lastPersistedRevision
+        retryAttemptCount = 0
+        hasFailedSaveInCurrentSession = false
+        saveState = .saved
+        lastError = nil
     }
 
     /// Cancels pending debounce timers and dispatches an immediate save flush.
@@ -110,7 +420,24 @@ public final class MoodboardStore {
     /// 1.5s for SQLite persistence to finish before process teardown without re-entering MainActor.
     @MainActor
     public func triggerImmediateSaveFlush(waitForCompletion: Bool = true) {
-        guard let doc = consumePendingDocumentForSave() else { return }
+        saveDebounceTask?.cancel()
+        saveDebounceTask = nil
+        autoRetryTask?.cancel()
+        autoRetryTask = nil
+        viewportSaveTask?.cancel()
+        viewportSaveTask = nil
+
+        let docToSave: MoodboardDocument?
+        if hasUnsavedChanges, var current = activeBoard {
+            if let override = latestViewportOverride, override.boardID == current.id {
+                current.viewportCenter = override.center
+                current.viewportZoom = override.zoom
+            }
+            docToSave = current
+        } else {
+            docToSave = viewportOnlySnapshotIfDirty()
+        }
+        guard let doc = docToSave else { return }
         let targetEngine = engine
         if waitForCompletion {
             let semaphore = DispatchSemaphore(value: 0)
@@ -138,7 +465,7 @@ public final class MoodboardStore {
     /// board summaries so Notch Shelf "Active Moodboard" capture remains functional in Minimal Mode.
     public func enterMinimalCaptureMode() {
         triggerImmediateSaveFlush(waitForCompletion: false)
-        latestViewportOverride = nil
+        resetPersistenceStateForBoardTransition()
         openRequestGeneration &+= 1
         activeBoard = nil
         candidatePool = []
@@ -151,14 +478,19 @@ public final class MoodboardStore {
         activeBoardLastSummary = nil
     }
 
-    public func openBoard(id: UUID) async {
-        await flushPendingSave()
+    @discardableResult
+    public func openBoard(id: UUID) async -> Bool {
+        if hasUnsavedChanges {
+            guard await flushPendingSave() else { return false }
+        } else {
+            _ = await flushPendingSave()
+        }
         latestViewportOverride = nil
         openRequestGeneration &+= 1
         let requestGen = openRequestGeneration
         do {
             if var doc = try await engine.fetchBoard(id: id) {
-                guard openRequestGeneration == requestGen else { return }
+                guard openRequestGeneration == requestGen else { return false }
                 // Silently migrate legacy/MCP `.autoEditorial` boards into `.freeform` BEFORE
                 // publishing `activeBoard` so opening never pushes a bogus Undo entry.
                 if doc.mode.isAutoEditorial {
@@ -168,15 +500,16 @@ public final class MoodboardStore {
                             assetsByID[refID] = asset
                         }
                     }
-                    guard openRequestGeneration == requestGen else { return }
+                    guard openRequestGeneration == requestGen else { return false }
                     let frozen = EditorialLayoutSolver.freezeIntoFreeform(
                         document: doc,
                         containerWidth: 1080,
                         assetsByID: assetsByID
                     )
                     doc = (try? await engine.saveBoard(frozen)) ?? frozen
-                    guard openRequestGeneration == requestGen else { return }
+                    guard openRequestGeneration == requestGen else { return false }
                 }
+                resetPersistenceStateForBoardTransition()
                 activeBoard = doc
                 undoStack.removeAll()
                 redoStack.removeAll()
@@ -184,21 +517,20 @@ public final class MoodboardStore {
                 activeBoardAgentTrace = []
                 activeBoardLastSummary = nil
                 await refreshCandidates(for: nil)
+                return true
             }
+            return false
         } catch {
-            guard openRequestGeneration == requestGen else { return }
+            guard openRequestGeneration == requestGen else { return false }
             lastError = error.localizedDescription
+            return false
         }
     }
 
     public func reloadActiveBoardIfNeeded(id: UUID) async {
-        guard activeBoard?.id == id else { return }
-        if pendingSaveDocument?.id == id {
-            await flushPendingSave()
-        }
-        guard activeBoard?.id == id else { return }
+        guard activeBoard?.id == id, !hasUnsavedChanges else { return }
         if let fresh = try? await engine.fetchBoard(id: id) {
-            guard activeBoard?.id == id, pendingSaveDocument == nil else { return }
+            guard activeBoard?.id == id, !hasUnsavedChanges else { return }
             saveDebounceTask?.cancel()
             saveDebounceTask = nil
             viewportSaveTask?.cancel()
@@ -211,7 +543,11 @@ public final class MoodboardStore {
 
     @discardableResult
     public func createBlankBoard(title: String = "未命名情绪板") async -> MoodboardDocument? {
-        await flushPendingSave()
+        if hasUnsavedChanges {
+            guard await flushPendingSave() else { return nil }
+        } else {
+            _ = await flushPendingSave()
+        }
         let doc = MoodboardDocument(
             title: title,
             subtitle: "",
@@ -220,8 +556,8 @@ public final class MoodboardStore {
         do {
             let saved = try await engine.saveBoard(doc)
             openRequestGeneration &+= 1
+            resetPersistenceStateForBoardTransition()
             activeBoard = saved
-            latestViewportOverride = nil
             undoStack.removeAll()
             redoStack.removeAll()
             await refreshBoards()
@@ -236,7 +572,11 @@ public final class MoodboardStore {
     @discardableResult
     public func createBoardFromSelection(assetIDs: [UUID], title: String = "精选情绪板") async -> MoodboardDocument? {
         guard !assetIDs.isEmpty else { return await createBlankBoard(title: title) }
-        await flushPendingSave()
+        if hasUnsavedChanges {
+            guard await flushPendingSave() else { return nil }
+        } else {
+            _ = await flushPendingSave()
+        }
         do {
             let prop = try await engine.proposeMoodboard(
                 seed: .manualSelection(assetIDs),
@@ -255,8 +595,8 @@ public final class MoodboardStore {
             }
             let saved = try await engine.saveBoard(doc)
             openRequestGeneration &+= 1
+            resetPersistenceStateForBoardTransition()
             activeBoard = saved
-            latestViewportOverride = nil
             candidatePool = prop.candidatePool
             undoStack.removeAll()
             redoStack.removeAll()
@@ -269,21 +609,14 @@ public final class MoodboardStore {
     }
 
     public func deleteBoard(id: UUID) async {
-        // Cancel any pending debounced save/viewport write for this board before deletion so
-        // it never races with the tombstone and emits spurious fileNotFound errors.
-        if pendingSaveDocument?.id == id || activeBoard?.id == id {
-            saveDebounceTask?.cancel()
-            saveDebounceTask = nil
-            if pendingSaveDocument?.id == id {
-                pendingSaveDocument = nil
-            }
-        }
-        if latestViewportOverride?.boardID == id || activeBoard?.id == id {
+        // Explicit user deletion of the active board discards any unsaved edits first so pending
+        // saves never race with the deletion tombstone or trigger leave prompts.
+        if activeBoard?.id == id {
+            discardUnsavedChanges()
+        } else if latestViewportOverride?.boardID == id {
             viewportSaveTask?.cancel()
             viewportSaveTask = nil
-            if latestViewportOverride?.boardID == id {
-                latestViewportOverride = nil
-            }
+            latestViewportOverride = nil
         }
         do {
             try await engine.deleteBoard(id: id)
@@ -381,13 +714,11 @@ public final class MoodboardStore {
             latestViewportOverride = (nextDoc.id, safeCenter, safeZoom)
         }
         stamped.updatedAt = Date()
-        activeBoard = stamped
-        pendingSaveDocument = stamped
-        scheduleSave(stamped)
+        recordDocumentMutation(stamped)
     }
 
-    /// Persists freeform camera pan/zoom quietly to disk without pushing onto the Undo stack
-    /// or re-publishing `@Observable activeBoard` (keeps 120fps panning hitch-free).
+    /// Persists freeform camera pan/zoom quietly to disk without pushing onto the Undo stack,
+    /// bumping content edit revision, or triggering unsaved/leave-guard warnings (C2).
     public func persistViewportQuietly(center: BoardPoint, zoom: Double) {
         guard let currentID = activeBoard?.id else { return }
         guard center.x.isFinite, center.y.isFinite, zoom.isFinite, zoom > 0 else { return }
@@ -398,7 +729,7 @@ public final class MoodboardStore {
             try? await Task.sleep(for: .milliseconds(500))
             guard !Task.isCancelled, let self, var snapshot = self.activeBoard, snapshot.id == currentID else { return }
             // Avoid clobbering a pending document edit save; it already merges latestViewportOverride.
-            guard self.pendingSaveDocument == nil else { return }
+            guard !self.hasUnsavedChanges else { return }
             snapshot.viewportCenter = center
             snapshot.viewportZoom = safeZoom
             do {
@@ -419,9 +750,7 @@ public final class MoodboardStore {
             previous.viewportZoom = override.zoom
         }
         previous.updatedAt = Date()
-        activeBoard = previous
-        pendingSaveDocument = previous
-        scheduleSave(previous)
+        recordDocumentMutation(previous)
     }
 
     public func redo() {
@@ -434,31 +763,32 @@ public final class MoodboardStore {
             next.viewportZoom = override.zoom
         }
         next.updatedAt = Date()
-        activeBoard = next
-        pendingSaveDocument = next
-        scheduleSave(next)
+        recordDocumentMutation(next)
     }
 
-    private func scheduleSave(_ doc: MoodboardDocument) {
+    private func recordDocumentMutation(_ stamped: MoodboardDocument) {
+        activeBoard = stamped
+        documentEditRevision &+= 1
+        autoRetryTask?.cancel()
+        autoRetryTask = nil
+        retryAttemptCount = 0
+        if inFlightSaveTask == nil {
+            saveState = .pendingDebounce
+        }
+        scheduleDebouncedSave()
+    }
+
+    private func scheduleDebouncedSave() {
+        let sessionToken = editSessionToken
         saveDebounceTask?.cancel()
         saveDebounceTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(220))
-            guard !Task.isCancelled, let self else { return }
-            var toSave = self.pendingSaveDocument ?? doc
-            if let override = self.latestViewportOverride, override.boardID == toSave.id {
-                toSave.viewportCenter = override.center
-                toSave.viewportZoom = override.zoom
-            }
-            self.pendingSaveDocument = nil
-            self.isSaving = true
-            defer { self.isSaving = false }
-            do {
-                _ = try await self.engine.saveBoard(toSave)
-                await self.syncSavedBoardSummaryIfNeeded(for: toSave)
-            } catch {
-                self.lastError = error.localizedDescription
-                boardStoreLogger.error("saveBoard failed: \(error.localizedDescription, privacy: .public)")
-            }
+            guard let self else { return }
+            try? await Task.sleep(for: self.saveDebounceDuration)
+            guard !Task.isCancelled,
+                  self.editSessionToken == sessionToken,
+                  self.hasUnsavedChanges else { return }
+            let task = self.startSerializedSaveTask()
+            _ = await task.value
         }
     }
 
@@ -613,9 +943,7 @@ public final class MoodboardStore {
             return false
         }
         await appendAssets(assets, at: worldPoint)
-        lastError = nil
-        await flushPendingSave()
-        return lastError == nil
+        return await flushPendingSave()
     }
 
     public func appendAssets(_ assets: [AssetRecord], at worldPoint: BoardPoint? = nil) async {
@@ -855,7 +1183,11 @@ public final class MoodboardStore {
     @discardableResult
     public func confirmProposal(title: String, subtitle: String = "") async -> MoodboardDocument? {
         guard let prop = proposal else { return nil }
-        await flushPendingSave()
+        if hasUnsavedChanges {
+            guard await flushPendingSave() else { return nil }
+        } else {
+            _ = await flushPendingSave()
+        }
         var doc = prop.draftDocument
         let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleaned.isEmpty { doc.title = cleaned }
@@ -872,8 +1204,8 @@ public final class MoodboardStore {
         do {
             let saved = try await engine.saveBoard(doc)
             openRequestGeneration &+= 1
+            resetPersistenceStateForBoardTransition()
             activeBoard = saved
-            latestViewportOverride = nil
             candidatePool = prop.candidatePool
             activeBoardLastSummary = prop.curatedSummary
             proposal = nil

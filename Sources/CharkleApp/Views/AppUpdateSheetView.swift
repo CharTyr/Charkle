@@ -483,7 +483,14 @@ public struct AppUpdateSheetView: View {
             .keyboardShortcut(.cancelAction)
 
             Button {
-                appUpdater.installAndRelaunch(beforeTerminate: onPrepareQuitForUpdate)
+                CharkleRuntime.shared.guardLeavingActiveMoodboardIfNeeded(
+                    onPromptWillShow: {
+                        appUpdater.isUpdateSheetPresented = false
+                    },
+                    onProceed: {
+                        appUpdater.installAndRelaunch(beforeTerminate: onPrepareQuitForUpdate)
+                    }
+                )
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.clockwise")

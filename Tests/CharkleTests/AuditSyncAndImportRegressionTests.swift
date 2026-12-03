@@ -230,6 +230,7 @@ struct AuditSyncAndImportRegressionTests {
         #expect(FileManager.default.fileExists(atPath: fileInA.path))
 
         // 3. Permanently delete locally and sync -> SecondaryB removes it, SecondaryA MUST preserve its old copy!
+        _ = try await engine.updateAssets(AssetBatchPatch(assetIDs: [asset.id], isTrashed: true))
         try await engine.permanentlyDeleteAssets(ids: [asset.id])
         _ = try await engine.syncNow()
 

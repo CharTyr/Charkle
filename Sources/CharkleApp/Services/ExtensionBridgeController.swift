@@ -72,9 +72,11 @@ public final class ExtensionBridgeController {
 
     public init(
         engine: any CharkleEngineProtocol,
+        keychain: KeychainStore = KeychainStore(),
+        defaults: UserDefaults = .standard,
+        initialToken: String? = nil,
         onRefreshLibrary: @escaping @MainActor (_ createdCount: Int, _ targetBoardID: UUID?, _ isMCPMutation: Bool) async -> Void
     ) {
-        let defaults = UserDefaults.standard
         if defaults.object(forKey: Self.enabledKey) == nil {
             defaults.set(true, forKey: Self.enabledKey)
         }
@@ -90,9 +92,8 @@ public final class ExtensionBridgeController {
         self.httpMCPEnabled = agentCfg.httpMCPEnabled
         self.allowsRemoteMCP = agentCfg.allowRemoteHTTPMCP
 
-        let keychain = KeychainStore()
         self.keychain = keychain
-        let resolvedToken = Self.loadOrMigrateToken(keychain: keychain, defaults: defaults)
+        let resolvedToken = initialToken ?? Self.loadOrMigrateToken(keychain: keychain, defaults: defaults)
         self.accessToken = resolvedToken
         self.onRefreshLibrary = onRefreshLibrary
 

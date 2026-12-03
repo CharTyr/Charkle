@@ -7,6 +7,7 @@ import SwiftUI
 /// plus the bundled Figma / FigJam Bridge plugin.
 public struct ExtensionsSettingsPane: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.charkleExtensionBridge) private var environmentExtensionBridge
 
     public let coordinator: AppCoordinatorStore
     public let syncAndAI: SyncAndAIStore
@@ -18,12 +19,12 @@ public struct ExtensionsSettingsPane: View {
         self.syncAndAI = syncAndAI
     }
 
-    private var bridge: ExtensionBridgeController {
-        CharkleRuntime.shared.extensionBridge
+    private var bridge: ExtensionBridgeController? {
+        environmentExtensionBridge ?? CharkleRuntime.shared.activeSession?.extensionBridge
     }
 
     private var maskedToken: String {
-        let raw = bridge.accessToken
+        let raw = bridge?.accessToken ?? ""
         guard raw.count > 10 else { return String(repeating: "•", count: max(8, raw.count)) }
         return "\(raw.prefix(6))••••••••••••\(raw.suffix(4))"
     }
@@ -38,148 +39,150 @@ public struct ExtensionsSettingsPane: View {
         let safariEmbedded = ExtensionBridgeController.isSafariExtensionEmbedded()
 
         VStack(alignment: .leading, spacing: 18) {
-            SettingsSection("浏览器扩展") {
-                SettingsRow(
-                    title: "本地连接桥接",
-                    subtitle: bridge.isRunning ? bridge.baseURL : bridge.lastError,
-                    subtitleColor: bridge.isRunning
-                        ? SettingsPalette.positiveInk(for: colorScheme)
-                        : .secondary
-                ) {
-                    HStack(spacing: 10) {
-                        SettingsStatusBadge(
-                            bridge.isRunning ? "运行中" : "已暂停",
-                            tint: bridge.isRunning ? SettingsPalette.positiveInk(for: colorScheme) : .secondary
-                        )
+            if let bridge {
+                SettingsSection("浏览器扩展") {
+                    SettingsRow(
+                        title: "本地连接桥接",
+                        subtitle: bridge.isRunning ? bridge.baseURL : bridge.lastError,
+                        subtitleColor: bridge.isRunning
+                            ? SettingsPalette.positiveInk(for: colorScheme)
+                            : .secondary
+                    ) {
+                        HStack(spacing: 10) {
+                            SettingsStatusBadge(
+                                bridge.isRunning ? "运行中" : "已暂停",
+                                tint: bridge.isRunning ? SettingsPalette.positiveInk(for: colorScheme) : .secondary
+                            )
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { bridge.isEnabled },
+                                    set: { newVal in
+                                        guard bridge.isEnabled != newVal else { return }
+                                        bridge.isEnabled = newVal
+                                    }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    SettingsCardDivider()
+
+                    SettingsRow(
+                        title: "自动免密配对"
+                    ) {
                         Toggle(
                             "",
                             isOn: Binding(
-                                get: { bridge.isEnabled },
+                                get: { bridge.allowLocalAutoPair },
                                 set: { newVal in
-                                    guard bridge.isEnabled != newVal else { return }
-                                    bridge.isEnabled = newVal
+                                    guard bridge.allowLocalAutoPair != newVal else { return }
+                                    bridge.allowLocalAutoPair = newVal
                                 }
                             )
                         )
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
+                        .disabled(!bridge.isEnabled)
                     }
-                }
 
-                SettingsCardDivider()
+                    SettingsCardDivider()
 
-                SettingsRow(
-                    title: "自动免密配对"
-                ) {
-                    Toggle(
-                        "",
-                        isOn: Binding(
-                            get: { bridge.allowLocalAutoPair },
-                            set: { newVal in
-                                guard bridge.allowLocalAutoPair != newVal else { return }
-                                bridge.allowLocalAutoPair = newVal
-                            }
-                        )
-                    )
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .disabled(!bridge.isEnabled)
-                }
-
-                SettingsCardDivider()
-
-                SettingsRow(
-                    title: "Safari 扩展",
-                    subtitle: safariEmbedded ? "已内置" : "未找到内置扩展，请重新安装完整版应用"
-                ) {
-                    Button("扩展设置") {
-                        bridge.openSafariExtensionPreferences()
-                    }
-                    .buttonStyle(SettingsPrimaryButtonStyle())
-                    .fixedSize()
-                }
-
-                SettingsCardDivider()
-
-                SettingsRow(
-                    title: "Chrome / Arc / Edge / Brave",
-                    subtitle: extManifestURL != nil ? "已内置" : "未找到内置扩展，请重新安装完整版应用"
-                ) {
-                    if let extDir {
-                        Button("打开目录") {
-                            NSWorkspace.shared.activateFileViewerSelecting([extManifestURL ?? extDir])
+                    SettingsRow(
+                        title: "Safari 扩展",
+                        subtitle: safariEmbedded ? "已内置" : "未找到内置扩展，请重新安装完整版应用"
+                    ) {
+                        Button("扩展设置") {
+                            bridge.openSafariExtensionPreferences()
                         }
-                        .buttonStyle(SettingsSecondaryButtonStyle())
+                        .buttonStyle(SettingsPrimaryButtonStyle())
                         .fixedSize()
                     }
-                }
 
-                SettingsCardDivider()
+                    SettingsCardDivider()
 
-                InlineGuideDisclosure("地址与访问令牌") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .center, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("服务地址")
-                                    .font(CharkleTheme.text(.caption, weight: .semibold))
-                                Text(bridge.baseURL)
-                                    .font(CharkleTheme.text(.caption, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                            }
-                            Spacer()
-                            Button("复制") {
-                                SettingsHelpers.copyToClipboard(
-                                    bridge.baseURL,
-                                    toast: "已复制地址",
-                                    syncAndAI: syncAndAI
-                                )
+                    SettingsRow(
+                        title: "Chrome / Arc / Edge / Brave",
+                        subtitle: extManifestURL != nil ? "已内置" : "未找到内置扩展，请重新安装完整版应用"
+                    ) {
+                        if let extDir {
+                            Button("打开目录") {
+                                NSWorkspace.shared.activateFileViewerSelecting([extManifestURL ?? extDir])
                             }
                             .buttonStyle(SettingsSecondaryButtonStyle())
                             .fixedSize()
                         }
+                    }
 
-                        CharkleHairlineDivider()
+                    SettingsCardDivider()
 
-                        HStack(alignment: .center, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("访问令牌")
-                                    .font(CharkleTheme.text(.caption, weight: .semibold))
-                                Text(revealToken ? bridge.accessToken : maskedToken)
-                                    .font(CharkleTheme.text(.caption, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                            }
-                            Spacer()
-                            HStack(spacing: 6) {
-                                Button(revealToken ? "隐藏" : "显示") {
-                                    revealToken.toggle()
+                    InlineGuideDisclosure("地址与访问令牌") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(alignment: .center, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("服务地址")
+                                        .font(CharkleTheme.text(.caption, weight: .semibold))
+                                    Text(bridge.baseURL)
+                                        .font(CharkleTheme.text(.caption, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
                                 }
-                                .buttonStyle(SettingsSecondaryButtonStyle())
-                                .fixedSize()
-
+                                Spacer()
                                 Button("复制") {
                                     SettingsHelpers.copyToClipboard(
-                                        bridge.accessToken,
-                                        toast: "已复制令牌",
+                                        bridge.baseURL,
+                                        toast: "已复制地址",
                                         syncAndAI: syncAndAI
                                     )
                                 }
                                 .buttonStyle(SettingsSecondaryButtonStyle())
                                 .fixedSize()
+                            }
 
-                                Button("重置") {
-                                    _ = bridge.regenerateToken()
-                                    coordinator.showToast("已重置访问令牌", icon: "key.fill", tone: .success)
+                            CharkleHairlineDivider()
+
+                            HStack(alignment: .center, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("访问令牌")
+                                        .font(CharkleTheme.text(.caption, weight: .semibold))
+                                    Text(revealToken ? bridge.accessToken : maskedToken)
+                                        .font(CharkleTheme.text(.caption, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
                                 }
-                                .buttonStyle(SettingsSecondaryButtonStyle())
-                                .fixedSize()
+                                Spacer()
+                                HStack(spacing: 6) {
+                                    Button(revealToken ? "隐藏" : "显示") {
+                                        revealToken.toggle()
+                                    }
+                                    .buttonStyle(SettingsSecondaryButtonStyle())
+                                    .fixedSize()
+
+                                    Button("复制") {
+                                        SettingsHelpers.copyToClipboard(
+                                            bridge.accessToken,
+                                            toast: "已复制令牌",
+                                            syncAndAI: syncAndAI
+                                        )
+                                    }
+                                    .buttonStyle(SettingsSecondaryButtonStyle())
+                                    .fixedSize()
+
+                                    Button("重置") {
+                                        _ = bridge.regenerateToken()
+                                        coordinator.showToast("已重置访问令牌", icon: "key.fill", tone: .success)
+                                    }
+                                    .buttonStyle(SettingsSecondaryButtonStyle())
+                                    .fixedSize()
+                                }
                             }
                         }
+                        .padding(.vertical, 4)
                     }
-                    .padding(.vertical, 4)
                 }
             }
 

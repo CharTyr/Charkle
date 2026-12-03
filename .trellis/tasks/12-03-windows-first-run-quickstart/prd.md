@@ -1,6 +1,6 @@
 # Windows 首次启动轻量上手引导与移除示例内容
 
-> 派发任务：本任务只提出需求与验收标准，**具体实现方式由 Windows 开发者自行决定**。需求全集、统一文案与跨端验收见父任务 `12-03-first-run-quickstart-remove-sample-seed/prd.md`（下称"父 PRD"）。macOS 子任务 `12-03-macos-first-run-quickstart` 完成后可作为行为与文案参照。
+> 派发任务：本任务只提出需求与验收标准，**具体实现方式由 Windows 开发者自行决定**。需求全集、统一文案与跨端验收见父任务 `12-03-first-run-quickstart-remove-sample-seed/prd.md`（下称"父 PRD"）。macOS 参考实现已完成并合入 `dev`（提交 `9abf9bd`，归档记录见 `.trellis/tasks/archive/2026-12/12-03-macos-first-run-quickstart/`；源码参照：`Sources/CharkleCore/Onboarding/QuickstartHints.swift`、`Sources/CharkleApp/Views/OnboardingView.swift`、`Sources/CharkleApp/Views/QuickstartEmptyLibraryView.swift`、`Sources/CharkleApp/Views/QuickstartHintCapsule.swift`）。
 
 ## Goal
 

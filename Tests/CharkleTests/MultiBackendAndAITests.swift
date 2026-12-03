@@ -235,6 +235,7 @@ struct MultiBackendAndAITests {
         // Simulate a legacy ephemeral `mounted-<inode>` record (as existed before the fix) to verify automatic migration on permanent delete!
         var legacyAsset = discovered
         legacyAsset.driveFileID = "mounted-99999999"
+        legacyAsset.isTrashed = true
         try await db.upsertAssets([legacyAsset])
 
         // Permanently delete the asset locally, then run TWO consecutive syncs
