@@ -2795,7 +2795,22 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         return result
     }
 
+    public func permanentlyDeleteTrashedAssets(ids: [UUID]) async throws -> PermanentDeleteResult {
+        try await performPermanentDelete(ids: ids, requireTrashed: true)
+    }
+
     public func permanentlyDeleteAssets(ids: [UUID]) async throws {
+        _ = try await permanentlyDeleteTrashedAssets(ids: ids)
+    }
+
+    private func performPermanentDelete(
+        ids: [UUID],
+        requireTrashed: Bool
+    ) async throws -> PermanentDeleteResult {
+        var seen = Set<UUID>()
+        let uniqueIDs = ids.filter { seen.insert($0).inserted }
+        guard !uniqueIDs.isEmpty else { return PermanentDeleteResult() }
+
         let config = await syncConfig()
         let rootSegments = config.rootFolderName
             .split(separator: "/")
@@ -2803,18 +2818,18 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             .filter { !$0.isEmpty && $0 != "." && $0 != ".." }
         let rootPrefix = (rootSegments.isEmpty ? ["Charkle"] : rootSegments).joined(separator: "/")
 
-        let uniqueIDs = Array(Set(ids))
         var cachedPairs: [(UUID, URL)] = []
         cachedPairs.reserveCapacity(uniqueIDs.count)
         let loadedAssets = (try? await database.assets(ids: uniqueIDs)) ?? []
         for asset in loadedAssets {
+            if requireTrashed && !asset.isTrashed { continue }
             if let cached = media.cachedOriginal(for: asset) {
                 cachedPairs.append((asset.id, cached))
             }
         }
-        let md5Lookup = await Self.computeMD5DigestsOffActor(cachedPairs)
+        let md5Lookup = cachedPairs.isEmpty ? [:] : await Self.computeMD5DigestsOffActor(cachedPairs)
 
-        try await database.transaction { store in
+        let result: PermanentDeleteResult = try await database.transaction { store in
             let folders = try store.fetchFolders()
             let folderByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
             func mountedRelativeFolderPath(_ folderID: UUID?) -> String {
@@ -2829,8 +2844,20 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 return parts.isEmpty ? "Inbox" : parts.reversed().joined(separator: "/")
             }
 
+            var deletedIDs: [UUID] = []
+            var skippedNonTrashedIDs: [UUID] = []
+            var missingIDs: [UUID] = []
+            deletedIDs.reserveCapacity(uniqueIDs.count)
+
             for id in uniqueIDs {
-                guard let asset = try store.asset(id: id) else { continue }
+                guard let asset = try store.asset(id: id) else {
+                    missingIDs.append(id)
+                    continue
+                }
+                if requireTrashed && !asset.isTrashed {
+                    skippedNonTrashedIDs.append(id)
+                    continue
+                }
                 let mounted = asset.driveFileID?.hasPrefix("mounted-") == true
                 if mounted, let remote = asset.driveFileID {
                     // Upgrade legacy inode-based `mounted-<ino>` IDs into stable mount-relative path IDs
@@ -2865,9 +2892,19 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                     }
                 }
                 try store.record(.deleteAsset(id, driveID: mounted ? nil : asset.driveFileID))
+                deletedIDs.append(id)
             }
+
+            return PermanentDeleteResult(
+                deletedIDs: deletedIDs,
+                skippedNonTrashedIDs: skippedNonTrashedIDs,
+                missingIDs: missingIDs
+            )
         }
-        try await database.removeDeletedMedia(using: media)
+        if !result.deletedIDs.isEmpty {
+            try await database.removeDeletedMedia(using: media)
+        }
+        return result
     }
 
     private struct CachedDedupFingerprintEntry: Codable, Sendable {
@@ -3315,7 +3352,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         }
 
         if disposal == .permanentlyDelete && !txOutcome.removedIDs.isEmpty {
-            try await permanentlyDeleteAssets(ids: txOutcome.removedIDs)
+            _ = try await performPermanentDelete(ids: txOutcome.removedIDs, requireTrashed: false)
             for rid in txOutcome.removedIDs {
                 invalidatedDedupAssetIDs.insert(rid)
                 dedupFingerprintCache.removeValue(forKey: rid)
@@ -6597,11 +6634,10 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
 
 public extension LiveCharkleEngine {
     static func make(appSupportDirectory: URL? = nil, startAutoSync: Bool = true) throws -> LiveCharkleEngine {
-        let directory = try appSupportDirectory ?? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                                                           appropriateFor: nil, create: true)
-            .appending(path: "Charkle", directoryHint: .isDirectory)
+        let directory = appSupportDirectory ?? CharkleEngineFactory.defaultLibraryDirectory()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let media = try MediaPipeline(directory: directory)
-        let database = try LibraryDatabase(url: directory.appending(path: "Library.sqlite3"))
+        let database = try LibraryDatabase(url: CharkleEngineFactory.databaseFileURL(in: directory))
         let engine = LiveCharkleEngine(database: database, media: media)
         Task { [weak engine] in
             guard let engine else { return }

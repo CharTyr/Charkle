@@ -50,6 +50,7 @@ public protocol CharkleEngineProtocol: Sendable {
         to destinationURL: URL
     ) async throws -> PureRefExportReport
     func updateAssets(_ patch: AssetBatchPatch) async throws -> [AssetRecord]
+    func permanentlyDeleteTrashedAssets(ids: [UUID]) async throws -> PermanentDeleteResult
     func permanentlyDeleteAssets(ids: [UUID]) async throws
     func scanDuplicateImages(
         scope: DeduplicationScanScope,
@@ -578,9 +579,26 @@ public extension CharkleEngineProtocol {
     ) async throws -> AssetRecord {
         throw LibraryDatabaseError("当前演示引擎不支持合成新文档版本。")
     }
+
+    func permanentlyDeleteAssets(ids: [UUID]) async throws {
+        _ = try await permanentlyDeleteTrashedAssets(ids: ids)
+    }
 }
 
 public enum CharkleEngineFactory {
+    /// Canonical default Charkle library directory (`~/Library/Application Support/Charkle`).
+    public static func defaultLibraryDirectory() -> URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory())
+                .appending(path: "Library/Application Support", directoryHint: .isDirectory)
+        return support.appending(path: "Charkle", directoryHint: .isDirectory)
+    }
+
+    /// Canonical SQLite database file path inside a Charkle library directory.
+    public static func databaseFileURL(in directory: URL = defaultLibraryDirectory()) -> URL {
+        directory.appending(path: "Library.sqlite3")
+    }
+
     /// Returns the live SQLite + MediaPipeline + DriveSync + Intelligence production engine.
     public static func makeDefault(appSupportDirectory: URL? = nil) throws -> any CharkleEngineProtocol {
         try LiveCharkleEngine.make(appSupportDirectory: appSupportDirectory)

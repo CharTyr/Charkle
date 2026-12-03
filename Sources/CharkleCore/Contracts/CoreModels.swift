@@ -2930,6 +2930,28 @@ public struct AssetBatchPatch: Codable, Hashable, Sendable {
     }
 }
 
+/// Structured outcome of a user-facing guarded permanent-delete operation.
+public struct PermanentDeleteResult: Equatable, Hashable, Codable, Sendable {
+    public let deletedIDs: [UUID]
+    public let skippedNonTrashedIDs: [UUID]
+    public let missingIDs: [UUID]
+
+    public init(
+        deletedIDs: [UUID] = [],
+        skippedNonTrashedIDs: [UUID] = [],
+        missingIDs: [UUID] = []
+    ) {
+        self.deletedIDs = deletedIDs
+        self.skippedNonTrashedIDs = skippedNonTrashedIDs
+        self.missingIDs = missingIDs
+    }
+
+    public var deletedCount: Int { deletedIDs.count }
+    public var skippedNonTrashedCount: Int { skippedNonTrashedIDs.count }
+    public var missingCount: Int { missingIDs.count }
+    public var skippedCount: Int { skippedNonTrashedIDs.count + missingIDs.count }
+}
+
 public enum QuickJumpKind: String, Codable, Hashable, Sendable {
     case folder
     case moodboard
