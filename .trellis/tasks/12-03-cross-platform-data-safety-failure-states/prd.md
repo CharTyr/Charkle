@@ -80,9 +80,9 @@ Android 的 `ShareReceiveActivity` 直接读 content URI，不做暂存，不存
 - [ ] AC1b（R1）：保存持续失败时切板、关闭工作室或退出应用，都会弹出「重试保存 / 放弃修改 / 留在此处」；选「留在此处」不丢任何编辑，选「放弃修改」才丢弃。
 - [ ] AC2（R1）：Android 保存失败时有可见提示（当前完全无提示）。
 - [ ] AC3（R2）：四端在素材库无法打开时（如数据库文件只读或损坏），显示阻断式恢复页，不出现主界面，也不会无声闪退；页面给出原因与素材库位置，「重试」在问题排除后能进入正常主界面。
-- [ ] AC4（R2）：iOS 回退路径不再包含 `try!`。
-- [ ] AC5（R3）：iOS 分享入库时模拟一项失败，该项暂存文件与队列记录保留，下次前台时重试；提示给出成功与失败数量。
-- [ ] AC6（R4）：Swift 与 Rust 核心各有测试：对未在回收站的素材调用面向用户的彻底删除，素材保留且结果报告被跳过数量；去重永久删除的既有测试保持通过。
+- [x] AC4（R2）：iOS 回退路径不再包含 `try!`。
+- [x] AC5（R3）：iOS 分享入库时模拟一项失败，该项暂存文件与队列记录保留，下次前台时重试；提示给出成功与失败数量。
+- [ ] AC6（R4）：Swift 与 Rust 核心各有测试：对未在回收站的素材调用面向用户的彻底删除，素材保留且结果报告被跳过数量；去重永久删除的既有测试保持通过。（Swift 核心已完成）
 - [ ] AC7（R4）：Windows 从普通文件夹切到回收站后立即点「清空回收站…」，不会把上一视图的素材列入名单。
 - [ ] AC8：各端既有测试套件通过（macOS `swift test`、Windows `cargo test` + UI 测试、Android 单测）。
 
@@ -90,8 +90,8 @@ Android 的 `ShareReceiveActivity` 直接读 content URI，不做暂存，不存
 
 | 子任务 | 负责需求 | 备注 |
 | :--- | :--- | :--- |
-| [`12-03-macos-data-safety`](../12-03-macos-data-safety/prd.md) | R1、R2、R4（Swift 核心守卫） | Swift 核心改动同时作用于 iOS |
-| [`12-03-ios-data-safety`](../12-03-ios-data-safety/prd.md) | R1（离开路径）、R2、R3，R4 接入 | 依赖 macOS 子任务的 Swift 核心守卫 |
+| [`12-03-macos-data-safety`](../archive/2026-12/12-03-macos-data-safety/prd.md) | R1、R2、R4（Swift 核心守卫） | **已完成合入 `dev`**（`b7759df`–`bda7f0c`，已归档）；Swift 核心改动同时作用于 iOS |
+| [`12-03-ios-data-safety`](../archive/2026-12/12-03-ios-data-safety/prd.md) | R1（离开路径）、R2、R3，R4 接入 | **已完成合入 `dev`**（`01c3a58`–`04bab60`，已归档） |
 | [`12-03-windows-data-safety`](../12-03-windows-data-safety/prd.md) | R1、R2、R4（Rust 核心守卫 + UI 竞态） | 交接任务（`open`，待 Windows 负责人认领）；Rust 核心改动同时作用于 Android |
 | [`12-03-android-data-safety`](../12-03-android-data-safety/prd.md) | R1、R2，R4 接入 | 交接任务（`open`，待 Android 负责人认领）；R4 接入须在 Windows 子任务的 Rust 核心守卫合入后进行 |
 

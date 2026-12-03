@@ -8,7 +8,7 @@
 
 ### 阶段 A：共享纯逻辑（`Sources/CharkleCore`，可在 macOS `swift test` 直接验证）
 
-- [ ] **Step 1 — R1/R2/R3 纯逻辑模块抽出**
+- [x] **Step 1 — R1/R2/R3 纯逻辑模块抽出**
   - 新建 `Sources/CharkleCore/Moodboard/MoodboardSaveGuard.swift`：`MoodboardSaveGuardState`（单调修订号、并发保存防覆盖、**C1** 退避序列 `3s → 6s → 12s → 30s` 封顶持续重试、**C2** 仅内容编辑推进修订号、离开拦截与放弃/重试转换）。
   - 新建 `Sources/CharkleCore/Contracts/LibraryOpenFailure.swift`：`LibraryOpenFailure` 与中文错误归类器（**C6** 标题固定「无法打开素材库」、平实中文原因、脱敏技术详情、**D5** `diagnosticCopyText()` 剪贴板格式化）。
   - 新建 `Sources/CharkleCore/Import/ShareCaptureRetryPolicy.swift`：`ShareIngestItemFailureKind`、`ShareRetryDisposition`（`.keepForAutoRetry` / `.stopAutoRetryKeepInPlace` / `.dropPermanent`）、精简版 `ShareCaptureRetryPolicy`（仅 `maxAutoAttempts = 5`，无 retention/quarantine 字段）、`ShareCaptureBatchReport`（**D6** 批次汇总提示）。
@@ -16,7 +16,7 @@
 
 ### 阶段 B：R2 阻断式恢复页（独立可验证、可独立回滚）
 
-- [ ] **Step 2 — 去除 `try!` 与 `:memory:` 回退，落地 D5 / C6 恢复页**
+- [x] **Step 2 — 去除 `try!` 与 `:memory:` 回退，落地 D5 / C6 恢复页**
   - 新建 `ios/CharkleMobile/Views/MobileLibraryRecoveryView.swift`：
     - 严格遵守 **C6**：标题「无法打开素材库」、平实中文原因、可展开的「技术详情」、等宽字体只读路径。
     - 严格遵守 **D5**：仅提供 **「重试」** 与 **「复制路径与错误信息」** 两个按钮，严禁添加「导出诊断备份」或任何「退出」按钮。
@@ -26,7 +26,7 @@
 
 ### 阶段 C：R3 分享队列按项原位保留重试与画廊顶部常驻条（独立可验证、可独立回滚）
 
-- [ ] **Step 3 — 队列向后兼容、按项重试与 D6 顶部常驻条**
+- [x] **Step 3 — 队列向后兼容、按项重试与 D6 顶部常驻条**
   - 更新 `ios/CharkleMobile/App/MobileLibraryContainer.swift`：`PendingSharePayload` 增加向后兼容 `attemptCount` / `lastAttemptAt` / `lastError`；新增 `updatePendingCapture`、`deletePendingCapture`、`stageFailedDirectPayload`（不做隔离目录，不做定期清理；确保 `CharkleMobile` 与 `CharkleShareExtension` 两个 target 均编译通过）。
   - 改造 `ios/CharkleMobile/Stores/MobileAppStore.swift`（`:974-1145`）：
     - 增加 `isDrainingShareCaptures` 防重入守卫与 `exhaustedShareCaptureCount` 状态。
@@ -41,7 +41,7 @@
 
 ### 阶段 D：R1 情绪板离开确认与常驻未保存状态（独立可验证、可独立回滚）
 
-- [ ] **Step 4 — 活跃画布守卫、C1–C3 自动重试与全路径拦截**
+- [x] **Step 4 — 活跃画布守卫、C1–C3 自动重试与全路径拦截**
   - 更新 `ios/CharkleMobile/Stores/MobileAppStore.swift`：挂载活跃情绪板草稿协调状态（`MoodboardSaveGuardState`、`activeMoodboardID`、`activeMoodboardDraft`、`pendingMoodboardLeaveAction`、`isMoodboardLeaveConfirmPresented`）、新增 `saveBoardDocumentDetailed(_:showErrorToast:)`（保留原 `saveBoardDocument(_:quiet:)` 签名兼容既有测试；自动重试传 `showErrorToast: false`）、离开统一先试存一次再弹窗（C3）及退后台 `beginBackgroundTask` 尝试一次刷盘方法（C3）。
   - 更新 `ios/CharkleMobile/Views/MoodboardStudioView.swift`：
     - 接入 `MoodboardSaveGuardState` 与 **C1** 自动退避重试任务（`3s → 6s → 12s → 30s` 封顶持续重试，后台暂停、回前台立即重试一次、自动重试失败不重复弹 toast）。
@@ -55,7 +55,7 @@
 
 ### 阶段 E：R4 接入 Swift 核心守卫（依赖 `12-03-macos-data-safety` 合入 `CharkleCore`）
 
-- [ ] **Step 5 — 切换 `MobileAppStore.permanentlyDelete(ids:)` 到 `permanentlyDeleteTrashedAssets(ids:)`**
+- [x] **Step 5 — 切换 `MobileAppStore.permanentlyDelete(ids:)` 到 `permanentlyDeleteTrashedAssets(ids:)`**
   - 更新 `ios/CharkleMobile/Stores/MobileAppStore.swift:2569-2605`：
     - 移除预检 `fetchAsset` 循环，改调 `engine.permanentlyDeleteTrashedAssets(ids: uniqueIDs)` 并接收 `PermanentDeleteResult { deletedIDs, skippedNonTrashedIDs, missingIDs }`。
     - **C4**：仅按 `result.deletedIDs` 清理 `selectedAssetIDs` / `selectedAssetID`，并保持先 `await reloadAll()` 再 `removeFromCustomOrder(Set(result.deletedIDs))`。
@@ -68,13 +68,13 @@
 
 ### 阶段 F：自动化测试与模拟器全链路验证
 
-- [ ] **Step 6 — 新增单测与 iOS 源码契约测试**
+- [x] **Step 6 — 新增单测与 iOS 源码契约测试**
   - 新建 `Tests/CharkleTests/MobileDataSafetyTests.swift`：
     - `MoodboardSaveGuardState` 全状态流转、并发编辑防覆盖、`3s → 6s → 12s → 30s`（封顶持续重试）退避序列与 C2 视口不脏化单测。
     - `LibraryOpenFailure` 各类错误归类、C6 标题「无法打开素材库」、D5 `diagnosticCopyText()` 与无敏感信息泄漏单测。
     - `ShareCaptureRetryPolicy`（5 次自动重试上限、满次 `.stopAutoRetryKeepInPlace`、永久错误 `.dropPermanent`、无 TTL/隔离）/`ShareCaptureBatchReport` / `PendingSharePayload` 向后兼容解码单测。
     - iOS 源码契约断言：`CharkleMobileApp.swift` 无 `try!` / `:memory:` / `CharkleFallback`；`MobileLibraryRecoveryView.swift` 含 C6 文案且仅含「重试」「复制路径与错误信息」（无导出备份、无 `exit(`）；`project.pbxproj` 已登记新文件；R1 全离开路径与三按钮文案存在；R3 仅成功/永久错/确认丢弃才删队列文件且含 D6 顶部常驻条与丢弃确认；R4 调用 `permanentlyDeleteTrashedAssets` 并含 C5 文案。
-- [ ] **Step 7 — 自动化门禁与模拟器手工验证**
+- [x] **Step 7 — 自动化门禁与模拟器手工验证**
   - 执行下方全部验证命令与模拟器脚本，确认全部 AC 满足。
 
 ---

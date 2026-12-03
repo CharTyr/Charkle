@@ -12,6 +12,7 @@ Sources/
 │   ├── Contracts/                    # Shared value types & protocol boundaries
 │   │   ├── CoreModels.swift          # AssetRecord, FolderRecord, SmartFolderRule, FilterCriteria, PermanentDeleteResult, SocialPostMetadata, GitHubRepoMetadata
 │   │   ├── CoreServiceProtocols.swift# CharkleEngineProtocol, CharkleEngineFactory, CharkleCoreNotifications
+│   │   ├── LibraryOpenFailure.swift  # Startup error classification & redacted diagnostic copy (R2 / C6 / D5)
 │   │   ├── MediaModels.swift         # CaptureInput, MediaKind, ThumbnailTier, CacheStats
 │   │   ├── MoodboardModels.swift     # MoodboardDocument, BoardNode, BoardConnector, AutoLayoutConfig
 │   │   └── SyncModels.swift          # DriveSyncConfig, SyncStatus, SyncReport, WebDAV/GDirect configs
@@ -20,6 +21,10 @@ Sources/
 │   │   ├── SQLiteConnection.swift    # Low-level sqlite3 C-API wrapper
 │   │   ├── AssetVector.swift         # Binary FeaturePrint + float16/float32 semantic embedding codec
 │   │   └── SearchText.swift          # FTS5 tokenization, Mandarin Pinyin & initials indexing
+│   ├── Import/                       # Share & external ingest pure-logic policies
+│   │   └── ShareCaptureRetryPolicy.swift # 5-attempt foreground retry policy & batch summary toast formatter (R3 / D6)
+│   ├── Moodboard/                    # Shared moodboard persistence state machines
+│   │   └── MoodboardSaveGuard.swift  # Monotonic revision save guard & C1 3s->6s->12s->30s backoff state (R1)
 │   ├── Media/                        # Ingestion, thumbnails, rich URL resolvers, metadata, LRU cache
 │   │   ├── MediaPipeline.swift       # All-media import (raster, animated, video, audio, PDF, MD/text, SVG, 3D)
 │   │   ├── MediaPipeline+Cache.swift # 2-tier original cache LRU eviction & offline pin protection

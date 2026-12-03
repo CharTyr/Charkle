@@ -17,6 +17,35 @@ enum MobileScope: Hashable, Sendable {
     case tag(String)
 }
 
+/// Deferred navigation target intercepted when leaving an active moodboard with unsaved edits (R1 / D2 / C3).
+enum PendingMoodboardLeaveAction: Equatable {
+    case popCompactBoard
+    case selectScope(MobileScope)
+    case openBoard(UUID)
+    case revealAssetInLibrary(UUID, UUID)
+    case filterByTag(String)
+    case openSettingsRoute(MobileSettingsRoute)
+    case navigateCompactScope(MobileScope)
+}
+
+/// Owns a single `UIApplication` background task so background moodboard flush and expiration handler
+/// end it idempotently at most once (R1 / C3).
+private final class MoodboardBackgroundTaskToken {
+    private var identifier = UIBackgroundTaskIdentifier.invalid
+
+    func begin() {
+        identifier = UIApplication.shared.beginBackgroundTask(withName: "CharkleMoodboardFlush") { [self] in
+            end()
+        }
+    }
+
+    func end() {
+        guard identifier != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(identifier)
+        identifier = .invalid
+    }
+}
+
 struct MobileToast: Identifiable, Equatable {
     enum Tone {
         case info
@@ -189,7 +218,39 @@ final class MobileAppStore {
     @ObservationIgnored
     private var lastHandledPasteboardEnvelopeID: UUID? = nil
     @ObservationIgnored
+    private var isDrainingShareCaptures: Bool = false
+    @ObservationIgnored
+    private let shareCaptureRetryPolicy = ShareCaptureRetryPolicy()
+    @ObservationIgnored
     private var dismissedStackPromptAssetIDs: Set<UUID> = []
+
+    /// Number of share capture items that reached `ShareCaptureRetryPolicy.maxAutoAttempts` (5)
+    /// and remain preserved in place awaiting explicit user Retry / Discard in the gallery banner (D6).
+    var exhaustedShareCaptureCount: Int = 0
+    var isRetryingExhaustedShareCaptures: Bool = false
+
+    // MARK: - Active Moodboard Save Guard & Leave Interception (R1 / D2 / C1-C3)
+    var activeMoodboardID: UUID? = nil
+    var activeMoodboardDraft: MoodboardDocument? = nil
+    var moodboardSaveGuard = MoodboardSaveGuardState()
+    var isMoodboardLeaveConfirmPresented: Bool = false
+    var isFlushingMoodboardLeave: Bool = false
+    var isManualMoodboardRetryInFlight: Bool = false
+
+    @ObservationIgnored
+    var pendingMoodboardLeaveAction: PendingMoodboardLeaveAction? = nil
+    @ObservationIgnored
+    private var pendingMoodboardLeaveExecutor: (() -> Void)? = nil
+    @ObservationIgnored
+    private var moodboardSessionToken = UUID()
+    @ObservationIgnored
+    private var moodboardDebounceTask: Task<Void, Never>? = nil
+    @ObservationIgnored
+    private var moodboardRetryTask: Task<Void, Never>? = nil
+    @ObservationIgnored
+    private var moodboardInFlightSaveTask: Task<Bool, Never>? = nil
+    @ObservationIgnored
+    private var isMoodboardAutoRetryPaused: Bool = false
 
     private static let defaultLayoutDefaultsKey = "com.charkle.mobile.defaultGalleryLayoutMode"
     private static let scopeLayoutDefaultsKey = "com.charkle.mobile.scopeGalleryLayoutOverrides"
@@ -911,6 +972,7 @@ final class MobileAppStore {
         await loadSyncAndStorageState()
         await drainPendingShareCaptures()
         await drainPasteboardShareEnvelopeIfPresent()
+        refreshExhaustedShareCaptureCount()
 
         if hasConnectedCloudBackend {
             await syncNow(quiet: true)
@@ -918,8 +980,10 @@ final class MobileAppStore {
     }
 
     func handleBecameActive() async {
+        resumeMoodboardAutoRetryAndRetryIfNeeded()
         await drainPendingShareCaptures()
         await drainPasteboardShareEnvelopeIfPresent()
+        refreshExhaustedShareCaptureCount()
         await refreshSyncStatus()
         if hasConnectedCloudBackend, !syncStatus.isSyncing {
             if let last = syncStatus.lastSyncedAt {
@@ -930,6 +994,10 @@ final class MobileAppStore {
                 await syncNow(quiet: true)
             }
         }
+    }
+
+    func handleEnteredBackground() {
+        flushActiveMoodboardForBackground()
     }
 
     func handleIncomingURL(_ url: URL) async {
@@ -963,8 +1031,17 @@ final class MobileAppStore {
         if !hasBootstrapped {
             await loadSyncAndStorageState()
         }
-        if let directPayloads = MobileLibraryContainer.decodeDeepLinkImportPayloads(from: url), !directPayloads.isEmpty {
-            await ingestSharePayloads(directPayloads, stagedFilesDirectory: nil, embeddedFiles: [:])
+        let hasInlinePayloadParam = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .contains(where: { $0.name == "payload" }) == true
+        if hasInlinePayloadParam {
+            if let directPayloads = MobileLibraryContainer.decodeDeepLinkImportPayloads(from: url), !directPayloads.isEmpty {
+                await ingestDirectSharePayloads(directPayloads, embeddedFiles: [:])
+            } else {
+                var report = ShareCaptureBatchReport(droppedPermanentCount: 1)
+                report.recordFirstError("分享链接载荷无法解析")
+                presentShareCaptureBatchReport(report)
+            }
             return
         }
         if MobileLibraryContainer.deepLinkImportSource(from: url) == "pasteboard" {
@@ -974,70 +1051,192 @@ final class MobileAppStore {
         await reloadAll()
     }
 
+    private enum SingleShareIngestResult {
+        case succeeded([AssetRecord])
+        case failed(ShareIngestItemFailureKind)
+    }
+
+    func refreshExhaustedShareCaptureCount() {
+        let files = MobileLibraryContainer.listPendingCaptureFiles()
+        var count = 0
+        let decoder = JSONDecoder()
+        for fileURL in files {
+            guard let data = try? Data(contentsOf: fileURL),
+                  let payload = try? decoder.decode(PendingSharePayload.self, from: data) else {
+                continue
+            }
+            if shareCaptureRetryPolicy.isExhausted(attemptCount: payload.attemptCount) {
+                count += 1
+            }
+        }
+        exhaustedShareCaptureCount = count
+    }
+
     private func drainPasteboardShareEnvelopeIfPresent() async {
+        guard !isDrainingShareCaptures else { return }
         let pb = UIPasteboard.general
         let uti = MobileLibraryContainer.pasteboardShareTypeIdentifier
         // Inspect UTI metadata first without reading contents so resuming from other apps
         // never triggers a spurious iOS "Charkle would like to paste" permission banner.
         guard pb.contains(pasteboardTypes: [uti]),
-              let rawData = pb.data(forPasteboardType: uti),
-              let envelope = try? JSONDecoder().decode(PasteboardShareEnvelope.self, from: rawData) else {
+              let rawData = pb.data(forPasteboardType: uti) else {
+            return
+        }
+        guard let envelope = try? JSONDecoder().decode(PasteboardShareEnvelope.self, from: rawData) else {
+            pb.setItems([], options: [:])
+            var report = ShareCaptureBatchReport(droppedPermanentCount: 1)
+            report.recordFirstError("剪贴板分享载荷已损坏或无法解析")
+            presentShareCaptureBatchReport(report)
             return
         }
         guard envelope.id != lastHandledPasteboardEnvelopeID else { return }
+
+        isDrainingShareCaptures = true
+        defer { isDrainingShareCaptures = false }
         lastHandledPasteboardEnvelopeID = envelope.id
-        // Clear the short-lived handoff item immediately so it is never re-imported twice.
+
+        // Stage retryable failures into local PendingCaptures/ before clearing the pasteboard.
+        await ingestDirectSharePayloadsLocked(envelope.payloads, embeddedFiles: envelope.files)
         pb.setItems([], options: [:])
-        await ingestSharePayloads(envelope.payloads, stagedFilesDirectory: nil, embeddedFiles: envelope.files)
     }
 
-    func drainPendingShareCaptures() async {
-        let files = MobileLibraryContainer.listPendingCaptureFiles()
-        guard !files.isEmpty else { return }
+    func drainPendingShareCaptures(includeExhausted: Bool = false) async {
+        guard !isDrainingShareCaptures else { return }
+        isDrainingShareCaptures = true
+        defer { isDrainingShareCaptures = false }
+        await drainPendingShareCapturesLocked(includeExhausted: includeExhausted)
+    }
 
-        var batchPayloads: [(payload: PendingSharePayload, fileURL: URL, dir: URL)] = []
+    private func drainPendingShareCapturesLocked(includeExhausted: Bool) async {
+        let files = MobileLibraryContainer.listPendingCaptureFiles()
+        guard !files.isEmpty else {
+            exhaustedShareCaptureCount = 0
+            return
+        }
+
+        let decoder = JSONDecoder()
+        var report = ShareCaptureBatchReport()
+        var runnableEntries: [(payload: PendingSharePayload, fileURL: URL, dir: URL)] = []
+
         for fileURL in files {
-            guard let data = try? Data(contentsOf: fileURL),
-                  let payload = try? JSONDecoder().decode(PendingSharePayload.self, from: data) else {
-                try? FileManager.default.removeItem(at: fileURL)
+            let data: Data
+            do {
+                data = try Data(contentsOf: fileURL)
+            } catch {
+                // Transient read error: preserve file in place for next foreground retry.
+                report.retainedAutoRetryCount += 1
+                report.recordFirstError(error.localizedDescription)
                 continue
             }
-            batchPayloads.append((payload, fileURL, fileURL.deletingLastPathComponent()))
-        }
-        guard !batchPayloads.isEmpty else { return }
 
-        isIngesting = true
-        showToast("正在导入系统分享内容…", tone: .info)
-        defer { isIngesting = false }
+            let payload: PendingSharePayload
+            do {
+                payload = try decoder.decode(PendingSharePayload.self, from: data)
+            } catch {
+                // Corrupt queue JSON is permanent and unrecoverable: remove once and notify.
+                MobileLibraryContainer.deletePendingCapture(fileURL: fileURL, stagedFileName: nil)
+                report.droppedPermanentCount += 1
+                report.recordFirstError("队列记录已损坏")
+                continue
+            }
+
+            if !includeExhausted && shareCaptureRetryPolicy.isExhausted(attemptCount: payload.attemptCount) {
+                // Exhausted items stay in place untouched until user taps Retry or Discard in the gallery banner.
+                continue
+            }
+            runnableEntries.append((payload, fileURL, fileURL.deletingLastPathComponent()))
+        }
 
         var allImported: [AssetRecord] = []
-        for entry in batchPayloads {
-            let created = await ingestSingleSharePayload(
-                entry.payload,
-                stagedFilesDirectory: entry.dir,
-                embeddedFiles: [:]
-            )
-            allImported.append(contentsOf: created)
-            try? FileManager.default.removeItem(at: entry.fileURL)
-            if let stagedName = entry.payload.stagedFileName {
-                try? FileManager.default.removeItem(at: entry.dir.appending(path: stagedName))
+        if !runnableEntries.isEmpty {
+            isIngesting = true
+            showToast("正在导入系统分享内容…", tone: .info)
+            defer { isIngesting = false }
+
+            for entry in runnableEntries {
+                let outcome = await ingestSingleSharePayload(
+                    entry.payload,
+                    stagedFilesDirectory: entry.dir,
+                    embeddedFiles: [:]
+                )
+                switch outcome {
+                case .succeeded(let created):
+                    allImported.append(contentsOf: created)
+                    report.succeededItemCount += 1
+                    report.importedAssetCount += created.count
+                    MobileLibraryContainer.deletePendingCapture(
+                        fileURL: entry.fileURL,
+                        stagedFileName: entry.payload.stagedFileName
+                    )
+
+                case .failed(let failureKind):
+                    let disposition = shareCaptureRetryPolicy.evaluateFailure(
+                        currentAttempts: entry.payload.attemptCount,
+                        failure: failureKind
+                    )
+                    switch disposition {
+                    case .keepForAutoRetry(let nextAttemptCount, let reason):
+                        var updated = entry.payload
+                        updated.attemptCount = nextAttemptCount
+                        updated.lastAttemptAt = Date()
+                        updated.lastError = reason
+                        try? MobileLibraryContainer.updatePendingCapture(updated, at: entry.fileURL)
+                        report.retainedAutoRetryCount += 1
+                        report.recordFirstError(reason)
+
+                    case .stopAutoRetryKeepInPlace(let nextAttemptCount, let reason):
+                        var updated = entry.payload
+                        updated.attemptCount = nextAttemptCount
+                        updated.lastAttemptAt = Date()
+                        updated.lastError = reason
+                        try? MobileLibraryContainer.updatePendingCapture(updated, at: entry.fileURL)
+                        report.newlyExhaustedCount += 1
+                        report.recordFirstError(reason)
+
+                    case .dropPermanent(let reason):
+                        MobileLibraryContainer.deletePendingCapture(
+                            fileURL: entry.fileURL,
+                            stagedFileName: entry.payload.stagedFileName
+                        )
+                        report.droppedPermanentCount += 1
+                        report.recordFirstError(reason)
+                    }
+                }
+            }
+
+            if !allImported.isEmpty {
+                await reloadAll()
+                await evaluateStackCandidates(for: allImported)
+                if hasConnectedCloudBackend {
+                    Task { await self.syncNow(quiet: true) }
+                }
             }
         }
 
-        if !allImported.isEmpty {
-            await reloadAll()
-            await evaluateStackCandidates(for: allImported)
-            MobileHaptics.success()
-            showToast("已接收来自系统分享的 \(allImported.count) 项素材", tone: .success)
-            if hasConnectedCloudBackend {
-                Task { await self.syncNow(quiet: true) }
-            }
-        }
+        refreshExhaustedShareCaptureCount()
+        presentShareCaptureBatchReport(report)
     }
 
-    private func ingestSharePayloads(
+    private func ingestDirectSharePayloads(
         _ payloads: [PendingSharePayload],
-        stagedFilesDirectory: URL?,
+        embeddedFiles: [String: Data]
+    ) async {
+        guard !payloads.isEmpty else { return }
+        if isDrainingShareCaptures {
+            // Avoid concurrent ingest collision: persist payloads to local PendingCaptures/ so they drain safely.
+            for payload in payloads {
+                let data = payload.stagedFileName.flatMap { embeddedFiles[$0] }
+                _ = try? MobileLibraryContainer.stageFailedDirectPayload(payload, embeddedFileData: data)
+            }
+            return
+        }
+        isDrainingShareCaptures = true
+        defer { isDrainingShareCaptures = false }
+        await ingestDirectSharePayloadsLocked(payloads, embeddedFiles: embeddedFiles)
+    }
+
+    private func ingestDirectSharePayloadsLocked(
+        _ payloads: [PendingSharePayload],
         embeddedFiles: [String: Data]
     ) async {
         guard !payloads.isEmpty else { return }
@@ -1045,24 +1244,131 @@ final class MobileAppStore {
         showToast("正在解析并导入分享内容…", tone: .info)
         defer { isIngesting = false }
 
+        var report = ShareCaptureBatchReport()
         var allImported: [AssetRecord] = []
+
         for payload in payloads {
-            let created = await ingestSingleSharePayload(
+            let outcome = await ingestSingleSharePayload(
                 payload,
-                stagedFilesDirectory: stagedFilesDirectory,
+                stagedFilesDirectory: nil,
                 embeddedFiles: embeddedFiles
             )
-            allImported.append(contentsOf: created)
+            switch outcome {
+            case .succeeded(let created):
+                allImported.append(contentsOf: created)
+                report.succeededItemCount += 1
+                report.importedAssetCount += created.count
+
+            case .failed(let failureKind):
+                let disposition = shareCaptureRetryPolicy.evaluateFailure(
+                    currentAttempts: payload.attemptCount,
+                    failure: failureKind
+                )
+                switch disposition {
+                case .keepForAutoRetry(let nextAttemptCount, let reason):
+                    var updated = payload
+                    updated.attemptCount = nextAttemptCount
+                    updated.lastAttemptAt = Date()
+                    updated.lastError = reason
+                    let mediaData = payload.stagedFileName.flatMap { embeddedFiles[$0] }
+                    _ = try? MobileLibraryContainer.stageFailedDirectPayload(updated, embeddedFileData: mediaData)
+                    report.retainedAutoRetryCount += 1
+                    report.recordFirstError(reason)
+
+                case .stopAutoRetryKeepInPlace(let nextAttemptCount, let reason):
+                    var updated = payload
+                    updated.attemptCount = nextAttemptCount
+                    updated.lastAttemptAt = Date()
+                    updated.lastError = reason
+                    let mediaData = payload.stagedFileName.flatMap { embeddedFiles[$0] }
+                    _ = try? MobileLibraryContainer.stageFailedDirectPayload(updated, embeddedFileData: mediaData)
+                    report.newlyExhaustedCount += 1
+                    report.recordFirstError(reason)
+
+                case .dropPermanent(let reason):
+                    report.droppedPermanentCount += 1
+                    report.recordFirstError(reason)
+                }
+            }
         }
 
         if !allImported.isEmpty {
             await reloadAll()
             await evaluateStackCandidates(for: allImported)
-            MobileHaptics.success()
-            showToast("已接收来自系统分享的 \(allImported.count) 项素材", tone: .success)
             if hasConnectedCloudBackend {
                 Task { await self.syncNow(quiet: true) }
             }
+        }
+
+        refreshExhaustedShareCaptureCount()
+        presentShareCaptureBatchReport(report)
+    }
+
+    func retryExhaustedShareCaptures() async {
+        guard !isRetryingExhaustedShareCaptures, !isDrainingShareCaptures else { return }
+        isRetryingExhaustedShareCaptures = true
+        isDrainingShareCaptures = true
+        defer {
+            isDrainingShareCaptures = false
+            isRetryingExhaustedShareCaptures = false
+        }
+
+        let files = MobileLibraryContainer.listPendingCaptureFiles()
+        let decoder = JSONDecoder()
+        for fileURL in files {
+            guard let data = try? Data(contentsOf: fileURL),
+                  var payload = try? decoder.decode(PendingSharePayload.self, from: data),
+                  shareCaptureRetryPolicy.isExhausted(attemptCount: payload.attemptCount) else {
+                continue
+            }
+            payload.attemptCount = 0
+            payload.lastError = nil
+            try? MobileLibraryContainer.updatePendingCapture(payload, at: fileURL)
+        }
+
+        await drainPendingShareCapturesLocked(includeExhausted: false)
+    }
+
+    func discardExhaustedShareCaptures() async {
+        guard !isDrainingShareCaptures else { return }
+        isDrainingShareCaptures = true
+        defer { isDrainingShareCaptures = false }
+
+        let files = MobileLibraryContainer.listPendingCaptureFiles()
+        let decoder = JSONDecoder()
+        var discardedCount = 0
+        for fileURL in files {
+            guard let data = try? Data(contentsOf: fileURL),
+                  let payload = try? decoder.decode(PendingSharePayload.self, from: data),
+                  shareCaptureRetryPolicy.isExhausted(attemptCount: payload.attemptCount) else {
+                continue
+            }
+            MobileLibraryContainer.deletePendingCapture(
+                fileURL: fileURL,
+                stagedFileName: payload.stagedFileName
+            )
+            discardedCount += 1
+        }
+
+        refreshExhaustedShareCaptureCount()
+        if discardedCount > 0 {
+            MobileHaptics.light()
+            showToast("已丢弃 \(discardedCount) 项未能导入的分享", tone: .info)
+        }
+    }
+
+    private func presentShareCaptureBatchReport(_ report: ShareCaptureBatchReport) {
+        guard let summary = report.summaryToast() else { return }
+        switch summary.tone {
+        case .success:
+            MobileHaptics.success()
+            showToast(summary.message, tone: .success, lineLimit: 3)
+        case .warning:
+            MobileHaptics.warning()
+            showToast(summary.message, tone: .warning, lineLimit: 3)
+        case .error:
+            MobileHaptics.error()
+            showToast(summary.message, tone: .error, lineLimit: 3)
         }
     }
 
@@ -1070,7 +1376,7 @@ final class MobileAppStore {
         _ payload: PendingSharePayload,
         stagedFilesDirectory: URL?,
         embeddedFiles: [String: Data]
-    ) async -> [AssetRecord] {
+    ) async -> SingleShareIngestResult {
         var input: CaptureInput?
         var tempDirToCleanup: URL?
         defer {
@@ -1081,69 +1387,90 @@ final class MobileAppStore {
 
         switch payload.kind {
         case .file:
-            if let name = payload.stagedFileName {
-                let desiredFileName: String = {
-                    if let orig = payload.originalFileName?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !orig.isEmpty {
-                        return orig.replacingOccurrences(of: "/", with: "-")
-                    }
-                    return name
-                }()
-                let tempSubdir = FileManager.default.temporaryDirectory
-                    .appending(path: "share-import-\(UUID().uuidString)", directoryHint: .isDirectory)
-                try? FileManager.default.createDirectory(at: tempSubdir, withIntermediateDirectories: true)
-                tempDirToCleanup = tempSubdir
+            guard let name = payload.stagedFileName, !name.isEmpty else {
+                return .failed(.permanent(reason: "暂存文件已丢失"))
+            }
+            let desiredFileName: String = {
+                if let orig = payload.originalFileName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !orig.isEmpty {
+                    return orig.replacingOccurrences(of: "/", with: "-")
+                }
+                return name
+            }()
+            let tempSubdir = FileManager.default.temporaryDirectory
+                .appending(path: "share-import-\(UUID().uuidString)", directoryHint: .isDirectory)
+            try? FileManager.default.createDirectory(at: tempSubdir, withIntermediateDirectories: true)
+            tempDirToCleanup = tempSubdir
 
-                if let dir = stagedFilesDirectory {
-                    let candidate = dir.appending(path: name)
-                    if FileManager.default.fileExists(atPath: candidate.path) {
-                        let namedCopy = tempSubdir.appending(path: desiredFileName)
-                        if (try? FileManager.default.copyItem(at: candidate, to: namedCopy)) != nil {
-                            input = .fileURL(namedCopy)
-                        } else {
-                            input = .fileURL(candidate)
-                        }
-                    }
-                }
-                if input == nil, let bytes = embeddedFiles[name] {
-                    let namedTempURL = tempSubdir.appending(path: desiredFileName)
-                    if (try? bytes.write(to: namedTempURL, options: .atomic)) != nil {
-                        input = .fileURL(namedTempURL)
+            if let dir = stagedFilesDirectory {
+                let candidate = dir.appending(path: name)
+                if FileManager.default.fileExists(atPath: candidate.path) {
+                    let namedCopy = tempSubdir.appending(path: desiredFileName)
+                    if (try? FileManager.default.copyItem(at: candidate, to: namedCopy)) != nil {
+                        input = .fileURL(namedCopy)
+                    } else {
+                        input = .fileURL(candidate)
                     }
                 }
             }
+            if input == nil, let bytes = embeddedFiles[name] {
+                let namedTempURL = tempSubdir.appending(path: desiredFileName)
+                do {
+                    try bytes.write(to: namedTempURL, options: .atomic)
+                    input = .fileURL(namedTempURL)
+                } catch {
+                    return .failed(.retryable(reason: error.localizedDescription))
+                }
+            }
+            if input == nil {
+                return .failed(.permanent(reason: "暂存文件已丢失"))
+            }
+
         case .webURL:
-            if let raw = payload.urlString, let parsed = WebURLParser.parse(raw) ?? URL(string: raw) {
-                input = .webURL(parsed, title: payload.title, notes: payload.notes)
+            guard let raw = payload.urlString?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty,
+                  let parsed = WebURLParser.parse(raw) ?? URL(string: raw),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                return .failed(.permanent(reason: "分享内容为空或无法解析"))
             }
+            input = .webURL(parsed, title: payload.title, notes: payload.notes)
+
         case .text:
-            if let text = payload.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-                if let extracted = WebURLParser.extractWebURL(from: text) {
-                    input = .webURL(extracted, title: payload.title, notes: payload.notes ?? text)
-                } else {
-                    input = .textSnippet(
-                        title: payload.title ?? String(text.prefix(48)),
-                        text: text,
-                        sourceURL: payload.urlString
-                    )
-                }
+            guard let text = payload.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else {
+                return .failed(.permanent(reason: "分享内容为空或无法解析"))
+            }
+            if let extracted = WebURLParser.extractWebURL(from: text) {
+                input = .webURL(extracted, title: payload.title, notes: payload.notes ?? text)
+            } else {
+                input = .textSnippet(
+                    title: payload.title ?? String(text.prefix(48)),
+                    text: text,
+                    sourceURL: payload.urlString
+                )
             }
         }
 
-        guard let input else { return [] }
+        guard let input else {
+            return .failed(.permanent(reason: "分享内容为空或无法解析"))
+        }
         do {
             var imported = try await engine.ingest([input], targetFolderID: payload.targetFolderID, targetBoardID: nil)
-            if !payload.tags.isEmpty, !imported.isEmpty {
+            guard !imported.isEmpty else {
+                return .failed(.retryable(reason: "未生成可入库的素材记录"))
+            }
+            if !payload.tags.isEmpty {
+                // Asset is already committed; best-effort tag attachment must not fail the queue item or create duplicates.
                 if let patched = try? await engine.updateAssets(
                     AssetBatchPatch(assetIDs: imported.map(\.id), addTags: payload.tags)
                 ) {
                     imported = patched
                 }
             }
-            return imported
+            return .succeeded(imported)
         } catch {
-            showToast("导入分享内容失败：\(error.localizedDescription)", tone: .error)
-            return []
+            return .failed(.retryable(reason: error.localizedDescription))
         }
     }
 
@@ -2556,39 +2883,44 @@ final class MobileAppStore {
         return false
     }
 
-    /// Deletes for good and reports the number that actually existed (others may be gone already).
+    /// Permanently deletes trashed assets through the Core trash-only guard and reports real C4/C5 outcomes.
     @discardableResult
     func permanentlyDelete(ids: [UUID]) async -> Bool {
-        let uniqueIDs = Array(Set(ids))
+        var seen = Set<UUID>()
+        let uniqueIDs = ids.filter { seen.insert($0).inserted }
         guard !uniqueIDs.isEmpty else {
             showToast("没有可删除的素材", tone: .warning)
             return false
         }
-        var existingIDs: [UUID] = []
-        for id in uniqueIDs where (try? await engine.fetchAsset(id: id)) != nil {
-            existingIDs.append(id)
+        let result: PermanentDeleteResult
+        do {
+            result = try await engine.permanentlyDeleteTrashedAssets(ids: uniqueIDs)
+        } catch {
+            MobileHaptics.error()
+            showToast("彻底删除失败：\(error.localizedDescription)", tone: .error)
+            return false
         }
-        guard !existingIDs.isEmpty else {
-            showToast("素材已不存在，可能已在其他设备上删除", tone: .warning)
+        guard result.deletedCount > 0 else {
+            if result.skippedCount > 0 {
+                showToast("所选素材已不在回收站，未删除", tone: .warning)
+            }
             await reloadAll()
             return false
         }
-        do {
-            try await engine.permanentlyDeleteAssets(ids: existingIDs)
-        } catch {
-            MobileHaptics.error()
-            showToast("删除失败：\(error.localizedDescription)", tone: .error)
-            return false
-        }
-        selectedAssetIDs.subtract(uniqueIDs)
-        if let sel = selectedAssetID, uniqueIDs.contains(sel) {
+        let deletedSet = Set(result.deletedIDs)
+        selectedAssetIDs.subtract(deletedSet)
+        if let sel = selectedAssetID, deletedSet.contains(sel) {
             selectedAssetID = nil
         }
-        // Reload first so a deleted stack primary hands its slot to the surviving version, then drop the dead IDs.
+        // Reload first so a deleted stack primary hands its slot to the surviving version, then drop only deleted IDs.
         await reloadAll()
-        removeFromCustomOrder(Set(existingIDs))
+        removeFromCustomOrder(deletedSet)
         MobileHaptics.warning()
-        showToast("已永久删除 \(existingIDs.count) 项素材", tone: .info)
+        if result.skippedCount > 0 {
+            showToast("已彻底删除 \(result.deletedCount) 项素材，\(result.skippedCount) 项已不在回收站，未删除", tone: .warning)
+        } else {
+            showToast("已彻底删除 \(result.deletedCount) 项素材", tone: .success)
+        }
         if hasConnectedCloudBackend {
             Task { await self.syncNow(quiet: true) }
         }
@@ -3119,7 +3451,299 @@ final class MobileAppStore {
         return RevealResult(asset: asset, scope: scope, locationLabel: label)
     }
 
-    // MARK: - Moodboards (1:1 Bidirectional /.charkle/boards/ Sync)
+    // MARK: - Moodboards (1:1 Bidirectional /.charkle/boards/ Sync + R1 Save Guard)
+
+    enum MoodboardSaveTrigger {
+        case debounced
+        case autoRetry
+        case manualRetry
+        case leaveFlush
+        case backgroundFlush
+    }
+
+    var hasUnsavedActiveMoodboard: Bool {
+        activeMoodboardID != nil && moodboardSaveGuard.hasUnsavedChanges
+    }
+
+    var moodboardLeaveErrorSummary: String {
+        moodboardSaveGuard.lastError ?? "无法写入素材库"
+    }
+
+    func isActiveMoodboardUnsaved(_ boardID: UUID) -> Bool {
+        activeMoodboardID == boardID && moodboardSaveGuard.hasUnsavedChanges
+    }
+
+    func shouldShowMoodboardSaveBanner(for boardID: UUID) -> Bool {
+        guard activeMoodboardID == boardID else { return false }
+        switch moodboardSaveGuard.status {
+        case .failed:
+            return true
+        case .saving:
+            return moodboardSaveGuard.consecutiveFailures > 0 || isManualMoodboardRetryInFlight
+        case .clean, .dirtyPending:
+            return moodboardSaveGuard.showsPersistentUnsavedIndicator
+        }
+    }
+
+    func activateMoodboardSession(boardID: UUID, document: MoodboardDocument) {
+        moodboardDebounceTask?.cancel()
+        moodboardDebounceTask = nil
+        moodboardRetryTask?.cancel()
+        moodboardRetryTask = nil
+        moodboardSessionToken = UUID()
+        activeMoodboardID = boardID
+        activeMoodboardDraft = document
+        moodboardSaveGuard.resetForLoadedBoard()
+        isManualMoodboardRetryInFlight = false
+    }
+
+    func deactivateMoodboardSessionIfClean() {
+        guard !moodboardSaveGuard.hasUnsavedChanges else { return }
+        moodboardDebounceTask?.cancel()
+        moodboardDebounceTask = nil
+        moodboardRetryTask?.cancel()
+        moodboardRetryTask = nil
+        moodboardSessionToken = UUID()
+        activeMoodboardID = nil
+        activeMoodboardDraft = nil
+        moodboardSaveGuard.resetForLoadedBoard()
+        isManualMoodboardRetryInFlight = false
+    }
+
+    func discardUnsavedMoodboardDraft() {
+        moodboardDebounceTask?.cancel()
+        moodboardDebounceTask = nil
+        moodboardRetryTask?.cancel()
+        moodboardRetryTask = nil
+        moodboardSessionToken = UUID()
+        moodboardSaveGuard.discardUnsavedChanges()
+        activeMoodboardID = nil
+        activeMoodboardDraft = nil
+        isManualMoodboardRetryInFlight = false
+    }
+
+    /// Marks content edits on the active moodboard and schedules a debounced save.
+    /// Pure viewport operations (pan/zoom/fit) must NEVER call this method (C2).
+    func markActiveMoodboardEdited(_ document: MoodboardDocument) {
+        if activeMoodboardID != document.id {
+            moodboardSessionToken = UUID()
+            activeMoodboardID = document.id
+            moodboardSaveGuard.resetForLoadedBoard()
+        }
+        activeMoodboardDraft = document
+        _ = moodboardSaveGuard.markEdited()
+        moodboardRetryTask?.cancel()
+        moodboardRetryTask = nil
+        moodboardDebounceTask?.cancel()
+
+        let token = moodboardSessionToken
+        moodboardDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled, let self, self.moodboardSessionToken == token else { return }
+            _ = await self.persistActiveMoodboard(trigger: .debounced)
+        }
+    }
+
+    @discardableResult
+    func flushActiveMoodboardNow() async -> Bool {
+        await persistActiveMoodboard(trigger: .leaveFlush)
+    }
+
+    @discardableResult
+    func retryActiveMoodboardSaveNow() async -> Bool {
+        await persistActiveMoodboard(trigger: .manualRetry)
+    }
+
+    func pauseMoodboardAutoRetry() {
+        isMoodboardAutoRetryPaused = true
+        moodboardRetryTask?.cancel()
+        moodboardRetryTask = nil
+        moodboardDebounceTask?.cancel()
+        moodboardDebounceTask = nil
+    }
+
+    func resumeMoodboardAutoRetryAndRetryIfNeeded() {
+        isMoodboardAutoRetryPaused = false
+        guard moodboardSaveGuard.hasUnsavedChanges else { return }
+        let token = moodboardSessionToken
+        Task { [weak self] in
+            guard let self, self.moodboardSessionToken == token, !self.isMoodboardAutoRetryPaused else { return }
+            _ = await self.persistActiveMoodboard(trigger: .autoRetry)
+        }
+    }
+
+    /// Attempts one immediate save under `UIApplication.beginBackgroundTask` when entering `.background` (C3).
+    /// If saving still fails, the latest draft stays intact in memory until foreground return.
+    func flushActiveMoodboardForBackground() {
+        pauseMoodboardAutoRetry()
+        guard moodboardSaveGuard.hasUnsavedChanges else { return }
+        let backgroundToken = MoodboardBackgroundTaskToken()
+        backgroundToken.begin()
+        Task { [weak self] in
+            defer { backgroundToken.end() }
+            guard let self else { return }
+            _ = await self.persistActiveMoodboard(trigger: .backgroundFlush)
+        }
+    }
+
+    /// Unified C3 + D2 leave gate: if the active moodboard has unsaved edits, attempts one synchronous save
+    /// before leaving; proceeds immediately on success, or blocks and presents the 3-button confirmation alert on failure.
+    func requestLeaveActiveMoodboard(
+        _ action: PendingMoodboardLeaveAction,
+        perform: @escaping () -> Void
+    ) {
+        guard hasUnsavedActiveMoodboard else {
+            deactivateMoodboardSessionIfClean()
+            perform()
+            return
+        }
+        guard !isFlushingMoodboardLeave else { return }
+        isFlushingMoodboardLeave = true
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isFlushingMoodboardLeave = false }
+            let saved = await self.flushActiveMoodboardNow()
+            if saved {
+                self.deactivateMoodboardSessionIfClean()
+                perform()
+            } else {
+                self.pendingMoodboardLeaveAction = action
+                self.pendingMoodboardLeaveExecutor = perform
+                MobileHaptics.warning()
+                self.isMoodboardLeaveConfirmPresented = true
+            }
+        }
+    }
+
+    func retrySaveAndCompletePendingMoodboardLeave() async {
+        guard !isFlushingMoodboardLeave else { return }
+        isFlushingMoodboardLeave = true
+        defer { isFlushingMoodboardLeave = false }
+
+        let saved = await flushActiveMoodboardNow()
+        if saved {
+            let executor = pendingMoodboardLeaveExecutor
+            pendingMoodboardLeaveAction = nil
+            pendingMoodboardLeaveExecutor = nil
+            isMoodboardLeaveConfirmPresented = false
+            deactivateMoodboardSessionIfClean()
+            MobileHaptics.success()
+            executor?()
+        } else {
+            MobileHaptics.error()
+            // SwiftUI dismissed the alert on button tap; yield one turn so re-presenting it renders reliably.
+            await Task.yield()
+            if pendingMoodboardLeaveAction != nil {
+                isMoodboardLeaveConfirmPresented = true
+            }
+        }
+    }
+
+    func discardChangesAndCompletePendingMoodboardLeave() {
+        let executor = pendingMoodboardLeaveExecutor
+        pendingMoodboardLeaveAction = nil
+        pendingMoodboardLeaveExecutor = nil
+        isMoodboardLeaveConfirmPresented = false
+        discardUnsavedMoodboardDraft()
+        executor?()
+    }
+
+    func cancelPendingMoodboardLeave() {
+        pendingMoodboardLeaveAction = nil
+        pendingMoodboardLeaveExecutor = nil
+        isMoodboardLeaveConfirmPresented = false
+    }
+
+    private func persistActiveMoodboard(trigger: MoodboardSaveTrigger) async -> Bool {
+        moodboardDebounceTask?.cancel()
+        moodboardDebounceTask = nil
+        moodboardRetryTask?.cancel()
+        moodboardRetryTask = nil
+
+        if let existingTask = moodboardInFlightSaveTask {
+            _ = await existingTask.value
+            if !moodboardSaveGuard.hasUnsavedChanges {
+                return true
+            }
+        }
+
+        guard moodboardSaveGuard.hasUnsavedChanges else { return true }
+        let token = moodboardSessionToken
+        if trigger == .manualRetry {
+            isManualMoodboardRetryInFlight = true
+        }
+
+        let task = Task<Bool, Never> { [weak self] in
+            guard let self else { return false }
+            defer {
+                if self.moodboardSessionToken == token {
+                    self.moodboardInFlightSaveTask = nil
+                    self.isManualMoodboardRetryInFlight = false
+                }
+            }
+
+            while self.moodboardSessionToken == token {
+                guard let revision = self.moodboardSaveGuard.beginSave(),
+                      let snapshot = self.activeMoodboardDraft else {
+                    return !self.moodboardSaveGuard.hasUnsavedChanges
+                }
+                let wasAlreadyFailed = self.moodboardSaveGuard.consecutiveFailures > 0
+                let result = await self.saveBoardDocumentDetailed(snapshot, quiet: true, showErrorToast: false)
+                guard self.moodboardSessionToken == token else { return false }
+
+                switch result {
+                case .success(let saved):
+                    if self.activeMoodboardID == saved.id && self.moodboardSaveGuard.editRevision == revision {
+                        self.activeMoodboardDraft?.extractedPalette = saved.extractedPalette
+                        self.activeMoodboardDraft?.updatedAt = saved.updatedAt
+                    }
+                    let needsFollowUp = self.moodboardSaveGuard.completeSaveSuccess(for: revision)
+                    if needsFollowUp {
+                        continue
+                    }
+                    if trigger == .manualRetry {
+                        MobileHaptics.success()
+                    }
+                    return true
+
+                case .failure(let error):
+                    let delay = self.moodboardSaveGuard.completeSaveFailure(
+                        for: revision,
+                        error: error.localizedDescription
+                    )
+                    // C1: automatic retries never spam repeated error toasts; only update persistent unsaved UI.
+                    if trigger == .debounced && !wasAlreadyFailed {
+                        self.showToast("情绪板保存失败，将自动重试：\(error.localizedDescription)", tone: .error)
+                    } else if trigger == .manualRetry {
+                        MobileHaptics.error()
+                        self.showToast("保存情绪板失败：\(error.localizedDescription)", tone: .error)
+                    }
+                    if !self.isMoodboardAutoRetryPaused {
+                        self.scheduleMoodboardAutoRetry(after: delay, sessionToken: token)
+                    }
+                    return false
+                }
+            }
+            return false
+        }
+
+        moodboardInFlightSaveTask = task
+        return await task.value
+    }
+
+    private func scheduleMoodboardAutoRetry(after delay: Duration, sessionToken: UUID) {
+        moodboardRetryTask?.cancel()
+        guard !isMoodboardAutoRetryPaused, moodboardSaveGuard.hasUnsavedChanges else { return }
+        moodboardRetryTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            guard self.moodboardSessionToken == sessionToken,
+                  !self.isMoodboardAutoRetryPaused,
+                  self.moodboardSaveGuard.hasUnsavedChanges else { return }
+            _ = await self.persistActiveMoodboard(trigger: .autoRetry)
+        }
+    }
 
     func fetchBoardDocument(id: UUID) async -> MoodboardDocument? {
         try? await engine.fetchBoard(id: id)
@@ -3234,6 +3858,19 @@ final class MobileAppStore {
 
     @discardableResult
     func saveBoardDocument(_ document: MoodboardDocument, quiet: Bool = true) async -> MoodboardDocument? {
+        switch await saveBoardDocumentDetailed(document, quiet: quiet, showErrorToast: true) {
+        case .success(let saved):
+            return saved
+        case .failure:
+            return nil
+        }
+    }
+
+    func saveBoardDocumentDetailed(
+        _ document: MoodboardDocument,
+        quiet: Bool = true,
+        showErrorToast: Bool
+    ) async -> Result<MoodboardDocument, any Error> {
         do {
             var next = document
             let ids = next.referencedAssetIDs
@@ -3249,16 +3886,21 @@ final class MobileAppStore {
             if hasConnectedCloudBackend {
                 Task { await self.syncNow(quiet: true) }
             }
-            return saved
+            return .success(saved)
         } catch {
-            showToast("保存情绪板失败：\(error.localizedDescription)", tone: .error)
-            return nil
+            if showErrorToast {
+                showToast("保存情绪板失败：\(error.localizedDescription)", tone: .error)
+            }
+            return .failure(error)
         }
     }
 
     func deleteBoard(id: UUID) async {
         do {
             try await engine.deleteBoard(id: id)
+            if activeMoodboardID == id {
+                discardUnsavedMoodboardDraft()
+            }
             if case .moodboard(let current) = scope, current == id {
                 scope = .moodboardsHome
             }
