@@ -33,6 +33,7 @@ public struct InspectorView: View {
     public let onOpenInPureRef: () -> Void
     public let onOpenFigmaPluginGuide: () -> Void
     public let onRequestCloseQuickLook: (() -> Void)?
+    private let onExtractSubjectCutout: ((SubjectCutoutMode) -> Void)?
 
     @State private var newTagInput: String = ""
     @State private var batchTagInput: String = ""
@@ -116,7 +117,8 @@ public struct InspectorView: View {
         onExportPureRef: @escaping () -> Void = {},
         onOpenInPureRef: @escaping () -> Void = {},
         onOpenFigmaPluginGuide: @escaping () -> Void = {},
-        onRequestCloseQuickLook: (() -> Void)? = nil
+        onRequestCloseQuickLook: (() -> Void)? = nil,
+        onExtractSubjectCutout: ((SubjectCutoutMode) -> Void)? = nil
     ) {
         self.coordinator = coordinator
         self.library = library
@@ -135,6 +137,7 @@ public struct InspectorView: View {
         self.onOpenInPureRef = onOpenInPureRef
         self.onOpenFigmaPluginGuide = onOpenFigmaPluginGuide
         self.onRequestCloseQuickLook = onRequestCloseQuickLook
+        self.onExtractSubjectCutout = onExtractSubjectCutout
     }
 
     public var body: some View {
@@ -1235,6 +1238,26 @@ public struct InspectorView: View {
                         .buttonStyle(InspectorQuickActionButtonStyle(isDestructive: false))
                         .accessibilityLabel("用默认应用打开")
                         .charkleTooltip("用默认应用打开", group: "inspector-quick-actions", edge: .top)
+
+                        if let cutout = SubjectCutoutMenu(targetIDs: [asset.id], copyFirst: true, resolveAsset: { _ in asset }) {
+                            Menu {
+                                cutout.buttons { mode in
+                                    if let onExtractSubjectCutout {
+                                        onExtractSubjectCutout(mode)
+                                    } else {
+                                        coordinator.extractSubjectCutouts([asset.id], mode: mode, library: library)
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: SubjectCutoutMenu.symbol)
+                                    .font(.system(size: 13, weight: .medium))
+                            }
+                            .menuStyle(.button)
+                            .buttonStyle(InspectorQuickActionButtonStyle(isDestructive: false))
+                            .menuIndicator(.hidden)
+                            .accessibilityLabel(SubjectCutoutMenu.title)
+                            .charkleTooltip(SubjectCutoutMenu.title, group: "inspector-quick-actions", edge: .top)
+                        }
 
                         Button {
                             Task {

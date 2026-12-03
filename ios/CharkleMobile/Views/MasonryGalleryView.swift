@@ -2708,9 +2708,11 @@ struct MasonryGalleryView: View {
     // MARK: - Multi-Select Floating Dock
 
     private var multiSelectFloatingDock: some View {
-        let extractableCount = displayedAssets.filter {
-            store.selectedAssetIDs.contains($0.id) && $0.hasExtractableLinkMedia
-        }.count
+        let selected = displayedAssets.filter { store.selectedAssetIDs.contains($0.id) }
+        let extractableCount = selected.filter(\.hasExtractableLinkMedia).count
+        let cutoutCount = Set(selected.lazy.filter { !$0.isTrashed }.map { self.store.primaryVersionAsset(for: $0) }
+            .filter(\.supportsSubjectCutout).map(\.id)).count
+        let compactCutoutDock = isCompact && (cutoutCount > 0 || store.isExtractingSubjectCutouts)
 
         return HStack(spacing: MobileTheme.Space.sm) {
             Button {
@@ -2732,6 +2734,45 @@ struct MasonryGalleryView: View {
                 .lineLimit(1)
 
             Spacer(minLength: 2)
+
+            if store.isExtractingSubjectCutouts {
+                Button {
+                    MobileHaptics.light()
+                    store.cancelSubjectCutouts()
+                } label: {
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.mini)
+                        if store.cutoutTotalCount > 0 {
+                            Text("\(store.cutoutCompletedCount)/\(store.cutoutTotalCount)")
+                                .monospacedDigit()
+                        }
+                    }
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                }
+                .disabled(!store.canCancelSubjectCutouts)
+                .accessibilityLabel("停止提取主体")
+                .accessibilityValue("已完成 \(store.cutoutCompletedCount)/\(store.cutoutTotalCount) 项")
+            } else if cutoutCount > 0 {
+                MobileSubjectCutoutMenu(
+                    store: store, ids: selected.map(\.id), copyPlacement: .hidden, eligibleCount: cutoutCount,
+                    onFinished: { outcome in
+                        guard store.isMultiSelectMode, !outcome.savedRequestIDs.isEmpty else { return }
+                        store.selectedAssetIDs.subtract(outcome.savedRequestIDs)
+                        if store.selectedAssetIDs.isEmpty {
+                            store.isMultiSelectMode = false
+                        }
+                    }
+                ) {
+                    if isCompact {
+                        Image(systemName: "person.and.background.dotted")
+                            .font(.system(size: 16, weight: .medium))
+                    } else {
+                        Label("提取主体", systemImage: "person.and.background.dotted")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                }
+            }
 
             if extractableCount > 0 {
                 Button {
@@ -2772,16 +2813,24 @@ struct MasonryGalleryView: View {
             Button {
                 isBatchBoardSheetPresented = true
             } label: {
-                Label("情绪板", systemImage: "rectangle.3.group")
-                    .font(.system(size: 12.5, weight: .medium))
+                if compactCutoutDock {
+                    Label("情绪板", systemImage: "rectangle.3.group").labelStyle(.iconOnly)
+                } else {
+                    Label("情绪板", systemImage: "rectangle.3.group")
+                        .font(.system(size: 12.5, weight: .medium))
+                }
             }
             .disabled(store.selectedAssetIDs.isEmpty)
 
             Button {
                 isBatchFolderSheetPresented = true
             } label: {
-                Label("移动", systemImage: "folder")
-                    .font(.system(size: 12.5, weight: .medium))
+                if compactCutoutDock {
+                    Label("移动", systemImage: "folder").labelStyle(.iconOnly)
+                } else {
+                    Label("移动", systemImage: "folder")
+                        .font(.system(size: 12.5, weight: .medium))
+                }
             }
             .disabled(store.selectedAssetIDs.isEmpty)
 
@@ -3382,6 +3431,10 @@ struct GalleryCardView: View {
             }
 
             Divider()
+
+            if !primaryAsset.isTrashed && primaryAsset.supportsSubjectCutout {
+                MobileSubjectCutoutMenu(store: store, ids: [primaryAsset.id])
+            }
 
             Menu {
                 Button(action: onFindSimilar) {

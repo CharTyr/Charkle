@@ -1,0 +1,41 @@
+{
+  "id": "cross-platform-subject-cutout",
+  "name": "cross-platform-subject-cutout",
+  "title": "跨端快速提取主体与去除背景（Subject Cutout）",
+  "description": "四端优先调用系统级主体分割能力（macOS/iOS Apple Vision、Android GMS ML Kit），无系统能力或无 GMS/NPU 时按需端侧 ONNX 推理（MIT/Apache-2.0 商用模型），统一四种产物语义与批处理契约",
+  "status": "in_progress",
+  "dev_type": "feature",
+  "scope": "cross-platform",
+  "package": "macos",
+  "priority": "P1",
+  "creator": "CharTyr",
+  "assignee": "CharTyr",
+  "createdAt": "2026-12-03",
+  "completedAt": null,
+  "branch": "dev",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-03-windows-subject-cutout",
+    "12-03-android-subject-cutout"
+  ],
+  "parent": null,
+  "relatedFiles": [
+    "Sources/CharkleCore/Contracts/SubjectCutoutModels.swift",
+    "Sources/CharkleCore/Intelligence/SubjectCutoutEngine.swift",
+    "Sources/CharkleCore/LiveCharkleEngine.swift",
+    "Sources/CharkleCore/LiveCharkleEngine+Documents.swift",
+    "Sources/CharkleCanvas/SubjectCutoutMenu.swift",
+    "Sources/CharkleApp/Stores/LibraryStore+SubjectCutout.swift",
+    "Sources/CharkleApp/Views/SubjectCutoutProgressView.swift",
+    "ios/CharkleMobile/Stores/MobileAppStore+SubjectCutout.swift",
+    "ios/CharkleMobile/Views/MobileSubjectCutoutMenu.swift",
+    "Tests/CharkleTests/SubjectCutoutTests.swift",
+    "Tests/CharkleTests/SubjectCutoutUITests.swift"
+  ],
+  "notes": "macOS 与 iOS/iPadOS（共享 Sources/CharkleCore 原生 Apple Vision 实现、五模画廊右键菜单、多选批处理、Quick Look 与检查器）已完成落地并通过全量测试与模拟器构建；Windows 与 Android 子任务单处于 open 待各端承接。",
+  "meta": {}
+}

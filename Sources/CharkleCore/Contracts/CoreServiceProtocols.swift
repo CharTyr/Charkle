@@ -117,6 +117,7 @@ public protocol CharkleEngineProtocol: Sendable {
     func touchCachedOriginals(_ assetIDs: [UUID]) async throws
     func thumbnailURL(for assetID: UUID, tier: ThumbnailTier) async -> URL?
     func originalURL(for assetID: UUID) async throws -> URL
+    func extractSubjectCutout(assetID: UUID, mode: SubjectCutoutMode) async throws -> SubjectCutoutOutput
     func refreshOriginalAfterExternalEdit(assetID: UUID) async throws -> AssetRecord?
     func renameOriginalFile(assetID: UUID, toTitle: String) async throws -> AssetRecord
     func beginPlaybackLease(for assetID: UUID) async -> UUID
@@ -229,6 +230,10 @@ public protocol CharkleEngineProtocol: Sendable {
 }
 
 public extension CharkleEngineProtocol {
+    func extractSubjectCutout(assetID: UUID, mode: SubjectCutoutMode) async throws -> SubjectCutoutOutput {
+        throw SubjectCutoutError.unsupportedAsset
+    }
+
     func renameOriginalFile(assetID: UUID, toTitle: String) async throws -> AssetRecord {
         throw CocoaError(.featureUnsupported)
     }

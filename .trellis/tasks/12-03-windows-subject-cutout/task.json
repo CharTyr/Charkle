@@ -1,0 +1,32 @@
+{
+  "id": "windows-subject-cutout",
+  "name": "windows-subject-cutout",
+  "title": "Windows 快速提取主体与去除背景（ONNX Runtime DirectML + 批处理）",
+  "description": "在 windows/crates/charkle-media 与 charkle-core 落地端侧主体抠图引擎（ort DirectML GPU/CPU 回退 + 按需托管商用模型）及 Fluent 2 五模画廊右键菜单、多选浮条、Quick Look 与批处理进度",
+  "status": "open",
+  "dev_type": "feature",
+  "scope": "windows",
+  "package": "windows",
+  "priority": "P1",
+  "creator": "CharTyr",
+  "assignee": null,
+  "createdAt": "2026-12-03",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "12-03-cross-platform-subject-cutout",
+  "relatedFiles": [
+    "windows/crates/charkle-media/src/video_tools.rs",
+    "windows/crates/charkle-core/src/media/pipeline.rs",
+    "windows/crates/charkle-platform-win/src/lib.rs",
+    "windows/ui/src/features/gallery/GalleryAssetContextMenu.tsx",
+    "windows/ui/src/features/gallery/BatchActionPill.tsx"
+  ],
+  "notes": "对齐 Apple 端 SubjectCutoutMode 四种语义；严禁引入非商用许可模型（如 RMBG-1.4/2.0）。",
+  "meta": {}
+}

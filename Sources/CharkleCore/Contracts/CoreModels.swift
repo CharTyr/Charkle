@@ -1693,6 +1693,12 @@ public struct AssetRecord: Codable, Hashable, Identifiable, Sendable {
         return !linkedOriginalPath.isEmpty
     }
 
+    public var supportsSubjectCutout: Bool {
+        guard !isTrashed, mediaKind == .image else { return false }
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        return ext != "svg" && ext != "ico" && ext != "gif" && ext != "apng"
+    }
+
     public var aspectRatio: Double {
         guard pixelWidth > 0, pixelHeight > 0 else { return 1.0 }
         return Double(pixelWidth) / Double(pixelHeight)

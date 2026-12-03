@@ -29,6 +29,7 @@ public struct CompactIndexGalleryView: View {
     public let onMergeIntoVersionStack: ([UUID], UUID?) -> Void
     public let onSetPrimaryVersion: (UUID) -> Void
     public let onUnstackVersion: (UUID) -> Void
+    public let onExtractSubjectCutout: ([UUID], SubjectCutoutMode) -> Void
     public let onRetagAssets: ([UUID]) -> Void
     public let onRequestPermanentDelete: ([UUID]) -> Void
     public let onPasteIntoCurrentFolder: () -> Void
@@ -96,6 +97,7 @@ public struct CompactIndexGalleryView: View {
         onMergeIntoVersionStack: @escaping ([UUID], UUID?) -> Void,
         onSetPrimaryVersion: @escaping (UUID) -> Void,
         onUnstackVersion: @escaping (UUID) -> Void,
+        onExtractSubjectCutout: @escaping ([UUID], SubjectCutoutMode) -> Void = { _, _ in },
         onRetagAssets: @escaping ([UUID]) -> Void,
         onRequestPermanentDelete: @escaping ([UUID]) -> Void,
         onPasteIntoCurrentFolder: @escaping () -> Void,
@@ -119,6 +121,7 @@ public struct CompactIndexGalleryView: View {
         self.onMergeIntoVersionStack = onMergeIntoVersionStack
         self.onSetPrimaryVersion = onSetPrimaryVersion
         self.onUnstackVersion = onUnstackVersion
+        self.onExtractSubjectCutout = onExtractSubjectCutout
         self.onRetagAssets = onRetagAssets
         self.onRequestPermanentDelete = onRequestPermanentDelete
         self.onPasteIntoCurrentFolder = onPasteIntoCurrentFolder
@@ -902,6 +905,15 @@ public struct CompactIndexGalleryView: View {
                     }
                 } label: {
                     Label("版本", systemImage: "square.stack.3d.up")
+                }
+            }
+
+            let cutout = SubjectCutoutMenu(targetIDs: targets, resolveAsset: library.primaryVersionAsset(for:))
+            if let cutout {
+                Menu {
+                    cutout.buttons { onExtractSubjectCutout(targets, $0) }
+                } label: {
+                    Label(SubjectCutoutMenu.title, systemImage: SubjectCutoutMenu.symbol)
                 }
             }
 

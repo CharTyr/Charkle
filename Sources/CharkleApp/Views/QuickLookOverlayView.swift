@@ -776,7 +776,8 @@ public struct QuickLookOverlayView: View {
                         : coordinator.quickLookPlaylist + [target.id]
                     coordinator.openQuickLook(assetID: target.id, playlist: playlist)
                 },
-                onRequestCloseQuickLook: performDismiss
+                onRequestCloseQuickLook: performDismiss,
+                onExtractSubjectCutout: extractSubjectCutout
             )
             .frame(width: effectiveInspectorWidth)
             .frame(maxHeight: .infinity)
@@ -1008,6 +1009,15 @@ public struct QuickLookOverlayView: View {
             switch asset.mediaKind {
             case .image, .designFile:
                 zoomableImageStage
+                    .contextMenu {
+                        if let subjectCutoutMenu {
+                            Menu {
+                                subjectCutoutMenu.buttons(perform: extractSubjectCutout)
+                            } label: {
+                                Label(SubjectCutoutMenu.title, systemImage: SubjectCutoutMenu.symbol)
+                            }
+                        }
+                    }
             case .animatedImage:
                 if let url = originalURL {
                     interactiveTransformedSurface {
@@ -1057,6 +1067,16 @@ public struct QuickLookOverlayView: View {
             case .webBookmark:
                 webBookmarkDetailCard
             }
+        }
+    }
+
+    private var subjectCutoutMenu: SubjectCutoutMenu? {
+        SubjectCutoutMenu(targetIDs: [asset.id], copyFirst: true, resolveAsset: { _ in asset })
+    }
+
+    private func extractSubjectCutout(_ mode: SubjectCutoutMode) {
+        coordinator.extractSubjectCutouts([asset.id], mode: mode, library: library, previewing: asset.id) {
+            visualComparePair = nil
         }
     }
 
@@ -1700,6 +1720,23 @@ public struct QuickLookOverlayView: View {
                     .fixedSize()
                     .accessibilityLabel("加入情绪板")
                     .charkleTooltip("加入情绪板", group: "quicklook-hud", edge: .top)
+
+                    if let subjectCutoutMenu {
+                        Menu {
+                            subjectCutoutMenu.buttons(perform: extractSubjectCutout)
+                        } label: {
+                            Image(systemName: SubjectCutoutMenu.symbol)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.9))
+                                .frame(width: 28, height: 28)
+                        }
+                        .menuStyle(.button)
+                        .buttonStyle(CharkleMenuTriggerButtonStyle())
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .accessibilityLabel(SubjectCutoutMenu.title)
+                        .charkleTooltip(SubjectCutoutMenu.title, group: "quicklook-hud", edge: .top)
+                    }
                 }
 
                 if originalURL != nil {

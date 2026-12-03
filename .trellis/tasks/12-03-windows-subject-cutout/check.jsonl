@@ -1,0 +1,2 @@
+{"file": ".trellis/tasks/12-03-windows-subject-cutout/prd.md", "reason": "Windows 端验收标准与商用模型合规检查"}
+{"file": ".trellis/spec/windows/index.md", "reason": "Windows 零 Base64 IPC 与 verify-windows.ps1 门禁"}

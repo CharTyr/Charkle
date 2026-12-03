@@ -795,6 +795,13 @@ struct AssetDetailView: View {
                     Task { await store.copyAssetToPasteboard(currentAsset) }
                 }
 
+                if currentAsset.supportsSubjectCutout && !currentAsset.isTrashed {
+                    let sourceID = currentAsset.id
+                    MobileSubjectCutoutMenu(store: store, ids: [sourceID], copyPlacement: .first) { outcome in
+                        showSubjectCutoutVersion(outcome, from: sourceID)
+                    }
+                }
+
                 Divider()
 
                 let siblings = store.stackMembers(for: currentAsset)
@@ -1083,7 +1090,10 @@ struct AssetDetailView: View {
     // MARK: - iOS Photos-Style 3-Part Bottom Bar (Share Circle · Center Pill · Trash Circle)
 
     private var photosBottomBar: some View {
-        HStack(spacing: 14) {
+        let showsCutoutControl = currentAsset.supportsSubjectCutout && !currentAsset.isTrashed
+        let compactCutoutBar = isCompactLayout && showsCutoutControl
+        let controlWidth: CGFloat = compactCutoutBar && isCurrentAssetLongStrip ? 38 : 44
+        return HStack(spacing: compactCutoutBar ? 2 : 14) {
             // Left circle: Share
             Button {
                 Task { await prepareAndShareOriginal() }
@@ -1107,7 +1117,7 @@ struct AssetDetailView: View {
             Spacer(minLength: 4)
 
             // Center floating capsule: Rating · Info · Rotate/Flip Transform
-            HStack(spacing: 6) {
+            HStack(spacing: compactCutoutBar ? 3 : 6) {
                 Button {
                     MobileHaptics.light()
                     withAnimation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion)) {
@@ -1128,7 +1138,7 @@ struct AssetDetailView: View {
                                 .foregroundStyle(MobileTheme.starGold)
                         }
                     }
-                    .frame(minWidth: 44, minHeight: 38)
+                    .frame(minWidth: controlWidth, minHeight: 38)
                     .padding(.horizontal, currentAsset.rating > 0 ? 4 : 0)
                     .background(
                         activeUtilityDrawer == .rating ? MobileTheme.accentSoft(for: colorScheme) : .clear,
@@ -1155,7 +1165,7 @@ struct AssetDetailView: View {
                                 ? MobileTheme.accent(for: colorScheme)
                                 : .primary
                         )
-                        .frame(width: 44, height: 38)
+                        .frame(width: controlWidth, height: 38)
                         .background(
                             (horizontalSizeClass == .regular && isInspectorVisible)
                                 ? MobileTheme.accentSoft(for: colorScheme)
@@ -1180,7 +1190,7 @@ struct AssetDetailView: View {
                                     ? MobileTheme.accent(for: colorScheme)
                                     : .primary
                             )
-                            .frame(width: 44, height: 38)
+                            .frame(width: controlWidth, height: 38)
                             .background(
                                 (previewTransform.hasActiveTransform || activeUtilityDrawer == .transform)
                                     ? MobileTheme.accentSoft(for: colorScheme)
@@ -1190,6 +1200,19 @@ struct AssetDetailView: View {
                     }
                     .buttonStyle(MobileTactileButtonStyle())
                     .accessibilityLabel("旋转与翻转")
+                }
+
+                if showsCutoutControl {
+                    let sourceID = currentAsset.id
+                    MobileSubjectCutoutMenu(
+                        store: store, ids: [sourceID], copyPlacement: .first,
+                        onFinished: { showSubjectCutoutVersion($0, from: sourceID) }
+                    ) {
+                        Image(systemName: "person.and.background.dotted")
+                            .font(.system(size: 17, weight: .medium))
+                            .frame(width: controlWidth, height: 38)
+                    }
+                    .foregroundStyle(.primary)
                 }
 
                 if currentAsset.supportsVideoClipStudio {
@@ -1233,7 +1256,7 @@ struct AssetDetailView: View {
                             .foregroundStyle(
                                 preferLongStripFitWidth ? MobileTheme.accent(for: colorScheme) : .primary
                             )
-                            .frame(width: 44, height: 38)
+                            .frame(width: controlWidth, height: 38)
                             .background(
                                 preferLongStripFitWidth ? MobileTheme.accentSoft(for: colorScheme) : .clear,
                                 in: Capsule()
@@ -1243,7 +1266,7 @@ struct AssetDetailView: View {
                     .accessibilityLabel(preferLongStripFitWidth ? "切回适配全屏" : "切回长图全宽滚动")
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, compactCutoutBar ? 8 : 10)
             .padding(.vertical, 4)
             .charkleFloatingCapsule()
 
@@ -1508,6 +1531,7 @@ struct AssetDetailView: View {
                                 isMediaStageZoomed = zoomed
                             }
                         },
+                        onSubjectCutoutFinished: { showSubjectCutoutVersion($0, from: asset.id) },
                         onSingleTap: {
                             if isCompactLayout {
                                 // iPhone: a tap on the image flips between standard and cinema (black, bars hidden).
@@ -1644,22 +1668,29 @@ struct AssetDetailView: View {
         }
         if let found = store.similarResults.first(where: { $0.asset.id == nextID })?.asset
             ?? store.liveAsset(id: nextID) {
-            pageIndexByID[found.id] = pageAssets.count
-            pageAssets.append(found)
-            currentAssetID = found.id
-            pagedAssetID = found.id
+            navigateToAsset(found)
         } else {
             Task {
                 if let fetched = try? await store.engine.fetchAsset(id: nextID) {
-                    if pageIndexByID[fetched.id] == nil {
-                        pageIndexByID[fetched.id] = pageAssets.count
-                        pageAssets.append(fetched)
-                    }
-                    currentAssetID = fetched.id
-                    pagedAssetID = fetched.id
+                    navigateToAsset(fetched)
                 }
             }
         }
+    }
+
+    private func navigateToAsset(_ asset: AssetRecord) {
+        if pageIndexByID[asset.id] == nil {
+            pageIndexByID[asset.id] = pageAssets.count
+            pageAssets.append(asset)
+        }
+        currentAssetID = asset.id
+        pagedAssetID = asset.id
+    }
+
+    private func showSubjectCutoutVersion(_ outcome: SubjectCutoutBatchOutcome, from sourceID: UUID) {
+        guard isDetailOnScreen, currentAssetID == sourceID, let asset = outcome.newPrimaryAsset else { return }
+        visualComparePair = nil
+        navigateToAsset(asset)
     }
 
     private func prefetchAdjacentPreviews(around assetID: UUID) {
@@ -1934,6 +1965,7 @@ private struct AssetStageContentView: View {
     let onBlockPagingChanged: (Bool) -> Void
     let onRequestVisualDiff: (UUID, UUID) -> Void
     let onZoomInteractionChanged: (Bool) -> Void
+    let onSubjectCutoutFinished: (SubjectCutoutBatchOutcome) -> Void
     let onSingleTap: () -> Void
     let playbackBridge: MobileVideoPlaybackBridge
     var visualComparePair: MobileVisualComparePair? = nil
@@ -2128,6 +2160,14 @@ private struct AssetStageContentView: View {
                                 onZoomInteractionChanged: onZoomInteractionChanged,
                                 onSingleTap: onSingleTap
                             )
+                            .contextMenu {
+                                if isActivePage && !asset.isTrashed && asset.supportsSubjectCutout {
+                                    MobileSubjectCutoutMenu(
+                                        store: store, ids: [asset.id], copyPlacement: .first,
+                                        onFinished: onSubjectCutoutFinished
+                                    )
+                                }
+                            }
                         } else {
                             ProgressView("正在加载高清预览…")
                                 .font(.system(size: 13))

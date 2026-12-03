@@ -83,43 +83,50 @@ public nonisolated struct IntelligenceEngine: Sendable {
         includeOCR: Bool = true,
         includeFeaturePrint: Bool = true
     ) async -> LocalAnalysisResult {
-        guard await Self.visionGate.acquire() else {
-            return LocalAnalysisResult()
+        let result = try? await Self.runVision {
+            guard let image = MediaPipeline.raster(thumbnailURL)?.poster else {
+                return LocalAnalysisResult()
+            }
+            let text: String
+            let featurePrint: Data?
+            if includeOCR && includeFeaturePrint {
+                (text, featurePrint) = VisionAnalyzer.analyzeSync(in: image)
+            } else if includeOCR {
+                text = VisionAnalyzer.recognizeTextSync(in: image)
+                featurePrint = nil
+            } else if includeFeaturePrint {
+                text = ""
+                featurePrint = VisionAnalyzer.generateFeaturePrint(for: image)
+            } else {
+                text = ""
+                featurePrint = nil
+            }
+            let colors = includeColors ? ColorExtractor.extractDominantColors(from: image) : []
+            return LocalAnalysisResult(
+                dominantColors: colors,
+                ocrText: text.isEmpty ? nil : text,
+                featurePrintData: featurePrint
+            )
         }
-        if Task.isCancelled {
-            await Self.visionGate.release()
-            return LocalAnalysisResult()
+        return result ?? LocalAnalysisResult()
+    }
+
+    static func runVision<Output: Sendable>(
+        _ operation: @escaping @Sendable () throws -> Output
+    ) async throws -> Output {
+        guard await visionGate.acquire() else { throw CancellationError() }
+        guard !Task.isCancelled else {
+            await visionGate.release()
+            throw CancellationError()
         }
-        let result: LocalAnalysisResult = await withCheckedContinuation { continuation in
-            Self.visionQueue.async {
-                guard let image = MediaPipeline.raster(thumbnailURL)?.poster else {
-                    continuation.resume(returning: LocalAnalysisResult())
-                    return
-                }
-                let text: String
-                let featurePrint: Data?
-                if includeOCR && includeFeaturePrint {
-                    (text, featurePrint) = VisionAnalyzer.analyzeSync(in: image)
-                } else if includeOCR {
-                    text = VisionAnalyzer.recognizeTextSync(in: image)
-                    featurePrint = nil
-                } else if includeFeaturePrint {
-                    text = ""
-                    featurePrint = VisionAnalyzer.generateFeaturePrint(for: image)
-                } else {
-                    text = ""
-                    featurePrint = nil
-                }
-                let colors = includeColors ? ColorExtractor.extractDominantColors(from: image) : []
-                continuation.resume(returning: LocalAnalysisResult(
-                    dominantColors: colors,
-                    ocrText: text.isEmpty ? nil : text,
-                    featurePrintData: featurePrint
-                ))
+        let result: Result<Output, Error> = await withCheckedContinuation { continuation in
+            visionQueue.async {
+                continuation.resume(returning: Result(catching: operation))
             }
         }
-        await Self.visionGate.release()
-        return result
+        await visionGate.release()
+        try Task.checkCancellation()
+        return try result.get()
     }
 
     func provider(for config: AIProviderConfig) throws -> (any CloudAIProvider)? {

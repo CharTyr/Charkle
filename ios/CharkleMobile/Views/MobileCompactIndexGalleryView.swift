@@ -1271,6 +1271,10 @@ private struct CompactItemCellView: View {
 
             Divider()
 
+            if !primaryAsset.isTrashed && primaryAsset.supportsSubjectCutout {
+                MobileSubjectCutoutMenu(store: store, ids: [primaryAsset.id])
+            }
+
             Menu {
                 Button {
                     onFindSimilar(primaryAsset)

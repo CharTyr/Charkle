@@ -1,0 +1,5 @@
+{"file": ".trellis/tasks/12-03-cross-platform-subject-cutout/prd.md", "reason": "跨端统一产物语义、模型商用合规红线与同步零破坏契约"}
+{"file": ".trellis/tasks/12-03-windows-subject-cutout/prd.md", "reason": "Windows 端需求与验收标准"}
+{"file": ".trellis/tasks/12-03-windows-subject-cutout/design.md", "reason": "Windows 分层架构与 Tauri IPC 设计"}
+{"file": ".trellis/spec/windows/index.md", "reason": "Windows crate 边界、零 Base64 IPC 与验证门禁"}
+{"file": "windows/AGENTS.md", "reason": "Windows 原生壳层与本地引擎不可违背的工程守则"}

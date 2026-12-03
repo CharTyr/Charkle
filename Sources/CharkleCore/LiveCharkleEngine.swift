@@ -3160,12 +3160,25 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             phase: "正在聚类相似版本并评选最高质量…"
         ))
 
+        var transparentIDs = Set<UUID>()
+        for asset in scopedAssets where SmartDeduplicator.needsVisualFingerprint(for: asset.mediaKind) {
+            try Task.checkCancellation()
+            if media.alphaThumbnailURL(for: asset.id, tier: .grid520) != nil {
+                transparentIDs.insert(asset.id)
+            } else if cachedFingerprints[asset.id] != nil,
+                      MediaPipeline.mayHaveAlphaExtension(fileName: asset.fileName),
+                      media.hasPotentiallyUncheckedAlphaOriginal(for: asset.id),
+                      await Self.ensureAlphaThumbnailOffActor(media: media, asset: asset, tier: .grid520) != nil {
+                transparentIDs.insert(asset.id)
+            }
+        }
         let indexed: [SmartDeduplicator.IndexedMediaAsset] = scopedAssets.map { asset in
             SmartDeduplicator.IndexedMediaAsset(
                 asset: asset,
                 fingerprint: cachedFingerprints[asset.id],
                 canonicalBookmarkKey: bookmarkKeys[asset.id],
-                normalizedTextHash: docTextHashes[asset.id]
+                normalizedTextHash: docTextHashes[asset.id],
+                hasTransparency: transparentIDs.contains(asset.id)
             )
         }
 
@@ -3569,6 +3582,150 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             }
             return resolvedLocal
         }
+        return try await resolveRemoteOriginal(for: assetID, initialAsset: initialAsset) { backendTransport, remoteOverride, mode in
+            let result = try await driveSync.downloadOriginal(
+                for: assetID, using: backendTransport, remoteFileIDOverride: remoteOverride
+            )
+            if OriginalDownloadProgress.reporter != nil {
+                Logger(subsystem: "com.charkle.core", category: "OriginalDownload").info(
+                    "Downloaded via \(mode.rawValue, privacy: .public) for \(assetID.uuidString, privacy: .private)"
+                )
+            }
+            _ = try? await fetchAsset(id: assetID)
+            await evictBestEffort(keeping: [assetID], context: "resolveOriginalURL")
+            return result
+        }
+    }
+
+    public func extractSubjectCutout(assetID: UUID, mode: SubjectCutoutMode) async throws -> SubjectCutoutOutput {
+        guard let source = try await database.asset(id: assetID), source.supportsSubjectCutout else {
+            throw SubjectCutoutError.unsupportedAsset
+        }
+        let originalLease = leaseOriginals(for: [assetID])
+        defer { withExtendedLifetime(originalLease) {} }
+        let extracted: SubjectCutoutEngine.Image
+        if let original = media.cachedOriginal(for: source, refreshBookmark: mode != .copyToPasteboard) {
+            extracted = try await SubjectCutoutEngine.extract(from: original, mode: mode)
+        } else if mode == .copyToPasteboard {
+            let data = try await subjectCutoutRemoteOriginalData(for: source)
+            extracted = try await SubjectCutoutEngine.extract(from: data, mode: mode)
+        } else {
+            let original: URL
+            do {
+                original = try await originalURL(for: assetID)
+            } catch {
+                try Task.checkCancellation()
+                throw SubjectCutoutError.sourceUnavailable("原图不可用，请确认文件位置或同步连接后重试。")
+            }
+            extracted = try await SubjectCutoutEngine.extract(from: original, mode: mode)
+        }
+
+        if mode == .copyToPasteboard {
+            return SubjectCutoutOutput(
+                sourceAssetID: assetID, createdAsset: nil, pngData: extracted.pngData,
+                pixelWidth: extracted.pixelWidth, pixelHeight: extracted.pixelHeight,
+                versionNumber: nil, keptPinnedPrimary: false
+            )
+        }
+
+        let suffix = "（主体）"
+        let inputStem = (source.fileName as NSString).deletingPathExtension
+        let baseStem = inputStem.hasSuffix(suffix) ? String(inputStem.dropLast(suffix.count)) : inputStem
+        let ending = suffix + ".png"
+        var remainingBytes = 255 - ending.utf8.count
+        let stem = baseStem.prefix(140 - ending.count).prefix { character in
+            remainingBytes -= String(character).utf8.count
+            return remainingBytes >= 0
+        }
+        let fileName = MediaPipeline.cleanFileName("\(stem)\(ending)")
+        let prepared = try await prepare(.imageData(extracted.pngData, suggestedName: fileName, sourceURL: nil), folderID: source.folderID)
+        var didCommit = false
+        defer { if !didCommit { media.removeFiles(for: prepared.asset) } }
+        try Task.checkCancellation()
+
+        let config = await syncConfig()
+        let commit: @Sendable (isolated LibraryDatabase) throws -> AssetRecord = { store in
+            try Task.checkCancellation()
+            guard let latest = try store.asset(id: assetID), latest.supportsSubjectCutout else {
+                throw SubjectCutoutError.unsupportedAsset
+            }
+            guard latest.contentHash == source.contentHash else {
+                throw SubjectCutoutError.sourceUnavailable("原图内容已更改，请重新提取主体。")
+            }
+            var item = prepared
+            item.asset.title = latest.title.hasSuffix(suffix) ? latest.title : latest.title + suffix
+            item.asset.folderID = latest.folderID
+            item.asset.tags = latest.tags
+            item.asset.rating = latest.rating
+            if let url = latest.sourceURL, !url.hasPrefix("/"), URL(string: url)?.isFileURL != true {
+                item.asset.sourceURL = url
+            }
+            item.asset.sourceDomain = latest.sourceDomain
+            item.asset.notes = latest.notes
+            var exif = latest.richMetadata?.photoExif
+            exif?.latitude = nil
+            exif?.longitude = nil
+            exif?.altitudeMeters = nil
+            let ai = latest.richMetadata?.aiGeneration
+            if exif != nil || ai != nil {
+                item.asset.richMetadata = AssetRichMetadata(photoExif: exif, aiGeneration: ai)
+            }
+            return try Self.commit(item, in: store, syncConfig: config)
+        }
+
+        let created: AssetRecord
+        var keptPinnedPrimary = false
+        if mode == .newVersion {
+            let stack = try await manageVersionStack(
+                .join(assetID: prepared.asset.id, targetAssetOrGroupID: source.versionGroupID ?? source.id,
+                      changeNote: "去除背景", pinAsPrimary: false, adoptTargetFolder: true),
+                inserting: VersionStackInsertion(sourceID: source.id, asset: prepared.asset, commit: commit)
+            )
+            didCommit = true
+            guard let member = stack.members.first(where: { $0.id == prepared.asset.id }) else {
+                throw SubjectCutoutError.processingFailed("无法读取新建的主体版本。")
+            }
+            created = member
+            keptPinnedPrimary = stack.keptPinnedPrimary
+        } else {
+            created = try await database.transaction { store in try commit(store) }
+            didCommit = true
+        }
+        await evictBestEffort(keeping: [created.id], context: "extractSubjectCutout")
+        return SubjectCutoutOutput(
+            sourceAssetID: assetID, createdAsset: created, pngData: nil,
+            pixelWidth: extracted.pixelWidth, pixelHeight: extracted.pixelHeight,
+            versionNumber: created.versionStack?.versionNumber, keptPinnedPrimary: keptPinnedPrimary
+        )
+    }
+
+    private func subjectCutoutRemoteOriginalData(for source: AssetRecord) async throws -> Data {
+        do {
+            return try await resolveRemoteOriginal(for: source.id, initialAsset: source) { transport, remoteOverride, _ in
+                guard let remoteID = remoteOverride ?? source.driveFileID else {
+                    throw DriveTransportError.fileNotFound(source.id.uuidString)
+                }
+                let data = try await transport.downloadData(fileID: remoteID)
+                try Task.checkCancellation()
+                guard let latest = try await database.asset(id: source.id), latest.supportsSubjectCutout,
+                      remoteOverride != nil || latest.driveFileID == remoteID,
+                      latest.contentHash == source.contentHash,
+                      source.contentHash.isEmpty || SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == source.contentHash else {
+                    throw DriveTransportError.invalidResponse("原文件内容与素材记录不一致，请同步素材库后重试。")
+                }
+                return data
+            }
+        } catch {
+            try Task.checkCancellation()
+            throw SubjectCutoutError.sourceUnavailable("原图不可用，请确认文件位置或同步连接后重试。")
+        }
+    }
+
+    private func resolveRemoteOriginal<Original: Sendable>(
+        for assetID: UUID,
+        initialAsset: AssetRecord?,
+        resolve: (any DriveTransport, String?, DriveTransportMode) async throws -> Original
+    ) async throws -> Original {
         let config = await syncConfig()
         let orderedBackends = config.enabledBackends.sorted { ($0.isPrimary ? 0 : 1) < ($1.isPrimary ? 0 : 1) }
         var lastError: Error?
@@ -3588,19 +3745,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                     guard let binding = map[assetID.uuidString] else { continue }
                     remoteOverride = binding.id
                 }
-                let result = try await driveSync.downloadOriginal(
-                    for: assetID,
-                    using: backendTransport,
-                    remoteFileIDOverride: remoteOverride
-                )
-                if OriginalDownloadProgress.reporter != nil {
-                    Logger(subsystem: "com.charkle.core", category: "OriginalDownload").info(
-                        "Downloaded via \(profile.mode.rawValue, privacy: .public) for \(assetID.uuidString, privacy: .private)"
-                    )
-                }
-                _ = try? await fetchAsset(id: assetID)
-                await evictBestEffort(keeping: [assetID], context: "resolveOriginalURL")
-                return result
+                return try await resolve(backendTransport, remoteOverride, profile.mode)
             } catch {
                 try Task.checkCancellation()
                 lastError = error

@@ -31,10 +31,11 @@ struct OriginalDownloadActivityView: View {
         let transferred = batch.items.reduce(Int64(0)) { $0 + $1.bytes }
         let useBytes = hasBytes && batch.items.allSatisfy { $0.totalBytes > 0 }
         let completed = "\(batch.completed)/\(batch.items.count) 项"
+        let separator = batch.source == .subjectCutout ? "；" : " · "
         let summary = if useBytes {
-            "\(completed) · \(formatBytes(transferred)) / \(formatBytes(total))"
+            "\(completed)\(separator)\(formatBytes(transferred)) / \(formatBytes(total))"
         } else if hasBytes {
-            "\(completed) · 已下载 \(formatBytes(transferred))"
+            "\(completed)\(separator)已下载 \(formatBytes(transferred))"
         } else {
             completed
         }

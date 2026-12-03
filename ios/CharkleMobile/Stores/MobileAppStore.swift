@@ -344,6 +344,16 @@ final class MobileAppStore {
     var activeRetagBatchID: UUID?
     static let quickLookPreferencesDefaultsKey = "com.charkle.mobile.quickLookPreviewPreferences"
 
+    // MARK: - Subject Cutout
+    var cutoutAssetIDs: Set<UUID> = []
+    var cutoutCompletedCount = 0
+    var cutoutTotalCount = 0
+    var showsSubjectCutoutProgress = false
+    var canCancelSubjectCutouts = false
+    var isExtractingSubjectCutouts: Bool { !cutoutAssetIDs.isEmpty }
+    @ObservationIgnored
+    var subjectCutoutTask: Task<SubjectCutoutBatchOutcome, Never>?
+
     // MARK: - Capture & UI Feedback
     enum RenameFileWithTitle: String {
         case ask, always

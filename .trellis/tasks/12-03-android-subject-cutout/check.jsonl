@@ -1,0 +1,2 @@
+{"file": ".trellis/tasks/12-03-android-subject-cutout/prd.md", "reason": "Android 双轨推理、noBackupFilesDir 与商用模型验收"}
+{"file": ".trellis/spec/android/index.md", "reason": "Android UniFFI 解耦与 verify-android.sh 门禁"}

@@ -115,6 +115,13 @@ public final class LibraryStore {
     public var enrichTotalCount: Int = 0
     public var enrichEngineLabel: String = ""
     public var isEnrichingTags: Bool { !enrichingAssetIDs.isEmpty }
+
+    public var cutoutAssetIDs: Set<UUID> = []
+    public var cutoutCompletedCount: Int = 0
+    public var cutoutTotalCount: Int = 0
+    public var isExtractingSubjectCutouts: Bool { !cutoutAssetIDs.isEmpty }
+    @ObservationIgnored var subjectCutoutTask: Task<SubjectCutoutBatchOutcome, Never>?
+    @ObservationIgnored var subjectCutoutDownload: OriginalDownloadCenter.Request?
     public var lastError: String?
 
     @ObservationIgnored private var inspectorContextTask: Task<Void, Never>?
@@ -128,7 +135,7 @@ public final class LibraryStore {
     @ObservationIgnored private var retagTask: Task<RetagBatchOutcome, Never>?
     @ObservationIgnored private var activeRetagBatchID: UUID?
     @ObservationIgnored private var assetsRequestGeneration: UInt64 = 0
-    @ObservationIgnored private var fullRefreshGeneration: UInt64 = 0
+    @ObservationIgnored private(set) var fullRefreshGeneration: UInt64 = 0
     @ObservationIgnored private var minimalRefreshGeneration: UInt64 = 0
     @ObservationIgnored private var semanticSearchGeneration: UInt64 = 0
     @ObservationIgnored private var semanticEnhancementDelayTask: Task<Void, Never>?
@@ -137,6 +144,8 @@ public final class LibraryStore {
     @ObservationIgnored private var activeRefreshAllTask: Task<Void, Never>?
     @ObservationIgnored private var activeRefreshAssetsTask: Task<Void, Never>?
     @ObservationIgnored private var enrichmentDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored let cutoutPasteboard: NSPasteboard
     @ObservationIgnored private var enrichmentObserver: NSObjectProtocol?
     @ObservationIgnored private var appDidBecomeActiveObserver: NSObjectProtocol?
     @ObservationIgnored private var linkedOriginalRefreshTask: Task<Void, Never>?
@@ -167,9 +176,16 @@ public final class LibraryStore {
     /// Accumulated manual/accepted tag usage frequency keyed by lowercased tag name.
     public var tagUsageFrequencies: [String: Int] { tagUsageFrequency }
 
-    public init(engine: any CharkleEngineProtocol, coordinator: AppCoordinatorStore? = nil) {
+    public init(
+        engine: any CharkleEngineProtocol,
+        coordinator: AppCoordinatorStore? = nil,
+        notificationCenter: NotificationCenter = .default,
+        cutoutPasteboard: NSPasteboard = .general
+    ) {
         self.coordinator = coordinator
         self.engine = engine
+        self.notificationCenter = notificationCenter
+        self.cutoutPasteboard = cutoutPasteboard
         self.thumbnailLoader = ThumbnailImageLoader(engine: engine)
         self.originalDownloads = OriginalDownloadCenter(lease: { engine.leaseOriginals(for: $0) }) {
             try await engine.originalURL(for: $0)
@@ -186,7 +202,7 @@ public final class LibraryStore {
            let restoredSort = CharkleCore.SortOrder(rawValue: rawSort) {
             self.filter.sortBy = restoredSort
         }
-        self.enrichmentObserver = NotificationCenter.default.addObserver(
+        self.enrichmentObserver = notificationCenter.addObserver(
             forName: CharkleCoreNotifications.libraryDidEnrichInBackground,
             object: nil,
             queue: .main
@@ -196,7 +212,7 @@ public final class LibraryStore {
                 self.scheduleCoalescedEnrichmentRefresh()
             }
         }
-        self.appDidBecomeActiveObserver = NotificationCenter.default.addObserver(
+        self.appDidBecomeActiveObserver = notificationCenter.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
@@ -218,12 +234,13 @@ public final class LibraryStore {
         linkedOriginalRefreshTask?.cancel()
         pasteboardPreparation?.cancel()
         pasteboardLeaseMonitor?.cancel()
+        cancelSubjectCutouts()
         stopOriginalsWatcherForTermination()
         if let observer = enrichmentObserver {
-            NotificationCenter.default.removeObserver(observer)
+            notificationCenter.removeObserver(observer)
         }
         if let activeObserver = appDidBecomeActiveObserver {
-            NotificationCenter.default.removeObserver(activeObserver)
+            notificationCenter.removeObserver(activeObserver)
         }
     }
 
@@ -322,6 +339,7 @@ public final class LibraryStore {
     /// remain instant at minimal RAM.
     public func enterMinimalCaptureMode() {
         isMinimalCaptureMode = true
+        cancelSubjectCutouts()
         linkedOriginalRefreshTask?.cancel()
         linkedOriginalRefreshTask = nil
         originalsWatcher?.stop()
@@ -758,6 +776,23 @@ public final class LibraryStore {
         } else {
             UserDefaults.standard.set(normalized.map(\.uuidString), forKey: Self.customAssetOrderDefaultsKey)
         }
+    }
+
+    func placeSubjectCutoutsAfterSources(_ outputs: [SubjectCutoutOutput]) {
+        guard !isMinimalCaptureMode, filter.sortBy == .custom else { return }
+        let baseline = CustomAssetOrderEngine.buildFullBaselineOrder(
+            visibleAssets: assets,
+            allNonTrashedAssets: allAssetsByID.values.filter { !$0.isTrashed },
+            previousSortBy: .custom,
+            previousCustomOrder: customAssetOrder
+        )
+        var creationsBySource: [UUID: [UUID]] = [:]
+        for output in outputs {
+            guard let created = output.createdAsset else { continue }
+            creationsBySource[primaryVersionAssetID(for: output.sourceAssetID), default: []].append(created.id)
+        }
+        customAssetOrder = baseline.flatMap { [$0] + (creationsBySource[$0] ?? []) }
+        persistCustomAssetOrder(customAssetOrder)
     }
 
     private func persistSortOrder(_ sortBy: CharkleCore.SortOrder) {
@@ -1683,7 +1718,7 @@ public final class LibraryStore {
         )
     }
 
-    private func deduplicatedPrimaryAssetIDs(for ids: [UUID]) -> [UUID] {
+    func deduplicatedPrimaryAssetIDs(for ids: [UUID]) -> [UUID] {
         OriginalExport.deduplicatedPrimaryIDs(for: ids, primaryID: primaryVersionAssetID(for:))
     }
 

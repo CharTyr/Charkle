@@ -660,7 +660,7 @@ public nonisolated struct MediaPipeline: Sendable {
         }
     }
 
-    private func resolveLinkedDescriptor(for id: UUID) -> URL? {
+    private func resolveLinkedDescriptor(for id: UUID, refreshBookmark: Bool = true) -> URL? {
         if let cached = linkedResolutionCache.lookup(id) {
             guard let url = cached, Self.isUsableLinkedFile(url) else { return nil }
             return url
@@ -691,6 +691,7 @@ public nonisolated struct MediaPipeline: Sendable {
                 let resolved = resolvedRaw.resolvingSymlinksInPath().standardizedFileURL
                 if Self.isUsableLinkedFile(resolved) {
                     if resolved.path != descriptor.path || isStale {
+                        guard refreshBookmark else { return resolved }
                         let refreshedBookmark = isStale
                             ? (try? resolved.bookmarkData(options: [.minimalBookmark], includingResourceValuesForKeys: nil, relativeTo: nil))
                             : nil
@@ -710,6 +711,10 @@ public nonisolated struct MediaPipeline: Sendable {
     }
 
     public func resolvedLinkedOriginal(for asset: AssetRecord) -> URL? {
+        resolvedLinkedOriginal(for: asset, refreshBookmark: true)
+    }
+
+    private func resolvedLinkedOriginal(for asset: AssetRecord, refreshBookmark: Bool) -> URL? {
         if let rawPath = asset.linkedOriginalPath, !rawPath.isEmpty {
             let direct = URL(fileURLWithPath: rawPath)
             if Self.isUsableLinkedFile(direct) {
@@ -719,7 +724,7 @@ public nonisolated struct MediaPipeline: Sendable {
         guard asset.isLinkedOriginal || Self.fileExistsFast(linkedDescriptorPath(for: asset.id)) else {
             return nil
         }
-        return resolveLinkedDescriptor(for: asset.id)
+        return resolveLinkedDescriptor(for: asset.id, refreshBookmark: refreshBookmark)
     }
 
     public func storedOriginal(for asset: AssetRecord) -> URL? {
@@ -735,7 +740,11 @@ public nonisolated struct MediaPipeline: Sendable {
     }
 
     public func cachedOriginal(for asset: AssetRecord) -> URL? {
-        storedOriginal(for: asset) ?? resolvedLinkedOriginal(for: asset)
+        cachedOriginal(for: asset, refreshBookmark: true)
+    }
+
+    func cachedOriginal(for asset: AssetRecord, refreshBookmark: Bool) -> URL? {
+        storedOriginal(for: asset) ?? resolvedLinkedOriginal(for: asset, refreshBookmark: refreshBookmark)
     }
 
     func originalSiblingNames(for asset: AssetRecord) -> Set<String> {
@@ -1457,12 +1466,13 @@ public nonisolated struct MediaPipeline: Sendable {
             } else {
                 try removeIfPresent(previewPath)
             }
-            if asset.mediaKind != .audio {
-                asset.dominantColors = ColorExtractor.extractDominantColors(from: grid)
-            }
             let shouldCheckAlpha = (asset.mediaKind == .image || asset.mediaKind == .animatedImage || asset.mediaKind == .designFile)
                 && Self.mayHaveAlphaExtension(fileName: asset.fileName)
-            if shouldCheckAlpha, MediaArtwork.hasTransparency(image) {
+            let hasTransparency = shouldCheckAlpha && MediaArtwork.hasTransparency(image)
+            if asset.mediaKind != .audio {
+                asset.dominantColors = ColorExtractor.extractDominantColors(from: hasTransparency ? image : grid)
+            }
+            if hasTransparency {
                 try writeAlphaSidecars(for: image, assetID: asset.id)
             } else {
                 if shouldCheckAlpha {

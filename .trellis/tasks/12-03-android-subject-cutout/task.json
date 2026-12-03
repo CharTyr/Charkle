@@ -1,0 +1,29 @@
+{
+  "id": "android-subject-cutout",
+  "name": "android-subject-cutout",
+  "title": "Android 快速提取主体与去除背景（GMS ML Kit 优先 + 离线 ONNX 降级）",
+  "description": "Android 端双轨端侧主体抠图：GMS 设备优先调用 ML Kit Subject Segmentation（动态下发零包体膨胀），无 GMS 机型按需下载 Apache-2.0 轻量 ONNX 模型至 noBackupFilesDir 推理，并接入画廊/详情页/多选批处理",
+  "status": "open",
+  "dev_type": "feature",
+  "scope": "android",
+  "package": "android",
+  "priority": "P1",
+  "creator": "CharTyr",
+  "assignee": null,
+  "createdAt": "2026-12-03",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "12-03-cross-platform-subject-cutout",
+  "relatedFiles": [
+    "android/app/build.gradle.kts",
+    "android/rust/charkle-android-ffi/src/lib.rs"
+  ],
+  "notes": "对齐 Apple 端 SubjectCutoutMode 四种语义；无 GMS 国行机型通过 noBackupFilesDir 存放按需下载模型，不污染自动云备份配额。",
+  "meta": {}
+}

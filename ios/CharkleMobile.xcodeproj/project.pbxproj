@@ -58,6 +58,8 @@
 		A10000330000000000000001 /* MobileQuickstartHintStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000330000000000000001 /* MobileQuickstartHintStore.swift */; };
 		A10000340000000000000001 /* MobileQuickstartViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000340000000000000001 /* MobileQuickstartViews.swift */; };
 		A10000350000000000000001 /* MobileLibraryRecoveryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000350000000000000001 /* MobileLibraryRecoveryView.swift */; };
+		A10000360000000000000001 /* MobileAppStore+SubjectCutout.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000360000000000000001 /* MobileAppStore+SubjectCutout.swift */; };
+		A10000370000000000000001 /* MobileSubjectCutoutMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000370000000000000001 /* MobileSubjectCutoutMenu.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -139,6 +141,8 @@
 		B10000330000000000000001 /* MobileQuickstartHintStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileQuickstartHintStore.swift; sourceTree = "<group>"; };
 		B10000340000000000000001 /* MobileQuickstartViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileQuickstartViews.swift; sourceTree = "<group>"; };
 		B10000350000000000000001 /* MobileLibraryRecoveryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileLibraryRecoveryView.swift; sourceTree = "<group>"; };
+		B10000360000000000000001 /* MobileAppStore+SubjectCutout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileAppStore+SubjectCutout.swift"; sourceTree = "<group>"; };
+		B10000370000000000000001 /* MobileSubjectCutoutMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileSubjectCutoutMenu.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -210,6 +214,7 @@
 			children = (
 				B10000330000000000000001 /* MobileQuickstartHintStore.swift */,
 				B10000310000000000000001 /* MobileAppStore+AITagging.swift */,
+				B10000360000000000000001 /* MobileAppStore+SubjectCutout.swift */,
 				B100002F0000000000000001 /* MobileAppStore+CustomOrder.swift */,
 				B100002B0000000000000001 /* MobileAppStore+VideoStudio.swift */,
 				B10000290000000000000001 /* MobileAppStore+InspectorLayout.swift */,
@@ -225,6 +230,7 @@
 			isa = PBXGroup;
 			children = (
 				B10000350000000000000001 /* MobileLibraryRecoveryView.swift */,
+				B10000370000000000000001 /* MobileSubjectCutoutMenu.swift */,
 				B10000340000000000000001 /* MobileQuickstartViews.swift */,
 				B10000320000000000000001 /* MobileAITaggingSettingsView.swift */,
 				B10000300000000000000001 /* MobileGalleryReorder.swift */,
@@ -396,6 +402,8 @@
 				A10000350000000000000001 /* MobileLibraryRecoveryView.swift in Sources */,
 				A10000320000000000000001 /* MobileAITaggingSettingsView.swift in Sources */,
 				A10000310000000000000001 /* MobileAppStore+AITagging.swift in Sources */,
+				A10000360000000000000001 /* MobileAppStore+SubjectCutout.swift in Sources */,
+				A10000370000000000000001 /* MobileSubjectCutoutMenu.swift in Sources */,
 				A10000300000000000000001 /* MobileGalleryReorder.swift in Sources */,
 				A100002F0000000000000001 /* MobileAppStore+CustomOrder.swift in Sources */,
 				A100002E0000000000000001 /* MobileVideoDownloadSheet.swift in Sources */,

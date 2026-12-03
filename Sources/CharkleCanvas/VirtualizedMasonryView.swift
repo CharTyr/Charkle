@@ -716,6 +716,8 @@ public struct MasonryCallbacks {
     public var onTogglePinOffline: ([UUID], Bool) -> Void
     public var onCopyColorHex: (String) -> Void
     public var onRevealInFinder: (UUID) -> Void
+    public var onExtractSubjectCutout: ([UUID], SubjectCutoutMode) -> Void
+    public var resolveSubjectCutoutAsset: ((UUID) -> AssetRecord?)?
     public var onOpenWithDefaultApp: ([UUID]) -> Void
     public var onCopyAssets: ([UUID]) -> Void
     public var onCutAssets: ([UUID]) -> Void
@@ -746,6 +748,8 @@ public struct MasonryCallbacks {
         onTogglePinOffline: @escaping ([UUID], Bool) -> Void = { _, _ in },
         onCopyColorHex: @escaping (String) -> Void = { _ in },
         onRevealInFinder: @escaping (UUID) -> Void = { _ in },
+        onExtractSubjectCutout: @escaping ([UUID], SubjectCutoutMode) -> Void = { _, _ in },
+        resolveSubjectCutoutAsset: ((UUID) -> AssetRecord?)? = nil,
         onOpenWithDefaultApp: @escaping ([UUID]) -> Void = { _ in },
         onCopyAssets: @escaping ([UUID]) -> Void = { _ in },
         onCutAssets: @escaping ([UUID]) -> Void = { _ in },
@@ -774,6 +778,8 @@ public struct MasonryCallbacks {
         self.onTogglePinOffline = onTogglePinOffline
         self.onCopyColorHex = onCopyColorHex
         self.onRevealInFinder = onRevealInFinder
+        self.onExtractSubjectCutout = onExtractSubjectCutout
+        self.resolveSubjectCutoutAsset = resolveSubjectCutoutAsset
         self.onOpenWithDefaultApp = onOpenWithDefaultApp
         self.onCopyAssets = onCopyAssets
         self.onCutAssets = onCutAssets
@@ -5190,6 +5196,19 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
                 })
                 versionItem.submenu = versionSubmenu
                 menu.addItem(versionItem)
+            }
+
+            let cutout = SubjectCutoutMenu(targetIDs: targets) { id in
+                if let resolve = callbacks.resolveSubjectCutoutAsset { return resolve(id) }
+                guard let index = assetIndexByID[id] else { return nil }
+                return assets[index]
+            }
+            if let cutout {
+                menu.addItem(cutout.appKitItem(makeItem: { title, symbol, action in
+                    makeMenuItem(title: title, symbol: symbol, action: action)
+                }) { [weak self] mode in
+                    self?.callbacks.onExtractSubjectCutout(targets, mode)
+                })
             }
 
             // 更多操作 ▸

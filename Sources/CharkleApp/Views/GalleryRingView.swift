@@ -24,6 +24,8 @@ public struct GalleryRingView: View {
     public let onMarkOpened: (UUID) -> Void
     public let onCopyAssets: ([UUID]) -> Void
     public let onRevealInFinder: (UUID) -> Void
+    public let onExtractSubjectCutout: ([UUID], SubjectCutoutMode) -> Void
+    public let resolveSubjectCutoutAsset: ((UUID) -> AssetRecord?)?
     public let onOpenWithDefaultApp: ([UUID]) -> Void
     public let onAddToMoodboard: ([UUID], UUID?) -> Void
     public let onMoveToFolder: ([UUID], UUID?) -> Void
@@ -85,6 +87,8 @@ public struct GalleryRingView: View {
         onMarkOpened: @escaping (UUID) -> Void,
         onCopyAssets: @escaping ([UUID]) -> Void,
         onRevealInFinder: @escaping (UUID) -> Void,
+        onExtractSubjectCutout: @escaping ([UUID], SubjectCutoutMode) -> Void = { _, _ in },
+        resolveSubjectCutoutAsset: ((UUID) -> AssetRecord?)? = nil,
         onOpenWithDefaultApp: @escaping ([UUID]) -> Void = { _ in },
         onAddToMoodboard: @escaping ([UUID], UUID?) -> Void,
         onMoveToFolder: @escaping ([UUID], UUID?) -> Void,
@@ -118,6 +122,8 @@ public struct GalleryRingView: View {
         self.onMarkOpened = onMarkOpened
         self.onCopyAssets = onCopyAssets
         self.onRevealInFinder = onRevealInFinder
+        self.onExtractSubjectCutout = onExtractSubjectCutout
+        self.resolveSubjectCutoutAsset = resolveSubjectCutoutAsset
         self.onOpenWithDefaultApp = onOpenWithDefaultApp
         self.onAddToMoodboard = onAddToMoodboard
         self.onMoveToFolder = onMoveToFolder
@@ -482,9 +488,10 @@ public struct GalleryRingView: View {
         let menu = NSMenu()
         let isDark = colorScheme == .dark
         let targets = [asset.id]
-        let openTargets = selectedAssetIDs.contains(asset.id)
-            ? assets.compactMap { selectedAssetIDs.contains($0.id) ? $0.id : nil }
-            : targets
+        let openAssets = selectedAssetIDs.contains(asset.id)
+            ? assets.filter { selectedAssetIDs.contains($0.id) }
+            : [asset]
+        let openTargets = openAssets.map(\.id)
 
         let addActionImage: (String, NSImage?, @escaping () -> Void) -> NSMenuItem = { title, image, handler in
             let target = RingMenuActionTarget(handler: handler)
@@ -634,6 +641,15 @@ public struct GalleryRingView: View {
                 }
                 versionItem.submenu = versionSub
                 menu.addItem(versionItem)
+            }
+
+            let cutoutAssets = resolveSubjectCutoutAsset == nil ? Dictionary(uniqueKeysWithValues: openAssets.map { ($0.id, $0) }) : [:]
+            if let cutout = SubjectCutoutMenu(targetIDs: openTargets, resolveAsset: resolveSubjectCutoutAsset ?? { cutoutAssets[$0] }) {
+                menu.addItem(cutout.appKitItem(makeItem: { title, symbol, action in
+                    addAction(title, symbol, action)
+                }) { mode in
+                    onExtractSubjectCutout(openTargets, mode)
+                })
             }
 
             // 更多操作 ▸

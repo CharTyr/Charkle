@@ -1061,17 +1061,20 @@ public nonisolated enum SmartDeduplicator {
         public let fingerprint: ClassicalImageFingerprint?
         public let canonicalBookmarkKey: String?
         public let normalizedTextHash: String?
+        public let hasTransparency: Bool
 
         public init(
             asset: AssetRecord,
             fingerprint: ClassicalImageFingerprint? = nil,
             canonicalBookmarkKey: String? = nil,
-            normalizedTextHash: String? = nil
+            normalizedTextHash: String? = nil,
+            hasTransparency: Bool = false
         ) {
             self.asset = asset
             self.fingerprint = fingerprint
             self.canonicalBookmarkKey = canonicalBookmarkKey
             self.normalizedTextHash = normalizedTextHash
+            self.hasTransparency = hasTransparency
         }
     }
 
@@ -1198,6 +1201,10 @@ public nonisolated enum SmartDeduplicator {
             let th = effectiveSensitivity.thresholds
             let maxP = max(th.maxPHashHamming, th.altTightPHash)
             let maxD = max(th.maxDHashHamming, th.altLooseDHash)
+            // Exact copies share alpha even when only one copy has a local sidecar.
+            let transparentReps = Set(repIndices.filter { index in
+                repToMembers[index]?.contains { items[$0].hasTransparency } == true
+            })
 
             let fpReps: [(repPos: Int, itemIdx: Int, fp: ClassicalImageFingerprint)] = repIndices.enumerated().compactMap { pos, itemIdx in
                 guard let fp = items[itemIdx].fingerprint else { return nil }
@@ -1206,6 +1213,7 @@ public nonisolated enum SmartDeduplicator {
 
             func checkVisualPair(_ left: (repPos: Int, itemIdx: Int, fp: ClassicalImageFingerprint),
                                  _ right: (repPos: Int, itemIdx: Int, fp: ClassicalImageFingerprint)) {
+                guard transparentReps.contains(left.itemIdx) == transparentReps.contains(right.itemIdx) else { return }
                 if bucket == .video {
                     if let dA = items[left.itemIdx].asset.durationSeconds,
                        let dB = items[right.itemIdx].asset.durationSeconds,

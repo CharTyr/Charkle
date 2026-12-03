@@ -34,6 +34,8 @@ public struct GalleryFilmstripView: View {
     public let onCopyAssets: ([UUID]) -> Void
     public let onCutAssets: ([UUID]) -> Void
     public let onRevealInFinder: (UUID) -> Void
+    public let onExtractSubjectCutout: ([UUID], SubjectCutoutMode) -> Void
+    public let resolveSubjectCutoutAsset: ((UUID) -> AssetRecord?)?
     public let onOpenWithDefaultApp: ([UUID]) -> Void
     public let onAddToMoodboard: ([UUID], UUID?) -> Void
     public let onMoveToFolder: ([UUID], UUID?) -> Void
@@ -94,6 +96,8 @@ public struct GalleryFilmstripView: View {
         onCopyAssets: @escaping ([UUID]) -> Void = { _ in },
         onCutAssets: @escaping ([UUID]) -> Void = { _ in },
         onRevealInFinder: @escaping (UUID) -> Void = { _ in },
+        onExtractSubjectCutout: @escaping ([UUID], SubjectCutoutMode) -> Void = { _, _ in },
+        resolveSubjectCutoutAsset: ((UUID) -> AssetRecord?)? = nil,
         onOpenWithDefaultApp: @escaping ([UUID]) -> Void = { _ in },
         onAddToMoodboard: @escaping ([UUID], UUID?) -> Void = { _, _ in },
         onMoveToFolder: @escaping ([UUID], UUID?) -> Void = { _, _ in },
@@ -136,6 +140,8 @@ public struct GalleryFilmstripView: View {
         self.onCopyAssets = onCopyAssets
         self.onCutAssets = onCutAssets
         self.onRevealInFinder = onRevealInFinder
+        self.onExtractSubjectCutout = onExtractSubjectCutout
+        self.resolveSubjectCutoutAsset = resolveSubjectCutoutAsset
         self.onOpenWithDefaultApp = onOpenWithDefaultApp
         self.onAddToMoodboard = onAddToMoodboard
         self.onMoveToFolder = onMoveToFolder
@@ -1100,6 +1106,18 @@ public struct GalleryFilmstripView: View {
                     }
                 } label: {
                     Label("版本", systemImage: "square.stack.3d.up")
+                }
+            }
+
+            let resolveCutout = resolveSubjectCutoutAsset ?? { id in
+                id == item.id ? item : assets.first { $0.id == id }
+            }
+            let cutout = SubjectCutoutMenu(targetIDs: targetIDs, resolveAsset: resolveCutout)
+            if let cutout {
+                Menu {
+                    cutout.buttons { onExtractSubjectCutout(targetIDs, $0) }
+                } label: {
+                    Label(SubjectCutoutMenu.title, systemImage: SubjectCutoutMenu.symbol)
                 }
             }
 

@@ -12,6 +12,7 @@ final class OriginalDownloadCenter {
         case drag = "拖出到其他应用"
         case copy = "拷贝到剪贴板"
         case cut = "剪切到剪贴板"
+        case subjectCutout = "提取主体"
     }
 
     nonisolated struct File: Sendable, Identifiable {

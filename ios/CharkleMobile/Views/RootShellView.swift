@@ -144,6 +144,7 @@ struct RootShellView: View {
                         floatingBaseBottomPadding
                             + (store.toast != nil ? 58 : 0)
                             + (store.isEnrichingTags ? 50 : 0)
+                            + (store.showsSubjectCutoutProgress ? 50 : 0)
                     )
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .zIndex(95)
@@ -155,6 +156,17 @@ struct RootShellView: View {
                     .padding(.bottom, floatingBaseBottomPadding + (store.toast != nil ? 58 : 0))
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .zIndex(97)
+            }
+
+            if store.showsSubjectCutoutProgress {
+                ShellSubjectCutoutProgressCapsule(store: store)
+                    .padding(.horizontal, MobileTheme.Space.lg)
+                    .padding(
+                        .bottom,
+                        floatingBaseBottomPadding + (store.toast != nil ? 58 : 0) + (store.isEnrichingTags ? 50 : 0)
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(96)
             }
 
             if let toast = store.toast {
@@ -181,6 +193,7 @@ struct RootShellView: View {
                     floatingBaseBottomPadding
                         + (store.toast != nil ? 58 : 0)
                         + (store.isEnrichingTags ? 50 : 0)
+                        + (store.showsSubjectCutoutProgress ? 50 : 0)
                         + (store.pendingStackPrompts.isEmpty ? 0 : 66)
                 )
                 .transition(quickstartHintTransition)
@@ -207,6 +220,10 @@ struct RootShellView: View {
         .animation(
             MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion),
             value: store.isEnrichingTags
+        )
+        .animation(
+            MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion),
+            value: store.showsSubjectCutoutProgress
         )
         .onChange(of: store.requestedSettingsRoute) { _, route in
             guard let route else { return }
@@ -808,7 +825,8 @@ struct RootShellView: View {
     }
 
     private var floatingBaseBottomPadding: CGFloat {
-        horizontalSizeClass == .regular ? 24 : (showsCompactBottomBar ? 82 : 24)
+        if store.isMultiSelectMode { return 68 }
+        return horizontalSizeClass == .regular ? 24 : (showsCompactBottomBar ? 82 : 24)
     }
 
     private func applySearchScopeMode(_ mode: MobileSearchScopeMode) {
@@ -1094,7 +1112,46 @@ private struct ShellRetagProgressCapsule: View {
     }
 }
 
-/// Toast and AI progress for the full-screen preview, below its top bar so the bottom controls stay free.
+private struct ShellSubjectCutoutProgressCapsule: View {
+    let store: MobileAppStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HStack(spacing: MobileTheme.Space.sm) {
+            if store.cutoutTotalCount > 0 {
+                ProgressView(value: Double(store.cutoutCompletedCount), total: Double(store.cutoutTotalCount))
+                    .progressViewStyle(.linear)
+                    .frame(width: 32)
+                    .accessibilityHidden(true)
+                Text("正在提取主体 \(store.cutoutCompletedCount)/\(store.cutoutTotalCount)")
+                    .monospacedDigit()
+            } else {
+                ProgressView().controlSize(.small)
+                Text("正在准备提取主体")
+            }
+            Button("停止") {
+                MobileHaptics.light()
+                store.cancelSubjectCutouts()
+            }
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(MobileTheme.destructive(for: colorScheme))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(MobileTheme.destructive(for: colorScheme).opacity(0.12), in: Capsule())
+            .buttonStyle(.plain)
+            .disabled(!store.canCancelSubjectCutouts)
+            .accessibilityLabel("停止提取主体")
+        }
+        .font(.system(size: 13.5, weight: .medium))
+        .lineLimit(1)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .charkleFloatingCapsule(interactive: true)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Toast and progress for the full-screen preview, below its top bar so the bottom controls stay free.
 private struct DetailFeedbackOverlay: View {
     @Bindable var store: MobileAppStore
 
@@ -1110,11 +1167,16 @@ private struct DetailFeedbackOverlay: View {
                 ShellRetagProgressCapsule(store: store)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
+            if store.showsSubjectCutoutProgress {
+                ShellSubjectCutoutProgressCapsule(store: store)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
         }
         .padding(.horizontal, MobileTheme.Space.lg)
         .padding(.top, 60)
         .animation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion), value: store.toast?.id)
         .animation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion), value: store.isEnrichingTags)
+        .animation(MobileMotion.accessible(MobileMotion.settleStrong, reduced: reduceMotion), value: store.showsSubjectCutoutProgress)
     }
 }
 

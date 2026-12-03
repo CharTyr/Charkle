@@ -478,6 +478,19 @@ public struct MainWindowView: View {
                 .transition(.opacity)
             }
 
+            if library.isExtractingSubjectCutouts {
+                let shownInSelectionBar = isBottomSelectionToolbarVisible
+                    && coordinator.selectedDestination != .trash
+                    && !isMainWorkspaceOverlayPresented
+                let inspectorInset = coordinator.isInspectorVisible && !isMainWorkspaceOverlayPresented
+                    && coordinator.selectedDestination != .pinterest ? effectiveInspectorWidth : 0
+                SubjectCutoutProgressView(library: library, shownInSelectionBar: shownInSelectionBar)
+                    .padding(.trailing, 20 + inspectorInset)
+                    .padding(.bottom, coordinator.quickLookAssetID != nil ? 76 : downloadActivityBottomClearance)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .zIndex(225)
+            }
+
             // Contextual One-Time Quickstart Hint Capsule (bottom-center, non-focus-stealing, clears multi-select pill)
             let showHintInspectorChrome = coordinator.isInspectorVisible
                 && coordinator.selectedDestination != .pinterest
@@ -939,6 +952,8 @@ public struct MainWindowView: View {
                             }
                         }
                     },
+                    onExtractSubjectCutout: extractSubjectCutouts,
+                    resolveSubjectCutoutAsset: library.primaryVersionAsset(for:),
                     onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } },
                     onAddToMoodboard: { ids, boardID in
                         let items = ids.compactMap { library.allAssetsByID[$0] }
@@ -1078,6 +1093,8 @@ public struct MainWindowView: View {
                             }
                         }
                     },
+                    onExtractSubjectCutout: extractSubjectCutouts,
+                    resolveSubjectCutoutAsset: library.primaryVersionAsset(for:),
                     onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } },
                     onAddToMoodboard: { ids, boardID in
                         let items = ids.compactMap { library.allAssetsByID[$0] }
@@ -1238,6 +1255,7 @@ public struct MainWindowView: View {
                     onUnstackVersion: { assetID in
                         unstackVersionWithFeedback(assetID)
                     },
+                    onExtractSubjectCutout: extractSubjectCutouts,
                     onRetagAssets: { ids in
                         triggerAIRetagging(for: ids)
                     },
@@ -1343,6 +1361,8 @@ public struct MainWindowView: View {
                                 }
                             }
                         },
+                        onExtractSubjectCutout: extractSubjectCutouts,
+                        resolveSubjectCutoutAsset: library.primaryVersionAsset(for:),
                         onOpenWithDefaultApp: { ids in Task { await library.openWithDefaultApp(ids) } },
                         onCopyAssets: { ids in
                             Task {
@@ -3147,6 +3167,10 @@ public struct MainWindowView: View {
         }
     }
 
+    private func extractSubjectCutouts(_ ids: [UUID], _ mode: SubjectCutoutMode) {
+        coordinator.extractSubjectCutouts(ids, mode: mode, library: library)
+    }
+
     // MARK: - Multi-Select Floating Liquid Glass Batch Action Pill
 
     private var multiSelectFloatingActionPill: some View {
@@ -3333,6 +3357,41 @@ public struct MainWindowView: View {
                         group: "multi-select-bar",
                         edge: .top
                     )
+
+                    let visibleCutoutTargets = selectedAssets.map(\.id)
+                    let remainingCutoutTargets = library.selectedAssetIDs.subtracting(visibleCutoutTargets)
+                    let cutoutTargets = visibleCutoutTargets + remainingCutoutTargets.sorted { $0.uuidString < $1.uuidString }
+                    let cutout = SubjectCutoutMenu(targetIDs: cutoutTargets, resolveAsset: library.primaryVersionAsset(for:))
+                    if library.isExtractingSubjectCutouts {
+                        Button(action: library.cancelSubjectCutouts) {
+                            SubjectCutoutProgressLabel(library: library)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                        }
+                        .buttonStyle(.plain)
+                        .charkleTooltip("停止提取主体", group: "multi-select-bar", edge: .top)
+                    } else if let cutout {
+                        Menu {
+                            cutout.buttons { extractSubjectCutouts(cutoutTargets, $0) }
+                        } label: {
+                            if isCompactPill {
+                                Image(systemName: SubjectCutoutMenu.symbol)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .frame(width: 26, height: 26)
+                            } else {
+                                Label(SubjectCutoutMenu.title, systemImage: SubjectCutoutMenu.symbol)
+                                    .font(CharkleTheme.text(.caption, weight: .medium))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                            }
+                        }
+                        .menuStyle(.button)
+                        .buttonStyle(CharkleMenuTriggerButtonStyle())
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .accessibilityLabel(SubjectCutoutMenu.title)
+                        .charkleTooltip(SubjectCutoutMenu.title, group: "multi-select-bar", edge: .top)
+                    }
 
                     let extractableLinkAssets = selectedAssets.filter(\.hasExtractableLinkMedia)
                     if !extractableLinkAssets.isEmpty {

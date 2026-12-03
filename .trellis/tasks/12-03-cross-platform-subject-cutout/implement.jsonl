@@ -1,0 +1,5 @@
+{"file": ".trellis/tasks/12-03-cross-platform-subject-cutout/prd.md", "reason": "四端系统能力矩阵、统一产物语义与商用模型红线"}
+{"file": ".trellis/tasks/12-03-cross-platform-subject-cutout/design.md", "reason": "Apple 共享核心架构、五模画廊交互与 10 条验收红线"}
+{"file": ".trellis/spec/macos/native-design-system.md", "reason": "macOS 菜单、控件、动效与 <1% 空闲 CPU 规范"}
+{"file": ".trellis/spec/ios/index.md", "reason": "iOS 工程 pbxproj 登记与 DetailFeedbackOverlay 规范"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "同步协议兼容、版本栈主版本防误发与仓库纯净度契约"}

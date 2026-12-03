@@ -223,7 +223,7 @@ extension LiveCharkleEngine {
     ) async throws -> [AssetRecord] {
         switch mutation.action {
         case .join:
-            return try await executeJoinVersionStack(mutation)
+            return try await executeJoinVersionStack(mutation).members
         case .create:
             return try await executeCreateVersionStack(mutation)
         case .setPrimary:
@@ -235,43 +235,67 @@ extension LiveCharkleEngine {
         }
     }
 
-    private func executeJoinVersionStack(_ mutation: VersionStackMutation) async throws -> [AssetRecord] {
+    struct VersionStackInsertion: Sendable {
+        let sourceID: UUID
+        let asset: AssetRecord
+        let commit: @Sendable (isolated LibraryDatabase) throws -> AssetRecord
+    }
+
+    func manageVersionStack(
+        _ mutation: VersionStackMutation, inserting insertion: VersionStackInsertion
+    ) async throws -> (members: [AssetRecord], keptPinnedPrimary: Bool) {
+        try await executeJoinVersionStack(mutation, inserting: insertion)
+    }
+
+    private static func versionStackTargets(
+        in assets: [AssetRecord], targetKey: UUID, excluding joiningIDs: [UUID]
+    ) throws -> [AssetRecord] {
+        var members = assets.filter {
+            !joiningIDs.contains($0.id) && ($0.versionGroupID == targetKey || $0.id == targetKey)
+        }
+        if let discoveredGroup = members.compactMap(\.versionGroupID).first {
+            members = assets.filter { !joiningIDs.contains($0.id) && $0.versionGroupID == discoveredGroup }
+        }
+        guard !members.isEmpty else { throw DriveTransportError.fileNotFound(targetKey.uuidString) }
+        return AssetVersionStackMetadata.sortedVersions(members)
+    }
+
+    private func executeJoinVersionStack(
+        _ mutation: VersionStackMutation, inserting insertion: VersionStackInsertion? = nil
+    ) async throws -> (members: [AssetRecord], keptPinnedPrimary: Bool) {
         guard let targetKey = mutation.targetAssetOrGroupID else {
             throw LibraryDatabaseError("缺少目标历史版本或目标素材 ID。")
         }
         let joiningIDs = Self.deduplicatedUUIDs(mutation.assetIDs).filter { $0 != targetKey }
         guard !joiningIDs.isEmpty else {
-            if let single = try await database.asset(id: targetKey) { return [single] }
-            return []
+            if let single = try await database.asset(id: targetKey) { return ([single], false) }
+            return ([], false)
         }
 
-        let allActive = try await database.fetchAssets(matching: FilterCriteria(includeTrashed: true))
-        var existingMembers = allActive.filter {
-            !joiningIDs.contains($0.id) && ($0.versionGroupID == targetKey || $0.id == targetKey)
+        // Inspect existing files for document diffs before opening the write transaction.
+        let targets = if insertion == nil {
+            try await Self.versionStackTargets(
+                in: database.fetchAssets(matching: FilterCriteria(includeTrashed: true)),
+                targetKey: targetKey, excluding: joiningIDs
+            )
+        } else {
+            [AssetRecord]()
         }
-        // If `targetKey` was an asset ID that already belongs to a larger `groupID`, pull in all siblings of that `groupID`!
-        if let discoveredGroup = existingMembers.compactMap(\.versionGroupID).first {
-            existingMembers = allActive.filter {
-                !joiningIDs.contains($0.id) && $0.versionGroupID == discoveredGroup
-            }
-        }
-        guard !existingMembers.isEmpty else {
-            throw DriveTransportError.fileNotFound(targetKey.uuidString)
-        }
-
-        let groupID = existingMembers.compactMap(\.versionGroupID).first ?? UUID()
-        let orderedExisting = AssetVersionStackMetadata.sortedVersions(existingMembers)
-        var previousTip = orderedExisting.last!
-        let maxVersion = orderedExisting.map { $0.versionStack?.versionNumber ?? 1 }.max() ?? 1
+        var previousTip = targets.last
 
         // Precompute DocumentDiffSummary off-transaction against the previous version
         var joiningAssets: [AssetRecord] = []
         var computedDiffByJoiningID: [UUID: DocumentDiffSummary] = [:]
         var inferredEditorByJoiningID: [UUID: String] = [:]
         for joinID in joiningIDs {
-            guard let joinAsset = try await database.asset(id: joinID) else { continue }
+            let candidate = if let insertion, insertion.asset.id == joinID {
+                Optional(insertion.asset)
+            } else {
+                try await database.asset(id: joinID)
+            }
+            guard let joinAsset = candidate else { continue }
             joiningAssets.append(joinAsset)
-            if joinAsset.mediaKind == .document && previousTip.mediaKind == .document {
+            if let previousTip, joinAsset.mediaKind == .document, previousTip.mediaKind == .document {
                 if let report = try? await compareDocumentVersions(
                     baseAssetID: previousTip.id,
                     targetAssetID: joinAsset.id,
@@ -295,17 +319,34 @@ extension LiveCharkleEngine {
             previousTip = joinAsset
         }
 
-        let unifiedFolderID: UUID? = mutation.adoptTargetFolder
-            ? (orderedExisting.compactMap(\.folderID).first ?? joiningAssets.compactMap(\.folderID).first)
-            : nil
-        let initialMaxVersion = maxVersion
+        let joiningFolderID = joiningAssets.compactMap(\.folderID).first
         let diffSnapshot = computedDiffByJoiningID
         let editorSnapshot = inferredEditorByJoiningID
 
-        let updatedStack = try await database.transaction { store -> [AssetRecord] in
+        let result = try await database.transaction { store -> (members: [AssetRecord], keptPinnedPrimary: Bool) in
+            let orderedExisting: [AssetRecord]
+            let pendingAsset: AssetRecord?
+            if let insertion {
+                guard let source = try store.asset(id: insertion.sourceID), source.supportsSubjectCutout else {
+                    throw SubjectCutoutError.unsupportedAsset
+                }
+                orderedExisting = try Self.versionStackTargets(
+                    in: store.fetchAssets(matching: FilterCriteria(includeTrashed: true)),
+                    targetKey: source.versionGroupID ?? source.id, excluding: joiningIDs
+                )
+                pendingAsset = try insertion.commit(store)
+            } else {
+                orderedExisting = targets
+                pendingAsset = nil
+            }
+            let groupID = orderedExisting.compactMap(\.versionGroupID).first ?? UUID()
+            let unifiedFolderID = mutation.adoptTargetFolder
+                ? (orderedExisting.compactMap(\.folderID).first ?? pendingAsset?.folderID ?? joiningFolderID)
+                : nil
             var savedMembers: [AssetRecord] = []
             let shouldClearExistingPins = mutation.pinAsPrimary
-            var runningMaxVersion = initialMaxVersion
+            let keptPinnedPrimary = !shouldClearExistingPins && orderedExisting.contains { $0.versionStack?.isPinnedPrimary == true }
+            var runningMaxVersion = orderedExisting.map { $0.versionStack?.versionNumber ?? 1 }.max() ?? 1
 
             // 1. Ensure existing standalone target has `v1` metadata, preserve any existing `isPinnedPrimary`,
             //    and unify `folderID` across existing members when adopting a folder across Inbox + Folder!
@@ -380,11 +421,12 @@ extension LiveCharkleEngine {
                 parentID = saved.id
             }
 
-            return AssetVersionStackMetadata.sortedVersions(savedMembers)
+            return (AssetVersionStackMetadata.sortedVersions(savedMembers), keptPinnedPrimary)
         }
 
-        await refreshDocumentVersionPostersIfNeeded(updatedStack)
-        return try await reloadStackAssets(ids: updatedStack.map(\.id))
+        if insertion != nil { return result }
+        await refreshDocumentVersionPostersIfNeeded(result.members)
+        return (try await reloadStackAssets(ids: result.members.map(\.id)), result.keptPinnedPrimary)
     }
 
     private func executeCreateVersionStack(_ mutation: VersionStackMutation) async throws -> [AssetRecord] {

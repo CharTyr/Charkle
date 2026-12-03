@@ -323,6 +323,10 @@ public actor PlaceholderCharkleEngine: CharkleEngineProtocol {
         throw DriveTransportError.fileNotFound(assetID.uuidString)
     }
 
+    public func extractSubjectCutout(assetID: UUID, mode: SubjectCutoutMode) async throws -> SubjectCutoutOutput {
+        throw SubjectCutoutError.unsupportedAsset
+    }
+
     public func renameOriginalFile(assetID: UUID, toTitle: String) async throws -> AssetRecord {
         throw CocoaError(.featureUnsupported)
     }

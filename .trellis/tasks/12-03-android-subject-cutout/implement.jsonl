@@ -1,0 +1,5 @@
+{"file": ".trellis/tasks/12-03-cross-platform-subject-cutout/prd.md", "reason": "跨端统一产物语义、模型商用合规红线与同步零破坏契约"}
+{"file": ".trellis/tasks/12-03-android-subject-cutout/prd.md", "reason": "Android 端双轨需求与无 GMS 降级标准"}
+{"file": ".trellis/tasks/12-03-android-subject-cutout/design.md", "reason": "Android Kotlin 推理层与 UniFFI 边界设计"}
+{"file": ".trellis/spec/android/index.md", "reason": "Android UniFFI 解耦红线、主线程零 IO 与架构契约"}
+{"file": ".trellis/spec/android/m3-expressive-design-system.md", "reason": "M3 Expressive 菜单、多选连接操作栏与详情页交互规范"}
