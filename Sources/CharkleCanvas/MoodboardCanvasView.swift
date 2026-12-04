@@ -180,9 +180,14 @@ public struct MoodboardCanvasView: View {
     @State var connectorDashed: Bool = false
     @State var connectorLabelDraftInline: String = ""
 
-    // Freehand Ink Pen options
+    // Freehand Ink Pen & Unified Export Popover options
     @State var inkColorHex: String = "#D95D48"
     @State var inkWidth: Double = 3.5
+    @State var isExportPopoverPresented: Bool = false
+    @State var exportFormat: MoodboardExportFormat = .png
+    @State var exportScale: CGFloat = 2.0
+    @State var exportBackground: MoodboardExportBackground = .matchAppearance
+    @State var exportSelectionOnly: Bool = false
     @State var exportIncludeAnnotations: Bool = true
     @State var exportIncludePalette: Bool = true
 
@@ -423,6 +428,7 @@ public struct MoodboardCanvasView: View {
                 selectedConnectorID = nil
                 editingNoteID = nil
                 isNewlyCreatedEditingNote = false
+                isExportPopoverPresented = false
                 connectorLabelDraftInline = ""
                 activeTool = .select
                 interaction.resetAll()
@@ -599,6 +605,7 @@ public struct MoodboardCanvasView: View {
 
     var isAnyLocalModalPresented: Bool {
         isOverlayPresented
+            || isExportPopoverPresented
             || semanticCropTarget != nil
             || visualMatchTarget != nil
             || pinpointAnnotateTarget != nil

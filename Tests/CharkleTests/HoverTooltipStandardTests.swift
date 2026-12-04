@@ -504,6 +504,7 @@ struct HoverTooltipStandardTests {
             "Sources/CharkleApp/DesignSystem/CharkleControls.swift",
             "Sources/CharkleApp/Views/InspectorView.swift",
             "Sources/CharkleApp/Views/MainWindowView.swift",
+            "Sources/CharkleApp/Views/MoodboardGeneratorSheet.swift",
             "Sources/CharkleApp/Views/SidebarView.swift",
             "Sources/CharkleApp/Views/QuickLookOverlayView.swift",
             "Sources/CharkleCanvas/MoodboardCanvasView.swift",

@@ -11,6 +11,7 @@ public struct MoodboardGeneratorSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.charkleAccentSource) private var accentSource
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     public let coordinator: AppCoordinatorStore
     public let library: LibraryStore
@@ -33,6 +34,7 @@ public struct MoodboardGeneratorSheet: View {
     @State private var boardTitle: String = ""
 
     @State private var showSeedPicker: Bool = false
+    @State private var seedFilterQuery: String = ""
     @State private var showColorPicker: Bool = false
     @State private var showTraceExpanded: Bool = true
     @State private var hoveredAssetID: UUID?
@@ -46,8 +48,8 @@ public struct MoodboardGeneratorSheet: View {
     ]
 
     private static let curatedSwatches: [String] = [
-        "#253237", "#3D5A80", "#5C6B73", "#6B8E76",
-        "#D4A373", "#C8B8A6", "#BA6B55", "#E5B243",
+        "#253237", "#4D7E97", "#627A94", "#6B8E76",
+        "#B5956B", "#C8B8A6", "#BA6B55", "#C7933B",
         "#1E2024", "#DCDAD4"
     ]
 
@@ -129,7 +131,7 @@ public struct MoodboardGeneratorSheet: View {
             Divider()
             footerBar
         }
-        .frame(width: 960, height: 660)
+        .frame(minWidth: 740, idealWidth: 900, maxWidth: 960, minHeight: 560, idealHeight: 640, maxHeight: 700)
         .background(CharkleTheme.galleryGround(for: colorScheme))
         .onAppear {
             switch coordinator.generatorInitialEntry {
@@ -185,7 +187,7 @@ public struct MoodboardGeneratorSheet: View {
 
             HStack(spacing: 6) {
                 Circle()
-                    .fill(isCloudAIReady ? Color.green : Color.orange)
+                    .fill(isCloudAIReady ? CharkleTheme.positive(for: colorScheme) : CharkleTheme.warning(for: colorScheme))
                     .frame(width: 7, height: 7)
                 Text(activeProviderBadge)
                     .font(CharkleTheme.text(.caption, weight: .medium))
@@ -264,60 +266,97 @@ public struct MoodboardGeneratorSheet: View {
 
                 Divider()
 
-                // 3. Optional Seed Images
+                // 3. Optional Seed Images (always includes pre-selected seeds + optional search filter)
                 CharkleDisclosureGroup(isExpanded: $showSeedPicker) {
-                    let candidates = library.cachedRecentActivityAssets.prefix(18)
+                    let candidates = resolvedSeedPickerAssets()
                     VStack(alignment: .leading, spacing: 8) {
-                        if !selectedSeedIDs.isEmpty {
-                            HStack {
-                                Spacer()
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                            TextField("筛选种子图…", text: $seedFilterQuery)
+                                .textFieldStyle(.plain)
+                                .font(CharkleTheme.text(.caption))
+                            if !seedFilterQuery.isEmpty {
+                                Button {
+                                    seedFilterQuery = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            if !selectedSeedIDs.isEmpty {
                                 Button("清空") { selectedSeedIDs.removeAll() }
                                     .font(CharkleTheme.text(.caption))
                                     .buttonStyle(.plain)
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        LazyVGrid(
-                            columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)],
-                            spacing: 6
-                        ) {
-                            ForEach(candidates) { asset in
-                                let isPicked = selectedSeedIDs.contains(asset.id)
-                                Button {
-                                    if isPicked {
-                                        selectedSeedIDs.remove(asset.id)
-                                    } else {
-                                        let cap = max(4, preferredCount)
-                                        if selectedSeedIDs.count >= cap, let first = selectedSeedIDs.first {
-                                            selectedSeedIDs.remove(first)
-                                        }
-                                        selectedSeedIDs.insert(asset.id)
-                                    }
-                                } label: {
-                                    ZStack(alignment: .topTrailing) {
-                                        AssetThumbnailSurface(
-                                            asset: asset,
-                                            loader: library.thumbnailLoader,
-                                            tier: .grid520,
-                                            cornerRadius: CharkleTheme.Radius.chip
-                                        )
-                                        .frame(height: 64)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
-                                                .strokeBorder(isPicked ? activeAccent : Color.clear, lineWidth: 2)
-                                        )
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            CharkleTheme.surfaceElevated(for: colorScheme),
+                            in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+                                .strokeBorder(
+                                    CharkleTheme.hairline(for: colorScheme),
+                                    lineWidth: reduceTransparency ? 1.0 : CharkleTheme.hairlineWidth
+                                )
+                        )
+
+                        if candidates.isEmpty {
+                            Text("未找到匹配的种子素材")
+                                .font(CharkleTheme.text(.caption))
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 8)
+                        } else {
+                            LazyVGrid(
+                                columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)],
+                                spacing: 6
+                            ) {
+                                ForEach(candidates) { asset in
+                                    let isPicked = selectedSeedIDs.contains(asset.id)
+                                    Button {
                                         if isPicked {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .font(.system(size: 13))
-                                                .foregroundStyle(activeAccent)
-                                                .background(Circle().fill(Color.white).padding(1))
-                                                .padding(4)
-                                                .transition(CharkleMotion.originTransition(anchor: .topTrailing, scale: 0.92, reduced: reduceMotion))
+                                            selectedSeedIDs.remove(asset.id)
+                                        } else {
+                                            let cap = max(4, preferredCount)
+                                            if selectedSeedIDs.count >= cap, let first = selectedSeedIDs.first {
+                                                selectedSeedIDs.remove(first)
+                                            }
+                                            selectedSeedIDs.insert(asset.id)
                                         }
+                                    } label: {
+                                        ZStack(alignment: .topTrailing) {
+                                            AssetThumbnailSurface(
+                                                asset: asset,
+                                                loader: library.thumbnailLoader,
+                                                tier: .grid520,
+                                                cornerRadius: CharkleTheme.Radius.chip
+                                            )
+                                            .frame(height: 64)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+                                                    .strokeBorder(isPicked ? activeAccent : Color.clear, lineWidth: 2)
+                                            )
+                                            if isPicked {
+                                                Image(systemName: "checkmark.circle.fill")
+                                                    .font(.system(size: 13))
+                                                    .foregroundStyle(activeAccent)
+                                                    .background(Circle().fill(Color.white).padding(1))
+                                                    .padding(4)
+                                                    .transition(CharkleMotion.originTransition(anchor: .topTrailing, scale: 0.92, reduced: reduceMotion))
+                                            }
+                                        }
+                                        .animation(CharkleMotion.accessible(CharkleMotion.microOvershoot, reduced: reduceMotion), value: isPicked)
                                     }
-                                    .animation(CharkleMotion.accessible(CharkleMotion.microOvershoot, reduced: reduceMotion), value: isPicked)
+                                    .buttonStyle(CharkleTactileButtonStyle())
+                                    .charkleTooltip(asset.title, group: "generator-seeds", edge: .top)
                                 }
-                                .buttonStyle(CharkleTactileButtonStyle())
                             }
                         }
                     }
@@ -361,7 +400,7 @@ public struct MoodboardGeneratorSheet: View {
                                         )
                                 }
                                 .buttonStyle(CharkleTactileButtonStyle())
-                                .help(hex)
+                                .charkleTooltip(hex, group: "generator-swatches", edge: .top)
                             }
                         }
 
@@ -448,10 +487,14 @@ public struct MoodboardGeneratorSheet: View {
                     }
                     .toggleStyle(.checkbox)
                     .disabled(!isTypeSafeReady)
-                    .help(isTypeSafeReady ? "按主题自动局部裁切主图" : "需在「设置 → AI 智能」中开启视觉定位")
+                    .charkleTooltip(
+                        isTypeSafeReady ? "按主题自动局部裁切主图" : "需在「设置 → AI 智能」中开启视觉定位",
+                        group: "generator-options",
+                        edge: .top
+                    )
                 }
 
-                // 6. Primary Curation Trigger
+                // 6. Curation Preview Trigger (standard style so bottom-right "创建情绪板" remains the sole primary accent CTA)
                 Button {
                     excludedAssetIDs.removeAll()
                     lockedAssetIDs = selectedSeedIDs
@@ -471,7 +514,7 @@ public struct MoodboardGeneratorSheet: View {
                         )
                     }
                 }
-                .buttonStyle(.charkle(.accent, size: .md, fullWidth: true))
+                .buttonStyle(.charkle(.standard, size: .md, fullWidth: true))
                 .disabled(moodboards.isGeneratingProposal)
             }
             .padding(18)
@@ -495,16 +538,17 @@ public struct MoodboardGeneratorSheet: View {
                     }
 
                     if let err = moodboards.lastError {
+                        let warn = CharkleTheme.warning(for: colorScheme)
                         HStack(spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(warn)
                             Text(err)
                                 .font(CharkleTheme.text(.caption))
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer()
                         }
                         .padding(10)
-                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.popoverInner, style: .continuous))
+                        .background(warn.opacity(0.10), in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.popoverInner, style: .continuous))
                         .transition(CharkleMotion.originTransition(anchor: .top, scale: 0.97, reduced: reduceMotion))
                     }
 
@@ -572,11 +616,11 @@ public struct MoodboardGeneratorSheet: View {
                                     .transition(.opacity)
                             case .done:
                                 Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(.green)
+                                    .foregroundStyle(CharkleTheme.positive(for: colorScheme))
                                     .transition(CharkleMotion.originTransition(anchor: .center, scale: 0.92, reduced: reduceMotion))
                             case .warning:
                                 Image(systemName: "exclamationmark.circle.fill")
-                                    .foregroundStyle(.orange)
+                                    .foregroundStyle(CharkleTheme.warning(for: colorScheme))
                                     .transition(CharkleMotion.originTransition(anchor: .center, scale: 0.92, reduced: reduceMotion))
                             }
                         }
@@ -659,7 +703,7 @@ public struct MoodboardGeneratorSheet: View {
                                 RoundedRectangle(cornerRadius: CharkleTheme.Radius.cardInnerBadge, style: .continuous)
                                     .strokeBorder(Color.primary.opacity(0.10), lineWidth: CharkleTheme.hairlineWidth)
                             )
-                            .help(swatch.hex)
+                            .charkleTooltip(swatch.hex, group: "generator-proposal-palette", edge: .top)
                     }
                 }
             }
@@ -683,6 +727,38 @@ public struct MoodboardGeneratorSheet: View {
                 .strokeBorder(CharkleTheme.hairline(for: colorScheme), lineWidth: CharkleTheme.hairlineWidth)
         )
 
+        if !excludedAssetIDs.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "minus.circle")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text("已排除 \(excludedAssetIDs.count) 张素材")
+                    .font(CharkleTheme.text(.caption, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("撤销排除") {
+                    excludedAssetIDs.removeAll()
+                }
+                .buttonStyle(.charkle(.subtle, size: .xs))
+                Button("重新补位") {
+                    startCuration(refinement: "已剔除刚才排除的素材，请保持整体和谐并按需补位")
+                }
+                .buttonStyle(.charkle(.standard, size: .xs))
+                .disabled(moodboards.isGeneratingProposal)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(CharkleTheme.surfaceElevated(for: colorScheme), in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+                    .strokeBorder(
+                        CharkleTheme.hairline(for: colorScheme),
+                        lineWidth: reduceTransparency ? 1.0 : CharkleTheme.hairlineWidth
+                    )
+            )
+        }
+
         if prop.primaryMatches.isEmpty {
             VStack(spacing: 8) {
                 Image(systemName: "sparkles.rectangle.stack")
@@ -702,37 +778,40 @@ public struct MoodboardGeneratorSheet: View {
                 : prop.sections
 
             ForEach(displaySections) { section in
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(sectionTintColor(section.tint))
-                            .frame(width: 8, height: 8)
-                        Text(section.title)
-                            .font(CharkleTheme.text(.body, weight: .semibold))
-                        if !section.rationale.isEmpty {
-                            Text(section.rationale)
+                let visibleIDs = section.assetIDs.filter { !excludedAssetIDs.contains($0) && scoredByID[$0] != nil }
+                if !visibleIDs.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(sectionTintColor(section.tint))
+                                .frame(width: 8, height: 8)
+                            Text(section.title)
+                                .font(CharkleTheme.text(.body, weight: .semibold))
+                            if !section.rationale.isEmpty {
+                                Text(section.rationale)
+                                    .font(CharkleTheme.text(.caption))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Text("\(visibleIDs.count) 张")
                                 .font(CharkleTheme.text(.caption))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                .foregroundStyle(.tertiary)
                         }
-                        Spacer()
-                        Text("\(section.assetIDs.count) 张")
-                            .font(CharkleTheme.text(.caption))
-                            .foregroundStyle(.tertiary)
-                    }
 
-                    let heroSet = Set(section.heroAssetIDs)
-                    LazyVGrid(
-                        columns: [
-                            GridItem(.flexible(), spacing: 10),
-                            GridItem(.flexible(), spacing: 10),
-                            GridItem(.flexible(), spacing: 10)
-                        ],
-                        spacing: 10
-                    ) {
-                        ForEach(section.assetIDs, id: \.self) { assetID in
-                            if let scored = scoredByID[assetID] {
-                                curatedPreviewTile(scored: scored, isHero: heroSet.contains(assetID))
+                        let heroSet = Set(section.heroAssetIDs)
+                        LazyVGrid(
+                            columns: [
+                                GridItem(.flexible(), spacing: 10),
+                                GridItem(.flexible(), spacing: 10),
+                                GridItem(.flexible(), spacing: 10)
+                            ],
+                            spacing: 10
+                        ) {
+                            ForEach(visibleIDs, id: \.self) { assetID in
+                                if let scored = scoredByID[assetID] {
+                                    curatedPreviewTile(scored: scored, isHero: heroSet.contains(assetID))
+                                }
                             }
                         }
                     }
@@ -791,13 +870,12 @@ public struct MoodboardGeneratorSheet: View {
                                     .background(isLocked ? activeAccent : Color.black.opacity(0.62), in: Circle())
                             }
                             .buttonStyle(CharkleTactileButtonStyle())
-                            .help(isLocked ? "取消锁定" : "锁定保留")
+                            .charkleTooltip(isLocked ? "取消锁定" : "锁定保留", group: "generator-preview-tile", edge: .top)
 
                             Button {
                                 lockedAssetIDs.remove(scored.id)
                                 selectedSeedIDs.remove(scored.id)
                                 excludedAssetIDs.insert(scored.id)
-                                startCuration(refinement: "已剔除刚才排除的素材，请保持整体和谐并按需补位")
                             } label: {
                                 Image(systemName: "xmark")
                                     .font(.system(size: 9.5, weight: .bold))
@@ -806,7 +884,7 @@ public struct MoodboardGeneratorSheet: View {
                                     .background(Color.black.opacity(0.62), in: Circle())
                             }
                             .buttonStyle(CharkleTactileButtonStyle())
-                            .help("排除此素材")
+                            .charkleTooltip("排除此素材", group: "generator-preview-tile", edge: .top)
                         }
                         .transition(.opacity)
                     }
@@ -903,6 +981,15 @@ public struct MoodboardGeneratorSheet: View {
                 curationTask = Task {
                     if moodboards.proposal == nil {
                         await runCuration(refinement: nil)
+                    } else if !excludedAssetIDs.isEmpty, var prop = moodboards.proposal {
+                        let excludedNodeIDs = Set(prop.draftDocument.nodes.compactMap { node -> UUID? in
+                            guard let aid = node.referencedAssetID, excludedAssetIDs.contains(aid) else { return nil }
+                            return node.id
+                        })
+                        if !excludedNodeIDs.isEmpty {
+                            prop.draftDocument = BoardCommands.delete(prop.draftDocument, ids: excludedNodeIDs)
+                            moodboards.proposal = prop
+                        }
                     }
                     guard !Task.isCancelled else { return }
                     let finalTitle = boardTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -982,14 +1069,41 @@ public struct MoodboardGeneratorSheet: View {
         }
     }
 
-    private func sectionTintColor(_ tint: GroupTint) -> Color {
-        switch tint {
-        case .neutral: .secondary
-        case .sand: Color(charkleHex: "#D4A373")
-        case .sage: Color(charkleHex: "#6B8E76")
-        case .slate: Color(charkleHex: "#5C6B73")
-        case .terracotta: Color(charkleHex: "#BA6B55")
-        case .ocean: Color(charkleHex: "#3D5A80")
+    private func resolvedSeedPickerAssets() -> [AssetRecord] {
+        let query = seedFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var ordered: [AssetRecord] = []
+        var seen = Set<UUID>()
+
+        // Always prepend pre-selected seeds (even if older than the 18 most recent assets)
+        for id in selectedSeedIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+            if let asset = library.allAssetsByID[id], !asset.isTrashed, seen.insert(asset.id).inserted {
+                ordered.append(asset)
+            }
         }
+
+        if query.isEmpty {
+            for asset in library.cachedRecentActivityAssets where !asset.isTrashed {
+                if seen.insert(asset.id).inserted {
+                    ordered.append(asset)
+                }
+                if ordered.count >= max(18, selectedSeedIDs.count) { break }
+            }
+        } else {
+            let matching = library.allAssetsByID.values
+                .filter { asset in
+                    guard !asset.isTrashed, !seen.contains(asset.id) else { return false }
+                    if asset.title.lowercased().contains(query) { return true }
+                    return asset.tags.contains { $0.lowercased().contains(query) }
+                }
+                .sorted { $0.updatedAt > $1.updatedAt }
+            for asset in matching.prefix(24) where seen.insert(asset.id).inserted {
+                ordered.append(asset)
+            }
+        }
+        return ordered
+    }
+
+    private func sectionTintColor(_ tint: GroupTint) -> Color {
+        GroupTintPalette.accent(for: tint)
     }
 }

@@ -405,54 +405,12 @@ extension MoodboardCanvasView {
 
                 dockDivider
 
-                // Export / Figma Bridge
-                Menu {
-                    Button {
-                        callbacks.onExportFigmaBundle(currentExportOptions)
-                    } label: {
-                        Label("导出到 Figma / FigJam…", systemImage: "square.stack.3d.up")
+                // Unified Export Popover (PNG / JPG / PDF / Figma / PureRef)
+                Button {
+                    if selectedNodeIDs.isEmpty {
+                        exportSelectionOnly = false
                     }
-                    Button {
-                        callbacks.onOpenFigmaPluginGuide()
-                    } label: {
-                        Label("Figma 插件…", systemImage: "puzzlepiece.extension")
-                    }
-                    Divider()
-                    Button {
-                        callbacks.onOpenInPureRef()
-                    } label: {
-                        Label("在 PureRef 中打开", systemImage: "arrow.up.forward.app")
-                    }
-                    Button {
-                        callbacks.onExportPureRef()
-                    } label: {
-                        Label("导出为 .pur…", systemImage: "square.grid.2x2")
-                    }
-                    Divider()
-                    Button("复制 2× 高清图") {
-                        let opts = currentExportOptions
-                        Task {
-                            await MoodboardExporter.preloadImages(for: document, loader: loader)
-                            callbacks.onCopyExportedImage(opts)
-                        }
-                    }
-                    Button("导出 PNG…") {
-                        let opts = currentExportOptions
-                        Task {
-                            await MoodboardExporter.preloadImages(for: document, loader: loader)
-                            callbacks.onSaveExportedImage(.png, opts)
-                        }
-                    }
-                    Button("导出 JPG…") {
-                        let opts = currentExportOptions
-                        Task {
-                            await MoodboardExporter.preloadImages(for: document, loader: loader)
-                            callbacks.onSaveExportedImage(.jpeg, opts)
-                        }
-                    }
-                    Divider()
-                    Toggle("包含批注与连线", isOn: $exportIncludeAnnotations)
-                    Toggle("包含色卡", isOn: $exportIncludePalette)
+                    isExportPopoverPresented.toggle()
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "square.and.arrow.up")
@@ -465,16 +423,183 @@ extension MoodboardCanvasView {
                     .foregroundStyle(.primary)
                     .padding(.horizontal, showExportLabel ? 10 : 7)
                     .padding(.vertical, compact ? 5 : 6)
-                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: dockItemRadius, style: .continuous))
+                    .background(
+                        isExportPopoverPresented ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.08),
+                        in: RoundedRectangle(cornerRadius: dockItemRadius, style: .continuous)
+                    )
                 }
-                .menuStyle(.button)
-                .buttonStyle(CanvasMenuTriggerButtonStyle())
-                .menuIndicator(.hidden)
+                .buttonStyle(.plain)
                 .fixedSize()
-                .charkleTooltip("导出", group: "moodboard-dock", edge: .top)
+                .accessibilityLabel("导出情绪板")
+                .charkleTooltip("导出与交付", group: "moodboard-dock", edge: .top)
+                .popover(isPresented: $isExportPopoverPresented, arrowEdge: .top) {
+                    canvasExportPopover
+                }
             }
             .padding(dockPadding)
             .canvasLiquidGlass(in: RoundedRectangle(cornerRadius: dockRadius, style: .continuous))
+    }
+
+    var canvasExportPopover: some View {
+        let hasSelection = !selectedNodeIDs.isEmpty
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Text("导出情绪板")
+                    .font(CanvasSurface.text(.body, weight: .semibold))
+                Spacer()
+                Text(exportFormat == .pdf ? "矢量排版" : "\(Int(exportScale))× 清晰度")
+                    .font(CanvasSurface.text(.caption, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("格式")
+                        .font(CanvasSurface.text(.caption))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("", selection: $exportFormat) {
+                        ForEach(MoodboardExportFormat.allCases, id: \.self) { fmt in
+                            Text(fmt.displayName).tag(fmt)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 176)
+                }
+
+                if exportFormat != .pdf {
+                    HStack {
+                        Text("清晰度")
+                            .font(CanvasSurface.text(.caption))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Picker("", selection: $exportScale) {
+                            Text("1×").tag(CGFloat(1.0))
+                            Text("2×").tag(CGFloat(2.0))
+                            Text("3×").tag(CGFloat(3.0))
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 176)
+                    }
+                }
+
+                HStack {
+                    Text("背景")
+                        .font(CanvasSurface.text(.caption))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("", selection: $exportBackground) {
+                        Text("跟随外观").tag(MoodboardExportBackground.matchAppearance)
+                        Text("浅色").tag(MoodboardExportBackground.light)
+                        Text("深色").tag(MoodboardExportBackground.dark)
+                        if exportFormat == .png {
+                            Text("透明").tag(MoodboardExportBackground.transparent)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(width: 120, alignment: .trailing)
+                }
+                .onChange(of: exportFormat) { _, nextFormat in
+                    if nextFormat != .png && exportBackground == .transparent {
+                        exportBackground = .matchAppearance
+                    }
+                }
+
+                if hasSelection {
+                    Toggle("仅导出所选元素（\(selectedNodeIDs.count) 项）", isOn: $exportSelectionOnly)
+                        .font(CanvasSurface.text(.caption))
+                        .toggleStyle(.checkbox)
+                }
+                Toggle("包含批注与连线", isOn: $exportIncludeAnnotations)
+                    .font(CanvasSurface.text(.caption))
+                    .toggleStyle(.checkbox)
+                Toggle("包含顶部色卡", isOn: $exportIncludePalette)
+                    .font(CanvasSurface.text(.caption))
+                    .toggleStyle(.checkbox)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    let opts = currentExportOptions
+                    isExportPopoverPresented = false
+                    callbacks.onCopyExportedImage(opts)
+                } label: {
+                    Label("复制图像", systemImage: "doc.on.clipboard")
+                        .font(CanvasSurface.text(.caption, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: CanvasSurface.Radius.chip, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    let opts = currentExportOptions
+                    let fmt = exportFormat
+                    isExportPopoverPresented = false
+                    callbacks.onSaveExportedImage(fmt, opts)
+                } label: {
+                    Label("保存 \(exportFormat.displayName)…", systemImage: "arrow.down.doc")
+                        .font(CanvasSurface.text(.caption, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: CanvasSurface.Radius.chip, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("跨软件交付")
+                    .font(CanvasSurface.text(.caption, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.bottom, 2)
+
+                exportBridgeRow(title: "导出到 Figma / FigJam…", icon: "square.stack.3d.up") {
+                    let opts = currentExportOptions
+                    isExportPopoverPresented = false
+                    callbacks.onExportFigmaBundle(opts)
+                }
+                exportBridgeRow(title: "在 PureRef 中打开", icon: "arrow.up.forward.app") {
+                    isExportPopoverPresented = false
+                    callbacks.onOpenInPureRef()
+                }
+                exportBridgeRow(title: "导出为 .pur 场景…", icon: "square.grid.2x2") {
+                    isExportPopoverPresented = false
+                    callbacks.onExportPureRef()
+                }
+                exportBridgeRow(title: "Figma 插件指南…", icon: "puzzlepiece.extension") {
+                    isExportPopoverPresented = false
+                    callbacks.onOpenFigmaPluginGuide()
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 276)
+    }
+
+    private func exportBridgeRow(title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16)
+                Text(title)
+                    .font(CanvasSurface.text(.caption, weight: .medium))
+                    .foregroundStyle(.primary)
+                Spacer()
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     func dockIconButton(

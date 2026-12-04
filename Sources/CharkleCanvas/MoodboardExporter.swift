@@ -1,46 +1,127 @@
 import AppKit
 import CharkleCore
 import CoreGraphics
+import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
 
-public enum MoodboardExportFormat: String, CaseIterable, Sendable {
+public nonisolated enum MoodboardExportFormat: String, CaseIterable, Sendable {
     case png
     case jpeg
+    case pdf
 
     public var fileExtension: String {
         switch self {
         case .png: "png"
         case .jpeg: "jpg"
+        case .pdf: "pdf"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .png: "PNG"
+        case .jpeg: "JPG"
+        case .pdf: "PDF"
         }
     }
 }
 
-public nonisolated struct MoodboardExportOptions: Sendable {
+public nonisolated enum MoodboardExportBackground: String, CaseIterable, Sendable {
+    case matchAppearance
+    case light
+    case dark
+    case transparent
+
+    public var displayName: String {
+        switch self {
+        case .matchAppearance: "跟随外观"
+        case .light: "浅色画桌"
+        case .dark: "深色画桌"
+        case .transparent: "透明背景"
+        }
+    }
+}
+
+public nonisolated struct MoodboardExportOptions: Equatable, Sendable {
     public var scale: CGFloat
     public var includeAnnotations: Bool
     public var includePaletteStrip: Bool
     public var darkAppearance: Bool
     public var padding: CGFloat
+    public var background: MoodboardExportBackground
+    public var exportSelectionOnly: Bool
 
     public init(
         scale: CGFloat = 2.0,
         includeAnnotations: Bool = true,
         includePaletteStrip: Bool = true,
         darkAppearance: Bool = false,
-        padding: CGFloat = 40
+        padding: CGFloat = 40,
+        background: MoodboardExportBackground = .matchAppearance,
+        exportSelectionOnly: Bool = false
     ) {
         self.scale = scale
         self.includeAnnotations = includeAnnotations
         self.includePaletteStrip = includePaletteStrip
         self.darkAppearance = darkAppearance
         self.padding = padding
+        self.background = background
+        self.exportSelectionOnly = exportSelectionOnly
+    }
+
+    public var resolvedDarkAppearance: Bool {
+        switch background {
+        case .dark: true
+        case .light: false
+        case .matchAppearance, .transparent: darkAppearance
+        }
+    }
+
+    public func usesTransparentBackground(for format: MoodboardExportFormat) -> Bool {
+        format == .png && background == .transparent
     }
 }
 
-/// High-DPI 2× Retina exporter rendering an entire `MoodboardDocument` (nodes, palette strip,
-/// connectors, and vector ink strokes) to PNG/JPG on disk or directly onto `NSPasteboard`
-/// for instant `⌘V` into Figma / Keynote.
+public nonisolated struct MoodboardExportLayout: Sendable {
+    public let resolvedFrames: [UUID: BoardRect]
+    public let minX: Double
+    public let minY: Double
+    public let contentScale: CGFloat
+    public let headerHeight: CGFloat
+    public let padding: CGFloat
+    public let canvasWidth: CGFloat
+    public let canvasHeight: CGFloat
+    public let requestedScale: CGFloat
+    public let effectiveScale: CGFloat
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let includesHeaderPalette: Bool
+
+    public var wasDownscaled: Bool {
+        effectiveScale < requestedScale - 0.05
+    }
+}
+
+public nonisolated struct MoodboardExportResult: Sendable {
+    public let data: Data
+    public let format: MoodboardExportFormat
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let requestedScale: CGFloat
+    public let effectiveScale: CGFloat
+    public let wasDownscaled: Bool
+}
+
+/// High-DPI CoreGraphics exporter rendering a `MoodboardDocument` (or selected subset)
+/// to PNG, JPG, or vector + JPEG-embedded PDF on disk or onto `NSPasteboard`.
 public enum MoodboardExporter {
+    public nonisolated static let maxBitmapSide: CGFloat = 16_384
+    public nonisolated static let maxBitmapPixels: CGFloat = 36_000_000
+    public nonisolated static let maxCanvasLogicalSide: CGFloat = 4_800
+    public nonisolated static let pdfJPEGQuality: CGFloat = 0.88
+    public nonisolated static let pdfImageMaxPixelSide: CGFloat = 1_800
+
     /// Preloads all referenced board asset thumbnails concurrently (bounded to 6 parallel decodes)
     /// into `loader` so off-screen or freshly opened cards export with crisp pixels without serial stalls.
     public static func preloadImages(
@@ -86,56 +167,14 @@ public enum MoodboardExporter {
         }
     }
 
-    public static func renderImage(
+    /// Computes canonical export bounds, deduplicated header palette height, and safe bitmap dimensions
+    /// bounded by both `16384px` per side and `36M` total pixels.
+    public nonisolated static func computeLayout(
         document: MoodboardDocument,
         assetsByID: [UUID: AssetRecord],
-        loader: ThumbnailImageLoader,
         containerWidth: Double = 1120,
-        options: MoodboardExportOptions = MoodboardExportOptions(),
-        resolveImage: ((UUID) -> CGImage?)? = nil
-    ) -> NSImage? {
-        guard let rep = renderBitmapRep(
-            document: document,
-            assetsByID: assetsByID,
-            loader: loader,
-            containerWidth: containerWidth,
-            options: options,
-            resolveImage: resolveImage
-        ) else {
-            return nil
-        }
-        let finalImage = NSImage(size: rep.size)
-        finalImage.addRepresentation(rep)
-        return finalImage
-    }
-
-    public static func renderImageAsync(
-        document: MoodboardDocument,
-        assetsByID: [UUID: AssetRecord],
-        loader: ThumbnailImageLoader,
-        containerWidth: Double = 1120,
-        options: MoodboardExportOptions = MoodboardExportOptions(),
-        resolveImage: ((UUID) -> CGImage?)? = nil
-    ) async -> NSImage? {
-        await preloadImages(for: document, loader: loader)
-        return renderImage(
-            document: document,
-            assetsByID: assetsByID,
-            loader: loader,
-            containerWidth: containerWidth,
-            options: options,
-            resolveImage: resolveImage
-        )
-    }
-
-    private static func renderBitmapRep(
-        document: MoodboardDocument,
-        assetsByID: [UUID: AssetRecord],
-        loader: ThumbnailImageLoader,
-        containerWidth: Double = 1120,
-        options: MoodboardExportOptions = MoodboardExportOptions(),
-        resolveImage: ((UUID) -> CGImage?)? = nil
-    ) -> NSBitmapImageRep? {
+        options: MoodboardExportOptions = MoodboardExportOptions()
+    ) -> MoodboardExportLayout {
         let resolvedFrames: [UUID: BoardRect]
         switch document.mode {
         case .autoEditorial(let cfg):
@@ -202,33 +241,256 @@ public enum MoodboardExporter {
             maxY = 640
         }
 
-        let headerHeight: CGFloat = (options.includePaletteStrip && !document.extractedPalette.isEmpty) ? 72 : 44
+        // Skip redundant top header palette strip when the canvas already contains an on-canvas palette strip node
+        let hasCanvasPaletteStrip = document.nodes.contains { node in
+            if case .paletteStrip = node.kind { return true }
+            return false
+        }
+        let includesHeaderPalette = options.includePaletteStrip
+            && !document.extractedPalette.isEmpty
+            && !hasCanvasPaletteStrip
+        let headerHeight: CGFloat = includesHeaderPalette ? 72 : 44
         let pad = options.padding.isFinite ? max(16, min(160, options.padding)) : 40
         let rawContentW = max(1, CGFloat(maxX - minX))
         let rawContentH = max(1, CGFloat(maxY - minY))
-        let maxCanvasDim: CGFloat = 4800
 
-        // Downscale uniformly when content exceeds max canvas size instead of silently clipping right/bottom edges
-        let maxAvailableContentW = max(200, maxCanvasDim - pad * 2)
-        let maxAvailableContentH = max(200, maxCanvasDim - pad * 2 - headerHeight)
+        let maxAvailableContentW = max(200, maxCanvasLogicalSide - pad * 2)
+        let maxAvailableContentH = max(200, maxCanvasLogicalSide - pad * 2 - headerHeight)
         let contentScale = min(1.0, min(maxAvailableContentW / rawContentW, maxAvailableContentH / rawContentH))
         let scaledContentW = rawContentW * contentScale
         let scaledContentH = rawContentH * contentScale
 
-        let canvasW = max(640, min(maxCanvasDim, ceil(scaledContentW + pad * 2)))
-        let canvasH = max(420, min(maxCanvasDim, ceil(scaledContentH + pad * 2 + headerHeight)))
+        let canvasW = max(640, min(maxCanvasLogicalSide, ceil(scaledContentW + pad * 2)))
+        let canvasH = max(420, min(maxCanvasLogicalSide, ceil(scaledContentH + pad * 2 + headerHeight)))
 
-        // Bound total pixel area to <= 36M pixels (~144MB RGBA) to prevent huge-canvas OOM
         let requestedScale = options.scale.isFinite ? max(1.0, min(3.0, options.scale)) : 2.0
-        let maxPixelBudget: CGFloat = 36_000_000
-        let effectiveScale = min(requestedScale, sqrt(maxPixelBudget / max(1, canvasW * canvasH)))
-        let pixelW = max(1, Int((canvasW * effectiveScale).rounded()))
-        let pixelH = max(1, Int((canvasH * effectiveScale).rounded()))
+        let maxScaleBySide = min(maxBitmapSide / max(1, canvasW), maxBitmapSide / max(1, canvasH))
+        let maxScaleByBudget = sqrt(maxBitmapPixels / max(1, canvasW * canvasH))
+        let effectiveScale = max(0.25, min(requestedScale, min(maxScaleBySide, maxScaleByBudget)))
+        let pixelW = max(1, min(Int(maxBitmapSide), Int((canvasW * effectiveScale).rounded())))
+        let pixelH = max(1, min(Int(maxBitmapSide), Int((canvasH * effectiveScale).rounded())))
+
+        return MoodboardExportLayout(
+            resolvedFrames: resolvedFrames,
+            minX: minX,
+            minY: minY,
+            contentScale: contentScale,
+            headerHeight: headerHeight,
+            padding: pad,
+            canvasWidth: canvasW,
+            canvasHeight: canvasH,
+            requestedScale: requestedScale,
+            effectiveScale: effectiveScale,
+            pixelWidth: pixelW,
+            pixelHeight: pixelH,
+            includesHeaderPalette: includesHeaderPalette
+        )
+    }
+
+    public static func renderImage(
+        document: MoodboardDocument,
+        assetsByID: [UUID: AssetRecord],
+        loader: ThumbnailImageLoader,
+        containerWidth: Double = 1120,
+        options: MoodboardExportOptions = MoodboardExportOptions(),
+        resolveImage: ((UUID) -> CGImage?)? = nil
+    ) -> NSImage? {
+        guard let (rep, _) = renderBitmapRep(
+            document: document,
+            assetsByID: assetsByID,
+            loader: loader,
+            format: .png,
+            containerWidth: containerWidth,
+            options: options,
+            resolveImage: resolveImage
+        ) else {
+            return nil
+        }
+        let finalImage = NSImage(size: rep.size)
+        finalImage.addRepresentation(rep)
+        return finalImage
+    }
+
+    public static func renderImageAsync(
+        document: MoodboardDocument,
+        assetsByID: [UUID: AssetRecord],
+        loader: ThumbnailImageLoader,
+        containerWidth: Double = 1120,
+        options: MoodboardExportOptions = MoodboardExportOptions(),
+        resolveImage: ((UUID) -> CGImage?)? = nil
+    ) async -> NSImage? {
+        await preloadImages(for: document, loader: loader)
+        return renderImage(
+            document: document,
+            assetsByID: assetsByID,
+            loader: loader,
+            containerWidth: containerWidth,
+            options: options,
+            resolveImage: resolveImage
+        )
+    }
+
+    /// Renders a vector + JPEG-embedded PDF (`0.88` quality, max `1800px` embedded image long side)
+    /// directly via CoreGraphics `CGContext(consumer:mediaBox:)`.
+    public static func renderPDFData(
+        document: MoodboardDocument,
+        assetsByID: [UUID: AssetRecord],
+        loader: ThumbnailImageLoader,
+        containerWidth: Double = 1120,
+        options: MoodboardExportOptions = MoodboardExportOptions(),
+        resolveImage: ((UUID) -> CGImage?)? = nil
+    ) -> MoodboardExportResult? {
+        let layout = computeLayout(
+            document: document,
+            assetsByID: assetsByID,
+            containerWidth: containerWidth,
+            options: options
+        )
+        let pdfData = NSMutableData()
+        guard let consumer = CGDataConsumer(data: pdfData as CFMutableData) else { return nil }
+        var mediaBox = CGRect(x: 0, y: 0, width: layout.canvasWidth, height: layout.canvasHeight)
+        let info: [CFString: Any] = [
+            kCGPDFContextTitle: document.title,
+            kCGPDFContextCreator: "Charkle"
+        ]
+        guard let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, info as CFDictionary) else {
+            return nil
+        }
+
+        ctx.beginPDFPage(nil)
+        NSGraphicsContext.saveGraphicsState()
+        ctx.translateBy(x: 0, y: layout.canvasHeight)
+        ctx.scaleBy(x: 1, y: -1)
+        let flippedNsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
+        NSGraphicsContext.current = flippedNsCtx
+
+        drawBoard(
+            in: ctx,
+            document: document,
+            layout: layout,
+            format: .pdf,
+            assetsByID: assetsByID,
+            loader: loader,
+            options: options,
+            resolveImage: resolveImage,
+            embedImagesAsJPEG: true
+        )
+
+        NSGraphicsContext.restoreGraphicsState()
+        ctx.endPDFPage()
+        ctx.closePDF()
+
+        let outData = pdfData as Data
+        guard !outData.isEmpty else { return nil }
+        return MoodboardExportResult(
+            data: outData,
+            format: .pdf,
+            pixelWidth: Int(layout.canvasWidth.rounded()),
+            pixelHeight: Int(layout.canvasHeight.rounded()),
+            requestedScale: 1.0,
+            effectiveScale: 1.0,
+            wasDownscaled: false
+        )
+    }
+
+    /// Unified export pipeline supporting PNG, JPG, PDF, optional selection subset, and truthful scale metadata.
+    public static func exportDataAsync(
+        document: MoodboardDocument,
+        selectedNodeIDs: Set<UUID> = [],
+        assetsByID: [UUID: AssetRecord],
+        loader: ThumbnailImageLoader,
+        format: MoodboardExportFormat,
+        containerWidth: Double = 1120,
+        options: MoodboardExportOptions = MoodboardExportOptions(),
+        resolveImage: ((UUID) -> CGImage?)? = nil
+    ) async -> MoodboardExportResult? {
+        let targetDocument: MoodboardDocument = if options.exportSelectionOnly && !selectedNodeIDs.isEmpty {
+            BoardCommands.exportSubset(document, ids: selectedNodeIDs)
+        } else {
+            document
+        }
+        await preloadImages(for: targetDocument, loader: loader)
+        return renderData(
+            document: targetDocument,
+            assetsByID: assetsByID,
+            loader: loader,
+            format: format,
+            containerWidth: containerWidth,
+            options: options,
+            resolveImage: resolveImage
+        )
+    }
+
+    public static func renderData(
+        document: MoodboardDocument,
+        assetsByID: [UUID: AssetRecord],
+        loader: ThumbnailImageLoader,
+        format: MoodboardExportFormat,
+        containerWidth: Double = 1120,
+        options: MoodboardExportOptions = MoodboardExportOptions(),
+        resolveImage: ((UUID) -> CGImage?)? = nil
+    ) -> MoodboardExportResult? {
+        if format == .pdf {
+            return renderPDFData(
+                document: document,
+                assetsByID: assetsByID,
+                loader: loader,
+                containerWidth: containerWidth,
+                options: options,
+                resolveImage: resolveImage
+            )
+        }
+        guard let (rep, layout) = renderBitmapRep(
+            document: document,
+            assetsByID: assetsByID,
+            loader: loader,
+            format: format,
+            containerWidth: containerWidth,
+            options: options,
+            resolveImage: resolveImage
+        ) else {
+            return nil
+        }
+        let encoded: Data? = switch format {
+        case .png:
+            rep.representation(using: .png, properties: [:])
+        case .jpeg:
+            rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92])
+        case .pdf:
+            nil
+        }
+        guard let encoded else { return nil }
+        return MoodboardExportResult(
+            data: encoded,
+            format: format,
+            pixelWidth: layout.pixelWidth,
+            pixelHeight: layout.pixelHeight,
+            requestedScale: layout.requestedScale,
+            effectiveScale: layout.effectiveScale,
+            wasDownscaled: layout.wasDownscaled
+        )
+    }
+
+    private static func renderBitmapRep(
+        document: MoodboardDocument,
+        assetsByID: [UUID: AssetRecord],
+        loader: ThumbnailImageLoader,
+        format: MoodboardExportFormat,
+        containerWidth: Double = 1120,
+        options: MoodboardExportOptions = MoodboardExportOptions(),
+        resolveImage: ((UUID) -> CGImage?)? = nil
+    ) -> (NSBitmapImageRep, MoodboardExportLayout)? {
+        let layout = computeLayout(
+            document: document,
+            assetsByID: assetsByID,
+            containerWidth: containerWidth,
+            options: options
+        )
 
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
-            pixelsWide: pixelW,
-            pixelsHigh: pixelH,
+            pixelsWide: layout.pixelWidth,
+            pixelsHigh: layout.pixelHeight,
             bitsPerSample: 8,
             samplesPerPixel: 4,
             hasAlpha: true,
@@ -239,7 +501,7 @@ public enum MoodboardExporter {
         ) else {
             return nil
         }
-        rep.size = NSSize(width: canvasW, height: canvasH)
+        rep.size = NSSize(width: layout.canvasWidth, height: layout.canvasHeight)
 
         NSGraphicsContext.saveGraphicsState()
         guard let baseNsCtx = NSGraphicsContext(bitmapImageRep: rep) else {
@@ -249,7 +511,7 @@ public enum MoodboardExporter {
         let ctx = baseNsCtx.cgContext
         // Flip raw CGContext into top-left coordinates matching SwiftUI canvas coordinates,
         // and wrap it in a flipped NSGraphicsContext so NSString.draw renders glyphs upright.
-        ctx.translateBy(x: 0, y: canvasH)
+        ctx.translateBy(x: 0, y: layout.canvasHeight)
         ctx.scaleBy(x: 1, y: -1)
         let flippedNsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
         NSGraphicsContext.current = flippedNsCtx
@@ -258,43 +520,72 @@ public enum MoodboardExporter {
             NSGraphicsContext.restoreGraphicsState()
         }
 
-        // Neutral gallery ground
-        let bgColor = options.darkAppearance ? NSColor.charkleHex("#141518") : NSColor.charkleHex("#F5F5F6")
-        ctx.setFillColor(bgColor.cgColor)
-        ctx.fill(CGRect(x: 0, y: 0, width: canvasW, height: canvasH))
+        drawBoard(
+            in: ctx,
+            document: document,
+            layout: layout,
+            format: format,
+            assetsByID: assetsByID,
+            loader: loader,
+            options: options,
+            resolveImage: resolveImage,
+            embedImagesAsJPEG: false
+        )
+        return (rep, layout)
+    }
 
-        let inkPrimary = options.darkAppearance ? NSColor.white.withAlphaComponent(0.92) : NSColor.black.withAlphaComponent(0.86)
-        let inkSecondary = options.darkAppearance ? NSColor.white.withAlphaComponent(0.55) : NSColor.black.withAlphaComponent(0.50)
+    /// Unified CoreGraphics board drawing core shared by PNG, JPG, and PDF exporters.
+    private static func drawBoard(
+        in ctx: CGContext,
+        document: MoodboardDocument,
+        layout: MoodboardExportLayout,
+        format: MoodboardExportFormat,
+        assetsByID: [UUID: AssetRecord],
+        loader: ThumbnailImageLoader,
+        options: MoodboardExportOptions,
+        resolveImage: ((UUID) -> CGImage?)?,
+        embedImagesAsJPEG: Bool
+    ) {
+        let dark = options.resolvedDarkAppearance
+        let isTransparent = options.usesTransparentBackground(for: format)
 
-        // Draw title + optional board palette strip
+        if !isTransparent {
+            let bgColor = dark ? NSColor.charkleHex("#141518") : NSColor.charkleHex("#F5F5F6")
+            ctx.setFillColor(bgColor.cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: layout.canvasWidth, height: layout.canvasHeight))
+        }
+
+        let inkPrimary = dark ? NSColor.white.withAlphaComponent(0.92) : NSColor.black.withAlphaComponent(0.86)
+        let inkSecondary = dark ? NSColor.white.withAlphaComponent(0.55) : NSColor.black.withAlphaComponent(0.50)
+
         drawHeader(
             ctx: ctx,
             document: document,
-            canvasWidth: canvasW,
-            padding: pad,
-            includePalette: options.includePaletteStrip,
+            canvasWidth: layout.canvasWidth,
+            padding: layout.padding,
+            includePalette: layout.includesHeaderPalette,
             inkPrimary: inkPrimary,
             inkSecondary: inkSecondary
         )
 
         ctx.saveGState()
-        ctx.translateBy(x: pad, y: pad + headerHeight)
-        if contentScale < 0.9999 {
-            ctx.scaleBy(x: contentScale, y: contentScale)
+        ctx.translateBy(x: layout.padding, y: layout.padding + layout.headerHeight)
+        if layout.contentScale < 0.9999 {
+            ctx.scaleBy(x: layout.contentScale, y: layout.contentScale)
         }
-        ctx.translateBy(x: -CGFloat(minX), y: -CGFloat(minY))
+        ctx.translateBy(x: -CGFloat(layout.minX), y: -CGFloat(layout.minY))
 
-        // Draw nodes sorted by zIndex (group frames first)
         let orderedNodes = document.nodes.sorted { lhs, rhs in
             let lGroup = if case .groupFrame = lhs.kind { true } else { false }
             let rGroup = if case .groupFrame = rhs.kind { true } else { false }
             if lGroup != rGroup { return lGroup }
-            return lhs.zIndex < rhs.zIndex
+            if lhs.zIndex != rhs.zIndex { return lhs.zIndex < rhs.zIndex }
+            return lhs.id.uuidString < rhs.id.uuidString
         }
         let nodesByID = Dictionary(uniqueKeysWithValues: document.nodes.map { ($0.id, $0) })
 
         for node in orderedNodes {
-            guard let baseRect = resolvedFrames[node.id],
+            guard let baseRect = layout.resolvedFrames[node.id],
                   baseRect.x.isFinite, baseRect.y.isFinite,
                   baseRect.width.isFinite, baseRect.height.isFinite,
                   baseRect.width > 0, baseRect.height > 0 else { continue }
@@ -311,16 +602,16 @@ public enum MoodboardExporter {
                 extractedPalette: document.extractedPalette,
                 assetsByID: assetsByID,
                 loader: loader,
-                darkAppearance: options.darkAppearance,
-                resolveImage: resolveImage
+                darkAppearance: dark,
+                resolveImage: resolveImage,
+                embedImagesAsJPEG: embedImagesAsJPEG
             )
         }
 
-        // Connectors & Freehand Ink Strokes
         if options.includeAnnotations {
             for connector in document.connectors {
-                guard let fromRect = resolvedFrames[connector.fromNodeID],
-                      let toRect = resolvedFrames[connector.toNodeID] else { continue }
+                guard let fromRect = layout.resolvedFrames[connector.fromNodeID],
+                      let toRect = layout.resolvedFrames[connector.toNodeID] else { continue }
                 let fromNode = nodesByID[connector.fromNodeID]
                 let toNode = nodesByID[connector.toNodeID]
                 drawConnector(
@@ -330,7 +621,7 @@ public enum MoodboardExporter {
                     fromNode: fromNode,
                     toRect: toRect.cgRect,
                     toNode: toNode,
-                    darkAppearance: options.darkAppearance
+                    darkAppearance: dark
                 )
             }
 
@@ -340,7 +631,6 @@ public enum MoodboardExporter {
         }
 
         ctx.restoreGState()
-        return rep
     }
 
     @discardableResult
@@ -352,10 +642,11 @@ public enum MoodboardExporter {
         options: MoodboardExportOptions = MoodboardExportOptions(),
         resolveImage: ((UUID) -> CGImage?)? = nil
     ) -> Bool {
-        guard let rep = renderBitmapRep(
+        guard let (rep, _) = renderBitmapRep(
             document: document,
             assetsByID: assetsByID,
             loader: loader,
+            format: .png,
             containerWidth: containerWidth,
             options: options,
             resolveImage: resolveImage
@@ -366,13 +657,40 @@ public enum MoodboardExporter {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setData(png, forType: .png)
-        // Skip expensive 100MB+ uncompressed TIFF serialization on huge canvases; PNG covers Figma/Keynote/macOS apps.
         if rep.pixelsWide * rep.pixelsHigh <= 4_000_000, let tiff = rep.tiffRepresentation {
             pb.setData(tiff, forType: .tiff)
         }
         return true
     }
 
+    public static func copyToPasteboardAsync(
+        document: MoodboardDocument,
+        selectedNodeIDs: Set<UUID> = [],
+        assetsByID: [UUID: AssetRecord],
+        loader: ThumbnailImageLoader,
+        containerWidth: Double = 1120,
+        options: MoodboardExportOptions = MoodboardExportOptions(),
+        resolveImage: ((UUID) -> CGImage?)? = nil
+    ) async -> MoodboardExportResult? {
+        guard let result = await exportDataAsync(
+            document: document,
+            selectedNodeIDs: selectedNodeIDs,
+            assetsByID: assetsByID,
+            loader: loader,
+            format: .png,
+            containerWidth: containerWidth,
+            options: options,
+            resolveImage: resolveImage
+        ) else {
+            return nil
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setData(result.data, forType: .png)
+        return result
+    }
+
+    @discardableResult
     public static func exportToFile(
         document: MoodboardDocument,
         assetsByID: [UUID: AssetRecord],
@@ -382,25 +700,20 @@ public enum MoodboardExporter {
         containerWidth: Double = 1120,
         options: MoodboardExportOptions = MoodboardExportOptions(),
         resolveImage: ((UUID) -> CGImage?)? = nil
-    ) throws {
-        guard let rep = renderBitmapRep(
+    ) throws -> MoodboardExportResult {
+        guard let result = renderData(
             document: document,
             assetsByID: assetsByID,
             loader: loader,
+            format: format,
             containerWidth: containerWidth,
             options: options,
             resolveImage: resolveImage
         ) else {
             throw CocoaError(.fileWriteUnknown)
         }
-        let data: Data? = switch format {
-        case .png:
-            rep.representation(using: .png, properties: [:])
-        case .jpeg:
-            rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92])
-        }
-        guard let data else { throw CocoaError(.fileWriteUnknown) }
-        try data.write(to: url, options: .atomic)
+        try result.data.write(to: url, options: .atomic)
+        return result
     }
 
     // MARK: - CoreGraphics Drawing Primitives
@@ -460,6 +773,62 @@ public enum MoodboardExporter {
         }
     }
 
+    /// Re-encodes a raster image into a compressed JPEG-backed `CGImage` so PDF pages embed
+    /// compact DCTDecode streams (`0.88` quality) rather than uncompressed RGBA flate buffers.
+    private static func jpegBackedCGImage(from source: CGImage) -> CGImage {
+        let maxSide = max(CGFloat(source.width), CGFloat(source.height))
+        let targetImage: CGImage
+        if maxSide > pdfImageMaxPixelSide {
+            let scale = pdfImageMaxPixelSide / maxSide
+            let w = max(1, Int((CGFloat(source.width) * scale).rounded()))
+            let h = max(1, Int((CGFloat(source.height) * scale).rounded()))
+            if let resizedCtx = CGContext(
+                data: nil,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ) {
+                resizedCtx.interpolationQuality = .high
+                resizedCtx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+                resizedCtx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+                resizedCtx.draw(source, in: CGRect(x: 0, y: 0, width: w, height: h))
+                targetImage = resizedCtx.makeImage() ?? source
+            } else {
+                targetImage = source
+            }
+        } else {
+            targetImage = source
+        }
+
+        let jpegData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            jpegData as CFMutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return targetImage
+        }
+        let props: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: pdfJPEGQuality
+        ]
+        CGImageDestinationAddImage(dest, targetImage, props as CFDictionary)
+        guard CGImageDestinationFinalize(dest),
+              let provider = CGDataProvider(data: jpegData as CFData),
+              let jpegImage = CGImage(
+                jpegDataProviderSource: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+              ) else {
+            return targetImage
+        }
+        return jpegImage
+    }
+
     private static func drawNode(
         ctx: CGContext,
         node: BoardNode,
@@ -468,7 +837,8 @@ public enum MoodboardExporter {
         assetsByID: [UUID: AssetRecord],
         loader: ThumbnailImageLoader,
         darkAppearance: Bool,
-        resolveImage: ((UUID) -> CGImage?)?
+        resolveImage: ((UUID) -> CGImage?)?,
+        embedImagesAsJPEG: Bool
     ) {
         ctx.saveGState()
         let rot = node.rotationDegrees.isFinite ? node.rotationDegrees : 0
@@ -498,7 +868,7 @@ public enum MoodboardExporter {
             }()
 
             if let baseCG = resolvedBaseCG {
-                let cgImg: CGImage = {
+                let croppedCG: CGImage = {
                     guard case .assetRef(_, let crop?, _, _) = node.kind,
                           crop != .full, crop.width > 0.04, crop.height > 0.04 else {
                         return baseCG
@@ -515,6 +885,8 @@ public enum MoodboardExporter {
                     }
                     return baseCG
                 }()
+                let cgImg = embedImagesAsJPEG ? jpegBackedCGImage(from: croppedCG) : croppedCG
+
                 // Aspect-fill draw (compensate for flipped CGContext so images stay upright)
                 let imgAspect = CGFloat(cgImg.width) / max(1, CGFloat(cgImg.height))
                 let boxAspect = rect.width / max(1, rect.height)
@@ -562,32 +934,32 @@ public enum MoodboardExporter {
             ctx.setLineWidth(1)
             ctx.strokePath()
 
-            let safeFontSize = fontSize.isFinite ? max(10, min(48, fontSize)) : 14
+            let safeFontSize = fontSize.isFinite ? max(12, min(48, fontSize)) : 14
             let innerW = max(12, rect.width - 28)
             var textY = rect.minY + 14
             if let title, !title.isEmpty {
                 let titleAttr: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: CGFloat(max(13, safeFontSize)), weight: .semibold),
+                    .font: NSFont.systemFont(ofSize: CGFloat(max(13, safeFontSize + 1)), weight: .semibold),
                     .foregroundColor: fg
                 ]
                 NSString(string: title).draw(in: CGRect(x: rect.minX + 14, y: textY, width: innerW, height: 24), withAttributes: titleAttr)
                 textY += 24
             }
             let bodyAttr: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: CGFloat(max(11, safeFontSize - 1)), weight: .regular),
-                .foregroundColor: fg.withAlphaComponent(0.86)
+                .font: NSFont.systemFont(ofSize: CGFloat(safeFontSize), weight: .regular),
+                .foregroundColor: fg.withAlphaComponent(0.88)
             ]
             NSString(string: text).draw(in: CGRect(x: rect.minX + 14, y: textY, width: innerW, height: max(20, rect.maxY - textY - 12)), withAttributes: bodyAttr)
 
         case .groupFrame(let title, let tint):
             let tintColor = groupTintNSColor(tint)
-            let path = CGPath(roundedRect: rect, cornerWidth: 16, cornerHeight: 16, transform: nil)
+            let path = CGPath(roundedRect: rect, cornerWidth: 12, cornerHeight: 12, transform: nil)
             ctx.addPath(path)
-            ctx.setFillColor(tintColor.withAlphaComponent(darkAppearance ? 0.14 : 0.10).cgColor)
+            ctx.setFillColor(tintColor.withAlphaComponent(darkAppearance ? 0.08 : 0.045).cgColor)
             ctx.fillPath()
             ctx.addPath(path)
-            ctx.setStrokeColor(tintColor.withAlphaComponent(0.45).cgColor)
-            ctx.setLineWidth(1.5)
+            ctx.setStrokeColor(tintColor.withAlphaComponent(0.55).cgColor)
+            ctx.setLineWidth(1.25)
             ctx.strokePath()
 
             let paragraph = NSMutableParagraphStyle()
@@ -613,14 +985,16 @@ public enum MoodboardExporter {
                 let r = CGRect(x: rect.minX + CGFloat(idx) * segW, y: rect.minY, width: segW + 0.5, height: rect.height)
                 ctx.setFillColor(NSColor.charkleHex(color.hex).cgColor)
                 ctx.fill(r)
-                let attr: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
-                    .foregroundColor: Color.charkleIsLightHex(color.hex) ? NSColor.black.withAlphaComponent(0.78) : NSColor.white.withAlphaComponent(0.88)
-                ]
-                NSString(string: color.hex.uppercased()).draw(
-                    in: CGRect(x: r.minX + 8, y: r.maxY - 20, width: max(12, segW - 12), height: 16),
-                    withAttributes: attr
-                )
+                if segW >= 58 {
+                    let attr: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold),
+                        .foregroundColor: Color.charkleIsLightHex(color.hex) ? NSColor.black.withAlphaComponent(0.78) : NSColor.white.withAlphaComponent(0.88)
+                    ]
+                    NSString(string: color.hex.uppercased()).draw(
+                        in: CGRect(x: r.minX + 8, y: r.maxY - 22, width: max(12, segW - 12), height: 18),
+                        withAttributes: attr
+                    )
+                }
             }
         }
 
@@ -695,7 +1069,6 @@ public enum MoodboardExporter {
         ctx.strokePath()
 
         if connector.toNormalizedPoint != nil {
-            // Precision pinpoint callout target ring on the object
             let halo = CGRect(x: end.x - 8, y: end.y - 8, width: 16, height: 16)
             ctx.setFillColor(strokeColor.withAlphaComponent(0.20).cgColor)
             ctx.fillEllipse(in: halo)
@@ -707,11 +1080,10 @@ public enum MoodboardExporter {
             ctx.strokeEllipse(in: dot)
         }
 
-        // Connector midpoint label pill
         if let rawLabel = connector.label?.trimmingCharacters(in: .whitespacesAndNewlines), !rawLabel.isEmpty {
             let mid = ConnectorGeometry.midpoint(start: start, end: end, c1: c1, c2: c2, style: connector.style)
             let labelAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+                .font: NSFont.systemFont(ofSize: 12, weight: .medium),
                 .foregroundColor: darkAppearance ? NSColor.white.withAlphaComponent(0.92) : NSColor.black.withAlphaComponent(0.86)
             ]
             let nsLabel = NSString(string: rawLabel)

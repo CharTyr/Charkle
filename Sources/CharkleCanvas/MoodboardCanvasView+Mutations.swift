@@ -577,10 +577,12 @@ extension MoodboardCanvasView {
 
     var currentExportOptions: MoodboardExportOptions {
         MoodboardExportOptions(
-            scale: 2.0,
+            scale: exportScale,
             includeAnnotations: exportIncludeAnnotations,
             includePaletteStrip: exportIncludePalette,
-            darkAppearance: colorScheme == .dark
+            darkAppearance: colorScheme == .dark,
+            background: exportBackground,
+            exportSelectionOnly: exportSelectionOnly && !selectedNodeIDs.isEmpty
         )
     }
 

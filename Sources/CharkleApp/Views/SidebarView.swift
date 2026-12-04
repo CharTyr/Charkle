@@ -117,6 +117,8 @@ public struct SidebarView: View {
     @State private var customizingFolderID: UUID?
     @State private var pendingDeleteWithContentsFolders: [FolderRecord] = []
     @State private var pendingDeleteBoard: MoodboardSummary?
+    @State private var renamingBoard: MoodboardSummary?
+    @State private var renameBoardDraft: String = ""
 
     @State private var dropTargetedFolderID: UUID?
     @State private var dropTargetedFolderRoot: Bool = false
@@ -275,6 +277,28 @@ public struct SidebarView: View {
                 Text(count > 0
                     ? "文件夹及其中的 \(count) 项素材将移至废纸篓。"
                     : "将删除所选文件夹及子文件夹。")
+            }
+        }
+        .alert(
+            "重命名情绪板",
+            isPresented: Binding(
+                get: { renamingBoard != nil },
+                set: { if !$0 { renamingBoard = nil } }
+            )
+        ) {
+            TextField("情绪板名称", text: $renameBoardDraft)
+            Button("取消", role: .cancel) {
+                renamingBoard = nil
+            }
+            Button("保存") {
+                guard let target = renamingBoard else { return }
+                let trimmed = renameBoardDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                renamingBoard = nil
+                guard !trimmed.isEmpty, trimmed != target.title else { return }
+                Task {
+                    await moodboards.updateBoardHeader(id: target.id, title: trimmed, subtitle: target.subtitle)
+                    coordinator.showToast("已重命名为「\(trimmed)」", icon: "pencil")
+                }
             }
         }
         .alert(
@@ -614,7 +638,11 @@ public struct SidebarView: View {
         tooltip: String,
         isDropHighlighted: Bool = false
     ) -> some View {
-        let isSelected = coordinator.selectedDestination == destination
+        let isSelected: Bool = if destination == .moodboardsHome {
+            coordinator.selectedDestination == .moodboardsHome || coordinator.isViewingMoodboard
+        } else {
+            coordinator.selectedDestination == destination
+        }
         let shape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
         return Button {
             withAnimation(CharkleMotion.accessible(CharkleMotion.settleStrong, reduced: reduceMotion)) {
@@ -1040,6 +1068,25 @@ public struct SidebarView: View {
                         handleDrop(providers: providers, folderID: nil, boardID: board.id)
                     }
                     .contextMenu {
+                        Button {
+                            renamingBoard = board
+                            renameBoardDraft = board.title
+                        } label: {
+                            Label("重命名…", systemImage: "pencil")
+                        }
+                        Button {
+                            Task {
+                                if let copy = await moodboards.duplicateBoard(board.id) {
+                                    onSelectDestination(.moodboard(copy.id))
+                                    coordinator.showToast("已复制「\(copy.title)」", icon: "plus.square.on.square")
+                                } else {
+                                    coordinator.showToast("复制失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                }
+                            }
+                        } label: {
+                            Label("复制副本", systemImage: "plus.square.on.square")
+                        }
+                        Divider()
                         Button {
                             coordinator.activeMoodboardID = board.id
                             coordinator.showToast("已设为活跃情绪板「\(board.title)」", icon: "checkmark.circle.fill")

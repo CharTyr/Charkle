@@ -26,6 +26,7 @@ public struct InspectorView: View {
     public let onCopyHex: (String) -> Void
     public let onFilterByColor: (String) -> Void
     public let onOpenQuickLook: (AssetRecord) -> Void
+    public let onRevealAssetInLibrary: (UUID) -> Void
     public let onCopyBoardImage: () -> Void
     public let onSaveBoardImage: (MoodboardExportFormat) -> Void
     public let onExportFigmaBundle: () -> Void
@@ -111,6 +112,7 @@ public struct InspectorView: View {
         onCopyHex: @escaping (String) -> Void,
         onFilterByColor: @escaping (String) -> Void,
         onOpenQuickLook: @escaping (AssetRecord) -> Void,
+        onRevealAssetInLibrary: @escaping (UUID) -> Void = { _ in },
         onCopyBoardImage: @escaping () -> Void = {},
         onSaveBoardImage: @escaping (MoodboardExportFormat) -> Void = { _ in },
         onExportFigmaBundle: @escaping () -> Void = {},
@@ -130,6 +132,7 @@ public struct InspectorView: View {
         self.onCopyHex = onCopyHex
         self.onFilterByColor = onFilterByColor
         self.onOpenQuickLook = onOpenQuickLook
+        self.onRevealAssetInLibrary = onRevealAssetInLibrary
         self.onCopyBoardImage = onCopyBoardImage
         self.onSaveBoardImage = onSaveBoardImage
         self.onExportFigmaBundle = onExportFigmaBundle
@@ -152,8 +155,12 @@ public struct InspectorView: View {
             } else {
                 if let pinnedAsset {
                     singleAssetInspector(pinnedAsset)
-                } else if coordinator.isViewingMoodboard, let board = moodboards.activeBoard {
-                    moodboardRightRail(board)
+                } else if coordinator.isViewingMoodboard {
+                    if let board = moodboards.activeBoard {
+                        moodboardRightRail(board)
+                    } else {
+                        moodboardLoadingInspectorPlaceholder
+                    }
                 } else if library.selectedAssetIDs.count >= 2 {
                     multiSelectBatchInspector
                 } else if let asset = library.primarySelectedAsset {
@@ -2740,6 +2747,9 @@ public struct InspectorView: View {
 
         return ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 0) {
+                // Section 0: Compact Selection-Aware Card (<=140pt, 0ms toggle; keeps Candidate Pool visible!)
+                moodboardSelectionCard(for: board)
+
                 // Section 1: Board Identity & Status Controls
                 VStack(alignment: .leading, spacing: 8) {
                     TextField("情绪板名称", text: $boardTitleDraft)
@@ -2910,11 +2920,18 @@ public struct InspectorView: View {
                                                 await moodboards.swapNode(nodeID: swapID, with: candidate.asset)
                                                 coordinator.showToast("已原地替换为「\(candidate.asset.title)」", icon: "arrow.triangle.2.circlepath")
                                             } else {
-                                                await moodboards.appendAssets([candidate.asset])
-                                                coordinator.showToast("已追加到情绪板", icon: "plus.circle.fill")
+                                                let ok = await moodboards.appendAssetsAndPersist([candidate.asset], at: nil)
+                                                if ok {
+                                                    coordinator.showToast("已追加到情绪板", icon: "plus.circle.fill")
+                                                } else {
+                                                    coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                                }
                                             }
                                         }
                                     }
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityAddTraits(.isButton)
+                                    .accessibilityLabel(candidate.asset.title)
                                     .onDrag {
                                         NSItemProvider(object: CharkleDragIdentifiers.encode(assetIDs: [candidate.asset.id]) as NSString)
                                     } preview: {
@@ -2990,10 +3007,17 @@ public struct InspectorView: View {
                                     .contentShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.sm, style: .continuous))
                                     .onTapGesture {
                                         Task {
-                                            await moodboards.appendAssets([asset])
-                                            coordinator.showToast("已将「\(asset.title)」加入情绪板")
+                                            let ok = await moodboards.appendAssetsAndPersist([asset], at: nil)
+                                            if ok {
+                                                coordinator.showToast("已将「\(asset.title)」加入情绪板")
+                                            } else {
+                                                coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                                            }
                                         }
                                     }
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityAddTraits(.isButton)
+                                    .accessibilityLabel(asset.title)
                                     .onDrag {
                                         NSItemProvider(object: CharkleDragIdentifiers.encode(assetIDs: [asset.id]) as NSString)
                                     } preview: {
@@ -3065,13 +3089,18 @@ public struct InspectorView: View {
                         .buttonStyle(.charkle(.standard, size: .sm, fullWidth: true))
 
                         HStack(spacing: 6) {
-                            Button("保存 PNG") {
+                            Button("PNG") {
                                 onSaveBoardImage(.png)
                             }
                             .buttonStyle(.charkle(.standard, size: .xs, fullWidth: true))
 
-                            Button("保存 JPG") {
+                            Button("JPG") {
                                 onSaveBoardImage(.jpeg)
+                            }
+                            .buttonStyle(.charkle(.standard, size: .xs, fullWidth: true))
+
+                            Button("PDF") {
+                                onSaveBoardImage(.pdf)
                             }
                             .buttonStyle(.charkle(.standard, size: .xs, fullWidth: true))
                         }
@@ -3107,6 +3136,7 @@ public struct InspectorView: View {
             boardTitleDraft = board.title
             boardSubtitleDraft = board.subtitle
             boardRefinementDraft = ""
+            quickAddQuery = ""
             showBoardAgentTrace = false
         }
         .onChange(of: board.title) { _, newTitle in
@@ -3332,6 +3362,236 @@ public struct InspectorView: View {
         case .running: return accentColor
         case .done: return CharkleTheme.positive(for: colorScheme)
         case .warning: return CharkleTheme.warning(for: colorScheme)
+        }
+    }
+
+    private var moodboardLoadingInspectorPlaceholder: some View {
+        VStack(spacing: 10) {
+            Spacer()
+            ProgressView()
+                .controlSize(.small)
+            Text("正在载入画板信息…")
+                .font(CharkleTheme.text(.caption, weight: .medium))
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(24)
+    }
+
+    /// Compact Selection-Aware Card (<=140pt, zero layout-shift animation) shown at the top of the
+    /// Moodboard Inspector when 1+ canvas nodes are selected — keeps Candidate Pool visible below.
+    @ViewBuilder
+    private func moodboardSelectionCard(for board: MoodboardDocument) -> some View {
+        let selectedIDs = moodboards.selectedCanvasNodeIDs
+        let selectedNodes = board.nodes.filter { selectedIDs.contains($0.id) }
+        if !selectedNodes.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                if selectedNodes.count == 1, let node = selectedNodes.first {
+                    singleCanvasNodeSelectionSummary(node: node, board: board)
+                } else {
+                    multiCanvasNodeSelectionSummary(nodes: selectedNodes)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(CharkleTheme.inspectorFieldSurface(for: colorScheme).opacity(0.65))
+            .overlay(alignment: .bottom) {
+                CharkleHairlineDivider()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func singleCanvasNodeSelectionSummary(node: BoardNode, board: MoodboardDocument) -> some View {
+        switch node.kind {
+        case .assetRef(let assetID, _, _, _):
+            if let asset = library.allAssetsByID[assetID] {
+                HStack(alignment: .top, spacing: 10) {
+                    AssetThumbnailSurface(
+                        asset: asset,
+                        loader: library.thumbnailLoader,
+                        tier: .grid520,
+                        cornerRadius: CharkleTheme.Radius.chip
+                    )
+                    .frame(width: 52, height: 52)
+                    .clipShape(RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+                            .strokeBorder(CharkleTheme.hairline(for: colorScheme), lineWidth: CharkleTheme.hairlineWidth)
+                    )
+                    .onTapGesture {
+                        onOpenQuickLook(asset)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(asset.title)
+                            .font(CharkleTheme.text(.caption, weight: .semibold))
+                            .lineLimit(1)
+
+                        let dimText: String = {
+                            var parts: [String] = []
+                            if asset.pixelWidth > 0 && asset.pixelHeight > 0 {
+                                parts.append("\(asset.pixelWidth) × \(asset.pixelHeight)")
+                            }
+                            let ext = (asset.fileName as NSString).pathExtension.uppercased()
+                            if !ext.isEmpty {
+                                parts.append(ext)
+                            }
+                            return parts.isEmpty ? "画布素材" : parts.joined(separator: " ")
+                        }()
+                        Text(dimText)
+                            .font(CharkleTheme.text(.caption))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        if !asset.tags.isEmpty {
+                            HStack(spacing: 4) {
+                                ForEach(asset.tags.prefix(3), id: \.self) { tag in
+                                    Button {
+                                        copyInspectorText(tag, toast: "已复制标签「\(tag)」")
+                                    } label: {
+                                        Text(tag)
+                                            .font(CharkleTheme.text(.caption))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(CharkleTheme.surfaceElevated(for: colorScheme), in: Capsule(style: .continuous))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                HStack(spacing: 6) {
+                    Button {
+                        onRevealAssetInLibrary(assetID)
+                    } label: {
+                        Label("在素材库定位", systemImage: "scope")
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.charkle(.standard, size: .xs, fullWidth: true))
+
+                    Button {
+                        Task { await library.openWithDefaultApp([assetID]) }
+                    } label: {
+                        Label("默认应用打开", systemImage: "arrow.up.right.square")
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.charkle(.standard, size: .xs, fullWidth: true))
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .foregroundStyle(.secondary)
+                    Text("已选图片素材（已不在素材库中）")
+                        .font(CharkleTheme.text(.caption))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+        case .note(let title, let text, _, _):
+            let displayTitle = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let snippet = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            HStack(spacing: 8) {
+                Image(systemName: "note.text")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(displayTitle.isEmpty ? "画布便签" : displayTitle)
+                        .font(CharkleTheme.text(.caption, weight: .semibold))
+                        .lineLimit(1)
+                    Text(snippet.isEmpty ? "双击画布卡片或按回车编辑内容" : snippet)
+                        .font(CharkleTheme.text(.caption))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button(node.isLocked ? "解锁" : "锁定") {
+                    let next = BoardCommands.setLocked(board, ids: [node.id], !node.isLocked)
+                    moodboards.commitMutation(next, actionName: node.isLocked ? "解锁元素" : "锁定元素")
+                }
+                .buttonStyle(.charkle(.standard, size: .xs))
+            }
+
+        case .groupFrame(let title, _):
+            let memberCount = BoardGeometry.groupMembers(for: node, in: board.nodes, includeLocked: true).count
+            HStack(spacing: 8) {
+                Image(systemName: "rectangle.dashed")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title.isEmpty ? "分组框" : title)
+                        .font(CharkleTheme.text(.caption, weight: .semibold))
+                        .lineLimit(1)
+                    Text("包含 \(memberCount) 项内容")
+                        .font(CharkleTheme.text(.caption))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                Button(node.isLocked ? "解锁" : "锁定") {
+                    let next = BoardCommands.setLocked(board, ids: [node.id], !node.isLocked)
+                    moodboards.commitMutation(next, actionName: node.isLocked ? "解锁分组" : "锁定分组")
+                }
+                .buttonStyle(.charkle(.standard, size: .xs))
+            }
+
+        case .paletteStrip(let colors, let autoSync):
+            let count = (autoSync && !board.extractedPalette.isEmpty) ? board.extractedPalette.count : colors.count
+            HStack(spacing: 8) {
+                Image(systemName: "paintpalette")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("色卡条")
+                        .font(CharkleTheme.text(.caption, weight: .semibold))
+                    Text("\(count) 组色彩（\(autoSync ? "同步全板" : "固定色值")）")
+                        .font(CharkleTheme.text(.caption))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                Button(node.isLocked ? "解锁" : "锁定") {
+                    let next = BoardCommands.setLocked(board, ids: [node.id], !node.isLocked)
+                    moodboards.commitMutation(next, actionName: node.isLocked ? "解锁元素" : "锁定元素")
+                }
+                .buttonStyle(.charkle(.standard, size: .xs))
+            }
+        }
+    }
+
+    private func multiCanvasNodeSelectionSummary(nodes: [BoardNode]) -> some View {
+        var imageCount = 0
+        var noteCount = 0
+        var groupCount = 0
+        var paletteCount = 0
+        for node in nodes {
+            switch node.kind {
+            case .assetRef: imageCount += 1
+            case .note: noteCount += 1
+            case .groupFrame: groupCount += 1
+            case .paletteStrip: paletteCount += 1
+            }
+        }
+        var parts: [String] = []
+        if imageCount > 0 { parts.append("\(imageCount) 张图片") }
+        if noteCount > 0 { parts.append("\(noteCount) 张便签") }
+        if groupCount > 0 { parts.append("\(groupCount) 个分组") }
+        if paletteCount > 0 { parts.append("\(paletteCount) 条色卡") }
+
+        return VStack(alignment: .leading, spacing: 3) {
+            Text("已选 \(nodes.count) 项（\(parts.joined(separator: "、"))）")
+                .font(CharkleTheme.text(.caption, weight: .semibold))
+                .monospacedDigit()
+                .lineLimit(1)
+            Text("可在画布底部栏对齐分布，或按 ⌘G 编组、⌘L 锁定")
+                .font(CharkleTheme.text(.caption))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
     }
 

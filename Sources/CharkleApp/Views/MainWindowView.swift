@@ -10,6 +10,21 @@ import UniformTypeIdentifiers
 public struct MainWindowView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private enum MoodboardsHomeSort: String, CaseIterable {
+        case updatedAt
+        case title
+        case itemCount
+
+        var label: String {
+            switch self {
+            case .updatedAt: "最近更新"
+            case .title: "名称"
+            case .itemCount: "内容数量"
+            }
+        }
+    }
 
     public let coordinator: AppCoordinatorStore
     public let library: LibraryStore
@@ -57,6 +72,12 @@ public struct MainWindowView: View {
     @State private var isDraggingInspectorDivider: Bool = false
     @State private var isInboxTrashHovered: Bool = false
     @State private var moodboardPasteAndMoveRequest: (id: UUID, pasteboardChangeCount: Int, mode: LocalImportMode)?
+    @State private var moodboardsHomeSearch: String = ""
+    @State private var moodboardsHomeSort: MoodboardsHomeSort = .updatedAt
+    @State private var renamingHomeBoard: MoodboardSummary?
+    @State private var renameHomeBoardDraft: String = ""
+    @State private var pendingDeleteHomeBoard: MoodboardSummary?
+    @State private var homeDropTargetedBoardID: UUID?
     @State private var hasShownQuickstartEmptyCardOnce: Bool = false
     @State private var quickstartCardEntranceDelayMs: Int = 0
     @State private var quickstartCardShouldStagger: Bool = true
@@ -71,7 +92,9 @@ public struct MainWindowView: View {
         AppCoordinatorStore.clampedSidebarWidth(
             liveDraggedSidebarWidth ?? coordinator.sidebarWidth,
             windowWidth: windowContentWidth,
-            isInspectorVisible: coordinator.isInspectorVisible && coordinator.selectedDestination != .pinterest,
+            isInspectorVisible: coordinator.isInspectorVisible
+                && coordinator.selectedDestination != .pinterest
+                && coordinator.selectedDestination != .moodboardsHome,
             inspectorWidth: liveDraggedInspectorWidth ?? coordinator.inspectorWidth
         )
     }
@@ -319,7 +342,9 @@ public struct MainWindowView: View {
                     .clipped()
                     .layoutPriority(0)
 
-                let showRightInspector = coordinator.isInspectorVisible && coordinator.selectedDestination != .pinterest
+                let showRightInspector = coordinator.isInspectorVisible
+                    && coordinator.selectedDestination != .pinterest
+                    && coordinator.selectedDestination != .moodboardsHome
                 if showRightInspector {
                     inspectorResizeDivider
                         .ignoresSafeArea(.container, edges: .top)
@@ -335,17 +360,13 @@ public struct MainWindowView: View {
                     panelWidth: effectiveInspectorWidth,
                     onCopyHex: { copyColorHex($0) },
                     onFilterByColor: { hex in
-                        coordinator.guardLeavingActiveMoodboardIfNeeded {
-                            Task {
-                                coordinator.selectedDestination = .allItems
-                                await library.applyDestination(.allItems)
-                                await library.filterByColorHex(hex)
-                                coordinator.isVisualFilterBarPresented = true
-                            }
-                        }
+                        filterLibraryByColorFromCurrentContext(hex)
                     },
                     onOpenQuickLook: { asset in
                         openQuickLook(asset)
+                    },
+                    onRevealAssetInLibrary: { assetID in
+                        revealAssetInLibrary(assetID)
                     },
                     onCopyBoardImage: {
                         copyCurrentBoardImage(options: MoodboardExportOptions(darkAppearance: colorScheme == .dark))
@@ -746,6 +767,52 @@ public struct MainWindowView: View {
             }
         } message: {
             Text("彻底删除后无法恢复。")
+        }
+        .alert(
+            "重命名情绪板",
+            isPresented: Binding(
+                get: { renamingHomeBoard != nil },
+                set: { if !$0 { renamingHomeBoard = nil } }
+            )
+        ) {
+            TextField("情绪板名称", text: $renameHomeBoardDraft)
+            Button("取消", role: .cancel) {
+                renamingHomeBoard = nil
+            }
+            Button("保存") {
+                guard let target = renamingHomeBoard else { return }
+                let trimmed = renameHomeBoardDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                renamingHomeBoard = nil
+                guard !trimmed.isEmpty, trimmed != target.title else { return }
+                Task {
+                    await moodboards.updateBoardHeader(id: target.id, title: trimmed, subtitle: target.subtitle)
+                    coordinator.showToast("已重命名为「\(trimmed)」", icon: "pencil")
+                }
+            }
+        }
+        .alert(
+            "删除情绪板「\(pendingDeleteHomeBoard?.title ?? "")」？",
+            isPresented: Binding(
+                get: { pendingDeleteHomeBoard != nil },
+                set: { if !$0 { pendingDeleteHomeBoard = nil } }
+            )
+        ) {
+            Button("取消", role: .cancel) {
+                pendingDeleteHomeBoard = nil
+            }
+            Button("删除情绪板", role: .destructive) {
+                guard let target = pendingDeleteHomeBoard else { return }
+                pendingDeleteHomeBoard = nil
+                Task {
+                    await moodboards.deleteBoard(id: target.id)
+                    if coordinator.activeMoodboardID == target.id {
+                        coordinator.activeMoodboardID = moodboards.boards.first?.id
+                    }
+                    coordinator.showToast("已删除情绪板「\(target.title)」", icon: "trash")
+                }
+            }
+        } message: {
+            Text("情绪板排版与批注将被删除，原始素材仍保留在素材库中。")
         }
         .task {
             onAppReady()
@@ -3555,14 +3622,113 @@ public struct MainWindowView: View {
 
     // MARK: - 2. Moodboards Home Gallery
 
+    private var filteredMoodboardSummaries: [MoodboardSummary] {
+        let query = moodboardsHomeSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let base: [MoodboardSummary] = if query.isEmpty {
+            moodboards.boards
+        } else {
+            moodboards.boards.filter {
+                $0.title.lowercased().contains(query) || $0.subtitle.lowercased().contains(query)
+            }
+        }
+        switch moodboardsHomeSort {
+        case .updatedAt:
+            return base.sorted { $0.updatedAt > $1.updatedAt }
+        case .title:
+            return base.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        case .itemCount:
+            return base.sorted {
+                if $0.itemCount != $1.itemCount { return $0.itemCount > $1.itemCount }
+                return $0.updatedAt > $1.updatedAt
+            }
+        }
+    }
+
     private var moodboardsHomeStage: some View {
-        ScrollView(.vertical) {
+        let displayedBoards = filteredMoodboardSummaries
+        return ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 20) {
-                HStack {
+                HStack(spacing: 10) {
+                    if !isSidebarVisible {
+                        Button {
+                            withAnimation(CharkleMotion.accessible(CharkleMotion.drawerEase, reduced: reduceMotion)) {
+                                isSidebarVisible = true
+                            }
+                        } label: {
+                            Image(systemName: "sidebar.left")
+                                .font(.system(size: 13, weight: .medium))
+                        }
+                        .buttonStyle(.charkle(.standard, size: .icon, iconDimension: 28))
+                        .accessibilityLabel("显示边栏")
+                        .charkleTooltip("显示边栏", shortcut: "⌥⌘S", group: "moodboards-home-header", edge: .bottom)
+                    }
+
                     Text("情绪板")
                         .font(CharkleTheme.text(.title, weight: .semibold))
                         .tracking(-0.3)
+
                     Spacer()
+
+                    if !moodboards.boards.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            TextField("搜索情绪板…", text: $moodboardsHomeSearch)
+                                .textFieldStyle(.plain)
+                                .font(CharkleTheme.text(.caption))
+                            if !moodboardsHomeSearch.isEmpty {
+                                Button {
+                                    moodboardsHomeSearch = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("清空搜索")
+                            }
+                        }
+                        .padding(.horizontal, 9)
+                        .frame(width: 184, height: 28)
+                        .background(
+                            CharkleTheme.surfaceElevated(for: colorScheme),
+                            in: RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: CharkleTheme.Radius.chip, style: .continuous)
+                                .strokeBorder(
+                                    CharkleTheme.hairline(for: colorScheme),
+                                    lineWidth: reduceTransparency ? 1.0 : CharkleTheme.hairlineWidth
+                                )
+                        )
+
+                        Menu {
+                            ForEach(MoodboardsHomeSort.allCases, id: \.self) { mode in
+                                Button {
+                                    moodboardsHomeSort = mode
+                                } label: {
+                                    if moodboardsHomeSort == mode {
+                                        Label(mode.label, systemImage: "checkmark")
+                                    } else {
+                                        Text(mode.label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.arrow.down")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                Text(moodboardsHomeSort.label)
+                                    .font(CharkleTheme.text(.caption, weight: .medium))
+                            }
+                        }
+                        .menuStyle(.button)
+                        .buttonStyle(CharkleButtonStyle(.standard, size: .sm))
+                        .menuIndicator(.hidden)
+                        .charkleTooltip("排序方式", group: "moodboards-home-header", edge: .bottom)
+                    }
+
                     Button {
                         onImportPureRef()
                     } label: {
@@ -3623,35 +3789,50 @@ public struct MainWindowView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 64)
+                } else if displayedBoards.isEmpty {
+                    VStack(spacing: 10) {
+                        CharkleEmptyStateVignette(.noFilterResults, compact: true)
+                        Text("未找到匹配的情绪板")
+                            .font(CharkleTheme.text(.body, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Button("清除搜索") {
+                            moodboardsHomeSearch = ""
+                        }
+                        .buttonStyle(CharkleButtonStyle(.standard, size: .sm))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 56)
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 260, maximum: 340), spacing: 16)], spacing: 16) {
-                        // Quick Generate Card
-                        Button {
-                            coordinator.presentMoodboardGenerator(entry: .prompt)
-                        } label: {
-                            let quickCardShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.popoverOuter, style: .continuous)
-                            VStack(spacing: 10) {
-                                Image(systemName: "sparkles.rectangle.stack")
-                                    .font(.system(size: 28, weight: .medium))
-                                    .symbolVariant(.fill)
-                                    .foregroundStyle(activeAccent)
-                                Text("新建情绪板")
-                                    .font(CharkleTheme.text(.body, weight: .semibold))
+                        if moodboardsHomeSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            // Quick Generate Card
+                            Button {
+                                coordinator.presentMoodboardGenerator(entry: .prompt)
+                            } label: {
+                                let quickCardShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.popoverOuter, style: .continuous)
+                                VStack(spacing: 10) {
+                                    Image(systemName: "sparkles.rectangle.stack")
+                                        .font(.system(size: 28, weight: .medium))
+                                        .symbolVariant(.fill)
+                                        .foregroundStyle(activeAccent)
+                                    Text("新建情绪板")
+                                        .font(CharkleTheme.text(.body, weight: .semibold))
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 220)
+                                .padding(18)
+                                .background(
+                                    CharkleTheme.surfaceElevated(for: colorScheme),
+                                    in: quickCardShape
+                                )
+                                .overlay(
+                                    quickCardShape
+                                        .strokeBorder(activeAccent.opacity(0.35), style: StrokeStyle(lineWidth: 1.25, dash: [6, 5]))
+                                )
                             }
-                            .frame(maxWidth: .infinity, minHeight: 220)
-                            .padding(18)
-                            .background(
-                                CharkleTheme.surfaceElevated(for: colorScheme),
-                                in: quickCardShape
-                            )
-                            .overlay(
-                                quickCardShape
-                                    .strokeBorder(activeAccent.opacity(0.35), style: StrokeStyle(lineWidth: 1.25, dash: [6, 5]))
-                            )
+                            .buttonStyle(CharkleTactileButtonStyle())
                         }
-                        .buttonStyle(CharkleTactileButtonStyle())
 
-                        ForEach(moodboards.boards) { board in
+                        ForEach(displayedBoards) { board in
                             moodboardSummaryCard(board)
                         }
                     }
@@ -3670,47 +3851,154 @@ public struct MainWindowView: View {
         .background(CharkleTheme.galleryGround(for: colorScheme))
     }
 
+    @ViewBuilder
+    private func moodboardCardPreviewCollage(for board: MoodboardSummary) -> some View {
+        let previewIDs = Array(board.previewAssetIDs.prefix(4))
+        switch previewIDs.count {
+        case 0:
+            ZStack {
+                CharkleTheme.surfaceSubtle(for: colorScheme)
+                if board.itemCount > 0 {
+                    // Calm note/group miniature silhouette when board has notes/groups without photos
+                    HStack(spacing: 8) {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(charkleHex: "#F7F0E4").opacity(colorScheme == .dark ? 0.24 : 0.92))
+                            .frame(width: 68, height: 54)
+                            .overlay(
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Capsule().fill(Color.primary.opacity(0.24)).frame(width: 34, height: 4)
+                                    Capsule().fill(Color.primary.opacity(0.14)).frame(width: 48, height: 3.5)
+                                    Capsule().fill(Color.primary.opacity(0.10)).frame(width: 28, height: 3.5)
+                                }
+                                .padding(9),
+                                alignment: .topLeading
+                            )
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.16), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                            .frame(width: 68, height: 54)
+                            .overlay(
+                                Image(systemName: "note.text")
+                                    .font(.system(size: 16, weight: .light))
+                                    .foregroundStyle(.secondary.opacity(0.55))
+                            )
+                    }
+                } else {
+                    Image(systemName: "rectangle.3.group")
+                        .font(.system(size: 26, weight: .regular))
+                        .foregroundStyle(.secondary.opacity(0.45))
+                }
+            }
+        case 1:
+            moodboardCollageTile(assetID: previewIDs[0])
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case 2:
+            HStack(spacing: 3) {
+                moodboardCollageTile(assetID: previewIDs[0])
+                moodboardCollageTile(assetID: previewIDs[1])
+            }
+        case 3:
+            HStack(spacing: 3) {
+                moodboardCollageTile(assetID: previewIDs[0])
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 3) {
+                    moodboardCollageTile(assetID: previewIDs[1])
+                    moodboardCollageTile(assetID: previewIDs[2])
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        default:
+            VStack(spacing: 3) {
+                HStack(spacing: 3) {
+                    moodboardCollageTile(assetID: previewIDs[0])
+                    moodboardCollageTile(assetID: previewIDs[1])
+                }
+                HStack(spacing: 3) {
+                    moodboardCollageTile(assetID: previewIDs[2])
+                    moodboardCollageTile(assetID: previewIDs[3])
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func moodboardCollageTile(assetID: UUID) -> some View {
+        if let asset = library.allAssetsByID[assetID] {
+            AssetThumbnailSurface(
+                asset: asset,
+                loader: library.thumbnailLoader,
+                tier: .grid520,
+                cornerRadius: CharkleTheme.Radius.xs
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+        } else {
+            CharkleTheme.surfaceSubtle(for: colorScheme)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func handleDropOntoHomeBoardCard(providers: [NSItemProvider], boardID: UUID) -> Bool {
+        guard !providers.isEmpty else { return false }
+        let dropModifiers = NSEvent.modifierFlags.intersection([.command, .option, .control, .shift])
+        let resolveCachedID: (URL) -> UUID? = { url in
+            CharkleDragIdentifiers.decodeInternalCacheAssetID(from: url).flatMap { library.allAssetsByID[$0]?.id }
+        }
+        let syncPayload = CharkleDragPasteboardResolver.resolveSynchronously(
+            from: NSPasteboard(name: .drag),
+            resolveCachedAssetID: resolveCachedID
+        )
+        if !syncPayload.folderIDs.isEmpty { return false }
+        if !syncPayload.assetIDs.isEmpty {
+            let resolved = syncPayload.assetIDs.compactMap { library.allAssetsByID[$0] }
+            Task {
+                guard await moodboards.addAssetsToSpecificBoard(boardID: boardID, assets: resolved) else {
+                    coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                    return
+                }
+                let title = moodboards.boards.first(where: { $0.id == boardID })?.title ?? "情绪板"
+                coordinator.showToast("已加入情绪板「\(title)」(\(resolved.count) 项)", icon: "rectangle.3.group")
+            }
+            return true
+        }
+        if !syncPayload.externalFileURLs.isEmpty {
+            let override = LocalFileImportCoordinator.modifierOverride(for: dropModifiers)
+            handleExternalDropOntoBoard(syncPayload.externalFileURLs.map { .fileURL($0) }, boardID: boardID, override: override)
+            return true
+        }
+        Task {
+            if let privatePayload = await CharkleDragPasteboardResolver.resolvePrivateProviders(providers),
+               !privatePayload.assetIDs.isEmpty {
+                let resolved = privatePayload.assetIDs.compactMap { library.allAssetsByID[$0] }
+                guard await moodboards.addAssetsToSpecificBoard(boardID: boardID, assets: resolved) else {
+                    coordinator.showToast("加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                    return
+                }
+                let title = moodboards.boards.first(where: { $0.id == boardID })?.title ?? "情绪板"
+                coordinator.showToast("已加入情绪板「\(title)」(\(resolved.count) 项)", icon: "rectangle.3.group")
+            }
+        }
+        return true
+    }
+
     private func moodboardSummaryCard(_ board: MoodboardSummary) -> some View {
         let isActive = coordinator.activeMoodboardID == board.id
+        let isDropTargeted = homeDropTargetedBoardID == board.id
         let cardOuterRadius = CharkleTheme.Radius.popoverOuter
         let cardPadding: CGFloat = 10
         let mosaicInnerRadius = CharkleTheme.Radius.concentricInner(outer: cardOuterRadius, padding: cardPadding)
         let cardShape = RoundedRectangle(cornerRadius: cardOuterRadius, style: .continuous)
+        let modeLabel: String = switch board.mode {
+        case .freeform: "自由画布"
+        case .autoEditorial: "自动排版"
+        }
 
         return Button {
             navigate(to: .moodboard(board.id))
         } label: {
             VStack(alignment: .leading, spacing: 10) {
-                // 2x2 Preview Mosaic
-                let previewIDs = Array(board.previewAssetIDs.prefix(4))
-                Group {
-                    if previewIDs.isEmpty {
-                        ZStack {
-                            CharkleTheme.surfaceSubtle(for: colorScheme)
-                            Image(systemName: "rectangle.3.group")
-                                .font(.system(size: 26, weight: .regular))
-                                .foregroundStyle(.secondary.opacity(0.45))
-                        }
-                    } else {
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 3), GridItem(.flexible(), spacing: 3)], spacing: 3) {
-                            ForEach(previewIDs, id: \.self) { id in
-                                if let asset = library.allAssetsByID[id] {
-                                    AssetThumbnailSurface(
-                                        asset: asset,
-                                        loader: library.thumbnailLoader,
-                                        tier: .grid520,
-                                        cornerRadius: CharkleTheme.Radius.xs
-                                    )
-                                    .frame(height: 64)
-                                } else {
-                                    CharkleTheme.surfaceSubtle(for: colorScheme).frame(height: 64)
-                                }
-                            }
-                        }
-                    }
-                }
-                .frame(height: 132)
-                .clipShape(RoundedRectangle(cornerRadius: mosaicInnerRadius, style: .continuous))
+                moodboardCardPreviewCollage(for: board)
+                    .frame(height: 132)
+                    .clipShape(RoundedRectangle(cornerRadius: mosaicInnerRadius, style: .continuous))
 
                 // Palette Bar
                 if !board.paletteHexes.isEmpty {
@@ -3748,11 +4036,11 @@ public struct MainWindowView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Text("\(board.itemCount) 个节点")
+                    Text("\(board.itemCount) 项内容")
                         .font(CharkleTheme.text(.caption))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
-                    Text("自由画布")
+                    Text(modeLabel)
                         .font(CharkleTheme.text(.caption))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -3763,10 +4051,76 @@ public struct MainWindowView: View {
             }
             .padding(cardPadding)
             .background(CharkleTheme.surfaceElevated(for: colorScheme), in: cardShape)
-            .overlay(cardShape.strokeBorder(CharkleTheme.hairline(for: colorScheme), lineWidth: CharkleTheme.hairlineWidth))
+            .overlay(
+                cardShape.strokeBorder(
+                    isDropTargeted ? activeAccent : CharkleTheme.hairline(for: colorScheme),
+                    lineWidth: isDropTargeted ? 2.0 : (reduceTransparency ? 1.0 : CharkleTheme.hairlineWidth)
+                )
+            )
             .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.05), radius: 8, y: 3)
         }
         .buttonStyle(CharkleTactileButtonStyle())
+        .onDrop(
+            of: [CharkleDragIdentifiers.internalDragUTType, .plainText, .fileURL, .url],
+            isTargeted: Binding(
+                get: { homeDropTargetedBoardID == board.id },
+                set: { targeted in
+                    homeDropTargetedBoardID = targeted ? board.id : (homeDropTargetedBoardID == board.id ? nil : homeDropTargetedBoardID)
+                }
+            )
+        ) { providers in
+            handleDropOntoHomeBoardCard(providers: providers, boardID: board.id)
+        }
+        .contextMenu {
+            Button {
+                navigate(to: .moodboard(board.id))
+            } label: {
+                Label("打开情绪板", systemImage: "arrow.up.right.square")
+            }
+            Button {
+                renamingHomeBoard = board
+                renameHomeBoardDraft = board.title
+            } label: {
+                Label("重命名…", systemImage: "pencil")
+            }
+            Button {
+                Task {
+                    if let copy = await moodboards.duplicateBoard(board.id) {
+                        navigate(to: .moodboard(copy.id))
+                        coordinator.showToast("已复制「\(copy.title)」", icon: "plus.square.on.square")
+                    } else {
+                        coordinator.showToast("复制失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
+                    }
+                }
+            } label: {
+                Label("复制副本", systemImage: "plus.square.on.square")
+            }
+            Divider()
+            Button {
+                coordinator.activeMoodboardID = board.id
+                coordinator.showToast("已设为活跃情绪板「\(board.title)」", icon: "checkmark.circle.fill")
+            } label: {
+                Label("设为活跃情绪板", systemImage: isActive ? "checkmark" : "star")
+            }
+            Button {
+                let nextPinned = !board.pinnedOffline
+                Task {
+                    await moodboards.togglePinnedOffline(id: board.id)
+                    coordinator.showToast(
+                        nextPinned ? "已保留整板在本地" : "已取消整板本地保留",
+                        icon: nextPinned ? "arrow.down.circle.fill" : "icloud"
+                    )
+                }
+            } label: {
+                Label("保留本地", systemImage: board.pinnedOffline ? "checkmark" : "arrow.down.circle")
+            }
+            Divider()
+            Button(role: .destructive) {
+                pendingDeleteHomeBoard = board
+            } label: {
+                Label("删除情绪板…", systemImage: "trash")
+            }
+        }
     }
 
     // MARK: - 3. Dual-Mode Moodboard Studio Stage
@@ -3921,14 +4275,7 @@ public struct MainWindowView: View {
                     },
                     onCopyColorHex: { copyColorHex($0) },
                     onSearchByColorHex: { hex in
-                        coordinator.guardLeavingActiveMoodboardIfNeeded {
-                            Task {
-                                coordinator.selectedDestination = .allItems
-                                await library.applyDestination(.allItems)
-                                await library.filterByColorHex(hex)
-                                coordinator.isVisualFilterBarPresented = true
-                            }
-                        }
+                        filterLibraryByColorFromCurrentContext(hex)
                     },
                     onCopyExportedImage: { options in
                         copyCurrentBoardImage(options: options)
@@ -4020,6 +4367,26 @@ public struct MainWindowView: View {
                     }
                 )
             )
+            .overlay(alignment: .topLeading) {
+                if !isSidebarVisible {
+                    Button {
+                        withAnimation(CharkleMotion.accessible(CharkleMotion.drawerEase, reduced: reduceMotion)) {
+                            isSidebarVisible = true
+                        }
+                    } label: {
+                        Image(systemName: "sidebar.left")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(CharkleTheme.secondaryInk(for: colorScheme))
+                            .frame(width: 34, height: 34)
+                            .charkleLiquidGlass(.regular, in: Circle(), interactive: true)
+                    }
+                    .buttonStyle(CharkleTactileButtonStyle())
+                    .accessibilityLabel("显示边栏")
+                    .charkleTooltip("显示边栏", shortcut: "⌥⌘S", group: "topbar-actions", edge: .bottom)
+                    .padding(.top, 10)
+                    .padding(.leading, 82)
+                }
+            }
             .overlay(alignment: .topTrailing) {
                 CharkleGlassContainer(spacing: 8) {
                     HStack(spacing: 8) {
@@ -4137,9 +4504,35 @@ public struct MainWindowView: View {
         }
     }
 
+    private func filterLibraryByColorFromCurrentContext(_ hex: String) {
+        let sourceBoard = coordinator.isViewingMoodboard ? moodboards.activeBoard : nil
+        coordinator.guardLeavingActiveMoodboardIfNeeded {
+            Task {
+                coordinator.selectedDestination = .allItems
+                await library.applyDestination(.allItems)
+                await library.filterByColorHex(hex)
+                coordinator.isVisualFilterBarPresented = true
+                if let sourceBoard {
+                    let boardID = sourceBoard.id
+                    let boardTitle = sourceBoard.title.isEmpty ? "情绪板" : sourceBoard.title
+                    coordinator.showToast(
+                        "已按 \(hex.uppercased()) 筛选素材",
+                        icon: "line.3.horizontal.decrease.circle",
+                        duration: 6.5,
+                        actionTitle: "返回「\(boardTitle)」",
+                        onAction: {
+                            navigate(to: .moodboard(boardID))
+                        }
+                    )
+                }
+            }
+        }
+    }
+
     private func performRevealAssetInLibrary(_ asset: AssetRecord) {
         let assetID = asset.id
         let sourceBoardID = moodboards.activeBoard?.id
+        let sourceBoardTitle = moodboards.activeBoard?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         coordinator.closeQuickLook()
 
         let targetDestination: SidebarDestination
@@ -4191,10 +4584,12 @@ public struct MainWindowView: View {
             coordinator.requestRevealAssetInGallery(visibleID)
 
             if let sourceBoardID {
+                let boardLabel = sourceBoardTitle.isEmpty ? "情绪板" : sourceBoardTitle
                 coordinator.showToast(
                     "已定位到「\(resolvedLabel)」",
                     icon: "scope",
-                    actionTitle: "返回情绪板",
+                    duration: 6.5,
+                    actionTitle: "返回「\(boardLabel)」",
                     onAction: {
                         navigate(to: .moodboard(sourceBoardID))
                     }
@@ -4787,36 +5182,71 @@ public struct MainWindowView: View {
 
     private func copyCurrentBoardImage(options: MoodboardExportOptions) {
         guard let board = moodboards.activeBoard else { return }
-        let ok = MoodboardExporter.copyToPasteboard(
-            document: board,
-            assetsByID: library.allAssetsByID,
-            loader: library.thumbnailLoader,
-            options: options
-        )
-        coordinator.showToast(
-            ok ? "已复制 2× 高清情绪板（可直接 ⌘V 到 Figma）" : "导出失败",
-            icon: ok ? "doc.on.clipboard.fill" : "exclamationmark.triangle",
-            tone: ok ? .success : .error
-        )
+        let selectedIDs = moodboards.selectedCanvasNodeIDs
+        let assetsSnapshot = library.allAssetsByID
+        let loader = library.thumbnailLoader
+        coordinator.showToast("正在渲染情绪板图像…", icon: "doc.on.clipboard")
+        Task {
+            if let result = await MoodboardExporter.copyToPasteboardAsync(
+                document: board,
+                selectedNodeIDs: selectedIDs,
+                assetsByID: assetsSnapshot,
+                loader: loader,
+                options: options
+            ) {
+                let scaleDesc = result.wasDownscaled
+                    ? String(format: "%.1f×（大图自动适配）", result.effectiveScale)
+                    : "\(Int(result.effectiveScale.rounded()))×"
+                coordinator.showToast(
+                    "已复制 \(scaleDesc) 高清情绪板（可直接 ⌘V 粘贴）",
+                    icon: "doc.on.clipboard.fill",
+                    tone: .success
+                )
+            } else {
+                coordinator.showToast("导出图像失败", icon: "exclamationmark.triangle", tone: .error)
+            }
+        }
     }
 
     private func saveCurrentBoardImage(format: MoodboardExportFormat, options: MoodboardExportOptions) {
         guard let board = moodboards.activeBoard else { return }
         let panel = NSSavePanel()
-        panel.title = "导出高清情绪板"
-        panel.nameFieldStringValue = "\(board.title).\(format.fileExtension)"
-        panel.allowedContentTypes = format == .png ? [.png] : [.jpeg]
-        if panel.runModal() == .OK, let url = panel.url {
+        panel.title = format == .pdf ? "导出情绪板 PDF" : "导出高清情绪板"
+        let safeTitle = board.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Charkle情绪板" : board.title
+        panel.nameFieldStringValue = "\(safeTitle).\(format.fileExtension)"
+        switch format {
+        case .png: panel.allowedContentTypes = [.png]
+        case .jpeg: panel.allowedContentTypes = [.jpeg]
+        case .pdf: panel.allowedContentTypes = [.pdf]
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let selectedIDs = moodboards.selectedCanvasNodeIDs
+        let assetsSnapshot = library.allAssetsByID
+        let loader = library.thumbnailLoader
+        coordinator.showToast("正在导出 \(format.displayName)…", icon: "arrow.down.doc")
+        Task {
+            guard let result = await MoodboardExporter.exportDataAsync(
+                document: board,
+                selectedNodeIDs: selectedIDs,
+                assetsByID: assetsSnapshot,
+                loader: loader,
+                format: format,
+                options: options
+            ) else {
+                coordinator.showToast("导出失败", icon: "exclamationmark.triangle", tone: .error)
+                return
+            }
             do {
-                try MoodboardExporter.exportToFile(
-                    document: board,
-                    assetsByID: library.allAssetsByID,
-                    loader: library.thumbnailLoader,
-                    url: url,
-                    format: format,
-                    options: options
-                )
-                coordinator.showToast("已导出 2× 图片至 \(url.lastPathComponent)", icon: "checkmark.circle.fill", tone: .success)
+                try result.data.write(to: url, options: .atomic)
+                if format == .pdf {
+                    coordinator.showToast("已导出矢量 PDF 至 \(url.lastPathComponent)", icon: "checkmark.circle.fill", tone: .success)
+                } else {
+                    let scaleDesc = result.wasDownscaled
+                        ? String(format: "%.1f×（大图自动适配）", result.effectiveScale)
+                        : "\(Int(result.effectiveScale.rounded()))×"
+                    coordinator.showToast("已导出 \(scaleDesc) \(format.displayName) 至 \(url.lastPathComponent)", icon: "checkmark.circle.fill", tone: .success)
+                }
             } catch {
                 coordinator.showToast("导出失败：\(error.localizedDescription)", icon: "exclamationmark.triangle", tone: .error)
             }
@@ -4850,10 +5280,11 @@ public struct MainWindowView: View {
                     to: targetURL
                 )
                 NSWorkspace.shared.activateFileViewerSelecting([report.bundleURL])
+                let reviewNote = report.reviewCount > 0 ? "（\(report.reviewCount) 项需在 Figma 中复核）" : ""
                 coordinator.showToast(
-                    "已导出 \(report.objectCount) 个可编辑对象至 \(report.bundleURL.lastPathComponent)",
-                    icon: "checkmark.circle.fill",
-                    tone: .success
+                    "已导出 \(report.objectCount) 个可编辑对象至 \(report.bundleURL.lastPathComponent)\(reviewNote)",
+                    icon: report.reviewCount > 0 ? "exclamationmark.circle.fill" : "checkmark.circle.fill",
+                    tone: report.reviewCount > 0 ? .neutral : .success
                 )
             } catch {
                 coordinator.showToast("导出 Figma 包失败：\(error.localizedDescription)", icon: "exclamationmark.triangle", tone: .error)
